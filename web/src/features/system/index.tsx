@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -35,6 +35,7 @@ import {
 } from '@/features/system/google-prompt'
 import { SystemPromptWorkspace } from '@/features/system/prompt-workspace'
 import {
+  mergeRoutingDraftFromServer,
   systemPromptSaveBody,
   systemPromptSaveToast,
   type SystemPromptBrand,
@@ -73,28 +74,92 @@ export function SystemPromptPage() {
   const [personaProblems, setPersonaProblems] = useState<string[]>([])
   const [discardKey, setDiscardKey] = useState(0)
   const [brand, setBrand] = useState<SystemPromptBrand>('anthropic')
+  const prevServerRef = useRef<Record<string, unknown> | undefined>(undefined)
+  const pendingSaveRef = useRef<Record<string, unknown> | null>(null)
 
   useEffect(() => {
-    if (routing.data) setDraft(routing.data)
+    if (!routing.data) return
+    const nextServer = routing.data
+    const prevServer = prevServerRef.current
+    const submittedDraft = pendingSaveRef.current
+    prevServerRef.current = nextServer
+    pendingSaveRef.current = null
+    setDraft((prev) =>
+      mergeRoutingDraftFromServer({
+        prevDraft: prev,
+        prevServer,
+        nextServer,
+        submittedDraft,
+      })
+    )
   }, [routing.data])
 
   const save = useMutation({
     mutationFn: () => {
-      const body = systemPromptSaveBody(draft, routing.data)
+      const submittedDraft = draft
+      const body = systemPromptSaveBody(submittedDraft, routing.data)
       return api<RoutingSaveResult>('/api/panel/routing', {
         method: 'PUT',
         body: JSON.stringify(body),
-      })
+      }).then((saved) => ({ saved, submittedDraft }))
     },
-    onSuccess: async (saved) => {
+    onSuccess: async ({ saved, submittedDraft }) => {
       const compat =
         saved?.compatibility ||
-        (draft.compatibility as Record<string, unknown> | undefined)
+        (submittedDraft.compatibility as Record<string, unknown> | undefined)
       toast.success(systemPromptSaveToast(brand, compat, saved?.kernel_persona))
+      pendingSaveRef.current = submittedDraft
+      if (saved?.compatibility) {
+        const curServer =
+          qc.getQueryData<Record<string, unknown>>(
+            routingQueryOptions().queryKey
+          ) ?? routing.data
+        const patchedServer = curServer
+          ? {
+              ...curServer,
+              compatibility: {
+                ...(curServer.compatibility &&
+                typeof curServer.compatibility === 'object' &&
+                !Array.isArray(curServer.compatibility)
+                  ? (curServer.compatibility as Record<string, unknown>)
+                  : {}),
+                ...saved.compatibility,
+              },
+            }
+          : undefined
+        if (patchedServer) {
+          setDraft((prev) =>
+            mergeRoutingDraftFromServer({
+              prevDraft: prev,
+              prevServer: prevServerRef.current,
+              nextServer: patchedServer,
+              submittedDraft,
+            })
+          )
+        }
+      }
       await Promise.all([
         qc.invalidateQueries({ queryKey: routingQueryOptions().queryKey }),
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
       ])
+      if (pendingSaveRef.current) {
+        const latestServer =
+          qc.getQueryData<Record<string, unknown>>(
+            routingQueryOptions().queryKey
+          ) ?? routing.data
+        const pending = pendingSaveRef.current
+        pendingSaveRef.current = null
+        if (latestServer) {
+          setDraft((prev) =>
+            mergeRoutingDraftFromServer({
+              prevDraft: prev,
+              prevServer: prevServerRef.current,
+              nextServer: latestServer,
+              submittedDraft: pending,
+            })
+          )
+        }
+      }
     },
     onError: (error: Error) => toast.error(followError(error.message)),
   })
@@ -127,77 +192,57 @@ export function SystemPromptPage() {
   ]
   const blocked = problems.length > 0
 
-  const updateAnthropicBrandConfig = (
-    nextBrand: AnthropicBrandSanitizerConfig
+  const updateSectionConfig = <T,>(
+    topKey: 'anthropic' | 'gemini',
+    subKey: 'brand_sanitizer' | 'waf_sanitizer',
+    nextValue: T,
+    normalize: (v: T) => T,
+    fromServer: (data: Record<string, unknown> | undefined) => T
   ) => {
     setDraft((prev) => {
-      const serverAnthropic =
-        routing.data?.anthropic &&
-        typeof routing.data.anthropic === 'object' &&
-        !Array.isArray(routing.data.anthropic)
-          ? (routing.data.anthropic as Record<string, unknown>)
+      const asObj = (v: unknown) =>
+        v && typeof v === 'object' && !Array.isArray(v)
+          ? (v as Record<string, unknown>)
           : undefined
-      const prevAnthropic =
-        prev.anthropic &&
-        typeof prev.anthropic === 'object' &&
-        !Array.isArray(prev.anthropic)
-          ? (prev.anthropic as Record<string, unknown>)
-          : {}
-      const normalizedNext = normalizeAnthropicBrandConfig(nextBrand)
-      const normalizedServer = anthropicBrandConfigFromRouting(routing.data)
-      if (JSON.stringify(normalizedNext) === JSON.stringify(normalizedServer)) {
-        if (serverAnthropic) {
-          return { ...prev, anthropic: serverAnthropic }
-        }
+      const serverSection = asObj(routing.data?.[topKey])
+      if (
+        JSON.stringify(normalize(nextValue)) ===
+        JSON.stringify(fromServer(routing.data))
+      ) {
+        if (serverSection) return { ...prev, [topKey]: serverSection }
         const rest = { ...prev }
-        delete rest.anthropic
+        delete rest[topKey]
         return rest
       }
       return {
         ...prev,
-        anthropic: {
-          ...prevAnthropic,
-          brand_sanitizer: nextBrand,
-        },
+        [topKey]: { ...(asObj(prev[topKey]) ?? {}), [subKey]: nextValue },
       }
     })
   }
 
-  const updateWafConfig = (nextWaf: GeminiWafSanitizerConfig) => {
-    setDraft((prev) => {
-      const serverGemini =
-        routing.data?.gemini &&
-        typeof routing.data.gemini === 'object' &&
-        !Array.isArray(routing.data.gemini)
-          ? (routing.data.gemini as Record<string, unknown>)
-          : undefined
-      const prevGemini =
-        prev.gemini &&
-        typeof prev.gemini === 'object' &&
-        !Array.isArray(prev.gemini)
-          ? (prev.gemini as Record<string, unknown>)
-          : {}
-      const normalizedNext = normalizeGeminiWafConfig(nextWaf)
-      const normalizedServer = geminiWafConfigFromRouting(routing.data)
-      if (JSON.stringify(normalizedNext) === JSON.stringify(normalizedServer)) {
-        if (serverGemini) {
-          return { ...prev, gemini: serverGemini }
-        }
-        const rest = { ...prev }
-        delete rest.gemini
-        return rest
-      }
-      return {
-        ...prev,
-        gemini: {
-          ...prevGemini,
-          waf_sanitizer: nextWaf,
-        },
-      }
-    })
-  }
+  const updateAnthropicBrandConfig = (
+    nextBrand: AnthropicBrandSanitizerConfig
+  ) =>
+    updateSectionConfig(
+      'anthropic',
+      'brand_sanitizer',
+      nextBrand,
+      normalizeAnthropicBrandConfig,
+      anthropicBrandConfigFromRouting
+    )
+
+  const updateWafConfig = (nextWaf: GeminiWafSanitizerConfig) =>
+    updateSectionConfig(
+      'gemini',
+      'waf_sanitizer',
+      nextWaf,
+      normalizeGeminiWafConfig,
+      geminiWafConfigFromRouting
+    )
 
   const discard = () => {
+    pendingSaveRef.current = null
     setDraft(routing.data ?? {})
     setPersonaProblems([])
     setDiscardKey((k) => k + 1)
@@ -224,6 +269,7 @@ export function SystemPromptPage() {
       extra={
         <SlidingTabs
           variant='segmented'
+          idPrefix='system-brand'
           ariaLabel='服务商'
           items={BRAND_TABS}
           value={brand}
@@ -259,6 +305,9 @@ export function SystemPromptPage() {
           skeleton={<SettingsSkeleton />}
         >
           <div
+            role='tabpanel'
+            id='system-brand-panel-anthropic'
+            aria-labelledby='system-brand-tab-anthropic'
             hidden={brand !== 'anthropic'}
             className={
               brand === 'anthropic'
@@ -276,7 +325,9 @@ export function SystemPromptPage() {
                 routing.data?.compatibility as
                   Record<string, unknown> | undefined
               }
-              onChange={(next) => setDraft({ ...draft, compatibility: next })}
+              onChange={(next) =>
+                setDraft((prev) => ({ ...prev, compatibility: next }))
+              }
               onProblemsChange={setPersonaProblems}
             />
             <AnthropicBrandSanitizerPanel
@@ -286,6 +337,9 @@ export function SystemPromptPage() {
             />
           </div>
           <div
+            role='tabpanel'
+            id='system-brand-panel-google'
+            aria-labelledby='system-brand-tab-google'
             hidden={brand !== 'google'}
             className={brand === 'google' ? 'animate-prompt-pane-in' : 'hidden'}
           >
@@ -294,7 +348,9 @@ export function SystemPromptPage() {
                 (draft.compatibility as Record<string, unknown> | undefined) ||
                 {}
               }
-              onChange={(next) => setDraft({ ...draft, compatibility: next })}
+              onChange={(next) =>
+                setDraft((prev) => ({ ...prev, compatibility: next }))
+              }
               wafConfig={wafConfig}
               wafCatalog={wafCatalog}
               onWafConfigChange={updateWafConfig}

@@ -43,6 +43,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import {
   Select,
   SelectContent,
@@ -51,6 +52,12 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import {
   geminiInventoryOptions,
@@ -239,6 +246,16 @@ function toMemberInputs(
   }))
 }
 
+function membersSnapshotKey(members: SchedulerPoolMember[]): string {
+  return JSON.stringify(toMemberInputs(members))
+}
+
+function safeDomToken(raw: string): string {
+  return Array.from(raw, (ch) =>
+    /[a-zA-Z0-9-]/.test(ch) ? ch : `_${ch.codePointAt(0)!.toString(16)}_`
+  ).join('')
+}
+
 export function PoolMembersTab({
   pool,
   allPools,
@@ -270,8 +287,18 @@ export function PoolMembersTab({
   const [draft, setDraft] = useState<SchedulerPoolMember[]>(
     () => pool.members || []
   )
-  const [dirty, setDirty] = useState(false)
+  const [baselineKey, setBaselineKey] = useState(() =>
+    membersSnapshotKey(pool.members || [])
+  )
+  const dirty = useMemo(
+    () => membersSnapshotKey(draft) !== baselineKey,
+    [draft, baselineKey]
+  )
   const [addOpen, setAddOpen] = useState(false)
+  const [removeTarget, setRemoveTarget] = useState<{
+    key: string
+    label: string
+  } | null>(null)
   const syncedPoolId = useRef(pool.id)
   useEffect(() => {
     if (
@@ -284,8 +311,9 @@ export function PoolMembersTab({
       return
     }
     syncedPoolId.current = pool.id
-    setDraft(pool.members || [])
-    setDirty(false)
+    const nextMembers = pool.members || []
+    setDraft(nextMembers)
+    setBaselineKey(membersSnapshotKey(nextMembers))
   }, [pool.id, pool.members, dirty])
 
   useEffect(() => {
@@ -297,11 +325,27 @@ export function PoolMembersTab({
   }, [onDirtyChange])
 
   const saveMut = useMutation({
-    mutationFn: (members: SchedulerPoolMemberInput[]) =>
-      replacePoolMembers(pool.id, members),
-    onSuccess: async () => {
+    mutationFn: (submitted: SchedulerPoolMemberInput[]) =>
+      replacePoolMembers(pool.id, submitted),
+    onSuccess: async (savedPool, submitted) => {
       toast.success('成员与权重编排已保存')
-      setDirty(false)
+      const submittedKey = JSON.stringify(submitted)
+      const nextBaseline =
+        savedPool?.id === pool.id
+          ? membersSnapshotKey(savedPool.members || [])
+          : submittedKey
+      syncedPoolId.current = pool.id
+      setBaselineKey(nextBaseline)
+      setDraft((prev) =>
+        membersSnapshotKey(prev) === submittedKey
+          ? savedPool?.id === pool.id
+            ? savedPool.members || []
+            : prev
+          : prev
+      )
+      if (savedPool?.id === pool.id) {
+        qc.setQueryData(schedulerPoolDetailKey(pool.id), savedPool)
+      }
       await Promise.all([
         qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
         qc.invalidateQueries({
@@ -445,7 +489,6 @@ export function PoolMembersTab({
           : m
       )
     )
-    setDirty(true)
   }
 
   const removeMember = (nodeKey: string) => {
@@ -454,7 +497,6 @@ export function PoolMembersTab({
         (m) => (m.node_key || nodeKeyOf(m.node_type, m.node_id)) !== nodeKey
       )
     )
-    setDirty(true)
   }
 
   const existingKeys = useMemo(
@@ -486,11 +528,13 @@ export function PoolMembersTab({
                 variant='ghost'
                 disabled={saveMut.isPending}
                 onClick={() => {
-                  setDraft(pool.members || [])
-                  setDirty(false)
+                  const baseMembers = pool.members || []
+                  setDraft(baseMembers)
+                  setBaselineKey(membersSnapshotKey(baseMembers))
                 }}
               >
-                撤销
+                <RotateCcw className='size-3.5' aria-hidden='true' />
+                撤销更改
               </Button>
               <Button
                 size='sm'
@@ -583,6 +627,9 @@ export function PoolMembersTab({
                     : row.cooldownReason || '受限'
                   const needsUnrest =
                     isCooling || row.sinkSeq > 0 || !row.healthy || isRestricted
+                  const rowLabel =
+                    row.member.name || row.candidate?.name || row.member.node_id
+                  const subWeightId = `pool-member-subweight-${safeDomToken(row.key)}`
                   return (
                     <div
                       key={row.key}
@@ -710,7 +757,7 @@ export function PoolMembersTab({
                         >
                           <SelectTrigger
                             className='h-8 w-28 text-xs'
-                            aria-label='权重等级覆盖'
+                            aria-label={`权重等级覆盖：${rowLabel}`}
                           >
                             <SelectValue />
                           </SelectTrigger>
@@ -725,15 +772,19 @@ export function PoolMembersTab({
                         </Select>
 
                         <div className='flex items-center gap-1'>
-                          <span className='text-[11px] text-muted-foreground'>
+                          <Label
+                            htmlFor={subWeightId}
+                            className='text-[11px] font-normal text-muted-foreground'
+                          >
                             同级权重
-                          </span>
+                          </Label>
                           <Input
+                            id={subWeightId}
                             type='number'
                             min={1}
                             max={1000}
                             placeholder={String(row.effectiveSubWeight)}
-                            aria-label='同级子权重'
+                            aria-label={`同级权重：${rowLabel}`}
                             value={row.member.sub_weight_override ?? ''}
                             onChange={(e) => {
                               const raw = e.target.value.trim()
@@ -762,7 +813,7 @@ export function PoolMembersTab({
                         >
                           <SelectTrigger
                             className='h-8 w-28 text-xs'
-                            aria-label='提示词遮蔽覆盖'
+                            aria-label={`提示词遮蔽覆盖：${rowLabel}`}
                           >
                             <SelectValue />
                           </SelectTrigger>
@@ -787,7 +838,7 @@ export function PoolMembersTab({
                         >
                           <SelectTrigger
                             className='h-8 w-24 text-xs'
-                            aria-label='成员角色'
+                            aria-label={`成员角色：${rowLabel}`}
                           >
                             <SelectValue />
                           </SelectTrigger>
@@ -801,7 +852,7 @@ export function PoolMembersTab({
 
                         <Switch
                           checked={row.member.enabled !== false}
-                          aria-label={`启停成员 ${row.key}`}
+                          aria-label={`启停成员 ${rowLabel}`}
                           onCheckedChange={(enabled) =>
                             updateMember(row.key, { enabled })
                           }
@@ -812,24 +863,39 @@ export function PoolMembersTab({
                           size='sm'
                           variant={needsUnrest ? 'outline' : 'ghost'}
                           className='h-8 gap-1 px-2 text-xs'
+                          aria-label={`解除冷却 ${rowLabel}`}
+                          loading={
+                            unrestMut.isPending &&
+                            unrestMut.variables === row.key
+                          }
                           disabled={unrestMut.isPending}
                           title='人工解除冷却、清除 429 下沉并唤醒等待队列'
                           onClick={() => unrestMut.mutate(row.key)}
                         >
-                          <RotateCcw className='size-3.5' />
+                          <RotateCcw className='size-3.5' aria-hidden='true' />
                           解除冷却
                         </Button>
 
-                        <Button
-                          type='button'
-                          size='sm'
-                          variant='ghost'
-                          className='h-8 px-2 text-destructive hover:text-destructive'
-                          aria-label={`移除成员 ${row.key}`}
-                          onClick={() => removeMember(row.key)}
-                        >
-                          <Trash2 className='size-3.5' />
-                        </Button>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              type='button'
+                              size='icon'
+                              variant='destructive-outline'
+                              className='size-8'
+                              aria-label={`移除成员 ${rowLabel}`}
+                              onClick={() =>
+                                setRemoveTarget({
+                                  key: row.key,
+                                  label: rowLabel,
+                                })
+                              }
+                            >
+                              <Trash2 className='size-3.5' aria-hidden='true' />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>移除成员</TooltipContent>
+                        </Tooltip>
                       </div>
                     </div>
                   )
@@ -871,8 +937,23 @@ export function PoolMembersTab({
             })
           }
           setDraft(next)
-          setDirty(true)
           setAddOpen(false)
+        }}
+      />
+      <ConfirmDialog
+        open={!!removeTarget}
+        onOpenChange={(open) => {
+          if (!open) setRemoveTarget(null)
+        }}
+        title={`移除成员 · ${removeTarget?.label || ''}`}
+        desc='确认从草稿列表中移除该成员节点？保存编排后将立即停止向其调度本池流量。'
+        confirmText='移除成员'
+        cancelBtnText='取消'
+        destructive
+        handleConfirm={() => {
+          if (!removeTarget) return
+          removeMember(removeTarget.key)
+          setRemoveTarget(null)
         }}
       />
     </div>
@@ -983,9 +1064,10 @@ function AddMembersDialog({
             <button
               key={key}
               type='button'
+              aria-pressed={typeFilter === key}
               onClick={() => setTypeFilter(key)}
               className={cn(
-                'cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors',
+                'relative min-h-6 cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
                 typeFilter === key
                   ? 'border-primary bg-primary text-primary-foreground'
                   : 'border-border bg-background text-muted-foreground hover:text-foreground'
@@ -996,15 +1078,20 @@ function AddMembersDialog({
           ))}
         </div>
 
-        <div className='relative'>
-          <Search className='pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground' />
+        <search className='relative'>
+          <Search
+            className='pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground'
+            aria-hidden='true'
+          />
           <Input
+            type='search'
+            aria-label='搜索候选节点'
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder='搜索节点 ID / 名称 / 邮箱 / 套餐…'
             className='h-8 pl-8 text-xs'
           />
-        </div>
+        </search>
 
         {selectedWarnings.length > 0 ? (
           <Alert className='border-amber-500/60 bg-amber-500/10 text-amber-900 dark:text-amber-200'>

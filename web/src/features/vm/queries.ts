@@ -1,4 +1,4 @@
-import { queryOptions } from '@tanstack/react-query'
+import { keepPreviousData, queryOptions } from '@tanstack/react-query'
 import type {
   OfficialCcBootstrapPayload,
   TestModelsPayload,
@@ -229,7 +229,12 @@ export type GeminiHostStatus = {
 
 export function geminiCragSubscriptionQueryOptions(sync = false) {
   return queryOptions({
-    queryKey: ['panel', 'gemini-environments', 'crag-subscription'] as const,
+    queryKey: [
+      'panel',
+      'gemini-environments',
+      'crag-subscription',
+      ...(sync ? (['sync'] as const) : ([] as const)),
+    ] as const,
     queryFn: ({ signal }) =>
       api<GeminiHostStatus>(
         `/api/panel/gemini/crag-subscription${sync ? '?sync=1' : ''}`,
@@ -353,9 +358,10 @@ export function testModelsQueryOptions(vmId: string) {
 export function officialCcBootstrapQueryOptions(id: string, enabled = true) {
   return queryOptions({
     queryKey: ['panel', 'vm', id, 'official-cc'] as const,
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       api<OfficialCcBootstrapPayload>(
-        `/api/panel/vms/${encodeURIComponent(id)}/official-cc-bootstrap`
+        `/api/panel/vms/${encodeURIComponent(id)}/official-cc-bootstrap`,
+        { signal }
       ),
     enabled,
     refetchInterval: (query) =>
@@ -398,6 +404,7 @@ export function vmHealthQueryOptions(
           ? `/api/panel/gemini/environments/${encodeURIComponent(id)}/health?range=${range}`
           : `/api/panel/vms/${encodeURIComponent(id)}/health?range=${range}`
       ),
+    placeholderData: keepPreviousData,
     staleTime: 30_000,
   })
 }

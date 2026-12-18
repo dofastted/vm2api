@@ -362,6 +362,214 @@ fn restart_seed_restores_the_scheduler_gate_without_entering_the_passive_sample_
     );
 }
 
+fn engine_with_node_clock_and_quota(
+    account: &str,
+    clock: Arc<scheduler_core::ManualClock>,
+    fable_7d_gate: bool,
+) -> SchedulerEngine {
+    let engine = SchedulerEngine::with_clock(scheduler_core::EngineOptions::default(), clock);
+    let mut policy = scheduler_proto::AnthropicQuotaPolicy::default();
+    policy.quota.fable_7d_gate = fable_7d_gate;
+    engine.bootstrap(scheduler_proto::BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-4590"),
+        role: scheduler_proto::Role::Leader,
+        config_version: Some(1),
+        config_snapshot: scheduler_proto::ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![scheduler_proto::BackendNodeConfig {
+                node_key: CompactString::const_new("claude_vm:vm-a"),
+                node_type: scheduler_proto::NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm-a"),
+                provider: scheduler_proto::Provider::Anthropic,
+                protocol: None,
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: scheduler_proto::WeightTierMode::Manual,
+                weight_tier: 8,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: scheduler_proto::NodeCapacityConfig {
+                    max_concurrency: 2,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: Some(CompactString::from(account)),
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![scheduler_proto::PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                members: vec![scheduler_proto::PoolMemberConfig {
+                    node_key: CompactString::const_new("claude_vm:vm-a"),
+                    node_type: scheduler_proto::NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-a"),
+                    enabled: true,
+                    member_role: scheduler_proto::MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                queue_wait_ms: 0,
+                recovery_wait_ms: 0,
+                ..Default::default()
+            }],
+            anthropic_quota: Some(policy),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    engine.set_dataplane_owned_node_types(&[scheduler_proto::NodeType::ClaudeVm]);
+    engine
+}
+
+fn acquire_req(req_id: &str, model: &str, is_fable_model: bool) -> scheduler_proto::AcquireRequest {
+    serde_json::from_value(json!({
+        "request_id": req_id,
+        "origin_pool_id": "__virtual_claude__",
+        "api_key_scope": { "api_key_id": "ak_1", "allowed_pool_ids": ["__virtual_claude__"] },
+        "model": model,
+        "is_fable_model": is_fable_model,
+        "session_id": req_id,
+        "skip_session_gate": true
+    }))
+    .unwrap()
+}
+
+/// PR #4623 P1: restarting within the 30-minute no-reset reject hold must seed a bounded fallback
+/// expiry (not unbounded 100%) so the slot recovers and can acquire once the hold elapses; a
+/// restart AFTER the hold has already expired must not seed an active 100% gate at all.
+#[tokio::test]
+async fn restart_seed_preserves_bounded_fallback_expiry_and_skips_already_expired_no_reset_reject()
+{
+    let t0 = NOW;
+    let book = book_with_row();
+    let mut ev = event(t0);
+    ev.five_hour = Some(win(None, None, Some("rejected")));
+    ev.seven_day = Some(win(Some(0.20), Some(t0 + 6 * 24 * HOUR), Some("allowed")));
+    ev.seven_day_oi = None;
+    let saved = book.ingest_passive_headers(&ev, t0 as f64).unwrap();
+
+    // 1. Restart 10 minutes after the reset-less rejection (20 minutes remain in the 30m hold).
+    let restart_ms = (t0 + 10 * 60_000) as u64;
+    let clock = Arc::new(scheduler_core::ManualClock::new(restart_ms));
+    let engine = engine_with_node_clock_and_quota("acct", clock.clone(), false);
+    let seeded = seed_scheduler_from_accounts(&engine, [pg_round_trip(&saved)], restart_ms as f64);
+    assert_eq!(seeded, 1);
+
+    // During the remaining hold, 5h is 100% and acquire is blocked by anthropic_quota.
+    assert!(
+        engine
+            .acquire(acquire_req("r-during", "claude-sonnet-4-6", false))
+            .await
+            .is_err(),
+        "slot must remain gated while the 30m no-reset reject hold is still active"
+    );
+
+    // Advance clock 21 minutes past the 30m hold: slot must recover and acquire cleanly.
+    clock.advance_ms(21 * 60_000);
+    let lease = engine
+        .acquire(acquire_req("r-after", "claude-sonnet-4-6", false))
+        .await
+        .expect("seeded reset-less 5h rejection must expire and allow acquire after bounded hold");
+    assert_eq!(lease.selected_node.node_key.as_str(), "claude_vm:vm-a");
+    engine.release(scheduler_proto::ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: scheduler_proto::ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+
+    // 2. Restart 31 minutes after the rejection (hold already expired): must NOT seed active 100%.
+    let late_restart_ms = (t0 + 31 * 60_000) as u64;
+    let late_clock = Arc::new(scheduler_core::ManualClock::new(late_restart_ms));
+    let late_engine = engine_with_node_clock_and_quota("acct", late_clock, false);
+    seed_scheduler_from_accounts(
+        &late_engine,
+        [pg_round_trip(&saved)],
+        late_restart_ms as f64,
+    );
+    let late_lease = late_engine
+        .acquire(acquire_req("r-late", "claude-sonnet-4-6", false))
+        .await
+        .expect("already-expired reset-less 5h rejection must not seed an active 100% gate");
+    assert_eq!(late_lease.selected_node.node_key.as_str(), "claude_vm:vm-a");
+}
+
+/// PR #4623 P2: restart seed parity for reset-less rejected `7d_oi` Fable window under
+/// `fable_7d_gate = true`.
+#[tokio::test]
+async fn restart_seed_preserves_bounded_fallback_expiry_for_resetless_fable_7d_oi() {
+    let t0 = NOW;
+    let book = book_with_row();
+    let mut ev = event(t0);
+    ev.five_hour = Some(win(Some(0.10), Some(t0 + 2 * HOUR), Some("allowed")));
+    ev.seven_day = Some(win(Some(0.20), Some(t0 + 6 * 24 * HOUR), Some("allowed")));
+    ev.seven_day_oi = Some(win(None, None, Some("rejected")));
+    let saved = book.ingest_passive_headers(&ev, t0 as f64).unwrap();
+
+    // 1. Restart 10 minutes after the reset-less 7d_oi rejection: Fable is gated during remaining
+    //    20m hold, then acquires cleanly once the 30m hold elapses.
+    let restart_ms = (t0 + 10 * 60_000) as u64;
+    let clock = Arc::new(scheduler_core::ManualClock::new(restart_ms));
+    let engine = engine_with_node_clock_and_quota("acct", clock.clone(), true);
+    seed_scheduler_from_accounts(&engine, [pg_round_trip(&saved)], restart_ms as f64);
+
+    assert!(
+        engine
+            .acquire(acquire_req("fable-during", "claude-fable-5", true))
+            .await
+            .is_err(),
+        "fable_7d_gate must block Fable while reset-less 7d_oi hold is active"
+    );
+    // Non-Fable traffic remains dispatchable.
+    let sonnet = engine
+        .acquire(acquire_req("sonnet-during", "claude-sonnet-4-6", false))
+        .await
+        .expect("non-Fable model must stay dispatchable during 7d_oi hold");
+    engine.release(scheduler_proto::ReleaseRequest {
+        lease_id: sonnet.lease_id,
+        outcome: scheduler_proto::ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+
+    clock.advance_ms(21 * 60_000);
+    let fable_after = engine
+        .acquire(acquire_req("fable-after", "claude-fable-5", true))
+        .await
+        .expect("reset-less 7d_oi hold must expire and allow Fable acquire after bounded hold");
+    assert_eq!(
+        fable_after.selected_node.node_key.as_str(),
+        "claude_vm:vm-a"
+    );
+    engine.release(scheduler_proto::ReleaseRequest {
+        lease_id: fable_after.lease_id,
+        outcome: scheduler_proto::ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+
+    // 2. Restart 31 minutes after the rejection (hold already expired): Fable acquires immediately.
+    let late_restart_ms = (t0 + 31 * 60_000) as u64;
+    let late_clock = Arc::new(scheduler_core::ManualClock::new(late_restart_ms));
+    let late_engine = engine_with_node_clock_and_quota("acct", late_clock, true);
+    seed_scheduler_from_accounts(
+        &late_engine,
+        [pg_round_trip(&saved)],
+        late_restart_ms as f64,
+    );
+    let late_fable = late_engine
+        .acquire(acquire_req("fable-late", "claude-fable-5", true))
+        .await
+        .expect("already-expired reset-less 7d_oi rejection must not seed an active Fable gate");
+    assert_eq!(late_fable.selected_node.node_key.as_str(), "claude_vm:vm-a");
+}
+
 // ------------------------------------------------------------------------------ ③ ordering
 
 #[test]

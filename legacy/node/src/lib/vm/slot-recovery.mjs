@@ -333,8 +333,18 @@ function isHealthyCodexHealth(health, { requireStatus = true } = {}) {
   return health.status == null || Number(health.status) === 200
 }
 
-function isHealthyPerSlotCodexHealth(health, vmId) {
-  if (!isHealthyCodexHealth(health, { requireStatus: true })) return false
+function configuredCodexSocket(vm, exec) {
+  return (
+    vm?.kernel_socket ||
+    vm?.runtime?.codex_kernel_socket ||
+    exec?.vm?.kernel_socket ||
+    exec?.vm?.runtime?.codex_kernel_socket ||
+    null
+  )
+}
+
+function isHealthyPerSlotCodexHealth(health, vmId, { requireStatus = true } = {}) {
+  if (!isHealthyCodexHealth(health, { requireStatus })) return false
   if (isSharedCodexHealthResponse(health)) return false
   if (typeof health.vm_id === 'string' && health.vm_id.trim()) {
     if (health.vm_id.trim() !== String(vmId || '').trim()) return false
@@ -352,7 +362,7 @@ async function perSlotFallbackCheck(vm, exec, target, accountHealth, probes, lab
   if (owner && owner !== 'per-slot') return null
   if (!exec) return null
   const sharedSocketPath = target?.socketPath || null
-  const configuredSocket = vm?.runtime?.codex_kernel_socket || exec?.vm?.runtime?.codex_kernel_socket || null
+  const configuredSocket = configuredCodexSocket(vm, exec)
   if (configuredSocket && isSharedCodexSocketPath(configuredSocket, sharedSocketPath)) return null
   const perSlotExec = { ...exec, mode: 'per-slot', sharedSocketPath }
   const resolvedPerSlotSocket = codexKernelPaths(perSlotExec).socketPath
@@ -461,9 +471,49 @@ async function kernelCheck(vm, projectRoot, engine, hasCredential, probes, inter
     if (mode === 'shared' && target) {
       return sharedCodexKernelCheck(vm, exec, target, sharedInfo, probes, internal)
     }
-    const health = await probes.codexHealth(exec)
+    const owner = probes.codexOwner(vm.id)
+    if (mode === 'shared' && owner === 'shared') {
+      return check('kernel', label, 'error', 'codex_kernel_down', 'Codex 共享内核未运行', {
+        mode: 'shared',
+        error_code: 'codex_shared_socket_missing',
+        status: null,
+      })
+    }
+    const expectedSharedSocket =
+      sharedInfo?.socketPath || (projectRoot ? path.join(projectRoot, 'vms', 'run', 'codex-shared-kernel.sock') : null)
+    const configuredSocket = configuredCodexSocket(vm, exec)
+    const perSlotExec = exec ? { ...exec, mode: 'per-slot', sharedSocketPath: expectedSharedSocket } : exec
+    const resolvedPerSlotSocket = perSlotExec ? codexKernelPaths(perSlotExec).socketPath : null
+    if (
+      (configuredSocket && isSharedCodexSocketPath(configuredSocket, expectedSharedSocket)) ||
+      (resolvedPerSlotSocket && isSharedCodexSocketPath(resolvedPerSlotSocket, expectedSharedSocket))
+    ) {
+      return check(
+        'kernel',
+        label,
+        'error',
+        'codex_kernel_down',
+        'Codex 内核探测失败（codex_kernel_shared_socket_alias）',
+        {
+          error_code: 'codex_kernel_shared_socket_alias',
+          status: null,
+        },
+      )
+    }
+    const health = await probes.codexHealth(perSlotExec)
     const pub = toPublicKernelHealth(health, 'codex')
-    if (isHealthyCodexHealth(health, { requireStatus: false })) return check('kernel', label, 'ok', null, 'Codex 内核在线')
+    if (isHealthyPerSlotCodexHealth(health, vm.id, { requireStatus: false })) {
+      return check('kernel', label, 'ok', null, 'Codex 内核在线')
+    }
+    if (isHealthyCodexHealth(health, { requireStatus: false })) {
+      const mismatchCode = isSharedCodexHealthResponse(health)
+        ? 'codex_kernel_shared_mismatch'
+        : 'codex_kernel_vm_mismatch'
+      return check('kernel', label, 'error', 'codex_kernel_down', `Codex 内核身份校验失败（${mismatchCode}）`, {
+        error_code: mismatchCode,
+        status: Number(health?.status) || null,
+      })
+    }
     // Idle needs evidence: nothing listens on the socket and this Node holds no live child.
     // Codex kernels start per request, and a Node restart leaves none behind.
     const nothingListening = Number(health?.status) === 0 && CODEX_NOT_LISTENING.has(health?.code)

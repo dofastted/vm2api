@@ -8,6 +8,8 @@ export type SlidingTabItem<T extends string> = {
   description?: string
   icon?: ReactNode
   badge?: ReactNode
+  tabId?: string
+  controlsId?: string
 }
 
 type Rect = { x: number; y: number; w: number; h: number }
@@ -22,6 +24,7 @@ export function SlidingTabs<T extends string>({
   value,
   onChange,
   ariaLabel,
+  idPrefix,
   variant = 'segmented',
   className,
 }: {
@@ -29,6 +32,7 @@ export function SlidingTabs<T extends string>({
   value: T
   onChange: (value: T) => void
   ariaLabel: string
+  idPrefix?: string
   variant?: 'segmented' | 'cards'
   className?: string
 }) {
@@ -132,9 +136,17 @@ export function SlidingTabs<T extends string>({
               ref={(el) => {
                 itemRefs.current[item.value] = el
               }}
+              id={
+                item.tabId ??
+                (idPrefix ? `${idPrefix}-tab-${item.value}` : undefined)
+              }
               type='button'
               role='tab'
               aria-selected={selected}
+              aria-controls={
+                item.controlsId ??
+                (idPrefix ? `${idPrefix}-panel-${item.value}` : undefined)
+              }
               tabIndex={selected ? 0 : -1}
               onClick={() => onChange(item.value)}
               onKeyDown={(e) => handleKeyDown(e, index)}
@@ -189,9 +201,17 @@ export function SlidingTabs<T extends string>({
             ref={(el) => {
               itemRefs.current[item.value] = el
             }}
+            id={
+              item.tabId ??
+              (idPrefix ? `${idPrefix}-tab-${item.value}` : undefined)
+            }
             type='button'
             role='tab'
             aria-selected={selected}
+            aria-controls={
+              item.controlsId ??
+              (idPrefix ? `${idPrefix}-panel-${item.value}` : undefined)
+            }
             tabIndex={selected ? 0 : -1}
             onClick={() => onChange(item.value)}
             onKeyDown={(e) => handleKeyDown(e, index)}

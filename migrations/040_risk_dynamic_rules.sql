@@ -1,4 +1,4 @@
--- 039_risk_dynamic_rules.sql
+-- 040_risk_dynamic_rules.sql
 -- Additive-only PG18 migration for four-stage refusal auto-backfill dynamic rules
 -- and multi-granularity chunk signatures on refusal_guards.
 

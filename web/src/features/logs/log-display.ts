@@ -595,6 +595,7 @@ function parseGeminiModelForAudit(
     work = work.slice(0, suffix.index)
   }
   work = work.replace(/-thinking$/i, '')
+  if (work === 'gemini-4-helium') work = 'gemini-helium'
   return { base: work, effort }
 }
 

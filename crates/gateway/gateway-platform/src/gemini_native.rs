@@ -1332,10 +1332,32 @@ pub(crate) fn is_non_thinking_gemini_model(model: &str) -> bool {
         || (lower_model.starts_with("gemini-2.0") && !lower_model.contains("thinking"))
 }
 
+/// Canonicalizes `gemini-4-helium` (alias) and case-insensitive `gemini-Helium` / `gemini-4-Helium`
+/// variants (preserving any lowercase suffix such as `-high` / `-xhigh`) to canonical `gemini-helium*`.
+pub fn canonicalize_gemini_helium_model(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "gemini-4-helium" {
+        Some("gemini-helium".to_owned())
+    } else if let Some(rest) = lower.strip_prefix("gemini-4-helium-") {
+        (!rest.is_empty()).then(|| format!("gemini-helium-{rest}"))
+    } else if lower == "gemini-helium" || lower.starts_with("gemini-helium-") {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_gemini_helium_model(lower_model: &str) -> bool {
+    lower_model == "gemini-helium"
+        || lower_model.starts_with("gemini-helium-")
+        || lower_model == "gemini-4-helium"
+        || lower_model.starts_with("gemini-4-helium-")
+}
+
 pub(crate) fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<String>) {
     let mut s = raw.trim();
-    if let Some(stripped) = s.strip_prefix("models/") {
-        s = stripped.trim();
+    if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
+        s = s[7..].trim();
     }
     if let Some(stripped) = s.strip_suffix("[1m]").or_else(|| s.strip_suffix("[1M]")) {
         s = stripped.trim();
@@ -1377,7 +1399,8 @@ pub(crate) fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<St
             s = rest.trim();
         }
     }
-    (s.to_owned(), implied_effort)
+    let normalized = canonicalize_gemini_helium_model(s).unwrap_or_else(|| s.to_owned());
+    (normalized, implied_effort)
 }
 
 pub fn gemini_wire_func_name(raw: &str) -> String {
@@ -2566,12 +2589,13 @@ fn build_gemini_generation_config(
 
     if !(is_non_thinking_model || (is_crag && is_compact)) {
         let is_google_gemini = lower_model.starts_with("gemini-");
+        let is_helium = is_gemini_helium_model(&lower_model);
         let is_gen3_or_newer =
-            lower_model.starts_with("gemini-3") || lower_model.starts_with("gemini-4");
+            lower_model.starts_with("gemini-3") || lower_model.starts_with("gemini-4") || is_helium;
         let is_partner_crag = is_crag && !is_google_gemini;
         let use_thinking_level = is_gen3_or_newer || is_partner_crag;
-        let supports_xhigh = lower_model.starts_with("gemini-4") || is_partner_crag;
-        let is_flash = lower_model.contains("flash");
+        let supports_xhigh = lower_model.starts_with("gemini-4") || is_helium || is_partner_crag;
+        let supports_minimal = lower_model.contains("flash") || is_helium;
         let effort_hint = params
             .effort
             .as_deref()
@@ -2585,7 +2609,7 @@ fn build_gemini_generation_config(
             use_thinking_level,
             is_partner_crag,
             supports_xhigh,
-            is_flash,
+            supports_minimal,
         ) {
             cfg.insert("thinkingConfig".to_owned(), thinking_cfg);
         }

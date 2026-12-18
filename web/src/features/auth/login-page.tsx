@@ -195,6 +195,7 @@ export function LoginPage() {
                   className='text-foreground underline underline-offset-4'
                 >
                   安装文档
+                  <span className='sr-only'>（新窗口打开）</span>
                 </a>
                 ，或回到
                 <Link
@@ -232,7 +233,13 @@ export function LoginPage() {
                       id='login-totp'
                       className='h-10 rounded-lg font-mono tracking-widest'
                       allowAutofill
+                      required
                       autoComplete='one-time-code'
+                      autoCorrect='off'
+                      autoCapitalize='none'
+                      spellCheck={false}
+                      aria-invalid={error ? true : undefined}
+                      aria-describedby={error ? 'login-totp-error' : undefined}
                       placeholder='XXXXX-XXXXX'
                       autoFocus
                       value={code}
@@ -248,6 +255,10 @@ export function LoginPage() {
                       id='login-totp'
                       maxLength={6}
                       allowAutofill
+                      autoComplete='one-time-code'
+                      inputMode='numeric'
+                      aria-invalid={error ? true : undefined}
+                      aria-describedby={error ? 'login-totp-error' : undefined}
                       autoFocus
                       value={code}
                       onChange={setCode}
@@ -266,14 +277,19 @@ export function LoginPage() {
                 )}
               </div>
               {error ? (
-                <p className='text-sm text-destructive' role='alert'>
+                <p
+                  id='login-totp-error'
+                  className='text-sm text-destructive'
+                  role='alert'
+                >
                   {error}
                 </p>
               ) : null}
               <Button
                 className='mt-2 h-10 w-full rounded-lg font-medium'
                 type='submit'
-                disabled={pending || (!recoveryMode && code.length < 6)}
+                loading={pending}
+                disabled={!recoveryMode && code.length < 6}
               >
                 <ShieldCheck aria-hidden className='size-4' />
                 {pending ? '验证中…' : '验证并登录'}
@@ -307,7 +323,13 @@ export function LoginPage() {
                   id='login-username'
                   className='h-10 rounded-lg'
                   allowAutofill
+                  required
                   autoComplete='username'
+                  autoCorrect='off'
+                  autoCapitalize='none'
+                  spellCheck={false}
+                  aria-invalid={error ? true : undefined}
+                  aria-describedby={error ? 'login-form-error' : undefined}
                   placeholder='输入面板用户名'
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
@@ -321,7 +343,10 @@ export function LoginPage() {
                     type={showPassword ? 'text' : 'password'}
                     className='h-10 rounded-lg pe-10'
                     allowAutofill
+                    required
                     autoComplete='current-password'
+                    aria-invalid={error ? true : undefined}
+                    aria-describedby={error ? 'login-form-error' : undefined}
                     placeholder='输入密码'
                     autoFocus
                     value={password}
@@ -330,14 +355,23 @@ export function LoginPage() {
                   <button
                     type='button'
                     aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                    aria-pressed={showPassword}
+                    title={showPassword ? '隐藏密码' : '显示密码'}
                     onClick={() => setShowPassword((v) => !v)}
-                    className='absolute inset-y-0 end-0 flex w-10 items-center justify-center rounded-e-lg text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+                    className='group absolute inset-y-0 end-0 flex w-10 items-center justify-center rounded-e-lg text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:pointer-events-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:content-[""]'
                   >
                     {showPassword ? (
                       <EyeOff aria-hidden className='size-4' />
                     ) : (
                       <Eye aria-hidden className='size-4' />
                     )}
+                    <span
+                      role='tooltip'
+                      aria-hidden='true'
+                      className='pointer-events-none absolute -top-8 left-1/2 -translate-x-1/2 rounded-md border bg-popover px-2 py-0.5 text-[11px] whitespace-nowrap text-popover-foreground opacity-0 shadow-sm transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100'
+                    >
+                      {showPassword ? '隐藏密码' : '显示密码'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -348,20 +382,29 @@ export function LoginPage() {
                     id='login-api-base'
                     placeholder='http://127.0.0.1:8787'
                     className='h-10 rounded-lg'
+                    autoCorrect='off'
+                    autoCapitalize='none'
+                    spellCheck={false}
+                    aria-invalid={error ? true : undefined}
+                    aria-describedby={error ? 'login-form-error' : undefined}
                     value={base}
                     onChange={(e) => setBase(e.target.value)}
                   />
                 </div>
               )}
               {error ? (
-                <p className='text-sm text-destructive' role='alert'>
+                <p
+                  id='login-form-error'
+                  className='text-sm text-destructive'
+                  role='alert'
+                >
                   {error}
                 </p>
               ) : null}
               <Button
                 className='mt-2 h-10 w-full rounded-lg font-medium'
                 type='submit'
-                disabled={pending}
+                loading={pending}
               >
                 <LogIn aria-hidden className='size-4' />
                 {pending ? '登录中…' : '登录'}

@@ -4,14 +4,23 @@ import type {
   RefusalGuardConfig,
   SessionBlockCopyPresetId,
 } from '@/types/panel-routing'
-import { Check, Copy } from 'lucide-react'
+import { Check } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { Switch } from '@/components/ui/switch'
 import { StatusMark } from '@/components/status-mark'
 import { SaveBar } from '@/features/settings/save-bar'
-import { Group, Panel, ToggleItem, ToggleList } from './blocks'
+import {
+  CopyIconButton,
+  Group,
+  handleRovingRadioKeyDown,
+  LoadError,
+  LoadingPulse,
+  Panel,
+  ToggleItem,
+  ToggleList,
+} from './blocks'
 import { refusalGuardsQueryOptions } from './queries'
 import {
   formatDurationMinutes,
@@ -101,34 +110,12 @@ function formatScenarioLabel(
 }
 
 function CopyTextButton({ text, label }: { text: string; label: string }) {
-  const [copied, setCopied] = useState(false)
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(text)
-      setCopied(true)
-      toast.success(`已复制「${label}」文案`)
-      window.setTimeout(() => setCopied(false), 1500)
-    } catch {
-      toast.error('复制失败')
-    }
-  }
   return (
-    <button
-      type='button'
-      aria-label={`复制${label}文案`}
-      title={`复制${label}文案`}
-      onClick={handleCopy}
-      className='inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
-    >
-      {copied ? (
-        <Check
-          className='size-3.5 text-[var(--status-ok)]'
-          aria-hidden='true'
-        />
-      ) : (
-        <Copy className='size-3' aria-hidden='true' />
-      )}
-    </button>
+    <CopyIconButton
+      value={text}
+      label={`${label}文案`}
+      toastText={`已复制「${label}」文案`}
+    />
   )
 }
 
@@ -201,14 +188,9 @@ export function SessionBlockCopySettings({
       action={<StatusMark tone={tone} />}
     >
       {q.error ? (
-        <p className='p-4 text-sm text-destructive' role='alert'>
-          {(q.error as Error).message}
-        </p>
+        <LoadError error={q.error} />
       ) : !draft ? (
-        <div
-          className='h-48 animate-pulse bg-muted/40 motion-reduce:animate-none'
-          aria-busy='true'
-        />
+        <LoadingPulse className='h-48' />
       ) : (
         <div className='space-y-8 p-4'>
           <Group
@@ -264,7 +246,7 @@ export function SessionBlockCopySettings({
                 aria-label='商用 400 文案组选择'
                 className='grid gap-3 sm:grid-cols-2 xl:grid-cols-3'
               >
-                {presets.map((preset) => {
+                {presets.map((preset, index) => {
                   const active = preset.id === draft.preset
                   return (
                     <button
@@ -272,8 +254,17 @@ export function SessionBlockCopySettings({
                       type='button'
                       role='radio'
                       aria-checked={active}
+                      tabIndex={active ? 0 : -1}
                       disabled={save.isPending}
                       onClick={() => setDraft({ ...draft, preset: preset.id })}
+                      onKeyDown={(e) =>
+                        handleRovingRadioKeyDown(
+                          e,
+                          presets.length,
+                          index,
+                          (n) => setDraft({ ...draft, preset: presets[n].id })
+                        )
+                      }
                       className={cn(
                         'flex min-w-0 cursor-pointer flex-col gap-1.5 rounded-xl border px-3.5 py-3 text-left transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60',
                         active

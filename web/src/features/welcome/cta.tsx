@@ -19,7 +19,7 @@ export function WelcomeCta({ signedIn }: { signedIn: boolean }) {
         }}
       />
       <Reveal animation='scale-in' className='mx-auto max-w-2xl text-center'>
-        <h2 className='text-2xl leading-tight font-bold tracking-tight md:text-4xl'>
+        <h2 className='text-2xl leading-tight font-bold tracking-tight text-balance md:text-4xl'>
           {signedIn ? '配置完成后' : '准备好了吗'}
           <br />
           <span className='bg-gradient-to-r from-blue-400 via-violet-400 to-purple-500 bg-clip-text text-transparent'>
@@ -62,6 +62,7 @@ export function WelcomeCta({ signedIn }: { signedIn: boolean }) {
               rel='noreferrer'
             >
               安装文档
+              <span className='sr-only'>（新窗口打开）</span>
             </a>
           </Button>
         </div>
@@ -84,6 +85,7 @@ export function WelcomeFooter() {
             className='underline-offset-4 hover:text-foreground hover:underline'
           >
             GitHub
+            <span className='sr-only'>（新窗口打开）</span>
           </a>
         </span>
       </div>

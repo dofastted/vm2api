@@ -1,6 +1,7 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { JevInterceptConfig, PolicyRule } from '@/types/panel-routing'
+import { Plus } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -18,7 +19,18 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
 import { SaveBar } from '@/features/settings/save-bar'
-import { Group, ToggleItem, ToggleList } from './blocks'
+import {
+  ActionConfirm,
+  Group,
+  linesOf,
+  LoadError,
+  LoadingPulse,
+  type PendingRiskAction,
+  ResetButton,
+  ToggleItem,
+  ToggleList,
+  TrashButton,
+} from './blocks'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 import { formatDurationMinutes } from './upstream-400'
 
@@ -28,13 +40,6 @@ const RULE_LABELS: Record<string, string> = {
   crack: '破解',
   jailbreak: '破限',
   custom: '自定义',
-}
-
-function linesOf(text: string) {
-  return text
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean)
 }
 
 function ruleKey(rules: PolicyRule[] = []) {
@@ -107,6 +112,9 @@ export function HardRegexSettings({
   const guards = useQuery(refusalGuardsQueryOptions())
   const [draft, setDraft] = useServerDraft(q.data, draftOf, draftDiffers)
   const listRef = useRef<HTMLUListElement>(null)
+  const [pendingAction, setPendingAction] = useState<PendingRiskAction | null>(
+    null
+  )
 
   const focusIndex =
     draft && focusRule ? ruleIndexOf(draft.rules, focusRule) : -1
@@ -152,14 +160,8 @@ export function HardRegexSettings({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  if (q.error) {
-    return (
-      <p className='p-4 text-sm text-destructive' role='alert'>
-        {(q.error as Error).message}
-      </p>
-    )
-  }
-  if (!draft) return <div className='h-40 animate-pulse bg-muted/40' />
+  if (q.error) return <LoadError error={q.error} />
+  if (!draft) return <LoadingPulse />
 
   const setRule = (index: number, next: Partial<PolicyRule>) =>
     setDraft({
@@ -177,56 +179,47 @@ export function HardRegexSettings({
     <div className='space-y-8 p-4'>
       <Group title='何时拦截'>
         <ToggleList>
-          <ToggleItem
-            label='硬正则'
-            desc={`命中后直接拒绝、不再转发上游。普通规则仅拒绝本次请求（400），色情规则强制封禁，思考泄露仅封会话 ${sessionBlockLabel}。`}
-          >
-            <Switch
-              checked={draft.hard_regex_enabled}
-              onCheckedChange={(v) =>
-                setDraft({ ...draft, hard_regex_enabled: v })
-              }
-            />
-          </ToggleItem>
-          <ToggleItem
-            label='OpenAI 平台'
-            desc='默认仅 Anthropic Claude 进关卡；没设账号范围时，GPT 与 Google Gemini 默认不过关卡。设了范围后，只有命中的平台和套餐进关卡'
-          >
-            <Switch
-              checked={draft.openai_platform_enabled}
-              onCheckedChange={(v) =>
-                setDraft({ ...draft, openai_platform_enabled: v })
-              }
-            />
-          </ToggleItem>
-          <ToggleItem
-            label='Google 平台'
-            desc='没设账号范围时，Google / Gemini 默认不过拦截关卡；开启后或账号范围命中 google:* 时才进入硬正则、蒸馏与 JEV 关卡'
-          >
-            <Switch
-              checked={draft.google_platform_enabled}
-              onCheckedChange={(v) =>
-                setDraft({ ...draft, google_platform_enabled: v })
-              }
-            />
-          </ToggleItem>
-          <ToggleItem label='展开 base64' desc='长文本还原后再扫'>
-            <Switch
-              checked={draft.expand_base64}
-              onCheckedChange={(v) => setDraft({ ...draft, expand_base64: v })}
-            />
-          </ToggleItem>
-          <ToggleItem
-            label='去掉 reminder'
-            desc='提醒块不参与判断，决策模型同样适用'
-          >
-            <Switch
-              checked={draft.strip_reminders}
-              onCheckedChange={(v) =>
-                setDraft({ ...draft, strip_reminders: v })
-              }
-            />
-          </ToggleItem>
+          {(
+            [
+              [
+                '硬正则',
+                `命中后直接拒绝、不再转发上游。普通规则仅拒绝本次请求（400），色情规则强制封禁，思考泄露仅封会话 ${sessionBlockLabel}。`,
+                draft.hard_regex_enabled,
+                'hard_regex_enabled',
+              ],
+              [
+                'OpenAI 平台',
+                '默认仅 Anthropic Claude 进关卡；没设账号范围时，GPT 与 Google Gemini 默认不过关卡。设了范围后，只有命中的平台和套餐进关卡',
+                draft.openai_platform_enabled,
+                'openai_platform_enabled',
+              ],
+              [
+                'Google 平台',
+                '没设账号范围时，Google / Gemini 默认不过拦截关卡；开启后或账号范围命中 google:* 时才进入硬正则、蒸馏与 JEV 关卡',
+                draft.google_platform_enabled,
+                'google_platform_enabled',
+              ],
+              [
+                '展开 base64',
+                '长文本还原后再扫',
+                draft.expand_base64,
+                'expand_base64',
+              ],
+              [
+                '去掉 reminder',
+                '提醒块不参与判断，决策模型同样适用',
+                draft.strip_reminders,
+                'strip_reminders',
+              ],
+            ] as const
+          ).map(([label, desc, checked, key]) => (
+            <ToggleItem key={key} label={label} desc={desc}>
+              <Switch
+                checked={checked}
+                onCheckedChange={(v) => setDraft({ ...draft, [key]: v })}
+              />
+            </ToggleItem>
+          ))}
           <ToggleItem
             label='distill 类别'
             desc='跟随「蒸馏」关的总开关，OpenAI 平台模型不扫'
@@ -301,19 +294,21 @@ export function HardRegexSettings({
                 })
               }
             >
-              加一条
+              <Plus aria-hidden='true' />
+              添加规则
             </Button>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              className='cursor-pointer'
+            <ResetButton
+              label='恢复内置规则'
               onClick={() =>
-                setDraft({ ...draft, rules: q.data?.builtin_rules || [] })
+                setPendingAction({
+                  title: '恢复内置硬正则规则？',
+                  desc: '将用出厂内置规则覆盖草稿（保存后生效）。',
+                  confirmText: '恢复内置规则',
+                  run: () =>
+                    setDraft({ ...draft, rules: q.data?.builtin_rules || [] }),
+                })
               }
-            >
-              恢复内置
-            </Button>
+            />
           </div>
         }
       >
@@ -326,7 +321,7 @@ export function HardRegexSettings({
               key={index}
               data-rule={index}
               className={cn(
-                'flex items-center gap-2 px-3 py-2 transition-colors duration-500',
+                'flex flex-wrap items-center gap-2 px-3 py-2 transition-colors duration-500 sm:flex-nowrap',
                 index === focusIndex && 'bg-[var(--status-caution-bg)]',
                 rule.enabled === false && 'text-muted-foreground'
               )}
@@ -334,10 +329,10 @@ export function HardRegexSettings({
               <Switch
                 checked={rule.enabled !== false}
                 onCheckedChange={(enabled) => setRule(index, { enabled })}
-                aria-label='启用这条规则'
+                aria-label={`启用第 ${index + 1} 条规则`}
               />
               <select
-                aria-label='类别'
+                aria-label={`第 ${index + 1} 条规则类别`}
                 className='h-8 shrink-0 rounded-md border bg-background px-2 text-xs'
                 value={rule.category || 'custom'}
                 onChange={(e) => setRule(index, { category: e.target.value })}
@@ -349,25 +344,31 @@ export function HardRegexSettings({
                 ))}
               </select>
               <Input
-                aria-label='正则'
-                className='h-8 font-mono text-xs'
+                aria-label={`第 ${index + 1} 条规则正则`}
+                className='h-8 min-w-40 flex-1 font-mono text-xs'
                 value={rule.source}
                 onChange={(e) => setRule(index, { source: e.target.value })}
               />
-              <Button
-                type='button'
-                size='sm'
-                variant='ghost'
-                className='shrink-0 cursor-pointer'
+              <TrashButton
+                className='shrink-0'
+                aria-label={`删除第 ${index + 1} 条规则`}
                 onClick={() =>
-                  setDraft({
-                    ...draft,
-                    rules: draft.rules.filter((_, i) => i !== index),
+                  setPendingAction({
+                    title: `删除第 ${index + 1} 条硬正则规则？`,
+                    desc: rule.source
+                      ? `删除规则「${rule.source}」（保存后生效）。`
+                      : '将从草稿删除该规则（保存后生效）。',
+                    confirmText: '删除规则',
+                    run: () =>
+                      setDraft({
+                        ...draft,
+                        rules: draft.rules.filter((_, i) => i !== index),
+                      }),
                   })
                 }
               >
-                删除
-              </Button>
+                删除规则
+              </TrashButton>
             </li>
           ))}
           {draft.rules.length ? null : (
@@ -396,6 +397,10 @@ export function HardRegexSettings({
           onDiscard={() => q.data && setDraft(draftOf(q.data))}
         />
       ) : null}
+      <ActionConfirm
+        action={pendingAction}
+        onClose={() => setPendingAction(null)}
+      />
     </div>
   )
 }

@@ -49,7 +49,10 @@ export function RiskFeed({
     return (
       <div className='space-y-2 p-4' aria-busy='true'>
         {Array.from({ length: 5 }).map((_, i) => (
-          <div key={i} className='h-11 animate-pulse rounded-lg bg-muted/60' />
+          <div
+            key={i}
+            className='h-11 animate-pulse rounded-lg bg-muted/60 motion-reduce:animate-none'
+          />
         ))}
       </div>
     )

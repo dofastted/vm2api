@@ -188,6 +188,9 @@ impl Store {
     pub fn panel_sessions(&self) -> repos::panel_sessions::PanelSessionsRepo {
         repos::panel_sessions::PanelSessionsRepo::new(self.clone())
     }
+    pub fn plugins(&self) -> repos::plugins::PluginsRepo {
+        repos::plugins::PluginsRepo::new(self.clone())
+    }
     pub fn refusal_device_blocks(&self) -> repos::refusal_device_blocks::RefusalDeviceBlocksRepo {
         repos::refusal_device_blocks::RefusalDeviceBlocksRepo::new(self.clone())
     }

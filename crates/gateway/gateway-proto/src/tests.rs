@@ -653,6 +653,175 @@ async fn sse_utf8_multibyte_split_byte_by_byte_across_chunks() {
     assert!(!output_str.contains('\u{FFFD}'));
 }
 
+/// P1-4 regression: `SseStreamProcessor` restores fragmented `input_json_delta` and text slot
+/// paths across arbitrary chunk splits while preserving native Anthropic fields (`tool_use.caller`,
+/// `container`, `context_management`, `stop_details`).
+#[tokio::test]
+async fn sse_text_path_restoration_preserves_native_anthropic_fields_and_chunked_tool_json() {
+    let mut id_map = gateway_ir::AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\bob\win-repo", "/home/kvmdev/work/win-repo");
+    id_map.record_reverse_path_alias(
+        "/home/kvmdev/.claude/projects/-home-kvmdev-work/memory",
+        r"C:\Users\bob\.claude\projects\C--Users-bob-win-repo\memory",
+    );
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut proc = SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+        .with_text_path_id_map(Some(std::sync::Arc::new(id_map)));
+
+    let payload = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_p14\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"container\":{\"id\":\"cntr_p14\"},\"stop_details\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Mem /home/kvmdev/.claude/projects/-home-kvmdev-\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"work/memory/MEMORY.md\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01p14\",\"name\":\"Write\",\"input\":{},\"caller\":{\"type\":\"direct\"}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/home/kvmdev/work/win\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"-repo/src/a\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\".rs\\\"}\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null,\"stop_details\":{\"type\":\"end_turn\",\"category\":\"normal\"}},\"context_management\":{\"applied_edits\":[{\"type\":\"clear_tool_uses_20250919\"}]},\"usage\":{\"output_tokens\":15}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    proc.push_chunk(payload.as_bytes()).await.unwrap();
+    let outcome = proc.finish().await.unwrap();
+    assert!(outcome.terminal_verified);
+
+    let mut raw = Vec::new();
+    while let Some(b) = rx.recv().await {
+        raw.extend_from_slice(&b);
+    }
+    let out = String::from_utf8(raw).unwrap();
+    assert!(out.contains("\"cntr_p14\""), "dropped container: {out}");
+    assert!(
+        out.contains("\"caller\":{\"type\":\"direct\"}"),
+        "dropped tool_use.caller: {out}"
+    );
+    assert!(
+        out.contains("\"context_management\""),
+        "dropped context_management: {out}"
+    );
+    assert!(
+        out.contains("\"stop_details\":{\"category\":\"normal\",\"type\":\"end_turn\"}")
+            || out.contains("\"stop_details\":{\"type\":\"end_turn\",\"category\":\"normal\"}"),
+        "dropped stop_details: {out}"
+    );
+    assert!(!out.contains("/home/kvmdev/"), "slot path leaked: {out}");
+
+    let mut text = String::new();
+    let mut tool_json = String::new();
+    for line in out.lines() {
+        if let Some(data) = line.strip_prefix("data: ") {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                match v["delta"]["type"].as_str() {
+                    Some("text_delta") => text.push_str(v["delta"]["text"].as_str().unwrap_or("")),
+                    Some("input_json_delta") => {
+                        tool_json.push_str(v["delta"]["partial_json"].as_str().unwrap_or(""))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(
+        text,
+        r"Mem C:\Users\bob\.claude\projects\C--Users-bob-win-repo\memory\MEMORY.md"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&tool_json).expect("restored tool JSON must parse");
+    assert_eq!(parsed["file_path"], r"C:\Users\bob\win-repo\src\a.rs");
+}
+
+/// P2-1 regression: `SseStreamProcessor` must flush any held path-restoration buffer on a
+/// `thinking` block BEFORE emitting `signature_delta`, so a `thinking_delta` is never reordered
+/// after `signature_delta`.
+#[tokio::test]
+async fn sse_path_restorer_flushes_thinking_delta_before_signature_delta() {
+    let mut id_map = gateway_ir::AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\bob\win-repo", "/home/kvmdev/work/win-repo");
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut proc = SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+        .with_text_path_id_map(Some(std::sync::Arc::new(id_map)));
+
+    // Last `thinking_delta` ends with an unterminated cross-OS virtual path (held in buffer)
+    // right before `signature_delta`.
+    let payload = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sig_ord\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Inspecting /home/kvmdev/work/win-repo/src/lib.rs\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc123\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":8}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    proc.push_chunk(payload.as_bytes()).await.unwrap();
+    let outcome = proc.finish().await.unwrap();
+    assert!(outcome.terminal_verified);
+
+    let mut raw = Vec::new();
+    while let Some(b) = rx.recv().await {
+        raw.extend_from_slice(&b);
+    }
+    let out = String::from_utf8(raw).unwrap();
+
+    let mut delta_types = Vec::new();
+    let mut thinking = String::new();
+    let mut sig = String::new();
+    for line in out.lines() {
+        if let Some(data) = line.strip_prefix("data: ") {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                if v["type"] == "content_block_delta" {
+                    let dtype = v["delta"]["type"].as_str().unwrap_or("").to_owned();
+                    match dtype.as_str() {
+                        "thinking_delta" => {
+                            thinking.push_str(v["delta"]["thinking"].as_str().unwrap_or(""));
+                        }
+                        "signature_delta" => {
+                            sig.push_str(v["delta"]["signature"].as_str().unwrap_or(""));
+                        }
+                        _ => {}
+                    }
+                    delta_types.push(dtype);
+                }
+            }
+        }
+    }
+    assert_eq!(thinking, r"Inspecting C:\Users\bob\win-repo\src\lib.rs");
+    assert_eq!(sig, "sig_abc123");
+    let first_sig = delta_types
+        .iter()
+        .position(|d| d == "signature_delta")
+        .expect("signature_delta must be emitted");
+    assert!(
+        !delta_types[first_sig..]
+            .iter()
+            .any(|d| d == "thinking_delta"),
+        "thinking_delta emitted after signature_delta: {delta_types:?}"
+    );
+}
+
 // --- native_handoff_v1 / provider_result_v2 internal frame stripping & authoritative usage ---
 
 #[tokio::test]

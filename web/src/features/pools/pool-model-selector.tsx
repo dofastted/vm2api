@@ -1,14 +1,18 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { ProviderScope } from '@/types/panel-pools'
-import { ChevronDown, ChevronRight, Cpu, Plus, X } from 'lucide-react'
+import { ChevronRight, Cpu, Plus, X } from 'lucide-react'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { modelPolicyQueryOptions } from '@/features/models/queries'
 import {
   classifyAnthropicModelTier,
@@ -169,67 +173,83 @@ export function PoolModelSelector({
   }
 
   return (
-    <div
+    <fieldset
       className={cn('space-y-2.5 rounded-lg border bg-card/50 p-3', className)}
     >
-      <div className='flex flex-wrap items-center justify-between gap-2'>
-        <div className='flex items-center gap-1.5'>
-          <Cpu className='size-3.5 text-muted-foreground' />
-          <Label className='text-xs font-medium'>
-            可用模型范围（一键分层）
-          </Label>
+      <legend className='flex items-center gap-1.5 text-xs font-medium'>
+        <Cpu className='size-3.5 text-muted-foreground' aria-hidden='true' />
+        可用模型范围（一键分层）
+      </legend>
+
+      <div className='flex flex-wrap items-center justify-between gap-1.5'>
+        <div className='flex flex-wrap gap-1.5'>
+          <Button
+            type='button'
+            size='sm'
+            disabled={disabled}
+            aria-pressed={preset === 'all'}
+            variant='outline'
+            className={cn(
+              'h-7 text-xs',
+              preset === 'all' &&
+                'border-primary bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary'
+            )}
+            onClick={() => onChange([])}
+          >
+            全部模型（不限）
+          </Button>
+          {showAnthropicTiers ? (
+            <>
+              <Button
+                type='button'
+                size='sm'
+                disabled={disabled}
+                aria-pressed={preset === 'anthropic_new'}
+                variant='outline'
+                className={cn(
+                  'h-7 text-xs',
+                  preset === 'anthropic_new' &&
+                    'border-primary bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary'
+                )}
+                onClick={() => onChange([POOL_MODEL_TOKEN_ANTHROPIC_NEW])}
+              >
+                Anthropic 新模型 (5-5 及以上)
+              </Button>
+              <Button
+                type='button'
+                size='sm'
+                disabled={disabled}
+                aria-pressed={preset === 'anthropic_legacy'}
+                variant='outline'
+                className={cn(
+                  'h-7 text-xs',
+                  preset === 'anthropic_legacy' &&
+                    'border-primary bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary'
+                )}
+                onClick={() => onChange([POOL_MODEL_TOKEN_ANTHROPIC_LEGACY])}
+              >
+                Anthropic 旧模型 (5-5 以前)
+              </Button>
+            </>
+          ) : null}
         </div>
         <Button
           type='button'
           variant='ghost'
           size='sm'
+          aria-expanded={showCustom}
           className='h-6 gap-1 px-2 text-[11px] text-muted-foreground'
           onClick={() => setShowCustom((prev) => !prev)}
         >
-          {showCustom ? (
-            <ChevronDown className='size-3' />
-          ) : (
-            <ChevronRight className='size-3' />
-          )}
+          <ChevronRight
+            className={cn(
+              'size-3 transition-transform',
+              showCustom && 'rotate-90'
+            )}
+            aria-hidden='true'
+          />
           指定具体模型（可选）
         </Button>
-      </div>
-
-      <div className='flex flex-wrap gap-1.5'>
-        <Button
-          type='button'
-          size='sm'
-          disabled={disabled}
-          variant={preset === 'all' ? 'default' : 'outline'}
-          className='h-7 text-xs'
-          onClick={() => onChange([])}
-        >
-          全部模型（不限）
-        </Button>
-        {showAnthropicTiers ? (
-          <>
-            <Button
-              type='button'
-              size='sm'
-              disabled={disabled}
-              variant={preset === 'anthropic_new' ? 'default' : 'outline'}
-              className='h-7 text-xs'
-              onClick={() => onChange([POOL_MODEL_TOKEN_ANTHROPIC_NEW])}
-            >
-              Anthropic 新模型 (5-5 及以上)
-            </Button>
-            <Button
-              type='button'
-              size='sm'
-              disabled={disabled}
-              variant={preset === 'anthropic_legacy' ? 'default' : 'outline'}
-              className='h-7 text-xs'
-              onClick={() => onChange([POOL_MODEL_TOKEN_ANTHROPIC_LEGACY])}
-            >
-              Anthropic 旧模型 (5-5 以前)
-            </Button>
-          </>
-        ) : null}
       </div>
 
       <p className='text-[11px] leading-relaxed text-muted-foreground'>
@@ -243,23 +263,28 @@ export function PoolModelSelector({
       </p>
 
       {selectedCustomIds.length > 0 ? (
-        <div className='flex flex-wrap gap-1 pt-0.5'>
+        <div className='flex flex-wrap gap-2.5 gap-y-2 pt-0.5 pointer-coarse:gap-3.5 pointer-coarse:gap-y-3'>
           {selectedCustomIds.map((id) => (
             <Badge
               key={id}
               variant='secondary'
-              className='gap-1 font-mono text-[11px]'
+              className='h-6 gap-1 overflow-visible py-0 ps-2 pe-0.5 font-mono text-[11px]'
             >
               {id}
               {!disabled ? (
-                <button
-                  type='button'
-                  aria-label={`移除模型 ${id}`}
-                  className='cursor-pointer hover:text-destructive'
-                  onClick={() => toggleExplicitModel(id)}
-                >
-                  <X className='size-3' />
-                </button>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type='button'
+                      aria-label={`移除模型 ${id}`}
+                      className='relative inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-muted-foreground transition-colors hover:text-destructive pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+                      onClick={() => toggleExplicitModel(id)}
+                    >
+                      <X className='size-3' aria-hidden='true' />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>移除模型</TooltipContent>
+                </Tooltip>
               ) : null}
             </Badge>
           ))}
@@ -272,6 +297,7 @@ export function PoolModelSelector({
             <Input
               value={manualId}
               disabled={disabled}
+              aria-label='手动添加模型 ID'
               placeholder='手动添加模型 ID（如 claude-sonnet-4-6）'
               className='h-7 flex-1 font-mono text-xs'
               onChange={(e) => setManualId(e.target.value)}
@@ -289,16 +315,27 @@ export function PoolModelSelector({
               disabled={disabled || !manualId.trim()}
               onClick={addManualModel}
             >
-              <Plus className='size-3' />
-              添加
+              <Plus className='size-3' aria-hidden='true' />
+              添加模型
             </Button>
           </div>
 
           <Input
+            type='search'
+            aria-label='筛选目录模型'
             value={search}
             placeholder='筛选目录模型…'
             className='h-7 text-xs'
             onChange={(e) => setSearch(e.target.value)}
+            onKeyDown={(event) => {
+              if (
+                event.key === 'Enter' &&
+                !event.nativeEvent.isComposing &&
+                event.keyCode !== 229
+              ) {
+                event.preventDefault()
+              }
+            }}
           />
 
           <div className='max-h-40 space-y-1 overflow-y-auto pr-1'>
@@ -348,6 +385,6 @@ export function PoolModelSelector({
           </div>
         </div>
       ) : null}
-    </div>
+    </fieldset>
   )
 }

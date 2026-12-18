@@ -69,7 +69,7 @@ export function ProxyBindPicker({
           aria-label={`绑定槽位，空 ${free}`}
           title='绑定槽位'
           className={cn(
-            'inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-dashed border-foreground/25 text-xs text-muted-foreground transition-colors',
+            'relative inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-dashed border-foreground/25 text-xs text-muted-foreground transition-colors pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
             compact ? 'px-1.5' : 'px-2',
             'hover:border-primary/60 hover:bg-primary/5 hover:text-foreground disabled:pointer-events-none disabled:opacity-50',
             'data-[state=open]:border-primary/60 data-[state=open]:text-foreground'

@@ -11,8 +11,13 @@ import type { SchedulerPool } from '@/types/panel-pools'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
-import { listSchedulerPools, POOLS_BACKEND_NOT_READY } from './api'
+import {
+  listSchedulerPools,
+  POOLS_BACKEND_NOT_READY,
+  updateSchedulerPool,
+} from './api'
 import { PoolDetailPage } from './detail-page'
+import { PoolsListPage } from './list-page'
 import {
   PoolMembersTab,
   isPoolMemberUnavailable,
@@ -43,6 +48,11 @@ const detailMock = vi.hoisted(() => ({
   textareas: [] as Array<TextareaHTMLAttributes<HTMLTextAreaElement>>,
   inputs: [] as Array<InputHTMLAttributes<HTMLInputElement>>,
   buttons: [] as Array<ButtonHTMLAttributes<HTMLButtonElement>>,
+  forms: [] as Array<{
+    onSubmit?: (e: { preventDefault: () => void }) => void
+  }>,
+  dialogOnOpenChange: undefined as ((v: boolean) => void) | undefined,
+  confirmProps: [] as Array<Record<string, unknown>>,
 }))
 
 vi.mock('@tanstack/react-query', async (importOriginal) => {
@@ -115,6 +125,10 @@ function capturePoolControls<Rest extends unknown[], Result>(
       } else if (type === 'button') {
         detailMock.buttons.push(
           props as ButtonHTMLAttributes<HTMLButtonElement>
+        )
+      } else if (type === 'form') {
+        detailMock.forms.push(
+          props as { onSubmit?: (e: { preventDefault: () => void }) => void }
         )
       } else if (
         props &&
@@ -237,7 +251,41 @@ vi.mock('./pool-form-dialog', () => ({
 }))
 
 vi.mock('@/components/confirm-dialog', () => ({
-  ConfirmDialog: () => null,
+  ConfirmDialog: (props: Record<string, unknown>) => {
+    if (detailMock.enabled && props.open) {
+      detailMock.confirmProps.push(props)
+    }
+    return null
+  },
+}))
+
+vi.mock('@/components/ui/dialog', () => ({
+  Dialog: ({
+    open,
+    onOpenChange,
+    children,
+  }: {
+    open?: boolean
+    onOpenChange?: (v: boolean) => void
+    children?: ReactNode
+  }) => {
+    if (detailMock.enabled && onOpenChange) {
+      detailMock.dialogOnOpenChange = onOpenChange
+    }
+    return open
+      ? createElement('div', { 'data-slot': 'dialog' }, children)
+      : null
+  },
+  DialogContent: ({ children }: { children?: ReactNode }) =>
+    createElement('div', { role: 'dialog' }, children),
+  DialogDescription: ({ children }: { children?: ReactNode }) =>
+    createElement('p', null, children),
+  DialogFooter: ({ children }: { children?: ReactNode }) =>
+    createElement('div', null, children),
+  DialogHeader: ({ children }: { children?: ReactNode }) =>
+    createElement('div', null, children),
+  DialogTitle: ({ children }: { children?: ReactNode }) =>
+    createElement('h2', null, children),
 }))
 
 vi.mock('@/components/ui/select', () => ({
@@ -248,8 +296,8 @@ vi.mock('@/components/ui/select', () => ({
   SelectValue: () => null,
   SelectContent: ({ children }: { children?: ReactNode }) =>
     createElement('div', null, children),
-  SelectItem: ({ children }: { children?: ReactNode }) =>
-    createElement('div', null, children),
+  SelectItem: ({ value, children }: { value?: string; children?: ReactNode }) =>
+    createElement('div', { 'data-value': value }, children),
 }))
 
 vi.mock('@tanstack/react-router', () => ({
@@ -329,6 +377,233 @@ describe('listSchedulerPools', () => {
 
     const sticky = schedulerStickyQueryOptions({ pool_id: 'pool-1' })
     expect(sticky.queryKey.slice(0, 2)).toEqual(SCHEDULER_STICKY_KEY)
+  })
+
+  it('normalizes inherit/null/empty intra_tier_strategy to inherit while preserving explicit legacy strategies, and PATCHes inherit cleanly', async () => {
+    next = () => ({
+      pools: [
+        { id: 'p-default', provider_scope: 'anthropic' },
+        { id: 'p-null', provider_scope: 'openai', intra_tier_strategy: null },
+        {
+          id: 'p-inherit',
+          provider_scope: 'google',
+          intra_tier_strategy: 'inherit',
+        },
+        {
+          id: 'p-legacy',
+          provider_scope: 'anthropic',
+          intra_tier_strategy: 'least_inflight_swrr',
+        },
+        {
+          id: 'p-fill',
+          provider_scope: 'mixed',
+          intra_tier_strategy: 'fill',
+        },
+      ],
+    })
+    const pools = await listSchedulerPools()
+    expect(pools.map((p) => p.intra_tier_strategy)).toEqual([
+      'inherit',
+      'inherit',
+      'inherit',
+      'least_inflight_swrr',
+      'fill',
+    ])
+
+    let capturedBody: string | undefined
+    next = (_path?: string, init?: RequestInit) => {
+      capturedBody = String(init?.body || '')
+      return {
+        pool: {
+          id: 'p-legacy',
+          provider_scope: 'anthropic',
+          intra_tier_strategy: 'inherit',
+          unbound_idle_first_window_seconds: 180,
+        },
+      }
+    }
+    const updated = await updateSchedulerPool('p-legacy', {
+      intra_tier_strategy: 'inherit',
+      unbound_idle_first_window_seconds: 180,
+    })
+    expect(JSON.parse(capturedBody || '{}')).toEqual({
+      intra_tier_strategy: 'inherit',
+      unbound_idle_first_window_seconds: 180,
+    })
+    expect(updated.intra_tier_strategy).toBe('inherit')
+    expect(updated.unbound_idle_first_window_seconds).toBe(180)
+  })
+
+  it('renders 跟随全局 on PoolsListPage for inherit pools while keeping explicit labels', () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: 0 } },
+    })
+    qc.setQueryData(SCHEDULER_POOLS_KEY, [
+      {
+        id: 'pool-inherit-1',
+        slug: 'pool-inherit-1',
+        name: 'Inherit Pool',
+        description: '',
+        enabled: true,
+        exclusive_members: false,
+        provider_scope: 'anthropic',
+        plan_tags: [],
+        pool_role: 'standard',
+        sort_order: 0,
+        fallback_pool_id: null,
+        allow_cross_prompt_fallback: false,
+        intra_tier_strategy: 'inherit',
+        session_queue_max: 16,
+        session_queue_timeout_ms: 60000,
+        queue_wait_ms: 15000,
+        queue_max: 50,
+        machine_sticky_enabled: true,
+        machine_ttl_seconds: 604800,
+        session_sticky_enabled: true,
+        session_ttl_seconds: 86400,
+        session_busy_wait_ms: 0,
+        session_overflow_policy: 'spill_immediately',
+        unbound_idle_first_window_seconds: null,
+        system_prompt_mode: 'inherit_global',
+        system_prompt_preset: 'official_full',
+        system_prompt_text: '',
+        client_system_policy: 'prepend_pool',
+        jev_profile: 'inherit_global',
+        prompt_mask_mode: 'inherit',
+        allowed_models: [],
+        members: [],
+      },
+      {
+        id: 'pool-fill-1',
+        slug: 'pool-fill-1',
+        name: 'Fill Pool',
+        description: '',
+        enabled: true,
+        exclusive_members: false,
+        provider_scope: 'openai',
+        plan_tags: [],
+        pool_role: 'standard',
+        sort_order: 1,
+        fallback_pool_id: null,
+        allow_cross_prompt_fallback: false,
+        intra_tier_strategy: 'fill',
+        session_queue_max: 16,
+        session_queue_timeout_ms: 60000,
+        queue_wait_ms: 15000,
+        queue_max: 50,
+        machine_sticky_enabled: true,
+        machine_ttl_seconds: 604800,
+        session_sticky_enabled: true,
+        session_ttl_seconds: 86400,
+        session_busy_wait_ms: 0,
+        session_overflow_policy: 'spill_immediately',
+        unbound_idle_first_window_seconds: null,
+        system_prompt_mode: 'passthrough',
+        system_prompt_preset: 'official_full',
+        system_prompt_text: '',
+        client_system_policy: 'prepend_pool',
+        jev_profile: 'inherit_global',
+        prompt_mask_mode: 'off',
+        allowed_models: [],
+        members: [],
+      },
+    ])
+    qc.setQueryData(['panel', 'routing'], { pool: { strategy: 'cache_first' } })
+
+    detailMock.enabled = true
+    detailMock.qc = qc
+    detailMock.values = []
+    detailMock.refs = []
+    detailMock.cursor = 0
+    detailMock.refCursor = 0
+    try {
+      const html = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolsListPage)
+        )
+      )
+      expect(html).toContain('Inherit Pool')
+      expect(html).toContain('跟随全局 · — 满了就换')
+      expect(html).toContain('Fill Pool')
+      expect(html).toContain('填充 · — 满了就换')
+    } finally {
+      detailMock.enabled = false
+      detailMock.qc = undefined
+      detailMock.values = []
+      detailMock.refs = []
+    }
+
+    // Also render PoolDetailPage sticky tab (mocked Select renders all SelectItems) to verify '跟随全局' appears first and idle window is shown for 'inherit'
+    qc.setQueryData(schedulerPoolDetailKey('pool-draft-1'), {
+      id: 'pool-draft-1',
+      slug: 'pool-draft-1',
+      name: 'Inherit Detail Pool',
+      description: '',
+      enabled: true,
+      exclusive_members: false,
+      provider_scope: 'anthropic',
+      plan_tags: [],
+      pool_role: 'standard',
+      sort_order: 0,
+      fallback_pool_id: null,
+      allow_cross_prompt_fallback: false,
+      intra_tier_strategy: 'inherit',
+      session_queue_max: 16,
+      session_queue_timeout_ms: 60000,
+      queue_wait_ms: 15000,
+      queue_max: 50,
+      machine_sticky_enabled: true,
+      machine_ttl_seconds: 604800,
+      session_sticky_enabled: true,
+      session_ttl_seconds: 86400,
+      session_busy_wait_ms: 0,
+      session_overflow_policy: 'spill_immediately',
+      unbound_idle_first_window_seconds: null,
+      system_prompt_mode: 'inherit_global',
+      system_prompt_preset: 'official_full',
+      system_prompt_text: '',
+      client_system_policy: 'prepend_pool',
+      jev_profile: 'inherit_global',
+      prompt_mask_mode: 'inherit',
+      allowed_models: [],
+      members: [],
+    })
+    detailMock.enabled = true
+    detailMock.qc = qc
+    detailMock.values = []
+    detailMock.refs = []
+    try {
+      detailMock.cursor = 0
+      detailMock.refCursor = 0
+      renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolDetailPage)
+        )
+      )
+      detailMock.onTabChange?.('sticky')
+      detailMock.cursor = 0
+      detailMock.refCursor = 0
+      const stickyHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolDetailPage)
+        )
+      )
+      expect(stickyHtml).toContain(
+        '跟随全局（inherit · 沿用全局或对应平台默认策略）'
+      )
+      expect(stickyHtml).toContain('id="pool-idle-first-window"')
+    } finally {
+      detailMock.enabled = false
+      detailMock.qc = undefined
+      detailMock.values = []
+      detailMock.refs = []
+    }
   })
 })
 
@@ -485,6 +760,8 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       detailMock.textareas = []
       detailMock.inputs = []
       detailMock.buttons = []
+      detailMock.forms = []
+      detailMock.confirmProps = []
       const html = renderToStaticMarkup(
         createElement(
           QueryClientProvider,
@@ -624,6 +901,8 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       detailMock.textareas = []
       detailMock.inputs = []
       detailMock.buttons = []
+      detailMock.forms = []
+      detailMock.confirmProps = []
       const html = renderToStaticMarkup(
         createElement(
           QueryClientProvider,
@@ -777,6 +1056,527 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       detailMock.qc = undefined
       detailMock.values = []
       detailMock.refs = []
+      detailMock.confirmProps = []
+    }
+  })
+
+  it('preserves in-flight member sub_weight edits across concurrent PUT resolution, requires confirm before removing member, and keeps distinct DOM ids for punctuation keys', async () => {
+    const memberA = {
+      node_type: 'claude_vm',
+      node_id: 'vm-1:a',
+      name: 'Node Colon A',
+      member_role: 'active',
+      enabled: true,
+      weight_tier_override: null,
+      sub_weight_override: 2,
+      prompt_mask_override: null,
+      member_order: 0,
+      effective_weight_tier: 5,
+    }
+    const memberB = {
+      ...memberA,
+      node_id: 'vm-1_a',
+      name: 'Node Underscore A',
+      member_order: 1,
+    }
+    const basePool = {
+      id: 'pool-draft-1',
+      name: 'Member Draft Pool',
+      slug: 'member-draft-pool',
+      description: '',
+      enabled: true,
+      exclusive_members: false,
+      provider_scope: 'anthropic',
+      plan_tags: [],
+      pool_role: 'standard',
+      sort_order: 0,
+      fallback_pool_id: null,
+      allow_cross_prompt_fallback: false,
+      intra_tier_strategy: 'least_inflight_swrr',
+      session_queue_max: 16,
+      session_queue_timeout_ms: 60000,
+      queue_wait_ms: 15000,
+      queue_max: 50,
+      machine_sticky_enabled: true,
+      machine_ttl_seconds: 604800,
+      session_sticky_enabled: true,
+      session_ttl_seconds: 86400,
+      session_overflow_policy: 'spill_immediately',
+      session_busy_wait_ms: 0,
+      unbound_idle_first_window_seconds: null,
+      system_prompt_mode: 'inherit_global',
+      system_prompt_preset: 'official_full',
+      system_prompt_text: '',
+      client_system_policy: 'prepend_pool',
+      jev_profile: 'inherit_global',
+      prompt_mask_mode: 'inherit',
+      allowed_models: [],
+      members: [memberA, memberB],
+    } as unknown as SchedulerPool
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: 0 } },
+    })
+    qc.setQueryData(schedulerPoolDetailKey('pool-draft-1'), basePool)
+
+    detailMock.enabled = true
+    detailMock.qc = qc
+    detailMock.values = []
+    detailMock.refs = []
+    vi.stubGlobal('window', {
+      confirm: vi.fn(() => false),
+      setTimeout,
+      clearTimeout,
+    })
+
+    const renderMembersDetail = () => {
+      detailMock.cursor = 0
+      detailMock.refCursor = 0
+      detailMock.effects = []
+      detailMock.textareas = []
+      detailMock.inputs = []
+      detailMock.buttons = []
+      detailMock.forms = []
+      detailMock.confirmProps = []
+      const html = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolDetailPage)
+        )
+      )
+      for (const eff of detailMock.effects) eff()
+      return html
+    }
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+    }
+
+    const originalNext = next
+    try {
+      const initialHtml = renderMembersDetail()
+      const ids = Array.from(
+        initialHtml.matchAll(/id="(pool-member-subweight-[^"]+)"/g),
+        (m) => m[1]
+      )
+      expect(ids).toHaveLength(2)
+      expect(new Set(ids).size).toBe(2)
+
+      // 删除按钮打开二次确认，未确认前草稿仍保留两项成员
+      const rmBtn = detailMock.buttons.find(
+        (b) => b['aria-label'] === '移除成员 Node Colon A'
+      )
+      expect(rmBtn).toBeDefined()
+      rmBtn?.onClick?.({} as never)
+      const afterClickRm = renderMembersDetail()
+      expect(afterClickRm).toContain('Node Colon A')
+      expect(detailMock.confirmProps).toHaveLength(1)
+      expect(detailMock.confirmProps[0]?.title).toBe('移除成员 · Node Colon A')
+      expect(detailMock.confirmProps[0]?.destructive).toBe(true)
+      ;(
+        detailMock.confirmProps[0]?.onOpenChange as
+          ((v: boolean) => void) | undefined
+      )?.(false)
+      renderMembersDetail()
+
+      // 修改第 1 个成员同级权重 2 -> 3，提交 PUT 挂起期间继续改为 4
+      const weightInput = detailMock.inputs.find((el) => el.id === ids[0])
+      expect(weightInput).toBeDefined()
+      weightInput?.onChange?.({ target: { value: '3' } } as never)
+      renderMembersDetail()
+
+      let resolvePut!: (v: unknown) => void
+      const putPromise = new Promise((r) => {
+        resolvePut = r
+      })
+      next = (_path?: string, init?: RequestInit) =>
+        init?.method === 'PUT'
+          ? putPromise
+          : {
+              pool: {
+                ...basePool,
+                members: [{ ...memberA, sub_weight_override: 3 }, memberB],
+              },
+            }
+
+      const saveBtn = detailMock.buttons.find((b) =>
+        renderToStaticMarkup(createElement('span', null, b.children)).includes(
+          '保存编排'
+        )
+      )
+      expect(saveBtn).toBeDefined()
+      saveBtn?.onClick?.({} as never)
+
+      const weightInFlight = detailMock.inputs.find((el) => el.id === ids[0])
+      weightInFlight?.onChange?.({ target: { value: '4' } } as never)
+      renderMembersDetail()
+
+      resolvePut({
+        pool: {
+          ...basePool,
+          members: [{ ...memberA, sub_weight_override: 3 }, memberB],
+        },
+      })
+      await flushMicrotasks()
+
+      const afterHtml = renderMembersDetail()
+      expect(afterHtml).toContain(`id="${ids[0]}"`)
+      expect(afterHtml).toContain('value="4"')
+      expect(afterHtml).toContain('bg-warn-4')
+      expect(afterHtml).toContain('（有未保存修改）')
+      expect(detailMock.blocker?.enableBeforeUnload).toBe(true)
+    } finally {
+      next = originalNext
+      vi.unstubAllGlobals()
+      detailMock.enabled = false
+      detailMock.qc = undefined
+      detailMock.values = []
+      detailMock.refs = []
+      detailMock.confirmProps = []
+    }
+  })
+
+  it('prevents search Enter form submission with IME guard, keeps numeric drafts empty while typing, and confirms dirty close', async () => {
+    const actualForm =
+      await vi.importActual<typeof import('./pool-form-dialog')>(
+        './pool-form-dialog'
+      )
+    const { PoolModelSelector } = await import('./pool-model-selector')
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: 0 } },
+    })
+
+    detailMock.enabled = true
+    detailMock.qc = qc
+    detailMock.values = []
+    detailMock.refs = []
+    const onSubmit = vi.fn()
+    const onOpenChange = vi.fn()
+    const originalNext = next
+    const fetchCalls: Array<{ path?: string; method?: string }> = []
+    next = (path?: string, init?: RequestInit) => {
+      fetchCalls.push({ path, method: init?.method || 'GET' })
+      return { items: [], environments: [] }
+    }
+
+    const renderDialogAndSelector = () => {
+      detailMock.cursor = 0
+      detailMock.refCursor = 0
+      detailMock.effects = []
+      detailMock.inputs = []
+      detailMock.buttons = []
+      detailMock.forms = []
+      detailMock.confirmProps = []
+      return renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(
+            'div',
+            null,
+            createElement(actualForm.PoolFormDialog, {
+              mode: 'create',
+              open: true,
+              onOpenChange,
+              pending: false,
+              onSubmit,
+            }),
+            createElement(PoolModelSelector, {
+              value: [],
+              onChange: () => undefined,
+              providerScope: 'anthropic',
+            })
+          )
+        )
+      )
+    }
+
+    try {
+      const initialHtml = renderDialogAndSelector()
+      expect(initialHtml).toContain('aria-label="搜索入池账号或槽位"')
+
+      const expandModelsBtn = detailMock.buttons.find((b) =>
+        renderToStaticMarkup(createElement('span', null, b.children)).includes(
+          '指定具体模型（可选）'
+        )
+      )
+      expect(expandModelsBtn).toBeDefined()
+      expandModelsBtn?.onClick?.({} as never)
+      const expandedHtml = renderDialogAndSelector()
+      expect(expandedHtml).toContain('aria-label="筛选目录模型"')
+
+      const memberSearch = detailMock.inputs.find(
+        (el) => el['aria-label'] === '搜索入池账号或槽位'
+      )
+      const catalogSearch = detailMock.inputs.find(
+        (el) => el['aria-label'] === '筛选目录模型'
+      )
+      expect(memberSearch).toBeDefined()
+      expect(catalogSearch).toBeDefined()
+
+      for (const searchInput of [memberSearch, catalogSearch]) {
+        const plainPrevent = vi.fn()
+        searchInput?.onKeyDown?.({
+          key: 'Enter',
+          keyCode: 13,
+          nativeEvent: { isComposing: false },
+          preventDefault: plainPrevent,
+        } as never)
+        expect(plainPrevent).toHaveBeenCalledTimes(1)
+
+        const imePrevent = vi.fn()
+        searchInput?.onKeyDown?.({
+          key: 'Enter',
+          keyCode: 229,
+          nativeEvent: { isComposing: true },
+          preventDefault: imePrevent,
+        } as never)
+        expect(imePrevent).not.toHaveBeenCalled()
+      }
+
+      // 填写名称、清空数字输入并保留空串，关闭时弹出放弃确认且零写请求
+      const nameInput = detailMock.inputs.find(
+        (el) => el.id === 'pool-form-name'
+      )
+      nameInput?.onChange?.({ target: { value: 'New Pool' } } as never)
+      const sortInput = detailMock.inputs.find(
+        (el) => el.id === 'pool-form-sort'
+      )
+      sortInput?.onChange?.({ target: { value: '' } } as never)
+      const typedHtml = renderDialogAndSelector()
+      expect(typedHtml).toMatch(/id="pool-form-sort"[^>]*value=""/)
+
+      const cancelBtn = detailMock.buttons.find((b) =>
+        renderToStaticMarkup(createElement('span', null, b.children)).includes(
+          '取消'
+        )
+      )
+      cancelBtn?.onClick?.({} as never)
+      renderDialogAndSelector()
+      expect(detailMock.confirmProps).toHaveLength(1)
+      expect(detailMock.confirmProps[0]?.title).toBe('放弃未保存的改动？')
+      expect(onOpenChange).not.toHaveBeenCalled()
+      expect(onSubmit).not.toHaveBeenCalled()
+      expect(
+        fetchCalls.filter((c) => c.method && c.method !== 'GET')
+      ).toHaveLength(0)
+    } finally {
+      next = originalNext
+      detailMock.enabled = false
+      detailMock.qc = undefined
+      detailMock.values = []
+      detailMock.refs = []
+      detailMock.forms = []
+      detailMock.dialogOnOpenChange = undefined
+      detailMock.confirmProps = []
+    }
+  })
+
+  it('migrates inherit strategy & idle window into PoolFormTail, enforces [-10000, 10000] sort_order bounds, and preserves edit drafts across same-pool polling', async () => {
+    const actualForm =
+      await vi.importActual<typeof import('./pool-form-dialog')>(
+        './pool-form-dialog'
+      )
+    await import('./pool-form-tail')
+    const baseEditPool = {
+      id: 'pool-edit-1',
+      name: 'Original Pool',
+      slug: 'original-pool',
+      description: 'v1',
+      enabled: true,
+      exclusive_members: false,
+      provider_scope: 'anthropic',
+      plan_tags: [],
+      pool_role: 'standard',
+      sort_order: 5,
+      fallback_pool_id: null,
+      allow_cross_prompt_fallback: false,
+      intra_tier_strategy: 'inherit',
+      session_queue_max: 16,
+      session_queue_timeout_ms: 60000,
+      queue_wait_ms: 15000,
+      queue_max: 50,
+      machine_sticky_enabled: true,
+      machine_ttl_seconds: 604800,
+      session_sticky_enabled: true,
+      session_ttl_seconds: 86400,
+      session_overflow_policy: 'spill_immediately',
+      session_busy_wait_ms: 0,
+      unbound_idle_first_window_seconds: null,
+      system_prompt_mode: 'inherit_global',
+      system_prompt_preset: 'official_full',
+      system_prompt_text: '',
+      client_system_policy: 'prepend_pool',
+      jev_profile: 'inherit_global',
+      prompt_mask_mode: 'inherit',
+      allowed_models: [],
+      members: [],
+    } as unknown as SchedulerPool
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: 0 } },
+    })
+
+    detailMock.enabled = true
+    detailMock.qc = qc
+    detailMock.values = []
+    detailMock.refs = []
+    const onSubmit = vi.fn()
+    const onOpenChange = vi.fn()
+    const originalNext = next
+    next = () => ({ items: [], environments: [] })
+
+    const renderEditDialog = (initialPool: SchedulerPool, open = true) => {
+      detailMock.cursor = 0
+      detailMock.refCursor = 0
+      detailMock.effects = []
+      detailMock.inputs = []
+      detailMock.buttons = []
+      detailMock.forms = []
+      detailMock.confirmProps = []
+      const html = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(actualForm.PoolFormDialog, {
+            mode: 'edit',
+            open,
+            onOpenChange,
+            initial: initialPool,
+            pending: false,
+            onSubmit,
+          })
+        )
+      )
+      for (const eff of detailMock.effects) eff()
+      return html
+    }
+
+    const settleLazyTail = async () => {
+      for (let i = 0; i < 6; i++) {
+        await Promise.resolve()
+        await new Promise((r) => setTimeout(r, 5))
+      }
+    }
+
+    try {
+      renderEditDialog(baseEditPool, true)
+      await settleLazyTail()
+      const firstOpenHtml = renderEditDialog(baseEditPool, true)
+      // 1. inherit 为首选项，inherit 下显示空闲窗口且包含 Google 默认值说明
+      const strategyOrder = Array.from(
+        firstOpenHtml.matchAll(/data-value="([^"]+)"/g),
+        (m) => m[1]
+      )
+      expect(strategyOrder).toContain('inherit')
+      const inheritIdx = strategyOrder.indexOf('inherit')
+      const balancedIdx = strategyOrder.indexOf('balanced')
+      expect(inheritIdx).toBeGreaterThan(-1)
+      expect(inheritIdx).toBeLessThan(balancedIdx)
+      expect(firstOpenHtml).toContain('id="pool-form-idle-first-window"')
+      expect(firstOpenHtml).toContain('Claude / Google / 混合池默认 300')
+
+      // 2. 改名称和队列深度 -> 同池 ID 轮询返回新对象仅改 description -> 不得冲掉编辑及 dirty 状态
+      const nameInput = detailMock.inputs.find(
+        (el) => el.id === 'pool-form-name'
+      )
+      const queueInput = detailMock.inputs.find(
+        (el) => el.id === 'pool-form-gate-max'
+      )
+      expect(nameInput).toBeDefined()
+      expect(queueInput).toBeDefined()
+      nameInput?.onChange?.({ target: { value: 'newName' } } as never)
+      queueInput?.onChange?.({ target: { value: '37' } } as never)
+      renderEditDialog(baseEditPool, true)
+
+      // 模拟 8 秒轮询回包：同一 pool-edit-1 新对象引用，description 改变
+      const polledHtml = renderEditDialog(
+        { ...baseEditPool, description: 'polled v2' } as SchedulerPool,
+        true
+      )
+      expect(polledHtml).toContain('value="newName"')
+      expect(polledHtml).toContain('id="pool-form-gate-max"')
+      expect(polledHtml).toContain('value="37"')
+
+      // Esc / 关闭应触发放弃确认而不是直接关闭
+      detailMock.dialogOnOpenChange?.(false)
+      renderEditDialog(
+        { ...baseEditPool, description: 'polled v2' } as SchedulerPool,
+        true
+      )
+      expect(detailMock.confirmProps).toHaveLength(1)
+      expect(detailMock.confirmProps[0]?.title).toBe('放弃未保存的改动？')
+      expect(onOpenChange).not.toHaveBeenCalled()
+
+      // 关闭确认并切换到另一个池 ID 时应重新初始化
+      ;(
+        detailMock.confirmProps[0]?.onOpenChange as
+          ((v: boolean) => void) | undefined
+      )?.(false)
+      const switchedHtml = renderEditDialog(
+        {
+          ...baseEditPool,
+          id: 'pool-edit-2',
+          name: 'Second Pool',
+          session_queue_max: 24,
+        } as SchedulerPool,
+        true
+      )
+      // effect 更新 refs 后再渲染一次观察新池初始值
+      const switchedAfterEffect = renderEditDialog(
+        {
+          ...baseEditPool,
+          id: 'pool-edit-2',
+          name: 'Second Pool',
+          session_queue_max: 24,
+        } as SchedulerPool,
+        true
+      )
+      expect(switchedHtml + switchedAfterEffect).toContain(
+        'value="Second Pool"'
+      )
+      expect(switchedAfterEffect).toContain('value="24"')
+
+      // 3. sort_order 边界与越界测试：[-10000, 10000] + 临时空串
+      const cases: Array<[string, number]> = [
+        ['-10000', -10000],
+        ['10000', 10000],
+        ['-10001', -10000],
+        ['10001', 10000],
+        ['', 0],
+      ]
+      for (const [raw, expectedSort] of cases) {
+        onSubmit.mockClear()
+        const sortEl = detailMock.inputs.find(
+          (el) => el.id === 'pool-form-sort'
+        )
+        sortEl?.onChange?.({ target: { value: raw } } as never)
+        const htmlAfterType = renderEditDialog(
+          {
+            ...baseEditPool,
+            id: 'pool-edit-2',
+            name: 'Second Pool',
+            session_queue_max: 24,
+          } as SchedulerPool,
+          true
+        )
+        expect(htmlAfterType).toMatch(
+          new RegExp(`id="pool-form-sort"[^>]*value="${raw}"`)
+        )
+        detailMock.forms[0]?.onSubmit?.({ preventDefault: vi.fn() })
+        expect(onSubmit).toHaveBeenCalledTimes(1)
+        expect(onSubmit.mock.calls[0]?.[0]?.sort_order).toBe(expectedSort)
+      }
+    } finally {
+      next = originalNext
+      detailMock.enabled = false
+      detailMock.qc = undefined
+      detailMock.values = []
+      detailMock.refs = []
+      detailMock.forms = []
+      detailMock.dialogOnOpenChange = undefined
+      detailMock.confirmProps = []
     }
   })
 })

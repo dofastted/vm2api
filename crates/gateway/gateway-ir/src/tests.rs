@@ -1243,6 +1243,12 @@ fn cross_os_caller_cwd_detection_derivation_and_json_safe_restoration() {
         detect_cwd_os_family(r"c:\users\bob\win-app"),
         Some(CwdOsFamily::Win32)
     );
+    // P2-2: `/users/...` matches Darwin case-insensitively (aligned with CRAG `alignCallerCwdToMachineProfileJs`).
+    assert_eq!(
+        detect_cwd_os_family("/users/alice/my-repo"),
+        Some(CwdOsFamily::Darwin)
+    );
+    assert_eq!(detect_cwd_os_family("/users"), Some(CwdOsFamily::Darwin));
     // JSON-safe restoration escapes Windows backslashes and normalizes cross-OS suffix separators
     let mut id_map = AttemptIdMap::new();
     id_map.record_path_mapping(r"C:\Users\bob\win-app", "/home/dev/work/win-app");

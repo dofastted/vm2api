@@ -5,6 +5,7 @@ import type {
 } from '@/types/panel-routing'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import { describe, expect, it } from 'vitest'
+import { nextRadioIndex } from './blocks'
 import {
   AGGREGATED_STAGE_META,
   DYNAMIC_RULE_STATUS_META,
@@ -572,5 +573,16 @@ describe('aggregated risk clusters and ban state formatting', () => {
     expect(formatDynamicRuleCategory('malicious')).toBe('恶意请求')
     expect(formatDynamicRuleSource('cluster_3a')).toBe('3A 跨主体聚类')
     expect(formatDynamicRuleSource('jev_3b')).toBe('3B JEV 提炼')
+  })
+
+  it('computes roving radiogroup focus indices across Arrow, Home, and End keys', () => {
+    expect(nextRadioIndex(3, 0, 'ArrowRight')).toBe(1)
+    expect(nextRadioIndex(3, 2, 'ArrowDown')).toBe(0)
+    expect(nextRadioIndex(3, 0, 'ArrowLeft')).toBe(2)
+    expect(nextRadioIndex(3, 2, 'ArrowUp')).toBe(1)
+    expect(nextRadioIndex(3, 2, 'Home')).toBe(0)
+    expect(nextRadioIndex(3, 0, 'End')).toBe(2)
+    expect(nextRadioIndex(3, 1, 'Enter')).toBeNull()
+    expect(nextRadioIndex(0, 0, 'ArrowRight')).toBeNull()
   })
 })

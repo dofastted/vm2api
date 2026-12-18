@@ -67,12 +67,14 @@ export function VmDesktopCard({
     viewer.current?.focus()
   }
 
+  const desktopKey = ['panel', 'vm', id, 'desktop'] as const
+
   const status = useQuery({
-    queryKey: ['vm-desktop', id],
+    queryKey: desktopKey,
     queryFn: () =>
       api<DesktopStatus>(`/api/panel/vms/${encodeURIComponent(id)}/desktop`),
-    // 打开 noVNC 后状态不再轮询（连接本身即活性信号）；页签未选中时也不轮询。
-    // 首次取值仍会发生，切到桌面页签时状态是现成的。
+    enabled: active,
+    // 打开 noVNC 后状态不再轮询（连接本身即活性信号）；页签未选中时不请求也不轮询。
     refetchInterval: active && !open ? 15_000 : false,
   })
   const toggle = useMutation({
@@ -85,7 +87,7 @@ export function VmDesktopCard({
       if (!r.enabled) setOpen(false)
       if (r.state === 'pending_slot_start')
         toast.info('已启用，槽位启动后自动拉起桌面')
-      void qc.invalidateQueries({ queryKey: ['vm-desktop', id] })
+      void qc.invalidateQueries({ queryKey: desktopKey })
     },
     onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
   })
@@ -142,7 +144,7 @@ export function VmDesktopCard({
                 onPhase={(p) => {
                   setViewerPhase(p)
                   if (p === 'open')
-                    void qc.invalidateQueries({ queryKey: ['vm-desktop', id] })
+                    void qc.invalidateQueries({ queryKey: desktopKey })
                 }}
                 onClipboard={setRemoteClip}
               />

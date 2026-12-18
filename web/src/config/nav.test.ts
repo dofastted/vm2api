@@ -38,6 +38,7 @@ const PANEL_VIEWS: ViewId[] = [
   'statistics',
   'database',
   'settings',
+  'plugins',
   'users',
   'wrap',
   'billing',

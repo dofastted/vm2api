@@ -25,7 +25,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { jsonBody } from '@/features/cluster/queries'
 
@@ -158,150 +158,177 @@ export function JoinVpsDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className='grid grid-cols-6 gap-3'>
-          <div className='col-span-4 space-y-1.5'>
-            <Label htmlFor='cluster-host'>主机</Label>
-            <Input
-              id='cluster-host'
-              autoFocus
-              autoComplete='off'
-              spellCheck={false}
-              placeholder='203.0.113.12 或 vps.example.net'
-              value={form.host}
-              onChange={(e) => set('host', e.target.value)}
-            />
-          </div>
-          <div className='col-span-2 space-y-1.5'>
-            <Label htmlFor='cluster-port'>端口</Label>
-            <Input
-              id='cluster-port'
-              inputMode='numeric'
-              value={form.port}
-              onChange={(e) => set('port', e.target.value)}
-            />
-          </div>
-          <div className='col-span-3 space-y-1.5'>
-            <Label htmlFor='cluster-user'>用户</Label>
-            <Input
-              id='cluster-user'
-              autoComplete='off'
-              spellCheck={false}
-              value={form.username}
-              onChange={(e) => set('username', e.target.value)}
-            />
-          </div>
-          <div className='col-span-3 space-y-1.5'>
-            <Label htmlFor='cluster-label'>备注</Label>
-            <Input
-              id='cluster-label'
-              autoComplete='off'
-              placeholder='可选，如 aws-east'
-              value={form.label}
-              onChange={(e) => set('label', e.target.value)}
-            />
-          </div>
-
-          <div className='col-span-6 space-y-1.5'>
-            <Tabs
-              value={form.authType}
-              onValueChange={(v) => set('authType', v as Form['authType'])}
-            >
-              <TabsList>
-                <TabsTrigger value='key'>私钥</TabsTrigger>
-                <TabsTrigger value='password'>密码</TabsTrigger>
-              </TabsList>
-            </Tabs>
-            {form.authType === 'key' ? (
-              <div className='space-y-2'>
-                <Textarea
-                  aria-label='私钥'
-                  spellCheck={false}
-                  className='h-28 font-mono text-[11px]'
-                  placeholder='-----BEGIN OPENSSH PRIVATE KEY-----'
-                  value={form.privateKey}
-                  onChange={(e) => set('privateKey', e.target.value)}
-                />
-                <Input
-                  type='password'
-                  autoComplete='off'
-                  placeholder='私钥口令（可选）'
-                  value={form.passphrase}
-                  onChange={(e) => set('passphrase', e.target.value)}
-                />
-              </div>
-            ) : (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (probe) {
+              if (!addMut.isPending) addMut.mutate()
+            } else if (canProbe) {
+              probeMut.mutate()
+            }
+          }}
+          className='space-y-4'
+        >
+          <div className='grid grid-cols-6 gap-3'>
+            <div className='col-span-4 space-y-1.5'>
+              <Label htmlFor='cluster-host'>主机</Label>
               <Input
-                type='password'
-                aria-label='密码'
+                id='cluster-host'
+                autoFocus
                 autoComplete='off'
-                value={form.password}
-                onChange={(e) => set('password', e.target.value)}
+                spellCheck={false}
+                placeholder='203.0.113.12 或 vps.example.net'
+                value={form.host}
+                onChange={(e) => set('host', e.target.value)}
               />
-            )}
+            </div>
+            <div className='col-span-2 space-y-1.5'>
+              <Label htmlFor='cluster-port'>端口</Label>
+              <Input
+                id='cluster-port'
+                inputMode='numeric'
+                value={form.port}
+                onChange={(e) => set('port', e.target.value)}
+              />
+            </div>
+            <div className='col-span-3 space-y-1.5'>
+              <Label htmlFor='cluster-user'>用户</Label>
+              <Input
+                id='cluster-user'
+                autoComplete='off'
+                spellCheck={false}
+                value={form.username}
+                onChange={(e) => set('username', e.target.value)}
+              />
+            </div>
+            <div className='col-span-3 space-y-1.5'>
+              <Label htmlFor='cluster-label'>备注</Label>
+              <Input
+                id='cluster-label'
+                autoComplete='off'
+                placeholder='可选，如 aws-east'
+                value={form.label}
+                onChange={(e) => set('label', e.target.value)}
+              />
+            </div>
+
+            <div className='col-span-6 space-y-1.5'>
+              <Tabs
+                value={form.authType}
+                onValueChange={(v) => set('authType', v as Form['authType'])}
+              >
+                <TabsList>
+                  <TabsTrigger value='key'>私钥</TabsTrigger>
+                  <TabsTrigger value='password'>密码</TabsTrigger>
+                </TabsList>
+                <TabsContent value='key' className='mt-1.5 space-y-2'>
+                  <Textarea
+                    id='cluster-private-key'
+                    aria-label='私钥'
+                    spellCheck={false}
+                    className='h-28 font-mono text-[11px]'
+                    placeholder='-----BEGIN OPENSSH PRIVATE KEY-----'
+                    value={form.privateKey}
+                    onChange={(e) => set('privateKey', e.target.value)}
+                  />
+                  <Input
+                    id='cluster-passphrase'
+                    type='password'
+                    aria-label='私钥口令（可选）'
+                    autoComplete='off'
+                    placeholder='私钥口令（可选）'
+                    value={form.passphrase}
+                    onChange={(e) => set('passphrase', e.target.value)}
+                  />
+                </TabsContent>
+                <TabsContent value='password' className='mt-1.5'>
+                  <Input
+                    id='cluster-password'
+                    type='password'
+                    aria-label='密码'
+                    autoComplete='off'
+                    value={form.password}
+                    onChange={(e) => set('password', e.target.value)}
+                  />
+                </TabsContent>
+              </Tabs>
+            </div>
+
+            <div className='col-span-6 space-y-1.5'>
+              <Label htmlFor='cluster-jump-node'>经由节点</Label>
+              <Select
+                value={form.jumpNodeId}
+                onValueChange={(v) => set('jumpNodeId', v)}
+              >
+                <SelectTrigger id='cluster-jump-node' className='w-full'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NO_JUMP}>直连</SelectItem>
+                  {nodes.map((n) => (
+                    <SelectItem
+                      key={n.id}
+                      value={n.id}
+                      disabled={n.link.state !== 'ready'}
+                    >
+                      {n.label} · {n.host}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
           </div>
 
-          <div className='col-span-6 space-y-1.5'>
-            <Label>经由节点</Label>
-            <Select
-              value={form.jumpNodeId}
-              onValueChange={(v) => set('jumpNodeId', v)}
-            >
-              <SelectTrigger className='w-full'>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={NO_JUMP}>直连</SelectItem>
-                {nodes.map((n) => (
-                  <SelectItem
-                    key={n.id}
-                    value={n.id}
-                    disabled={n.link.state !== 'ready'}
-                  >
-                    {n.label} · {n.host}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        </div>
-
-        {probe ? (
-          <div className='space-y-1 rounded-md border bg-muted/30 p-3 text-xs'>
-            <div className='font-medium text-foreground'>
-              核对主机指纹后再接入
-            </div>
-            <div className='font-mono break-all'>
-              {probe.host_key.alg} {probe.host_key.sha256}
-            </div>
-            {probe.uname ? (
-              <div className='text-muted-foreground'>{probe.uname}</div>
-            ) : null}
-            <div className='text-muted-foreground'>
-              {probe.platform === 'darwin'
-                ? 'macOS 原生节点：槽位以 launchd 服务运行，不需要 Docker'
-                : `Docker：${
-                    probe.docker.ok
-                      ? '可用'
-                      : `不可用（${probe.docker.error}），接入后可在面板安装`
-                  }`}
-            </div>
-          </div>
-        ) : null}
-
-        <DialogFooter>
-          <Button variant='outline' onClick={() => onOpenChange(false)}>
-            取消
-          </Button>
           {probe ? (
-            <Button onClick={() => addMut.mutate()} disabled={addMut.isPending}>
-              {addMut.isPending ? '接入中…' : '确认指纹并接入'}
+            <div className='space-y-1 rounded-md border bg-muted/30 p-3 text-xs'>
+              <div className='font-medium text-foreground'>
+                核对主机指纹后再接入
+              </div>
+              <div className='font-mono break-all'>
+                {probe.host_key.alg} {probe.host_key.sha256}
+              </div>
+              {probe.uname ? (
+                <div className='text-muted-foreground'>{probe.uname}</div>
+              ) : null}
+              <div className='text-muted-foreground'>
+                {probe.platform === 'darwin'
+                  ? 'macOS 原生节点：槽位以 launchd 服务运行，不需要 Docker'
+                  : `Docker：${
+                      probe.docker.ok
+                        ? '可用'
+                        : `不可用（${probe.docker.error}），接入后可在面板安装`
+                    }`}
+              </div>
+            </div>
+          ) : null}
+
+          <DialogFooter>
+            <Button
+              type='button'
+              variant='outline'
+              onClick={() => onOpenChange(false)}
+            >
+              取消
             </Button>
-          ) : (
-            <Button onClick={() => probeMut.mutate()} disabled={!canProbe}>
-              {probeMut.isPending ? '探测中…' : '探测'}
-            </Button>
-          )}
-        </DialogFooter>
+            {probe ? (
+              <Button
+                type='submit'
+                disabled={addMut.isPending}
+                loading={addMut.isPending}
+              >
+                {addMut.isPending ? '接入中…' : '确认指纹并接入'}
+              </Button>
+            ) : (
+              <Button
+                type='submit'
+                disabled={!canProbe}
+                loading={probeMut.isPending}
+              >
+                {probeMut.isPending ? '探测中…' : '探测'}
+              </Button>
+            )}
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   )

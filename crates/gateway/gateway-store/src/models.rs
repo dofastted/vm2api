@@ -484,17 +484,30 @@ impl ApiKeyAuthRecord {
         {
             return true;
         }
+        let canon_helium = |raw: &str| -> String {
+            let lower = strip_cc_1m_suffix(raw).to_ascii_lowercase();
+            if lower == "gemini-4-helium" {
+                "gemini-helium".to_owned()
+            } else if let Some(rest) = lower.strip_prefix("gemini-4-helium-") {
+                format!("gemini-helium-{rest}")
+            } else {
+                lower
+            }
+        };
         let req_base = strip_cc_1m_suffix(req_trimmed);
         let req_lower = req_trimmed.to_ascii_lowercase();
+        let req_canon = canon_helium(req_trimmed);
         self.allowed_models.iter().any(|entry| {
             let entry_trimmed = entry.trim();
-            if strip_cc_1m_suffix(entry_trimmed).eq_ignore_ascii_case(req_base) {
+            if strip_cc_1m_suffix(entry_trimmed).eq_ignore_ascii_case(req_base)
+                || canon_helium(entry_trimmed) == req_canon
+            {
                 return true;
             }
             let pat_lower = entry_trimmed.to_ascii_lowercase();
-            pat_lower
-                .strip_suffix('*')
-                .is_some_and(|prefix| req_lower.starts_with(prefix))
+            pat_lower.strip_suffix('*').is_some_and(|prefix| {
+                req_lower.starts_with(prefix) || req_canon.starts_with(prefix)
+            })
         })
     }
 
@@ -663,13 +676,19 @@ pub struct VmRuntimeRecord {
     #[serde(default)]
     pub virtual_cwd: Option<String>,
     /// Effective slot OS family (`"linux" | "darwin" | "win32"`) derived from
-    /// `machine_profile.os_family` (forced to `"linux"` for real KVM slots).
+    /// `computer_os` / `target_computer_os` / `machine_profile.os_family` (preserving configured
+    /// non-Linux profiles on KVM slots, defaulting to `"linux"` for legacy KVM slots).
     #[serde(default)]
     pub slot_os_family: Option<CompactString>,
     /// Effective slot workspace root (`machine_profile.work_root` / `<machine_home>/work`),
-    /// filtered to match `slot_os_family` so KVM slots never inherit stale macOS/Windows paths.
+    /// filtered to match `slot_os_family`.
     #[serde(default)]
     pub slot_work_root: Option<String>,
+    /// Actual Linux guest/container `HOME` derived from `fingerprint.username` (`/home/<user>`,
+    /// independent of `machine_profile` persona username), which CRAG `runtime.rs:671` prioritizes
+    /// when deriving `# Memory` paths on Docker/KVM slots.
+    #[serde(default)]
+    pub slot_guest_home: Option<String>,
     #[serde(default)]
     pub slot_timezone: Option<String>,
     #[serde(default)]
@@ -719,6 +738,8 @@ pub const CAP_PROMPT_SPEC_V1: &str = "prompt_spec_v1";
 /// CRAG `caller_cwd` capability (legacy `"caller_cwd"` or V6 passthrough `"caller_cwd_env_passthrough_v1"`).
 pub const CAP_CALLER_CWD: &str = "caller_cwd";
 pub const CAP_CALLER_CWD_ENV_PASSTHROUGH_V1: &str = "caller_cwd_env_passthrough_v1";
+/// CRAG aligns `# Memory` (`system[3]`) to `caller_cwd` rather than legacy slot `effective_work_root`.
+pub const CAP_CALLER_CWD_MEMORY_ALIGN_V1: &str = "caller_cwd_memory_align_v1";
 /// CRAG `/internal/v1/messages/count_tokens` `prompt_spec` + `builtin_task_kind` system-assembly capability.
 pub const CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1: &str = "crag_count_tokens_prompt_spec_v1";
 /// CRAG accepts dispatch `cache_ttl: "none"` (zero synthetic breakpoints, caller markers only;
@@ -817,6 +838,20 @@ impl VmRuntimeRecord {
         }
         self.has_kernel_capability(CAP_REQUEST_CACHE_TTL_NONE)
             || runtime.get(CAP_REQUEST_CACHE_TTL_NONE) == Some(&true)
+    }
+
+    /// True when this CRAG slot advertises `caller_cwd_memory_align_v1` in its record or live
+    /// `runtime_capabilities`, meaning same-OS under-home requests already receive the caller's
+    /// exact `# Memory` path verbatim from CRAG and need no legacy memory reverse aliases.
+    pub fn supports_caller_cwd_memory_align_with_runtime(
+        &self,
+        runtime: &BTreeMap<String, bool>,
+    ) -> bool {
+        if !self.dataplane.eq_ignore_ascii_case("crag") {
+            return false;
+        }
+        self.has_kernel_capability(CAP_CALLER_CWD_MEMORY_ALIGN_V1)
+            || runtime.get(CAP_CALLER_CWD_MEMORY_ALIGN_V1) == Some(&true)
     }
     /// Returns true when `model` is currently denied by `model_denied_until` or cooling/denied
     /// in `model_states` at `now_ms`.

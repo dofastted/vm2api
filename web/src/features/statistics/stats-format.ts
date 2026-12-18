@@ -182,3 +182,16 @@ export function sessionDisplay(
     pulse: false,
   }
 }
+
+export const COARSE_TAP =
+  'relative pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+
+export function cacheHitClass(pct: number) {
+  if (pct >= 85) return 'text-green-600 dark:text-green-400'
+  if (pct >= 60) return 'text-yellow-600 dark:text-yellow-400'
+  return 'text-orange-600 dark:text-orange-400'
+}
+
+export function formatTtft(ms: number | null) {
+  return ms && ms > 0 ? `${Math.round(ms).toLocaleString()} ms` : '-'
+}

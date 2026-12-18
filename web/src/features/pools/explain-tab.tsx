@@ -32,11 +32,17 @@ import {
 import {
   Table,
   TableBody,
+  TableCaption,
   TableCell,
   TableHead,
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
 import {
   explainSchedule,
@@ -222,16 +228,21 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
                 placeholder='xxxxxxxx-xxxx-4xxx-...'
                 className='h-8 font-mono text-xs'
               />
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                className='h-8 px-2'
-                title='生成标准 UUIDv4'
-                onClick={() => setSessionId(randomUuidV4())}
-              >
-                <Dices className='size-3.5' />
-              </Button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type='button'
+                    size='icon'
+                    variant='outline'
+                    className='size-8'
+                    aria-label='生成标准 UUIDv4'
+                    onClick={() => setSessionId(randomUuidV4())}
+                  >
+                    <Dices className='size-3.5' aria-hidden='true' />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>生成标准 UUIDv4</TooltipContent>
+              </Tooltip>
             </div>
           </div>
         </div>
@@ -246,7 +257,7 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
                 key={m}
                 type='button'
                 onClick={() => setModel(m)}
-                className='cursor-pointer rounded border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground hover:border-primary/40 hover:text-foreground'
+                className='relative min-h-6 cursor-pointer rounded border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground hover:border-primary/40 hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
               >
                 {m}
               </button>
@@ -361,15 +372,20 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
               ) : (
                 <div className='rounded-lg border'>
                   <Table>
+                    <TableCaption className='sr-only'>
+                      模拟决策入围排序列表
+                    </TableCaption>
                     <TableHeader>
                       <TableRow>
-                        <TableHead className='w-12'>#</TableHead>
-                        <TableHead>节点</TableHead>
-                        <TableHead>角色</TableHead>
-                        <TableHead>有效等级</TableHead>
-                        <TableHead>健康子桶</TableHead>
-                        <TableHead>并发 / 负载</TableHead>
-                        <TableHead>429 Sink</TableHead>
+                        <TableHead scope='col' className='w-12'>
+                          #
+                        </TableHead>
+                        <TableHead scope='col'>节点</TableHead>
+                        <TableHead scope='col'>角色</TableHead>
+                        <TableHead scope='col'>有效等级</TableHead>
+                        <TableHead scope='col'>健康子桶</TableHead>
+                        <TableHead scope='col'>并发 / 负载</TableHead>
+                        <TableHead scope='col'>429 Sink</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -500,6 +516,7 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
             <Button
               type='button'
               size='sm'
+              aria-pressed={onlyThisPool}
               variant={onlyThisPool ? 'secondary' : 'outline'}
               className='h-7 text-xs'
               onClick={() => setOnlyThisPool((v) => !v)}
@@ -515,13 +532,13 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
             >
               {paused ? (
                 <>
-                  <Play className='size-3.5' />
-                  恢复
+                  <Play className='size-3.5' aria-hidden='true' />
+                  恢复事件流
                 </>
               ) : (
                 <>
-                  <Pause className='size-3.5' />
-                  暂停
+                  <Pause className='size-3.5' aria-hidden='true' />
+                  暂停事件流
                 </>
               )}
             </Button>
@@ -530,11 +547,12 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
               size='sm'
               variant='ghost'
               className='h-7 text-xs'
+              aria-label='清空实时路由事件'
               disabled={events.length === 0}
               onClick={() => setEvents([])}
             >
-              <Trash2 className='size-3.5' />
-              清空
+              <Trash2 className='size-3.5' aria-hidden='true' />
+              清空事件
             </Button>
           </div>
         </div>
@@ -552,15 +570,25 @@ export function PoolExplainTab({ pool }: { pool: SchedulerPool }) {
             推送实时调度轨迹…
           </div>
         ) : (
-          <div className='max-h-80 overflow-y-auto rounded-lg border'>
+          <div
+            tabIndex={0}
+            role='region'
+            aria-label='实时路由决策流'
+            className='max-h-80 overflow-y-auto rounded-lg border focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+          >
             <Table>
+              <TableCaption className='sr-only'>
+                实时路由决策流事件
+              </TableCaption>
               <TableHeader>
                 <TableRow>
-                  <TableHead>时间</TableHead>
-                  <TableHead>事件</TableHead>
-                  <TableHead>节点 / 模型</TableHead>
-                  <TableHead>粘性 / 结果</TableHead>
-                  <TableHead className='text-right'>排队耗时</TableHead>
+                  <TableHead scope='col'>时间</TableHead>
+                  <TableHead scope='col'>事件</TableHead>
+                  <TableHead scope='col'>节点 / 模型</TableHead>
+                  <TableHead scope='col'>粘性 / 结果</TableHead>
+                  <TableHead scope='col' className='text-right'>
+                    排队耗时
+                  </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>

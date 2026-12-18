@@ -48,6 +48,7 @@ const state = vi.hoisted(() => ({
   }>,
   confirm: undefined as ConfirmProps | undefined,
   mutateCalls: [] as MaintenanceRequest[],
+  mutationError: null as Error | null,
   invalidateQueries: vi.fn(),
   cancelQueries: vi.fn(),
   setQueryData: vi.fn(),
@@ -79,14 +80,29 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
   }),
   useMutation: ({
     mutationFn,
+    onSuccess,
+    onError,
   }: {
     mutationFn: (request: MaintenanceRequest) => Promise<MaintenanceSnapshot>
+    onSuccess?: (snap: MaintenanceSnapshot) => void
+    onError?: (err: Error) => void
   }) => ({
     isPending: false,
+    isError: state.mutationError !== null,
+    error: state.mutationError,
     variables: undefined,
+    reset: () => {
+      state.mutationError = null
+    },
     mutate: (request: MaintenanceRequest) => {
       state.mutateCalls.push(request)
-      void mutationFn(request)
+      state.mutationError = null
+      void Promise.resolve(mutationFn(request))
+        .then((snap) => onSuccess?.(snap))
+        .catch((err: Error) => {
+          state.mutationError = err
+          onError?.(err)
+        })
     },
   }),
   useQuery: ({ queryKey }: { queryKey: string[] }) => {
@@ -146,7 +162,12 @@ vi.mock('@tanstack/react-router', () => ({
 vi.mock('@/components/confirm-dialog', () => ({
   ConfirmDialog: (props: ConfirmProps) => {
     state.confirm = props
-    return props.open ? <div>{props.desc}</div> : null
+    return props.open ? (
+      <div>
+        {props.desc}
+        {props.children}
+      </div>
+    ) : null
   },
 }))
 
@@ -293,6 +314,7 @@ beforeEach(() => {
   state.buttons = []
   state.confirm = undefined
   state.mutateCalls = []
+  state.mutationError = null
   vi.mocked(startMaintenance).mockResolvedValue(baseSnapshot())
 })
 
@@ -721,6 +743,50 @@ describe('CragGeminiKernelRow', () => {
     expect(startMaintenance).toHaveBeenCalledExactlyOnceWith({
       action: 'rollback',
       force: true,
+    })
+  })
+
+  it('keeps ConfirmDialog open with inline error when startMaintenance rejects and folds overflow actions into dropdown when >3 actions exist', async () => {
+    state.maintenance = baseSnapshot({
+      supports_remote_releases: false,
+      payload: {
+        state: 'installed',
+        version: '0.4.2',
+        cli_version: '1.5.9',
+        activation_required: false,
+        issue: null,
+      },
+      rollback: { available: true, version: '0.4.1' },
+    })
+    const html = renderRow({
+      remoteVersions: undefined,
+    })
+    // >3 actions (latest, selected, pin, rollback): top-level shows overflow trigger button instead of crowded rollback button.
+    expect(html).toContain('aria-label="更多 CRAGGemini 操作"')
+
+    vi.mocked(startMaintenance).mockRejectedValueOnce(new Error('后端维护忙'))
+    const latestButton = state.buttons.find(
+      (btn) => btn['aria-label'] === '一键将 CRAGGemini 更新到最新版本 0.4.6'
+    )
+    latestButton?.onClick?.({} as never)
+    renderRow({
+      remoteVersions: undefined,
+    })
+    state.confirm?.handleConfirm?.()
+    await vi.waitFor(() => {
+      const dialogHtml = renderRow({
+        remoteVersions: undefined,
+      })
+      expect(dialogHtml).toContain('后端维护忙')
+      expect(state.confirm?.open).toBe(true)
+    })
+
+    // Retrying and succeeding closes ConfirmDialog cleanly.
+    vi.mocked(startMaintenance).mockResolvedValueOnce(baseSnapshot())
+    state.confirm?.handleConfirm?.()
+    await vi.waitFor(() => {
+      renderRow({ remoteVersions: undefined })
+      expect(state.confirm).toBeUndefined()
     })
   })
 })

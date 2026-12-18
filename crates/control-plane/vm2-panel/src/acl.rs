@@ -32,6 +32,7 @@ pub const PANEL_VIEWS: &[&str] = &[
     "statistics",
     "database",
     "settings",
+    "plugins",
     "users",
     "wrap",
     "billing",

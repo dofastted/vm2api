@@ -44,6 +44,7 @@ import {
   GeminiInlineQuotaPanel,
   GeminiProjectChip,
 } from '@/features/vm/gemini-account-quota'
+import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import { CodexQuotaRetry } from '@/features/vm/openai-quota-actions'
 import {
   SchedulableSwitch,
@@ -750,6 +751,7 @@ export const VmBlade = memo(function VmBlade({
           </span>
         ) : null}
         <div className='col-span-2 flex min-w-0 flex-wrap items-center gap-1.5 empty:hidden'>
+          <OpenAiDegradationBadge vm={vm} compact />
           <GeminiMockBadge vm={vm} />
           <SupplierBadge
             vm={vm}

@@ -1182,91 +1182,8 @@ impl SchedulerPersistenceStore {
             .await
             .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
 
-        let pool_rows = match client
-            .query(
-                "SELECT id, slug, name, enabled, exclusive_members, provider_scope, plan_tags_json,
-                        pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback,
-                        intra_tier_strategy, session_queue_max, session_queue_timeout_ms,
-                        queue_wait_ms, queue_max, machine_sticky_enabled, machine_ttl_seconds,
-                        session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
-                        session_overflow_policy, system_prompt_mode, system_prompt_preset,
-                        system_prompt_text, client_system_policy, jev_profile,
-                        required_runtime_capabilities_json, allowed_models_json,
-                        prompt_mask_mode
-                 FROM scheduler_pools
-                 ORDER BY sort_order ASC, id ASC",
-                &[],
-            )
-            .await
-        {
-            Ok(rows) => rows,
-            Err(e) if is_pg_missing_table(&e) => return Ok(None),
-            Err(e) if is_pg_undefined_column(&e) => match client
-                .query(
-                    "SELECT id, slug, name, enabled, exclusive_members, provider_scope, plan_tags_json,
-                            pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback,
-                            intra_tier_strategy, session_queue_max, session_queue_timeout_ms,
-                            queue_wait_ms, queue_max, machine_sticky_enabled, machine_ttl_seconds,
-                            session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
-                            session_overflow_policy, system_prompt_mode, system_prompt_preset,
-                            system_prompt_text, client_system_policy, jev_profile,
-                            required_runtime_capabilities_json, allowed_models_json,
-                            'inherit'::text AS prompt_mask_mode
-                     FROM scheduler_pools
-                     ORDER BY sort_order ASC, id ASC",
-                    &[],
-                )
-                .await
-            {
-                Ok(rows) => rows,
-                Err(e2) if is_pg_missing_table(&e2) => return Ok(None),
-                Err(e2) if is_pg_undefined_column(&e2) => match client
-                    .query(
-                        "SELECT id, slug, name, enabled, exclusive_members, provider_scope, plan_tags_json,
-                                pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback,
-                                intra_tier_strategy, session_queue_max, session_queue_timeout_ms,
-                                queue_wait_ms, queue_max, machine_sticky_enabled, machine_ttl_seconds,
-                                session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
-                                session_overflow_policy, system_prompt_mode, system_prompt_preset,
-                                system_prompt_text, client_system_policy, jev_profile,
-                                required_runtime_capabilities_json,
-                                '[]'::text AS allowed_models_json,
-                                'inherit'::text AS prompt_mask_mode
-                         FROM scheduler_pools
-                         ORDER BY sort_order ASC, id ASC",
-                        &[],
-                    )
-                    .await
-                {
-                    Ok(rows) => rows,
-                    Err(e3) if is_pg_missing_table(&e3) => return Ok(None),
-                    Err(e3) if is_pg_undefined_column(&e3) => match client
-                        .query(
-                            "SELECT id, slug, name, enabled, exclusive_members, provider_scope, plan_tags_json,
-                                    pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback,
-                                    intra_tier_strategy, session_queue_max, session_queue_timeout_ms,
-                                    queue_wait_ms, queue_max, machine_sticky_enabled, machine_ttl_seconds,
-                                    session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
-                                    session_overflow_policy, system_prompt_mode, system_prompt_preset,
-                                    system_prompt_text, client_system_policy, jev_profile,
-                                    '[]'::text AS required_runtime_capabilities_json,
-                                    '[]'::text AS allowed_models_json,
-                                    'inherit'::text AS prompt_mask_mode
-                             FROM scheduler_pools
-                             ORDER BY sort_order ASC, id ASC",
-                            &[],
-                        )
-                        .await
-                    {
-                        Ok(rows) => rows,
-                        Err(e4) if is_pg_missing_table(&e4) => return Ok(None),
-                        Err(e4) => return Err(StoreError::Database(pg_err_msg(&e4))),
-                    },
-                    Err(e3) => return Err(StoreError::Database(pg_err_msg(&e3))),
-                },
-                Err(e2) => return Err(StoreError::Database(pg_err_msg(&e2))),
-            },
-            Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
+        let Some(pool_rows) = query_scheduler_pool_rows(&client).await? else {
+            return Ok(None);
         };
 
         let member_rows = match client
@@ -1520,6 +1437,9 @@ impl SchedulerPersistenceStore {
             return Ok(None);
         }
 
+        let routing_snap = fleet.routing();
+        let routing_strategies = resolve_routing_strategies(&routing_snap.raw);
+
         let mut pools: Vec<PoolConfig> = Vec::with_capacity(pool_rows.len() + 5);
         let mut pools_by_id: HashSet<String> = HashSet::with_capacity(pool_rows.len() + 5);
         let mut trusted_downgrade_pool_ids: Vec<PoolId> = Vec::new();
@@ -1570,16 +1490,15 @@ impl SchedulerPersistenceStore {
             let raw_prompt_mask_mode: String =
                 r.try_get(29).unwrap_or_else(|_| "inherit".to_string());
 
+            let raw_idle_first: Option<i32> = r.try_get::<_, Option<i32>>(30).ok().flatten();
+
             let members = members_by_pool.remove(&id).unwrap_or_default();
-            let unbound_idle_first_window_seconds = if matches!(
+            let unbound_idle_first_window_seconds = resolve_db_pool_idle_first_window_seconds(
+                raw_idle_first,
                 main_pool,
-                Some(MainPoolKind::Anthropic | MainPoolKind::Google)
-            ) || provider_scope == ProviderScope::Mixed
-            {
-                300
-            } else {
-                0
-            };
+                provider_scope,
+                routing_strategies.idle_first_window_seconds,
+            );
             let pool_id = PoolId::from(id.as_str());
             if enabled && pool_role == PoolRole::Downgrade {
                 trusted_downgrade_pool_ids.push(pool_id.clone());
@@ -1606,7 +1525,11 @@ impl SchedulerPersistenceStore {
                 sort_order,
                 fallback_pool_id,
                 allow_cross_prompt_fallback,
-                intra_tier_strategy: parse_intra_tier_strategy(&raw_strategy),
+                intra_tier_strategy: resolve_db_pool_intra_tier_strategy(
+                    &raw_strategy,
+                    provider_scope,
+                    routing_strategies,
+                ),
                 session_queue_max: raw_sq_max.clamp(1, 128) as u32,
                 session_queue_timeout_ms: raw_sq_timeout.clamp(1_000, 300_000) as u64,
                 queue_wait_ms: raw_q_wait.clamp(0, 600_000) as u64,
@@ -1657,6 +1580,7 @@ impl SchedulerPersistenceStore {
         let make_virtual = |id: &str,
                             name: &str,
                             provider_scope: ProviderScope,
+                            intra_tier_strategy: IntraTierStrategy,
                             prompt_mode: SystemPromptMode,
                             idle_first_window: u64,
                             machine_sticky_enabled: bool,
@@ -1670,7 +1594,7 @@ impl SchedulerPersistenceStore {
             provider_scope,
             main_pool: MainPoolKind::from_provider_scope(provider_scope),
             sort_order: 10_000,
-            intra_tier_strategy: IntraTierStrategy::Balanced,
+            intra_tier_strategy,
             session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
             unbound_idle_first_window_seconds: idle_first_window,
             system_prompt_mode: prompt_mode,
@@ -1686,8 +1610,9 @@ impl SchedulerPersistenceStore {
                 "__virtual_claude__",
                 "Virtual Legacy Claude",
                 ProviderScope::Anthropic,
+                routing_strategies.global,
                 SystemPromptMode::InheritGlobal,
-                300,
+                routing_strategies.idle_first_window_seconds,
                 true,
                 86_400,
                 claude_members,
@@ -1696,6 +1621,7 @@ impl SchedulerPersistenceStore {
                 "__virtual_codex__",
                 "Virtual Legacy Codex",
                 ProviderScope::Openai,
+                routing_strategies.codex,
                 SystemPromptMode::Passthrough,
                 0,
                 true,
@@ -1706,8 +1632,9 @@ impl SchedulerPersistenceStore {
                 "__virtual_gemini__",
                 "Virtual Legacy Gemini",
                 ProviderScope::Google,
+                routing_strategies.gemini,
                 SystemPromptMode::Passthrough,
-                300,
+                routing_strategies.idle_first_window_seconds,
                 false,
                 1_800,
                 gemini_members,
@@ -1716,6 +1643,7 @@ impl SchedulerPersistenceStore {
                 "__virtual_api__",
                 "Virtual Legacy API",
                 ProviderScope::Api,
+                routing_strategies.global,
                 SystemPromptMode::InheritGlobal,
                 0,
                 true,
@@ -1726,8 +1654,9 @@ impl SchedulerPersistenceStore {
                 "__virtual_all__",
                 "Virtual Legacy All",
                 ProviderScope::Mixed,
+                routing_strategies.global,
                 SystemPromptMode::InheritGlobal,
-                300,
+                routing_strategies.idle_first_window_seconds,
                 true,
                 86_400,
                 all_members,
@@ -1740,7 +1669,6 @@ impl SchedulerPersistenceStore {
             }
         }
 
-        let routing_snap = fleet.routing();
         let global_prompt_policy = resolve_global_prompt_policy_from_routing(&routing_snap.raw);
         let credential_health = resolve_credential_health_policy_from_routing(&routing_snap.raw);
 
@@ -1813,6 +1741,117 @@ fn parse_pool_role(raw: &str) -> PoolRole {
     }
 }
 
+async fn query_scheduler_pool_rows(
+    client: &tokio_postgres::Client,
+) -> Result<Option<Vec<tokio_postgres::Row>>, StoreError> {
+    const OPTIONAL_TAILS: [(&str, &str, &str); 4] = [
+        (
+            "required_runtime_capabilities_json",
+            "allowed_models_json",
+            "prompt_mask_mode",
+        ),
+        (
+            "required_runtime_capabilities_json",
+            "allowed_models_json",
+            "'inherit'::text AS prompt_mask_mode",
+        ),
+        (
+            "required_runtime_capabilities_json",
+            "'[]'::text AS allowed_models_json",
+            "'inherit'::text AS prompt_mask_mode",
+        ),
+        (
+            "'[]'::text AS required_runtime_capabilities_json",
+            "'[]'::text AS allowed_models_json",
+            "'inherit'::text AS prompt_mask_mode",
+        ),
+    ];
+    for (caps_col, models_col, mask_col) in OPTIONAL_TAILS {
+        for idle_col in [
+            "unbound_idle_first_window_seconds",
+            "NULL::integer AS unbound_idle_first_window_seconds",
+        ] {
+            let sql = format!(
+                "SELECT id, slug, name, enabled, exclusive_members, provider_scope, plan_tags_json,
+                        pool_role, sort_order, fallback_pool_id, allow_cross_prompt_fallback,
+                        intra_tier_strategy, session_queue_max, session_queue_timeout_ms,
+                        queue_wait_ms, queue_max, machine_sticky_enabled, machine_ttl_seconds,
+                        session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
+                        session_overflow_policy, system_prompt_mode, system_prompt_preset,
+                        system_prompt_text, client_system_policy, jev_profile,
+                        {caps_col}, {models_col}, {mask_col}, {idle_col}
+                 FROM scheduler_pools
+                 ORDER BY sort_order ASC, id ASC"
+            );
+            match client.query(&sql, &[]).await {
+                Ok(rows) => return Ok(Some(rows)),
+                Err(e) if is_pg_missing_table(&e) => return Ok(None),
+                Err(e) if is_pg_undefined_column(&e) => continue,
+                Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
+            }
+        }
+    }
+    Err(StoreError::Database(
+        "scheduler_pools schema incompatible with all column fallbacks".to_string(),
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedRoutingStrategies {
+    global: IntraTierStrategy,
+    codex: IntraTierStrategy,
+    gemini: IntraTierStrategy,
+    idle_first_window_seconds: u64,
+}
+
+fn parse_main_pool_strategy(raw: Option<&Value>) -> Option<IntraTierStrategy> {
+    let s = raw.and_then(Value::as_str)?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "fill" => Some(IntraTierStrategy::Fill),
+        "cache_first" | "cache-first" => Some(IntraTierStrategy::CacheFirst),
+        "balanced" | "least_inflight_swrr" | "round_robin" => Some(IntraTierStrategy::Balanced),
+        _ => None,
+    }
+}
+
+fn resolve_routing_strategies(routing: &Value) -> ResolvedRoutingStrategies {
+    let global = parse_main_pool_strategy(routing.pointer("/pool/strategy"))
+        .unwrap_or(IntraTierStrategy::Balanced);
+    let codex = parse_main_pool_strategy(routing.pointer("/codex/pool/strategy")).unwrap_or(global);
+    let gemini =
+        parse_main_pool_strategy(routing.pointer("/gemini/pool/strategy")).unwrap_or(global);
+    let idle_first_window_seconds = routing
+        .pointer("/pool/unbound_idle_first_window_seconds")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| v.round().clamp(0.0, 86_400.0) as u64)
+        .unwrap_or(300);
+    ResolvedRoutingStrategies {
+        global,
+        codex,
+        gemini,
+        idle_first_window_seconds,
+    }
+}
+
+fn resolve_db_pool_intra_tier_strategy(
+    raw: &str,
+    scope: ProviderScope,
+    strategies: ResolvedRoutingStrategies,
+) -> IntraTierStrategy {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "inherit" {
+        return match scope {
+            ProviderScope::Openai => strategies.codex,
+            ProviderScope::Google => strategies.gemini,
+            ProviderScope::Anthropic | ProviderScope::Api | ProviderScope::Mixed => {
+                strategies.global
+            }
+        };
+    }
+    parse_intra_tier_strategy(raw)
+}
+
 fn parse_intra_tier_strategy(raw: &str) -> IntraTierStrategy {
     match raw.trim().to_ascii_lowercase().as_str() {
         "fill" => IntraTierStrategy::Fill,
@@ -1820,6 +1859,26 @@ fn parse_intra_tier_strategy(raw: &str) -> IntraTierStrategy {
         "ordered" => IntraTierStrategy::Ordered,
         "least_inflight_swrr" => IntraTierStrategy::LeastInflightSwrr,
         _ => IntraTierStrategy::Balanced,
+    }
+}
+
+fn resolve_db_pool_idle_first_window_seconds(
+    raw_override: Option<i32>,
+    main_pool: Option<MainPoolKind>,
+    provider_scope: ProviderScope,
+    global_idle_first_window_seconds: u64,
+) -> u64 {
+    if let Some(secs) = raw_override {
+        return secs.clamp(0, 86_400) as u64;
+    }
+    if matches!(
+        main_pool,
+        Some(MainPoolKind::Anthropic | MainPoolKind::Google)
+    ) || provider_scope == ProviderScope::Mixed
+    {
+        global_idle_first_window_seconds
+    } else {
+        0
     }
 }
 
@@ -2209,4 +2268,110 @@ fn assemble_proxy_url(
         return Some(format!("socks5h://{rest}"));
     }
     Some(raw_trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod strategy_resolution_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn routing_strategies_and_db_inherit_resolve_without_hardcoded_balanced() {
+        let routing = json!({
+            "pool": {
+                "strategy": "cache_first",
+                "unbound_idle_first_window_seconds": 120
+            },
+            "codex": { "pool": { "strategy": "fill" } },
+            "gemini": { "pool": { "strategy": null } }
+        });
+        let resolved = resolve_routing_strategies(&routing);
+        assert_eq!(resolved.global, IntraTierStrategy::CacheFirst);
+        assert_eq!(resolved.codex, IntraTierStrategy::Fill);
+        assert_eq!(resolved.gemini, IntraTierStrategy::CacheFirst);
+        assert_eq!(resolved.idle_first_window_seconds, 120);
+
+        // Inherited DB pools resolve per scope.
+        assert_eq!(
+            resolve_db_pool_intra_tier_strategy("inherit", ProviderScope::Anthropic, resolved),
+            IntraTierStrategy::CacheFirst
+        );
+        assert_eq!(
+            resolve_db_pool_intra_tier_strategy("INHERIT", ProviderScope::Openai, resolved),
+            IntraTierStrategy::Fill
+        );
+        assert_eq!(
+            resolve_db_pool_intra_tier_strategy("", ProviderScope::Google, resolved),
+            IntraTierStrategy::CacheFirst
+        );
+        assert_eq!(
+            resolve_db_pool_intra_tier_strategy("inherit", ProviderScope::Mixed, resolved),
+            IntraTierStrategy::CacheFirst
+        );
+
+        // Explicit DB pool strategies stay untouched.
+        assert_eq!(
+            resolve_db_pool_intra_tier_strategy("ordered", ProviderScope::Anthropic, resolved),
+            IntraTierStrategy::Ordered
+        );
+        assert_eq!(
+            resolve_db_pool_intra_tier_strategy(
+                "least_inflight_swrr",
+                ProviderScope::Openai,
+                resolved
+            ),
+            IntraTierStrategy::LeastInflightSwrr
+        );
+        assert_eq!(
+            resolve_db_pool_intra_tier_strategy("fill", ProviderScope::Google, resolved),
+            IntraTierStrategy::Fill
+        );
+
+        // Per-pool unbound_idle_first_window_seconds override (migration 029) & scope inheritance.
+        assert_eq!(
+            resolve_db_pool_idle_first_window_seconds(
+                Some(450),
+                Some(MainPoolKind::Openai),
+                ProviderScope::Openai,
+                120
+            ),
+            450
+        );
+        assert_eq!(
+            resolve_db_pool_idle_first_window_seconds(
+                Some(0),
+                Some(MainPoolKind::Anthropic),
+                ProviderScope::Anthropic,
+                120
+            ),
+            0
+        );
+        assert_eq!(
+            resolve_db_pool_idle_first_window_seconds(
+                Some(999_999),
+                Some(MainPoolKind::Google),
+                ProviderScope::Google,
+                120
+            ),
+            86_400
+        );
+        assert_eq!(
+            resolve_db_pool_idle_first_window_seconds(
+                None,
+                Some(MainPoolKind::Anthropic),
+                ProviderScope::Anthropic,
+                120
+            ),
+            120
+        );
+        assert_eq!(
+            resolve_db_pool_idle_first_window_seconds(
+                None,
+                Some(MainPoolKind::Openai),
+                ProviderScope::Openai,
+                120
+            ),
+            0
+        );
+    }
 }

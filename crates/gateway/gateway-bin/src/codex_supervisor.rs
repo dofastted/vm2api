@@ -239,6 +239,9 @@ pub struct CodexKernelDiagnosis {
     pub idle: bool,
     /// Which kernel mode currently tracks this slot in the supervisor, if any.
     pub tracked_owner: Option<CodexKernelMode>,
+    /// True only when the probed target passed strict HTTP 200 + JSON `ok === true` AND (for any
+    /// per-slot probe) per-slot identity/ABI verification.
+    pub healthy: bool,
 }
 
 /// True when `candidate` resolves to the same Unix socket as `shared` (exact path, canonical
@@ -682,8 +685,17 @@ impl CodexKernelSupervisor {
     /// it, and never unlinks a stale socket.
     async fn per_slot_health(&self, vm_id: &str) -> CodexUdsJsonResponse {
         let ps = self.per_slot_paths(vm_id);
-        let tok = read_codex_token_file(&ps.token_path);
-        self.health_socket(&ps.sock_path, tok.as_deref(), HEALTH_TIMEOUT_MS)
+        self.per_slot_health_socket(vm_id, &ps.sock_path).await
+    }
+
+    async fn per_slot_health_socket(&self, vm_id: &str, sock_path: &Path) -> CodexUdsJsonResponse {
+        let ps = self.per_slot_paths(vm_id);
+        let sibling_token = sock_path
+            .parent()
+            .map(|dir| dir.join("internal.token"))
+            .and_then(|p| read_codex_token_file(&p));
+        let tok = sibling_token.or_else(|| read_codex_token_file(&ps.token_path));
+        self.health_socket(sock_path, tok.as_deref(), HEALTH_TIMEOUT_MS)
             .await
     }
 
@@ -727,8 +739,9 @@ impl CodexKernelSupervisor {
         self.diagnose_kernel_with_runtime_socket(vm_id, None).await
     }
 
-    /// Like [`Self::diagnose_kernel`], additionally rejecting per-slot fallback when the slot
-    /// record's `runtime.codex_kernel_socket` aliases the shared daemon socket.
+    /// Like [`Self::diagnose_kernel`], resolving the effective per-slot socket with the same
+    /// precedence as inference (`vm.kernel_socket` -> `vm.runtime.codex_kernel_socket` -> default
+    /// per-slot socket) and rejecting shared-socket aliasing and per-slot identity mismatches.
     pub async fn diagnose_kernel_with_runtime_socket(
         &self,
         vm_id: &str,
@@ -737,17 +750,43 @@ impl CodexKernelSupervisor {
         let owner = self.slot_owner(vm_id);
         let shared_paths = self.shared_paths();
         let ps_paths = self.per_slot_paths(vm_id);
-        let aliased = runtime_socket.is_some_and(|p| sockets_alias(p, &shared_paths.sock_path))
-            || sockets_alias(&ps_paths.sock_path, &shared_paths.sock_path);
+        let explicit_aliased =
+            runtime_socket.is_some_and(|p| sockets_alias(p, &shared_paths.sock_path));
+        let explicit_custom_override =
+            runtime_socket.is_some_and(|p| p != ps_paths.sock_path.as_path());
+        // Mirror `codex_uds.rs:1129-1168` exact inference target selection:
+        // - If an explicit socket is configured and exists (and doesn't alias shared), probe it.
+        // - If an explicit custom socket is missing while shared mode has a shared socket on disk,
+        //   inference routes to shared (never to a stale default per-slot socket).
+        // - If an explicit custom socket is missing AND (per-slot mode OR no shared socket exists
+        //   on disk), inference falls through to an existing default per-slot socket.
+        let shared_socket_present =
+            self.mode == CodexKernelMode::Shared && shared_paths.sock_path.exists();
+        let effective_per_slot_sock: &Path = match runtime_socket {
+            Some(p)
+                if !explicit_aliased
+                    && !p.exists()
+                    && !shared_socket_present
+                    && ps_paths.sock_path.exists() =>
+            {
+                &ps_paths.sock_path
+            }
+            Some(p) => p,
+            None => &ps_paths.sock_path,
+        };
+        let aliased =
+            explicit_aliased || sockets_alias(effective_per_slot_sock, &shared_paths.sock_path);
 
         if let Some(shared) = self.shared_account_health(vm_id).await {
             if shared.status != 404 {
+                let healthy = is_healthy_health_response(&shared);
                 return CodexKernelDiagnosis {
                     serving_mode: CodexKernelMode::Shared,
                     health: shared,
                     shared_account_missing: None,
                     idle: false,
                     tracked_owner: owner,
+                    healthy,
                 };
             }
             let missing =
@@ -761,18 +800,22 @@ impl CodexKernelSupervisor {
                     shared_account_missing: Some(missing),
                     idle: false,
                     tracked_owner: owner,
+                    healthy: false,
                 };
             }
-            if !ps_paths.sock_path.exists() {
+            if !effective_per_slot_sock.exists() {
                 return CodexKernelDiagnosis {
                     serving_mode: CodexKernelMode::Shared,
                     health: shared,
                     shared_account_missing: Some(missing),
-                    idle: owner.is_none(),
+                    idle: owner.is_none() && !explicit_custom_override,
                     tracked_owner: owner,
+                    healthy: false,
                 };
             }
-            let per_slot = self.per_slot_health(vm_id).await;
+            let per_slot = self
+                .per_slot_health_socket(vm_id, effective_per_slot_sock)
+                .await;
             if is_healthy_per_slot_response(&per_slot, vm_id) {
                 return CodexKernelDiagnosis {
                     serving_mode: CodexKernelMode::PerSlot,
@@ -780,15 +823,17 @@ impl CodexKernelSupervisor {
                     shared_account_missing: Some(missing),
                     idle: false,
                     tracked_owner: owner,
+                    healthy: true,
                 };
             }
-            let idle = owner.is_none() && per_slot.is_not_listening();
+            let idle = owner.is_none() && !explicit_custom_override && per_slot.is_not_listening();
             return CodexKernelDiagnosis {
                 serving_mode: CodexKernelMode::Shared,
                 health: shared,
                 shared_account_missing: Some(missing),
                 idle,
                 tracked_owner: owner,
+                healthy: false,
             };
         }
 
@@ -801,10 +846,31 @@ impl CodexKernelSupervisor {
                 shared_account_missing: None,
                 idle: false,
                 tracked_owner: owner,
+                healthy: false,
             };
         }
-        let per_slot = self.per_slot_health(vm_id).await;
+        let mut per_slot = self
+            .per_slot_health_socket(vm_id, effective_per_slot_sock)
+            .await;
         let per_slot_ok = is_healthy_per_slot_response(&per_slot, vm_id);
+        if !per_slot_ok && per_slot.ok {
+            let reason = if per_slot
+                .json
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(is_shared_daemon_health_json)
+            {
+                "codex_kernel_shared_mismatch"
+            } else if is_healthy_health_response(&per_slot) {
+                "codex_kernel_vm_mismatch"
+            } else {
+                "codex_kernel_unhealthy"
+            };
+            per_slot.ok = false;
+            if per_slot.error.is_none() {
+                per_slot.error = Some(reason.to_owned());
+            }
+        }
         let idle = !per_slot_ok
             && self.mode == CodexKernelMode::PerSlot
             && per_slot.is_not_listening()
@@ -819,6 +885,7 @@ impl CodexKernelSupervisor {
             shared_account_missing: None,
             idle,
             tracked_owner: owner,
+            healthy: per_slot_ok,
         }
     }
 
@@ -3164,6 +3231,238 @@ mod diagnose_kernel_tests {
         }
 
         per_slot_task.abort();
+    }
+
+    #[tokio::test]
+    async fn followup_p1_missing_shared_socket_still_enforces_per_slot_identity_and_blocks_slotexec()
+     {
+        let _gate = TEST_FORK_LISTENER_GATE.write().await;
+        let fx = Fixture::new();
+        // Deliberately NO shared socket on disk while mode == Shared.
+        assert!(!fx.sup.shared_paths().sock_path.exists());
+        let vm = json!({
+            "id": "vm-a",
+            "runtime": { "type": "host" }
+        });
+
+        for (label, body) in [
+            ("wrong vm_id", r#"{"ok":true,"abi":1,"vm_id":"vm-other"}"#),
+            (
+                "shared ABI 2 daemon",
+                r#"{"ok":true,"abi":2,"registry_state":"ready","accounts":{"total":1}}"#,
+            ),
+        ] {
+            let (_h, per_slot_task) = fx.per_slot((200, body));
+            let fact = crate::cp_wire::diagnose::codex_kernel_health_for_vm(&fx.sup, &vm).await;
+            assert_eq!(fact["ok"], false, "{label}: {fact}");
+            let check = crate::cp_wire::diagnose::kernel_check("codex", true, &fact, false);
+            assert_eq!(check["status"], "error", "{label}: {check}");
+            assert_eq!(check["code"], "codex_kernel_unhealthy", "{label}: {check}");
+            let (slotexec_ok, slotexec_st, slotexec_code) =
+                crate::cp_wire::slotexec::codex_kernel_slotexec_check(&fact);
+            assert!(!slotexec_ok, "{label}: slotexec must not mark ready");
+            assert_eq!(slotexec_st, "error", "{label}");
+            assert_eq!(slotexec_code, Some("codex_kernel_unhealthy"), "{label}");
+            per_slot_task.abort();
+            let _ = fs::remove_file(fx.sup.per_slot_paths("vm-a").sock_path);
+        }
+    }
+
+    #[tokio::test]
+    async fn followup_p1_top_level_kernel_socket_shared_alias_rejects_stale_per_slot_listener() {
+        let _gate = TEST_FORK_LISTENER_GATE.write().await;
+        let fx = Fixture::new();
+        let (_s, shared_task) = fx.shared((
+            404,
+            r#"{"error":{"code":"account_unknown","message":"unknown account vm-a","type":"kin_error"}}"#,
+        ));
+        let (per_slot_hits, per_slot_task) = fx.per_slot((200, PER_SLOT_OK));
+
+        // Top-level `kernel_socket` (inference's highest-priority field) points to shared daemon.
+        let vm_top_ks = json!({
+            "id": "vm-a",
+            "kernel_socket": fx.sup.shared_paths().sock_path.to_string_lossy(),
+            "runtime": { "type": "host" }
+        });
+        let fact = crate::cp_wire::diagnose::codex_kernel_health_for_vm(&fx.sup, &vm_top_ks).await;
+        assert_eq!(
+            fact["ok"], false,
+            "top-level kernel_socket pointing to shared daemon must fail: {fact}"
+        );
+        assert_eq!(fact["mode"], "shared", "{fact}");
+        assert_ne!(fact["idle"], true, "{fact}");
+        assert_eq!(
+            per_slot_hits.load(Ordering::SeqCst),
+            0,
+            "stale default per-slot socket must not be probed"
+        );
+        let (slotexec_ok, slotexec_st, slotexec_code) =
+            crate::cp_wire::slotexec::codex_kernel_slotexec_check(&fact);
+        assert!(!slotexec_ok);
+        assert_eq!(slotexec_st, "error");
+        assert_eq!(slotexec_code, Some("codex_kernel_unhealthy"));
+
+        // Explicit custom non-shared top-level `kernel_socket` that exists is probed directly
+        // instead of the default per-slot socket (matching inference).
+        let custom_sock = fx.root.join("custom-vm-a.sock");
+        let (custom_hits, custom_task) = serve(&custom_sock, |_| {
+            (200, r#"{"ok":true,"abi":1,"vm_id":"vm-a","proxy_ok":true}"#)
+        });
+        let vm_custom_ks = json!({
+            "id": "vm-a",
+            "kernel_socket": custom_sock.to_string_lossy(),
+            "runtime": { "type": "host" }
+        });
+        let custom_fact =
+            crate::cp_wire::diagnose::codex_kernel_health_for_vm(&fx.sup, &vm_custom_ks).await;
+        assert_eq!(custom_fact["ok"], true, "{custom_fact}");
+        assert_eq!(custom_fact["mode"], "per-slot", "{custom_fact}");
+        assert_eq!(custom_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            per_slot_hits.load(Ordering::SeqCst),
+            0,
+            "default per-slot socket must not be probed when explicit custom kernel_socket exists"
+        );
+
+        custom_task.abort();
+        per_slot_task.abort();
+        shared_task.abort();
+    }
+
+    #[tokio::test]
+    async fn followup_p1_missing_explicit_custom_kernel_socket_does_not_fall_back_to_stale_default_socket()
+     {
+        let _gate = TEST_FORK_LISTENER_GATE.write().await;
+        let fx = Fixture::new();
+        let (_s, shared_task) = fx.shared((
+            404,
+            r#"{"error":{"code":"account_unknown","message":"unknown account vm-a","type":"kin_error"}}"#,
+        ));
+        let (per_slot_hits, per_slot_task) =
+            fx.per_slot((200, r#"{"ok":true,"abi":1,"vm_id":"vm-a","proxy_ok":true}"#));
+
+        // Explicit custom `kernel_socket` does NOT exist on disk. Inference (`codex_uds.rs`) routes
+        // to the live shared daemon (404), never to the stale default per-slot socket.
+        let missing_custom = fx.root.join("missing-custom.sock");
+        assert!(!missing_custom.exists());
+        let vm = json!({
+            "id": "vm-a",
+            "kernel_socket": missing_custom.to_string_lossy(),
+            "runtime": { "type": "host" }
+        });
+
+        let fact = crate::cp_wire::diagnose::codex_kernel_health_for_vm(&fx.sup, &vm).await;
+        assert_eq!(
+            fact["ok"], false,
+            "missing custom kernel_socket must not report healthy via stale default socket: {fact}"
+        );
+        assert_eq!(fact["mode"], "shared", "{fact}");
+        assert_ne!(fact["idle"], true, "{fact}");
+        assert_eq!(
+            per_slot_hits.load(Ordering::SeqCst),
+            0,
+            "stale default per-slot socket must not be probed when explicit custom socket is missing"
+        );
+        let check = crate::cp_wire::diagnose::kernel_check("codex", true, &fact, false);
+        assert_eq!(check["status"], "error", "{check}");
+        assert_eq!(check["code"], "codex_kernel_unhealthy", "{check}");
+        let (slotexec_ok, slotexec_st, slotexec_code) =
+            crate::cp_wire::slotexec::codex_kernel_slotexec_check(&fact);
+        assert!(!slotexec_ok, "slotexec must not mark ready");
+        assert_eq!(slotexec_st, "error");
+        assert_eq!(slotexec_code, Some("codex_kernel_unhealthy"));
+
+        per_slot_task.abort();
+        shared_task.abort();
+    }
+
+    #[tokio::test]
+    async fn followup_p1_round2_per_slot_mode_missing_custom_socket_falls_back_to_live_default_per_slot_kernel()
+     {
+        let _gate = TEST_FORK_LISTENER_GATE.write().await;
+        let mut fx = Fixture::new();
+        fx.sup.mode = CodexKernelMode::PerSlot;
+        let (per_slot_hits, per_slot_task) =
+            fx.per_slot((200, r#"{"ok":true,"abi":1,"vm_id":"vm-a","proxy_ok":true}"#));
+
+        let missing_custom = fx.root.join("missing-custom.sock");
+        assert!(!missing_custom.exists());
+        let vm = json!({
+            "id": "vm-a",
+            "kernel_socket": missing_custom.to_string_lossy(),
+            "runtime": { "type": "host" }
+        });
+
+        let fact = crate::cp_wire::diagnose::codex_kernel_health_for_vm(&fx.sup, &vm).await;
+        assert_eq!(
+            fact["ok"], true,
+            "per-slot mode should probe live default per-slot socket: {fact}"
+        );
+        assert_eq!(fact["mode"], "per-slot", "{fact}");
+        assert_eq!(per_slot_hits.load(Ordering::SeqCst), 1);
+        let check = crate::cp_wire::diagnose::kernel_check("codex", true, &fact, false);
+        assert_eq!(check["status"], "ok", "{check}");
+        let (slotexec_ok, slotexec_st, slotexec_code) =
+            crate::cp_wire::slotexec::codex_kernel_slotexec_check(&fact);
+        assert!(slotexec_ok, "slotexec must mark ready");
+        assert_eq!(slotexec_st, "ok");
+        assert_eq!(slotexec_code, None);
+
+        per_slot_task.abort();
+    }
+
+    #[tokio::test]
+    async fn followup_p1_round2_shared_mode_missing_shared_and_custom_socket_falls_back_to_live_default_per_slot_kernel()
+     {
+        let _gate = TEST_FORK_LISTENER_GATE.write().await;
+        let fx = Fixture::new();
+        assert_eq!(fx.sup.mode(), CodexKernelMode::Shared);
+        assert!(!fx.sup.shared_paths().sock_path.exists());
+        let (per_slot_hits, per_slot_task) =
+            fx.per_slot((200, r#"{"ok":true,"abi":1,"vm_id":"vm-a","proxy_ok":true}"#));
+
+        let missing_custom = fx.root.join("missing-custom.sock");
+        assert!(!missing_custom.exists());
+        let vm = json!({
+            "id": "vm-a",
+            "kernel_socket": missing_custom.to_string_lossy(),
+            "runtime": { "type": "host" }
+        });
+
+        let fact = crate::cp_wire::diagnose::codex_kernel_health_for_vm(&fx.sup, &vm).await;
+        assert_eq!(
+            fact["ok"], true,
+            "shared mode without shared socket should probe live default per-slot socket: {fact}"
+        );
+        assert_eq!(fact["mode"], "per-slot", "{fact}");
+        assert_eq!(per_slot_hits.load(Ordering::SeqCst), 1);
+        let check = crate::cp_wire::diagnose::kernel_check("codex", true, &fact, false);
+        assert_eq!(check["status"], "ok", "{check}");
+        let (slotexec_ok, slotexec_st, slotexec_code) =
+            crate::cp_wire::slotexec::codex_kernel_slotexec_check(&fact);
+        assert!(slotexec_ok, "slotexec must mark ready");
+        assert_eq!(slotexec_st, "ok");
+        assert_eq!(slotexec_code, None);
+
+        // Identity verification is still enforced on the fallback default per-slot socket.
+        per_slot_task.abort();
+        let _ = fs::remove_file(fx.sup.per_slot_paths("vm-a").sock_path);
+        let (_wrong_hits, wrong_task) = fx.per_slot((
+            200,
+            r#"{"ok":true,"abi":1,"vm_id":"vm-other","proxy_ok":true}"#,
+        ));
+        let bad_fact = crate::cp_wire::diagnose::codex_kernel_health_for_vm(&fx.sup, &vm).await;
+        assert_eq!(
+            bad_fact["ok"], false,
+            "wrong vm_id must still fail: {bad_fact}"
+        );
+        let (bad_ok, bad_st, bad_code) =
+            crate::cp_wire::slotexec::codex_kernel_slotexec_check(&bad_fact);
+        assert!(!bad_ok);
+        assert_eq!(bad_st, "error");
+        assert_eq!(bad_code, Some("codex_kernel_unhealthy"));
+
+        wrong_task.abort();
     }
 }
 

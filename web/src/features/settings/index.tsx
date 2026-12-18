@@ -440,6 +440,7 @@ export function SettingsPage() {
                     setDraft((current) => ({ ...current, gemini: next }))
                   }
                   saving={save.isPending}
+                  pendingCards={pendingCards.gemini}
                 />
               ) : null}
               {tab === 'logs' ? (

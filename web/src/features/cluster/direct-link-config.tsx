@@ -6,6 +6,7 @@ import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { directLinkText } from './model'
 import { CLUSTER_NODES_KEY } from './queries'
 
@@ -36,6 +37,7 @@ function DirectLinkForm({ node }: { node: ClusterApiNode }) {
     link?.address || (looksLikeIp(node.host) ? node.host : '')
   )
   const [port, setPort] = useState(link ? String(link.port) : '')
+  const [confirmCloseOpen, setConfirmCloseOpen] = useState(false)
   const path = `/api/panel/cluster/nodes/${encodeURIComponent(node.id)}/direct-link`
   const done = () => qc.invalidateQueries({ queryKey: CLUSTER_NODES_KEY })
   const save = useMutation({
@@ -59,6 +61,7 @@ function DirectLinkForm({ node }: { node: ClusterApiNode }) {
     mutationFn: () => api(path, { method: 'DELETE' }),
     onSuccess: () => {
       toast.success('已关闭直连通道，槽位流量改走 SSH')
+      setConfirmCloseOpen(false)
       setAddress('')
       setPort('')
       done()
@@ -110,23 +113,35 @@ function DirectLinkForm({ node }: { node: ClusterApiNode }) {
       <div className='flex gap-2'>
         <Button
           size='sm'
-          variant='outline'
+          variant='default'
           disabled={busy || !address.trim()}
+          loading={save.isPending}
           onClick={() => save.mutate()}
         >
-          {link ? '保存' : '启用'}
+          {link ? '保存直连配置' : '启用直连通道'}
         </Button>
         {link ? (
           <Button
             size='sm'
-            variant='ghost'
+            variant='destructive-outline'
             disabled={busy}
-            onClick={() => clear.mutate()}
+            onClick={() => setConfirmCloseOpen(true)}
           >
             关闭直连
           </Button>
         ) : null}
       </div>
+      <ConfirmDialog
+        open={confirmCloseOpen}
+        onOpenChange={setConfirmCloseOpen}
+        title='关闭直连通道'
+        desc={`关闭后节点「${node.label}」上的 kin-slot-gate 直连将停用，槽位流量改走 SSH 长连接。确认关闭？`}
+        confirmText='关闭直连'
+        cancelBtnText='取消'
+        destructive
+        isLoading={clear.isPending}
+        handleConfirm={() => clear.mutate()}
+      />
     </section>
   )
 }

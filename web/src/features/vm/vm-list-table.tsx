@@ -105,6 +105,7 @@ import {
   GeminiFamilyMiniStrip,
 } from '@/features/vm/gemini-account-quota'
 import { HealthScopePills } from '@/features/vm/health-status-badges'
+import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import {
   SchedulableSwitch,
   vmSchedulableProps,
@@ -589,7 +590,7 @@ function unavailableReasonDetail(
   return `${cleanBase} · ${detail}`
 }
 
-function SchedCell({ vm }: { vm: Vm }) {
+function SchedCell({ vm, now }: { vm: Vm; now: number }) {
   const perms = useVmPerms()
   const level = Number(vm.schedule_level)
   const levelOk = Number.isInteger(level) && level >= 1 && level <= 10
@@ -730,10 +731,12 @@ function SchedCell({ vm }: { vm: Vm }) {
       ) : null}
       <HealthScopePills
         vm={vm}
+        now={now}
         compact
         canRecover={Boolean(perms.power || perms.admin)}
         canUnban={Boolean(perms.admin)}
       />
+      <OpenAiDegradationBadge vm={vm} compact />
       {vm.auto_stop?.state === 'pending' ||
       vm.auto_stop?.state === 'completed' ? (
         <AutoStopBadge
@@ -1095,7 +1098,7 @@ const COLS: Col[] = [
   {
     id: 'sched',
     label: '调度 · 优先级',
-    cell: (r) => <SchedCell vm={r.vm} />,
+    cell: (r, now) => <SchedCell vm={r.vm} now={now} />,
   },
   {
     id: 'health',

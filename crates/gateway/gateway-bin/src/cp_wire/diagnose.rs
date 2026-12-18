@@ -120,19 +120,29 @@ static RE_URL_AUTH: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)([a-z][A-Za-z0-9_+.\-]*://)[^/@\s]+@").expect("re"));
 static RE_BEARER: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)(bearer\s+)[A-Za-z0-9_.~+/=\-]+").expect("re"));
+// A Cookie header is a `;`-separated list of `name=value` pairs: mask everything up to the end
+// of the line or the closing quote, not just the first pair.
+static RE_COOKIE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)(\\?["']?(?:set-)?cookie\\?["']?\s*[:=]\s*\\?["']?)[^"'\r\n\\]+"#)
+        .expect("re")
+});
+// `\\?` before each quote: kernel and upstream errors often embed a body as an escaped JSON
+// string (`\"refresh_token\":\"…\"`); the value stops at the escaping backslash.
 static RE_SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r#"(?i)(["']?(?:[a-z_]*token|api[_-]?key|secret|password|passwd|authorization|cookie|session[_-]?key)["']?\s*[:=]\s*["']?)[^"'\s,;&}]+"#,
+        r#"(?i)(\\?["']?(?:[a-z_]*token|api[_-]?key|secret|password|passwd|authorization|cookie|session[_-]?key)\\?["']?\s*[:=]\s*\\?["']?)[^"'\s,;&}\\]+"#,
     )
     .expect("re")
 });
 static RE_SK: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)(?-u:\b)sk-[A-Za-z0-9_\-]{6,}").expect("re"));
 
-/// `redactSecrets(text)` (slot-recovery.mjs:51).
+/// `redactSecrets(text)` (slot-recovery.mjs:51), masking more than Node: values inside escaped
+/// JSON and every pair of a Cookie header.
 pub fn redact_secrets(text: &str) -> String {
     let t = RE_URL_AUTH.replace_all(text, "${1}***@");
     let t = RE_BEARER.replace_all(&t, "${1}***");
+    let t = RE_COOKIE.replace_all(&t, "${1}***");
     let t = RE_SECRET.replace_all(&t, "${1}***");
     RE_SK.replace_all(&t, "sk-***").into_owned()
 }
@@ -960,18 +970,25 @@ pub async fn codex_kernel_health(
     codex_kernel_health_with_runtime_socket(sup, vm_id, None).await
 }
 
-/// Like [`codex_kernel_health`], also inspecting `vm.runtime.codex_kernel_socket` so an aliased
-/// shared socket is rejected as a per-slot fallback.
+/// Like [`codex_kernel_health`], resolving the slot's explicit socket in the same precedence as
+/// inference (`vm.kernel_socket` -> `vm.runtime.codex_kernel_socket`) so an aliased shared socket
+/// is rejected as a per-slot fallback and custom per-slot sockets are probed directly.
 pub async fn codex_kernel_health_for_vm(
     sup: &crate::codex_supervisor::CodexKernelSupervisor,
     vm: &Value,
 ) -> Value {
     let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("").trim();
     let runtime_socket = vm
-        .pointer("/runtime/codex_kernel_socket")
+        .get("kernel_socket")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            vm.pointer("/runtime/codex_kernel_socket")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .map(Path::new);
     codex_kernel_health_with_runtime_socket(sup, vm_id, runtime_socket).await
 }
@@ -985,7 +1002,8 @@ async fn codex_kernel_health_with_runtime_socket(
         .diagnose_kernel_with_runtime_socket(vm_id, runtime_socket)
         .await;
     let h = d.health;
-    let ok = crate::codex_supervisor::is_healthy_health_response(&h)
+    let ok = d.healthy
+        && crate::codex_supervisor::is_healthy_health_response(&h)
         && (d.serving_mode != crate::codex_supervisor::CodexKernelMode::PerSlot
             || crate::codex_supervisor::is_healthy_per_slot_response(&h, vm_id));
     let err_msg = h.error.clone().or_else(|| {

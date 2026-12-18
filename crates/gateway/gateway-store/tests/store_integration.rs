@@ -4063,11 +4063,16 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
     struct TestFleet {
         vms: Vec<Arc<VmRuntimeRecord>>,
         endpoints: Vec<Arc<ApiEndpointRecord>>,
+        routing: serde_json::Value,
     }
 
     impl FleetSnapshotStore for TestFleet {
         fn routing(&self) -> Arc<RoutingSnapshot> {
-            Arc::new(RoutingSnapshot::default())
+            Arc::new(RoutingSnapshot {
+                version: 1,
+                loaded_at_ms: 0,
+                raw: self.routing.clone(),
+            })
         }
         fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
             self.vms.iter().find(|v| v.vm_id.as_str() == vm_id).cloned()
@@ -4110,6 +4115,14 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
             )]),
             ..Default::default()
         })],
+        routing: serde_json::json!({
+            "pool": {
+                "strategy": "cache_first",
+                "unbound_idle_first_window_seconds": 180
+            },
+            "codex": { "pool": { "strategy": "fill" } },
+            "gemini": { "pool": { "strategy": null } }
+        }),
     };
 
     let store = SchedulerPersistenceStore::new(pg.db());
@@ -4182,11 +4195,11 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
                  );
                  INSERT INTO proxies (id, enabled, status) VALUES ('proxy-1', 1, 'healthy');
                  INSERT INTO scheduler_pools (
-                   id, slug, name, provider_scope, pool_role, sort_order, required_runtime_capabilities_json
+                   id, slug, name, provider_scope, pool_role, sort_order, intra_tier_strategy, required_runtime_capabilities_json
                  ) VALUES (
-                   'pool_pg_custom', 'pg-custom', 'PG Custom Pool', 'anthropic', 'primary', 1, '[\"os_kvm_native_smbios\"]'
+                   'pool_pg_custom', 'pg-custom', 'PG Custom Pool', 'anthropic', 'primary', 1, 'inherit', '[\"os_kvm_native_smbios\"]'
                  ), (
-                   'pool_pg_downgrade', 'pg-dg', 'PG Downgrade Pool', 'mixed', 'downgrade', 2, '[]'
+                   'pool_pg_downgrade', 'pg-dg', 'PG Downgrade Pool', 'mixed', 'downgrade', 2, 'fill', '[]'
                  );
                  INSERT INTO scheduler_pool_members (
                    pool_id, node_type, node_id, enabled, member_role, member_order
@@ -4241,6 +4254,20 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
     assert_eq!(custom_pool.provider_scope, ProviderScope::Anthropic);
     assert_eq!(custom_pool.main_pool, Some(MainPoolKind::Anthropic));
     assert_eq!(
+        custom_pool.intra_tier_strategy,
+        scheduler_proto::IntraTierStrategy::CacheFirst
+    );
+    assert_eq!(custom_pool.unbound_idle_first_window_seconds, 180);
+    let dg_pool = snap
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "pool_pg_downgrade")
+        .expect("downgrade DB pool");
+    assert_eq!(
+        dg_pool.intra_tier_strategy,
+        scheduler_proto::IntraTierStrategy::Fill
+    );
+    assert_eq!(
         custom_pool.required_runtime_capabilities,
         vec!["os_kvm_native_smbios".to_string()]
     );
@@ -4265,12 +4292,40 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
         .find(|p| p.id.as_str() == "__virtual_claude__")
         .unwrap();
     assert_eq!(v_claude.members.len(), 1);
+    assert_eq!(
+        v_claude.intra_tier_strategy,
+        scheduler_proto::IntraTierStrategy::CacheFirst
+    );
+    assert_eq!(v_claude.unbound_idle_first_window_seconds, 180);
+    let v_codex = snap
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "__virtual_codex__")
+        .unwrap();
+    assert_eq!(
+        v_codex.intra_tier_strategy,
+        scheduler_proto::IntraTierStrategy::Fill
+    );
+    let v_gemini = snap
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "__virtual_gemini__")
+        .unwrap();
+    assert_eq!(
+        v_gemini.intra_tier_strategy,
+        scheduler_proto::IntraTierStrategy::CacheFirst
+    );
+    assert_eq!(v_gemini.unbound_idle_first_window_seconds, 180);
     let v_all = snap
         .pools
         .iter()
         .find(|p| p.id.as_str() == "__virtual_all__")
         .unwrap();
     assert_eq!(v_all.members.len(), 2);
+    assert_eq!(
+        v_all.intra_tier_strategy,
+        scheduler_proto::IntraTierStrategy::CacheFirst
+    );
 
     // 3. Migrated schema (031 allowed_models_json) hydrates pool allowed_models cleanly.
     {
@@ -4355,6 +4410,36 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
         Some(scheduler_proto::PromptMaskMode::Off)
     );
     assert_eq!(m_ep.prompt_mask_override, None);
+
+    // 5. Migrated schema (029 unbound_idle_first_window_seconds) applies per-pool override over global default.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                "ALTER TABLE scheduler_pools ADD COLUMN unbound_idle_first_window_seconds INTEGER;
+                 UPDATE scheduler_pools SET unbound_idle_first_window_seconds = 450 WHERE id = 'pool_pg_custom';
+                 UPDATE scheduler_pools SET unbound_idle_first_window_seconds = 0 WHERE id = 'pool_pg_downgrade';",
+            )
+            .await
+            .unwrap();
+    }
+    let snap_with_idle_overrides = store
+        .load_topology_snapshot(&fleet)
+        .await
+        .expect("query topology with idle-first column")
+        .expect("populated snapshot with idle-first column");
+    let custom_idle = snap_with_idle_overrides
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "pool_pg_custom")
+        .unwrap();
+    let dg_idle = snap_with_idle_overrides
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "pool_pg_downgrade")
+        .unwrap();
+    assert_eq!(custom_idle.unbound_idle_first_window_seconds, 450);
+    assert_eq!(dg_idle.unbound_idle_first_window_seconds, 0);
 
     drop(store);
     pg.cleanup().await;

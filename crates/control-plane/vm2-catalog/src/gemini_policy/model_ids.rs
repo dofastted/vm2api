@@ -390,6 +390,33 @@ pub struct AbstractModel {
     pub is_tiered: bool,
 }
 
+/// Canonicalizes builtin Google model aliases (currently `gemini-4-helium` -> `gemini-helium`
+/// and case-insensitive `gemini-Helium` / `gemini-4-Helium` variants, preserving any effort or
+/// variant suffix in lowercase).
+pub fn canonicalize_builtin_google_model_id(raw: &str) -> Option<String> {
+    let trimmed = js::trim(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lw = lower(trimmed);
+    if lw == "gemini-4-helium" {
+        return Some("gemini-helium".to_owned());
+    }
+    if let Some(rest) = lw.strip_prefix("gemini-4-helium-") {
+        if !rest.is_empty() {
+            return Some(format!("gemini-helium-{rest}"));
+        }
+    }
+    if let Some(rest) = lw.strip_prefix("gemini-4-helium(") {
+        return Some(format!("gemini-helium({rest}"));
+    }
+    if lw == "gemini-helium" || lw.starts_with("gemini-helium-") || lw.starts_with("gemini-helium(")
+    {
+        return Some(lw);
+    }
+    None
+}
+
 /// model-catalog.mjs:283 `abstractGeminiModelId(rawId, 'google')`.
 pub fn abstract_google_model_id(raw_id: &str) -> AbstractModel {
     let raw = js::trim(raw_id);
@@ -425,6 +452,9 @@ pub fn abstract_google_model_id(raw_id: &str) -> AbstractModel {
                 tiered = true;
             }
         }
+    }
+    if let Some(canonical) = canonicalize_builtin_google_model_id(&base) {
+        base = canonical;
     }
     AbstractModel {
         base_id: base,
@@ -467,6 +497,9 @@ pub fn resolve_gemini_model_alias(raw_id: &str, alias_map: &[(String, String)]) 
         s
     };
     let lw = lower(tail);
+    if let Some(canonical) = canonicalize_builtin_google_model_id(tail) {
+        return canonical;
+    }
     if REAL_NS_RE.test(tail) {
         return s.to_owned();
     }
@@ -560,6 +593,9 @@ pub fn parse_inbound_model_spec(raw_model: &str) -> (String, &'static str) {
         && let Some(cut) = strip_suffix_ci(&work, "-latest")
     {
         work = cut.to_owned();
+    }
+    if let Some(canonical) = canonicalize_builtin_google_model_id(&work) {
+        work = canonical;
     }
     if !MODEL_RE.test(&work) {
         return (String::new(), "");

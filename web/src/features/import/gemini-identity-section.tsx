@@ -1,10 +1,17 @@
 import { useState } from 'react'
+import * as RadioGroupPrimitive from '@radix-ui/react-radio-group'
 import { useQueryClient } from '@tanstack/react-query'
 import { Check, Copy, Fingerprint, Globe, Monitor } from 'lucide-react'
 import { toast } from 'sonner'
 import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import type {
   GeminiComputerGeo,
   GeminiComputerProfile,
@@ -140,10 +147,19 @@ export function GeminiTelemetryTriState({
   ariaLabel?: string
   globalEnabled?: boolean
 }) {
+  const currentKey =
+    TELEMETRY_OPTIONS.find((option) => option.value === value)?.key ?? 'inherit'
   return (
-    <div
-      role='radiogroup'
+    <RadioGroupPrimitive.Root
+      value={currentKey}
+      disabled={disabled}
       aria-label={ariaLabel}
+      onValueChange={(nextKey) => {
+        const matched = TELEMETRY_OPTIONS.find(
+          (option) => option.key === nextKey
+        )
+        if (matched && matched.value !== value) onChange(matched.value)
+      }}
       className='inline-flex flex-wrap items-center gap-1'
     >
       {TELEMETRY_OPTIONS.map((option) => {
@@ -153,27 +169,22 @@ export function GeminiTelemetryTriState({
             ? `跟随全局（${globalEnabled ? '开启' : '关闭'}）`
             : option.label
         return (
-          <button
+          <RadioGroupPrimitive.Item
             key={option.key}
-            type='button'
-            role='radio'
-            aria-checked={selected}
+            value={option.key}
             disabled={disabled}
-            onClick={() => {
-              if (!selected) onChange(option.value)
-            }}
             className={cn(
-              'h-7 cursor-pointer rounded-md border px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
+              'relative min-h-7 cursor-pointer rounded-md border px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
               selected
                 ? 'border-primary bg-primary text-primary-foreground'
                 : 'border-border bg-background text-muted-foreground hover:bg-muted'
             )}
           >
             {displayLabel}
-          </button>
+          </RadioGroupPrimitive.Item>
         )
       })}
-    </div>
+    </RadioGroupPrimitive.Root>
   )
 }
 
@@ -206,19 +217,27 @@ function CopyableCodeValue({
       <code title={full} className='truncate font-mono text-xs text-foreground'>
         {shown}
       </code>
-      <button
-        type='button'
-        aria-label={`复制${label}`}
-        title={`复制完整${label}`}
-        onClick={handleCopy}
-        className='inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring'
-      >
-        {copied ? (
-          <Check className='size-3 text-emerald-600 dark:text-emerald-400' />
-        ) : (
-          <Copy className='size-3' />
-        )}
-      </button>
+      <TooltipProvider delayDuration={300}>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type='button'
+              aria-label={`复制${label}`}
+              onClick={handleCopy}
+              className='relative inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+            >
+              {copied ? (
+                <Check className='size-3 text-emerald-600 dark:text-emerald-400' />
+              ) : (
+                <Copy className='size-3' />
+              )}
+            </button>
+          </TooltipTrigger>
+          <TooltipContent>
+            {copied ? '已复制' : `复制完整${label}`}
+          </TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
     </span>
   )
 }

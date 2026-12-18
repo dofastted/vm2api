@@ -4216,18 +4216,22 @@ dependencies = [
 name = "vm2-monitors"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "gateway-proto",
  "http",
  "parking_lot",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
  "vm2-core",
  "vm2-oauth",
  "vm2-panel",
  "vm2-sched-helpers",
  "vm2-slot",
  "vm2-slotjobs",
+ "vm2-store",
 ]
 
 [[package]]

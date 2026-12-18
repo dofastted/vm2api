@@ -202,12 +202,67 @@ pub fn ingest_passive(
     Some(saved)
 }
 
+/// Matches `NO_RESET_REJECT_HOLD_MS` in `vm2-sched-helpers::panel::slots::quota`: the 30-minute
+/// bounded hold for a persisted rejected window lacking a valid upstream reset timestamp.
+const SEED_NO_RESET_REJECT_HOLD_MS: f64 = 30.0 * 60_000.0;
+
+fn parse_persisted_ts_ms(v: Option<&Value>) -> Option<f64> {
+    vm2_sched_helpers::dataplane::window::parse_timestamp_ms(v)
+}
+
+fn persisted_no_reset_hold_until_ms(unified: Option<&Value>, key: &str) -> Option<f64> {
+    if key != "7d_oi"
+        && let Some(until) =
+            vm2_sched_helpers::panel::slots::quota::no_reset_reject_until_ms(unified, key)
+    {
+        return Some(until);
+    }
+    let u = unified?;
+    let headers = u.get("headers");
+    let win = headers.and_then(|h| h.get(key)).or_else(|| u.get(key));
+    let candidates = [
+        win.and_then(|w| w.get("sampled_at")),
+        if key == "7d_oi" {
+            u.get("7d_oi").and_then(|w| w.get("sampled_at"))
+        } else {
+            None
+        },
+        headers.and_then(|h| h.get("exhausted_at")),
+        headers.and_then(|h| h.get("sampled_at")),
+        u.get("updated_at"),
+    ];
+    let recorded_ms = candidates.into_iter().find_map(parse_persisted_ts_ms)?;
+    Some(recorded_ms + SEED_NO_RESET_REJECT_HOLD_MS)
+}
+
+/// Resolve `(util_pct, fallback_expires_at_ms)` for a seeded window on restart:
+/// - If a real future `reset_ms` is present, keep `util_pct` and return `fallback = None`.
+/// - If `reset_ms` is absent and `util_pct >= 100.0` (a reset-less rejected reading), compute the
+///   remaining bounded hold from persisted timestamps; if still in the future, pass it as
+///   `fallback_expires_at_ms`, and if already expired before restart, drop the stale 100% to `0.0`.
+fn resolve_seeded_window_bounds(
+    unified: Option<&Value>,
+    key: &str,
+    util_pct: f64,
+    real_reset_ms: Option<u64>,
+    now: f64,
+) -> (f32, Option<u64>) {
+    if real_reset_ms.is_some() || util_pct < 100.0 {
+        return (util_pct as f32, None);
+    }
+    match persisted_no_reset_hold_until_ms(unified, key) {
+        Some(until) if until.is_finite() && until > now => (util_pct as f32, Some(until as u64)),
+        _ => (0.0, None),
+    }
+}
+
 /// Restart: push each persisted Claude window back into the scheduler so a slot whose stored
-/// 5h / 7d window is exhausted stays gated until fresh traffic or a probe says otherwise. Runs
-/// only while the Rust dataplane owns Anthropic (otherwise the control-plane telemetry carries
-/// these fields). Marked `quota_official_probe`, meaning "not a passive response observation":
-/// the reading must stay out of the passive sample cache, or `merge_passive_windows` would stamp
-/// it with the boot time and let it outrank the persisted header windows it came from.
+/// 5h / 7d / 7d_oi window is exhausted stays gated until its real reset or remaining bounded
+/// no-reset hold expires (or fresh traffic/probe says otherwise). Runs only while the Rust
+/// dataplane owns Anthropic (otherwise the control-plane telemetry carries these fields). Marked
+/// `quota_official_probe`, meaning "not a passive response observation": the reading must stay out
+/// of the passive sample cache, or `merge_passive_windows` would stamp it with the boot time and
+/// let it outrank the persisted header windows it came from.
 pub fn seed_scheduler_from_accounts(
     engine: &SchedulerEngine,
     accounts: impl IntoIterator<Item = Map<String, Value>>,
@@ -239,15 +294,42 @@ pub fn seed_scheduler_from_accounts(
             continue;
         }
         let acc_v = Value::Object(acc);
+        let unified = acc_v.get("unified").filter(|v| v.is_object());
         let q = vm2_schedcfg::gate::quota_details(&json!({}), Some(&acc_v), now);
         let reset = |ms: Option<f64>| ms.filter(|m| m.is_finite() && *m > now).map(|m| m as u64);
+        let reset_5h = reset(q.reset_5h_ms);
+        let reset_7d = reset(q.reset_7d_ms);
+        let reset_fable_7d = {
+            let r = vm2_sched_helpers::panel::slots::quota::parse_reset_ms(
+                unified
+                    .and_then(|u| u.get("headers"))
+                    .and_then(|h| h.get("7d_oi"))
+                    .and_then(|w| w.get("reset"))
+                    .filter(|v| !v.is_null())
+                    .or_else(|| {
+                        unified
+                            .and_then(|u| u.get("7d_oi"))
+                            .and_then(|w| w.get("reset"))
+                    })
+                    .or_else(|| unified.and_then(|u| u.get("reset_7d_oi"))),
+            );
+            (r.is_finite() && r > now).then(|| r.floor() as u64)
+        };
+        let (u5, fallback_5h) = resolve_seeded_window_bounds(unified, "5h", q.u5, reset_5h, now);
+        let (u7, fallback_7d) = resolve_seeded_window_bounds(unified, "7d", q.u7, reset_7d, now);
+        let (u_fable_7d, fallback_fable_7d) =
+            resolve_seeded_window_bounds(unified, "7d_oi", q.u_fable_7d, reset_fable_7d, now);
         nodes.push(NodeTelemetryUpdate {
             node_key,
-            quota_util_5h_pct: Some(q.u5 as f32),
-            quota_util_7d_pct: Some(q.u7 as f32),
-            quota_fable_util_7d_pct: Some(q.u_fable_7d as f32),
-            quota_reset_5h_at_ms: Some(reset(q.reset_5h_ms)),
-            quota_reset_7d_at_ms: Some(reset(q.reset_7d_ms)),
+            quota_util_5h_pct: Some(u5),
+            quota_util_7d_pct: Some(u7),
+            quota_fable_util_7d_pct: Some(u_fable_7d),
+            quota_reset_5h_at_ms: Some(reset_5h),
+            quota_reset_7d_at_ms: Some(reset_7d),
+            quota_reset_fable_7d_at_ms: Some(reset_fable_7d),
+            quota_5h_fallback_expires_at_ms: fallback_5h,
+            quota_7d_fallback_expires_at_ms: fallback_7d,
+            quota_fable_7d_fallback_expires_at_ms: fallback_fable_7d,
             quota_official_probe: Some(true),
             ..Default::default()
         });

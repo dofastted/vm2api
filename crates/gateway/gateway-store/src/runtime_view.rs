@@ -1157,8 +1157,13 @@ pub fn parse_vm_runtime_record(
             .map(str::to_owned)
     };
 
-    // Effective slot OS family & workspace root from `machine_profile` / `fingerprint`.
-    // Real KVM slots always run Linux (`"linux"`) and discard any stale non-Linux `work_root`.
+    // Effective slot OS family & workspace root from `computer_os` / `target_computer_os` /
+    // `machine_profile` / `fingerprint`. Matches `vm2-slot/src/kernel_config.rs` and CRAG
+    // `principal.rs:merge_dedicated_kvm_identity`: KVM CRAG slots only preserve a configured
+    // non-Linux OS (`darwin` / `win32`) when `computer_os`/`target_computer_os` or
+    // `slot_machine_profile_v1` is set AND the kernel version actually supports KVM non-Linux
+    // profiles (CRAG >= 6.0.34, crag#122). CRAG <= 6.0.33 (and unknown-version KVM CRAG slots)
+    // still lock KVM to Linux and discard stale non-Linux `work_root`.
     let normalize_os_family = |raw: &str| -> Option<&'static str> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "linux" => Some("linux"),
@@ -1166,6 +1171,25 @@ pub fn parse_vm_runtime_record(
             "win32" | "windows" | "win" => Some("win32"),
             _ => None,
         }
+    };
+    let normalize_computer_os_choice = |raw: &str| -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some("auto"),
+            other => normalize_os_family(other),
+        }
+    };
+    let parse_semver = |raw: &str| -> Option<(u64, u64, u64)> {
+        let core = raw
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("");
+        let mut parts = core.split('.');
+        let maj = parts.next()?.parse::<u64>().ok()?;
+        let min = parts.next()?.parse::<u64>().ok()?;
+        let pat = parts.next()?.parse::<u64>().ok()?;
+        parts.next().is_none().then_some((maj, min, pat))
     };
     let path_matches_os = |path: &str, os: &str| -> bool {
         let trimmed = path.trim();
@@ -1178,8 +1202,11 @@ pub fn parse_vm_runtime_record(
             && b[1] == b':'
             && matches!(b[2], b'\\' | b'/'))
             || trimmed.starts_with(r"\\");
-        let is_mac = trimmed == "/Users"
-            || trimmed.starts_with("/Users/")
+        let is_mac_users = trimmed.eq_ignore_ascii_case("/users")
+            || trimmed
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("/users/"));
+        let is_mac = is_mac_users
             || trimmed.starts_with("/Volumes/")
             || trimmed.starts_with("/Applications/")
             || trimmed.starts_with("/Library/");
@@ -1193,6 +1220,59 @@ pub fn parse_vm_runtime_record(
             _ => trimmed.starts_with('/') && !is_mac,
         }
     };
+    let concrete_computer_os = obj
+        .get("target_computer_os")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_os_family)
+        .or_else(|| {
+            obj.get("computer_os")
+                .and_then(|v| v.as_str())
+                .and_then(normalize_os_family)
+        });
+    let chose_computer_os = ["target_computer_os", "computer_os"].iter().any(|k| {
+        obj.get(*k)
+            .and_then(|v| v.as_str())
+            .and_then(normalize_computer_os_choice)
+            .is_some()
+    });
+    let has_slot_machine_profile_cap = kernel_capabilities
+        .iter()
+        .any(|c| c.as_str() == "slot_machine_profile_v1");
+    let detected_kernel_semver = [
+        obj.get("workerStatus"),
+        obj.get("worker_status"),
+        obj.get("runtime"),
+        obj.get("kernel_installation"),
+        obj.get("kernel_installation")
+            .and_then(|k| k.get("manifest")),
+        Some(val),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|holder| {
+        [
+            "software_version",
+            "version",
+            "crag_version",
+            "kernel_version",
+            "release_version",
+        ]
+        .iter()
+        .find_map(|k| {
+            holder
+                .get(*k)
+                .and_then(|v| v.as_str())
+                .and_then(parse_semver)
+        })
+    });
+    let kvm_supports_non_linux_profile = if dataplane.eq_ignore_ascii_case("crag") {
+        (chose_computer_os || has_slot_machine_profile_cap)
+            && detected_kernel_semver.is_some_and(|v| v >= (6, 0, 34))
+    } else {
+        chose_computer_os
+            || has_slot_machine_profile_cap
+            || detected_kernel_semver.is_some_and(|v| v >= (5, 0, 2))
+    };
     let raw_os_family = obj
         .get("machine_profile")
         .and_then(|m| m.get("os_family"))
@@ -1201,11 +1281,15 @@ pub fn parse_vm_runtime_record(
         .and_then(|v| v.as_str())
         .and_then(normalize_os_family);
     let effective_os = if is_kvm {
-        "linux"
+        if kvm_supports_non_linux_profile {
+            concrete_computer_os.or(raw_os_family).unwrap_or("linux")
+        } else {
+            "linux"
+        }
     } else {
-        raw_os_family.unwrap_or("linux")
+        concrete_computer_os.or(raw_os_family).unwrap_or("linux")
     };
-    let slot_os_family = if is_kvm || raw_os_family.is_some() {
+    let slot_os_family = if is_kvm || concrete_computer_os.is_some() || raw_os_family.is_some() {
         Some(CompactString::const_new(effective_os))
     } else {
         None
@@ -1239,15 +1323,37 @@ pub fn parse_vm_runtime_record(
     let slot_work_root = candidate_work_root
         .filter(|root| path_matches_os(root, effective_os))
         .or_else(|| {
-            // If KVM had a stale non-Linux `work_root`, still allow `/home/<username>/work`.
+            // If KVM had a stale `work_root` from another OS, derive a clean root matching `effective_os`.
             if is_kvm {
                 mp_str("username")
-                    .map(|user| format!("/home/{user}/work"))
-                    .filter(|root| path_matches_os(root, "linux"))
+                    .map(|user| match effective_os {
+                        "darwin" => format!("/Users/{user}/work"),
+                        "win32" => format!(r"C:\Users\{user}\work"),
+                        _ => format!("/home/{user}/work"),
+                    })
+                    .filter(|root| path_matches_os(root, effective_os))
             } else {
                 None
             }
         });
+    // Actual Linux guest/container `HOME` from `fingerprint.username` (`vm2-slot/src/kind.rs:438`),
+    // distinct from `machine_profile`'s independently generated `persona_username`.
+    let slot_guest_home = obj
+        .get("fingerprint")
+        .and_then(|f| f.get("username"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|u| {
+            !u.is_empty()
+                && u.len() <= 32
+                && !matches!(
+                    u.to_ascii_lowercase().as_str(),
+                    "root" | "nobody" | "daemon" | "bin" | "sys"
+                )
+                && u.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        })
+        .map(|user| format!("/home/{user}"));
 
     let persona_preset = obj
         .get("persona_preset")
@@ -1330,6 +1436,7 @@ pub fn parse_vm_runtime_record(
         virtual_cwd,
         slot_os_family,
         slot_work_root,
+        slot_guest_home,
         slot_timezone: slot_setting("timezone", 128),
         slot_locale: slot_setting("locale", 64),
         persona_preset,
@@ -2136,6 +2243,135 @@ mod tests {
         assert_eq!(kvm_stale.slot_timezone.as_deref(), Some("Asia/Tokyo"));
         assert_eq!(kvm_stale.slot_locale.as_deref(), Some("ja-JP"));
         assert!(kvm_stale.accepts_caller_cwd());
+    }
+
+    /// P1-1 regression (dofastted/vm2api#4560): KVM CRAG slots only preserve a configured
+    /// macOS/Windows profile when the kernel version actually presents KVM as non-Linux
+    /// (`>= 6.0.34`, crag#122). CRAG `<= 6.0.33` (and unknown-version CRAG KVM slots) must stay
+    /// Linux-aligned even when `slot_machine_profile_v1` or `computer_os: "macos"` is present.
+    #[test]
+    fn parse_vm_runtime_record_preserves_macos_kvm_profile_os_and_work_root() {
+        use serde_json::json;
+        let root = Path::new("/tmp");
+        let parse = |raw| parse_vm_runtime_record(root, &raw, &json!({})).unwrap();
+
+        // CRAG 6.0.33 KVM with `computer_os: "macos"` + `slot_machine_profile_v1` still locks KVM
+        // to Linux (`principal.rs:499` in a942f38) -> must stay Linux-aligned.
+        let crag_6033_kvm = parse(json!({
+            "id": "vm-kvm-macos-6033",
+            "dataplane": "crag",
+            "runtime": { "type": "kvm" },
+            "computer_os": "macos",
+            "kernel_installation": {
+                "version": "6.0.33",
+                "capabilities": ["slot_machine_profile_v1"]
+            },
+            "machine_profile": {
+                "os_family": "darwin",
+                "username": "macdev",
+                "machine_home": "/Users/macdev",
+                "work_root": "/Users/macdev/work"
+            }
+        }));
+        assert!(crag_6033_kvm.is_kvm);
+        assert_eq!(crag_6033_kvm.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(
+            crag_6033_kvm.slot_work_root.as_deref(),
+            Some("/home/macdev/work")
+        );
+
+        // Unknown-version CRAG KVM with macOS profile fails safe to Linux (could be <= 6.0.33).
+        let crag_unknown_kvm = parse(json!({
+            "id": "vm-kvm-macos-unknown-ver",
+            "dataplane": "crag",
+            "runtime": { "type": "kvm" },
+            "computer_os": "macos",
+            "capabilities": ["slot_machine_profile_v1"],
+            "machine_profile": {
+                "os_family": "darwin",
+                "username": "macdev",
+                "work_root": "/Users/macdev/work"
+            }
+        }));
+        assert_eq!(crag_unknown_kvm.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(
+            crag_unknown_kvm.slot_work_root.as_deref(),
+            Some("/home/macdev/work")
+        );
+
+        // CRAG >= 6.0.34 (crag#122) KVM with macOS profile aligns as Darwin.
+        let mac_kvm = parse(json!({
+            "id": "vm-kvm-macos-6034",
+            "dataplane": "crag",
+            "runtime": { "type": "kvm" },
+            "computer_os": "macos",
+            "kernel_installation": { "version": "6.0.34" },
+            "machine_profile": {
+                "os_family": "darwin",
+                "username": "macdev",
+                "machine_home": "/Users/macdev",
+                "work_root": "/Users/macdev/work"
+            }
+        }));
+        assert!(mac_kvm.is_kvm);
+        assert_eq!(mac_kvm.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(
+            mac_kvm.slot_work_root.as_deref(),
+            Some("/Users/macdev/work")
+        );
+
+        let mac_kvm_cap = parse(json!({
+            "id": "vm-kvm-macos-cap-6034",
+            "dataplane": "crag",
+            "runtime": { "type": "kvm" },
+            "workerStatus": { "version": "6.0.34" },
+            "capabilities": ["slot_machine_profile_v1"],
+            "machine_profile": {
+                "os_family": "darwin",
+                "username": "macdev",
+                "work_root": "/Users/macdev/work"
+            }
+        }));
+        assert_eq!(mac_kvm_cap.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(
+            mac_kvm_cap.slot_work_root.as_deref(),
+            Some("/Users/macdev/work")
+        );
+
+        let auto_target_mac = parse(json!({
+            "id": "vm-kvm-auto-macos-6035",
+            "dataplane": "crag",
+            "runtime": { "type": "kvm" },
+            "computer_os": "auto",
+            "target_computer_os": "macos",
+            "kernel_installation": { "manifest": { "software_version": "6.0.35" } },
+            "machine_profile": {
+                "username": "macdev"
+            }
+        }));
+        assert_eq!(auto_target_mac.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(
+            auto_target_mac.slot_work_root.as_deref(),
+            Some("/Users/macdev/work")
+        );
+
+        // Legacy KVM without computer_os or slot_machine_profile_v1 stays Linux even on 6.0.34.
+        let legacy_kvm = parse(json!({
+            "id": "vm-kvm-legacy-stale",
+            "dataplane": "crag",
+            "runtime": { "type": "kvm" },
+            "kernel_installation": { "version": "6.0.34" },
+            "machine_profile": {
+                "os_family": "darwin",
+                "username": "kvmdev",
+                "work_root": "/Users/stale/work"
+            }
+        }));
+        assert_eq!(legacy_kvm.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(
+            legacy_kvm.slot_work_root.as_deref(),
+            Some("/home/kvmdev/work")
+        );
     }
 
     #[test]
