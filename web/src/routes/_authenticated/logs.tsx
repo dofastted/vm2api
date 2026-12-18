@@ -18,9 +18,10 @@ export const Route = createFileRoute('/_authenticated/logs')({
       import('@/features/logs/search'),
     ])
     const statsOpts = logStatsQueryOptions(opsSince('1h'))
+    const filters = searchToFilters(deps)
     const prefetchBatch = (mutedClasses: string[] | null | undefined) => {
       const apiFilters = filtersToApi(
-        searchToFilters(deps),
+        filters,
         resolveMutedClasses(mutedClasses)
       )
       return context.queryClient
@@ -33,20 +34,22 @@ export const Route = createFileRoute('/_authenticated/logs')({
         )
         .catch(() => {})
     }
-    if (preload) {
-      // 悬停预取先拿到服务端的 muted_error_classes，确保首屏列表 queryKey 与 LogsPage 一致。
-      const stats = await context.queryClient
-        .ensureQueryData(statsOpts)
-        .catch(() => undefined)
-      await prefetchBatch(stats?.muted_error_classes)
+    const statsPromise = context.queryClient.ensureQueryData(statsOpts)
+    const cachedStats = context.queryClient.getQueryData(statsOpts.queryKey)
+    if (filters.errorClass || cachedStats) {
+      void statsPromise.catch(() => {})
+      void prefetchBatch(cachedStats?.muted_error_classes)
       return
     }
-    // 直接导航时不阻塞页面挂载，保留页内并行加载与各自错误态。
-    void context.queryClient.ensureQueryData(statsOpts).catch(() => {})
-    const cachedStats = context.queryClient.getQueryData(statsOpts.queryKey)
-    if (cachedStats) {
-      void prefetchBatch(cachedStats.muted_error_classes)
+    if (preload) {
+      // 悬停预取在后台等 stats 解析完 muted_error_classes 后再链式预取首屏列表，
+      // 不 await 网络请求，避免预取进行中点击链接阻塞路由切换。
+      void statsPromise
+        .then((stats) => prefetchBatch(stats?.muted_error_classes))
+        .catch(() => {})
+      return
     }
+    void statsPromise.catch(() => {})
   },
   component: LogsPage,
 })

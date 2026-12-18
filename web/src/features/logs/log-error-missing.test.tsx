@@ -1,9 +1,13 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { Route as LogsRoute } from '@/routes/_authenticated/logs'
 import type { ErrorCollection } from '@/types/panel-logs'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as apiModule from '@/lib/api'
+import { opsSince } from '@/lib/ops-window'
 import { ErrorCollectionPanel } from './error-collection-panel'
 import { LogsPage } from './index'
+import { logStatsQueryOptions, usageLogsBatchQueryOptions } from './queries'
 
 const state = {
   isLoading: false,
@@ -39,6 +43,10 @@ beforeEach(() => {
   state.search = {}
   state.queriedKeys = []
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
 })
 
 describe('log error collection missing wording', () => {
@@ -197,5 +205,108 @@ describe('ErrorCollectionPanel default collapsed behavior', () => {
     )
     expect(collapsed).toContain('aria-expanded="false"')
     expect(collapsed).not.toContain('rate_limit_exceeded')
+  })
+})
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+describe('/logs route loader prefetch', () => {
+  it('returns immediately while hover prefetch is in-flight and reuses the same stats request on click', async () => {
+    const statsDeferred = deferred<{ muted_error_classes: string[] }>()
+    const batchDeferred = deferred<{
+      logs: unknown[]
+      nextCursor: null
+      hasMore: boolean
+    }>()
+    const calls: string[] = []
+    vi.spyOn(apiModule, 'api').mockImplementation((path) => {
+      calls.push(path)
+      if (path.startsWith('/api/panel/request-logs/stats')) {
+        return statsDeferred.promise
+      }
+      if (path.startsWith('/api/panel/usage-logs?')) {
+        return batchDeferred.promise
+      }
+      return Promise.resolve({})
+    })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    })
+    const loader = LogsRoute.options.loader as unknown as (ctx: {
+      context: { queryClient: QueryClient }
+      deps: Record<string, unknown>
+      preload: boolean
+    }) => Promise<void>
+
+    // 悬停触发预取：必须在 stats/batch 返回前立即结束 loader，不能阻塞导航。
+    await loader({ context: { queryClient }, deps: {}, preload: true })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatch(/^\/api\/panel\/request-logs\/stats\?/)
+
+    // 预取进行中点击进入：立即返回且复用在途 stats 请求，不重复发起。
+    await loader({ context: { queryClient }, deps: {}, preload: false })
+    expect(calls).toHaveLength(1)
+
+    // stats 返回后按服务端 muted_error_classes 在后台链式预取首屏列表。
+    statsDeferred.resolve({ muted_error_classes: ['quota'] })
+    await vi.waitFor(() => {
+      expect(calls).toHaveLength(2)
+    })
+    expect(calls[1]).toContain('exclude_error_class=quota')
+
+    batchDeferred.resolve({ logs: [], nextCursor: null, hasMore: false })
+    await vi.waitFor(() => {
+      const statsKey = logStatsQueryOptions(opsSince('1h')).queryKey
+      const batchKey = usageLogsBatchQueryOptions({
+        filters: { excludeErrorClass: 'quota' },
+        pollMs: 5000,
+        shouldPoll: () => false,
+      }).queryKey
+      expect(queryClient.getQueryData(statsKey)).toEqual({
+        muted_error_classes: ['quota'],
+      })
+      expect(queryClient.getQueryData(batchKey)).toBeDefined()
+    })
+  })
+
+  it('hits cached stats and batch without extra requests when clicked after prefetch completes', async () => {
+    const calls: string[] = []
+    vi.spyOn(apiModule, 'api').mockImplementation((path) => {
+      calls.push(path)
+      if (path.startsWith('/api/panel/request-logs/stats')) {
+        return Promise.resolve({ muted_error_classes: ['quota'] })
+      }
+      if (path.startsWith('/api/panel/usage-logs?')) {
+        return Promise.resolve({ logs: [], nextCursor: null, hasMore: false })
+      }
+      return Promise.resolve({})
+    })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    })
+    const loader = LogsRoute.options.loader as unknown as (ctx: {
+      context: { queryClient: QueryClient }
+      deps: Record<string, unknown>
+      preload: boolean
+    }) => Promise<void>
+
+    await loader({ context: { queryClient }, deps: {}, preload: true })
+    await vi.waitFor(() => {
+      expect(calls).toHaveLength(2)
+    })
+
+    // 预取完成后点击：stats 与首屏列表均命中缓存，不再发网络请求。
+    await loader({ context: { queryClient }, deps: {}, preload: false })
+    expect(calls).toHaveLength(2)
   })
 })
