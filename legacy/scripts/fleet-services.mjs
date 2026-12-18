@@ -47,6 +47,7 @@ const port = String(process.env.PORT || '8787')
 const base = String(process.env.KIN_AUTO_SYNC_BASE || `http://127.0.0.1:${port}`).replace(/\/+$/, '')
 const envKey = String(process.env.VM2API_API_KEY || process.env.KIN_API_KEY || '').trim()
 const linkWaitMs = Number(process.env.KIN_FLEET_LINK_WAIT_MS || 120_000)
+const readyWaitMs = Number(process.env.KIN_FLEET_READY_WAIT_MS || 120_000)
 const pollMs = Number(process.env.KIN_FLEET_POLL_MS || 2_000)
 // Node image builds stream the payload over SSH; fetch would give up after undici's 300 s header timeout.
 const SYNC_TIMEOUT_MS = 30 * 60_000
@@ -111,8 +112,38 @@ function dataOf(pathname, response) {
   throw new Error(`${pathname}: ${response.json?.error?.message || `HTTP ${response.status}`}`)
 }
 
+/**
+ * `/health` is the gateway's own liveness answer: with `KIN_CONTROL_PLANE=node` the panel
+ * routes go to a hosted Node child that may still be binding its port, and the gateway
+ * answers 502 `node_control_plane_unreachable` (503 while it starts or switches). Those
+ * mean "not ready yet"; any other answer is the request's own result.
+ */
+function controlPlaneStarting(response) {
+  if (response.status === 503) return true
+  return response.status === 502 && response.json?.error?.code === 'node_control_plane_unreachable'
+}
+
+/** First panel read, retried while the control plane behind the gateway comes up (#4513). */
+async function readPanelWhenReady(key, pathname) {
+  const deadline = Date.now() + readyWaitMs
+  for (;;) {
+    let reason
+    try {
+      const response = await call(key, 'GET', pathname, undefined, 15_000)
+      if (!controlPlaneStarting(response)) return response
+      reason = response.json?.error?.code || `HTTP ${response.status}`
+    } catch (error) {
+      reason = error?.message || String(error)
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`${pathname}: control plane not ready after ${readyWaitMs} ms (${reason})`)
+    }
+    await delay(pollMs)
+  }
+}
+
 async function slotNodeIds(key) {
-  const data = dataOf('/api/panel/vms', await call(key, 'GET', '/api/panel/vms', undefined, 15_000))
+  const data = dataOf('/api/panel/vms', await readPanelWhenReady(key, '/api/panel/vms'))
   const vms = Array.isArray(data) ? data : data.items
   if (!Array.isArray(vms)) throw new Error('/api/panel/vms: invalid slot list')
   return [...new Set(vms.map((vm) => vm.node_id).filter(Boolean))]

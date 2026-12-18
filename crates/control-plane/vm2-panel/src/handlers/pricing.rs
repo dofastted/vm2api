@@ -51,6 +51,15 @@ pub struct RepriceResult {
 
 const UNPRICED_MODEL: &str = "unpriced";
 
+const REPRICE_SELECT_COLUMNS: &str = "id, created_at, model, upstream_model, requested_model,
+               input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+               cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
+               rate_multiplier, service_tier, speed, protocol, via, image_model, image_usage,
+               image_input_tokens, image_output_tokens,
+               advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
+               web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
+               price_source, price_version, long_context";
+
 fn str_of(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str).map(str::to_owned)
 }
@@ -84,16 +93,39 @@ fn compute_batch(engine: &dyn PriceEngine, rows: &[Value]) -> (RepriceResult, Ve
     };
     let mut updates = Vec::new();
     for r in rows {
-        let model = ["upstream_model", "model", "requested_model"]
-            .iter()
-            .find_map(|k| r.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()))
-            .unwrap_or("");
+        let mut model_candidates: Vec<&str> = Vec::with_capacity(3);
+        for k in ["upstream_model", "model", "requested_model"] {
+            if let Some(m) = r
+                .get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !model_candidates.contains(&m) {
+                    model_candidates.push(m);
+                }
+            }
+        }
         let at = r
             .get("created_at")
             .and_then(Value::as_str)
             .and_then(parse_date_ms)
             .unwrap_or(0);
-        let p: CostColumns = engine.cost_columns(r, model, at);
+        let p: CostColumns = if model_candidates.is_empty() {
+            engine.cost_columns(r, "", at)
+        } else {
+            let mut best = engine.cost_columns(r, model_candidates[0], at);
+            if best.pricing_model == UNPRICED_MODEL || best.total_cost.is_none() {
+                for &fallback_model in &model_candidates[1..] {
+                    let alt = engine.cost_columns(r, fallback_model, at);
+                    if alt.pricing_model != UNPRICED_MODEL && alt.total_cost.is_some() {
+                        best = alt;
+                        break;
+                    }
+                }
+            }
+            best
+        };
         let lc = p.long_context.map(i32::from);
         let same = opt_f64(r.get("input_cost")) == p.input_cost
             && opt_f64(r.get("output_cost")) == p.output_cost
@@ -244,13 +276,7 @@ pub async fn reprice_range(
         }
         let sql = format!(
             "
-        SELECT id, created_at, model, upstream_model, requested_model,
-               input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-               cache_creation_5m_tokens, cache_creation_1h_tokens, web_search_requests,
-               rate_multiplier, service_tier, speed, protocol, via, image_model, image_usage,
-               advisor_usage, input_cost, output_cost, cache_read_cost, cache_creation_cost,
-               web_search_cost, image_cost, advisor_cost, total_cost, pricing_model,
-               price_source, price_version, long_context
+        SELECT {REPRICE_SELECT_COLUMNS}
         FROM usage_logs
         WHERE {}
         ORDER BY created_at DESC, id DESC
@@ -373,4 +399,88 @@ fn invalid_range() -> Response {
         StatusCode::BAD_REQUEST,
         &json!({ "ok": false, "error": { "code": "invalid_range", "message": "since/until must be ISO times with since < until" } }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockFallbackEngine;
+
+    impl PriceEngine for MockFallbackEngine {
+        fn cost_columns(&self, row: &Value, model: &str, _at_ms: i64) -> CostColumns {
+            if model == "claude-sonnet-5" {
+                let has_adv = row.get("advisor_usage").is_some_and(|v| !v.is_null());
+                let has_img = row.get("image_usage").is_some_and(|v| !v.is_null());
+                let advisor_cost = has_adv.then_some(0.05);
+                let image_cost = has_img.then_some(0.0321);
+                let total = 0.01 + advisor_cost.unwrap_or(0.0) + image_cost.unwrap_or(0.0);
+                CostColumns {
+                    input_cost: Some(0.004),
+                    output_cost: Some(0.006),
+                    cache_read_cost: Some(0.0),
+                    cache_creation_cost: Some(0.0),
+                    web_search_cost: Some(0.0),
+                    image_cost,
+                    advisor_cost,
+                    total_cost: Some(total),
+                    pricing_model: "claude-sonnet-5".to_owned(),
+                    price_source: Some("builtin".to_owned()),
+                    price_version: Some("builtin-2026-10-14".to_owned()),
+                    long_context: Some(0),
+                }
+            } else {
+                CostColumns {
+                    pricing_model: UNPRICED_MODEL.to_owned(),
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reprice_select_includes_image_token_columns_and_falls_back_across_model_fields() {
+        assert!(REPRICE_SELECT_COLUMNS.contains("image_input_tokens"));
+        assert!(REPRICE_SELECT_COLUMNS.contains("image_output_tokens"));
+        assert!(REPRICE_SELECT_COLUMNS.contains("image_usage"));
+        assert!(REPRICE_SELECT_COLUMNS.contains("advisor_usage"));
+
+        let rows = vec![
+            // `upstream_model` unpriced -> falls back to `model`
+            json!({
+                "id": "r1",
+                "created_at": "2026-12-17T00:00:00.000Z",
+                "upstream_model": "unknown-upstream-alias",
+                "model": "claude-sonnet-5",
+                "requested_model": "sonnet",
+                "advisor_usage": "[{\"model\":\"claude-opus-5-5\",\"input_tokens\":100}]",
+                "image_usage": "{\"input_tokens\":300,\"output_tokens\":1000}",
+                "total_cost": 0.01,
+                "pricing_model": "claude-sonnet-5",
+            }),
+            // `upstream_model` and `model` both unpriced -> falls back to `requested_model`
+            json!({
+                "id": "r2",
+                "created_at": "2026-12-17T00:00:01.000Z",
+                "upstream_model": "unknown-upstream",
+                "model": "unknown-model",
+                "requested_model": "claude-sonnet-5",
+                "total_cost": null,
+                "pricing_model": "unpriced",
+            }),
+        ];
+
+        let (res, updates) = compute_batch(&MockFallbackEngine, &rows);
+        assert_eq!(res.rows, 2);
+        assert_eq!(res.changed, 2);
+        assert_eq!(res.still_unpriced, 0);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].id, "r1");
+        assert_eq!(updates[0].pricing_model, "claude-sonnet-5");
+        assert_eq!(updates[0].advisor_cost, Some(0.05));
+        assert_eq!(updates[0].image_cost, Some(0.0321));
+        assert_eq!(updates[1].id, "r2");
+        assert_eq!(updates[1].pricing_model, "claude-sonnet-5");
+        assert_eq!(updates[1].total_cost, Some(0.01));
+    }
 }

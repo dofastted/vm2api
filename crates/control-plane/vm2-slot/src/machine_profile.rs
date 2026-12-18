@@ -424,7 +424,23 @@ pub struct ProfileInput {
 }
 
 /// `is3OsDistributionOptInEnabled(input)` from its flags and the env.
+///
+/// Linux slots default to Linux PC identity (`false`) so `X-Stainless-OS` and `# Environment`
+/// stay coherent with the real Linux runtime/TLS stack. Cross-OS 3-OS selection (`darwin`/`win32`)
+/// requires an explicit opt-in (`KIN_SLOT_MACHINE_3OS=1|true` or explicit `enable3Os` /
+/// `machine_profile_mode == "3os"`), never an implicit `slot_machine_profile_v1` capability.
 pub fn three_os_opt_in(input: &JsValue, env: &SlotEnv) -> bool {
+    if matches!(input, JsValue::Object(_)) {
+        let is_linux = |k: &str| {
+            input
+                .get(k)
+                .and_then(JsValue::as_str)
+                .is_some_and(|v| js_trim(v).eq_ignore_ascii_case("linux"))
+        };
+        if is_linux("osMode") || is_linux("os_mode") || is_linux("machine_profile_mode") {
+            return false;
+        }
+    }
     let e = js_trim(env.get_or_empty("KIN_SLOT_MACHINE_3OS")).to_lowercase();
     if e == "1" || e == "true" {
         return true;
@@ -434,28 +450,12 @@ pub fn three_os_opt_in(input: &JsValue, env: &SlotEnv) -> bool {
     }
     let t = |k: &str| input.get(k) == Some(&JsValue::Bool(true));
     let s = |k: &str| input.get(k).and_then(JsValue::as_str) == Some("3os");
-    if t("enable3Os")
+    t("enable3Os")
         || t("enable_3os")
         || t("optIn")
         || s("osMode")
         || s("os_mode")
         || s("machine_profile_mode")
-        || t("slot_machine_profile_v1")
-    {
-        return true;
-    }
-    let caps = match input.get("capabilities") {
-        Some(JsValue::Array(a)) => Some(a.clone()),
-        _ => input
-            .get("workerStatus")
-            .and_then(|w| w.get("capabilities"))
-            .and_then(JsValue::as_array)
-            .cloned(),
-    };
-    caps.is_some_and(|c| {
-        c.iter()
-            .any(|x| x.as_str() == Some("slot_machine_profile_v1"))
-    })
 }
 
 /// `deriveSlotMachineProfile(input)`.
@@ -900,4 +900,51 @@ pub fn build_telemetry_identity_from_profile(profile: &JsObject) -> JsObject {
         }
     }
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_os_opt_in_defaults_to_linux_even_with_profile_capability() {
+        let env = SlotEnv::default();
+        let with_cap = JsValue::Object(JsObject::new().with(
+            "capabilities",
+            JsValue::Array(vec![JsValue::from("slot_machine_profile_v1")]),
+        ));
+        assert!(
+            !three_os_opt_in(&with_cap, &env),
+            "slot_machine_profile_v1 capability alone must not force cross-OS darwin/win32 spoofing"
+        );
+
+        let profile = derive_slot_machine_profile(&ProfileInput {
+            account_uuid: "acct-linux-default-test".into(),
+            pepper: "test-pepper".into(),
+            three_os: three_os_opt_in(&with_cap, &env),
+            ..Default::default()
+        });
+        assert_eq!(
+            profile.get("os_family"),
+            Some(&JsValue::from("linux")),
+            "default Linux slot profile must match real Linux runtime"
+        );
+        assert_eq!(profile.get("stainless_os"), Some(&JsValue::from("Linux")));
+
+        // Explicit opt-in and explicit os_family remain supported.
+        let explicit_3os = JsValue::Object(JsObject::new().with("machine_profile_mode", "3os"));
+        assert!(three_os_opt_in(&explicit_3os, &env));
+
+        let explicit_darwin = derive_slot_machine_profile(&ProfileInput {
+            account_uuid: "acct-explicit-darwin".into(),
+            pepper: "test-pepper".into(),
+            os_family: "darwin".into(),
+            three_os: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            explicit_darwin.get("os_family"),
+            Some(&JsValue::from("darwin"))
+        );
+    }
 }

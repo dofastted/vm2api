@@ -37,36 +37,38 @@ pub struct FlatUsage {
 
 impl FlatUsage {
     pub fn merge_from(&mut self, newer: &Self) {
-        if let Some(v) = newer.input_tokens {
-            self.input_tokens = Some(v);
+        #[inline]
+        fn merge_count(dst: &mut Option<u64>, incoming: Option<u64>) {
+            if let Some(v) = incoming {
+                if v > 0 || dst.unwrap_or(0) == 0 {
+                    *dst = Some(v);
+                }
+            }
         }
-        if let Some(v) = newer.output_tokens {
-            self.output_tokens = Some(v);
-        }
-        if let Some(v) = newer.cache_read_input_tokens {
-            self.cache_read_input_tokens = Some(v);
-        }
-        if let Some(v) = newer.cache_creation_input_tokens {
-            self.cache_creation_input_tokens = Some(v);
-        }
-        if let Some(v) = newer.cache_creation_5m_tokens {
-            self.cache_creation_5m_tokens = Some(v);
-        }
-        if let Some(v) = newer.cache_creation_1h_tokens {
-            self.cache_creation_1h_tokens = Some(v);
-        }
-        if let Some(v) = newer.reasoning_tokens {
-            self.reasoning_tokens = Some(v);
-        }
+        merge_count(&mut self.input_tokens, newer.input_tokens);
+        merge_count(&mut self.output_tokens, newer.output_tokens);
+        merge_count(
+            &mut self.cache_read_input_tokens,
+            newer.cache_read_input_tokens,
+        );
+        merge_count(
+            &mut self.cache_creation_input_tokens,
+            newer.cache_creation_input_tokens,
+        );
+        merge_count(
+            &mut self.cache_creation_5m_tokens,
+            newer.cache_creation_5m_tokens,
+        );
+        merge_count(
+            &mut self.cache_creation_1h_tokens,
+            newer.cache_creation_1h_tokens,
+        );
+        merge_count(&mut self.reasoning_tokens, newer.reasoning_tokens);
         if let Some(v) = newer.web_search_requests {
             self.web_search_requests = Some(self.web_search_requests.map_or(v, |cur| cur.max(v)));
         }
-        if let Some(v) = newer.image_input_tokens {
-            self.image_input_tokens = Some(v);
-        }
-        if let Some(v) = newer.image_output_tokens {
-            self.image_output_tokens = Some(v);
-        }
+        merge_count(&mut self.image_input_tokens, newer.image_input_tokens);
+        merge_count(&mut self.image_output_tokens, newer.image_output_tokens);
     }
 }
 
@@ -728,4 +730,78 @@ fn strip_markdown_json_fence(raw: &str) -> &str {
         }
     }
     raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FlatUsage;
+
+    #[test]
+    fn flat_usage_merge_from_prevents_some_zero_from_overwriting_nonzero() {
+        let mut usage = FlatUsage {
+            input_tokens: Some(1200),
+            output_tokens: Some(45),
+            cache_read_input_tokens: Some(800),
+            cache_creation_input_tokens: Some(300),
+            cache_creation_5m_tokens: Some(200),
+            cache_creation_1h_tokens: Some(100),
+            reasoning_tokens: Some(30),
+            web_search_requests: Some(2),
+            image_input_tokens: Some(50),
+            image_output_tokens: Some(60),
+        };
+
+        // Incoming trailing delta with explicit Some(0) must not clobber established non-zero counts.
+        usage.merge_from(&FlatUsage {
+            input_tokens: Some(0),
+            output_tokens: Some(0),
+            cache_read_input_tokens: Some(0),
+            cache_creation_input_tokens: Some(0),
+            cache_creation_5m_tokens: Some(0),
+            cache_creation_1h_tokens: Some(0),
+            reasoning_tokens: Some(0),
+            web_search_requests: Some(0),
+            image_input_tokens: Some(0),
+            image_output_tokens: Some(0),
+        });
+
+        assert_eq!(usage.input_tokens, Some(1200));
+        assert_eq!(usage.output_tokens, Some(45));
+        assert_eq!(usage.cache_read_input_tokens, Some(800));
+        assert_eq!(usage.cache_creation_input_tokens, Some(300));
+        assert_eq!(usage.cache_creation_5m_tokens, Some(200));
+        assert_eq!(usage.cache_creation_1h_tokens, Some(100));
+        assert_eq!(usage.reasoning_tokens, Some(30));
+        assert_eq!(usage.web_search_requests, Some(2));
+        assert_eq!(usage.image_input_tokens, Some(50));
+        assert_eq!(usage.image_output_tokens, Some(60));
+
+        // Positive updates still advance cumulative counts.
+        usage.merge_from(&FlatUsage {
+            output_tokens: Some(190),
+            reasoning_tokens: Some(75),
+            web_search_requests: Some(3),
+            ..FlatUsage::default()
+        });
+        assert_eq!(usage.input_tokens, Some(1200));
+        assert_eq!(usage.output_tokens, Some(190));
+        assert_eq!(usage.reasoning_tokens, Some(75));
+        assert_eq!(usage.web_search_requests, Some(3));
+
+        // Explicit Some(0) still populates previously unset (None) fields.
+        let mut empty = FlatUsage::default();
+        empty.merge_from(&FlatUsage {
+            input_tokens: Some(0),
+            output_tokens: Some(0),
+            ..FlatUsage::default()
+        });
+        assert_eq!(empty.input_tokens, Some(0));
+        assert_eq!(empty.output_tokens, Some(0));
+        empty.merge_from(&FlatUsage {
+            input_tokens: Some(42),
+            ..FlatUsage::default()
+        });
+        assert_eq!(empty.input_tokens, Some(42));
+        assert_eq!(empty.output_tokens, Some(0));
+    }
 }

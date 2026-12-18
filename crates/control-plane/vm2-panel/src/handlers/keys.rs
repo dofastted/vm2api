@@ -1114,7 +1114,7 @@ async fn rotate_key(
     let Some(rec_t) = rec_from_json(&next) else {
         return crate::response::internal_error();
     };
-    let stored = match repo.update(&rec_t).await {
+    let stored = match repo.update_key_material(&rec_t).await {
         Ok(Some(s)) => s,
         Ok(None) => return not_found(),
         Err(e) => return fail(store_err(e)),
@@ -1825,11 +1825,12 @@ async fn apply_update(
         set(&mut rec, "device_id_trust", json!(trust));
     }
     set(&mut rec, "updated_at", json!(data.store.now_iso()));
+    let reset_quota = p("reset_quota") == Some(&Value::Bool(true));
     let rec_t = coerce_record(&Value::Object(rec))?;
     let updated = data
         .store
         .api_keys()
-        .update(&rec_t)
+        .update_metadata(&rec_t, reset_quota)
         .await
         .map_err(store_err)?;
     let _ = id;

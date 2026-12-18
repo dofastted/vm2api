@@ -916,3 +916,128 @@ test('usage queue ownership follows embedded full-platform policy only', () => {
     assert.equal(resolveEmbeddedControlPlanePolicy({ ...env, ...override }).rustOwnsUsageQueue, false)
   }
 })
+
+test('PATCH updateAsync and rotateAsync use partial column UPDATEs and never clobber billing columns', async () => {
+  const usageCols = [
+    'quota_used',
+    'requests',
+    'quota_requests_used',
+    'tokens_in',
+    'tokens_out',
+    'cache_read_tokens',
+    'cache_creation_tokens',
+    'usage_5h',
+    'usage_1d',
+    'usage_7d',
+    'window_5h_start',
+    'window_1d_start',
+    'window_7d_start',
+    'last_used_at',
+  ]
+  const storedRow = {
+    id: 'key-partial-1',
+    name: 'before',
+    key: 'hmac:oldhash',
+    key_hash: 'oldhash',
+    key_prefix: 'sk-vm-old0',
+    key_suffix: 'old1',
+    key_secret: 'enc:old',
+    status: 'active',
+    max_concurrency: 2,
+    quota_requests: 100,
+    quota_requests_used: 42,
+    rpm: 60,
+    quota: 50,
+    quota_used: 12.34,
+    requests: 99,
+    tokens_in: 1000,
+    tokens_out: 2000,
+    cache_read_tokens: 3000,
+    cache_creation_tokens: 4000,
+    usage_5h: 3.5,
+    usage_1d: 7.5,
+    usage_7d: 12.34,
+    window_5h_start: '2026-12-17T10:00:00.000Z',
+    window_1d_start: '2026-12-17T00:00:00.000Z',
+    window_7d_start: '2026-12-11T00:00:00.000Z',
+    last_used_at: '2026-12-17T14:55:00.000Z',
+    category: 'oauth',
+    group_type: 'all',
+    permission_tier: 'platform',
+    device_id_trust: 'trusted',
+    allowed_vms: '[]',
+    allowed_models: '[]',
+    allowed_endpoints: '[]',
+    allowed_gemini_envs: '[]',
+    created_at: '2026-12-01T00:00:00.000Z',
+    updated_at: '2026-12-17T14:55:00.000Z',
+  }
+  const executed = []
+  const mockPool = {
+    async query(sql, params = []) {
+      const text = String(sql)
+      executed.push({ sql: text, params })
+      if (/SELECT \* FROM api_keys WHERE id = \$1/i.test(text)) {
+        return { rows: [{ ...storedRow }] }
+      }
+      if (/SELECT \* FROM api_keys WHERE key_hash = \$1/i.test(text)) {
+        return { rows: [] }
+      }
+      if (/^UPDATE api_keys SET /i.test(text.trim())) {
+        return { rows: [{ ...storedRow, quota_used: 15.5, requests: 105 }] }
+      }
+      return { rows: [] }
+    },
+  }
+  const stubDb = {
+    engine: 'postgres',
+    prepare: () => ({ all: () => [], get: () => null, run: () => ({ changes: 0 }) }),
+  }
+  const repo = new ApiKeysRepo(stubDb, { pgPool: mockPool })
+  const store = Object.create(ApiKeyStore.prototype)
+  store.repo = repo
+  store._pendingUsage = new Map()
+  store._keySnapshots = new Map()
+  store._hash = (k) => `hash_${k.slice(-8)}`
+  store._invalidateHash = () => {}
+  store._overlayDbRecord = (r) => r
+
+  const hasSetCol = (sql, col) => new RegExp(`\\b${col}\\s*=`).test(sql)
+
+  // 1. Metadata PATCH (rename + rpm): must NOT include any of the 14 billing accumulator columns.
+  executed.length = 0
+  const patched = await store.updateAsync('key-partial-1', { name: 'renamed', rpm: 120 })
+  const patchUpdate = executed.find((q) => /^UPDATE api_keys SET /i.test(q.sql.trim()))
+  assert.ok(patchUpdate, 'PATCH must issue UPDATE api_keys')
+  for (const col of usageCols) {
+    assert.ok(!hasSetCol(patchUpdate.sql, col), `PATCH UPDATE must not overwrite ${col}: ${patchUpdate.sql}`)
+  }
+  assert.equal(patched.quota_used, 15.5, 'RETURNING * preserves concurrent DB usage increments')
+  assert.equal(patched.requests, 105)
+
+  // 2. Rotate: must update ONLY the 6 key material columns, zero billing columns.
+  executed.length = 0
+  const rotated = await store.rotateAsync('key-partial-1')
+  const rotUpdate = executed.find((q) => /^UPDATE api_keys SET /i.test(q.sql.trim()))
+  assert.ok(rotUpdate, 'rotate must issue UPDATE api_keys')
+  for (const col of usageCols) {
+    assert.ok(!hasSetCol(rotUpdate.sql, col), `rotate UPDATE must not overwrite ${col}: ${rotUpdate.sql}`)
+  }
+  assert.match(
+    rotUpdate.sql,
+    /key = \$1, key_hash = \$2, key_prefix = \$3, key_suffix = \$4, key_secret = \$5, updated_at = \$6/,
+  )
+  assert.equal(rotated.quota_used, 15.5)
+
+  // 3. Explicit reset_quota: must zero quota_used & quota_requests_used without touching other 12 usage columns.
+  executed.length = 0
+  await store.updateAsync('key-partial-1', { reset_quota: true })
+  const resetUpdate = executed.find((q) => /^UPDATE api_keys SET /i.test(q.sql.trim()))
+  assert.ok(resetUpdate, 'reset_quota must issue UPDATE api_keys')
+  assert.ok(hasSetCol(resetUpdate.sql, 'quota_used'), 'reset_quota must explicitly update quota_used')
+  assert.ok(hasSetCol(resetUpdate.sql, 'quota_requests_used'), 'reset_quota must explicitly update quota_requests_used')
+  for (const col of usageCols) {
+    if (col === 'quota_used' || col === 'quota_requests_used') continue
+    assert.ok(!hasSetCol(resetUpdate.sql, col), `reset_quota must not overwrite ${col}: ${resetUpdate.sql}`)
+  }
+})

@@ -344,6 +344,23 @@ resolve_control_plane_port() {
   printf '%s' "${port:-8787}"
 }
 
+# /health is answered by kin-gateway itself; with KIN_CONTROL_PLANE=node the panel routes go to
+# the hosted Node child, which may still be binding its port (502 node_control_plane_unreachable,
+# or 503 while it starts). Any other status, 401 included, means the panel is serving (#4513).
+wait_panel_ready() {
+  local port="$1" tries="${2:-45}" code=""
+  for _ in $(seq 1 "$tries"); do
+    code="$(curl -sS --noproxy '*' -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/api/panel/version" 2>/dev/null || true)"
+    case "$code" in
+      '' | 000 | 502 | 503) ;;
+      *) return 0 ;;
+    esac
+    sleep 2
+  done
+  err "面板就绪超时 (http://127.0.0.1:${port}/api/panel/version，最后状态 ${code:-000})"
+  return 1
+}
+
 resolve_api_key() {
   local mode="${1:-}" key=""
   if [ "$mode" = "systemd" ]; then
@@ -2810,6 +2827,7 @@ if [ "$HEALTH_OK" != 1 ]; then
   err "控制面健康检查超时 (http://127.0.0.1:${PORT_VAL}/health)"
   false
 fi
+wait_panel_ready "$PORT_VAL"
 
 API_KEY_VAL="$(resolve_api_key "$MODE")"
 if [ -n "$API_KEY_VAL" ]; then

@@ -7,7 +7,7 @@ import {
 } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { PreflightCheck } from '@/types/panel-cluster'
-import type { VmRoutingConfig } from '@/types/panel-routing'
+import type { ComputerOsOption, VmRoutingConfig } from '@/types/panel-routing'
 import type { RuntimeType } from '@/types/panel-vm'
 import { ChevronRight } from 'lucide-react'
 import { toast } from 'sonner'
@@ -43,14 +43,17 @@ import {
 import {
   CRAG_DEBIAN13_SLOT_NOTICE,
   KERNELS,
+  VM_COMPUTER_OS_OPTIONS,
   VM_CREATE_AFTER,
   VM_LOCALES,
   VM_REGION_AUTO,
   VM_REGIONS,
+  computerOsLabel,
   isCragDebian13Kernel,
   kernelProfile,
 } from '@/features/vm/create-options'
 import {
+  DEFAULT_COMPUTER_OS,
   TCG_WARNING,
   VM_DISK_GB_MAX,
   VM_DISK_GB_MIN,
@@ -172,6 +175,9 @@ export interface CreateVmDraft {
   setRegion: (next: string) => void
   locale: string
   setLocale: (next: string) => void
+  /** 模拟计算机系统（仅 Claude 槽提交）。 */
+  computerOs: ComputerOsOption
+  setComputerOs: (next: ComputerOsOption) => void
   runtimeType: RuntimeType
   setRuntime: (next: RuntimeType) => void
   memory: string
@@ -208,6 +214,7 @@ export function resolveCreateVmDefaults(input: {
   kernelOverride: string | null
   regionOverride: string | null
   localeOverride: string | null
+  computerOsOverride?: ComputerOsOption | null
   cragDisabledReason: string | null
 }): {
   platform: Platform
@@ -215,6 +222,7 @@ export function resolveCreateVmDefaults(input: {
   dataplane: CreateVmDataplane
   region: string
   locale: string
+  computerOs: ComputerOsOption
   cragOsSelected: boolean
   cragOsDisabledReason: string | null
 } {
@@ -239,12 +247,17 @@ export function resolveCreateVmDefaults(input: {
       : 'wrap'
   const region = input.regionOverride ?? input.vmCfg.default_region
   const locale = input.localeOverride ?? input.vmCfg.default_locale
+  const computerOs =
+    input.computerOsOverride ??
+    input.vmCfg.default_computer_os ??
+    DEFAULT_COMPUTER_OS
   return {
     platform,
     kernel,
     dataplane,
     region,
     locale,
+    computerOs,
     cragOsSelected,
     cragOsDisabledReason,
   }
@@ -302,6 +315,8 @@ export function useCreateVmDraft({
   const [after, setAfter] = useState<string>(pinnedAfter || 'start')
   const [regionOverride, setRegionOverride] = useState<string | null>(null)
   const [localeOverride, setLocaleOverride] = useState<string | null>(null)
+  const [computerOsOverride, setComputerOsOverride] =
+    useState<ComputerOsOption | null>(null)
   const [runtimeOverride, setRuntimeOverride] = useState<RuntimeType | null>(
     null
   )
@@ -342,6 +357,7 @@ export function useCreateVmDraft({
     kernelOverride,
     regionOverride,
     localeOverride,
+    computerOsOverride,
     cragDisabledReason: disabledReason,
   })
   const {
@@ -349,6 +365,7 @@ export function useCreateVmDraft({
     dataplane,
     region,
     locale,
+    computerOs,
     cragOsSelected,
     cragOsDisabledReason,
   } = resolved
@@ -435,7 +452,9 @@ export function useCreateVmDraft({
             ...deriveAfter(after),
             platform,
             family: platform === 'openai' ? 'codex' : 'claude',
-            ...(platform === 'anthropic' ? { dataplane } : {}),
+            ...(platform === 'anthropic'
+              ? { dataplane, computer_os: computerOs }
+              : {}),
             ...(nodeId ? { node_id: nodeId } : {}),
             ...(wantsExit && exit.proxyId ? { proxy_id: exit.proxyId } : {}),
             ...(desktopAllowed && desktop ? { desktop: true } : {}),
@@ -508,6 +527,8 @@ export function useCreateVmDraft({
     setRegion: (next: string) => setRegionOverride(next),
     locale,
     setLocale: (next: string) => setLocaleOverride(next),
+    computerOs,
+    setComputerOs: (next: ComputerOsOption) => setComputerOsOverride(next),
     runtimeType,
     setRuntime: (next: RuntimeType) => setRuntimeOverride(next),
     memory,
@@ -634,6 +655,9 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
         ? `${kernelProfile(d.kernel)?.name || d.kernel}（占用 CRAG 槽位）`
         : kernelProfile(d.kernel)?.name || d.kernel,
     },
+    ...(d.platform === 'anthropic'
+      ? [{ label: '模拟计算机', value: computerOsLabel(d.computerOs) }]
+      : []),
     {
       label: '规格',
       value: machineLine(d.runtimeType, d.memory, d.vcpus, d.diskGb),
@@ -933,6 +957,23 @@ export function CreateVmForm({
               </p>
             ) : null}
           </Section>
+
+          {d.platform === 'anthropic' ? (
+            <Section
+              title='模拟计算机系统'
+              hint='槽位的机器以哪种真机身份出现，创建后固定；自动按槽位均衡落到三种系统之一。'
+            >
+              <Segmented
+                label='模拟计算机系统'
+                value={d.computerOs}
+                onChange={d.setComputerOs}
+                options={VM_COMPUTER_OS_OPTIONS.map(([value, label]) => ({
+                  value,
+                  label,
+                }))}
+              />
+            </Section>
+          ) : null}
 
           <Section
             title='规格'

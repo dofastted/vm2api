@@ -183,6 +183,56 @@ const DEFAULT_CLEANUP_MAX_BATCHES = 200
 
 const RETENTION_LOCK_KEY = 'vm2api_retention_cleanup_v1'
 const PRUNED_THROUGH_KEY = 'usage_logs_pruned_through'
+const V2_WATERMARK_KEY = 'dashboard_rollup_v2_watermark'
+
+function parseSettingIsoMs(raw) {
+  if (raw == null || raw === '') return NaN
+  let val = raw
+  if (typeof val === 'string') {
+    const trimmed = val.trim()
+    if (!trimmed) return NaN
+    try {
+      val = JSON.parse(trimmed)
+    } catch {
+      val = trimmed
+    }
+  }
+  if (typeof val !== 'string') return NaN
+  const s = val.trim()
+  return s ? Date.parse(s) : NaN
+}
+
+/**
+ * Guard `usage_logs` retention pruning against deleting rows that have not yet been
+ * aggregated into `usage_dashboard_*` (including v2 `usage_dashboard_hourly_accounts`).
+ *
+ * - Missing/empty watermark -> skip usage_logs pruning (`ok: false`) so raw rows are never lost.
+ * - Otherwise clamp cutoff to `min(usageCutoffIso, lastAggregatedAt, v2Watermark)`.
+ */
+export function resolveRetentionUsageCutoff(usageCutoffIso, { lastAggregatedAt = null, v2Watermark = null } = {}) {
+  const wmStr = typeof lastAggregatedAt === 'string' ? lastAggregatedAt.trim() : ''
+  const wmMs = wmStr ? Date.parse(wmStr) : NaN
+  if (!Number.isFinite(wmMs)) {
+    return { ok: false, cutoff: null, clamped: false, reason: 'aggregation_watermark_empty' }
+  }
+  const v2Ms = parseSettingIsoMs(v2Watermark)
+  if (!Number.isFinite(v2Ms)) {
+    return { ok: false, cutoff: null, clamped: false, reason: 'v2_watermark_empty' }
+  }
+  const safeMs = Math.min(wmMs, v2Ms)
+  const cutoffMs = Date.parse(String(usageCutoffIso || ''))
+  if (!Number.isFinite(cutoffMs) || cutoffMs <= safeMs) {
+    return { ok: true, cutoff: usageCutoffIso, clamped: false, watermark: new Date(safeMs).toISOString() }
+  }
+  const clampedIso = new Date(safeMs).toISOString()
+  return { ok: true, cutoff: clampedIso, clamped: true, watermark: clampedIso }
+}
+
+const PG_AGGREGATION_WATERMARK_SQL = `
+SELECT
+  (SELECT last_aggregated_at FROM usage_dashboard_aggregation_watermark WHERE id = 1) AS last_aggregated_at,
+  (SELECT value FROM settings WHERE key = $1) AS v2_watermark
+`
 
 // Matches `LIFETIME_ACCOUNT_SQL` and `TOTAL_TOKENS_SQL` in `src/lib/db/repos/usage-logs-repo.mjs`
 // (using PostgreSQL-native COALESCE instead of SQLite IFNULL).
@@ -1711,20 +1761,44 @@ export async function runRetentionCleanupAsync(pool, opts = {}) {
       nowIso: cfg.nowIso,
     })
 
+    // 0b. Read dashboard aggregation watermark (including v2 rollup watermark) before pruning
+    //     `usage_logs` so unaggregated明细 rows are never permanently deleted.
+    let wmRow = null
+    try {
+      const wmRes = await runner.query(PG_AGGREGATION_WATERMARK_SQL, [V2_WATERMARK_KEY])
+      wmRow = wmRes.rows?.[0] || null
+    } catch (err) {
+      if (err?.code !== '42P01' && err?.code !== '42703') throw err
+    }
+    const cutoffGuard = resolveRetentionUsageCutoff(cfg.usageCutoff, {
+      lastAggregatedAt: wmRow?.last_aggregated_at ?? null,
+      v2Watermark: wmRow?.v2_watermark ?? null,
+    })
+    const effectiveUsageCutoff = cutoffGuard.ok ? cutoffGuard.cutoff : null
+    if (!cutoffGuard.ok) {
+      console.warn(`[request-log] skipping usage_logs retention prune: ${cutoffGuard.reason}`)
+    } else if (cutoffGuard.clamped) {
+      console.warn(
+        `[request-log] clamped usage_logs retention cutoff from ${cfg.usageCutoff} to aggregation watermark ${effectiveUsageCutoff}`,
+      )
+    }
+
     // 1. Archive & delete expired usage_logs in ctid-bounded atomic batches.
     let usageDeleted = 0
     let usageBatches = 0
-    for (let i = 0; i < cfg.maxBatches; i += 1) {
-      const res = await runner.query(CTID_ARCHIVE_AND_DELETE_USAGE_SQL, [cfg.usageCutoff, cfg.batchSize])
-      const n = Number(res.rows?.[0]?.deleted_count ?? res.rowCount ?? 0)
-      if (n <= 0) break
-      usageDeleted += n
-      usageBatches += 1
-      if (n < cfg.batchSize) break
+    if (effectiveUsageCutoff) {
+      for (let i = 0; i < cfg.maxBatches; i += 1) {
+        const res = await runner.query(CTID_ARCHIVE_AND_DELETE_USAGE_SQL, [effectiveUsageCutoff, cfg.batchSize])
+        const n = Number(res.rows?.[0]?.deleted_count ?? res.rowCount ?? 0)
+        if (n <= 0) break
+        usageDeleted += n
+        usageBatches += 1
+        if (n < cfg.batchSize) break
+      }
     }
 
     // 2. Monotonically advance `settings.usage_logs_pruned_through` when rows were pruned.
-    if (usageDeleted > 0) {
+    if (usageDeleted > 0 && effectiveUsageCutoff) {
       const prevRes = await runner.query('SELECT value FROM settings WHERE key = $1', [PRUNED_THROUGH_KEY])
       let prev = null
       const rawPrev = prevRes.rows?.[0]?.value
@@ -1735,11 +1809,11 @@ export async function runRetentionCleanupAsync(pool, opts = {}) {
           prev = null
         }
       }
-      if (!prev || prev < cfg.usageCutoff) {
+      if (!prev || prev < effectiveUsageCutoff) {
         await runner.query(
           `INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)
            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-          [PRUNED_THROUGH_KEY, JSON.stringify(cfg.usageCutoff), new Date().toISOString()],
+          [PRUNED_THROUGH_KEY, JSON.stringify(effectiveUsageCutoff), new Date().toISOString()],
         )
       }
     }
@@ -1780,16 +1854,18 @@ export async function runRetentionCleanupAsync(pool, opts = {}) {
       }
     }
 
-    // 5. Delete expired request_attempts rows in ctid-bounded batches (aligned with usageCutoff).
+    // 5. Delete expired request_attempts rows in ctid-bounded batches (aligned with effectiveUsageCutoff).
     let attemptsDeleted = 0
     let attemptsBatches = 0
-    for (let i = 0; i < cfg.maxBatches; i += 1) {
-      const res = await runner.query(CTID_DELETE_OLD_ATTEMPTS_SQL, [cfg.usageCutoff, cfg.batchSize])
-      const n = Number(res.rowCount ?? 0)
-      if (n <= 0) break
-      attemptsDeleted += n
-      attemptsBatches += 1
-      if (n < cfg.batchSize) break
+    if (effectiveUsageCutoff) {
+      for (let i = 0; i < cfg.maxBatches; i += 1) {
+        const res = await runner.query(CTID_DELETE_OLD_ATTEMPTS_SQL, [effectiveUsageCutoff, cfg.batchSize])
+        const n = Number(res.rowCount ?? 0)
+        if (n <= 0) break
+        attemptsDeleted += n
+        attemptsBatches += 1
+        if (n < cfg.batchSize) break
+      }
     }
 
     // 6. Garbage-collect orphaned refusal evidence snapshots.
@@ -1807,6 +1883,10 @@ export async function runRetentionCleanupAsync(pool, opts = {}) {
       attempts_batches: attemptsBatches,
       refusal_evidence_archived: refusalEvidenceArchived,
       refusal_evidence_pruned: refusalEvidencePruned,
+      usage_prune_skipped: !cutoffGuard.ok,
+      usage_prune_skip_reason: cutoffGuard.ok ? null : cutoffGuard.reason,
+      effective_usage_cutoff: effectiveUsageCutoff,
+      usage_cutoff_clamped: cutoffGuard.clamped,
     }
   } finally {
     if (useClient) {

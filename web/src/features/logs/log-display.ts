@@ -514,9 +514,13 @@ export function effectiveMultiplier(value: number | null): number | null {
     : null
 }
 
-/** fast：Anthropic speed=fast 或 OpenAI service_tier=priority。 */
+/** fast：Anthropic speed=fast 或 OpenAI service_tier=priority/fast。 */
 export function hasFastMode(row: UsageLogRow): boolean {
-  return row.speed === 'fast' || row.serviceTier === 'priority'
+  return (
+    row.speed === 'fast' ||
+    row.serviceTier === 'priority' ||
+    row.serviceTier === 'fast'
+  )
 }
 
 const MULTIPLIER_UP =

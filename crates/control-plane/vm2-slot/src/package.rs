@@ -1549,6 +1549,17 @@ fn build_vm_package_full(
         },
     };
     sec.set("inference_engine", engine);
+    // The slot's computer system choice (Claude slots created with one); slots
+    // created before it existed export neither key, as before.
+    if !is_codex {
+        for k in ["computer_os", "target_computer_os"] {
+            if let Some(os) =
+                crate::machine_spec::normalize_computer_os(vm.get(k).and_then(JsValue::as_str))
+            {
+                sec.set(k, os);
+            }
+        }
+    }
     sec.set(
         "dataplane",
         crate::engine::normalize_kernel_dataplane(vm.get("dataplane"), true),
