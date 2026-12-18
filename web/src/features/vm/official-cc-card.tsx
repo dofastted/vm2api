@@ -158,13 +158,15 @@ function toneOf(status?: string): StatusTone {
 /** `blockedReason` 非空时禁用「执行官方初装」并在按钮旁给出原因（如远端节点）。 */
 export function OfficialCcCard({
   vmId,
+  enabled = true,
   blockedReason = '',
 }: {
   vmId: string
+  enabled?: boolean
   blockedReason?: string
 }) {
   const qc = useQueryClient()
-  const queryOptions = officialCcBootstrapQueryOptions(vmId)
+  const queryOptions = officialCcBootstrapQueryOptions(vmId, enabled)
   const key = queryOptions.queryKey
   const q = useQuery(queryOptions)
 

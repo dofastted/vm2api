@@ -12,7 +12,11 @@ import {
 
 const recordedQueries = vi.hoisted(
   () =>
-    [] as Array<{ queryKey?: readonly unknown[]; refetchInterval?: unknown }>
+    [] as Array<{
+      queryKey?: readonly unknown[]
+      refetchInterval?: unknown
+      enabled?: boolean
+    }>
 )
 
 vi.mock('@tanstack/react-query', async (importOriginal) => {
@@ -209,5 +213,69 @@ describe('VM today sort wording and query convergence', () => {
         vm: { id: 'vm-01', name: 'slot-01', platform: 'anthropic' },
       })
     ).toContain('桌面')
+  })
+
+  it('gates hidden account and desktop tab queries by active tab while keeping unified desktop queryKey', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'vms'], {
+      items: [{ id: 'vm-01', name: 'slot-01', platform: 'anthropic' }],
+    })
+    client.setQueryData(['panel', 'vm', 'vm-01'], {
+      vm: {
+        id: 'vm-01',
+        name: 'slot-01',
+        platform: 'anthropic',
+        credential_mode: 'oauth',
+        has_token: true,
+        has_refresh: true,
+      },
+    })
+
+    const findQuery = (key: readonly unknown[]) =>
+      recordedQueries.find(
+        (q) => JSON.stringify(q.queryKey) === JSON.stringify(key)
+      )
+
+    recordedQueries.length = 0
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
+      </QueryClientProvider>
+    )
+    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
+      false
+    )
+    expect(findQuery(['panel', 'model-policy', 'anthropic'])?.enabled).toBe(
+      false
+    )
+    expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(false)
+
+    recordedQueries.length = 0
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmDetailBody id='vm-01' tab='account' onTabChange={() => {}} />
+      </QueryClientProvider>
+    )
+    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
+      true
+    )
+    expect(findQuery(['panel', 'model-policy', 'anthropic'])?.enabled).toBe(
+      true
+    )
+    expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(false)
+
+    recordedQueries.length = 0
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmDetailBody id='vm-01' tab='desktop' onTabChange={() => {}} />
+      </QueryClientProvider>
+    )
+    expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(true)
+    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
+      false
+    )
   })
 })

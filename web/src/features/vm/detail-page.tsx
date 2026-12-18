@@ -233,7 +233,7 @@ export function VmDetailBody({
       locale,
     }
   }, [vm.timezone, vm.timezone_source, vm.locale])
-  const test = useVmTestChat(vm)
+  const test = useVmTestChat(vm, tab === 'test')
   const refreshAll = async () => {
     await Promise.all([
       qc.invalidateQueries({ queryKey: vmQueryOptions(id).queryKey }),
@@ -589,6 +589,7 @@ export function VmDetailBody({
             id={id}
             vm={vm}
             acc={acc}
+            active={tab === 'account'}
             credType={credType}
             officialCc={officialCc}
             tierKey={tierKey}

@@ -52,6 +52,7 @@ type VmAccountTabProps = {
   id: string
   vm: Vm
   acc: Record<string, unknown>
+  active?: boolean
   credType: CredType
   officialCc: boolean
   tierKey: string
@@ -77,6 +78,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
     id,
     vm,
     acc,
+    active = true,
     credType,
     officialCc,
     todayReadCache,
@@ -391,6 +393,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
       {gpt || !perms.admin ? null : officialCc ? (
         <OfficialCcCard
           vmId={id}
+          enabled={active}
           blockedReason={remote ? REMOTE_UNSUPPORTED_TEXT : ''}
         />
       ) : credType !== 'none' ? (
@@ -400,7 +403,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
         </p>
       ) : null}
 
-      <AllowedModelsCard vm={vm} />
+      <AllowedModelsCard vm={vm} enabled={active} />
       {perms.admin ? (
         <SubscriptionExpiryDialog
           vm={vm}

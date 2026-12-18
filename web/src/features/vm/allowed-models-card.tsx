@@ -67,7 +67,13 @@ function isChecked(vm: Vm, id: string) {
   return allowed.some((a) => matchesAllowedModel(id, a))
 }
 
-export function AllowedModelsCard({ vm }: { vm: Vm }) {
+export function AllowedModelsCard({
+  vm,
+  enabled = true,
+}: {
+  vm: Vm
+  enabled?: boolean
+}) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
   const canEdit = me.data?.role === 'admin'
@@ -77,7 +83,7 @@ export function AllowedModelsCard({ vm }: { vm: Vm }) {
   // model-policy 只有管理员能读；其他角色只看本槽已存的白名单。
   const policy = useQuery({
     ...modelPolicyQueryOptions(gpt ? 'openai' : 'anthropic'),
-    enabled: canEdit,
+    enabled: enabled && canEdit,
   })
   const items = [
     ...catalogForVm(catalogFrom(policy.data), vm),
