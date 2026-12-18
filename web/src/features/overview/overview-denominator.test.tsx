@@ -3,6 +3,7 @@ import {
   QueryClient,
   QueryClientProvider,
   QueryObserver,
+  useQuery,
   type UseQueryOptions,
 } from '@tanstack/react-query'
 import type * as ReactQueryModule from '@tanstack/react-query'
@@ -18,8 +19,10 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LS_TOKEN } from '@/lib/session'
 import { FleetActions } from '@/features/fleet/fleet-actions'
+import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { OverviewPage } from './index'
+import { dashboardQueryOptions } from './queries'
 import { refreshOverviewGemini } from './refresh'
 
 vi.mock('@tanstack/react-router', async (importOriginal) => {
@@ -626,7 +629,7 @@ describe('Overview manual refresh with FleetActions', () => {
     geminiSub()
   })
 
-  it('does not query gemini-environments when admin clicks refresh outside overview', async () => {
+  it('does not refetch active gemini-environments when admin clicks refresh outside overview', async () => {
     stubSession()
     mockQueryState.useRealQuery = true
 
@@ -660,29 +663,49 @@ describe('Overview manual refresh with FleetActions', () => {
     client.setQueryData(['panel', 'me'], {
       user: 'root',
       role: 'admin',
-      views: ['overview', 'logs'],
+      views: ['overview', 'billing', 'logs'],
     })
 
-    const dashSub = new QueryObserver(client, {
-      queryKey: ['panel', 'dashboard'],
-      queryFn: () =>
-        fetch('/api/panel/dashboard').then(
-          (res) => res.json() as Promise<unknown>
-        ),
-    }).subscribe(() => {})
+    function BillingInventoryHarness() {
+      useQuery(dashboardQueryOptions())
+      useQuery({
+        ...geminiInventoryOptions(),
+        enabled: true,
+        refetchInterval: false,
+      })
+      return <div>billing</div>
+    }
+
+    const router = await createAuthenticatedTestRouter({
+      initialEntry: '/billing',
+      client,
+      billingComponent: BillingInventoryHarness,
+    })
+
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('billing')
+
+    const dashSub = new QueryObserver(
+      client,
+      mockQueryState.dashOptions!
+    ).subscribe(() => {})
+    const geminiSub = new QueryObserver(
+      client,
+      mockQueryState.geminiOptions!
+    ).subscribe(() => {})
 
     await vi.waitFor(() => {
       expect(dashCount).toBe(1)
+      expect(geminiCount).toBe(1)
       expect(client.getQueryState(['panel', 'dashboard'])?.status).toBe(
         'success'
       )
+      expect(client.getQueryState(GEMINI_INVENTORY_KEY)?.status).toBe('success')
     })
-
-    renderToStaticMarkup(
-      <QueryClientProvider client={client}>
-        <FleetActions />
-      </QueryClientProvider>
-    )
 
     expect(mockQueryState.refreshClick).toBeTypeOf('function')
     mockQueryState.refreshClick!()
@@ -691,9 +714,11 @@ describe('Overview manual refresh with FleetActions', () => {
       expect(dashCount).toBe(2)
       expect(mockQueryState.toastSuccess).toHaveBeenCalledWith('已刷新')
     })
-    expect(geminiCount).toBe(0)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(geminiCount).toBe(1)
 
     dashSub()
+    geminiSub()
   })
 
   it('does not refetch gemini-environments when admin triggers quota probe on overview', async () => {
