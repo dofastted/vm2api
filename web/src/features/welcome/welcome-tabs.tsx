@@ -31,26 +31,24 @@ export function WelcomeTabs<T extends string>({
     event: React.KeyboardEvent<HTMLButtonElement>,
     index: number
   ) => {
+    const k = event.key
     const len = tabs.length
-    let nextIdx: number | null = null
-    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
-      nextIdx = (index + 1) % len
-    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
-      nextIdx = (index - 1 + len) % len
-    } else if (event.key === 'Home') {
-      nextIdx = 0
-    } else if (event.key === 'End') {
-      nextIdx = len - 1
-    }
-    if (nextIdx === null) return
+    const nextIdx =
+      k === 'ArrowRight' || k === 'ArrowDown'
+        ? (index + 1) % len
+        : k === 'ArrowLeft' || k === 'ArrowUp'
+          ? (index - 1 + len) % len
+          : k === 'Home'
+            ? 0
+            : k === 'End'
+              ? len - 1
+              : -1
+    if (nextIdx < 0) return
     event.preventDefault()
-    const target = tabs[nextIdx]
-    onChange(target.id)
-    const buttons =
-      event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(
-        '[role="tab"]'
-      )
-    buttons?.[nextIdx]?.focus()
+    onChange(tabs[nextIdx].id)
+    event.currentTarget.parentElement
+      ?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+      ?.[nextIdx]?.focus()
   }
 
   return (

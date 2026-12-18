@@ -2,31 +2,6 @@ import type { JevEndpointKey, JevScopeAccount } from '@/types/panel-routing'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import type { StatusTone } from '@/types/status'
 
-export const COARSE_TARGET_CLASS =
-  'relative pointer-coarse:after:content-[""] pointer-coarse:after:absolute pointer-coarse:after:left-1/2 pointer-coarse:after:top-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
-
-export function nextRadioIndex(
-  count: number,
-  current: number,
-  key: string
-): number | null {
-  if (count <= 0) return null
-  switch (key) {
-    case 'ArrowRight':
-    case 'ArrowDown':
-      return (current + 1) % count
-    case 'ArrowLeft':
-    case 'ArrowUp':
-      return (current - 1 + count) % count
-    case 'Home':
-      return 0
-    case 'End':
-      return count - 1
-    default:
-      return null
-  }
-}
-
 export type PreflightRule = 'distill' | 'hard-regex' | 'refusal'
 type StageId = PreflightRule | 'jev'
 export type RiskView = 'preflight' | 'jev' | 'copy' | 'status'

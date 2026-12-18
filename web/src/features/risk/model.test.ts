@@ -1,10 +1,10 @@
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import { describe, expect, it } from 'vitest'
+import { nextRadioIndex } from './blocks'
 import {
   PASS_REASONS,
   evidenceOf,
   jevKeyStatusTone,
-  nextRadioIndex,
   riskSearch,
   stageViaFilter,
 } from './model'

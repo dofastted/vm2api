@@ -8,6 +8,8 @@ export type SlidingTabItem<T extends string> = {
   description?: string
   icon?: ReactNode
   badge?: ReactNode
+  tabId?: string
+  controlsId?: string
 }
 
 type Rect = { x: number; y: number; w: number; h: number }
@@ -134,12 +136,16 @@ export function SlidingTabs<T extends string>({
               ref={(el) => {
                 itemRefs.current[item.value] = el
               }}
-              id={idPrefix ? `${idPrefix}-tab-${item.value}` : undefined}
+              id={
+                item.tabId ??
+                (idPrefix ? `${idPrefix}-tab-${item.value}` : undefined)
+              }
               type='button'
               role='tab'
               aria-selected={selected}
               aria-controls={
-                idPrefix ? `${idPrefix}-panel-${item.value}` : undefined
+                item.controlsId ??
+                (idPrefix ? `${idPrefix}-panel-${item.value}` : undefined)
               }
               tabIndex={selected ? 0 : -1}
               onClick={() => onChange(item.value)}
@@ -195,12 +201,16 @@ export function SlidingTabs<T extends string>({
             ref={(el) => {
               itemRefs.current[item.value] = el
             }}
-            id={idPrefix ? `${idPrefix}-tab-${item.value}` : undefined}
+            id={
+              item.tabId ??
+              (idPrefix ? `${idPrefix}-tab-${item.value}` : undefined)
+            }
             type='button'
             role='tab'
             aria-selected={selected}
             aria-controls={
-              idPrefix ? `${idPrefix}-panel-${item.value}` : undefined
+              item.controlsId ??
+              (idPrefix ? `${idPrefix}-panel-${item.value}` : undefined)
             }
             tabIndex={selected ? 0 : -1}
             onClick={() => onChange(item.value)}

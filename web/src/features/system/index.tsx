@@ -192,75 +192,54 @@ export function SystemPromptPage() {
   ]
   const blocked = problems.length > 0
 
-  const updateAnthropicBrandConfig = (
-    nextBrand: AnthropicBrandSanitizerConfig
+  const updateSectionConfig = <T,>(
+    topKey: 'anthropic' | 'gemini',
+    subKey: 'brand_sanitizer' | 'waf_sanitizer',
+    nextValue: T,
+    normalize: (v: T) => T,
+    fromServer: (data: Record<string, unknown> | undefined) => T
   ) => {
     setDraft((prev) => {
-      const serverAnthropic =
-        routing.data?.anthropic &&
-        typeof routing.data.anthropic === 'object' &&
-        !Array.isArray(routing.data.anthropic)
-          ? (routing.data.anthropic as Record<string, unknown>)
+      const asObj = (v: unknown) =>
+        v && typeof v === 'object' && !Array.isArray(v)
+          ? (v as Record<string, unknown>)
           : undefined
-      const prevAnthropic =
-        prev.anthropic &&
-        typeof prev.anthropic === 'object' &&
-        !Array.isArray(prev.anthropic)
-          ? (prev.anthropic as Record<string, unknown>)
-          : {}
-      const normalizedNext = normalizeAnthropicBrandConfig(nextBrand)
-      const normalizedServer = anthropicBrandConfigFromRouting(routing.data)
-      if (JSON.stringify(normalizedNext) === JSON.stringify(normalizedServer)) {
-        if (serverAnthropic) {
-          return { ...prev, anthropic: serverAnthropic }
-        }
+      const serverSection = asObj(routing.data?.[topKey])
+      if (
+        JSON.stringify(normalize(nextValue)) ===
+        JSON.stringify(fromServer(routing.data))
+      ) {
+        if (serverSection) return { ...prev, [topKey]: serverSection }
         const rest = { ...prev }
-        delete rest.anthropic
+        delete rest[topKey]
         return rest
       }
       return {
         ...prev,
-        anthropic: {
-          ...prevAnthropic,
-          brand_sanitizer: nextBrand,
-        },
+        [topKey]: { ...(asObj(prev[topKey]) ?? {}), [subKey]: nextValue },
       }
     })
   }
 
-  const updateWafConfig = (nextWaf: GeminiWafSanitizerConfig) => {
-    setDraft((prev) => {
-      const serverGemini =
-        routing.data?.gemini &&
-        typeof routing.data.gemini === 'object' &&
-        !Array.isArray(routing.data.gemini)
-          ? (routing.data.gemini as Record<string, unknown>)
-          : undefined
-      const prevGemini =
-        prev.gemini &&
-        typeof prev.gemini === 'object' &&
-        !Array.isArray(prev.gemini)
-          ? (prev.gemini as Record<string, unknown>)
-          : {}
-      const normalizedNext = normalizeGeminiWafConfig(nextWaf)
-      const normalizedServer = geminiWafConfigFromRouting(routing.data)
-      if (JSON.stringify(normalizedNext) === JSON.stringify(normalizedServer)) {
-        if (serverGemini) {
-          return { ...prev, gemini: serverGemini }
-        }
-        const rest = { ...prev }
-        delete rest.gemini
-        return rest
-      }
-      return {
-        ...prev,
-        gemini: {
-          ...prevGemini,
-          waf_sanitizer: nextWaf,
-        },
-      }
-    })
-  }
+  const updateAnthropicBrandConfig = (
+    nextBrand: AnthropicBrandSanitizerConfig
+  ) =>
+    updateSectionConfig(
+      'anthropic',
+      'brand_sanitizer',
+      nextBrand,
+      normalizeAnthropicBrandConfig,
+      anthropicBrandConfigFromRouting
+    )
+
+  const updateWafConfig = (nextWaf: GeminiWafSanitizerConfig) =>
+    updateSectionConfig(
+      'gemini',
+      'waf_sanitizer',
+      nextWaf,
+      normalizeGeminiWafConfig,
+      geminiWafConfigFromRouting
+    )
 
   const discard = () => {
     pendingSaveRef.current = null

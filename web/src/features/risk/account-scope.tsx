@@ -1,12 +1,11 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { JevInterceptConfig, JevScopeOption } from '@/types/panel-routing'
-import { ChevronDown, RotateCcw } from 'lucide-react'
+import { ChevronDown } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { useServerDraft } from '@/hooks/use-server-draft'
-import { Button } from '@/components/ui/button'
 import {
   Collapsible,
   CollapsibleContent,
@@ -15,13 +14,15 @@ import {
 import { Textarea } from '@/components/ui/textarea'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { SaveBar } from '@/features/settings/save-bar'
-import { Group } from './blocks'
 import {
-  type AccountScope,
   COARSE_TARGET_CLASS,
-  scopeConfigured,
-  scopeMatches,
-} from './model'
+  Group,
+  linesOf,
+  LoadError,
+  LoadingPulse,
+  ResetButton,
+} from './blocks'
+import { type AccountScope, scopeConfigured, scopeMatches } from './model'
 import { jevInterceptQueryOptions } from './queries'
 
 type Draft = {
@@ -34,13 +35,6 @@ function draftOf(data: JevInterceptConfig): Draft {
     account_platform_plans: data.account_platform_plans || [],
     account_ids: (data.account_ids || []).join('\n'),
   }
-}
-
-function linesOf(text: string) {
-  return text
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
 }
 
 function scopeOf(draft: Draft): AccountScope {
@@ -132,21 +126,8 @@ export function AccountScopeSettings({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  if (q.error) {
-    return (
-      <p
-        className='rounded-xl border px-4 py-3 text-sm text-destructive'
-        role='alert'
-      >
-        {(q.error as Error).message}
-      </p>
-    )
-  }
-  if (!draft || !current) {
-    return (
-      <div className='h-12 animate-pulse rounded-xl bg-muted/40 motion-reduce:animate-none' />
-    )
-  }
+  if (q.error) return <LoadError error={q.error} />
+  if (!draft || !current) return <LoadingPulse className='h-12 rounded-xl' />
 
   const inventory = q.data?.account_scope
   const accounts = inventory?.accounts || []
@@ -212,16 +193,11 @@ export function AccountScopeSettings({
           hint='数字是当前槽位数。同一套餐的不同写法合成一档，例如 Team 和 Business Premium 都是 Business。'
           action={
             draft.account_platform_plans.length ? (
-              <Button
-                type='button'
-                size='sm'
-                variant='destructive-outline'
-                className='cursor-pointer text-xs'
+              <ResetButton
+                label='清空套餐选择'
+                className='text-xs'
                 onClick={() => setClearConfirmOpen(true)}
-              >
-                <RotateCcw aria-hidden='true' />
-                清空套餐选择
-              </Button>
+              />
             ) : undefined
           }
         >
@@ -282,11 +258,11 @@ export function AccountScopeSettings({
         open={clearConfirmOpen}
         onOpenChange={setClearConfirmOpen}
         title='清空所有套餐选择？'
-        desc='将取消当前勾选的平台与套餐范围（点击保存后生效）。取消操作会保留原有勾选。'
+        desc='将取消当前勾选的平台与套餐范围（保存后生效）。'
         confirmText='清空套餐选择'
         cancelBtnText='取消'
         destructive
-        isLoading={save.isPending}
+        isLoading={false}
         handleConfirm={() => {
           setDraft({ ...draft, account_platform_plans: [] })
           setClearConfirmOpen(false)

@@ -8,15 +8,18 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { SaveBar } from '@/features/settings/save-bar'
-import { Fold, FoldStack, Group, ToggleItem, ToggleList } from './blocks'
+import {
+  Fold,
+  FoldStack,
+  Group,
+  linesOf,
+  LoadError,
+  LoadingPulse,
+  NumericDraftInput,
+  ToggleItem,
+  ToggleList,
+} from './blocks'
 import { distillQueryOptions } from './queries'
-
-function linesOf(text: string) {
-  return text
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean)
-}
 
 function fingerprintsOf(text: string) {
   return text
@@ -37,8 +40,6 @@ export function DistillSettings({
   const [needlesText, setNeedlesText] = useState('')
   const [patternsText, setPatternsText] = useState('')
   const [fpText, setFpText] = useState('')
-  const [minTokensText, setMinTokensText] = useState<string | null>(null)
-  const [statusText, setStatusText] = useState<string | null>(null)
 
   const load = (data: DistillRules) => {
     setDraft({
@@ -54,8 +55,6 @@ export function DistillSettings({
     setNeedlesText(data.needles.join('\n'))
     setPatternsText((data.patterns || []).join('\n'))
     setFpText(data.fingerprints.join('\n---\n'))
-    setMinTokensText(null)
-    setStatusText(null)
   }
   useEffect(() => {
     if (q.data) load(q.data)
@@ -91,18 +90,8 @@ export function DistillSettings({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  if (q.error) {
-    return (
-      <p className='p-4 text-sm text-destructive' role='alert'>
-        {(q.error as Error).message}
-      </p>
-    )
-  }
-  if (!draft) {
-    return (
-      <div className='h-40 animate-pulse bg-muted/40 motion-reduce:animate-none' />
-    )
-  }
+  if (q.error) return <LoadError error={q.error} />
+  if (!draft) return <LoadingPulse />
 
   const patch = (next: Partial<DistillRules>) => setDraft({ ...draft, ...next })
   const patchError = (next: Partial<DistillRules['error']>) =>
@@ -119,65 +108,53 @@ export function DistillSettings({
     <div className='space-y-8 p-4'>
       <Group title='何时拦截' hint='OpenAI 平台模型不过这一关。'>
         <ToggleList>
-          <ToggleItem label='拦截蒸馏请求' desc='关掉后内置蒸馏正则也停'>
-            <Switch
-              checked={draft.enabled}
-              onCheckedChange={(v) => patch({ enabled: v })}
-            />
-          </ToggleItem>
-          <ToggleItem label='官方客户端放行' desc='收割包装和正则仍拦'>
-            <Switch
-              checked={draft.skip_official}
-              onCheckedChange={(v) => patch({ skip_official: v })}
-            />
-          </ToggleItem>
-          <ToggleItem label='0注入放行' desc='拒答缓存仍生效'>
-            <Switch
-              checked={draft.skip_zero !== false}
-              onCheckedChange={(v) => patch({ skip_zero: v })}
-            />
-          </ToggleItem>
-          <ToggleItem label='无工具才看结构' desc='带 tools 不当收割'>
-            <Switch
-              checked={draft.structure.require_no_tools}
-              onCheckedChange={(v) => patchStructure({ require_no_tools: v })}
-            />
-          </ToggleItem>
-          <ToggleItem label='单轮才看结构' desc='多轮对话不当收割'>
-            <Switch
-              checked={draft.structure.require_single_turn}
-              onCheckedChange={(v) =>
-                patchStructure({ require_single_turn: v })
-              }
-            />
-          </ToggleItem>
+          {(
+            [
+              [
+                '拦截蒸馏请求',
+                '关掉后内置蒸馏正则也停',
+                draft.enabled,
+                (v: boolean) => patch({ enabled: v }),
+              ],
+              [
+                '官方客户端放行',
+                '收割包装和正则仍拦',
+                draft.skip_official,
+                (v: boolean) => patch({ skip_official: v }),
+              ],
+              [
+                '0注入放行',
+                '拒答缓存仍生效',
+                draft.skip_zero !== false,
+                (v: boolean) => patch({ skip_zero: v }),
+              ],
+              [
+                '无工具才看结构',
+                '带 tools 不当收割',
+                draft.structure.require_no_tools,
+                (v: boolean) => patchStructure({ require_no_tools: v }),
+              ],
+              [
+                '单轮才看结构',
+                '多轮对话不当收割',
+                draft.structure.require_single_turn,
+                (v: boolean) => patchStructure({ require_single_turn: v }),
+              ],
+            ] as const
+          ).map(([label, desc, checked, onChange]) => (
+            <ToggleItem key={label} label={label} desc={desc}>
+              <Switch checked={checked} onCheckedChange={onChange} />
+            </ToggleItem>
+          ))}
           <ToggleItem label='结构特征 max_tokens 下限' desc='低于它不看结构'>
-            <Input
+            <NumericDraftInput
               aria-label='结构特征 max_tokens 下限'
               className='w-24 text-right tabular-nums'
-              type='number'
               min={1}
-              value={minTokensText ?? String(draft.structure.min_max_tokens)}
-              onChange={(e) => {
-                const raw = e.target.value
-                setMinTokensText(raw)
-                if (!raw.trim()) return
-                const value = Number(raw)
-                if (Number.isFinite(value) && value >= 1) {
-                  patchStructure({ min_max_tokens: Math.floor(value) })
-                }
-              }}
-              onBlur={() => {
-                const value = Number(minTokensText ?? '')
-                if (
-                  minTokensText !== null &&
-                  Number.isFinite(value) &&
-                  value >= 1
-                ) {
-                  patchStructure({ min_max_tokens: Math.floor(value) })
-                }
-                setMinTokensText(null)
-              }}
+              integer='floor'
+              requireMinOnChange
+              value={draft.structure.min_max_tokens}
+              onCommit={(v) => patchStructure({ min_max_tokens: v })}
             />
           </ToggleItem>
           <ToggleItem label='赛题结构正则' desc='空着就不看结构赛题'>
@@ -198,65 +175,53 @@ export function DistillSettings({
         hint='不要写单独的 distill，会误伤化学题；也不要写「请分步解答」。'
       >
         <FoldStack>
-          <Fold
-            flush
-            title='收割包装'
-            meta={hardCount ? `${hardCount} 条` : '还没有'}
-          >
-            <p className='mb-2 text-xs text-muted-foreground'>
-              一行一条。官方客户端和 0注入也拦。删掉即停，不会补回。
-            </p>
-            <Textarea
-              aria-label='收割包装'
-              className='min-h-36 font-mono text-xs'
-              value={hardText}
-              onChange={(e) => setHardText(e.target.value)}
-            />
-          </Fold>
-          <Fold
-            flush
-            title='拦截模板'
-            meta={needleCount ? `${needleCount} 条` : '还没有'}
-          >
-            <p className='mb-2 text-xs text-muted-foreground'>一行一条。</p>
-            <Textarea
-              aria-label='拦截模板'
-              className='min-h-36 font-mono text-xs'
-              value={needlesText}
-              onChange={(e) => setNeedlesText(e.target.value)}
-            />
-          </Fold>
-          <Fold
-            flush
-            title='附加正则'
-            meta={patternCount ? `${patternCount} 条` : '还没有'}
-          >
-            <p className='mb-2 text-xs text-muted-foreground'>
-              一行一条。官方客户端和 0注入也拦。内置蒸馏正则在「硬正则」关的
-              distill 类别里。
-            </p>
-            <Textarea
-              aria-label='附加正则'
-              className='min-h-36 font-mono text-xs'
-              value={patternsText}
-              onChange={(e) => setPatternsText(e.target.value)}
-            />
-          </Fold>
-          <Fold
-            flush
-            title='题目指纹'
-            meta={fpCount ? `${fpCount} 题` : '还没有'}
-          >
-            <p className='mb-2 text-xs text-muted-foreground'>
-              每题用 --- 分隔。题面包含这段就拦。
-            </p>
-            <Textarea
-              aria-label='题目指纹'
-              className='min-h-36 font-mono text-xs'
-              value={fpText}
-              onChange={(e) => setFpText(e.target.value)}
-            />
-          </Fold>
+          {[
+            [
+              '收割包装',
+              hardCount ? `${hardCount} 条` : '还没有',
+              '一行一条。官方客户端和 0注入也拦。删掉即停，不会补回。',
+              hardText,
+              setHardText,
+            ],
+            [
+              '拦截模板',
+              needleCount ? `${needleCount} 条` : '还没有',
+              '一行一条。',
+              needlesText,
+              setNeedlesText,
+            ],
+            [
+              '附加正则',
+              patternCount ? `${patternCount} 条` : '还没有',
+              '一行一条。官方客户端和 0注入也拦。内置蒸馏正则在「硬正则」关的 distill 类别里。',
+              patternsText,
+              setPatternsText,
+            ],
+            [
+              '题目指纹',
+              fpCount ? `${fpCount} 题` : '还没有',
+              '每题用 --- 分隔。题面包含这段就拦。',
+              fpText,
+              setFpText,
+            ],
+          ].map(([title, meta, hintText, value, onChange]) => (
+            <Fold
+              key={title as string}
+              flush
+              title={title as string}
+              meta={meta as string}
+            >
+              <p className='mb-2 text-xs text-muted-foreground'>
+                {hintText as string}
+              </p>
+              <Textarea
+                aria-label={title as string}
+                className='min-h-36 font-mono text-xs'
+                value={value as string}
+                onChange={(e) => (onChange as (s: string) => void)(e.target.value)}
+              />
+            </Fold>
+          ))}
         </FoldStack>
       </Group>
 
@@ -267,33 +232,13 @@ export function DistillSettings({
         <div className='grid gap-3 sm:grid-cols-[8rem_minmax(0,1fr)_minmax(0,1fr)]'>
           <div className='space-y-1.5'>
             <Label htmlFor='distill-status'>HTTP 状态</Label>
-            <Input
+            <NumericDraftInput
               id='distill-status'
-              type='number'
               min={400}
               max={599}
-              value={statusText ?? String(draft.error.status)}
-              onChange={(e) => {
-                const raw = e.target.value
-                setStatusText(raw)
-                if (!raw.trim()) return
-                const value = Number(raw)
-                if (Number.isFinite(value)) {
-                  patchError({ status: Math.floor(value) })
-                }
-              }}
-              onBlur={() => {
-                const raw = (statusText ?? '').trim()
-                if (raw) {
-                  const value = Number(raw)
-                  if (Number.isFinite(value)) {
-                    patchError({
-                      status: Math.min(599, Math.max(400, Math.floor(value))),
-                    })
-                  }
-                }
-                setStatusText(null)
-              }}
+              integer='floor'
+              value={draft.error.status}
+              onCommit={(v) => patchError({ status: v })}
             />
           </div>
           <div className='space-y-1.5'>

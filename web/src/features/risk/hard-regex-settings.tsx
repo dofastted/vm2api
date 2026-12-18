@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { JevInterceptConfig, PolicyRule } from '@/types/panel-routing'
-import { Plus, RotateCcw } from 'lucide-react'
+import { Plus } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -17,10 +17,20 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
-import { ConfirmDialog } from '@/components/confirm-dialog'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
 import { SaveBar } from '@/features/settings/save-bar'
-import { Group, ToggleItem, ToggleList, Trash2Icon } from './blocks'
+import {
+  ActionConfirm,
+  Group,
+  linesOf,
+  LoadError,
+  LoadingPulse,
+  type PendingRiskAction,
+  ResetButton,
+  ToggleItem,
+  ToggleList,
+  TrashButton,
+} from './blocks'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 import { formatDurationMinutes } from './upstream-400'
 
@@ -30,13 +40,6 @@ const RULE_LABELS: Record<string, string> = {
   crack: '破解',
   jailbreak: '破限',
   custom: '自定义',
-}
-
-function linesOf(text: string) {
-  return text
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean)
 }
 
 function ruleKey(rules: PolicyRule[] = []) {
@@ -109,12 +112,8 @@ export function HardRegexSettings({
   const guards = useQuery(refusalGuardsQueryOptions())
   const [draft, setDraft] = useServerDraft(q.data, draftOf, draftDiffers)
   const listRef = useRef<HTMLUListElement>(null)
-  const [pendingAction, setPendingAction] = useState<{
-    title: string
-    desc: string
-    confirmText: string
-    run: () => void
-  } | null>(null)
+  const [pendingAction, setPendingAction] =
+    useState<PendingRiskAction | null>(null)
 
   const focusIndex =
     draft && focusRule ? ruleIndexOf(draft.rules, focusRule) : -1
@@ -160,18 +159,8 @@ export function HardRegexSettings({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  if (q.error) {
-    return (
-      <p className='p-4 text-sm text-destructive' role='alert'>
-        {(q.error as Error).message}
-      </p>
-    )
-  }
-  if (!draft) {
-    return (
-      <div className='h-40 animate-pulse bg-muted/40 motion-reduce:animate-none' />
-    )
-  }
+  if (q.error) return <LoadError error={q.error} />
+  if (!draft) return <LoadingPulse />
 
   const setRule = (index: number, next: Partial<PolicyRule>) =>
     setDraft({
@@ -189,56 +178,47 @@ export function HardRegexSettings({
     <div className='space-y-8 p-4'>
       <Group title='何时拦截'>
         <ToggleList>
-          <ToggleItem
-            label='硬正则'
-            desc={`命中后直接拒绝、不再转发上游。普通规则仅拒绝本次请求（400），色情规则强制封禁，思考泄露仅封会话 ${sessionBlockLabel}。`}
-          >
-            <Switch
-              checked={draft.hard_regex_enabled}
-              onCheckedChange={(v) =>
-                setDraft({ ...draft, hard_regex_enabled: v })
-              }
-            />
-          </ToggleItem>
-          <ToggleItem
-            label='OpenAI 平台'
-            desc='默认仅 Anthropic Claude 进关卡；没设账号范围时，GPT 与 Google Gemini 默认不过关卡。设了范围后，只有命中的平台和套餐进关卡'
-          >
-            <Switch
-              checked={draft.openai_platform_enabled}
-              onCheckedChange={(v) =>
-                setDraft({ ...draft, openai_platform_enabled: v })
-              }
-            />
-          </ToggleItem>
-          <ToggleItem
-            label='Google 平台'
-            desc='没设账号范围时，Google / Gemini 默认不过拦截关卡；开启后或账号范围命中 google:* 时才进入硬正则、蒸馏与 JEV 关卡'
-          >
-            <Switch
-              checked={draft.google_platform_enabled}
-              onCheckedChange={(v) =>
-                setDraft({ ...draft, google_platform_enabled: v })
-              }
-            />
-          </ToggleItem>
-          <ToggleItem label='展开 base64' desc='长文本还原后再扫'>
-            <Switch
-              checked={draft.expand_base64}
-              onCheckedChange={(v) => setDraft({ ...draft, expand_base64: v })}
-            />
-          </ToggleItem>
-          <ToggleItem
-            label='去掉 reminder'
-            desc='提醒块不参与判断，决策模型同样适用'
-          >
-            <Switch
-              checked={draft.strip_reminders}
-              onCheckedChange={(v) =>
-                setDraft({ ...draft, strip_reminders: v })
-              }
-            />
-          </ToggleItem>
+          {(
+            [
+              [
+                '硬正则',
+                `命中后直接拒绝、不再转发上游。普通规则仅拒绝本次请求（400），色情规则强制封禁，思考泄露仅封会话 ${sessionBlockLabel}。`,
+                draft.hard_regex_enabled,
+                'hard_regex_enabled',
+              ],
+              [
+                'OpenAI 平台',
+                '默认仅 Anthropic Claude 进关卡；没设账号范围时，GPT 与 Google Gemini 默认不过关卡。设了范围后，只有命中的平台和套餐进关卡',
+                draft.openai_platform_enabled,
+                'openai_platform_enabled',
+              ],
+              [
+                'Google 平台',
+                '没设账号范围时，Google / Gemini 默认不过拦截关卡；开启后或账号范围命中 google:* 时才进入硬正则、蒸馏与 JEV 关卡',
+                draft.google_platform_enabled,
+                'google_platform_enabled',
+              ],
+              [
+                '展开 base64',
+                '长文本还原后再扫',
+                draft.expand_base64,
+                'expand_base64',
+              ],
+              [
+                '去掉 reminder',
+                '提醒块不参与判断，决策模型同样适用',
+                draft.strip_reminders,
+                'strip_reminders',
+              ],
+            ] as const
+          ).map(([label, desc, checked, key]) => (
+            <ToggleItem key={key} label={label} desc={desc}>
+              <Switch
+                checked={checked}
+                onCheckedChange={(v) => setDraft({ ...draft, [key]: v })}
+              />
+            </ToggleItem>
+          ))}
           <ToggleItem
             label='distill 类别'
             desc='跟随「蒸馏」关的总开关，OpenAI 平台模型不扫'
@@ -316,24 +296,18 @@ export function HardRegexSettings({
               <Plus aria-hidden='true' />
               添加规则
             </Button>
-            <Button
-              type='button'
-              size='sm'
-              variant='destructive-outline'
-              className='cursor-pointer'
+            <ResetButton
+              label='恢复内置规则'
               onClick={() =>
                 setPendingAction({
                   title: '恢复内置硬正则规则？',
-                  desc: '将用出厂内置规则列表替换当前规则草稿，自定义修改将被覆盖。',
+                  desc: '将用出厂内置规则覆盖草稿（保存后生效）。',
                   confirmText: '恢复内置规则',
                   run: () =>
                     setDraft({ ...draft, rules: q.data?.builtin_rules || [] }),
                 })
               }
-            >
-              <RotateCcw aria-hidden='true' />
-              恢复内置规则
-            </Button>
+            />
           </div>
         }
       >
@@ -374,18 +348,15 @@ export function HardRegexSettings({
                 value={rule.source}
                 onChange={(e) => setRule(index, { source: e.target.value })}
               />
-              <Button
-                type='button'
-                size='sm'
-                variant='destructive-outline'
-                className='shrink-0 cursor-pointer'
+              <TrashButton
+                className='shrink-0'
                 aria-label={`删除第 ${index + 1} 条规则`}
                 onClick={() =>
                   setPendingAction({
                     title: `删除第 ${index + 1} 条硬正则规则？`,
                     desc: rule.source
-                      ? `确认删除规则「${rule.source}」？点击底部保存后生效。`
-                      : '确认删除这条规则？点击底部保存后生效。',
+                      ? `删除规则「${rule.source}」（保存后生效）。`
+                      : '将从草稿删除该规则（保存后生效）。',
                     confirmText: '删除规则',
                     run: () =>
                       setDraft({
@@ -395,9 +366,8 @@ export function HardRegexSettings({
                   })
                 }
               >
-                <Trash2Icon />
                 删除规则
-              </Button>
+              </TrashButton>
             </li>
           ))}
           {draft.rules.length ? null : (
@@ -426,21 +396,9 @@ export function HardRegexSettings({
           onDiscard={() => q.data && setDraft(draftOf(q.data))}
         />
       ) : null}
-      <ConfirmDialog
-        open={pendingAction !== null}
-        onOpenChange={(open) => {
-          if (!open) setPendingAction(null)
-        }}
-        title={pendingAction?.title || ''}
-        desc={pendingAction?.desc || ''}
-        confirmText={pendingAction?.confirmText || '确认'}
-        cancelBtnText='取消'
-        destructive
-        isLoading={save.isPending}
-        handleConfirm={() => {
-          pendingAction?.run()
-          setPendingAction(null)
-        }}
+      <ActionConfirm
+        action={pendingAction}
+        onClose={() => setPendingAction(null)}
       />
     </div>
   )

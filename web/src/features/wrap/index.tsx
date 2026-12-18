@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { CragLicenseStatus, Vm } from '@/types/panel-vm'
@@ -44,10 +44,12 @@ import {
   vmsListQueryOptions,
 } from '@/features/vm/queries'
 import { ArtifactDownload } from './artifact-download'
-import { CodexKernelRow } from './codex-row'
+import { CodexKernelRow, VersionSelectNotices } from './codex-row'
 import { CragGeminiKernelRow } from './craggemini-row'
 import { createInstallBatch } from './install-batch'
-import { KernelLicenseDialog } from './license-dialog'
+const LazyKernelLicenseDialog = lazy(() =>
+  import('./license-dialog').then((m) => ({ default: m.KernelLicenseDialog }))
+)
 import {
   installKernelTargets,
   cancelKernelInstall,
@@ -375,6 +377,11 @@ export function WrapSamplePage() {
   }
 
   async function runInstall(targets: KernelTarget[], mode: InstallMode) {
+    const pullFailed = (error: unknown, fallback: string) => {
+      const msg = error instanceof Error ? error.message : fallback
+      setConfirmError(msg)
+      toast.error(msg, { description: '槽位未改动，请确认发布源后重试。' })
+    }
     setConfirmError(null)
     setInstalling(true)
     const submit =
@@ -405,12 +412,7 @@ export function WrapSamplePage() {
             pulled.kernel?.payload_tag ||
             pulled.kernel?.release_tag
         } catch (error) {
-          const msg =
-            error instanceof Error
-              ? error.message
-              : `拉取 ${KERNEL_NAMES[kernel]} 最新版本失败`
-          setConfirmError(msg)
-          toast.error(msg, { description: '槽位未改动，请确认发布源后重试。' })
+          pullFailed(error, `拉取 ${KERNEL_NAMES[kernel]} 最新版本失败`)
           return
         }
         const stamped = targets
@@ -452,10 +454,7 @@ export function WrapSamplePage() {
             queryKey: kernelCatalogQueryOptions().queryKey,
           })
         } catch (error) {
-          const msg =
-            error instanceof Error ? error.message : '拉取锁定版本失败'
-          setConfirmError(msg)
-          toast.error(msg, { description: '槽位未改动，请确认发布源后重试。' })
+          pullFailed(error, '拉取锁定版本失败')
           return
         }
       }
@@ -789,29 +788,15 @@ export function WrapSamplePage() {
                           {product.id === 'crag' ? cragReleaseLabel(tag) : tag}
                         </SelectItem>
                       ))}
-                      {versions.isFetching ? (
-                        <div
-                          role='status'
-                          className='px-2 py-1.5 text-sm text-muted-foreground'
-                        >
-                          正在读取历史版本…
-                        </div>
-                      ) : null}
-                      {versions.isError ? (
-                        <div
-                          role='status'
-                          className='px-2 py-1.5 text-sm text-muted-foreground'
-                        >
-                          历史版本暂不可用，重开菜单可重试
-                        </div>
-                      ) : null}
-                      {versions.isSuccess &&
-                      !versions.data[product.id].length &&
-                      !product.release_options?.length ? (
-                        <div className='px-2 py-1.5 text-sm text-muted-foreground'>
-                          暂无可选版本
-                        </div>
-                      ) : null}
+                      <VersionSelectNotices
+                        fetching={versions.isFetching}
+                        error={versions.isError}
+                        empty={
+                          versions.isSuccess &&
+                          !versions.data[product.id].length &&
+                          !product.release_options?.length
+                        }
+                      />
                     </SelectContent>
                   </Select>
                   <Button
@@ -1362,7 +1347,7 @@ export function WrapSamplePage() {
           if (!open && !cancelling) setCancelConfirmOpen(false)
         }}
         title='强制取消进行中的安装？'
-        desc='将立即停止提交后续槽位并尝试取消进行中的槽位；停止后已进入安装流程的槽位可能保持维护状态，需检查后重装或手动启动。'
+        desc='将停止提交后续槽位并尝试取消进行中槽位；已开始的槽位可能保持维护状态。'
         confirmText='确认强制取消'
         cancelBtnText='继续安装'
         isLoading={cancelling}
@@ -1371,11 +1356,13 @@ export function WrapSamplePage() {
         handleConfirm={() => void forceCancel()}
       />
       {licenseVm ? (
-        <KernelLicenseDialog
-          key={licenseVm.id}
-          vm={licenseVm}
-          onClose={() => setLicenseVm(null)}
-        />
+        <Suspense fallback={null}>
+          <LazyKernelLicenseDialog
+            key={licenseVm.id}
+            vm={licenseVm}
+            onClose={() => setLicenseVm(null)}
+          />
+        </Suspense>
       ) : null}
     </PageHeader>
   )

@@ -13,7 +13,7 @@ import {
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { EmptyNotice, Panel } from './blocks'
+import { EmptyNotice, Panel, RISK_TAB_TRIGGER_CLASS } from './blocks'
 import { RiskFeed } from './feed'
 import { HitTable } from './hits'
 import {
@@ -148,7 +148,7 @@ export function RiskStatus({
                   <TabsTrigger
                     key={id}
                     value={id}
-                    className='flex-none gap-1.5 border border-transparent px-2.5 py-1 text-xs data-[state=active]:border-select-border data-[state=active]:bg-select-surface data-[state=active]:shadow-none dark:data-[state=active]:border-select-border dark:data-[state=active]:bg-select-surface'
+                    className={RISK_TAB_TRIGGER_CLASS}
                   >
                     <span>{label}</span>
                     {count != null && count > 0 ? (

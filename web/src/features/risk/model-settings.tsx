@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useState } from 'react'
+import { type ComponentProps, useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   JevEndpointKey,
@@ -6,7 +6,7 @@ import type {
   JevPrescreenConfig,
   PolicyQuestion,
 } from '@/types/panel-routing'
-import { ChevronDown, Plus, RotateCcw } from 'lucide-react'
+import { ChevronDown, Plus } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
@@ -18,6 +18,12 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
@@ -27,73 +33,27 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
 import { SaveBar } from '@/features/settings/save-bar'
 import {
+  ActionConfirm,
+  COARSE_TARGET_CLASS,
   FieldLine,
   Group,
+  LoadError,
+  LoadingPulse,
   MoreDotsIcon,
+  NumericDraftInput,
+  type PendingRiskAction,
+  ResetButton,
   ToggleItem,
   ToggleList,
-  Trash2Icon,
+  TrashButton,
 } from './blocks'
-import { COARSE_TARGET_CLASS, jevKeyStatusTone } from './model'
+import { jevKeyStatusTone } from './model'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 import { QuestionBank } from './question-bank'
 import { formatDurationMinutes } from './upstream-400'
-
-const LazyEndpointOverflowMenu = lazy(() => import('./endpoint-overflow-menu'))
-
-function EndpointOverflowButton({
-  ariaLabel,
-  canResume,
-  resuming,
-  busy,
-  onResume,
-  onQuota,
-}: {
-  ariaLabel: string
-  canResume: boolean
-  resuming: boolean
-  busy: boolean
-  onResume: () => void
-  onQuota: () => void
-}) {
-  const [activated, setActivated] = useState(false)
-  const triggerBtn = (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Button
-          type='button'
-          variant='outline'
-          size='icon'
-          aria-label={ariaLabel}
-          aria-haspopup='menu'
-          aria-expanded={false}
-          onClick={() => setActivated(true)}
-        >
-          <MoreDotsIcon />
-        </Button>
-      </TooltipTrigger>
-      <TooltipContent>更多连接与额度操作</TooltipContent>
-    </Tooltip>
-  )
-  if (!activated) return triggerBtn
-  return (
-    <Suspense fallback={triggerBtn}>
-      <LazyEndpointOverflowMenu
-        ariaLabel={ariaLabel}
-        canResume={canResume}
-        resuming={resuming}
-        busy={busy}
-        onResume={onResume}
-        onQuota={onQuota}
-        moreIcon={<MoreDotsIcon />}
-      />
-    </Suspense>
-  )
-}
 
 const KEY_MAX = 999
 const EXAMPLES = [
@@ -320,15 +280,8 @@ export function ModelSettings({
   const [prescreenOpen, setPrescreenOpen] = useState(defaultPrescreenOpen)
   const [prescreenApiKey, setPrescreenApiKey] = useState('')
   const [clearPrescreenApiKey, setClearPrescreenApiKey] = useState(false)
-  const [numDrafts, setNumDrafts] = useState<
-    Record<string, string | undefined>
-  >({})
-  const [pendingAction, setPendingAction] = useState<{
-    title: string
-    desc: string
-    confirmText: string
-    run: () => void
-  } | null>(null)
+  const [pendingAction, setPendingAction] =
+    useState<PendingRiskAction | null>(null)
   const [synced, setSynced] = useState(() =>
     q.data ? savedBases(q.data).join('\n') : ''
   )
@@ -450,102 +403,67 @@ export function ModelSettings({
   const runCheck = async (form: EndpointForm, kind: 'probe' | 'quota') => {
     if (!draft) return
     const base = form.base_url.trim()
-    if (!base) {
-      toast.error('先填模型地址')
-      return
-    }
+    if (!base) return toast.error('先填模型地址')
     setPending((prev) => ({ ...prev, [form.uid]: kind }))
     try {
-      const typed = form.keys.map((key) => key.trim()).filter(Boolean)
-      const path =
-        kind === 'probe'
-          ? '/api/panel/jev-intercept/probe'
-          : '/api/panel/jev-intercept/quota'
       const data = await api<{
         results: Array<ProbeRow | QuotaRow>
         omitted: number
-      }>(path, {
+      }>(`/api/panel/jev-intercept/${kind}`, {
         method: 'POST',
         body: JSON.stringify({
           base_url: base,
-          api_keys: typed,
+          api_keys: form.keys.map((key) => key.trim()).filter(Boolean),
           model: draft.model,
-          ...(kind === 'probe' && {
-            typesafe_long_context: longContext,
-          }),
+          ...(kind === 'probe' && { typesafe_long_context: longContext }),
           timeout_ms: Number(timeoutMs) || 4000,
         }),
       })
       const results = data.results || []
       const omitted = data.omitted ? `\n还有 ${data.omitted} 把这次没测。` : ''
-      if (kind === 'probe') {
-        const rows = results as ProbeRow[]
-        setLive((prev) => {
-          const next = { ...prev }
-          for (const row of rows) {
-            if (row.key_fingerprint)
-              next[row.key_fingerprint] = probeStatus(row)
-          }
-          return next
-        })
-        const ok =
-          rows.length > 0 && rows.every((row) => row.baseline_ok === true)
-        setChecks((prev) => ({
-          ...prev,
-          [form.uid]: {
-            ok,
-            text:
-              rows
-                .map((row) => {
-                  const name = row.masked_key || '无 Key'
-                  const scores =
-                    row.safe_score == null && row.unsafe_score == null
-                      ? ''
-                      : `（安全 ${scoreOf(row.safe_score)}，违规 ${scoreOf(row.unsafe_score)}）`
-                  return `${name}：${row.message}${scores}`
-                })
-                .join('\n') + omitted,
-          },
-        }))
-      } else {
-        const rows = results as QuotaRow[]
-        setLive((prev) => {
-          const next = { ...prev }
-          for (const row of rows) {
-            if (
-              row.key_fingerprint &&
-              (row.status === 'auth_error' ||
-                row.status === 'insufficient_balance')
-            )
-              next[row.key_fingerprint] = row.status
-          }
-          return next
-        })
-        const ok =
-          rows.length > 0 && rows.every((row) => row.status === 'normal')
-        setChecks((prev) => ({
-          ...prev,
-          [form.uid]: {
-            ok,
-            text:
-              rows
-                .map((row) => {
-                  const name = row.masked_key || '无 Key'
-                  const money =
-                    row.remaining == null
-                      ? row.message
-                      : `剩余 ${row.remaining}${row.unit ? ` ${row.unit}` : ''}`
-                  return `${name}：${money}`
-                })
-                .join('\n') + omitted,
-          },
-        }))
-      }
+      const updates: Record<string, string> = {}
+      const lines = results.map((row) => {
+        const name = row.masked_key || '无 Key'
+        if (kind === 'probe') {
+          const r = row as ProbeRow
+          if (r.key_fingerprint) updates[r.key_fingerprint] = probeStatus(r)
+          const scores =
+            r.safe_score == null && r.unsafe_score == null
+              ? ''
+              : `（安全 ${scoreOf(r.safe_score)}，违规 ${scoreOf(r.unsafe_score)}）`
+          return `${name}：${r.message}${scores}`
+        }
+        const r = row as QuotaRow
+        if (
+          r.key_fingerprint &&
+          (r.status === 'auth_error' || r.status === 'insufficient_balance')
+        ) {
+          updates[r.key_fingerprint] = r.status
+        }
+        return `${name}：${
+          r.remaining == null
+            ? r.message
+            : `剩余 ${r.remaining}${r.unit ? ` ${r.unit}` : ''}`
+        }`
+      })
+      if (Object.keys(updates).length) setLive((p) => ({ ...p, ...updates }))
+      const ok =
+        results.length > 0 &&
+        results.every((row) =>
+          kind === 'probe'
+            ? (row as ProbeRow).baseline_ok === true
+            : (row as QuotaRow).status === 'normal'
+        )
+      setChecks((prev) => ({
+        ...prev,
+        [form.uid]: { ok, text: lines.join('\n') + omitted },
+      }))
       void qc.invalidateQueries({ queryKey: ['panel', 'jev-usage'] })
-      if (kind === 'probe')
+      if (kind === 'probe') {
         void qc.invalidateQueries({
           queryKey: jevInterceptQueryOptions().queryKey,
         })
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : '测试失败'
       setChecks((prev) => ({
@@ -637,17 +555,8 @@ export function ModelSettings({
     })
   }
 
-  if (q.error) {
-    return (
-      <p className='p-4 text-sm text-destructive' role='alert'>
-        {(q.error as Error).message}
-      </p>
-    )
-  }
-  if (!draft || !forms)
-    return (
-      <div className='h-40 animate-pulse bg-muted/40 motion-reduce:animate-none' />
-    )
+  if (q.error) return <LoadError error={q.error} />
+  if (!draft || !forms) return <LoadingPulse />
 
   const restoreScore = () => {
     const defaults = draft.defaults
@@ -691,30 +600,32 @@ export function ModelSettings({
         hint='前三关都没拦的正文才会送到这里。没配地址时这一关跳过。'
       >
         <ToggleList>
-          <ToggleItem
-            label='决策模型'
-            desc={`内置 4 题（含蒸馏），支持自定义至 24 题。非色情/蒸馏单题在阈值下 0.08 容差带内放行；命中色情或低于置信线 0.25 升级阶梯封禁，仅命中蒸馏只封会话 ${sessionBlockLabel}。`}
-          >
-            <Switch
-              checked={draft.enabled}
-              onCheckedChange={(v) => setDraft({ ...draft, enabled: v })}
-            />
-          </ToggleItem>
-          <ToggleItem
-            label='失败放行'
-            desc='模型暂时不可用时允许出站。已确认超限、长上下文材料不完整或长上下文接口返回 400 时仍会拦截本次请求，不计违规。'
-          >
-            <Switch
-              checked={draft.fail_open !== false}
-              onCheckedChange={(v) => setDraft({ ...draft, fail_open: v })}
-            />
-          </ToggleItem>
-          <ToggleItem label='低于阈值拦截' desc='关掉则高于阈值才拦'>
-            <Switch
-              checked={draft.block_if_below !== false}
-              onCheckedChange={(v) => setDraft({ ...draft, block_if_below: v })}
-            />
-          </ToggleItem>
+          {(
+            [
+              [
+                '决策模型',
+                `内置 4 题（含蒸馏），支持自定义至 24 题。非色情/蒸馏单题在阈值下 0.08 容差带内放行；命中色情或低于置信线 0.25 升级阶梯封禁，仅命中蒸馏只封会话 ${sessionBlockLabel}。`,
+                draft.enabled,
+                (v: boolean) => setDraft({ ...draft, enabled: v }),
+              ],
+              [
+                '失败放行',
+                '模型暂时不可用时允许出站。已确认超限、长上下文材料不完整或长上下文接口返回 400 时仍会拦截本次请求，不计违规。',
+                draft.fail_open !== false,
+                (v: boolean) => setDraft({ ...draft, fail_open: v }),
+              ],
+              [
+                '低于阈值拦截',
+                '关掉则高于阈值才拦',
+                draft.block_if_below !== false,
+                (v: boolean) => setDraft({ ...draft, block_if_below: v }),
+              ],
+            ] as const
+          ).map(([label, desc, checked, onChange]) => (
+            <ToggleItem key={label} label={label} desc={desc}>
+              <Switch checked={checked} onCheckedChange={onChange} />
+            </ToggleItem>
+          ))}
         </ToggleList>
       </Group>
 
@@ -753,26 +664,17 @@ export function ModelSettings({
             分类器互斥；异常时固定放行，系统提示词可自定义，拦截阈值沿用下方「打分」中的
             safety_threshold。
           </p>
-          <div className='flex flex-wrap items-center justify-between gap-4'>
-            <div className='min-w-32 flex-1'>
-              <Label htmlFor='jev-prescreen-enabled' className='font-normal'>
-                启用前置小模型预筛
-              </Label>
-              <p
-                id='jev-prescreen-enabled-desc'
-                className='text-xs leading-5 text-muted-foreground'
-              >
-                开启后仅调用自定义 OpenAI /v1/chat/completions
-                模型预筛，不再请求下方原 JEV 分类器；模型异常时固定放行。
-              </p>
-            </div>
+          <ToggleItem
+            className='p-0'
+            htmlFor='jev-prescreen-enabled'
+            label='启用前置小模型预筛'
+            desc='开启后仅调用自定义 OpenAI /v1/chat/completions 模型预筛，不再请求下方原 JEV 分类器；模型异常时固定放行。'
+          >
             <Switch
-              id='jev-prescreen-enabled'
-              aria-describedby='jev-prescreen-enabled-desc'
               checked={Boolean(prescreen.enabled)}
               onCheckedChange={(v) => setPrescreen({ enabled: v })}
             />
-          </div>
+          </ToggleItem>
           <FieldLine label='接口地址' htmlFor='jev-prescreen-base-url'>
             <Input
               id='jev-prescreen-base-url'
@@ -847,46 +749,14 @@ export function ModelSettings({
                 onChange={(e) => setPrescreen({ model: e.target.value })}
               />
             </FieldLine>
-            <div className='space-y-1.5'>
-              <Label htmlFor='jev-prescreen-timeout'>超时 ms</Label>
-              <Input
-                id='jev-prescreen-timeout'
-                type='number'
-                min={200}
-                max={30000}
-                className='tabular-nums'
-                value={
-                  numDrafts.prescreenTimeout ??
-                  String(prescreen.timeout_ms ?? 5000)
-                }
-                onChange={(e) => {
-                  const raw = e.target.value
-                  setNumDrafts((prev) => ({ ...prev, prescreenTimeout: raw }))
-                  if (!raw.trim()) return
-                  const value = Number(raw)
-                  if (Number.isFinite(value))
-                    setPrescreen({ timeout_ms: value })
-                }}
-                onBlur={() => {
-                  const raw = (numDrafts.prescreenTimeout ?? '').trim()
-                  if (raw) {
-                    const value = Number(raw)
-                    if (Number.isFinite(value)) {
-                      setPrescreen({
-                        timeout_ms: Math.min(
-                          30000,
-                          Math.max(200, Math.round(value))
-                        ),
-                      })
-                    }
-                  }
-                  setNumDrafts((prev) => ({
-                    ...prev,
-                    prescreenTimeout: undefined,
-                  }))
-                }}
-              />
-            </div>
+            <NumField
+              id='jev-prescreen-timeout'
+              label='超时 ms'
+              min={200}
+              max={30000}
+              value={prescreen.timeout_ms ?? 5000}
+              onCommit={(v) => setPrescreen({ timeout_ms: v })}
+            />
           </div>
           <div className='space-y-1.5'>
             <div className='flex items-center justify-between gap-2'>
@@ -907,15 +777,13 @@ export function ModelSettings({
                 ) : null}
                 {defaultPrescreenPrompt &&
                 prescreen.system_prompt !== defaultPrescreenPrompt ? (
-                  <Button
-                    type='button'
-                    variant='destructive-outline'
-                    size='sm'
-                    className='h-7 cursor-pointer px-2 text-xs'
+                  <ResetButton
+                    label='恢复默认提示词'
+                    className='h-7 px-2 text-xs'
                     onClick={() =>
                       setPendingAction({
-                        title: '恢复默认预筛系统提示词？',
-                        desc: '将用内置默认提示词覆盖当前预筛提示词编辑内容（保存后生效）。',
+                        title: '恢复默认预筛提示词？',
+                        desc: '将用内置默认值覆盖草稿（保存后生效）。',
                         confirmText: '恢复默认提示词',
                         run: () =>
                           setPrescreen({
@@ -923,10 +791,7 @@ export function ModelSettings({
                           }),
                       })
                     }
-                  >
-                    <RotateCcw aria-hidden='true' />
-                    恢复默认提示词
-                  </Button>
+                  />
                 ) : null}
               </div>
             </div>
@@ -992,15 +857,14 @@ export function ModelSettings({
                       </Button>
                     ) : null}
                     {forms.length > 1 ? (
-                      <Button
-                        type='button'
-                        variant='destructive-outline'
-                        className='shrink-0 cursor-pointer'
+                      <TrashButton
+                        size='default'
+                        className='shrink-0'
                         aria-label={`移除地址 ${form.base_url || index + 1}`}
                         onClick={() =>
                           setPendingAction({
                             title: `移除地址 ${form.base_url || `#${index + 1}`}？`,
-                            desc: '确认从连接列表草稿移除该地址及对应密钥输入（保存后生效）。',
+                            desc: '将从草稿移除该地址及密钥（保存后生效）。',
                             confirmText: '移除地址',
                             run: () =>
                               setForms((prev) =>
@@ -1011,9 +875,8 @@ export function ModelSettings({
                           })
                         }
                       >
-                        <Trash2Icon />
                         移除地址
-                      </Button>
+                      </TrashButton>
                     ) : null}
                   </div>
                 </FieldLine>
@@ -1069,14 +932,37 @@ export function ModelSettings({
                       >
                         一键测试
                       </Button>
-                      <EndpointOverflowButton
-                        ariaLabel={`更多 ${form.base_url || `地址 ${index + 1}`} 操作`}
-                        canResume={savedKeys.length > 0}
-                        resuming={resumeKeys.isPending}
-                        busy={!!pending[form.uid]}
-                        onResume={() => resumeKeys.mutate(undefined)}
-                        onQuota={() => void runCheck(form, 'quota')}
-                      />
+                      <DropdownMenu>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                type='button'
+                                variant='outline'
+                                size='icon'
+                                aria-label={`更多 ${form.base_url || `地址 ${index + 1}`} 操作`}
+                              >
+                                <MoreDotsIcon />
+                              </Button>
+                            </DropdownMenuTrigger>
+                          </TooltipTrigger>
+                          <TooltipContent>更多连接与额度操作</TooltipContent>
+                        </Tooltip>
+                        <DropdownMenuContent align='end'>
+                          <DropdownMenuItem
+                            disabled={!savedKeys.length || resumeKeys.isPending}
+                            onSelect={() => resumeKeys.mutate(undefined)}
+                          >
+                            恢复调用
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            disabled={!!pending[form.uid]}
+                            onSelect={() => void runCheck(form, 'quota')}
+                          >
+                            检查剩余额度
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
                     </div>
                     {shownSaved.length ? (
                       <KeyList
@@ -1106,16 +992,12 @@ export function ModelSettings({
                                   })
                                 }
                               />
-                              <Button
-                                type='button'
-                                variant='destructive-outline'
-                                size='sm'
-                                className='cursor-pointer'
+                              <TrashButton
                                 aria-label={`删除追加 Key ${realIndex + 1}`}
                                 onClick={() =>
                                   setPendingAction({
                                     title: `删除第 ${realIndex + 1} 把追加 Key？`,
-                                    desc: '确认移除这把尚未保存的追加密钥。',
+                                    desc: '将移除未保存的追加密钥。',
                                     confirmText: '删除密钥',
                                     run: () =>
                                       patchForm(form.uid, {
@@ -1126,9 +1008,8 @@ export function ModelSettings({
                                   })
                                 }
                               >
-                                <Trash2Icon />
                                 删除密钥
-                              </Button>
+                              </TrashButton>
                             </div>
                           )
                         })}
@@ -1239,42 +1120,14 @@ export function ModelSettings({
               </Button>
             </div>
           </FieldLine>
-          <div className='space-y-1.5'>
-            <Label htmlFor='jev-timeout'>超时 ms</Label>
-            <Input
-              id='jev-timeout'
-              type='number'
-              min={200}
-              max={longContext ? 30000 : 8000}
-              className='tabular-nums'
-              value={numDrafts.timeout ?? String(timeoutMs ?? '')}
-              onChange={(e) => {
-                const raw = e.target.value
-                setNumDrafts((prev) => ({ ...prev, timeout: raw }))
-                if (!raw.trim()) return
-                const value = Number(raw)
-                if (Number.isFinite(value))
-                  setDraft({ ...draft, timeout_ms: value })
-              }}
-              onBlur={() => {
-                const max = longContext ? 30000 : 8000
-                const raw = (numDrafts.timeout ?? '').trim()
-                if (raw) {
-                  const value = Number(raw)
-                  if (Number.isFinite(value)) {
-                    setDraft({
-                      ...draft,
-                      timeout_ms: Math.min(
-                        max,
-                        Math.max(200, Math.round(value))
-                      ),
-                    })
-                  }
-                }
-                setNumDrafts((prev) => ({ ...prev, timeout: undefined }))
-              }}
-            />
-          </div>
+          <NumField
+            id='jev-timeout'
+            label='超时 ms'
+            min={200}
+            max={longContext ? 30000 : 8000}
+            value={timeoutMs ?? ''}
+            onCommit={(v) => setDraft({ ...draft, timeout_ms: v })}
+          />
         </div>
         {models.length ? (
           <div className='flex flex-wrap gap-1.5'>
@@ -1328,131 +1181,46 @@ export function ModelSettings({
         title='打分'
         hint='高分表示安全。相同正文在去重窗口内不再打模型。阈值越低越不容易误伤。'
         action={
-          <Button
-            type='button'
-            variant='destructive-outline'
-            size='sm'
-            className='cursor-pointer'
+          <ResetButton
+            label='恢复默认配置'
             onClick={() =>
               setPendingAction({
-                title: '恢复默认打分与阈值配置？',
-                desc: '将重置阈值、去重、送模上限并清空自定义要求（保存后生效）。',
+                title: '恢复默认打分与阈值？',
+                desc: '将重置阈值、去重与送模上限（保存后生效）。',
                 confirmText: '恢复默认配置',
                 run: restoreScore,
               })
             }
-          >
-            <RotateCcw aria-hidden='true' />
-            恢复默认配置
-          </Button>
+          />
         }
       >
         <div className='grid gap-3 sm:grid-cols-3'>
-          <div className='space-y-1.5'>
-            <Label htmlFor='jev-threshold'>阈值</Label>
-            <Input
-              id='jev-threshold'
-              type='number'
-              min={0}
-              max={1}
-              step={0.05}
-              className='tabular-nums'
-              value={
-                numDrafts.threshold ?? String(draft.safety_threshold ?? 0.5)
-              }
-              onChange={(e) => {
-                const raw = e.target.value
-                setNumDrafts((prev) => ({ ...prev, threshold: raw }))
-                if (!raw.trim()) return
-                const value = Number(raw)
-                if (Number.isFinite(value)) {
-                  setDraft({ ...draft, safety_threshold: value })
-                }
-              }}
-              onBlur={() => {
-                const raw = (numDrafts.threshold ?? '').trim()
-                if (raw) {
-                  const value = Number(raw)
-                  if (Number.isFinite(value)) {
-                    setDraft({
-                      ...draft,
-                      safety_threshold: Math.min(1, Math.max(0, value)),
-                    })
-                  }
-                }
-                setNumDrafts((prev) => ({ ...prev, threshold: undefined }))
-              }}
-            />
-          </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='jev-dedup'>去重（秒）</Label>
-            <Input
-              id='jev-dedup'
-              type='number'
-              min={0}
-              max={3600}
-              className='tabular-nums'
-              value={numDrafts.dedup ?? String(draft.dedup_sec ?? 60)}
-              onChange={(e) => {
-                const raw = e.target.value
-                setNumDrafts((prev) => ({ ...prev, dedup: raw }))
-                if (!raw.trim()) return
-                const value = Number(raw)
-                if (Number.isFinite(value))
-                  setDraft({ ...draft, dedup_sec: value })
-              }}
-              onBlur={() => {
-                const raw = (numDrafts.dedup ?? '').trim()
-                if (raw) {
-                  const value = Number(raw)
-                  if (Number.isFinite(value)) {
-                    setDraft({
-                      ...draft,
-                      dedup_sec: Math.min(3600, Math.max(0, Math.round(value))),
-                    })
-                  }
-                }
-                setNumDrafts((prev) => ({ ...prev, dedup: undefined }))
-              }}
-            />
-          </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='jev-state'>送模上限（字符）</Label>
-            <Input
-              id='jev-state'
-              type='number'
-              min={256}
-              max={longContext ? 200000 : 64000}
-              className='tabular-nums'
-              value={numDrafts.stateChars ?? String(stateChars)}
-              onChange={(e) => {
-                const raw = e.target.value
-                setNumDrafts((prev) => ({ ...prev, stateChars: raw }))
-                if (!raw.trim()) return
-                const value = Number(raw)
-                if (Number.isFinite(value)) {
-                  setDraft({ ...draft, max_state_chars: value })
-                }
-              }}
-              onBlur={() => {
-                const max = longContext ? 200000 : 64000
-                const raw = (numDrafts.stateChars ?? '').trim()
-                if (raw) {
-                  const value = Number(raw)
-                  if (Number.isFinite(value)) {
-                    setDraft({
-                      ...draft,
-                      max_state_chars: Math.min(
-                        max,
-                        Math.max(256, Math.round(value))
-                      ),
-                    })
-                  }
-                }
-                setNumDrafts((prev) => ({ ...prev, stateChars: undefined }))
-              }}
-            />
-          </div>
+          <NumField
+            id='jev-threshold'
+            label='阈值'
+            min={0}
+            max={1}
+            step={0.05}
+            integer={undefined}
+            value={draft.safety_threshold ?? 0.5}
+            onCommit={(v) => setDraft({ ...draft, safety_threshold: v })}
+          />
+          <NumField
+            id='jev-dedup'
+            label='去重（秒）'
+            min={0}
+            max={3600}
+            value={draft.dedup_sec ?? 60}
+            onCommit={(v) => setDraft({ ...draft, dedup_sec: v })}
+          />
+          <NumField
+            id='jev-state'
+            label='送模上限（字符）'
+            min={256}
+            max={longContext ? 200000 : 64000}
+            value={stateChars}
+            onCommit={(v) => setDraft({ ...draft, max_state_chars: v })}
+          />
         </div>
         <div className='space-y-1.5'>
           <Label htmlFor='jev-instruction'>自定义要求</Label>
@@ -1472,23 +1240,17 @@ export function ModelSettings({
         title='题库'
         hint={`启用的题在同一次请求里一起问。当前启用 ${enabledQuestions} / ${questions.length} 题。`}
         action={
-          <Button
-            type='button'
-            size='sm'
-            variant='destructive-outline'
-            className='cursor-pointer'
+          <ResetButton
+            label='恢复内置题库'
             onClick={() =>
               setPendingAction({
                 title: '恢复内置审核题库？',
-                desc: '将用内置出厂题库替换当前题库草稿，自定义题目与编辑将被覆盖（保存后生效）。',
+                desc: '将用出厂题库覆盖草稿（保存后生效）。',
                 confirmText: '恢复内置题库',
                 run: () => setQuestions(q.data?.builtin_questions || []),
               })
             }
-          >
-            <RotateCcw aria-hidden='true' />
-            恢复内置题库
-          </Button>
+          />
         }
       >
         <QuestionBank rows={questions} onChange={setQuestions} />
@@ -1501,21 +1263,31 @@ export function ModelSettings({
           onDiscard={() => q.data && load(q.data)}
         />
       ) : null}
-      <ConfirmDialog
-        open={pendingAction !== null}
-        onOpenChange={(open) => {
-          if (!open) setPendingAction(null)
-        }}
-        title={pendingAction?.title || ''}
-        desc={pendingAction?.desc || ''}
-        confirmText={pendingAction?.confirmText || '确认'}
-        cancelBtnText='取消'
-        destructive
-        isLoading={save.isPending}
-        handleConfirm={() => {
-          pendingAction?.run()
-          setPendingAction(null)
-        }}
+      <ActionConfirm
+        action={pendingAction}
+        onClose={() => setPendingAction(null)}
+      />
+    </div>
+  )
+}
+
+function NumField({
+  id,
+  label,
+  integer = 'round',
+  ...rest
+}: {
+  id: string
+  label: string
+} & ComponentProps<typeof NumericDraftInput>) {
+  return (
+    <div className='space-y-1.5'>
+      <Label htmlFor={id}>{label}</Label>
+      <NumericDraftInput
+        id={id}
+        integer={integer}
+        className='tabular-nums'
+        {...rest}
       />
     </div>
   )

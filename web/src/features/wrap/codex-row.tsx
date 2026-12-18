@@ -1,11 +1,22 @@
-import { useState } from 'react'
+import { Fragment, useState, type ReactNode } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { RefreshCw, RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { WrapOverflowButton } from './overflow-button'
 
 const endpoint = '/api/panel/kernels/codex'
 type Status = {
@@ -20,6 +31,116 @@ type Status = {
 }
 type Release = { version: string; sha256: string }
 type Choice = { expected: string; release?: Release }
+
+function MoreDotsIcon() {
+  return (
+    <svg
+      aria-hidden='true'
+      viewBox='0 0 24 24'
+      fill='none'
+      stroke='currentColor'
+      strokeWidth='2'
+      strokeLinecap='round'
+      strokeLinejoin='round'
+      className='lucide lucide-ellipsis size-4'
+    >
+      <circle cx='12' cy='12' r='1' />
+      <circle cx='19' cy='12' r='1' />
+      <circle cx='5' cy='12' r='1' />
+    </svg>
+  )
+}
+
+export type OverflowAction = {
+  key: string
+  label: string
+  icon?: ReactNode
+  disabled?: boolean
+  danger?: boolean
+  onSelect: () => void
+}
+
+export function KernelOverflowMenu({
+  ariaLabel,
+  tip,
+  disabled,
+  size = 'sm',
+  className,
+  items,
+}: {
+  ariaLabel: string
+  tip: string
+  disabled?: boolean
+  size?: 'sm' | 'icon'
+  className?: string
+  items: OverflowAction[]
+}) {
+  return (
+    <DropdownMenu>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <Button
+              size={size}
+              variant='outline'
+              className={className}
+              disabled={disabled}
+              aria-label={ariaLabel}
+            >
+              <MoreDotsIcon />
+            </Button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent>{tip}</TooltipContent>
+      </Tooltip>
+      <DropdownMenuContent align='end'>
+        {items.map((item, idx) => (
+          <Fragment key={item.key}>
+            {item.danger && idx > 0 ? <DropdownMenuSeparator /> : null}
+            <DropdownMenuItem
+              variant={item.danger ? 'destructive' : 'default'}
+              disabled={item.disabled}
+              onSelect={item.onSelect}
+            >
+              {item.icon}
+              {item.label}
+            </DropdownMenuItem>
+          </Fragment>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
+export function VersionSelectNotices({
+  fetching,
+  error,
+  empty,
+}: {
+  fetching: boolean
+  error: boolean
+  empty: boolean
+}) {
+  return (
+    <>
+      {fetching ? (
+        <div role='status' className='px-2 py-1.5 text-sm text-muted-foreground'>
+          正在读取历史版本…
+        </div>
+      ) : null}
+      {error ? (
+        <div role='status' className='px-2 py-1.5 text-sm text-muted-foreground'>
+          历史版本暂不可用，重开菜单可重试
+        </div>
+      ) : null}
+      {empty ? (
+        <div className='px-2 py-1.5 text-sm text-muted-foreground'>
+          暂无可选版本
+        </div>
+      ) : null}
+    </>
+  )
+}
 
 export function CodexKernelRow({ parentBusy }: { parentBusy: boolean }) {
   const [choice, setChoice] = useState<Choice>()
@@ -129,12 +250,11 @@ export function CodexKernelRow({ parentBusy }: { parentBusy: boolean }) {
             </Button>
           ) : null}
           {overflow ? (
-            <WrapOverflowButton
+            <KernelOverflowMenu
               ariaLabel='更多 Codex 版本操作'
-              tooltipText='更多版本与回退操作'
-              buttonSize='sm'
+              tip='更多版本与回退操作'
               disabled={disabled}
-              actions={[
+              items={[
                 ...extraReleases.map((release) => ({
                   key: release.sha256,
                   label: `安装 ${release.version}`,

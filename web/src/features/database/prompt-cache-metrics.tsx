@@ -190,7 +190,7 @@ export function PromptCacheMetricsPanel({
               loading={retrying}
               onClick={onRetry}
             >
-              <RefreshCw aria-hidden='true' className='size-3.5' />
+              <RefreshCw className='size-3.5' aria-hidden='true' />
               重试加载
             </Button>
           ) : null}

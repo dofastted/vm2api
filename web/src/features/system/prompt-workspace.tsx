@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { PersonaPreset } from '@/types/panel-routing'
 import { Check, ChevronDown, RotateCcw, SlidersHorizontal } from 'lucide-react'
@@ -18,6 +18,7 @@ import {
 } from '@/lib/persona-template'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { dashboardQueryOptions } from '@/features/overview/queries'
@@ -49,12 +50,6 @@ import { SystemPreview } from './system-preview'
 import { ZeroInjectConfirmDialog } from './zero-inject-warning'
 
 type Compat = Record<string, unknown>
-
-const LazyConfirmDialog = lazy(() =>
-  import('@/components/confirm-dialog').then((m) => ({
-    default: m.ConfirmDialog,
-  }))
-)
 
 /** 草稿能解析就用草稿块，否则（空 / 有错）用后端会回落到的内置模板。 */
 function effectiveBlocks(text: string, preset: PersonaPreset): RawBlock[] {
@@ -398,26 +393,23 @@ export function SystemPromptWorkspace({
         )
       )}
 
-      {resetConfirmOpen ? (
-        <Suspense fallback={null}>
-          <LazyConfirmDialog
-            open={resetConfirmOpen}
-            onOpenChange={setResetConfirmOpen}
-            title={`恢复「${anthropicPresetLabel(viewing)}」默认模板？`}
-            desc='将把当前查看模式下的模板文本覆盖为内置默认值，未保存的自定义模板内容会丢失。'
-            confirmText='恢复默认模板'
-            destructive
-            handleConfirm={() => {
-              setDraft(
-                stringifyPersonaTemplate(
-                  presetSeed(DEFAULT_PERSONA_TEMPLATES, viewing)
-                )
-              )
-              setResetConfirmOpen(false)
-            }}
-          />
-        </Suspense>
-      ) : null}
+      <ConfirmDialog
+        open={resetConfirmOpen}
+        onOpenChange={setResetConfirmOpen}
+        title={`恢复「${anthropicPresetLabel(viewing)}」默认模板？`}
+        desc='将把当前查看模式下的模板文本覆盖为内置默认值，未保存的自定义模板内容会丢失。'
+        confirmText='恢复默认模板'
+        isLoading={false}
+        destructive
+        handleConfirm={() => {
+          setDraft(
+            stringifyPersonaTemplate(
+              presetSeed(DEFAULT_PERSONA_TEMPLATES, viewing)
+            )
+          )
+          setResetConfirmOpen(false)
+        }}
+      />
     </div>
   )
 }

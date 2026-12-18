@@ -10,7 +10,7 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { PencilIcon, Trash2Icon } from './blocks'
+import { PencilIcon, TrashButton } from './blocks'
 
 const MAX_QUESTIONS = 24
 const MAX_INSTRUCTION_CHARS = 500
@@ -148,17 +148,12 @@ export function QuestionBank({
                     <PencilIcon />
                     {isEditing ? '收起编辑' : '编辑题目'}
                   </Button>
-                  <Button
-                    type='button'
-                    size='sm'
-                    variant='destructive-outline'
-                    className='cursor-pointer'
+                  <TrashButton
                     aria-label={`删除题目 ${row.label}`}
                     onClick={() => setPendingDelete(row)}
                   >
-                    <Trash2Icon />
                     删除题目
-                  </Button>
+                  </TrashButton>
                 </div>
               </div>
               {isEditing ? (
@@ -306,9 +301,10 @@ export function QuestionBank({
           if (!open) setPendingDelete(null)
         }}
         title={pendingDelete ? `删除题目「${pendingDelete.label}」？` : ''}
-        desc='将从题库草稿移除该题目，点击底部保存后生效。取消操作会保留原题目。'
+        desc='将从题库草稿移除该题目（保存后生效）。'
         confirmText='删除题目'
         cancelBtnText='取消'
+        isLoading={false}
         destructive
         handleConfirm={() => {
           if (!pendingDelete) return

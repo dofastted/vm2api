@@ -212,6 +212,34 @@ function jsonEq(a: unknown, b: unknown): boolean {
  *   （例如 `<audit_tag>` 规范化为 `audit_tag`），消除保存后仍显示未保存的假脏状态；
  * - 后台刷新（`submittedDraft == null`）：仅同步未改动（与旧服务端一致）的字段，保留用户未保存草稿。
  */
+function mergeObjectKeys(
+  prevObj: Record<string, unknown>,
+  baseObj: Record<string, unknown> | undefined,
+  nextObj: Record<string, unknown> | undefined,
+  onSpecial?: (key: string) => unknown
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  const keys = new Set([
+    ...Object.keys(nextObj ?? {}),
+    ...Object.keys(prevObj),
+  ])
+  for (const k of keys) {
+    const special = onSpecial?.(k)
+    if (special !== undefined) {
+      out[k] = special
+      continue
+    }
+    if (jsonEq(prevObj[k], baseObj?.[k])) {
+      if (nextObj && Object.prototype.hasOwnProperty.call(nextObj, k)) {
+        out[k] = nextObj[k]
+      }
+    } else {
+      out[k] = prevObj[k]
+    }
+  }
+  return out
+}
+
 export function mergeRoutingDraftFromServer({
   prevDraft,
   prevServer,
@@ -227,54 +255,13 @@ export function mergeRoutingDraftFromServer({
   const baseline = submittedDraft ?? prevServer
   if (!baseline || jsonEq(prevDraft, baseline)) return nextServer
 
-  const next: Record<string, unknown> = {}
-  const topKeys = new Set([
-    ...Object.keys(nextServer),
-    ...Object.keys(prevDraft),
-  ])
-
-  for (const key of topKeys) {
-    if (key === 'compatibility') {
-      const nextCompat = asRecord(nextServer.compatibility)
-      const prevCompat = asRecord(prevDraft.compatibility)
-      const baseCompat = asRecord(baseline.compatibility)
-      if (!prevCompat) {
-        if (nextCompat) next.compatibility = nextCompat
-        continue
-      }
-      const mergedCompat: Record<string, unknown> = {}
-      const compatKeys = new Set([
-        ...Object.keys(nextCompat ?? {}),
-        ...Object.keys(prevCompat),
-      ])
-      for (const ck of compatKeys) {
-        const untouchedSinceBaseline = jsonEq(prevCompat[ck], baseCompat?.[ck])
-        if (untouchedSinceBaseline) {
-          if (
-            nextCompat &&
-            Object.prototype.hasOwnProperty.call(nextCompat, ck)
-          ) {
-            mergedCompat[ck] = nextCompat[ck]
-          }
-        } else {
-          mergedCompat[ck] = prevCompat[ck]
-        }
-      }
-      next.compatibility = mergedCompat
-      continue
-    }
-
-    const untouchedSinceBaseline = jsonEq(prevDraft[key], baseline[key])
-    if (untouchedSinceBaseline) {
-      if (Object.prototype.hasOwnProperty.call(nextServer, key)) {
-        next[key] = nextServer[key]
-      }
-    } else {
-      next[key] = prevDraft[key]
-    }
-  }
-
-  return next
+  return mergeObjectKeys(prevDraft, baseline, nextServer, (key) => {
+    if (key !== 'compatibility') return undefined
+    const prevCompat = asRecord(prevDraft.compatibility)
+    const nextCompat = asRecord(nextServer.compatibility)
+    if (!prevCompat) return nextCompat
+    return mergeObjectKeys(prevCompat, asRecord(baseline.compatibility), nextCompat)
+  })
 }
 
 export function buildStableRuleKeys(
