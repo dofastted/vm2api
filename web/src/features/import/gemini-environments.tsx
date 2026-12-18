@@ -1156,126 +1156,200 @@ function EnvironmentData({
           <GeminiOnboardingNotice environment={environment} />
         </div>
       ) : null}
-      {environment.unschedulable ? (
-        <div className='space-y-1 rounded-md border border-destructive/40 bg-destructive/10 p-3 sm:col-span-2 lg:col-span-3'>
-          <dt className='font-medium text-destructive'>
-            不可调度 ·{' '}
-            {geminiUnschedulableLabel(
-              environment.unschedulable.reason,
-              environment.unschedulable.detail
-            )}
-          </dt>
-          {environment.unschedulable.detail ? (
-            <dd className='text-xs text-muted-foreground'>
-              {environment.unschedulable.detail}
-            </dd>
-          ) : null}
-          <dd className='text-xs text-muted-foreground'>
-            触发时间：{localTime(environment.unschedulable.at)} ·
-            可在账号操作菜单点击「恢复状态」或点击「刷新」恢复调度。
-          </dd>
-        </div>
-      ) : null}
-      {environment.auto_stop?.state === 'pending' ||
-      environment.auto_stop?.state === 'completed' ? (
-        <div className='sm:col-span-2 lg:col-span-3'>
-          <AutoStopBadge
-            vmId={environment.id}
-            isGemini
-            autoStop={environment.auto_stop}
-            canCancel={Boolean(perms.power || perms.admin)}
-          />
-        </div>
-      ) : null}
       {(() => {
         const notice = geminiEligibilityNotice(
           account,
           environment.last_inference
         )
-        if (!notice) return null
+        const fallbackAppealUrl = !notice
+          ? safeGoogleAppealUrl(
+              environment.appeal_url ?? environment.unschedulable?.appeal_url
+            )
+          : null
+        const fallbackValidationUrl =
+          !notice && !fallbackAppealUrl
+            ? safeGoogleValidationUrl(
+                environment.validation_url ??
+                  environment.unschedulable?.validation_url
+              )
+            : null
         return (
-          <div
-            className={
-              notice.advisory
-                ? 'space-y-1.5 rounded-md border border-border bg-muted/40 p-3 sm:col-span-2 lg:col-span-3'
-                : 'space-y-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 sm:col-span-2 lg:col-span-3'
-            }
-          >
-            <dt
-              className={
-                notice.advisory
-                  ? 'font-medium text-foreground'
-                  : 'font-medium text-amber-700 dark:text-amber-300'
-              }
-            >
-              {notice.advisory
-                ? notice.label
-                : `上游资格状态 · ${notice.label}`}
-            </dt>
-            <dd className='text-xs text-muted-foreground'>{notice.action}</dd>
-            {notice.detail ? (
-              <dd className='rounded border border-border/60 bg-background/60 px-2 py-1 font-mono text-xs [overflow-wrap:anywhere] text-foreground/90'>
-                {notice.detail}
-              </dd>
+          <>
+            {environment.unschedulable ? (
+              <div className='space-y-1 rounded-md border border-destructive/40 bg-destructive/10 p-3 sm:col-span-2 lg:col-span-3'>
+                <dt className='font-medium text-destructive'>
+                  不可调度 ·{' '}
+                  {geminiUnschedulableLabel(
+                    environment.unschedulable.reason,
+                    environment.unschedulable.detail
+                  )}
+                </dt>
+                {environment.unschedulable.detail ? (
+                  <dd className='text-xs text-muted-foreground'>
+                    {environment.unschedulable.detail}
+                  </dd>
+                ) : null}
+                {fallbackAppealUrl ? (
+                  <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
+                    <a
+                      href={fallbackAppealUrl}
+                      target='_blank'
+                      rel='noopener noreferrer'
+                      className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                    >
+                      打开 Google 申诉页
+                      <ExternalLink className='size-3' />
+                    </a>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      className='h-6 px-2 text-xs'
+                      onClick={async () => {
+                        if (await copyText(fallbackAppealUrl)) {
+                          toast.success('已复制 Google 申诉链接')
+                        } else {
+                          toast.error('复制失败，请点击链接直接打开')
+                        }
+                      }}
+                    >
+                      <Copy className='mr-1 size-3' />
+                      复制申诉链接
+                    </Button>
+                  </dd>
+                ) : fallbackValidationUrl ? (
+                  <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
+                    <a
+                      href={fallbackValidationUrl}
+                      target='_blank'
+                      rel='noopener noreferrer'
+                      className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                    >
+                      打开 Google 验证页
+                      <ExternalLink className='size-3' />
+                    </a>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      className='h-6 px-2 text-xs'
+                      onClick={async () => {
+                        if (await copyText(fallbackValidationUrl)) {
+                          toast.success('已复制 Google 验证链接')
+                        } else {
+                          toast.error('复制失败，请点击链接直接打开')
+                        }
+                      }}
+                    >
+                      <Copy className='mr-1 size-3' />
+                      复制验证链接
+                    </Button>
+                  </dd>
+                ) : null}
+                <dd className='text-xs text-muted-foreground'>
+                  触发时间：{localTime(environment.unschedulable.at)} ·
+                  可在账号操作菜单点击「恢复状态」或点击「刷新」恢复调度。
+                </dd>
+              </div>
             ) : null}
-            {notice.appealUrl ? (
-              <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
-                <a
-                  href={notice.appealUrl}
-                  target='_blank'
-                  rel='noopener noreferrer'
-                  className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
-                >
-                  打开 Google 申诉页
-                  <ExternalLink className='size-3' />
-                </a>
-                <Button
-                  type='button'
-                  variant='outline'
-                  size='sm'
-                  className='h-6 px-2 text-xs'
-                  onClick={async () => {
-                    if (await copyText(notice.appealUrl!)) {
-                      toast.success('已复制 Google 申诉链接')
-                    } else {
-                      toast.error('复制失败，请点击链接直接打开')
-                    }
-                  }}
-                >
-                  <Copy className='mr-1 size-3' />
-                  复制申诉链接
-                </Button>
-              </dd>
-            ) : notice.validationUrl ? (
-              <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
-                <a
-                  href={notice.validationUrl}
-                  target='_blank'
-                  rel='noopener noreferrer'
-                  className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
-                >
-                  打开 Google 验证页
-                  <ExternalLink className='size-3' />
-                </a>
-                <Button
-                  type='button'
-                  variant='outline'
-                  size='sm'
-                  className='h-6 px-2 text-xs'
-                  onClick={async () => {
-                    if (await copyText(notice.validationUrl!)) {
-                      toast.success('已复制 Google 验证链接')
-                    } else {
-                      toast.error('复制失败，请点击链接直接打开')
-                    }
-                  }}
-                >
-                  <Copy className='mr-1 size-3' />
-                  复制验证链接
-                </Button>
-              </dd>
+            {environment.auto_stop?.state === 'pending' ||
+            environment.auto_stop?.state === 'completed' ? (
+              <div className='sm:col-span-2 lg:col-span-3'>
+                <AutoStopBadge
+                  vmId={environment.id}
+                  isGemini
+                  autoStop={environment.auto_stop}
+                  canCancel={Boolean(perms.power || perms.admin)}
+                />
+              </div>
             ) : null}
-          </div>
+            {notice ? (
+              <div
+                className={
+                  notice.advisory
+                    ? 'space-y-1.5 rounded-md border border-border bg-muted/40 p-3 sm:col-span-2 lg:col-span-3'
+                    : 'space-y-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 sm:col-span-2 lg:col-span-3'
+                }
+              >
+                <dt
+                  className={
+                    notice.advisory
+                      ? 'font-medium text-foreground'
+                      : 'font-medium text-amber-700 dark:text-amber-300'
+                  }
+                >
+                  {notice.advisory
+                    ? notice.label
+                    : `上游资格状态 · ${notice.label}`}
+                </dt>
+                <dd className='text-xs text-muted-foreground'>
+                  {notice.action}
+                </dd>
+                {notice.detail ? (
+                  <dd className='rounded border border-border/60 bg-background/60 px-2 py-1 font-mono text-xs [overflow-wrap:anywhere] text-foreground/90'>
+                    {notice.detail}
+                  </dd>
+                ) : null}
+                {notice.appealUrl ? (
+                  <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
+                    <a
+                      href={notice.appealUrl}
+                      target='_blank'
+                      rel='noopener noreferrer'
+                      className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                    >
+                      打开 Google 申诉页
+                      <ExternalLink className='size-3' />
+                    </a>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      className='h-6 px-2 text-xs'
+                      onClick={async () => {
+                        if (await copyText(notice.appealUrl!)) {
+                          toast.success('已复制 Google 申诉链接')
+                        } else {
+                          toast.error('复制失败，请点击链接直接打开')
+                        }
+                      }}
+                    >
+                      <Copy className='mr-1 size-3' />
+                      复制申诉链接
+                    </Button>
+                  </dd>
+                ) : notice.validationUrl ? (
+                  <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
+                    <a
+                      href={notice.validationUrl}
+                      target='_blank'
+                      rel='noopener noreferrer'
+                      className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                    >
+                      打开 Google 验证页
+                      <ExternalLink className='size-3' />
+                    </a>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      className='h-6 px-2 text-xs'
+                      onClick={async () => {
+                        if (await copyText(notice.validationUrl!)) {
+                          toast.success('已复制 Google 验证链接')
+                        } else {
+                          toast.error('复制失败，请点击链接直接打开')
+                        }
+                      }}
+                    >
+                      <Copy className='mr-1 size-3' />
+                      复制验证链接
+                    </Button>
+                  </dd>
+                ) : null}
+              </div>
+            ) : null}
+          </>
         )
       })()}
       <div className='sm:col-span-2 lg:col-span-3'>

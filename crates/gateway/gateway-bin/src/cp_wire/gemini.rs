@@ -379,6 +379,66 @@ pub struct DispatchSchedulerView {
     pub on_resync: ResyncCallback,
 }
 
+fn extract_verdict_lock_fields(
+    verdict: Option<&Value>,
+) -> (Option<String>, Option<String>, Option<String>, Option<u64>) {
+    let Some(v) = verdict else {
+        return (None, None, None, None);
+    };
+    let mut validation_url: Option<String> = None;
+    let mut appeal_url: Option<String> = None;
+    let mut detail: Option<String> = None;
+    let mut at_ms: Option<u64> = v
+        .get("observed_at_ms")
+        .and_then(Value::as_u64)
+        .filter(|t| *t > 0);
+
+    if let Some(findings) = v.get("findings").and_then(Value::as_array) {
+        for f in findings {
+            if let Some(u) = f
+                .get("action_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if validation_url.is_none() && u.starts_with("https://accounts.google.com/") {
+                    validation_url = Some(u.to_owned());
+                } else if appeal_url.is_none()
+                    && (u.starts_with("https://support.google.com/")
+                        || u.starts_with("https://forms.gle/"))
+                {
+                    appeal_url = Some(u.to_owned());
+                }
+            }
+            if detail.is_none()
+                && let Some(msg) = f
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                detail = Some(msg.to_owned());
+            }
+            if let Some(since) = f.get("since").and_then(Value::as_u64).filter(|t| *t > 0) {
+                at_ms = Some(at_ms.map_or(since, |cur| cur.max(since)));
+            }
+            if let Some(evidence) = f.get("evidence").and_then(Value::as_array) {
+                for ev in evidence {
+                    if let Some(ts) = ev
+                        .get("observed_at_ms")
+                        .and_then(Value::as_u64)
+                        .filter(|t| *t > 0)
+                    {
+                        at_ms = Some(at_ms.map_or(ts, |cur| cur.max(ts)));
+                    }
+                }
+            }
+        }
+    }
+
+    (validation_url, appeal_url, detail, at_ms)
+}
+
 /// `environmentRestriction(envId, now)` over the live `SchedulerEngine` node snapshot.
 pub fn environment_restriction_of(node: Option<&LiveNodeSnapshot>, now: u64) -> Value {
     let Some(n) = node else {
@@ -433,24 +493,91 @@ pub fn environment_restriction_of(node: Option<&LiveNodeSnapshot>, now: u64) -> 
         "effective_max_concurrency": n.effective_max_concurrency,
         "max_sessions": n.max_sessions,
         "sessions": serde_json::to_value(&n.sessions).unwrap_or(json!([])),
+        "health_verdict": n.health_verdict.clone(),
+        "health_mode": n.health_mode.map(|m| serde_json::to_value(m).unwrap_or(Value::Null)),
         "source": "rust-live",
     });
-    if n.permanent_unschedulable {
-        let reason = s(&n.permanent_reason)
-            .or_else(|| s(&n.unschedulable_reason))
-            .unwrap_or_else(|| "permanent_unschedulable".into());
+    let unsched_reason_str = s(&n.permanent_reason).or_else(|| s(&n.unschedulable_reason));
+    let is_dataplane_credential_lock = n.permanent_unschedulable
+        || (!n.schedulable
+            && unsched_reason_str.as_deref().is_some_and(|r| {
+                matches!(
+                    r,
+                    "verification_required"
+                        | "account_verification_required"
+                        | "reauth_required"
+                        | "oauth_revoked"
+                        | "location_unsupported"
+                        | "client_unsupported"
+                        | "account_ineligible"
+                        | "auth_dead"
+                        | "permanent_ban"
+                        | "account_suspended"
+                        | "account_tos_disabled"
+                        | "tos_violation"
+                        | "suspended"
+                )
+            }));
+    if is_dataplane_credential_lock {
+        let reason = unsched_reason_str.unwrap_or_else(|| "permanent_unschedulable".into());
+        let is_perm_ban = matches!(
+            reason.as_str(),
+            "permanent_ban"
+                | "account_suspended"
+                | "account_tos_disabled"
+                | "tos_violation"
+                | "suspended"
+        ) || (n.permanent_unschedulable
+            && !matches!(
+                reason.as_str(),
+                "verification_required"
+                    | "account_verification_required"
+                    | "reauth_required"
+                    | "oauth_revoked"
+                    | "location_unsupported"
+                    | "client_unsupported"
+                    | "account_ineligible"
+            ));
         let text = if matches!(
             reason.as_str(),
-            "permanent_ban" | "account_suspended" | "account_tos_disabled"
+            "verification_required" | "account_verification_required"
         ) {
+            "需验证"
+        } else if is_perm_ban {
             "账号永久不可调度"
         } else {
             "不可调度"
         };
+        let (validation_url, appeal_url, detail, at_ms) =
+            extract_verdict_lock_fields(n.health_verdict.as_ref());
+        let mut live_unsched = Map::new();
+        live_unsched.insert("reason".into(), Value::String(reason.clone()));
+        live_unsched.insert("permanent".into(), Value::Bool(is_perm_ban));
+        if matches!(
+            reason.as_str(),
+            "verification_required" | "account_verification_required"
+        ) {
+            live_unsched.insert(
+                "upstream_reason".into(),
+                Value::String("VALIDATION_REQUIRED".into()),
+            );
+        }
+        if let Some(u) = validation_url {
+            live_unsched.insert("validation_url".into(), Value::String(u));
+        }
+        if let Some(u) = appeal_url {
+            live_unsched.insert("appeal_url".into(), Value::String(u));
+        }
+        if let Some(d) = detail {
+            live_unsched.insert("detail".into(), Value::String(d));
+        }
+        if let Some(at) = at_ms {
+            live_unsched.insert("at".into(), Value::from(at));
+        }
         return json!({
-            "restriction": { "reason": reason, "text": text, "until": null, "permanent": true },
+            "restriction": { "reason": reason, "text": text, "until": null, "permanent": is_perm_ban },
             "circuit": null,
-            "liveUnschedulable": { "reason": reason, "permanent": true },
+            "liveUnschedulable": Value::Object(live_unsched),
             "modelCooldowns": model_cooldowns,
             "liveNode": live,
         });
@@ -2324,6 +2451,43 @@ mod tests {
         assert_eq!(qs["state"], json!("available"));
         assert_eq!(qs["model_count"], json!(1));
         assert_eq!(qs["available_count"], json!(1));
+
+        // Verification lock with permanent_unschedulable == false still surfaces liveUnschedulable & action_url.
+        let mut locked = node.clone();
+        locked.schedulable = false;
+        locked.permanent_unschedulable = false;
+        locked.permanent_reason = None;
+        locked.unschedulable_reason = Some("verification_required".into());
+        locked.health_verdict = Some(json!({
+            "findings": [{
+                "code": "verify_account",
+                "since": 1_765_000_123_000_u64,
+                "message": "403 VALIDATION_REQUIRED",
+                "action_url": "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7"
+            }]
+        }));
+        let locked_rest = environment_restriction_of(Some(&locked), 2_000);
+        assert_eq!(
+            locked_rest["liveUnschedulable"]["reason"],
+            json!("verification_required")
+        );
+        assert_eq!(locked_rest["liveUnschedulable"]["permanent"], json!(false));
+        assert_eq!(
+            locked_rest["liveUnschedulable"]["upstream_reason"],
+            json!("VALIDATION_REQUIRED")
+        );
+        assert_eq!(
+            locked_rest["liveUnschedulable"]["validation_url"],
+            json!(
+                "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7"
+            )
+        );
+        assert_eq!(
+            locked_rest["liveNode"]["health_verdict"]["findings"][0]["action_url"],
+            json!(
+                "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7"
+            )
+        );
     }
 
     #[tokio::test]

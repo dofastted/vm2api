@@ -7,10 +7,11 @@ use super::{
     LeaseGuard, LogSink, NodeKey, NodeTelemetryUpdate, ParsedInbound, PreCommitSseError,
     QuotaHeaders, ReleaseOutcome, RenderedClientResponse, RequestAttemptRow, ResolvedRequestLog,
     SchedulerEngine, StatusCode, TargetChannel, TelemetryBatchRequest, TelemetrySource, Value,
-    WireError, WireProtocol, build_session_home_slot_busy_payload, classify_gemini_canonical_error,
-    codex_overload, fable_cooldown_scope, gemini_429_flavour_details,
-    is_context_length_exceeded_message, is_gemini_individual_quota_text,
-    is_zero_execution_slot_busy, parse_sse_frame_event, write_error_as,
+    WireError, WireProtocol, build_session_home_slot_busy_payload,
+    classify_gemini_canonical_error_with_raw, codex_overload, fable_cooldown_scope,
+    gemini_429_flavour_details, is_context_length_exceeded_message,
+    is_gemini_individual_quota_text, is_zero_execution_slot_busy, parse_sse_frame_event,
+    write_error_as,
 };
 
 pub(super) const MAX_ERROR_SNIPPET_BYTES: usize = 64 * 1024;
@@ -256,10 +257,11 @@ impl PendingAttemptFailure {
                 Some(raw),
                 0,
             ),
-            _ => classify_gemini_canonical_error(
+            _ => classify_gemini_canonical_error_with_raw(
                 canonical.status,
                 canonical.code.as_str(),
                 canonical.message.as_str(),
+                error_json,
             ),
         };
         if class.error_class == ErrorClass::ContextTooLong {
@@ -303,6 +305,15 @@ impl PendingAttemptFailure {
             auth_dead: class.auth_dead,
             auth_dead_reason,
         }
+    }
+
+    pub(super) fn with_gemini_raw_action_url(mut self, raw_error_json: Option<&str>) -> Self {
+        if self.action_url.is_none()
+            && let Some(raw) = raw_error_json
+        {
+            self.action_url = crate::quota_headers::extract_google_action_url(raw);
+        }
+        self
     }
 
     /// What the client sees when this failure ends the request. Account-side failures (ban,
@@ -1137,6 +1148,146 @@ pub(super) fn desensitized_capacity_exhausted_response(
     rendered
 }
 
+fn enrich_gemini_diagnostic_error_response(
+    mut rendered: RenderedClientResponse,
+    pending: &PendingAttemptFailure,
+) -> RenderedClientResponse {
+    if pending.canonical.code.is_empty()
+        && pending.upstream_reason.is_none()
+        && pending.action_url.is_none()
+        && pending.auth_dead_reason.is_none()
+    {
+        return rendered;
+    }
+    let Ok(mut body_val) = serde_json::from_slice::<serde_json::Value>(&rendered.body) else {
+        return rendered;
+    };
+    let Some(err_obj) = body_val
+        .get_mut("error")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return rendered;
+    };
+    let reason = if !matches!(
+        pending.canonical.code.as_str(),
+        "" | "upstream_error"
+            | "PERMISSION_DENIED"
+            | "permission_denied"
+            | "permission_error"
+            | "403"
+    ) {
+        pending.canonical.code.as_str()
+    } else if pending.auth_dead_reason.as_deref() == Some("verification_required")
+        || pending.upstream_reason.as_deref() == Some("VALIDATION_REQUIRED")
+    {
+        "gemini_account_verification_required"
+    } else if pending.auth_dead_reason.as_deref() == Some("location_unsupported") {
+        "gemini_location_unsupported"
+    } else if pending.auth_dead_reason.as_deref() == Some("permanent_ban") {
+        "gemini_account_suspended"
+    } else if !pending.canonical.code.is_empty() {
+        pending.canonical.code.as_str()
+    } else {
+        "upstream_error"
+    };
+    let mut metadata = serde_json::Map::new();
+    if let Some(upstream_reason) = pending.upstream_reason.as_deref().filter(|s| !s.is_empty()) {
+        metadata.insert(
+            "upstream_reason".to_owned(),
+            serde_json::Value::String(upstream_reason.to_owned()),
+        );
+    }
+    if let Some(url) = pending.action_url.as_deref().filter(|s| !s.is_empty()) {
+        if url.starts_with("https://accounts.google.com/") {
+            metadata.insert(
+                "validation_url".to_owned(),
+                serde_json::Value::String(url.to_owned()),
+            );
+        } else if url.starts_with("https://support.google.com/")
+            || url.starts_with("https://forms.gle/")
+        {
+            metadata.insert(
+                "appeal_url".to_owned(),
+                serde_json::Value::String(url.to_owned()),
+            );
+        }
+    }
+    let build_error_info = |meta: serde_json::Map<String, Value>| {
+        let mut error_info = serde_json::Map::new();
+        error_info.insert(
+            "@type".to_owned(),
+            Value::String("type.googleapis.com/google.rpc.ErrorInfo".to_owned()),
+        );
+        error_info.insert("reason".to_owned(), Value::String(reason.to_owned()));
+        if !meta.is_empty() {
+            error_info.insert("metadata".to_owned(), Value::Object(meta));
+        }
+        Value::Object(error_info)
+    };
+    let is_specific_reason = !matches!(
+        reason,
+        "" | "upstream_error"
+            | "PERMISSION_DENIED"
+            | "permission_denied"
+            | "permission_error"
+            | "403"
+    );
+    if let Some(Value::Array(existing_details)) = err_obj.get_mut("details") {
+        if let Some(existing_info) = existing_details.iter_mut().find_map(|item| {
+            let obj = item.as_object_mut()?;
+            (obj.get("@type").and_then(Value::as_str)
+                == Some("type.googleapis.com/google.rpc.ErrorInfo"))
+            .then_some(obj)
+        }) {
+            let existing_reason = existing_info
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if existing_reason.is_none() || is_specific_reason {
+                if let Some(prev) = existing_reason
+                    && prev != reason
+                    && !metadata.contains_key("upstream_reason")
+                {
+                    metadata.insert("upstream_reason".to_owned(), Value::String(prev));
+                }
+                existing_info.insert("reason".to_owned(), Value::String(reason.to_owned()));
+            }
+            if !metadata.is_empty() {
+                match existing_info.get_mut("metadata") {
+                    Some(Value::Object(existing_meta)) => {
+                        for (k, v) in metadata {
+                            let is_missing_or_blank = match existing_meta.get(&k) {
+                                None | Some(Value::Null) => true,
+                                Some(Value::String(s)) => s.trim().is_empty(),
+                                Some(_) => false,
+                            };
+                            if is_missing_or_blank {
+                                existing_meta.insert(k, v);
+                            }
+                        }
+                    }
+                    _ => {
+                        existing_info.insert("metadata".to_owned(), Value::Object(metadata));
+                    }
+                }
+            }
+        } else {
+            existing_details.insert(0, build_error_info(metadata));
+        }
+    } else {
+        err_obj.insert(
+            "details".to_owned(),
+            Value::Array(vec![build_error_info(metadata)]),
+        );
+    }
+    if let Ok(bytes) = serde_json::to_vec(&body_val) {
+        rendered.body = Bytes::from(bytes);
+    }
+    rendered
+}
+
 pub(super) fn render_pending_terminal_response(
     inbound_proto: WireProtocol,
     pending: &PendingAttemptFailure,
@@ -1145,7 +1296,11 @@ pub(super) fn render_pending_terminal_response(
 ) -> RenderedClientResponse {
     // Pinned admin diagnostics see the upstream error verbatim (dev `client_canonical_for`).
     if is_pinned_diagnostic {
-        return write_error_as(inbound_proto, &pending.canonical);
+        let mut rendered = write_error_as(inbound_proto, &pending.canonical);
+        if inbound_proto == WireProtocol::Gemini {
+            rendered = enrich_gemini_diagnostic_error_response(rendered, pending);
+        }
+        return rendered;
     }
     // Account-side failures (429 / quota / auth / ban) use the generic pool wording from
     // `client_canonical` (dev #92204cfb2, kept in step with `errors.mjs`). Only what that mapping
@@ -1769,4 +1924,136 @@ pub(super) fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &
         && body_text
             .to_ascii_lowercase()
             .contains("invalid signature in thinking")
+}
+
+#[cfg(test)]
+mod diagnostic_enrichment_tests {
+    use super::*;
+
+    fn verification_pending() -> PendingAttemptFailure {
+        PendingAttemptFailure {
+            canonical: CanonicalStreamError {
+                code: CompactString::const_new("gemini_account_verification_required"),
+                message: "Verify your account to continue.".to_owned(),
+                status: 403,
+                retryable: false,
+                is_context_length_exceeded: false,
+            },
+            error_class: ErrorClass::AuthError,
+            scheduler_signature: None,
+            retry_after_sec: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            retry_same_account: false,
+            wording_only_ban: false,
+            upstream_reason: None,
+            action_url: Some(
+                "https://accounts.google.com/signin/continue?sarp=1&plt=xyz".to_owned(),
+            ),
+            html_or_edge_403: false,
+            quota_exhausted_confirmed: None,
+            auth_dead: true,
+            auth_dead_reason: Some(CompactString::const_new("verification_required")),
+        }
+    }
+
+    #[test]
+    fn enrich_merges_existing_error_info_and_preserves_other_details() {
+        let initial = serde_json::json!({
+            "error": {
+                "code": 403,
+                "message": "Verify your account to continue.",
+                "status": "PERMISSION_DENIED",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                        "reason": "VALIDATION_REQUIRED",
+                        "domain": "googleapis.com",
+                        "metadata": {
+                            "service": "cloudaicompanion.googleapis.com"
+                        }
+                    },
+                    {
+                        "@type": "type.googleapis.com/google.rpc.Help",
+                        "links": [{ "description": "Support", "url": "https://support.google.com/a/123" }]
+                    }
+                ]
+            }
+        });
+        let rendered = RenderedClientResponse::json(
+            StatusCode::FORBIDDEN,
+            Bytes::from(serde_json::to_vec(&initial).unwrap()),
+        );
+        let enriched = enrich_gemini_diagnostic_error_response(rendered, &verification_pending());
+        let val: Value = serde_json::from_slice(&enriched.body).unwrap();
+        let details = val["error"]["details"].as_array().unwrap();
+        assert_eq!(details.len(), 2);
+        assert_eq!(
+            details[0]["reason"],
+            Value::String("gemini_account_verification_required".to_owned())
+        );
+        assert_eq!(
+            details[0]["domain"],
+            Value::String("googleapis.com".to_owned())
+        );
+        assert_eq!(
+            details[0]["metadata"]["service"],
+            Value::String("cloudaicompanion.googleapis.com".to_owned())
+        );
+        assert_eq!(
+            details[0]["metadata"]["upstream_reason"],
+            Value::String("VALIDATION_REQUIRED".to_owned())
+        );
+        assert_eq!(
+            details[0]["metadata"]["validation_url"],
+            Value::String("https://accounts.google.com/signin/continue?sarp=1&plt=xyz".to_owned())
+        );
+        assert_eq!(
+            details[1]["@type"],
+            Value::String("type.googleapis.com/google.rpc.Help".to_owned())
+        );
+    }
+
+    #[test]
+    fn enrich_prepends_error_info_when_existing_details_have_none() {
+        let initial = serde_json::json!({
+            "error": {
+                "code": 403,
+                "message": "Verify your account to continue.",
+                "status": "PERMISSION_DENIED",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [{ "subject": "project:demo" }]
+                    }
+                ]
+            }
+        });
+        let rendered = RenderedClientResponse::json(
+            StatusCode::FORBIDDEN,
+            Bytes::from(serde_json::to_vec(&initial).unwrap()),
+        );
+        let mut pending = verification_pending();
+        pending.upstream_reason = Some(CompactString::const_new("VALIDATION_REQUIRED"));
+        let enriched = enrich_gemini_diagnostic_error_response(rendered, &pending);
+        let val: Value = serde_json::from_slice(&enriched.body).unwrap();
+        let details = val["error"]["details"].as_array().unwrap();
+        assert_eq!(details.len(), 2);
+        assert_eq!(
+            details[0]["@type"],
+            Value::String("type.googleapis.com/google.rpc.ErrorInfo".to_owned())
+        );
+        assert_eq!(
+            details[0]["reason"],
+            Value::String("gemini_account_verification_required".to_owned())
+        );
+        assert_eq!(
+            details[0]["metadata"]["validation_url"],
+            Value::String("https://accounts.google.com/signin/continue?sarp=1&plt=xyz".to_owned())
+        );
+        assert_eq!(
+            details[1]["@type"],
+            Value::String("type.googleapis.com/google.rpc.QuotaFailure".to_owned())
+        );
+    }
 }

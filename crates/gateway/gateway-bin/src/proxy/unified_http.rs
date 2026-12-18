@@ -831,6 +831,19 @@ impl PreCommitErrorCtx {
                     .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
                 if rendered.status.is_success() && is_sse {
                     PreCommitTail::Bytes(rendered.body)
+                } else if self.proto == WireProtocol::Gemini
+                    && self.endpoint_kind.gemini_alt_sse()
+                    && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&rendered.body)
+                    && val
+                        .get("error")
+                        .and_then(|e| e.get("details"))
+                        .and_then(|d| d.as_array())
+                        .is_some_and(|a| !a.is_empty())
+                {
+                    PreCommitTail::Bytes(Bytes::from(format!(
+                        "data: {}\n\n",
+                        serde_json::to_string(&val).unwrap_or_default()
+                    )))
                 } else {
                     self.sse_error(canonical_from_rendered(self.proto, &rendered))
                 }
