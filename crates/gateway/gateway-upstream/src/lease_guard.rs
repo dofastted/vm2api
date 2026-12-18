@@ -1,3 +1,4 @@
+use crate::codex_rate_limits::{FrameQuotaCell, overlay_frame_quota};
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, CommitRequest, CommitResponse, FailureReport, LeaseId,
@@ -20,6 +21,10 @@ pub struct LeaseGuard {
     exit_id: Option<String>,
     committed: AtomicBool,
     released: bool,
+    /// Quota reading parsed from this attempt's in-stream rate-limit frames (#4496). It is newer
+    /// than the response headers captured at dispatch, so it is overlaid on whatever
+    /// `quota_headers` the release or switch carries.
+    frame_quota: Option<FrameQuotaCell>,
 }
 
 impl LeaseGuard {
@@ -31,6 +36,7 @@ impl LeaseGuard {
             exit_id: None,
             committed: AtomicBool::new(false),
             released: false,
+            frame_quota: None,
         }
     }
 
@@ -42,6 +48,7 @@ impl LeaseGuard {
             exit_id: None,
             committed: AtomicBool::new(false),
             released: false,
+            frame_quota: None,
         }
     }
 
@@ -52,6 +59,18 @@ impl LeaseGuard {
 
     pub fn set_exit_id(&mut self, exit_id: Option<String>) {
         self.exit_id = exit_id;
+    }
+
+    /// Attach the attempt's in-stream quota reading (see [`FrameQuotaCell`]).
+    pub fn set_frame_quota(&mut self, cell: Option<FrameQuotaCell>) {
+        self.frame_quota = cell;
+    }
+
+    fn overlay_frame_quota(&self, quota_headers: Option<QuotaHeaders>) -> Option<QuotaHeaders> {
+        let Some(cell) = self.frame_quota.as_ref() else {
+            return quota_headers;
+        };
+        overlay_frame_quota(quota_headers, cell.lock().as_ref())
     }
 
     pub fn exit_id(&self) -> Option<&str> {
@@ -88,6 +107,7 @@ impl LeaseGuard {
     /// Explicitly release the lease with a custom `ReleaseRequest`.
     pub fn release(mut self, mut req: ReleaseRequest) -> ReleaseResponse {
         req.lease_id = self.lease_id.clone();
+        req.quota_headers = self.overlay_frame_quota(req.quota_headers.take());
         if req.exit_id.is_none() {
             req.exit_id = self.exit_id.take();
         }
@@ -206,6 +226,7 @@ impl LeaseGuard {
         if failure.exit_id.is_none() {
             failure.exit_id = self.exit_id.clone();
         }
+        failure.quota_headers = self.overlay_frame_quota(failure.quota_headers.take());
         self.released = true;
 
         let resp = engine

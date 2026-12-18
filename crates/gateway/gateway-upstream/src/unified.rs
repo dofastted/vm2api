@@ -2272,6 +2272,18 @@ impl FailoverRunner {
                 cancel_state.inbound_device_id = session_id_for_log(effective_device_id.as_deref());
                 cancel_state.reasoning_effort = attempt_reasoning_effort.clone();
 
+                // #4496: WebSocket turns report the account windows in-stream
+                // (`codex.rate_limits`), not in per-turn response headers. Observe the body for
+                // every Codex attempt, whichever transport or response path consumes it.
+                if target_channel == TargetChannel::CodexOAuth {
+                    let (tap, frame_quota) =
+                        self.codex_rate_limit_tap(node.node_key.clone(), node.node_id.as_str());
+                    up_stream = up_stream.with_codex_rate_limit_tap(tap);
+                    if let Some((guard, _)) = active_lease.as_mut() {
+                        guard.set_frame_quota(Some(frame_quota));
+                    }
+                }
+
                 let codex_receipt = CodexReceipt::new(
                     &routing_snap.raw,
                     target_channel,

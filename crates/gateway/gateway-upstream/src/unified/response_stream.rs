@@ -11,11 +11,15 @@ use super::{
     mpsc,
 };
 
+use crate::codex_rate_limits::CodexRateLimitTap;
+
 pub(super) const MAX_UPSTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) enum UnifiedRawStream {
     Crag(crate::crag_uds::CragBodyStream),
     CodexOrGemini(CodexBodyStream),
+    /// Codex body observed by a passive [`CodexRateLimitTap`] (#4496).
+    CodexTapped(CodexBodyStream, Box<CodexRateLimitTap>),
     Gemini(crate::gemini_turn::GeminiBody),
     ApiDirect(crate::api_direct::ApiDirectBodyStream),
 }
@@ -25,6 +29,15 @@ impl UnifiedRawStream {
         match self {
             Self::Crag(s) => s.next_chunk().await,
             Self::CodexOrGemini(s) => s.next_chunk().await,
+            Self::CodexTapped(s, tap) => {
+                let next = s.next_chunk().await;
+                match &next {
+                    Some(Ok(bytes)) => tap.observe(bytes),
+                    None => tap.finish(),
+                    Some(Err(_)) => {}
+                }
+                next
+            }
             Self::Gemini(body) => body.next_chunk().await,
             Self::ApiDirect(s) => s.next_chunk().await,
         }
@@ -37,8 +50,29 @@ impl UnifiedRawStream {
         match self {
             Self::Crag(s) => s.collect_bounded(max_bytes).await,
             Self::CodexOrGemini(s) => s.collect_bounded(max_bytes).await,
+            Self::CodexTapped(..) => {
+                // Same contract as `CodexBodyStream::collect_bounded`, routed through the tap.
+                let mut out = Vec::new();
+                while let Some(chunk) = self.next_chunk().await {
+                    let bytes = chunk?;
+                    let take = bytes.len().min(max_bytes.saturating_sub(out.len()));
+                    out.extend_from_slice(&bytes[..take]);
+                    if out.len() >= max_bytes {
+                        break;
+                    }
+                }
+                Ok(Bytes::from(out))
+            }
             Self::Gemini(body) => body.collect_bounded(max_bytes).await,
             Self::ApiDirect(s) => s.collect_bounded(max_bytes).await,
+        }
+    }
+
+    /// Route a Codex body through `tap`; other upstream kinds are returned unchanged.
+    pub(super) fn with_codex_rate_limit_tap(self, tap: CodexRateLimitTap) -> Self {
+        match self {
+            Self::CodexOrGemini(s) => Self::CodexTapped(s, Box::new(tap)),
+            other => other,
         }
     }
 
