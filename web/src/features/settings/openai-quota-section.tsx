@@ -208,7 +208,6 @@ export function OpenaiQuotaSection({
     Record<'gates' | 'concurrency' | 'rpm' | 'sessions', boolean>
   >
 }) {
-  const list = useQuery(vmsListQueryOptions(5000))
   const [draft, setDraft] = useState<OpenAIQuotaPolicy>(openaiPolicy(quota))
 
   const { dialog, openDialog, dialogProps } = useSettingsDialog<DialogKind>(
@@ -216,6 +215,9 @@ export function OpenaiQuotaSection({
     () => {
       setDraft(openaiPolicy(quota))
     }
+  )
+  const list = useQuery(
+    vmsListQueryOptions(dialog === 'details' ? 5000 : undefined)
   )
   const apply = () => {
     if (!dialog || dialog === 'details' || saving) return
