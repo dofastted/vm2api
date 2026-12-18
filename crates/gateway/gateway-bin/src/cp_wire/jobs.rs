@@ -1098,19 +1098,38 @@ pub fn register(
         }),
     );
 
-    // 24-hour slot recycle bin maintenance (Leader-only, 10 min, blocking thread).
+    // 24-hour slot recycle bin maintenance (Leader-only, 10 min, blocking thread). Then drop
+    // `/specs` pinned copies whose slot has no record and no recycle-bin entry left.
     let trash = Arc::clone(&slots.trash);
+    let identity = Arc::clone(&slots.identity);
     runner.register(
         JobSpec::leader("slot-trash-maintain", Duration::from_secs(600))
             .initial_delay(Duration::from_secs(600))
             .timeout(Duration::from_secs(300)),
         job(move |_ctx| {
             let t = Arc::clone(&trash);
+            let id = Arc::clone(&identity);
             async move {
-                let m = tokio::task::spawn_blocking(move || t.maintain())
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let (m, pins) = tokio::task::spawn_blocking(move || {
+                    let m = t.maintain();
+                    let pins = vm2_slot::identity::custom_spec::sweep_orphan_slot_pins(
+                        &id.project_root,
+                        &id.env,
+                        &t,
+                        id.clock.now_ms(),
+                    );
+                    (m, pins)
+                })
+                .await
+                .map_err(|e| e.to_string())?;
                 crate::cp_wire::slots::log_trash_maintenance("periodic", &m);
+                match pins {
+                    Ok(ids) if !ids.is_empty() => {
+                        tracing::info!(slots = ?ids, "[slots] removed orphan computer-spec pins");
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "[slots] computer-spec pin sweep failed"),
+                }
                 Ok(JobOutcome::Done)
             }
         }),

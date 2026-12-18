@@ -187,13 +187,28 @@ static SECRET_VALUE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// `Serial Number` / `serial-number` / `SerialNumber`-ish keys → `serial_number`.
 pub fn normalize_key(k: &str) -> String {
-    k.trim()
-        .chars()
-        .map(|c| match c {
-            ' ' | '-' | '.' => '_',
-            c => c.to_ascii_lowercase(),
-        })
-        .collect()
+    let chars: Vec<char> = k.trim().chars().collect();
+    let mut out = String::with_capacity(chars.len() + 4);
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            ' ' | '-' | '.' => out.push('_'),
+            c => {
+                // Word boundaries: `apiKey` → `api_key`, `APIKey` → `api_key`.
+                if c.is_ascii_uppercase() && i > 0 {
+                    let prev = chars[i - 1];
+                    let next_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+                    if prev.is_ascii_lowercase()
+                        || prev.is_ascii_digit()
+                        || (prev.is_ascii_uppercase() && next_lower)
+                    {
+                        out.push('_');
+                    }
+                }
+                out.push(c.to_ascii_lowercase());
+            }
+        }
+    }
+    out
 }
 
 fn sensitive_key(k: &str) -> bool {
@@ -234,7 +249,16 @@ fn inspect_at(v: &Value, path: &str, depth: usize) -> Result<(), SpecError> {
                 } else {
                     format!("{path}.{k}")
                 };
-                if sensitive_key(k) || secret_value(k) {
+                if secret_value(k) {
+                    // The key itself looks like a credential: name its parent, never the key.
+                    let redacted = if path.is_empty() {
+                        "<redacted>".to_string()
+                    } else {
+                        format!("{path}.<redacted>")
+                    };
+                    return Err(secret_error(&redacted));
+                }
+                if sensitive_key(k) {
                     return Err(secret_error(&p));
                 }
                 if super::projection::FORBIDDEN_PRESET_ENV_KEYS.contains(&k.trim()) {
@@ -2209,6 +2233,65 @@ impl ComputerSpecStore {
             let _ = fs::remove_dir_all(dir);
         }
     }
+
+    /// Remove pinned copies (`slots/<vm>/`) whose slot is gone for good: `keep(vm)` is false
+    /// (no record, no recycle-bin entry) and the directory is older than `grace_ms`, so a
+    /// create between pinning and writing its record is left alone. Returns the removed ids.
+    pub fn sweep_orphan_pins(
+        &self,
+        keep: &dyn Fn(&str) -> bool,
+        now_ms: i64,
+        grace_ms: i64,
+    ) -> Vec<String> {
+        let Ok(rd) = fs::read_dir(self.root.join("slots")) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::new();
+        for e in rd.flatten() {
+            let Ok(id) = e.file_name().into_string() else {
+                continue;
+            };
+            if !VM_ID.is_match(&id) || keep(&id) {
+                continue;
+            }
+            let modified_ms = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64);
+            if modified_ms.is_none_or(|ms| ms + grace_ms > now_ms) {
+                continue;
+            }
+            if fs::remove_dir_all(e.path()).is_ok() {
+                removed.push(id);
+            }
+        }
+        removed.sort();
+        removed
+    }
+}
+
+/// Pinned copies of slots that no longer exist: no `vms/<id>.json` and no recycle-bin entry
+/// (a restore within the retention still rebuilds from its pin). Leader maintenance only.
+pub fn sweep_orphan_slot_pins(
+    project_root: &str,
+    env: &SlotEnv,
+    trash: &crate::trash::SlotTrash,
+    now_ms: i64,
+) -> Result<Vec<String>, String> {
+    // Entry names are `<id>.<epoch ms>.<hex>`; slot ids never contain a dot. Damaged entries
+    // (no readable meta) still protect their slot's pin.
+    let held: std::collections::HashSet<String> = trash
+        .list_all()
+        .map_err(|e| format!("list trash: {e}"))?
+        .into_iter()
+        .filter_map(|l| l.name.split('.').next().map(str::to_string))
+        .collect();
+    let vms = Path::new(project_root).join("vms");
+    let keep = |id: &str| held.contains(id) || vms.join(format!("{id}.json")).exists();
+    let store = ComputerSpecStore::new(computer_specs_root(project_root, env));
+    Ok(store.sweep_orphan_pins(&keep, now_ms, crate::trash::UNFINISHED_GRACE_MS))
 }
 
 fn database_empty_error(os: &str) -> SpecError {
@@ -2340,6 +2423,83 @@ mod tests {
         ));
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn normalize_key_splits_camel_case() {
+        for (k, want) in [
+            ("apiKey", "api_key"),
+            ("APIKey", "api_key"),
+            ("accessToken", "access_token"),
+            ("SerialNumber", "serial_number"),
+            ("HardwareUUID", "hardware_uuid"),
+            ("Serial Number", "serial_number"),
+            ("serial-number", "serial_number"),
+            ("MLB", "mlb"),
+            ("en0_mac", "en0_mac"),
+        ] {
+            assert_eq!(normalize_key(k), want, "{k}");
+        }
+    }
+
+    #[test]
+    fn camel_case_credential_keys_are_refused() {
+        for key in [
+            "apiKey",
+            "accessToken",
+            "refreshToken",
+            "clientSecret",
+            "APIKey",
+        ] {
+            let spec = json!({
+                "name": "x", "os": "macos",
+                "hardware": { "model_identifier": "Mac14,2", "dimm_parts": { key: "abcdef0123456789" } }
+            });
+            let e = sanitize_spec_input(&spec).unwrap_err();
+            assert_eq!(e.code, "secret_detected", "{key}");
+        }
+    }
+
+    #[test]
+    fn secret_shaped_key_is_not_echoed_in_path() {
+        let key = "sk-ant-abcdef0123456789";
+        let e = inspect(&json!({ "profiles": [{ key: 1 }] }), "").unwrap_err();
+        assert_eq!(e.code, "secret_detected");
+        let path = e.path.unwrap();
+        assert_eq!(path, "profiles[0].<redacted>");
+        assert!(!path.contains("sk-"));
+        let e = inspect(&json!({ key: 1 }), "").unwrap_err();
+        assert_eq!(e.path.as_deref(), Some("<redacted>"));
+        // A sensitive but non-secret key name is still named.
+        let e = inspect(&json!({ "profiles": [{ "password": "x" }] }), "").unwrap_err();
+        assert_eq!(e.path.as_deref(), Some("profiles[0].password"));
+    }
+
+    #[test]
+    fn orphan_pin_sweep_keeps_live_and_trashed_slots() {
+        let root = scratch("sweep");
+        let store = ComputerSpecStore::new(&root);
+        for id in ["vm-live", "vm-trashed", "vm-gone", "vm-gone-2"] {
+            let dir = store.slot_dir(id).unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("spec.json"), "{}").unwrap();
+        }
+        fs::create_dir_all(root.join("slots").join("not.an.id")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let keep = |id: &str| matches!(id, "vm-live" | "vm-trashed");
+        // Everything is younger than the grace: nothing goes.
+        assert!(store.sweep_orphan_pins(&keep, now, 60_000).is_empty());
+        // Past the grace: only the slot with neither record nor bin entry goes.
+        let removed = store.sweep_orphan_pins(&keep, now + 120_000, 60_000);
+        assert_eq!(removed, ["vm-gone", "vm-gone-2"]);
+        assert!(store.slot_dir("vm-live").unwrap().exists());
+        assert!(store.slot_dir("vm-trashed").unwrap().exists());
+        assert!(!store.slot_dir("vm-gone").unwrap().exists());
+        assert!(root.join("slots").join("not.an.id").exists());
+        let _ = fs::remove_dir_all(root);
     }
 
     fn mac_spec(name: &str) -> Value {
