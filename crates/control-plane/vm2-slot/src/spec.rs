@@ -37,8 +37,9 @@ use crate::jscompat_local::json::{
 };
 use crate::jscompat_local::path as jspath;
 use crate::kind::{
-    ModeOpts, RuntimeKind, is_codex_vm, is_crag_debian13_kernel, is_custom_kvm_mode,
-    is_custom_os_slot, runtime_kind, slot_guest_uid_gid, slot_user, str_or_empty, trimmed,
+    ModeOpts, RuntimeKind, guest_safe_locale, is_codex_vm, is_crag_debian13_kernel,
+    is_custom_kvm_mode, is_custom_os_slot, runtime_kind, slot_guest_uid_gid, slot_user,
+    str_or_empty, trimmed,
 };
 use crate::naming::{
     CRAG_HOST_MOUNT, container_name, crag_subscription_public_dir, display_name,
@@ -1259,7 +1260,7 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     let locale = {
         let fp = vm.get("fingerprint");
         let mp = vm.get("machine_profile");
-        [
+        let locale = [
             vm.get("locale"),
             fp.and_then(|f| f.get("locale")),
             mp.and_then(|p| p.get("locale")),
@@ -1269,7 +1270,8 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         .find(|v| v.truthy())
         .map(JsValue::to_js_string)
         .filter(|s| !js_trim(s).is_empty())
-        .unwrap_or_else(|| STANDARD_LOCALE.into())
+        .unwrap_or_else(|| STANDARD_LOCALE.into());
+        guest_safe_locale(&kernel, &locale)
     };
     let tz = {
         let fp = vm.get("fingerprint");
@@ -1601,7 +1603,7 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     };
     let lang = {
         let mp = vm.get("machine_profile");
-        [
+        let locale = [
             vm.get("locale"),
             fp.and_then(|f| f.get("locale")),
             mp.and_then(|p| p.get("locale")),
@@ -1611,7 +1613,8 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         .find(|v| v.truthy())
         .map(JsValue::to_js_string)
         .filter(|s| !js_trim(s).is_empty())
-        .unwrap_or_else(|| STANDARD_LOCALE.into())
+        .unwrap_or_else(|| STANDARD_LOCALE.into());
+        guest_safe_locale(&kernel, &locale)
     };
     let mut envs = vec![
         format!("KIN_VM_ID={id}"),
@@ -1860,6 +1863,61 @@ mod tests {
             } if t == target => Some((source.as_str(), *readonly)),
             _ => None,
         })
+    }
+
+    /// `LANG` / `LC_ALL` carry a locale the guest image compiles (the stock images only
+    /// ship `C.UTF-8`), so `/bin/bash` never prints `setlocale` warnings; `vm.locale` is
+    /// left as the slot's language tag.
+    #[test]
+    fn docker_and_kvm_locale_env_is_guest_safe() {
+        for (kernel, locale, want) in [
+            ("debian-12", "en_US.UTF-8", "C.UTF-8"),
+            ("ubuntu-24.04", "en_US.UTF-8", "C.UTF-8"),
+            ("fedora-41", "zh_CN.UTF-8", "C.UTF-8"),
+            ("debian-13", "en_US.UTF-8", "en_US.UTF-8"),
+            ("debian-13", "ja_JP.UTF-8", "C.UTF-8"),
+        ] {
+            let mut vm = slot_vm();
+            if let JsValue::Object(o) = &mut vm {
+                o.set("kernel", kernel);
+                o.set("locale", locale);
+            }
+            let e = envs(&docker_args(&vm, None));
+            assert!(
+                e.contains(&format!("LANG={want}")),
+                "{kernel} {locale}: {e:?}"
+            );
+            assert!(
+                e.contains(&format!("LC_ALL={want}")),
+                "{kernel} {locale}: {e:?}"
+            );
+            assert_eq!(vm.get("locale"), Some(&JsValue::from(locale)));
+
+            if let JsValue::Object(o) = &mut vm {
+                o.set("runtime", JsObject::new().with("type", "kvm"));
+            }
+            let env = SlotEnv::empty();
+            let h = host();
+            let slot = SlotFacts {
+                computer_mac: "02:aa:bb:cc:dd:ee".into(),
+                computer_hostname: "mbp-a1".into(),
+                ..SlotFacts::default()
+            };
+            let routing = JsValue::Object(JsObject::new());
+            let kvm = build_spec(&SpecInput {
+                vm: &vm,
+                routing: &routing,
+                env: &env,
+                host: &h,
+                slot: &slot,
+                zone: "",
+                image: start_image(&vm, &env),
+            })
+            .unwrap();
+            let e = envs(&kvm.args);
+            assert!(e.contains(&format!("LANG={want}")), "kvm {kernel}: {e:?}");
+            assert!(e.contains(&format!("LC_ALL={want}")), "kvm {kernel}: {e:?}");
+        }
     }
 
     /// A macOS Docker slot shows `/Users/<user>` (the same host dir as `/home/<user>`),
