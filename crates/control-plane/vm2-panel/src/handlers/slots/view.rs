@@ -2711,19 +2711,21 @@ mod codex_computer_profile_tests {
 
     #[test]
     fn codex_slot_reads_codex_seats_and_keeps_claude_seat_fields_null() {
-        let mut i = ListInputs::default();
-        i.pool = json!({
-            "seats": {},
-            "codex_seats": {
-                "vm-c1": {
-                    "inflight": 3,
-                    "seats_used": 2,
-                    "queue_depth": 1,
-                    "schedule_rank": 1,
-                    "schedule_rank_reason": "eligible"
+        let i = ListInputs {
+            pool: json!({
+                "seats": {},
+                "codex_seats": {
+                    "vm-c1": {
+                        "inflight": 3,
+                        "seats_used": 2,
+                        "queue_depth": 1,
+                        "schedule_rank": 1,
+                        "schedule_rank_reason": "eligible"
+                    }
                 }
-            }
-        });
+            }),
+            ..Default::default()
+        };
         let codex = json!({
             "id": "vm-c1",
             "platform": "openai",
