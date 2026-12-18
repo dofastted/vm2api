@@ -5,9 +5,19 @@ import path from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { NO_AUTOFILL_TOKEN } from '@/lib/autofill'
+import { copyText } from '@/lib/clipboard'
+import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { CopyButton, CopyChip } from '@/components/copy-chip'
+import { Main } from '@/components/layout/main'
+import { NavGroup } from '@/components/layout/nav-group'
+import { PageHeader } from '@/components/page-header'
 import { PasswordInput } from '@/components/password-input'
+import { SettingRow } from '@/components/setting-row'
+import { SkipToMain } from '@/components/skip-to-main'
+import { ThemeSwitch } from '@/components/theme-switch'
 import { CommandMenu } from './command-menu'
 import { ConfigDrawer } from './config-drawer'
 import { ProfileDropdown } from './profile-dropdown'
@@ -17,16 +27,82 @@ const mockAuthState: { user: string; me: MeResponse | null } = {
   me: null,
 }
 
+const mockRouterState = vi.hoisted(() => ({
+  href: '/overview',
+}))
+
+const mockAlertDialogState = vi.hoisted(() => ({
+  onOpenChange: undefined as ((open: boolean) => void) | undefined,
+  onEscapeKeyDown: undefined as
+    ((event: { preventDefault: () => void }) => void) | undefined,
+}))
+
 vi.mock('@/stores/auth-store', () => ({
   useAuthStore: <T,>(selector: (state: typeof mockAuthState) => T): T =>
     selector(mockAuthState),
 }))
 
 vi.mock('@tanstack/react-router', () => ({
-  Link: ({ children, to }: { children: ReactNode; to: string }) => (
-    <a href={to}>{children}</a>
+  Link: ({
+    children,
+    to,
+    ...rest
+  }: {
+    children: ReactNode
+    to: string
+    'aria-current'?: 'page'
+  }) => (
+    <a href={to} aria-current={rest['aria-current']}>
+      {children}
+    </a>
   ),
+  useLocation: ({ select }: { select: (loc: { href: string }) => string }) =>
+    select({ href: mockRouterState.href }),
   useNavigate: () => vi.fn(),
+}))
+
+vi.mock('@radix-ui/react-alert-dialog', () => ({
+  Root: ({
+    children,
+    open,
+    onOpenChange,
+  }: {
+    children: ReactNode
+    open?: boolean
+    onOpenChange?: (open: boolean) => void
+  }) => {
+    mockAlertDialogState.onOpenChange = onOpenChange
+    return open ? <div data-slot='alert-dialog'>{children}</div> : null
+  },
+  Trigger: ({ children }: { children: ReactNode }) => <>{children}</>,
+  Portal: ({ children }: { children: ReactNode }) => <>{children}</>,
+  Overlay: () => <div data-slot='alert-dialog-overlay' />,
+  Content: ({
+    children,
+    onEscapeKeyDown,
+  }: {
+    children: ReactNode
+    onEscapeKeyDown?: (event: { preventDefault: () => void }) => void
+  }) => {
+    mockAlertDialogState.onEscapeKeyDown = onEscapeKeyDown
+    return <div data-slot='alert-dialog-content'>{children}</div>
+  },
+  Title: ({ children }: { children: ReactNode }) => <h2>{children}</h2>,
+  Description: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+  Action: ({
+    children,
+    ...props
+  }: {
+    children: ReactNode
+    disabled?: boolean
+  }) => <button {...props}>{children}</button>,
+  Cancel: ({
+    children,
+    ...props
+  }: {
+    children: ReactNode
+    disabled?: boolean
+  }) => <button {...props}>{children}</button>,
 }))
 
 vi.mock('@/components/sign-out-dialog', () => ({
@@ -110,7 +186,33 @@ vi.mock('@/components/ui/scroll-area', () => ({
 }))
 
 vi.mock('@/components/ui/sidebar', () => ({
-  useSidebar: () => ({ open: true, setOpen: vi.fn() }),
+  useSidebar: () => ({
+    open: true,
+    setOpen: vi.fn(),
+    state: 'expanded',
+    isMobile: false,
+    setOpenMobile: vi.fn(),
+  }),
+  SidebarGroup: ({ children }: { children: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  SidebarGroupLabel: ({ children }: { children: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  SidebarMenu: ({ children }: { children: ReactNode }) => <ul>{children}</ul>,
+  SidebarMenuItem: ({ children }: { children: ReactNode }) => (
+    <li>{children}</li>
+  ),
+  SidebarMenuButton: ({ children }: { children: ReactNode }) => <>{children}</>,
+  SidebarMenuSub: ({ children }: { children: ReactNode }) => (
+    <ul>{children}</ul>
+  ),
+  SidebarMenuSubItem: ({ children }: { children: ReactNode }) => (
+    <li>{children}</li>
+  ),
+  SidebarMenuSubButton: ({ children }: { children: ReactNode }) => (
+    <>{children}</>
+  ),
 }))
 
 vi.mock('@/context/search-provider', () => ({
@@ -150,6 +252,10 @@ vi.mock('@/context/direction-provider', () => ({
 afterEach(() => {
   mockAuthState.user = 'admin'
   mockAuthState.me = null
+  mockRouterState.href = '/overview'
+  mockAlertDialogState.onOpenChange = undefined
+  mockAlertDialogState.onEscapeKeyDown = undefined
+  vi.unstubAllGlobals()
 })
 
 describe('P2-02: ProfileDropdown and CommandMenu RBAC filtering', () => {
@@ -161,6 +267,7 @@ describe('P2-02: ProfileDropdown and CommandMenu RBAC filtering', () => {
       views: ['vm', 'keys', 'logs'],
     }
     const html = renderToStaticMarkup(<ProfileDropdown />)
+    expect(html).toContain('aria-label="账号菜单"')
     expect(html).toContain('alice')
     expect(html).toContain('账号安全')
     expect(html).not.toContain('>设置<')
@@ -311,5 +418,180 @@ describe('Chrome autofill suppression outside auth', () => {
 
     expect(allowAutofillFiles).toEqual(['auth/login-page.tsx'])
     expect(formsWithoutOff).toEqual([])
+  })
+})
+
+describe('web-ux foundation primitives', () => {
+  it('adds destructive-outline button variant with destructive semantic classes and standard focus ring', () => {
+    const html = renderToStaticMarkup(
+      <Button variant='destructive-outline'>删除密钥</Button>
+    )
+    expect(html).toContain('border-destructive/45')
+    expect(html).toContain('text-destructive')
+    expect(html).toContain('hover:bg-destructive/10')
+    expect(html).toContain('focus-visible:ring-ring/50')
+    expect(html).toContain('删除密钥')
+  })
+
+  it('localizes ConfirmDialog defaults to Chinese and locks dismissal while isLoading', () => {
+    const onOpenChange = vi.fn()
+    const idleHtml = renderToStaticMarkup(
+      <ConfirmDialog
+        open
+        onOpenChange={onOpenChange}
+        title='删除密钥'
+        desc='删除后立即失效。'
+        handleConfirm={() => undefined}
+      />
+    )
+    expect(idleHtml).toContain('>取消</button>')
+    expect(idleHtml).toContain('<span class="contents">确认</span></button>')
+    expect(idleHtml).not.toContain('Cancel')
+    expect(idleHtml).not.toContain('Continue')
+
+    const idleEsc = { preventDefault: vi.fn() }
+    mockAlertDialogState.onEscapeKeyDown?.(idleEsc)
+    expect(idleEsc.preventDefault).not.toHaveBeenCalled()
+    mockAlertDialogState.onOpenChange?.(false)
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+
+    onOpenChange.mockClear()
+    const loadingHtml = renderToStaticMarkup(
+      <ConfirmDialog
+        open
+        isLoading
+        destructive
+        onOpenChange={onOpenChange}
+        title='删除密钥'
+        desc='删除后立即失效。'
+        handleConfirm={() => undefined}
+      />
+    )
+    expect(loadingHtml).toContain('aria-busy="true"')
+    expect(loadingHtml).toContain('disabled="">取消</button>')
+    expect(loadingHtml).toContain('animate-spin')
+    const loadingEsc = { preventDefault: vi.fn() }
+    mockAlertDialogState.onEscapeKeyDown?.(loadingEsc)
+    expect(loadingEsc.preventDefault).toHaveBeenCalledTimes(1)
+    mockAlertDialogState.onOpenChange?.(false)
+    expect(onOpenChange).not.toHaveBeenCalled()
+  })
+
+  it('renders PageHeader with h1 wrapping text, Main with #main-content, SkipToMain in Chinese, and NavGroup aria-current', () => {
+    const pageHtml = renderToStaticMarkup(
+      <PageHeader title='这是一个非常长且允许自动换行的页面标题'>
+        <div>内容</div>
+      </PageHeader>
+    )
+    expect(pageHtml).toContain('<main id="main-content" tabindex="-1"')
+    expect(pageHtml).toContain('outline-none')
+    expect(pageHtml).toContain('<h1')
+    expect(pageHtml).toContain('break-words')
+    expect(pageHtml).toContain('text-balance')
+    expect(pageHtml).not.toContain('<h2')
+    expect(pageHtml).not.toContain('truncate')
+
+    const mainHtml = renderToStaticMarkup(<Main>正文</Main>)
+    expect(mainHtml).toContain('<main id="main-content" tabindex="-1"')
+
+    const skipEl = SkipToMain()
+    const skipHtml = renderToStaticMarkup(skipEl)
+    expect(skipHtml).toContain('跳到正文')
+    expect(skipHtml).toContain('href="#main-content"')
+    const focus = vi.fn()
+    const preventDefault = vi.fn()
+    vi.stubGlobal('document', {
+      getElementById: (id: string) =>
+        id === 'main-content' ? { focus } : null,
+    })
+    skipEl.props.onClick({ preventDefault } as never)
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(focus).toHaveBeenCalledTimes(1)
+
+    mockRouterState.href = '/logs'
+    const navHtml = renderToStaticMarkup(
+      <NavGroup
+        title='监控'
+        items={[
+          { title: '总览', url: '/overview' },
+          { title: '日志', url: '/logs' },
+        ]}
+      />
+    )
+    expect(navHtml).toContain('<a href="/logs" aria-current="page">')
+    expect(navHtml).toContain('<a href="/overview">')
+  })
+
+  it('links SettingRow Label htmlFor to control id automatically and preserves explicit ids', () => {
+    const autoHtml = renderToStaticMarkup(
+      <SettingRow label='自动关联'>
+        <Input />
+      </SettingRow>
+    )
+    const labelFor = autoHtml.match(/<label[^>]*for="([^"]+)"/)?.[1]
+    const inputId = autoHtml.match(/<input[^>]*id="([^"]+)"/)?.[1]
+    expect(labelFor).toBeTruthy()
+    expect(inputId).toBe(labelFor)
+
+    const existingHtml = renderToStaticMarkup(
+      <SettingRow label='保留已有 ID'>
+        <Input id='keep-me' />
+      </SettingRow>
+    )
+    expect(existingHtml).toContain('for="keep-me"')
+    expect(existingHtml).toContain('id="keep-me"')
+
+    const explicitHtml = renderToStaticMarkup(
+      <SettingRow label='显式关联' htmlFor='wrapped-input'>
+        <div>
+          <Input id='wrapped-input' />
+        </div>
+      </SettingRow>
+    )
+    expect(explicitHtml).toContain('for="wrapped-input"')
+    expect(explicitHtml).not.toMatch(/<div[^>]*id="/)
+  })
+
+  it('localizes ThemeSwitch sr-only label and menu options to Chinese', () => {
+    const html = renderToStaticMarkup(<ThemeSwitch />)
+    expect(html).toContain('切换主题')
+    expect(html).toContain('浅色')
+    expect(html).toContain('深色')
+    expect(html).toContain('跟随系统')
+    expect(html).not.toContain('Toggle theme')
+    expect(html).not.toContain('Light')
+    expect(html).not.toContain('Dark')
+    expect(html).not.toContain('System')
+  })
+
+  it('renders CopyChip/CopyButton and returns false from copyText when clipboard fails', async () => {
+    const chipHtml = renderToStaticMarkup(<CopyChip text='sk-test' />)
+    const btnHtml = renderToStaticMarkup(
+      <CopyButton text='echo hi' label='复制命令' />
+    )
+    expect(chipHtml).toContain('sk-test')
+    expect(btnHtml).toContain('aria-label="复制命令"')
+
+    vi.stubGlobal('window', { isSecureContext: true })
+    vi.stubGlobal('navigator', {
+      clipboard: {
+        writeText: vi.fn().mockRejectedValue(new Error('denied')),
+      },
+    })
+    vi.stubGlobal('document', {
+      activeElement: null,
+      body: { appendChild: vi.fn() },
+      createElement: () => ({
+        value: '',
+        style: {},
+        setAttribute: vi.fn(),
+        focus: vi.fn(),
+        select: vi.fn(),
+        setSelectionRange: vi.fn(),
+        remove: vi.fn(),
+      }),
+      execCommand: () => false,
+    })
+    await expect(copyText('secret')).resolves.toBe(false)
   })
 })

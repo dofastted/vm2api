@@ -29,6 +29,8 @@ type ConfirmDialogProps = {
 
 export function ConfirmDialog(props: ConfirmDialogProps) {
   const {
+    open,
+    onOpenChange,
     title,
     desc,
     children,
@@ -40,11 +42,21 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
     disabled = false,
     form,
     handleConfirm,
-    ...actions
   } = props
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (isLoading && !nextOpen) return
+    onOpenChange(nextOpen)
+  }
+
   return (
-    <AlertDialog {...actions}>
-      <AlertDialogContent className={cn(className && className)}>
+    <AlertDialog open={open} onOpenChange={handleOpenChange}>
+      <AlertDialogContent
+        className={cn(className && className)}
+        onEscapeKeyDown={(event) => {
+          if (isLoading) event.preventDefault()
+        }}
+      >
         <AlertDialogHeader className='text-start'>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription asChild>
@@ -54,16 +66,17 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
         {children}
         <AlertDialogFooter>
           <AlertDialogCancel disabled={isLoading}>
-            {cancelBtnText ?? 'Cancel'}
+            {cancelBtnText ?? '取消'}
           </AlertDialogCancel>
           <Button
             type={form ? 'submit' : 'button'}
             form={form}
             onClick={handleConfirm}
             variant={destructive ? 'destructive' : 'default'}
+            loading={Boolean(isLoading)}
             disabled={disabled || isLoading}
           >
-            {confirmText ?? 'Continue'}
+            {confirmText ?? '确认'}
           </Button>
         </AlertDialogFooter>
       </AlertDialogContent>

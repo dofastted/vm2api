@@ -31,6 +31,12 @@ export function WelcomePage() {
   const onboarding = useQuery(onboardingQueryOptions(signedIn))
   const me = useQuery(meQueryOptions(signedIn))
 
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.title = '欢迎 · vm2api'
+    }
+  }, [])
+
   // Sign-in lands here with `?setup=1`. The router resets scroll right after the
   // navigation commits, so the jump waits a beat to not be overwritten.
   useEffect(() => {

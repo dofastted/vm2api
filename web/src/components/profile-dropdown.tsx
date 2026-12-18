@@ -26,7 +26,11 @@ export function ProfileDropdown() {
     <>
       <DropdownMenu modal={false}>
         <DropdownMenuTrigger asChild>
-          <Button variant='ghost' className='relative h-8 w-8 rounded-full'>
+          <Button
+            variant='ghost'
+            aria-label='账号菜单'
+            className='relative h-8 w-8 rounded-full'
+          >
             <Avatar className='h-8 w-8'>
               <AvatarFallback>{getDisplayNameInitials(user)}</AvatarFallback>
             </Avatar>

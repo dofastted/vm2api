@@ -13,6 +13,8 @@ const buttonVariants = cva(
           'bg-primary text-primary-foreground shadow-xs hover:bg-primary/90',
         destructive:
           'bg-destructive text-white shadow-xs hover:bg-destructive/90 focus-visible:ring-destructive/20 dark:focus-visible:ring-destructive/40 dark:bg-destructive/60',
+        'destructive-outline':
+          'border border-destructive/45 bg-background text-destructive shadow-xs hover:bg-destructive/10 hover:border-destructive/70 dark:bg-input/30 dark:border-destructive/50 dark:hover:bg-destructive/20 dark:hover:border-destructive/75',
         outline:
           'border bg-background shadow-xs hover:bg-accent hover:text-accent-foreground dark:bg-input/30 dark:border-input dark:hover:bg-input/50',
         secondary:
@@ -68,7 +70,10 @@ function Button({
         <>
           {loading ? (
             <span className='absolute inset-0 flex items-center justify-center'>
-              <Loader2 className='size-4 animate-spin' />
+              <Loader2
+                className='size-4 animate-spin motion-reduce:animate-none'
+                aria-hidden='true'
+              />
             </span>
           ) : null}
           <span className={cn('contents', loading && 'invisible')}>

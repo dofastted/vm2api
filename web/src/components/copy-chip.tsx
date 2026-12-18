@@ -1,7 +1,38 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, Copy } from 'lucide-react'
 import { toast } from 'sonner'
+import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
+
+function useCopyFeedback() {
+  const [done, setDone] = useState(false)
+  const timerRef = useRef<number | undefined>(undefined)
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== undefined) {
+        window.clearTimeout(timerRef.current)
+      }
+    }
+  }, [])
+
+  async function copy(text: string) {
+    const ok = await copyText(text)
+    if (!ok) {
+      setDone(false)
+      toast.error('复制失败，请手动复制')
+      return
+    }
+    toast.success('已复制')
+    setDone(true)
+    if (timerRef.current !== undefined) {
+      window.clearTimeout(timerRef.current)
+    }
+    timerRef.current = window.setTimeout(() => setDone(false), 1200)
+  }
+
+  return { done, copy }
+}
 
 /** Short copyable chip used on entry strips and the welcome snippets. */
 export function CopyChip({
@@ -13,22 +44,17 @@ export function CopyChip({
   mono?: boolean
   className?: string
 }) {
-  const [done, setDone] = useState(false)
+  const { done, copy } = useCopyFeedback()
   return (
     <button
       type='button'
       title={`复制 ${text}`}
       className={cn(
-        'group inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md border bg-background px-2 py-1 text-xs transition-colors duration-200 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+        'group inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md border bg-background px-2 py-1 text-xs transition-colors duration-200 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none',
         mono && 'font-mono',
         className
       )}
-      onClick={() => {
-        void navigator.clipboard.writeText(text)
-        toast.success('已复制')
-        setDone(true)
-        window.setTimeout(() => setDone(false), 1200)
-      }}
+      onClick={() => void copy(text)}
     >
       <span className='truncate'>{text}</span>
       {done ? (
@@ -53,22 +79,17 @@ export function CopyButton({
   label: string
   className?: string
 }) {
-  const [done, setDone] = useState(false)
+  const { done, copy } = useCopyFeedback()
   return (
     <button
       type='button'
       title={label}
       aria-label={label}
       className={cn(
-        'inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-200 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+        'inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors duration-200 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none',
         className
       )}
-      onClick={() => {
-        void navigator.clipboard.writeText(text)
-        toast.success('已复制')
-        setDone(true)
-        window.setTimeout(() => setDone(false), 1200)
-      }}
+      onClick={() => void copy(text)}
     >
       {done ? (
         <Check className='size-3.5 text-primary' aria-hidden='true' />
