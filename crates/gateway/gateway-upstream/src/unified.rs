@@ -117,9 +117,9 @@ use gateway_proto::health_probe::{
 };
 use gateway_proto::sse::{SseEventData, Utf8SseFrameDecoder, parse_sse_frame_event};
 use gateway_proto::wire::anthropic::{
-    assemble_native_anthropic_message_from_sse, detect_warmup_intercept,
-    finalize_native_anthropic_json, format_warmup_sse, mark_advisor_encrypted_content_invalid,
-    render_anthropic_count_tokens, warmup_mock_message,
+    assemble_native_anthropic_message_from_sse_with_id_map, detect_warmup_intercept,
+    finalize_native_anthropic_json_with_id_map, format_warmup_sse,
+    mark_advisor_encrypted_content_invalid, render_anthropic_count_tokens, warmup_mock_message,
 };
 use gateway_proto::wire::error_localize::{is_context_length_exceeded_message, write_error_as};
 use gateway_proto::wire::gemini::{parse_gemini_endpoint_path, render_gemini_count_tokens};
@@ -2990,8 +2990,7 @@ impl FailoverRunner {
                         )
                         && client_output_limiter.is_none()
                         && !draft.id_map.has_redactions()
-                        && !draft.id_map.has_tool_param_rewrites()
-                        && !draft.id_map.has_text_path_rewrites();
+                        && !draft.id_map.has_tool_param_rewrites();
 
                     if native_anthropic_nonstream_eligible {
                         let tool_name_restore = draft.id_map.tool_name_restore_map();
@@ -3012,6 +3011,10 @@ impl FailoverRunner {
                                 effective_tool_id_seed: effective_tool_id_seed.as_deref(),
                                 tool_id_restore: &tool_id_restore,
                                 tool_name_restore: &tool_name_restore,
+                                text_path_restore: draft
+                                    .id_map
+                                    .has_text_path_rewrites()
+                                    .then_some(&draft.id_map),
                             },
                         )
                         .await;

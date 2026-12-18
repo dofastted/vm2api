@@ -1203,6 +1203,14 @@ impl NodeMutable {
             }
             self.runtime_capabilities = caps.clone();
         }
+        if let Some(add_caps) = &upd.runtime_capabilities_add {
+            for (k, &v) in add_caps {
+                if v && !self.runtime_capabilities.contains_key(k) {
+                    self.runtime_capabilities.insert(k.clone(), true);
+                    became_freer = true;
+                }
+            }
+        }
         if let Some(v) = &upd.runtime_max_concurrency {
             if source == TelemetrySource::DataPlane {
                 self.dataplane_reported_runtime_max_concurrency = true;

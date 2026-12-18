@@ -207,6 +207,10 @@ pub struct NodeTelemetryUpdate {
     pub kernel_ready_slots_ttl_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_capabilities: Option<BTreeMap<String, bool>>,
+    /// Atomic additive runtime-capability delta merged under the node lock: inserts `cap -> true`
+    /// only when absent, never overwriting explicit `false` entries or concurrently pushed caps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_capabilities_add: Option<BTreeMap<String, bool>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

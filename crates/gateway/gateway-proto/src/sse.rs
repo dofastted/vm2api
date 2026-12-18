@@ -401,9 +401,17 @@ struct StagedPreCommitFrame {
     evictable: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PathRestoreBlockKind {
+    Text,
+    Thinking,
+    ToolUse,
+}
+
 /// Single-pass streaming SSE state machine with bounded channel backpressure.
 pub struct SseStreamProcessor {
     cc_identity: Option<std::sync::Arc<crate::cc_identity::CcIdentity>>,
+    text_path_id_map: Option<std::sync::Arc<gateway_ir::AttemptIdMap>>,
     mode: SseMode,
     plan: SseTransformPlan,
     config: SseProcessorConfig,
@@ -427,6 +435,8 @@ pub struct SseStreamProcessor {
     saw_message_stop: bool,
     saw_error: bool,
     recovered_thinking_only: bool,
+    path_restorers: BTreeMap<usize, gateway_ir::StreamingPathAndShaRestorer>,
+    path_block_kinds: BTreeMap<usize, PathRestoreBlockKind>,
     persona_maskers: BTreeMap<usize, PersonaTextStreamMasker>,
     persona_block_types: BTreeMap<usize, CompactString>,
     json_parse_count: usize,
@@ -456,6 +466,7 @@ impl SseStreamProcessor {
             tx,
             decoder: Utf8SseFrameDecoder::new(max_buf),
             cc_identity: None,
+            text_path_id_map: None,
             outcome: StreamOutcome::default(),
             handoff,
             tracker: AnthropicStreamTracker::default(),
@@ -474,6 +485,8 @@ impl SseStreamProcessor {
             saw_message_stop: false,
             saw_error: false,
             recovered_thinking_only: false,
+            path_restorers: BTreeMap::new(),
+            path_block_kinds: BTreeMap::new(),
             persona_maskers: BTreeMap::new(),
             persona_block_types: BTreeMap::new(),
             json_parse_count: 0,
@@ -489,6 +502,14 @@ impl SseStreamProcessor {
         identity: Option<std::sync::Arc<crate::cc_identity::CcIdentity>>,
     ) -> Self {
         self.cc_identity = identity;
+        self
+    }
+
+    pub fn with_text_path_id_map(
+        mut self,
+        id_map: Option<std::sync::Arc<gateway_ir::AttemptIdMap>>,
+    ) -> Self {
+        self.text_path_id_map = id_map.filter(|m| m.has_text_path_rewrites());
         self
     }
 
@@ -632,11 +653,19 @@ impl SseStreamProcessor {
             self.process_frame(trailing).await?;
         }
 
-        // Flush any buffered persona mask tails if stream didn't emit message_stop/error.
-        if !self.saw_message_stop && !self.saw_error && !self.persona_maskers.is_empty() {
-            let tail_frames = self.flush_all_persona_maskers();
-            for f in tail_frames {
-                self.emit_public_frame(f, false, false).await?;
+        // Flush any buffered virtual-path / persona-mask tails if stream didn't emit message_stop/error.
+        if !self.saw_message_stop && !self.saw_error {
+            if !self.path_restorers.is_empty() {
+                let tail_frames = self.flush_all_path_restorers();
+                for f in tail_frames {
+                    self.emit_public_frame(f, false, false).await?;
+                }
+            }
+            if !self.persona_maskers.is_empty() {
+                let tail_frames = self.flush_all_persona_maskers();
+                for f in tail_frames {
+                    self.emit_public_frame(f, false, false).await?;
+                }
             }
         }
 
@@ -833,6 +862,7 @@ impl SseStreamProcessor {
         };
         plan_modifies_deltas
             || self.config.tool_id_seed.is_some()
+            || self.text_path_id_map.is_some()
             || self
                 .config
                 .persona_hide
@@ -1169,11 +1199,18 @@ impl SseStreamProcessor {
             }
         }
 
-        if self.config.persona_mask.is_some() {
+        if self.text_path_id_map.is_some() {
+            let (m, sup, extras) = self.apply_text_path_restore_to_event(&event_type, &mut event);
+            modified |= m;
+            suppress_frame |= sup;
+            extra_prefix_frames.extend(extras);
+        }
+
+        if !suppress_frame && self.config.persona_mask.is_some() {
             let (m, sup, extras) = self.apply_persona_mask_to_event(&event_type, &mut event);
             modified |= m;
-            suppress_frame = sup;
-            extra_prefix_frames = extras;
+            suppress_frame |= sup;
+            extra_prefix_frames.extend(extras);
         }
 
         if let Some(identity) = &self.cc_identity {
@@ -1262,6 +1299,193 @@ impl SseStreamProcessor {
         }
     }
 
+    fn apply_text_path_restore_to_event(
+        &mut self,
+        event_type: &str,
+        event: &mut Value,
+    ) -> (bool, bool, Vec<Bytes>) {
+        let Some(id_map) = self.text_path_id_map.clone() else {
+            return (false, false, Vec::new());
+        };
+        let idx = event
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok());
+
+        match event_type {
+            "content_block_start" => {
+                let Some(idx) = idx else {
+                    return (false, false, Vec::new());
+                };
+                let Some(cb) = event
+                    .get_mut("content_block")
+                    .and_then(Value::as_object_mut)
+                else {
+                    return (false, false, Vec::new());
+                };
+                let btype = cb
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                match btype.as_str() {
+                    "text" | "thinking" => {
+                        let kind = if btype == "text" {
+                            PathRestoreBlockKind::Text
+                        } else {
+                            PathRestoreBlockKind::Thinking
+                        };
+                        self.path_block_kinds.insert(idx, kind);
+                        let field = if btype == "text" { "text" } else { "thinking" };
+                        if let Some(orig) = cb.get(field).and_then(Value::as_str).map(str::to_owned)
+                        {
+                            if !orig.is_empty() {
+                                let restorer = self.path_restorers.entry(idx).or_default();
+                                let next = restorer.push(&orig, &id_map, false);
+                                if next != orig {
+                                    cb.insert(field.to_owned(), Value::String(next));
+                                    return (true, false, Vec::new());
+                                }
+                            }
+                        }
+                    }
+                    "tool_use" => {
+                        self.path_block_kinds
+                            .insert(idx, PathRestoreBlockKind::ToolUse);
+                    }
+                    _ => {}
+                }
+                (false, false, Vec::new())
+            }
+            "content_block_delta" => {
+                let Some(idx) = idx else {
+                    return (false, false, Vec::new());
+                };
+                let Some(delta) = event.get_mut("delta").and_then(Value::as_object_mut) else {
+                    return (false, false, Vec::new());
+                };
+                let dtype = delta
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let (kind, field, is_json) = match dtype.as_str() {
+                    "text_delta" => (PathRestoreBlockKind::Text, "text", false),
+                    "thinking_delta" => (PathRestoreBlockKind::Thinking, "thinking", false),
+                    "input_json_delta" => (PathRestoreBlockKind::ToolUse, "partial_json", true),
+                    // Flush any held thinking tail BEFORE emitting `signature_delta` so a
+                    // `thinking_delta` can never be reordered after `signature_delta`.
+                    "signature_delta" => {
+                        let extras = self.flush_path_restorer(idx).into_iter().collect();
+                        return (false, false, extras);
+                    }
+                    _ => return (false, false, Vec::new()),
+                };
+                self.path_block_kinds.insert(idx, kind);
+                if let Some(orig) = delta.get(field).and_then(Value::as_str).map(str::to_owned) {
+                    if !orig.is_empty() {
+                        let restorer = self.path_restorers.entry(idx).or_default();
+                        let next = restorer.push(&orig, &id_map, is_json);
+                        if next.is_empty() {
+                            return (true, true, Vec::new());
+                        }
+                        if next != orig {
+                            delta.insert(field.to_owned(), Value::String(next));
+                            return (true, false, Vec::new());
+                        }
+                    }
+                }
+                (false, false, Vec::new())
+            }
+            "content_block_stop" => {
+                let extras = idx
+                    .and_then(|i| self.flush_path_restorer(i))
+                    .into_iter()
+                    .collect();
+                (false, false, extras)
+            }
+            "message_stop" | "error" => {
+                let extras = self.flush_all_path_restorers();
+                (false, false, extras)
+            }
+            _ => (false, false, Vec::new()),
+        }
+    }
+
+    fn flush_path_restorer(&mut self, idx: usize) -> Option<Bytes> {
+        let id_map = self.text_path_id_map.clone()?;
+        let mut restorer = self.path_restorers.remove(&idx)?;
+        let kind = self
+            .path_block_kinds
+            .remove(&idx)
+            .unwrap_or(PathRestoreBlockKind::Text);
+        let is_json = kind == PathRestoreBlockKind::ToolUse;
+        let tail = restorer.flush(&id_map, is_json);
+        if tail.is_empty() {
+            return None;
+        }
+        // If persona masking is also active on text/thinking blocks, feed the flushed path-restored
+        // tail through the block's persona masker so masked phrases cannot split across the flush.
+        let tail = if let Some(cfg) = self.config.persona_mask.clone() {
+            match kind {
+                PathRestoreBlockKind::Text | PathRestoreBlockKind::Thinking => {
+                    let btype = if kind == PathRestoreBlockKind::Thinking {
+                        "thinking"
+                    } else {
+                        "text"
+                    };
+                    self.persona_block_types
+                        .insert(idx, CompactString::const_new(btype));
+                    let masker = self
+                        .persona_maskers
+                        .entry(idx)
+                        .or_insert_with(|| PersonaTextStreamMasker::new(cfg));
+                    let masked = masker.push(&tail);
+                    if masked.is_empty() {
+                        return None;
+                    }
+                    masked
+                }
+                PathRestoreBlockKind::ToolUse => tail,
+            }
+        } else {
+            tail
+        };
+        let delta = match kind {
+            PathRestoreBlockKind::Text => {
+                serde_json::json!({ "type": "text_delta", "text": tail })
+            }
+            PathRestoreBlockKind::Thinking => {
+                serde_json::json!({ "type": "thinking_delta", "thinking": tail })
+            }
+            PathRestoreBlockKind::ToolUse => {
+                serde_json::json!({ "type": "input_json_delta", "partial_json": tail })
+            }
+        };
+        let mut payload = Map::new();
+        payload.insert(
+            "type".to_owned(),
+            Value::String("content_block_delta".to_owned()),
+        );
+        payload.insert("index".to_owned(), Value::from(idx as u64));
+        payload.insert("delta".to_owned(), delta);
+        Some(serialize_sse_frame(
+            "content_block_delta",
+            &Value::Object(payload),
+        ))
+    }
+
+    fn flush_all_path_restorers(&mut self) -> Vec<Bytes> {
+        let indices: Vec<usize> = self.path_restorers.keys().copied().collect();
+        let mut out = Vec::new();
+        for idx in indices {
+            if let Some(frame) = self.flush_path_restorer(idx) {
+                out.push(frame);
+            }
+        }
+        out
+    }
+
     fn apply_persona_mask_to_event(
         &mut self,
         event_type: &str,
@@ -1326,6 +1550,10 @@ impl SseStreamProcessor {
                 let (btype, field) = match dtype.as_str() {
                     "text_delta" => ("text", "text"),
                     "thinking_delta" => ("thinking", "thinking"),
+                    "signature_delta" => {
+                        let extras = self.flush_persona_masker(idx).into_iter().collect();
+                        return (false, false, extras);
+                    }
                     _ => return (false, false, Vec::new()),
                 };
                 self.persona_block_types

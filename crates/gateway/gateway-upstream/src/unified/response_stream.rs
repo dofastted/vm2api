@@ -1247,7 +1247,6 @@ pub(super) fn try_build_raw_sse_processor(
         )
         && !input.has_client_output_limiter
         && !input.draft.id_map.has_tool_param_rewrites()
-        && !input.draft.id_map.has_text_path_rewrites()
         && evaluate_raw_sse_fast_path_parity(&RawSseGateInput {
             stream: input.stream,
             protocol: CompactString::const_new("anthropic.messages"),
@@ -1310,9 +1309,15 @@ pub(super) fn try_build_raw_sse_processor(
         defer_pre_commit_frames: true,
         ..Default::default()
     };
+    let text_path_id_map = input
+        .draft
+        .id_map
+        .has_text_path_rewrites()
+        .then(|| Arc::new(input.draft.id_map.clone()));
     let processor =
         SseStreamProcessor::with_config(input.delivery_mode, transform_plan, sse_cfg, body_tx)
-            .with_cc_identity(input.cc_identity.cloned());
+            .with_cc_identity(input.cc_identity.cloned())
+            .with_text_path_id_map(text_path_id_map);
 
     Some(BuiltRawSseProcessor {
         delivery_mode: input.delivery_mode,

@@ -425,6 +425,12 @@ async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() {
 }
 
 #[tokio::test]
+async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_memory_reverse_map() {
+    billing_crag_and_audit::stage3_crag_guest_home_fingerprint_username_and_win32_sse_memory_reverse_map()
+        .await;
+}
+
+#[tokio::test]
 async fn execute_unified_codex_astra_responses_lite_passthrough_1to1() {
     session_identity_and_codex::run_codex_astra_stream(false).await;
 }
