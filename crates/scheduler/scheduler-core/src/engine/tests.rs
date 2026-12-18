@@ -77,6 +77,100 @@ fn gemini_generic_403_keeps_dataplane_latch_open() {
 }
 
 #[tokio::test]
+async fn gemini_stale_success_cannot_clear_new_credential_lock() {
+    let clock = Arc::new(crate::ManualClock::new(1_790_000_000_000));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let key = NodeKey::from("gemini_env:g1");
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep-1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: serde_json::from_value(serde_json::json!({
+            "pools": [{
+                "id": "google", "provider_scope": "google", "main_pool": "google",
+                "members": [{"node_key": key, "node_type": "gemini_env", "node_id": "g1"}]
+            }],
+            "nodes": [{"node_key": key, "node_type": "gemini_env", "node_id": "g1", "provider": "google"}]
+        })).unwrap(),
+        ..Default::default()
+    });
+    let mut req = minimal_acquire_req("google", "gemini-2.5-pro");
+    req.model_family = ModelFamily::Gemini;
+    req.protocol = "gemini".into();
+    let failed = engine.acquire(req.clone()).await.unwrap();
+    let rt = engine.get_or_ensure_node_state(&key);
+
+    // Split the successful turn at the boundary between the tracker and the node lock.
+    let generation = rt.inner.lock().credential_lock_generation;
+    let out = engine.health_tracker.observe_inference_success(
+        NodeType::GeminiEnv,
+        &key,
+        &engine.config.load().raw,
+        &engine.delta_ring,
+        engine.now_ms(),
+    );
+    assert!(out.accepted > 0 && !out.verdict.unwrap().quarantined);
+    clock.advance_ms(1);
+    engine.release(ReleaseRequest {
+        lease_id: failed.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(403),
+        error_class: Some(scheduler_proto::ErrorClass::AuthError),
+        error_signature: Some("license_invalid".into()),
+        ..Default::default()
+    });
+    {
+        let mut st = rt.inner.lock();
+        assert_eq!(st.unschedulable_reason.as_deref(), Some("reauth_required"));
+        st.recover_gemini_inference_lock(generation);
+        st.sync_fast(&rt.fast);
+    }
+    clock.advance_ms(600_001);
+    let verdict = engine
+        .health_tracker
+        .verdict_for(&key, engine.now_ms())
+        .unwrap();
+    assert!(verdict.quarantined);
+    req.request_id = "after-cooldown".into();
+    let result = engine.acquire(req).await;
+    assert!(
+        matches!(result, Err(ScheduleError::PoolExhausted { .. })),
+        "{result:?}"
+    );
+    let mut st = rt.inner.lock();
+    let current = st.credential_lock_generation;
+    assert_ne!(current, generation);
+    st.recover_gemini_inference_lock(current);
+    let refresh = NodeTelemetryUpdate {
+        node_key: key,
+        schedulable: Some(true),
+        unschedulable_reason: Some(None),
+        ..Default::default()
+    };
+    st.apply_telemetry_scoped(&refresh, false, TelemetrySource::DataPlane);
+    assert!(!st.schedulable);
+    assert_eq!(st.unschedulable_reason.as_deref(), Some("reauth_required"));
+}
+
+#[test]
+fn gemini_stale_success_cannot_clear_renewed_telemetry_lock() {
+    let mut st = crate::node_state::NodeMutable::default();
+    let update = NodeTelemetryUpdate {
+        node_key: "gemini_env:g1".into(),
+        schedulable: Some(false),
+        unschedulable_reason: Some(Some("auth_dead".into())),
+        ..Default::default()
+    };
+    st.apply_telemetry_scoped(&update, false, TelemetrySource::DataPlane);
+    let generation = st.credential_lock_generation;
+    st.apply_telemetry_scoped(&update, false, TelemetrySource::DataPlane);
+    st.recover_gemini_inference_lock(generation);
+    assert!(!st.schedulable);
+    st.recover_gemini_inference_lock(st.credential_lock_generation);
+    assert!(st.schedulable);
+}
+
+#[tokio::test]
 async fn hydrate_topology_from_db_enables_acquire_and_yields_to_control_plane_bootstrap() {
     let engine = SchedulerEngine::new(EngineOptions::default());
     assert!(!engine.health().bootstrapped);

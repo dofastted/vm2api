@@ -647,6 +647,16 @@ impl SchedulerEngine {
                     .credential_health
                     .mode_for_node_type(lease.node_type);
                 if mode != CredentialHealthMode::Off {
+                    // Never hold the node mutex while updating the health tracker.
+                    let lock_generation = if mode == CredentialHealthMode::Enforce
+                        && lease.node_type == NodeType::GeminiEnv
+                    {
+                        self.nodes
+                            .get(&lease.node_key)
+                            .map(|rt| rt.inner.lock().credential_lock_generation)
+                    } else {
+                        None
+                    };
                     let out = self.health_tracker.observe_inference_success(
                         lease.node_type,
                         &lease.node_key,
@@ -659,8 +669,10 @@ impl SchedulerEngine {
                     {
                         if let Some(rt) = self.nodes.get(&lease.node_key) {
                             let mut st = rt.inner.lock();
-                            if lease.node_type == NodeType::GeminiEnv && out.accepted > 0 {
-                                st.recover_gemini_inference_lock();
+                            if let Some(generation) = lock_generation
+                                && out.accepted > 0
+                            {
+                                st.recover_gemini_inference_lock(generation);
                                 st.sync_fast(&rt.fast);
                             }
                             if st.node_cooldown_reason.as_deref() == Some("ban_suspected") {
