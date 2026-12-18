@@ -1346,6 +1346,31 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
     assert_eq!(gemini_verify.client_canonical().status, 503);
     assert!(!gemini_verify.client_canonical().message.contains("Verify"));
 
+    let escaped_raw = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Verify your account to continue.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","metadata":{"validationUrl":"https://accounts.google.com/signin/continue?sarp=1\u0026scc=1\u0026continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini\u0026plt=AKgnsbt7_xyz"}}]}}"#;
+    let expected_url = "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7_xyz";
+    let gemini_sse_verify = PendingAttemptFailure::from_gemini_canonical(
+        mk(403, "PERMISSION_DENIED", "Verify your account to continue."),
+        None,
+        Some(escaped_raw),
+    );
+    assert_eq!(gemini_sse_verify.action_url.as_deref(), Some(expected_url));
+    let pinned_diag =
+        render_pending_terminal_response(WireProtocol::Gemini, &gemini_sse_verify, true, true);
+    assert_eq!(pinned_diag.status, StatusCode::FORBIDDEN);
+    let pinned_json: serde_json::Value = serde_json::from_slice(&pinned_diag.body).unwrap();
+    assert_eq!(
+        pinned_json["error"]["details"][0]["reason"],
+        "gemini_account_verification_required"
+    );
+    assert_eq!(
+        pinned_json["error"]["details"][0]["metadata"]["upstream_reason"],
+        "VALIDATION_REQUIRED"
+    );
+    assert_eq!(
+        pinned_json["error"]["details"][0]["metadata"]["validation_url"],
+        expected_url
+    );
+
     let license = PendingAttemptFailure {
         canonical: mk(403, "crag_license_denied", "license_invalid"),
         ..PendingAttemptFailure::from_canonical(mk(403, "x", "y"), None, false)

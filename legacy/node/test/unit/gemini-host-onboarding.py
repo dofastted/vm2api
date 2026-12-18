@@ -817,6 +817,39 @@ def test_secret_vectors_at_rest_and_on_wire():
                 assert "SENTINEL" not in json.dumps(data)
             assert "SENTINEL" not in host_mod._onboarding_summary_value("reply_preview", raw)
         assert host_mod._safe_error_action_url("https://accounts.google.com/signin/continue?plt=abc&sarp=1")
+        real_continue = (
+            "https://accounts.google.com/signin/continue?sarp=1&scc=1"
+            "&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini"
+            "&plt=AKgnsbt7_xyz-123"
+        )
+        assert host_mod._safe_error_action_url(real_continue) == real_continue
+        nested_chooser = (
+            "https://accounts.google.com/v3/signin/challenge/pwd?TL=abc&ifkv=def"
+            "&continue=https%3A%2F%2Faccounts.google.com%2FAccountChooser%3Fcontinue%3Dhttps%253A%252F%252Fdevelopers.google.com%252Fgemini-code-assist%252Fauth%252Fauth_success_gemini"
+        )
+        assert host_mod._safe_error_action_url(nested_chooser) == nested_chooser
+        for bad_url in (
+            "https://accounts.google.com/signin/continue?continue=https%3A%2F%2Fevil.example%2Fphish",
+            "https://accounts.google.com/signin/continue?plt=eyJabc.def.sig",
+            "https://accounts.google.com/signin/continue?%2563ode=SENTINEL",
+            "https://accounts.google.com/signin/continue?redirect_uri=https://evil.example",
+            "https://accounts.google.com/v3/signin/continue?plt=AKgnsbu_123&code",
+            "https://accounts.google.com/v3/signin/continue?plt=AKgnsbu_123&evil",
+            "https://accounts.google.com/v3/signin/continue?plt=AKgnsbu_123&evil=",
+        ):
+            assert host_mod._safe_error_action_url(bad_url) is None
+        bare_authuser = (
+            "https://accounts.google.com/v3/signin/continue?plt=AKgnsbu_123"
+            "&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini"
+            "&sarp=1&scc=1&flowName=GlifWebSignIn&authuser"
+        )
+        assert host_mod._safe_error_action_url(bare_authuser) == bare_authuser
+        encoded_nested_bare_authuser = (
+            "https://accounts.google.com/signin/continue?sarp=1"
+            "&continue=https%3A%2F%2Faccounts.google.com%2FAccountChooser%3Fcontinue%3Dhttps%253A%252F%252Fdevelopers.google.com%252Fgemini-code-assist%252Fauth%252Fauth_success_gemini%26authuser"
+            "&plt=AKgnsbt7_xyz-123"
+        )
+        assert host_mod._safe_error_action_url(encoded_nested_bare_authuser) == encoded_nested_bare_authuser
 
 
 def test_smoke_deadline_includes_session_start_and_headers():

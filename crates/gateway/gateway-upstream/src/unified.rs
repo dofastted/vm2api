@@ -72,7 +72,7 @@ use crate::pricing::{
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush_for_request,
 };
 use crate::quota_headers::{
-    apply_upstream_response_telemetry, classify_gemini_canonical_error,
+    apply_upstream_response_telemetry, classify_gemini_canonical_error_with_raw,
     classify_gemini_upstream_response, classify_upstream_http_response, is_codex_token_expired_401,
     parse_retry_after_sec, should_failover_header_or_body, to_scheduler_quota_headers,
     to_scheduler_quota_headers_with_context,
@@ -3392,6 +3392,7 @@ impl FailoverRunner {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
                                     .with_sse_timeout_signature(target_channel, upstream_is_sse)
                                     .with_codex_account_model_unsupported(target_channel)
+                                    .with_gemini_raw_action_url(decoder.gemini_last_error_json())
                                     .with_frame_observation(
                                         active_lease
                                             .as_ref()
@@ -4264,6 +4265,7 @@ impl FailoverRunner {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
                                     .with_sse_timeout_signature(target_channel, upstream_is_sse)
                                     .with_codex_account_model_unsupported(target_channel)
+                                    .with_gemini_raw_action_url(decoder.gemini_last_error_json())
                                     .with_frame_observation(
                                         active_lease
                                             .as_ref()

@@ -1043,8 +1043,47 @@ pub(crate) fn is_openai_unauthorized_detail(raw: &str) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case("unauthorized"))
 }
 
-pub(crate) fn extract_google_action_url(raw: &str) -> Option<String> {
-    let mut rest = raw;
+fn validate_google_action_candidate(raw_candidate: &str) -> Option<String> {
+    let candidate = raw_candidate.trim();
+    if candidate.is_empty() || candidate.len() > 2048 || candidate.contains('#') {
+        return None;
+    }
+    let after_scheme = candidate.strip_prefix("https://")?;
+    let (authority, path_and_query) = match after_scheme.find('/') {
+        Some(i) => (&after_scheme[..i], &after_scheme[i..]),
+        None => (after_scheme, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if authority.eq_ignore_ascii_case("accounts.google.com")
+        || authority.eq_ignore_ascii_case("support.google.com")
+    {
+        return Some(candidate.to_owned());
+    }
+    if authority.eq_ignore_ascii_case("forms.gle")
+        && !path_and_query.contains('?')
+        && let Some(slug) = path_and_query.strip_prefix('/')
+        && (6..=64).contains(&slug.len())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Some(candidate.to_owned());
+    }
+    None
+}
+
+fn extract_google_action_url_from_text(raw: &str) -> Option<String> {
+    let normalized = raw
+        .replace(r"\/", "/")
+        .replace(r"\u0026", "&")
+        .replace(r"\U0026", "&")
+        .replace(r"\u003d", "=")
+        .replace(r"\u003D", "=")
+        .replace(r"\U003d", "=")
+        .replace(r"\U003D", "=");
+    let mut rest = normalized.as_str();
     while let Some(idx) = rest.find("https://") {
         let candidate_slice = &rest[idx..];
         let end = candidate_slice
@@ -1053,34 +1092,54 @@ pub(crate) fn extract_google_action_url(raw: &str) -> Option<String> {
             })
             .unwrap_or(candidate_slice.len());
         let candidate = candidate_slice[..end].trim_end_matches('.');
-        if candidate.len() <= 2048 && !candidate.contains('#') {
-            let after_scheme = &candidate["https://".len()..];
-            let (authority, path_and_query) = match after_scheme.find('/') {
-                Some(i) => (&after_scheme[..i], &after_scheme[i..]),
-                None => (after_scheme, ""),
-            };
-            if !authority.is_empty() && !authority.contains('@') {
-                if authority.eq_ignore_ascii_case("accounts.google.com")
-                    || authority.eq_ignore_ascii_case("support.google.com")
-                {
-                    return Some(candidate.to_owned());
-                }
-                if authority.eq_ignore_ascii_case("forms.gle") && !path_and_query.contains('?') {
-                    if let Some(slug) = path_and_query.strip_prefix('/') {
-                        if (6..=64).contains(&slug.len())
-                            && slug
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                        {
-                            return Some(candidate.to_owned());
-                        }
-                    }
-                }
-            }
+        if let Some(valid) = validate_google_action_candidate(candidate) {
+            return Some(valid);
         }
         rest = &candidate_slice["https://".len()..];
     }
     None
+}
+
+fn extract_google_action_url_from_json(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Object(map) => {
+            for key in [
+                "validation_url",
+                "validationUrl",
+                "verification_url",
+                "verificationUrl",
+                "appeal_url",
+                "appealUrl",
+                "url",
+            ] {
+                if let Some(s) = map.get(key).and_then(serde_json::Value::as_str)
+                    && let Some(valid) = validate_google_action_candidate(s)
+                {
+                    return Some(valid);
+                }
+            }
+            for child in map.values() {
+                if let Some(valid) = extract_google_action_url_from_json(child) {
+                    return Some(valid);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => arr.iter().find_map(extract_google_action_url_from_json),
+        serde_json::Value::String(s) => extract_google_action_url_from_text(s),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_google_action_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(valid) = extract_google_action_url_from_json(&val)
+    {
+        return Some(valid);
+    }
+    extract_google_action_url_from_text(raw)
 }
 
 pub(crate) fn parse_codex_quota_exhausted_confirmed(headers: &HeaderMap) -> Option<bool> {
@@ -2358,21 +2417,55 @@ pub fn classify_gemini_upstream_response(
     base
 }
 
-/// Classify a decoded pre-commit Gemini SSE error (`status`, `code`, `message`) via the same SSOT.
-pub fn classify_gemini_canonical_error(
+/// Classify a decoded pre-commit Gemini SSE error (`status`, `code`, `message`) with optional
+/// raw JSON error frame via the same SSOT.
+pub fn classify_gemini_canonical_error_with_raw(
     status: u16,
     code: &str,
     message: &str,
+    raw_json: Option<&str>,
 ) -> UpstreamHttpClassification {
     let http_status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let combined = if code.is_empty() {
+    let base = if code.is_empty() {
         message.to_owned()
     } else if message.is_empty() {
         code.to_owned()
     } else {
         format!("{code}: {message}")
     };
-    classify_gemini_upstream_response(http_status, &HeaderMap::new(), Some(&combined), 0)
+    let mut class =
+        classify_gemini_upstream_response(http_status, &HeaderMap::new(), Some(&base), 0);
+    if let Some(raw) = raw_json.map(str::trim).filter(|s| !s.is_empty()) {
+        let raw_lower = raw.to_ascii_lowercase();
+        class.action_url = extract_google_action_url(raw).or(class.action_url);
+        if class.upstream_reason.is_none() {
+            class.upstream_reason = extract_structured_upstream_reason(&raw_lower);
+        }
+        if !matches!(
+            class.error_class,
+            ErrorClass::Refusal | ErrorClass::ContextTooLong
+        ) && is_identity_verification_required(&raw_lower)
+        {
+            class.error_class = ErrorClass::AuthError;
+            class.reason = CompactString::const_new("gemini_account_verification_required");
+            class.auth_dead = true;
+            class.retryable = true;
+            class.retry_same_account = false;
+            if class.upstream_reason.is_none() {
+                class.upstream_reason = Some(CompactString::const_new("VALIDATION_REQUIRED"));
+            }
+        }
+    }
+    class
+}
+
+/// Classify a decoded pre-commit Gemini SSE error (`status`, `code`, `message`) via the same SSOT.
+pub fn classify_gemini_canonical_error(
+    status: u16,
+    code: &str,
+    message: &str,
+) -> UpstreamHttpClassification {
+    classify_gemini_canonical_error_with_raw(status, code, message, None)
 }
 
 /// Push parsed passive quota headers directly into the in-process `SchedulerEngine`
@@ -3653,5 +3746,26 @@ mod tests {
             StatusCode::FORBIDDEN,
             Some(r#"{"error":{"code":"token_expired"}}"#)
         ));
+    }
+
+    #[test]
+    fn extracts_google_action_url_from_json_and_escaped_query_in_sse_error() {
+        let escaped_body = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Verify your account to continue.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","metadata":{"validationUrl":"https://accounts.google.com/signin/continue?sarp=1\u0026scc=1\u0026continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini\u0026plt=AKgnsbt7_xyz"}}]}} "#;
+        let expected = "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7_xyz";
+        assert_eq!(
+            extract_google_action_url(escaped_body).as_deref(),
+            Some(expected)
+        );
+
+        let cls = classify_gemini_canonical_error_with_raw(
+            403,
+            "PERMISSION_DENIED",
+            "Verify your account to continue.",
+            Some(escaped_body),
+        );
+        assert_eq!(cls.reason.as_str(), "gemini_account_verification_required");
+        assert_eq!(cls.upstream_reason.as_deref(), Some("VALIDATION_REQUIRED"));
+        assert_eq!(cls.action_url.as_deref(), Some(expected));
+        assert!(cls.auth_dead);
     }
 }
