@@ -103,6 +103,12 @@ export function LogsPage() {
   const [isFilterOpen, setIsFilterOpen] = useState(
     () => activeFilterCount(filters) > 0
   )
+  const [filterOpened, setFilterOpened] = useState(isFilterOpen)
+  if (isFilterOpen && !filterOpened) setFilterOpened(true)
+  const handleFilterOpenChange = useCallback((next: boolean) => {
+    setIsFilterOpen(next)
+    if (next) setFilterOpened(true)
+  }, [])
   const [isAutoRefresh, setIsAutoRefresh] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
@@ -355,7 +361,7 @@ export function LogsPage() {
           />
         ) : null}
         {filterCount > 0 ? <UsageLogsStatsPanel filters={apiFilters} /> : null}
-        <Collapsible open={isFilterOpen} onOpenChange={setIsFilterOpen}>
+        <Collapsible open={isFilterOpen} onOpenChange={handleFilterOpenChange}>
           <div className='flex flex-wrap items-center justify-between gap-2 sm:gap-3'>
             <CollapsibleTrigger asChild>
               <button
@@ -442,15 +448,20 @@ export function LogsPage() {
               </div>
             </div>
           </div>
-          <CollapsibleContent>
-            <div className='mt-3 rounded-lg border border-border/60 bg-card p-3 sm:p-4'>
-              <UsageLogsFilters
-                isAdmin={isAdmin}
-                filters={filters}
-                onApply={applyFilters}
-                onReset={() => void navigate({ search: {} })}
-              />
-            </div>
+          <CollapsibleContent
+            forceMount={filterOpened || undefined}
+            className={cn(!isFilterOpen && 'hidden')}
+          >
+            {filterOpened ? (
+              <div className='mt-3 rounded-lg border border-border/60 bg-card p-3 sm:p-4'>
+                <UsageLogsFilters
+                  isAdmin={isAdmin}
+                  filters={filters}
+                  onApply={applyFilters}
+                  onReset={() => void navigate({ search: {} })}
+                />
+              </div>
+            ) : null}
           </CollapsibleContent>
         </Collapsible>
         <div className='overflow-hidden rounded-lg border border-border/60'>
