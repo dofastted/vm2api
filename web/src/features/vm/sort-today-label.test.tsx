@@ -6,6 +6,7 @@ import { useCreateExit } from './create-exit-field'
 import { VmDetailBody, VmDetailPage } from './detail-page'
 import { VmListEmptyState, VmListPage } from './list-page'
 import {
+  geminiCragSubscriptionQueryOptions,
   officialCcBootstrapQueryOptions,
   vmSeedQueryOptions,
   vmSeedUploadLogQueryOptions,
@@ -178,6 +179,25 @@ describe('VM today sort wording and query convergence', () => {
       'vm',
       'vm-01',
       'official-cc',
+    ])
+  })
+
+  it('keeps default geminiCragSubscriptionQueryOptions queryKey stable and distinguishes sync=true', () => {
+    expect(geminiCragSubscriptionQueryOptions().queryKey).toEqual([
+      'panel',
+      'gemini-environments',
+      'crag-subscription',
+    ])
+    expect(geminiCragSubscriptionQueryOptions(false).queryKey).toEqual([
+      'panel',
+      'gemini-environments',
+      'crag-subscription',
+    ])
+    expect(geminiCragSubscriptionQueryOptions(true).queryKey).toEqual([
+      'panel',
+      'gemini-environments',
+      'crag-subscription',
+      'sync',
     ])
   })
 
@@ -522,12 +542,12 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         seenQueryOpts.push(opts)
         const defaulted = client.defaultQueryOptions(opts as never)
         const observerRef = hookImpls.useRef<InstanceType<
-          typeof actualRQ.QueryObserver
+          typeof actualRQ.QueryObserver<unknown, Error>
         > | null>(null)
-        if (!observerRef.current) {
-          observerRef.current = new actualRQ.QueryObserver(client, defaulted)
-        }
-        const observer = observerRef.current
+        const observer = (observerRef.current ??= new actualRQ.QueryObserver<
+          unknown,
+          Error
+        >(client, defaulted))
         const subscribe = reactHooks.useCallback(
           (cb: () => void) =>
             opts.subscribed === false ? () => {} : observer.subscribe(cb),
@@ -544,13 +564,10 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         const observerRef = hookImpls.useRef<InstanceType<
           typeof actualRQ.MutationObserver
         > | null>(null)
-        if (!observerRef.current) {
-          observerRef.current = new actualRQ.MutationObserver(
-            client,
-            opts as never
-          )
-        }
-        const observer = observerRef.current
+        const observer = (observerRef.current ??= new actualRQ.MutationObserver(
+          client,
+          opts as never
+        ))
         observer.setOptions(opts as never)
         const subscribe = reactHooks.useCallback(
           (cb: () => void) => observer.subscribe(cb),

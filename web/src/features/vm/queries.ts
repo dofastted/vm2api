@@ -229,7 +229,12 @@ export type GeminiHostStatus = {
 
 export function geminiCragSubscriptionQueryOptions(sync = false) {
   return queryOptions({
-    queryKey: ['panel', 'gemini-environments', 'crag-subscription'] as const,
+    queryKey: [
+      'panel',
+      'gemini-environments',
+      'crag-subscription',
+      ...(sync ? (['sync'] as const) : ([] as const)),
+    ] as const,
     queryFn: ({ signal }) =>
       api<GeminiHostStatus>(
         `/api/panel/gemini/crag-subscription${sync ? '?sync=1' : ''}`,
