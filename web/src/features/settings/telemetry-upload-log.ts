@@ -23,13 +23,14 @@ const ERROR_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/
 function parseAuditRecord(raw: unknown) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const { at, ok, events, error } = raw as Record<string, unknown>
-  const m = typeof at === 'string' ? ISO_DATETIME_RE.exec(at) : null
-  if (!m || typeof ok !== 'boolean') return null
+  if (typeof at !== 'string' || typeof ok !== 'boolean') return null
+  const m = ISO_DATETIME_RE.exec(at)
+  if (!m) return null
   const [y, mo, da, h, mi, s] = m.slice(1).map(Number)
   const d = new Date(0)
   d.setUTCFullYear(y, mo - 1, da)
   d.setUTCHours(h, mi, s, 0)
-  if (d.toISOString().slice(0, 19) !== (at as string).slice(0, 19)) return null
+  if (d.toISOString().slice(0, 19) !== at.slice(0, 19)) return null
   if (
     typeof events !== 'number' ||
     !Number.isInteger(events) ||
@@ -42,7 +43,7 @@ function parseAuditRecord(raw: unknown) {
     (typeof error !== 'string' || !ERROR_CODE_RE.test(error))
   )
     return null
-  return { at: at as string, ok, events, error }
+  return { at, ok, events, error }
 }
 
 export function parseUploadLine(raw: string): UploadEntry | null {
