@@ -969,45 +969,101 @@ pub const BUNDLED_MACOS_RELEASES: [(&str, &str, &str, &str); 3] = [
     ("14.8.4", "23J319", "23.6.0", "Sonoma"),
 ];
 
-/// The `min_macos` of every model kin-computer bundles (`macos_machine_profiles.json`, all 23
-/// templates). A template or spec naming one of these models without its own `min_macos`
-/// inherits this floor there (`_base_mac_template`).
-pub const BUNDLED_MODEL_MIN_MACOS: [(&str, &str); 23] = [
-    ("Mac14,2", "12.4"),
-    ("Mac14,3", "13.2"),
-    ("Mac14,5", "13.2"),
-    ("Mac14,6", "13.2"),
-    ("Mac14,7", "12.4"),
-    ("Mac14,9", "13.2"),
-    ("Mac14,10", "13.2"),
-    ("Mac14,12", "13.2"),
-    ("Mac14,13", "13.4"),
-    ("Mac14,15", "13.4"),
-    ("Mac15,3", "14.1"),
-    ("Mac15,6", "14.1"),
-    ("Mac15,7", "14.1"),
-    ("Mac15,8", "14.1"),
-    ("Mac15,12", "14.3"),
-    ("Mac15,13", "14.3"),
-    ("Mac16,1", "15.1"),
-    ("Mac16,6", "15.1"),
-    ("Mac16,10", "15.1"),
-    ("Macmini8,1", "10.14"),
-    ("iMac20,1", "10.15.6"),
-    ("MacBookPro16,1", "10.15.1"),
-    ("MacPro7,1", "10.15.1"),
+/// Every model kin-computer bundles (`macos_machine_profiles.json`, all 23 templates, in its
+/// order): `model_identifier`, `arch`, `chip_brand`, `model_name`, `min_macos`. A template or
+/// spec without its own `min_macos` inherits the floor of the base template kin-computer picks
+/// from these (`_base_mac_template`, see [`effective_min_macos`]).
+pub const BUNDLED_MAC_PROFILES: [(&str, &str, &str, &str, &str); 23] = [
+    ("Mac14,2", "arm64", "Apple M2", "MacBook Air", "12.4"),
+    ("Mac14,3", "arm64", "Apple M2", "Mac mini", "13.2"),
+    ("Mac14,5", "arm64", "Apple M2 Max", "MacBook Pro", "13.2"),
+    ("Mac14,6", "arm64", "Apple M2 Max", "MacBook Pro", "13.2"),
+    ("Mac14,7", "arm64", "Apple M2", "MacBook Pro", "12.4"),
+    ("Mac14,9", "arm64", "Apple M2 Pro", "MacBook Pro", "13.2"),
+    ("Mac14,10", "arm64", "Apple M2 Pro", "MacBook Pro", "13.2"),
+    ("Mac14,12", "arm64", "Apple M2 Pro", "Mac mini", "13.2"),
+    ("Mac14,13", "arm64", "Apple M2 Max", "Mac Studio", "13.4"),
+    ("Mac14,15", "arm64", "Apple M2", "MacBook Air", "13.4"),
+    ("Mac15,3", "arm64", "Apple M3", "MacBook Pro", "14.1"),
+    ("Mac15,6", "arm64", "Apple M3 Pro", "MacBook Pro", "14.1"),
+    ("Mac15,7", "arm64", "Apple M3 Pro", "MacBook Pro", "14.1"),
+    ("Mac15,8", "arm64", "Apple M3 Max", "MacBook Pro", "14.1"),
+    ("Mac15,12", "arm64", "Apple M3", "MacBook Air", "14.3"),
+    ("Mac15,13", "arm64", "Apple M3", "MacBook Air", "14.3"),
+    ("Mac16,1", "arm64", "Apple M4", "MacBook Pro", "15.1"),
+    ("Mac16,6", "arm64", "Apple M4 Max", "MacBook Pro", "15.1"),
+    ("Mac16,10", "arm64", "Apple M4", "Mac mini", "15.1"),
+    (
+        "Macmini8,1",
+        "x64",
+        "Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz",
+        "Mac mini",
+        "10.14",
+    ),
+    (
+        "iMac20,1",
+        "x64",
+        "Intel(R) Core(TM) i5-10500 CPU @ 3.10GHz",
+        "iMac",
+        "10.15.6",
+    ),
+    (
+        "MacBookPro16,1",
+        "x64",
+        "Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz",
+        "MacBook Pro",
+        "10.15.1",
+    ),
+    (
+        "MacPro7,1",
+        "x64",
+        "Intel(R) Xeon(R) W-3223 CPU @ 3.50GHz",
+        "Mac Pro",
+        "10.15.1",
+    ),
 ];
 
-/// The floor kin-computer applies to a model: its own `min_macos` when given, else the bundled
-/// model's, else `10.14`.
-pub fn effective_min_macos<'a>(model_identifier: &str, explicit: Option<&'a str>) -> &'a str {
-    if let Some(m) = explicit {
+/// The floor kin-computer applies to a model (`_base_mac_template`): its own `min_macos` when
+/// given, else that of the bundled base template kin-computer picks: the same model, else the
+/// first model of the same arch with the same chip, else (arm64) the same first two chip words
+/// (`Apple M4 Ultra` → `Apple M4`), else the same chassis, else `Mac15,3` / `MacBookPro16,1`.
+pub fn effective_min_macos<'a>(
+    model_identifier: &str,
+    arch: &str,
+    chip_brand: Option<&str>,
+    model_name: Option<&str>,
+    explicit: Option<&'a str>,
+) -> &'a str {
+    if let Some(m) = explicit.filter(|m| !m.is_empty()) {
         return m;
     }
-    BUNDLED_MODEL_MIN_MACOS
+    if let Some(p) = BUNDLED_MAC_PROFILES
         .iter()
-        .find(|(m, _)| *m == model_identifier)
-        .map_or("10.14", |(_, v)| v)
+        .find(|p| p.0 == model_identifier)
+    {
+        return p.4;
+    }
+    // Python `" ".join(s.split()[:2])`.
+    let first_two = |s: &str| s.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    let same_arch = || BUNDLED_MAC_PROFILES.iter().filter(|p| p.1 == arch);
+    // Each rule scans the whole arch before the next one is tried.
+    let base = chip_brand
+        .and_then(|b| same_arch().find(|p| p.2 == b))
+        .or_else(|| {
+            chip_brand
+                .filter(|_| arch == "arm64")
+                .and_then(|b| same_arch().find(|p| first_two(p.2) == first_two(b)))
+        })
+        .or_else(|| model_name.and_then(|n| same_arch().find(|p| p.3 == n)))
+        .or_else(|| {
+            let default = if arch == "arm64" {
+                "Mac15,3"
+            } else {
+                "MacBookPro16,1"
+            };
+            same_arch().find(|p| p.0 == default)
+        });
+    base.map_or("10.14", |p| p.4)
 }
 
 /// `15.7.3` → `[15, 7, 3]` (kin-computer `_ver`).
@@ -1959,6 +2015,9 @@ fn check_spec_hardware(os: &str, hw: &Map<String, Value>) -> Result<(), SpecErro
         }
         let min = effective_min_macos(
             text("model_identifier"),
+            arch,
+            hw.get("chip_brand").and_then(Value::as_str),
+            hw.get("model_name").and_then(Value::as_str),
             hw.get("min_macos").and_then(Value::as_str),
         );
         if hw.contains_key("macos_version") {
@@ -3051,12 +3110,17 @@ impl ComputerSpecStore {
             own
         };
         for p in &profiles {
-            // A template without `min_macos` gets the bundled model's (round 4 P1-A).
-            let model = p
-                .get("model_identifier")
-                .and_then(Value::as_str)
-                .unwrap_or("?");
-            let min = effective_min_macos(model, p.get("min_macos").and_then(Value::as_str));
+            // A template without `min_macos` gets the floor of the bundled base template
+            // kin-computer picks for it (round 4 P1-A, round 5 P1).
+            let s = |k: &str| p.get(k).and_then(Value::as_str);
+            let model = s("model_identifier").unwrap_or("?");
+            let min = effective_min_macos(
+                model,
+                s("arch").unwrap_or(""),
+                s("chip_brand"),
+                s("model_name"),
+                s("min_macos"),
+            );
             if !pool_has_release_for(&pool, min) {
                 return Err(SpecError::new(
                     400,
@@ -5883,12 +5947,13 @@ mod tests {
     /// Round 4 P1-A: the implicit floor of every bundled model is kin-computer's own table.
     #[test]
     fn r4_effective_min_macos_follows_the_bundled_models() {
-        assert_eq!(BUNDLED_MODEL_MIN_MACOS.len(), 23);
-        assert_eq!(effective_min_macos("Mac16,1", None), "15.1");
-        assert_eq!(effective_min_macos("Mac15,12", None), "14.3");
-        assert_eq!(effective_min_macos("iMac20,1", None), "10.15.6");
-        assert_eq!(effective_min_macos("Mac16,1", Some("14.0")), "14.0");
-        assert_eq!(effective_min_macos("Mac99,9", None), "10.14");
+        let f = |m: &str, arch: &str, explicit: Option<&'static str>| {
+            effective_min_macos(m, arch, None, None, explicit)
+        };
+        assert_eq!(f("Mac16,1", "arm64", None), "15.1");
+        assert_eq!(f("Mac15,12", "arm64", None), "14.3");
+        assert_eq!(f("iMac20,1", "x64", None), "10.15.6");
+        assert_eq!(f("Mac16,1", "arm64", Some("14.0")), "14.0");
     }
 
     /// Round 4 P1-A ①: a `Mac16,1` template without `min_macos` and a pool of only 14.8.4 is
@@ -6129,5 +6194,266 @@ mod tests {
             assert!(db["macos"].get(k).is_some(), "{k}");
         }
         let _ = fs::remove_dir_all(root);
+    }
+
+    // ------------------------------------------------------------------ Codex round 5
+
+    /// The arm64 sample template as a model kin-computer does not bundle, without its own
+    /// `min_macos`: kin-computer picks a bundled base template by chip / chassis and inherits
+    /// its floor (`_base_mac_template`).
+    fn unknown_arm_template(model: &str, chip: &str) -> Value {
+        let (mut mac, _) = first_mac();
+        mac["model_identifier"] = json!(model);
+        mac["chip_brand"] = json!(chip);
+        mac.as_object_mut().unwrap().remove("min_macos");
+        mac
+    }
+
+    fn unknown_arm_spec(model: &str, chip: &str, release: Option<(&str, &str)>) -> Value {
+        let mut s = mac_spec("unknown");
+        s["hardware"]["model_identifier"] = json!(model);
+        s["hardware"]["chip_brand"] = json!(chip);
+        let hw = s["hardware"].as_object_mut().unwrap();
+        hw.remove("macos_version");
+        hw.remove("macos_build");
+        if let Some((v, b)) = release {
+            hw.insert("macos_version".into(), json!(v));
+            hw.insert("macos_build".into(), json!(b));
+        }
+        s
+    }
+
+    /// Round 5 P1 ①: `Mac99,9` with an `Apple M4` and no `min_macos` gets `Mac16,1`'s 15.1
+    /// there: a pool of only 14.8.4 is refused by the preview and the import, and so is a
+    /// spec pinned to 14.8.4; 15.7.3 passes both ways.
+    #[test]
+    fn r5_unknown_model_inherits_the_floor_of_its_chip() {
+        let root = scratch("r5-unknown-m4");
+        let store = ComputerSpecStore::new(&root);
+        let old = json!({
+            "macos_versions": [bundled_version("14.8.4")],
+            "profiles": [unknown_arm_template("Mac99,9", "Apple M4")],
+        });
+        assert_refused_everywhere(&store, &root, &import_body(&old, None));
+        assert_refused_everywhere(&store, &root, &import_body(&old, Some("replace")));
+        let s = unknown_arm_spec("Mac99,9", "Apple M4", Some(("14.8.4", "23J319")));
+        let e = sanitize_spec_input(&s).unwrap_err();
+        assert_eq!(
+            (e.status, e.path.as_deref()),
+            (400, Some("hardware.macos_version")),
+            "{e:?}"
+        );
+        assert!(e.message.contains("15.1"), "{e:?}");
+        assert!(store.create_spec(None, &s, NOW).is_err());
+
+        let new = json!({
+            "macos_versions": [bundled_version("15.7.3")],
+            "profiles": [unknown_arm_template("Mac99,9", "Apple M4")],
+        });
+        assert_accepted_everywhere(&store, &import_body(&new, None));
+        let s = unknown_arm_spec("Mac99,9", "Apple M4", Some(("15.7.3", "24G419")));
+        assert!(sanitize_spec_input(&s).is_ok());
+        assert!(store.create_spec(None, &s, NOW).is_ok());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Round 5 P1 ②: an `Apple M4 Ultra` matches no bundled chip exactly; its first two words
+    /// (`Apple M4`) do, so the floor is still 15.1 (14.8.4 refused, 15.7.3 accepted).
+    #[test]
+    fn r5_unknown_chip_matches_the_first_two_words() {
+        let root = scratch("r5-unknown-m4-ultra");
+        let store = ComputerSpecStore::new(&root);
+        let old = json!({
+            "macos_versions": [bundled_version("14.8.4")],
+            "profiles": [unknown_arm_template("Mac99,8", "Apple M4 Ultra")],
+        });
+        assert_refused_everywhere(&store, &root, &import_body(&old, None));
+        let s = unknown_arm_spec("Mac99,8", "Apple M4 Ultra", Some(("14.8.4", "23J319")));
+        assert!(sanitize_spec_input(&s).is_err());
+        let s = unknown_arm_spec("Mac99,8", "Apple M4 Ultra", Some(("15.7.3", "24G419")));
+        assert!(sanitize_spec_input(&s).is_ok());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Round 5 P1 ③: an unknown arm64 chip on a chassis no bundled arm64 model has (`iMac`)
+    /// falls back to `Mac15,3` (14.1): a pool of only 14.8.4 is fine, a spec pinned to 14.0
+    /// is not.
+    #[test]
+    fn r5_unknown_chip_and_chassis_fall_back_to_the_default_base() {
+        let mut t = unknown_arm_template("Mac99,7", "Apple M9");
+        t["model_name"] = json!("iMac");
+        let root = scratch("r5-unknown-default");
+        let store = ComputerSpecStore::new(&root);
+        let ok = json!({
+            "macos_versions": [bundled_version("14.8.4")],
+            "profiles": [t],
+        });
+        assert_accepted_everywhere(&store, &import_body(&ok, None));
+        let mut s = unknown_arm_spec("Mac99,7", "Apple M9", Some(("14.0", "23A344")));
+        s["hardware"]["model_name"] = json!("iMac");
+        let e = sanitize_spec_input(&s).unwrap_err();
+        assert_eq!(e.path.as_deref(), Some("hardware.macos_version"), "{e:?}");
+        assert!(e.message.contains("14.1"), "{e:?}");
+        assert!(store.create_spec(None, &s, NOW).is_err());
+        let s = unknown_arm_spec("Mac99,7", "Apple M9", Some(("14.8.4", "23J319")));
+        assert!(sanitize_spec_input(&s).is_ok());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Round 5 P1: the effective floor of a model follows kin-computer `_base_mac_template`
+    /// step by step: explicit, bundled model, same chip, same first two chip words (arm64),
+    /// same chassis, else `Mac15,3` / `MacBookPro16,1`.
+    #[test]
+    fn r5_effective_min_macos_follows_base_mac_template() {
+        assert_eq!(BUNDLED_MAC_PROFILES.len(), 23);
+        let f = effective_min_macos;
+        // Explicit wins; a bundled model keeps its own floor whatever else is given.
+        assert_eq!(
+            f("Mac99,9", "arm64", Some("Apple M4"), None, Some("14.0")),
+            "14.0"
+        );
+        assert_eq!(f("Mac16,1", "arm64", Some("Apple M2"), None, None), "15.1");
+        assert_eq!(f("iMac20,1", "x64", None, None, None), "10.15.6");
+        // Same chip.
+        assert_eq!(f("Mac99,9", "arm64", Some("Apple M4"), None, None), "15.1");
+        assert_eq!(
+            f("Mac99,9", "arm64", Some("Apple M3 Max"), None, None),
+            "14.1"
+        );
+        // Each rule scans the whole arch first: the chip beats an earlier same-chassis model.
+        assert_eq!(
+            f(
+                "Mac99,9",
+                "arm64",
+                Some("Apple M4"),
+                Some("MacBook Air"),
+                None
+            ),
+            "15.1"
+        );
+        assert_eq!(
+            f(
+                "Macmini99,1",
+                "x64",
+                Some("Intel(R) Core(TM) i5-10500 CPU @ 3.10GHz"),
+                None,
+                None
+            ),
+            "10.15.6"
+        );
+        // First two words (arm64 only).
+        assert_eq!(
+            f("Mac99,8", "arm64", Some("Apple M4 Ultra"), None, None),
+            "15.1"
+        );
+        assert_eq!(
+            f("Mac99,8", "arm64", Some("Apple  M2   Ultra"), None, None),
+            "12.4"
+        );
+        assert_eq!(
+            f(
+                "MacPro99,1",
+                "x64",
+                Some("Intel(R) Xeon(R) W-9999"),
+                None,
+                None
+            ),
+            "10.15.1"
+        );
+        // Same chassis.
+        assert_eq!(
+            f(
+                "Mac99,7",
+                "arm64",
+                Some("Apple M9"),
+                Some("Mac Studio"),
+                None
+            ),
+            "13.4"
+        );
+        assert_eq!(
+            f("Mac99,7", "arm64", Some("Apple M9"), Some("Mac mini"), None),
+            "13.2"
+        );
+        assert_eq!(
+            f(
+                "iMac99,1",
+                "x64",
+                Some("Intel(R) Core(TM) i9-9999 CPU"),
+                Some("iMac"),
+                None
+            ),
+            "10.15.6"
+        );
+        assert_eq!(
+            f(
+                "Macmini99,1",
+                "x64",
+                Some("Intel(R) Core(TM) i9-9999 CPU"),
+                Some("Mac mini"),
+                None
+            ),
+            "10.14"
+        );
+        // Neither: the default base template of the arch.
+        assert_eq!(f("Mac99,7", "arm64", Some("Apple M9"), None, None), "14.1");
+        assert_eq!(
+            f("Mac99,7", "arm64", Some("Apple M9"), Some("Laptop"), None),
+            "14.1"
+        );
+        assert_eq!(
+            f(
+                "MacBookPro99,1",
+                "x64",
+                Some("Intel(R) Core(TM) i9-9999 CPU"),
+                None,
+                None
+            ),
+            "10.15.1"
+        );
+        // An empty explicit floor is no floor.
+        assert_eq!(
+            f("Mac99,9", "arm64", Some("Apple M4"), None, Some("")),
+            "15.1"
+        );
+    }
+
+    /// Round 5 P1 ④: a refused `dimm_parts` vendor key (virtualisation marker, placeholder,
+    /// control character) is never echoed, by the preview or the import.
+    #[test]
+    fn r5_refused_dimm_part_keys_are_never_echoed() {
+        let with_key = |k: &str| {
+            let mut p = x64_profile();
+            p["dimm_parts"] = json!({ k: "DDR4 2666 SO-DIMM" });
+            json!({ "profiles": [p] })
+        };
+        for (k, shown) in [
+            ("Virtual Corp", "Virtual Corp"),
+            ("vbox-ram", "vbox-ram"),
+            ("Unknown", ".Unknown"),
+            ("N/A", "N/A"),
+            ("Sam\u{1}sung", "Sam"),
+            ("Kingston\nQEMU", "Kingston"),
+        ] {
+            let content = with_key(k);
+            let m = refused(content.clone());
+            assert!(!m.contains(shown), "{k:?}: {m}");
+            let root = scratch("r5-dimm-key");
+            let store = ComputerSpecStore::new(&root);
+            let body = import_body(&content, None);
+            let r = store.preview_database(&body).unwrap();
+            assert!(!r.valid(), "{k:?}");
+            assert!(!r.to_json().to_string().contains(shown), "{k:?}");
+            let e = store.import_database(None, &body, NOW).unwrap_err();
+            assert_eq!(e.status, 400, "{k:?}");
+            assert!(
+                !format!("{} {:?}", e.message, e.path).contains(shown),
+                "{k:?}"
+            );
+            assert!(!root.join("database.json").exists());
+            let _ = fs::remove_dir_all(root);
+        }
+        assert_eq!(key_label("Sam\u{1}sung"), "<key>");
+        assert_eq!(key_label("N/A"), "<key>");
     }
 }
