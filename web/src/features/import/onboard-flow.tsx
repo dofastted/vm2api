@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
-import { Check } from 'lucide-react'
+import { Check, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { credTypeOf } from '@/lib/cred-type'
@@ -333,7 +333,8 @@ function SlotReceipt({ vm, onChange }: { vm: Vm; onChange?: () => void }) {
           className='ms-auto px-2 text-xs'
           onClick={onChange}
         >
-          换一台
+          <RefreshCw className='size-3.5' aria-hidden='true' />
+          更换槽位
         </Button>
       ) : null}
     </div>

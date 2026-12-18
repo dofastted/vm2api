@@ -5,7 +5,6 @@ import type {
   CustomSpecOs,
   StrippedReport,
 } from '@/types/panel-computer-specs'
-import { Pencil, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -36,6 +35,7 @@ import {
   type SpecDraft,
 } from './custom-spec-model'
 import { customSpecsQueryOptions } from './queries'
+import { PencilIcon, PlusIcon, Trash2Icon } from './spec-icons'
 
 const NONE = '__none__'
 
@@ -86,6 +86,7 @@ function FieldError({ id, text }: { id?: string; text?: string }) {
 function errorFieldId(key: string) {
   if (key === 'name') return 'custom-spec-name'
   if (key === 'mac_oui') return 'custom-spec-oui'
+  if (key === 'preset.locale') return 'custom-spec-locale'
   if (key === 'preset.timezone') return 'custom-spec-tz'
   if (key.startsWith('hardware.'))
     return `custom-spec-hw-${key.slice('hardware.'.length)}`
@@ -303,7 +304,16 @@ function SpecEditor({
                 value={d.locale || NONE}
                 onValueChange={(v) => set({ locale: v === NONE ? '' : v })}
               >
-                <SelectTrigger id='custom-spec-locale' aria-label='语言'>
+                <SelectTrigger
+                  id='custom-spec-locale'
+                  aria-label='语言'
+                  aria-invalid={!!show('preset.locale')}
+                  aria-describedby={
+                    show('preset.locale')
+                      ? 'custom-spec-locale-error'
+                      : undefined
+                  }
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -315,6 +325,10 @@ function SpecEditor({
                   ))}
                 </SelectContent>
               </Select>
+              <FieldError
+                id='custom-spec-locale-error'
+                text={show('preset.locale')}
+              />
             </div>
             <div className='space-y-1'>
               <Label htmlFor='custom-spec-tz'>时区</Label>
@@ -460,7 +474,7 @@ export function CustomSpecManager() {
                     setEditing({ id: s.id, draft: draftFromSpec(s) })
                   }
                 >
-                  <Pencil className='size-3.5' aria-hidden='true' />
+                  <PencilIcon className='size-3.5' />
                   编辑
                 </Button>
                 <Button
@@ -469,7 +483,7 @@ export function CustomSpecManager() {
                   variant='destructive-outline'
                   onClick={() => setPendingDelete(s)}
                 >
-                  <Trash2 className='size-3.5' aria-hidden='true' />
+                  <Trash2Icon className='size-3.5' />
                   删除规格
                 </Button>
               </span>
@@ -496,7 +510,7 @@ export function CustomSpecManager() {
           variant='outline'
           onClick={() => setEditing({ id: null, draft: emptySpecDraft() })}
         >
-          <Plus className='size-3.5' aria-hidden='true' />
+          <PlusIcon className='size-3.5' />
           新建自定义规格
         </Button>
       )}

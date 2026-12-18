@@ -10,6 +10,7 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import {
+  ComputerDatabaseManager,
   ReportView,
   rejectionText,
   validateDatabaseImport,
@@ -28,6 +29,7 @@ import {
   specPreviewRows,
   type SpecDraft,
 } from './custom-spec-model'
+import DatabaseClearMenu from './database-clear-menu'
 import { SpecsPage } from './index'
 import { customSpecsQueryOptions, sharedDatabaseQueryOptions } from './queries'
 
@@ -524,5 +526,41 @@ describe('Codex round 1 P2-9: the picked spec must still exist', () => {
         computerOs: 'macos',
       })
     ).toBeNull()
+  })
+
+  it('caps inline clear actions at 2 when both macOS and PC templates exist and checks unsupported locale', () => {
+    const qc = new QueryClient()
+    qc.setQueryData(sharedDatabaseQueryOptions().queryKey, {
+      ...DB,
+      kinds: ['macos', 'pc'],
+      distribution: { macos: 2, pc: 1 },
+    } satisfies SharedDatabase)
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <ComputerDatabaseManager />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('查看条目')
+    expect(html).toContain('清空 macOS')
+    expect(html).toContain('更多')
+    expect(html).not.toContain('全部清空')
+
+    const menuHtml = renderToStaticMarkup(
+      <DatabaseClearMenu
+        secondaryKind='pc'
+        kindLabel='PC'
+        defaultOpen={false}
+        onClear={() => {}}
+      />
+    )
+    expect(menuHtml).toContain('更多清空操作')
+
+    expect(
+      specDraftErrors({
+        ...emptySpecDraft('macos'),
+        name: 'MacTest',
+        locale: 'invalid_LOCALE',
+      })
+    ).toHaveProperty('preset.locale')
   })
 })

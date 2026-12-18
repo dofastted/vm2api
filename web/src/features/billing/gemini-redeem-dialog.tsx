@@ -21,6 +21,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
 
 type SubscriptionRedeemResult = {
@@ -84,8 +85,10 @@ export function GeminiRedeemDialog({
   const [pending, setPending] = useState(false)
   const [rebuilding, setRebuilding] = useState(false)
   const [confirmRebuild, setConfirmRebuild] = useState(false)
+  const [rebuildError, setRebuildError] = useState<string | null>(null)
   const [rebuildNotice, setRebuildNotice] = useState<string>()
   const redeeming = useRef(false)
+  const rebuildingRef = useRef(false)
   const done = useRef<HTMLButtonElement>(null)
   const codeId = useId()
 
@@ -94,8 +97,10 @@ export function GeminiRedeemDialog({
   }, [successMessage])
 
   async function rebuildIdentity() {
-    if (rebuilding || pending) return
+    if (rebuildingRef.current || redeeming.current || pending) return
+    rebuildingRef.current = true
     setRebuilding(true)
+    setRebuildError(null)
     setRebuildNotice(undefined)
     try {
       await api('/api/panel/gemini/crag-subscription/rebuild-identity', {
@@ -103,20 +108,20 @@ export function GeminiRedeemDialog({
         body: '{}',
       })
       setConfirmRebuild(false)
+      setRebuildError(null)
       setError(null)
       setRebuildNotice(
         '已为本机重建 CRAGGemini 设备标识，请点击下方按钮重新提交兑换码。'
       )
       onRedeemed()
     } catch (failure) {
-      setError({
-        message:
-          isApiError(failure) && isDisplayableRedeemError(failure.code)
-            ? failure.message
-            : '重建设备标识失败，请稍后重试。',
-        code: isApiError(failure) ? failure.code : undefined,
-      })
+      setRebuildError(
+        isApiError(failure) && isDisplayableRedeemError(failure.code)
+          ? failure.message
+          : '重建设备标识失败，请稍后重试。'
+      )
     } finally {
+      rebuildingRef.current = false
       setRebuilding(false)
     }
   }
@@ -124,7 +129,14 @@ export function GeminiRedeemDialog({
   async function redeem(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const trimmed = code.trim()
-    if (redeeming.current || !trimmed || successMessage) return
+    if (
+      redeeming.current ||
+      rebuildingRef.current ||
+      confirmRebuild ||
+      !trimmed ||
+      successMessage
+    )
+      return
     redeeming.current = true
     setPending(true)
     setError(null)
@@ -193,11 +205,12 @@ export function GeminiRedeemDialog({
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (redeeming.current || rebuilding) return
+        if (redeeming.current || rebuildingRef.current) return
         if (!next) {
           setCode('')
           setError(null)
           setConfirmRebuild(false)
+          setRebuildError(null)
           setRebuildNotice(undefined)
           setSuccessMessage(undefined)
         }
@@ -213,7 +226,7 @@ export function GeminiRedeemDialog({
         </DialogTrigger>
       ) : null}
       <DialogContent
-        showCloseButton={!pending}
+        showCloseButton={!pending && !rebuilding}
         onCloseAutoFocus={(event) => {
           if (!triggerVisible && returnFocusTo?.current) {
             event.preventDefault()
@@ -261,10 +274,14 @@ export function GeminiRedeemDialog({
                 spellCheck={false}
                 maxLength={128}
                 value={code}
-                readOnly={pending}
+                disabled={rebuilding}
+                readOnly={pending || rebuilding}
                 onChange={(event) => {
                   setCode(event.target.value)
-                  if (confirmRebuild) setConfirmRebuild(false)
+                  if (confirmRebuild) {
+                    setConfirmRebuild(false)
+                    setRebuildError(null)
+                  }
                 }}
                 aria-invalid={Boolean(error)}
                 aria-describedby={error ? `${codeId}-error` : undefined}
@@ -287,39 +304,18 @@ export function GeminiRedeemDialog({
                   </p>
                   {error.code === 'auth_forbidden' &&
                   error.recovery === 'host_id_collision' ? (
-                    confirmRebuild ? (
-                      <div className='flex flex-wrap items-center gap-2'>
-                        <Button
-                          type='button'
-                          size='sm'
-                          variant='destructive'
-                          loading={rebuilding}
-                          disabled={pending || rebuilding}
-                          onClick={() => void rebuildIdentity()}
-                        >
-                          确认重建设备标识
-                        </Button>
-                        <Button
-                          type='button'
-                          size='sm'
-                          variant='outline'
-                          disabled={pending || rebuilding}
-                          onClick={() => setConfirmRebuild(false)}
-                        >
-                          取消
-                        </Button>
-                      </div>
-                    ) : (
-                      <Button
-                        type='button'
-                        size='sm'
-                        variant='destructive-outline'
-                        disabled={pending || rebuilding}
-                        onClick={() => setConfirmRebuild(true)}
-                      >
-                        重建设备标识
-                      </Button>
-                    )
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='destructive-outline'
+                      disabled={pending || rebuilding}
+                      onClick={() => {
+                        setRebuildError(null)
+                        setConfirmRebuild(true)
+                      }}
+                    >
+                      重建设备标识
+                    </Button>
                   ) : null}
                   {isGeminiHostIssue(error.code) ? (
                     <GeminiMaintenanceLink />
@@ -329,14 +325,18 @@ export function GeminiRedeemDialog({
             </div>
             <DialogFooter>
               <DialogClose asChild>
-                <Button type='button' variant='outline' disabled={pending}>
+                <Button
+                  type='button'
+                  variant='outline'
+                  disabled={pending || rebuilding}
+                >
                   取消
                 </Button>
               </DialogClose>
               <Button
                 type='submit'
                 loading={pending}
-                disabled={pending || !code.trim()}
+                disabled={pending || rebuilding || !code.trim()}
               >
                 {pending
                   ? '正在验签并兑换…'
@@ -348,6 +348,28 @@ export function GeminiRedeemDialog({
           </form>
         )}
       </DialogContent>
+      <ConfirmDialog
+        open={confirmRebuild}
+        onOpenChange={(next) => {
+          if (!rebuildingRef.current) {
+            setConfirmRebuild(next)
+            if (!next) setRebuildError(null)
+          }
+        }}
+        title='重建 CRAGGemini 设备标识？'
+        desc='重建后将重新生成本机 CRAGGemini 设备标识并刷新授权凭证；如原标识与其他宿主机冲突，完成后需重新提交原兑换码或按订单号取回订阅。'
+        confirmText='确认重建设备标识'
+        cancelBtnText='取消'
+        destructive
+        isLoading={rebuilding}
+        handleConfirm={() => void rebuildIdentity()}
+      >
+        {rebuildError ? (
+          <p role='alert' className='text-sm text-destructive'>
+            {rebuildError}
+          </p>
+        ) : null}
+      </ConfirmDialog>
     </Dialog>
   )
 }

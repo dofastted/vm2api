@@ -42,6 +42,8 @@ const state = vi.hoisted(() => ({
   hostForm: undefined as FormHTMLAttributes<HTMLFormElement> | undefined,
   hostInput: undefined as InputHTMLAttributes<HTMLInputElement> | undefined,
   confirmCancel: undefined as (() => void) | undefined,
+  cancelConfirm: undefined as ConfirmProps | undefined,
+  rebuildConfirm: undefined as ConfirmProps | undefined,
   recoverConfirm: undefined as ConfirmProps | undefined,
   purchaseConfirm: undefined as ConfirmProps | undefined,
   queries: [] as Array<{
@@ -83,25 +85,40 @@ vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
   return { ...actual, jsxDEV: captureHostControls(actual.jsxDEV) }
 })
 
-vi.mock('react', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('react')>()),
-  useState: (initial: unknown) => {
-    const index = state.cursor++
-    if (index >= state.values.length) state.values[index] = initial
-    return [
-      state.values[index],
-      (next: unknown) => {
-        state.values[index] =
-          typeof next === 'function' ? next(state.values[index]) : next
-      },
-    ]
-  },
-  useRef: (initial: unknown) => {
-    const index = state.refCursor++
-    state.refs[index] ??= { current: initial }
-    return state.refs[index]
-  },
-  useEffect: vi.fn(),
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    Suspense: ({ children }: { children: ReactNode }) => <>{children}</>,
+    lazy: (loader: () => Promise<{ default: unknown }>) => {
+      let Loaded: ((props: Record<string, unknown>) => ReactNode) | undefined
+      void loader().then((mod) => {
+        Loaded = mod.default as typeof Loaded
+      })
+      return (props: Record<string, unknown>) =>
+        Loaded ? <Loaded {...props} /> : null
+    },
+    useState: (initial: unknown) => {
+      const index = state.cursor++
+      if (index >= state.values.length) state.values[index] = initial
+      return [
+        state.values[index],
+        (next: unknown) => {
+          state.values[index] =
+            typeof next === 'function' ? next(state.values[index]) : next
+        },
+      ]
+    },
+    useRef: (initial: unknown) => {
+      const index = state.refCursor++
+      state.refs[index] ??= { current: initial }
+      return state.refs[index]
+    },
+    useEffect: vi.fn(),
+  }
+})
+vi.mock('./gemini-redeem-dialog', () => ({
+  GeminiRedeemDialog: () => <button type='button'>兑换 CRAGGemini</button>,
 }))
 vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tanstack/react-query')>()),
@@ -176,8 +193,15 @@ vi.mock('@/components/confirm-dialog', () => ({
     if (props.title === '启用本机槽位回收？') state.upgradeConfirm = props
     if (props.title === '使用当前发行包恢复原兑换？')
       state.recoveryConfirm = props
-    if (props.open && props.confirmText === '取消订单')
-      state.confirmCancel = props.handleConfirm
+    if (props.title === '取消这笔订单？') {
+      state.cancelConfirm = props
+      if (props.open) state.confirmCancel = props.handleConfirm
+    }
+    if (
+      props.title === '重建本机设备标识？' ||
+      props.title === '重建 CRAGGemini 设备标识？'
+    )
+      state.rebuildConfirm = props
     if (props.title === '用订单号找回订单') state.recoverConfirm = props
     if (props.title === '确认购买订阅') state.purchaseConfirm = props
     return null
@@ -224,8 +248,16 @@ vi.mock('@/components/ui/tabs', () => {
         </button>
       )
     },
-    TabsContent: ({ children }: { children: ReactNode }) => (
-      <div role='tabpanel'>{children}</div>
+    TabsContent: ({
+      value,
+      children,
+    }: {
+      value?: string
+      children: ReactNode
+    }) => (
+      <div role='tabpanel' data-value={value}>
+        {children}
+      </div>
     ),
   }
 })
@@ -283,6 +315,8 @@ function render(device = false) {
   state.upgradeConfirm = undefined
   state.recoveryConfirm = undefined
   state.confirmCancel = undefined
+  state.cancelConfirm = undefined
+  state.rebuildConfirm = undefined
   state.recoverConfirm = undefined
   state.purchaseConfirm = undefined
   return renderToStaticMarkup(
@@ -354,7 +388,8 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-beforeEach(() => {
+beforeEach(async () => {
+  await vi.dynamicImportSettled()
   vi.mocked(useEffect).mockClear()
   state.role = 'admin'
   state.user = 'alice'
@@ -1388,7 +1423,9 @@ describe('CRAG buyer presentation and activation wire', () => {
     ]
     render()
     expect(
-      state.buttons.filter((button) => button.children === '取消订单')
+      state.buttons.filter(
+        (button) => textOf(button.children).trim() === '取消订单'
+      )
     ).toHaveLength(1)
     click('取消订单')
     expect(api).not.toHaveBeenCalled()
@@ -1982,6 +2019,8 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
       expect(geminiHtml).toContain('按订单号取回订阅')
       expect(geminiHtml).toContain('CRAGGemini 原子订单与宿主机身份')
       expect(geminiHtml).not.toContain('免登录购买到本机')
+      expect(geminiHtml).toContain('data-value="crag-v2"')
+      expect(geminiHtml).toContain('data-value="craggemini"')
       expect(state.queries[0]?.enabled).toBe(false)
 
       const catalogEffect = vi.mocked(useEffect).mock.calls[1]?.[0]
@@ -1995,6 +2034,49 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
     } finally {
       click('Claude CRAG')
     }
+  })
+
+  it('keeps the cancel dialog open with inline error when cancel returns HTTP 400', async () => {
+    state.values[3] = [{ ...order, status: 'reserved', cancelable: true }]
+    render()
+    click('取消订单')
+    render()
+    expect(state.cancelConfirm?.open).toBe(true)
+
+    vi.mocked(api).mockRejectedValueOnce(
+      new ApiError('already paid', 400, { code: 'shop_order_paid' })
+    )
+    state.cancelConfirm?.handleConfirm?.()
+    await settle()
+
+    render()
+    expect(state.cancelConfirm?.open).toBe(true)
+    expect(renderToStaticMarkup(state.cancelConfirm?.children)).toContain(
+      '此订单已完成支付，不能取消'
+    )
+  })
+
+  it('keeps the host rebuild dialog open with error when rebuild-identity fails', async () => {
+    state.hostStatus = {
+      state: 'unredeemed',
+      ready: false,
+      credential_recovery: 'host_id_collision',
+    } as CragHostStatus
+    render()
+    click('重建设备标识')
+    render()
+    expect(state.rebuildConfirm?.open).toBe(true)
+    expect(state.rebuildConfirm?.destructive).toBe(true)
+
+    vi.mocked(api).mockRejectedValueOnce(new Error('network boom'))
+    state.rebuildConfirm?.handleConfirm?.()
+    await settle()
+
+    render()
+    expect(state.rebuildConfirm?.open).toBe(true)
+    expect(renderToStaticMarkup(state.rebuildConfirm?.children)).toContain(
+      '兑换尚未确认，请刷新或继续同步'
+    )
   })
 
   it('标签页切到后台后跳过定时目录轮询', async () => {

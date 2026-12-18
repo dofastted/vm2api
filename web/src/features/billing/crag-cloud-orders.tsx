@@ -16,7 +16,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import {
   cragHostMigrateErrors,
   cragSubscriptionErrors,
@@ -224,7 +224,7 @@ export function CragCloudOrdersPanel({
           )
         }
         await qc.invalidateQueries({
-          queryKey: geminiInventoryOptions().queryKey,
+          queryKey: GEMINI_INVENTORY_KEY,
         })
       } else {
         if (result.status) {
@@ -314,7 +314,7 @@ export function CragCloudOrdersPanel({
           <Button
             type='button'
             size='sm'
-            variant='outline'
+            variant='destructive-outline'
             className='h-8 text-xs'
             disabled={busy || migrating}
             onClick={() => {
@@ -586,6 +586,7 @@ export function CragCloudOrdersPanel({
             setMigrateError('')
           }
         }}
+        destructive
         isLoading={migrating}
         disabled={!canMigrate}
         title='迁移宿主机 ID'

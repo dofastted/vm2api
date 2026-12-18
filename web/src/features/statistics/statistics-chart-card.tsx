@@ -43,6 +43,8 @@ const DIMENSION_LABELS: Record<StatsDimension, string> = {
 
 const CHART_HEIGHT_WITH_LEGEND = 240
 const CHART_HEIGHT_NO_LEGEND = 280
+const COARSE_TAP =
+  'relative pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
 
 function formatMetric(metric: StatsMetric, value: number): string {
   if (metric === 'cost') return formatCurrency(value)
@@ -295,7 +297,8 @@ export function StatisticsChartCard({
               onMouseEnter={() => prefetchStats(option.id, activeDimension)}
               onFocus={() => prefetchStats(option.id, activeDimension)}
               className={cn(
-                'relative min-h-6 cursor-pointer px-3 py-1.5 text-xs font-medium transition-colors pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
+                COARSE_TAP,
+                'min-h-6 cursor-pointer px-3 py-1.5 text-xs font-medium transition-colors',
                 'border-l border-border/50 first:border-l-0 dark:border-white/[0.06]',
                 'hover:bg-muted/50 dark:hover:bg-white/[0.03]',
                 'data-[active=true]:bg-primary/10 data-[active=true]:text-primary'
@@ -569,7 +572,11 @@ export function StatisticsChartCard({
 
       {enableFilter ? (
         <div className='space-y-1.5 px-4 pb-2'>
-          <div className='flex flex-wrap items-center justify-end gap-x-2 gap-y-0.5'>
+          <div
+            role='group'
+            aria-label='图例批量操作'
+            className='flex flex-wrap items-center justify-end gap-x-2 gap-y-0.5'
+          >
             <LegendAction
               disabled={allVisible}
               onClick={() => setHidden(new Set())}
@@ -581,7 +588,11 @@ export function StatisticsChartCard({
             </LegendAction>
           </div>
           <div className='max-h-[72px] overflow-y-auto'>
-            <div className='flex flex-wrap justify-center gap-1.5'>
+            <div
+              role='group'
+              aria-label='图例系列筛选'
+              className='flex flex-wrap justify-center gap-1.5'
+            >
               {series.map((s, index) => {
                 if (!hasUsage(s)) return null
                 const selected = !hidden.has(s.id)
@@ -592,6 +603,7 @@ export function StatisticsChartCard({
                     aria-pressed={selected}
                     onClick={() => toggleSeries(s.id)}
                     className={cn(
+                      COARSE_TAP,
                       'flex cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-all',
                       selected
                         ? 'bg-muted/50 ring-1 ring-border'
@@ -642,7 +654,10 @@ function ToggleChip({
       onClick={onClick}
       onMouseEnter={onMouseEnter}
       onFocus={onFocus}
-      className='relative min-h-6 cursor-pointer rounded px-2 py-0.5 text-[10px] text-muted-foreground transition-colors hover:text-foreground data-[active=true]:bg-background data-[active=true]:text-foreground data-[active=true]:shadow-sm pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+      className={cn(
+        COARSE_TAP,
+        'min-h-6 cursor-pointer rounded px-2 py-0.5 text-[10px] text-muted-foreground transition-colors hover:text-foreground data-[active=true]:bg-background data-[active=true]:text-foreground data-[active=true]:shadow-sm'
+      )}
     >
       {children}
     </button>
@@ -664,7 +679,8 @@ function LegendAction({
       disabled={disabled}
       onClick={onClick}
       className={cn(
-        'relative min-h-6 cursor-pointer rounded px-2 py-0.5 text-[10px] whitespace-nowrap transition-colors pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
+        COARSE_TAP,
+        'min-h-6 cursor-pointer rounded px-2 py-0.5 text-[10px] whitespace-nowrap transition-colors',
         disabled
           ? 'cursor-not-allowed text-muted-foreground/50'
           : 'text-primary hover:bg-primary/10 hover:text-primary/80'

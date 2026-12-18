@@ -75,7 +75,7 @@ export type MetricComparison = {
   isPercentage?: boolean
 }
 
-const ANIMATION_MS = 400
+const ANIMATION_MS = 200
 
 /** 数值变化时按 ease-out-cubic 在 400ms 内滚动到新值（hub BentoMetricCard）。 */
 function useAnimatedNumber(value: number) {

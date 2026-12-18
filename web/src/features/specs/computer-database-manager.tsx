@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { Suspense, lazy, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   ComputerDatabaseKind,
@@ -6,7 +6,6 @@ import type {
   DatabaseImportMode,
   SharedDatabase,
 } from '@/types/panel-computer-specs'
-import { RotateCcw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, isApiError, panelFetch } from '@/lib/api'
 import { Button } from '@/components/ui/button'
@@ -27,6 +26,9 @@ import {
   previewStillCurrent,
 } from './custom-spec-model'
 import { sharedDatabaseQueryOptions } from './queries'
+import { MoreHorizontalIcon, RotateCcwIcon, Trash2Icon } from './spec-icons'
+
+const LazyDatabaseClearMenu = lazy(() => import('./database-clear-menu'))
 
 const KIND_LABEL: Record<ComputerDatabaseKind, string> = {
   macos: 'macOS',
@@ -379,6 +381,7 @@ export function ComputerDatabaseManager() {
   const db = useQuery(sharedDatabaseQueryOptions())
   const [importing, setImporting] = useState(false)
   const [showItems, setShowItems] = useState(false)
+  const [clearMenuReady, setClearMenuReady] = useState(false)
   const [pending, setPending] = useState<PendingDelete | null>(null)
   const remove = useMutation({
     mutationFn: (p: PendingDelete) =>
@@ -399,6 +402,9 @@ export function ComputerDatabaseManager() {
   })
   const data = db.data
   const total = data?.entries ?? 0
+  const clearKinds = (['macos', 'pc'] as const).filter(
+    (k) => (data?.distribution[k] ?? 0) > 0
+  )
 
   return (
     <div className='space-y-3'>
@@ -418,37 +424,76 @@ export function ComputerDatabaseManager() {
             {data.updated_by ? ` · ${data.updated_by}` : ''}
           </span>
           {total ? (
-            <span className='ms-auto flex flex-wrap gap-1'>
+            <span className='ms-auto flex flex-wrap items-center gap-1'>
               <Button
+                type='button'
                 size='sm'
                 variant='ghost'
                 onClick={() => setShowItems((v) => !v)}
               >
                 {showItems ? '收起条目' : '查看条目'}
               </Button>
-              {(['macos', 'pc'] as const)
-                .filter((k) => data.distribution[k] > 0)
-                .map((k) => (
+              {(clearKinds.length > 1
+                ? clearKinds.slice(0, 1)
+                : clearKinds
+              ).map((k) => (
+                <Button
+                  key={k}
+                  type='button'
+                  size='sm'
+                  variant='destructive-outline'
+                  onClick={() => setPending({ type: 'clear', kind: k })}
+                >
+                  <RotateCcwIcon className='size-3.5' />
+                  清空 {KIND_LABEL[k]}
+                </Button>
+              ))}
+              {clearKinds.length > 1 ? (
+                clearMenuReady ? (
+                  <Suspense
+                    fallback={
+                      <Button
+                        type='button'
+                        size='sm'
+                        variant='ghost'
+                        aria-label='更多清空操作'
+                      >
+                        <MoreHorizontalIcon className='size-3.5' />
+                        更多
+                      </Button>
+                    }
+                  >
+                    <LazyDatabaseClearMenu
+                      secondaryKind={clearKinds[1]}
+                      kindLabel={KIND_LABEL[clearKinds[1]]}
+                      onClear={(kind) => setPending({ type: 'clear', kind })}
+                    />
+                  </Suspense>
+                ) : (
                   <Button
-                    key={k}
                     type='button'
                     size='sm'
-                    variant='destructive-outline'
-                    onClick={() => setPending({ type: 'clear', kind: k })}
+                    variant='ghost'
+                    aria-label='更多清空操作'
+                    aria-haspopup='menu'
+                    aria-expanded={false}
+                    onClick={() => setClearMenuReady(true)}
                   >
-                    <RotateCcw className='size-3.5' aria-hidden='true' />
-                    清空 {KIND_LABEL[k]}
+                    <MoreHorizontalIcon className='size-3.5' />
+                    更多
                   </Button>
-                ))}
-              <Button
-                type='button'
-                size='sm'
-                variant='destructive-outline'
-                onClick={() => setPending({ type: 'clear', kind: 'all' })}
-              >
-                <RotateCcw className='size-3.5' aria-hidden='true' />
-                全部清空
-              </Button>
+                )
+              ) : (
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='destructive-outline'
+                  onClick={() => setPending({ type: 'clear', kind: 'all' })}
+                >
+                  <RotateCcwIcon className='size-3.5' />
+                  清空全部模板
+                </Button>
+              )}
             </span>
           ) : null}
         </div>
@@ -483,7 +528,7 @@ export function ComputerDatabaseManager() {
                   setPending({ type: 'entry', id: it.id, label: it.label })
                 }
               >
-                <Trash2 className='size-3.5' aria-hidden='true' />
+                <Trash2Icon className='size-3.5' />
                 删除模板
               </Button>
             </li>
@@ -507,14 +552,30 @@ export function ComputerDatabaseManager() {
       <ConfirmDialog
         open={!!pending}
         onOpenChange={(open) => !open && setPending(null)}
-        title={pending?.type === 'entry' ? '删除模板' : '清空模板'}
+        title={
+          pending?.type === 'entry'
+            ? '删除模板'
+            : pending?.kind === 'all'
+              ? '清空全部模板'
+              : pending
+                ? `清空${KIND_LABEL[pending.kind]}模板`
+                : '清空模板'
+        }
         desc={
           pending?.type === 'entry'
             ? `删除「${pending.label || pending.id}」？共享库全员可见，删除后所有成员都不再从它抽取；已建的槽位不受影响。`
             : `清空${pending ? CLEAR_LABEL[pending.kind] : ''}？共享库全员可见，所有成员都会受影响；已建的槽位保留自己的固定副本。`
         }
         destructive
-        confirmText={pending?.type === 'entry' ? '删除模板' : '确认清空'}
+        confirmText={
+          pending?.type === 'entry'
+            ? '删除模板'
+            : pending?.kind === 'all'
+              ? '清空全部模板'
+              : pending
+                ? `清空 ${KIND_LABEL[pending.kind]}`
+                : '清空模板'
+        }
         isLoading={remove.isPending}
         handleConfirm={() => pending && remove.mutate(pending)}
       />

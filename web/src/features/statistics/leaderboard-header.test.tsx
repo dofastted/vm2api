@@ -66,4 +66,25 @@ describe('leaderboard scope header', () => {
     expect(html).toContain('虚拟机')
     expect(html).not.toContain('可用 VM')
   })
+
+  it('mounts tabpanels for every scope and exposes mobile sort controls', () => {
+    boardState.current = {
+      data: { entries: [entry('alpha')] },
+      error: null,
+      isLoading: false,
+      isFetching: false,
+      isPlaceholderData: false,
+    }
+    const html = renderToStaticMarkup(
+      <LeaderboardSection
+        scopes={['vm', 'user', 'model']}
+        tz='Asia/Shanghai'
+        scope='vm'
+        onScopeChange={() => {}}
+      />
+    )
+    expect(html.match(/role="tabpanel"/g)).toHaveLength(3)
+    expect(html).toContain('aria-label="排序字段"')
+    expect(html).toContain('pointer-coarse:after:min-h-11')
+  })
 })
