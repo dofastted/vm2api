@@ -323,16 +323,6 @@ export function VmOpsTab(props: VmOpsTabProps) {
           {gpt ? '重载 Codex kernel' : '重载内核进程'}
         </Button>
         {gpt ? null : (
-          <Button
-            size='sm'
-            variant='outline'
-            loading={busy('/collect-identity')}
-            onClick={() => onAction('/collect-identity')}
-          >
-            采集特征
-          </Button>
-        )}
-        {gpt ? null : (
           <>
             <Tooltip>
               <TooltipTrigger asChild>
