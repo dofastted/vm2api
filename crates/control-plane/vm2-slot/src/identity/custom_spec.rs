@@ -349,14 +349,40 @@ fn secret_value(s: &str) -> bool {
     SECRET_VALUE.is_match(s)
 }
 
-/// A key as it may appear in a path or report: itself when plainly safe, else `<key>`
-/// (kin-computer `_key_label`).
+/// A key as it may appear in a path or report: itself when plainly safe, `<redacted>` when it
+/// is a credential assignment (`clientSecret=…`), else `<key>` (kin-computer `_key_label`). A
+/// key holding a full MAC or a UUID is never shown either.
 pub fn key_label(k: &str) -> String {
-    if SAFE_KEY.is_match(k) && !secret_value(k) {
+    if credential_assignment(k) {
+        REDACTED.to_string()
+    } else if SAFE_KEY.is_match(k) && !secret_value(k) && !has_fixed_identifier(k) {
         k.to_string()
     } else {
         "<key>".to_string()
     }
+}
+
+/// The `KEY` of a `KEY=value` text, when it is shaped like one (kin-computer `_ENV_HEAD_RE`).
+fn assignment_head(s: &str) -> Option<&str> {
+    s.split_once('=').map(|(head, _)| head.trim())
+}
+
+/// `KEY=value` text whose key is a credential name (kin-computer `scan_secrets`).
+fn credential_assignment(s: &str) -> bool {
+    assignment_head(s).is_some_and(|h| ENV_HEAD.is_match(h) && sensitive_key(h))
+}
+
+/// The scan of one string, a value or a key: a credential-shaped text or credential assignment
+/// is a secret (checked before the host-key rule), a `KEY=value` naming a forbidden preset env
+/// key is refused. `path` names the place; neither the key nor the value is echoed.
+fn inspect_text(s: &str, path: &str) -> Result<(), SpecError> {
+    if secret_value(s) || credential_assignment(s) {
+        return Err(secret_error(path));
+    }
+    if assignment_head(s).is_some_and(forbidden_env_key) {
+        return Err(forbidden_error(path));
+    }
+    Ok(())
 }
 
 fn join_key(path: &str, label: &str) -> String {
@@ -394,23 +420,9 @@ fn inspect_at(v: &Value, path: &str, depth: usize) -> Result<(), SpecError> {
         );
     }
     match v {
-        Value::String(s) => {
-            if secret_value(s) {
-                return Err(secret_error(path));
-            }
-            // kin-computer `scan_secrets`: a `KEY=value` whose key is a credential name is a
-            // secret (checked before the host-key rule; neither key nor value is echoed).
-            if let Some((head, _)) = s.split_once('=') {
-                let head = head.trim();
-                if ENV_HEAD.is_match(head) && sensitive_key(head) {
-                    return Err(secret_error(path));
-                }
-                if forbidden_env_key(head) {
-                    return Err(forbidden_error(path));
-                }
-            }
-            Ok(())
-        }
+        // kin-computer `scan_secrets`: a `KEY=value` whose key is a credential name is a
+        // secret (checked before the host-key rule; neither key nor value is echoed).
+        Value::String(s) => inspect_text(s, path),
         Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
                 inspect_at(item, &format!("{path}[{i}]"), depth + 1)?;
@@ -428,6 +440,9 @@ fn inspect_at(v: &Value, path: &str, depth: usize) -> Result<(), SpecError> {
                 if forbidden_env_key(k) {
                     return Err(forbidden_error(&join_key(path, &key_label(k))));
                 }
+                // A key is text too (a `dimm_parts` vendor name becomes SMBIOS text): the same
+                // `KEY=value` scan as a value, the path naming `<redacted>` (round 4 P1-B).
+                inspect_text(k, &join_key(path, REDACTED))?;
                 inspect_at(item, &join_key(path, &key_label(k)), depth + 1)?;
             }
             Ok(())
@@ -455,6 +470,25 @@ fn is_placeholder(s: &str) -> bool {
 /// and (macOS) no empty or placeholder value. Messages name the path, never the value.
 fn has_fixed_identifier(s: &str) -> bool {
     FULL_MAC.is_match(s) || UUID_TEXT.is_match(s)
+}
+
+/// The [`check_strings`] rules a kept object key must meet as well (no placeholder rule: a
+/// fixed schema key is never one). The message names the parent path, never the key.
+fn check_key_text(k: &str, path: &str) -> Result<(), String> {
+    if FULL_MAC.is_match(k) || UUID_TEXT.is_match(k) {
+        return Err(format!(
+            "{path} 的键名含完整 MAC 地址或 UUID；这类标识每槽派生，不能固定"
+        ));
+    }
+    if !printable(k) {
+        return Err(format!("{path} 的键名含控制字符"));
+    }
+    if VIRT_MARKER.is_match(k) {
+        return Err(format!(
+            "{path} 的键名含虚拟化标记（如 QEMU / VMware / Virtual）"
+        ));
+    }
+    Ok(())
 }
 
 fn check_strings(v: &Value, path: &str, placeholders: bool) -> Result<(), String> {
@@ -486,9 +520,10 @@ fn check_strings(v: &Value, path: &str, placeholders: bool) -> Result<(), String
             .iter()
             .enumerate()
             .try_for_each(|(i, x)| check_strings(x, &format!("{path}[{i}]"), placeholders)),
-        Value::Object(map) => map
-            .iter()
-            .try_for_each(|(k, x)| check_strings(x, &join_key(path, &key_label(k)), placeholders)),
+        Value::Object(map) => map.iter().try_for_each(|(k, x)| {
+            check_key_text(k, path)?;
+            check_strings(x, &join_key(path, &key_label(k)), placeholders)
+        }),
         _ => Ok(()),
     }
 }
@@ -882,9 +917,12 @@ fn rebuild_val(f: F, v: &Value, path: &str, d: &mut Dropped) -> Result<Value, St
                     d.note(k, x);
                     continue;
                 }
-                if k.chars().count() > 32 || !printable(k) {
+                // The vendor name itself becomes SMBIOS Type 17 text (round 4 P1-B): the same
+                // rules as a value, and no empty or placeholder vendor.
+                if k.chars().count() > 32 || is_placeholder(k) {
                     return Err(format!("{path} 的键名无效"));
                 }
+                check_key_text(k, path)?;
                 out.insert(
                     k.clone(),
                     rebuild_val(F::Str(max_len), x, &join_key(path, &key_label(k)), d)?,
@@ -930,6 +968,47 @@ pub const BUNDLED_MACOS_RELEASES: [(&str, &str, &str, &str); 3] = [
     ("15.7.3", "24G419", "24.6.0", "Sequoia"),
     ("14.8.4", "23J319", "23.6.0", "Sonoma"),
 ];
+
+/// The `min_macos` of every model kin-computer bundles (`macos_machine_profiles.json`, all 23
+/// templates). A template or spec naming one of these models without its own `min_macos`
+/// inherits this floor there (`_base_mac_template`).
+pub const BUNDLED_MODEL_MIN_MACOS: [(&str, &str); 23] = [
+    ("Mac14,2", "12.4"),
+    ("Mac14,3", "13.2"),
+    ("Mac14,5", "13.2"),
+    ("Mac14,6", "13.2"),
+    ("Mac14,7", "12.4"),
+    ("Mac14,9", "13.2"),
+    ("Mac14,10", "13.2"),
+    ("Mac14,12", "13.2"),
+    ("Mac14,13", "13.4"),
+    ("Mac14,15", "13.4"),
+    ("Mac15,3", "14.1"),
+    ("Mac15,6", "14.1"),
+    ("Mac15,7", "14.1"),
+    ("Mac15,8", "14.1"),
+    ("Mac15,12", "14.3"),
+    ("Mac15,13", "14.3"),
+    ("Mac16,1", "15.1"),
+    ("Mac16,6", "15.1"),
+    ("Mac16,10", "15.1"),
+    ("Macmini8,1", "10.14"),
+    ("iMac20,1", "10.15.6"),
+    ("MacBookPro16,1", "10.15.1"),
+    ("MacPro7,1", "10.15.1"),
+];
+
+/// The floor kin-computer applies to a model: its own `min_macos` when given, else the bundled
+/// model's, else `10.14`.
+pub fn effective_min_macos<'a>(model_identifier: &str, explicit: Option<&'a str>) -> &'a str {
+    if let Some(m) = explicit {
+        return m;
+    }
+    BUNDLED_MODEL_MIN_MACOS
+        .iter()
+        .find(|(m, _)| *m == model_identifier)
+        .map_or("10.14", |(_, v)| v)
+}
 
 /// `15.7.3` → `[15, 7, 3]` (kin-computer `_ver`).
 fn version_tuple(v: &str) -> Vec<u32> {
@@ -1513,19 +1592,7 @@ pub fn sanitize_database(input: &ParsedInput) -> DbReport {
                 }
                 Ok(list)
             }),
-            "arch_weights" => {
-                rebuild_val(F::Obj(MAC_ARCH_WEIGHTS), v, k, &mut root_drop).and_then(|w| {
-                    let sum: i64 = ["arm64", "x64"]
-                        .iter()
-                        .filter_map(|a| w.get(*a).and_then(Value::as_i64))
-                        .sum();
-                    if sum <= 0 {
-                        Err("arch_weights 至少一项大于 0".to_string())
-                    } else {
-                        Ok(w)
-                    }
-                })
-            }
+            "arch_weights" => arch_weights_ok(v, &mut root_drop),
             "apple_ouis" => match v.as_array() {
                 Some(a) if a.len() <= MAX_APPLE_OUIS => {
                     let mut ok = Vec::new();
@@ -1883,30 +1950,32 @@ fn check_spec_hardware(os: &str, hw: &Map<String, Value>) -> Result<(), SpecErro
         }
         // kin-computer `_resolve_version` (K:612-672): an explicit release may not be older than
         // the model's `min_macos`; without one, the bundled pool needs a release new enough.
-        if hw.contains_key("min_macos") {
-            let min = text("min_macos");
-            if !MIN_MACOS.is_match(min) {
+        // A spec without its own `min_macos` gets the bundled model's (round 4 P1-A).
+        if hw.contains_key("min_macos") && !MIN_MACOS.is_match(text("min_macos")) {
+            return Err(field_error(
+                "hardware.min_macos",
+                "最低 macOS 版本应形如 12.4",
+            ));
+        }
+        let min = effective_min_macos(
+            text("model_identifier"),
+            hw.get("min_macos").and_then(Value::as_str),
+        );
+        if hw.contains_key("macos_version") {
+            if version_tuple(text("macos_version")) < version_tuple(min) {
                 return Err(field_error(
-                    "hardware.min_macos",
-                    "最低 macOS 版本应形如 12.4",
+                    "hardware.macos_version",
+                    format!("macOS 版本早于该机型的最低版本 {min}"),
                 ));
             }
-            if hw.contains_key("macos_version") {
-                if version_tuple(text("macos_version")) < version_tuple(min) {
-                    return Err(field_error(
-                        "hardware.macos_version",
-                        format!("macOS 版本早于该机型的最低版本 {min}"),
-                    ));
-                }
-            } else if !pool_has_release_for(&bundled_product_versions(), min) {
-                return Err(field_error(
-                    "hardware.min_macos",
-                    format!(
-                        "kin-computer 内置版本池（{}）里没有不低于 {min} 的 macOS 版本",
-                        bundled_product_versions().join(" / ")
-                    ),
-                ));
-            }
+        } else if !pool_has_release_for(&bundled_product_versions(), min) {
+            return Err(field_error(
+                "hardware.min_macos",
+                format!(
+                    "kin-computer 内置版本池（{}）里没有不低于 {min} 的 macOS 版本",
+                    bundled_product_versions().join(" / ")
+                ),
+            ));
         }
         // kin-computer `_resolve_version`: a bundled release keeps its own build; any other
         // release needs a build of the same major, and only majors in the pool are known.
@@ -2218,21 +2287,55 @@ fn database_shape_ok(doc: &Value) -> bool {
     });
     let mac = o.get("macos").and_then(Value::as_object);
     let extra_ok = |k: &str, ok: &dyn Fn(&Value) -> bool| mac.and_then(|m| m.get(k)).is_none_or(ok);
+    // The extras must be what an import could have stored (round 4 P2-3), never merely the
+    // right outer type: a bad one is damage that `replace` would clear and `append` overwrite.
     counts_ok
         && sections_ok
-        && extra_ok("macos_versions", &|v| {
+        && extra_ok("macos_versions", &stored_macos_versions_ok)
+        && extra_ok("apple_ouis", &|v| {
             v.as_array().is_some_and(|a| {
-                a.iter()
-                    .all(|x| x.get("product_version").is_some_and(Value::is_string))
+                (1..=MAX_APPLE_OUIS).contains(&a.len())
+                    && a.iter()
+                        .all(|x| x.as_str().and_then(normalize_oui).is_some())
             })
         })
-        && extra_ok("apple_ouis", &|v| {
-            v.as_array().is_some_and(|a| a.iter().all(Value::is_string))
-        })
         && extra_ok("arch_weights", &|v| {
+            // An import keeps only `arm64` / `x64`.
             v.as_object()
-                .is_some_and(|m| m.values().all(|n| n.as_i64().is_some()))
+                .is_some_and(|m| m.keys().all(|k| matches!(k.as_str(), "arm64" | "x64")))
+                && arch_weights_ok(v, &mut Dropped::default()).is_ok()
         })
+}
+
+/// A stored `macos_versions` list: 1–[`MAX_MACOS_VERSIONS`] entries, each one passing the
+/// import's own whitelist rebuild (field types, `weight` 1–100, `ibridge` a string) and
+/// [`check_mac_version`].
+fn stored_macos_versions_ok(v: &Value) -> bool {
+    let Some(items) = v.as_array() else {
+        return false;
+    };
+    (1..=MAX_MACOS_VERSIONS).contains(&items.len())
+        && items.iter().enumerate().all(|(i, x)| {
+            let path = format!("macos_versions[{i}]");
+            x.as_object()
+                .and_then(|o| rebuild_obj(MAC_VERSION, o, &path, &mut Dropped::default()).ok())
+                .is_some_and(|o| check_mac_version(&o, &path).is_ok())
+        })
+}
+
+/// `arch_weights` rebuilt as an import keeps it: `arm64` / `x64` each an integer 0–1000 (other
+/// keys dropped into `d`), the sum above 0.
+fn arch_weights_ok(v: &Value, d: &mut Dropped) -> Result<Value, String> {
+    let w = rebuild_val(F::Obj(MAC_ARCH_WEIGHTS), v, "arch_weights", d)?;
+    let sum: i64 = ["arm64", "x64"]
+        .iter()
+        .filter_map(|a| w.get(*a).and_then(Value::as_i64))
+        .sum();
+    if sum <= 0 {
+        Err("arch_weights 至少一项大于 0".to_string())
+    } else {
+        Ok(w)
+    }
 }
 
 /// A stored spec: `id`, `name`, `os` strings and a `hardware` object.
@@ -2948,14 +3051,13 @@ impl ComputerSpecStore {
             own
         };
         for p in &profiles {
-            let Some(min) = p.get("min_macos").and_then(Value::as_str) else {
-                continue;
-            };
+            // A template without `min_macos` gets the bundled model's (round 4 P1-A).
+            let model = p
+                .get("model_identifier")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let min = effective_min_macos(model, p.get("min_macos").and_then(Value::as_str));
             if !pool_has_release_for(&pool, min) {
-                let model = p
-                    .get("model_identifier")
-                    .and_then(Value::as_str)
-                    .unwrap_or("?");
                 return Err(SpecError::new(
                     400,
                     "invalid_database",
@@ -5765,5 +5867,267 @@ mod tests {
             );
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    // ------------------------------------------------------------------ Codex round 4
+
+    /// The arm64 sample template as a `Mac16,1` without its own `min_macos`: kin-computer
+    /// inherits the bundled model's floor (`15.1`).
+    fn mac16_without_min_macos() -> Value {
+        let (mut mac, _) = first_mac();
+        mac["model_identifier"] = json!("Mac16,1");
+        mac.as_object_mut().unwrap().remove("min_macos");
+        mac
+    }
+
+    /// Round 4 P1-A: the implicit floor of every bundled model is kin-computer's own table.
+    #[test]
+    fn r4_effective_min_macos_follows_the_bundled_models() {
+        assert_eq!(BUNDLED_MODEL_MIN_MACOS.len(), 23);
+        assert_eq!(effective_min_macos("Mac16,1", None), "15.1");
+        assert_eq!(effective_min_macos("Mac15,12", None), "14.3");
+        assert_eq!(effective_min_macos("iMac20,1", None), "10.15.6");
+        assert_eq!(effective_min_macos("Mac16,1", Some("14.0")), "14.0");
+        assert_eq!(effective_min_macos("Mac99,9", None), "10.14");
+    }
+
+    /// Round 4 P1-A ①: a `Mac16,1` template without `min_macos` and a pool of only 14.8.4 is
+    /// refused by the preview and the import (kin-computer refuses the whole corpus).
+    #[test]
+    fn r4_implicit_min_macos_of_a_bundled_model_refuses_an_old_pool() {
+        let root = scratch("r4-minos-implicit");
+        let store = ComputerSpecStore::new(&root);
+        let content = json!({
+            "macos_versions": [bundled_version("14.8.4")],
+            "profiles": [mac16_without_min_macos()],
+        });
+        assert_refused_everywhere(&store, &root, &import_body(&content, None));
+        assert_refused_everywhere(&store, &root, &import_body(&content, Some("replace")));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Round 4 P1-A ②: a hand-filled `Mac16,1` spec without `min_macos` pinned to 14.8.4 is
+    /// refused (kin-computer K:672: older than the model's floor).
+    #[test]
+    fn r4_implicit_min_macos_of_a_bundled_model_refuses_an_old_spec_release() {
+        let mut s = mac_spec("Mac16");
+        s["hardware"]["model_identifier"] = json!("Mac16,1");
+        s["hardware"]["macos_version"] = json!("14.8.4");
+        s["hardware"]["macos_build"] = json!("23J319");
+        let e = sanitize_spec_input(&s).unwrap_err();
+        assert_eq!(
+            (e.status, e.path.as_deref()),
+            (400, Some("hardware.macos_version")),
+            "{e:?}"
+        );
+        let root = scratch("r4-minos-spec");
+        assert!(
+            ComputerSpecStore::new(&root)
+                .create_spec(None, &s, NOW)
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Round 4 P1-A ③: the same model with 15.7.3 passes everywhere.
+    #[test]
+    fn r4_implicit_min_macos_with_a_new_enough_release_passes() {
+        let root = scratch("r4-minos-ok");
+        let store = ComputerSpecStore::new(&root);
+        let content = json!({
+            "macos_versions": [bundled_version("15.7.3")],
+            "profiles": [mac16_without_min_macos()],
+        });
+        assert_accepted_everywhere(&store, &import_body(&content, None));
+        let root2 = scratch("r4-minos-ok-bundled");
+        let bundled = json!({ "profiles": [mac16_without_min_macos()] });
+        assert_accepted_everywhere(
+            &ComputerSpecStore::new(&root2),
+            &import_body(&bundled, None),
+        );
+        let mut s = mac_spec("Mac16");
+        s["hardware"]["model_identifier"] = json!("Mac16,1");
+        assert!(sanitize_spec_input(&s).is_ok());
+        assert!(store.create_spec(None, &s, NOW).is_ok());
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(root2);
+    }
+
+    /// Round 4 P1-B: a `dimm_parts` vendor key is checked like a value: a credential
+    /// assignment is a secret (never echoed), a full MAC / UUID / virtualisation marker is
+    /// refused, and the key is never shown in the error.
+    #[test]
+    fn r4_dimm_part_keys_are_checked_like_values() {
+        let with_key = |k: &str| {
+            let mut p = x64_profile();
+            assert_eq!(p["model_identifier"], "Macmini8,1");
+            p["dimm_parts"] = json!({ k: "DDR4 2666 SO-DIMM" });
+            json!({ "profiles": [p] })
+        };
+        for (k, secret) in [
+            ("clientSecret=placeholder", "clientSecret"),
+            ("OPENAI_API_KEY=placeholder", "OPENAI_API_KEY"),
+        ] {
+            let content = with_key(k);
+            let e = parse_database_input(&content.to_string().into()).unwrap_err();
+            assert_eq!((e.status, e.code), (400, "secret_detected"), "{k}");
+            assert!(
+                e.path.as_deref().is_some_and(|p| p.ends_with(REDACTED)),
+                "{e:?}"
+            );
+            let shown = format!("{} {:?}", e.message, e.path);
+            assert!(
+                !shown.contains(secret) && !shown.contains("placeholder"),
+                "{k}: {shown}"
+            );
+            let root = scratch("r4-dimm-secret");
+            let store = ComputerSpecStore::new(&root);
+            let body = import_body(&content, None);
+            assert_eq!(
+                store.preview_database(&body).unwrap_err().code,
+                "secret_detected"
+            );
+            assert_eq!(
+                store.import_database(None, &body, NOW).unwrap_err().code,
+                "secret_detected"
+            );
+            assert!(!root.join("database.json").exists());
+            let _ = fs::remove_dir_all(root);
+        }
+        for k in [
+            "lab-02:00:00:00:00:01",
+            "PC-02-00-00-00-00-01",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "QEMU",
+        ] {
+            // The key is never echoed (the virtualisation message names "QEMU" as a fixed
+            // example, so that case checks the key is not shown as a path segment).
+            let echoed = |text: &str| {
+                if k == "QEMU" {
+                    text.contains(&format!(".{k}"))
+                } else {
+                    text.contains(k)
+                }
+            };
+            let content = with_key(k);
+            let m = refused(content.clone());
+            assert!(!echoed(&m), "{k}: {m}");
+            let root = scratch("r4-dimm-key");
+            let store = ComputerSpecStore::new(&root);
+            let body = import_body(&content, None);
+            let r = store.preview_database(&body).unwrap();
+            assert!(!r.valid(), "{k}");
+            assert!(!echoed(&r.to_json().to_string()), "{k}");
+            let e = store.import_database(None, &body, NOW).unwrap_err();
+            assert_eq!(e.status, 400, "{k}");
+            assert!(!echoed(&format!("{} {:?}", e.message, e.path)), "{k}");
+            assert!(!root.join("database.json").exists());
+            let _ = fs::remove_dir_all(root);
+        }
+        // Empty and placeholder vendor names are refused too.
+        for k in ["", "Unknown", "Not Specified"] {
+            refused(with_key(k));
+        }
+        // Real vendors pass.
+        for k in ["Micron", "SK Hynix", "Samsung"] {
+            let r = sanitize_database(&parse_database_input(&with_key(k)).unwrap());
+            assert!(r.valid(), "{k}: {:?}", r.errors);
+        }
+        // The key label never shows a credential assignment or a fixed identifier.
+        assert_eq!(key_label("clientSecret=placeholder"), REDACTED);
+        assert_eq!(key_label("PC-02-00-00-00-00-01"), "<key>");
+        assert_eq!(key_label("550e8400-e29b-41d4-a716-446655440000"), "<key>");
+        assert_eq!(key_label("Samsung"), "Samsung");
+        // The schema's own section keys stay valid (no false positive on fixed field names).
+        assert!(sanitize_database(&parse_database_input(&PC_SAMPLE.into()).unwrap()).valid());
+        assert!(sanitize_database(&parse_database_input(&MAC_SAMPLE.into()).unwrap()).valid());
+    }
+
+    /// Round 4 P2-3: macOS extras that a valid import could never have stored are damage:
+    /// list, read, slot build, preview, append and replace all answer `storage_corrupt`, and
+    /// the file is never rewritten.
+    #[test]
+    fn r4_invalid_mac_extras_are_storage_corrupt() {
+        let (_, ver) = first_mac();
+        let mut bad_build = ver.clone();
+        bad_build["build_version"] = json!(3);
+        let mut bad_weight = ver.clone();
+        bad_weight["weight"] = json!(0);
+        let mut bad_ibridge = ver.clone();
+        bad_ibridge["ibridge"] = json!(7);
+        let mut bad_date = ver.clone();
+        bad_date["kernel_date"] = json!("yesterday");
+        let cases = [
+            ("apple_ouis", json!(["bad"])),
+            ("apple_ouis", json!([])),
+            ("apple_ouis", json!(["01:00:5e"])),
+            ("arch_weights", json!({ "arm64": 1, "x64": -1 })),
+            ("arch_weights", json!({ "arm64": 0, "x64": 0 })),
+            ("arch_weights", json!({ "arm64": 1001 })),
+            ("arch_weights", json!({ "arm64": 1, "ppc": 1 })),
+            ("arch_weights", json!({ "arm64": 1.5 })),
+            (
+                "macos_versions",
+                json!([{ "product_version": "15.8.2", "build_version": 3 }]),
+            ),
+            ("macos_versions", json!([])),
+            ("macos_versions", json!([bad_build])),
+            ("macos_versions", json!([bad_weight])),
+            ("macos_versions", json!([bad_ibridge])),
+            ("macos_versions", json!([bad_date])),
+        ];
+        let req = SourceRequest {
+            source: ComputerSource::UserDb,
+            db_id: None,
+            spec_id: None,
+        };
+        let (mac, _) = first_mac();
+        for (k, bad) in cases {
+            let mut doc = json!({ "macos": { "entries": [] }, "pc": { "entries": [] } });
+            doc["macos"][k] = bad;
+            let root = scratch("r4-extras");
+            let text = doc.to_string();
+            fs::write(root.join("database.json"), &text).unwrap();
+            let store = ComputerSpecStore::new(&root);
+            let corrupt = |r: Result<(), SpecError>| {
+                let e = r.unwrap_err();
+                assert_eq!((e.status, e.code), (500, "storage_corrupt"), "{text}");
+            };
+            corrupt(store.database().map(drop));
+            corrupt(store.database_summary().map(drop));
+            corrupt(store.resolve(&req).map(drop));
+            for mode in [None, Some("append"), Some("replace")] {
+                for content in [json!({ "profiles": [mac.clone()] }), json!(PC_SAMPLE)] {
+                    let body = match &content {
+                        Value::String(s) => {
+                            let mut b = json!({ "content": s });
+                            if let Some(m) = mode {
+                                b["mode"] = json!(m);
+                            }
+                            b
+                        }
+                        c => import_body(c, mode),
+                    };
+                    corrupt(store.preview_database(&body).map(drop));
+                    corrupt(store.import_database(None, &body, NOW).map(drop));
+                }
+            }
+            assert_eq!(
+                fs::read_to_string(root.join("database.json")).unwrap(),
+                text
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+        // What a valid import stores still loads.
+        let root = scratch("r4-extras-ok");
+        let store = ComputerSpecStore::new(&root);
+        store
+            .import_database(None, &json!({ "content": MAC_SAMPLE }), NOW)
+            .unwrap();
+        let db = store.database().unwrap();
+        for k in ["macos_versions", "apple_ouis", "arch_weights"] {
+            assert!(db["macos"].get(k).is_some(), "{k}");
+        }
+        let _ = fs::remove_dir_all(root);
     }
 }
