@@ -3,11 +3,14 @@ import { useMutation, useQuery } from '@tanstack/react-query'
 import type {
   NotifyAntiNoiseConfig,
   NotifyConfig,
+  NotifyDeliveryItem,
   NotifyDingtalkConfig,
   NotifyEmailConfig,
   NotifyEvents,
   NotifyFeishuConfig,
   NotifyPoolQuotaMode,
+  NotifyPreviewPayload,
+  NotifyPreviewType,
   NotifyQuotaScope,
   NotifyReportSchedule,
   NotifyReportsConfig,
@@ -451,6 +454,13 @@ export function NotifyPane({
   const [activeTab, setActiveTab] = useState<NotifyTabKey>(defaultTab)
   const [range, setRange] = useState<'24h' | '7d' | '30d'>('24h')
   const [auditFilter, setAuditFilter] = useState<AuditFilterKey>('')
+  const [selectedAudit, setSelectedAudit] = useState<NotifyDeliveryItem | null>(
+    null
+  )
+  const [previewType, setPreviewType] = useState<NotifyPreviewType>('daily')
+  const [previewCache, setPreviewCache] = useState<
+    Partial<Record<NotifyPreviewType, NotifyPreviewPayload>>
+  >({})
   const [emailToText, setEmailToText] = useState<string | null>(null)
 
   const config = notifyConfig(value)
@@ -982,7 +992,14 @@ export function NotifyPane({
           </div>
 
           <div className='xl:col-span-6'>
-            <NotifyPreviewCard />
+            <NotifyPreviewCard
+              previewType={previewType}
+              onPreviewTypeChange={setPreviewType}
+              previewCache={previewCache}
+              onPreviewLoaded={(type, payload) =>
+                setPreviewCache((prev) => ({ ...prev, [type]: payload }))
+              }
+            />
           </div>
         </div>
       ) : null}
@@ -1945,6 +1962,8 @@ export function NotifyPane({
           <NotifyAuditTable
             filter={auditFilter}
             onFilterChange={setAuditFilter}
+            selected={selectedAudit}
+            onSelect={setSelectedAudit}
           />
         </div>
       ) : null}

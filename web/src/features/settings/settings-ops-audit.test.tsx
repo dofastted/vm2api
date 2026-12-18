@@ -20,7 +20,9 @@ import {
   parseBackupFilename,
 } from './backup-utils'
 import { NotifyPane } from './notify-pane'
+import { NotifyAuditTable } from './notify/notify-audit-table'
 import { NotifyEfficiencyPanel } from './notify/notify-efficiency-panel'
+import { NotifyPreviewCard } from './notify/notify-preview-card'
 import { OfficialCcSettingsPane } from './official-cc-pane'
 import {
   backupConfigQueryOptions,
@@ -448,6 +450,60 @@ describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
       notifyDeliveriesQueryOptions({ decision: undefined, limit: 50 })
         .placeholderData
     ).toBe(keepPreviousData)
+
+    const weeklyPreviewHtml = renderWithClient(
+      <NotifyPreviewCard
+        previewType='weekly'
+        onPreviewTypeChange={() => {}}
+        previewCache={{
+          weekly: {
+            type: 'weekly',
+            text: '周报快照正文 #weekly',
+            char_count: 13,
+            max_chars: 4096,
+            chunks: 1,
+            parse_mode: 'HTML',
+          },
+        }}
+        onPreviewLoaded={() => {}}
+      />
+    )
+    expect(weeklyPreviewHtml).toMatch(
+      /aria-selected="true"[^>]*>周报<\/button>/
+    )
+    expect(weeklyPreviewHtml).toMatch(
+      /aria-selected="false"[^>]*>日报<\/button>/
+    )
+    expect(weeklyPreviewHtml).toContain('周报快照正文 #weekly')
+
+    const auditWithSelectedHtml = renderWithClient(
+      <NotifyAuditTable
+        filter=''
+        onFilterChange={() => {}}
+        selected={{
+          id: 'deliv-1',
+          created_at: '2026-12-03T09:00:00.000Z',
+          category: 'incident',
+          event_type: 'anthropic_400_burst',
+          severity: 'p1',
+          platform: 'anthropic',
+          fingerprint: 'anthropic_400:2026-12-03T09',
+          decision: 'suppressed_debounce',
+          channel: 'all',
+          merged_count: 1,
+          reason: '等待防抖持续 60s',
+          title: 'Anthropic 上游 400 突增',
+          payload_preview: null,
+          latency_ms: null,
+          error_message: null,
+        }}
+        onSelect={() => {}}
+      />,
+      seed
+    )
+    expect(auditWithSelectedHtml).toContain(
+      '审计详情 · Anthropic 上游 400 突增'
+    )
   })
 })
 

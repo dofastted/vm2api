@@ -17,9 +17,32 @@ const PREVIEW_TYPES: { key: NotifyPreviewType; label: string }[] = [
   { key: 'recovery', label: '恢复通知' },
 ]
 
-export function NotifyPreviewCard() {
-  const [previewType, setPreviewType] = useState<NotifyPreviewType>('daily')
-  const [data, setData] = useState<NotifyPreviewPayload | null>(null)
+type Props = {
+  previewType?: NotifyPreviewType
+  onPreviewTypeChange?: (next: NotifyPreviewType) => void
+  previewCache?: Partial<Record<NotifyPreviewType, NotifyPreviewPayload>>
+  onPreviewLoaded?: (
+    type: NotifyPreviewType,
+    payload: NotifyPreviewPayload
+  ) => void
+}
+
+export function NotifyPreviewCard({
+  previewType: controlledPreviewType,
+  onPreviewTypeChange,
+  previewCache: controlledCache,
+  onPreviewLoaded,
+}: Props = {}) {
+  const [localPreviewType, setLocalPreviewType] =
+    useState<NotifyPreviewType>('daily')
+  const [localCache, setLocalCache] = useState<
+    Partial<Record<NotifyPreviewType, NotifyPreviewPayload>>
+  >({})
+
+  const previewType = controlledPreviewType ?? localPreviewType
+  const setPreviewType = onPreviewTypeChange ?? setLocalPreviewType
+  const cache = controlledCache ?? localCache
+  const data = cache[previewType] ?? null
 
   const previewMutation = useMutation({
     mutationFn: (type: NotifyPreviewType) =>
@@ -27,10 +50,17 @@ export function NotifyPreviewCard() {
         method: 'POST',
         body: JSON.stringify({ type }),
       }),
-    onSuccess: (res) => setData(res),
+    onSuccess: (res, type) => {
+      if (onPreviewLoaded) {
+        onPreviewLoaded(type, res)
+      } else {
+        setLocalCache((prev) => ({ ...prev, [type]: res }))
+      }
+    },
   })
 
   useEffect(() => {
+    if (cache[previewType]) return
     previewMutation.mutate(previewType)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [previewType])

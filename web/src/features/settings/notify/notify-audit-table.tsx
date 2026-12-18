@@ -35,10 +35,22 @@ const DECISION_BADGE: Record<
 type Props = {
   filter: AuditFilterKey
   onFilterChange: (next: AuditFilterKey) => void
+  selected?: NotifyDeliveryItem | null
+  onSelect?: (next: NotifyDeliveryItem | null) => void
 }
 
-export function NotifyAuditTable({ filter, onFilterChange }: Props) {
-  const [selected, setSelected] = useState<NotifyDeliveryItem | null>(null)
+export function NotifyAuditTable({
+  filter,
+  onFilterChange,
+  selected: controlledSelected,
+  onSelect,
+}: Props) {
+  const [localSelected, setLocalSelected] = useState<NotifyDeliveryItem | null>(
+    null
+  )
+  const selected =
+    controlledSelected !== undefined ? controlledSelected : localSelected
+  const setSelected = onSelect ?? setLocalSelected
   const deliveriesQuery = useQuery(
     notifyDeliveriesQueryOptions({
       decision: filter || undefined,
