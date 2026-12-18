@@ -304,8 +304,11 @@ pub fn kernel_error_code(resp: &CodexUdsJsonResponse) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The kernel's error text with credential-shaped substrings masked: it reaches logs and the
+/// panel (`GPT OAuth 刷新失败: {message}`), and a kernel may echo the upstream OAuth error.
 fn kernel_error_message(resp: &CodexUdsJsonResponse) -> String {
-    resp.json
+    let raw = resp
+        .json
         .as_ref()
         .and_then(|j| {
             j.get("error")
@@ -316,7 +319,8 @@ fn kernel_error_message(resp: &CodexUdsJsonResponse) -> String {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or_else(|| resp.error.clone())
-        .unwrap_or_else(|| format!("codex kernel HTTP {}", resp.status))
+        .unwrap_or_else(|| format!("codex kernel HTTP {}", resp.status));
+    crate::cp_wire::diagnose::redact_secrets(&raw)
 }
 
 /// A failed `kin-codex-kernel` account command (credential import / forced refresh).
@@ -602,4 +606,43 @@ pub fn codex_kernel_env() -> Vec<(String, String)> {
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod kernel_error_redaction_tests {
+    use super::*;
+
+    /// A kernel error body that echoes credential material (an upstream OAuth error carrying the
+    /// bearer, a token field) must not reach logs (`warn!(error = %e)`) or the panel response
+    /// (`GPT OAuth 刷新失败: {message}`) verbatim.
+    #[test]
+    fn kernel_error_message_never_carries_credentials() {
+        let resp = CodexUdsJsonResponse {
+            status: 502,
+            ok: false,
+            json: Some(json!({ "error": {
+                "code": "refresh_failed",
+                "message": "upstream 401: Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln refresh_token=rt_live_abcdef123456",
+            } })),
+            raw: String::new(),
+            error: None,
+        };
+
+        let err = CodexKernelOpError::from_resp(&resp, "refresh_failed");
+        let shown = err.to_string();
+
+        assert_eq!(err.code, "refresh_failed");
+        for secret in ["eyJhbGciOiJSUzI1NiJ9", "rt_live_abcdef123456"] {
+            assert!(
+                !err.message.contains(secret),
+                "message leaks: {}",
+                err.message
+            );
+            assert!(!shown.contains(secret), "display leaks: {shown}");
+        }
+        assert!(
+            shown.contains("upstream 401"),
+            "keeps the diagnosis: {shown}"
+        );
+    }
 }
