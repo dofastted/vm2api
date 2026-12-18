@@ -157,7 +157,12 @@ export function codexKernelPaths(exec = {}) {
   const shared = exec?.codexShared && typeof exec.codexShared === 'object' ? exec.codexShared : null
   const isShared = exec?.mode === 'shared' || shared != null
   if (isShared) {
-    const socketPath = shared?.socketPath || exec?.socketPath || exec?.vm?.runtime?.codex_kernel_socket || null
+    const socketPath =
+      shared?.socketPath ||
+      exec?.socketPath ||
+      exec?.vm?.kernel_socket ||
+      exec?.vm?.runtime?.codex_kernel_socket ||
+      null
     const tokenPath = shared?.tokenPath || exec?.tokenPath || exec?.vm?.runtime?.worker_token_file || null
     const runDir = socketPath ? path.dirname(socketPath) : null
     return {
@@ -182,7 +187,7 @@ export function codexKernelPaths(exec = {}) {
   const base = workerPaths(exec)
   const runDir = base.runDir
   const defaultPerSlotSocket = runDir ? path.join(runDir, 'codex-kernel.sock') : null
-  const configuredSocket = exec.vm?.runtime?.codex_kernel_socket || null
+  const configuredSocket = exec.vm?.kernel_socket || exec.vm?.runtime?.codex_kernel_socket || null
   const inferredSharedSocket =
     exec?.sharedSocketPath ||
     (runDir ? path.join(path.dirname(path.dirname(runDir)), 'run', 'codex-shared-kernel.sock') : null)
