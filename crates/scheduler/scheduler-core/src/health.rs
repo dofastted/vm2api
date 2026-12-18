@@ -513,12 +513,12 @@ pub fn apply_failure(
 
     // 1c. Codex account that cannot serve the requested model (`400 ... is not supported when
     //     using Codex with a ChatGPT account`): the account is alive, this model is just missing
-    //     from it. Cool this model on this node for the first ladder step so the retry lands on
-    //     another node; no node cooldown, no Sink, no `consecutive_failures`.
+    //     from it. Cool this model on this node so the retry lands on another node; repeated hits
+    //     back off along the model ladder, so a persistently missing model (revoked seat, free
+    //     account) is not retried every 15s. No node cooldown, no Sink, no `consecutive_failures`.
     if lease.node_type == NodeType::CodexVm && is_account_model_unsupported_failure(failure) {
-        let dur_ms = MODEL_COOLDOWN_LADDER_MS[0];
         let scope = lease.model.clone();
-        {
+        let dur_ms = {
             let mut st = node_rt.inner.lock();
             let entry = st
                 .model_cooldowns
@@ -528,13 +528,24 @@ pub fn apply_failure(
                     reason: CompactString::const_new(ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE),
                     ladder_step: 0,
                 });
+            let step = if lease.is_probe_one {
+                entry.ladder_step
+            } else {
+                let s = entry.ladder_step;
+                entry.ladder_step =
+                    (entry.ladder_step + 1).min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                s
+            };
+            let dur_ms =
+                MODEL_COOLDOWN_LADDER_MS[(step as usize).min(MODEL_COOLDOWN_LADDER_MS.len() - 1)];
             let target_until = now_ms.saturating_add(dur_ms);
             if entry.until_ms <= now_ms || target_until >= entry.until_ms {
                 entry.until_ms = target_until;
                 entry.reason = CompactString::const_new(ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
             }
             st.sync_fast(&node_rt.fast);
-        }
+            dur_ms
+        };
         events.emit(
             SchedulerEventKind::NodeCooldown,
             Some(lease.resolved_pool_id.clone()),
@@ -2213,6 +2224,33 @@ mod tests {
             assert_eq!(st.node_cooldown_until_ms, 0);
             assert_eq!(st.consecutive_failures, 0);
             assert_eq!(st.sink_seq, 0);
+        }
+
+        // A second hit after the first cooldown expired backs off to the next ladder step.
+        let later = 5_000 + MODEL_COOLDOWN_LADDER_MS[0] + 1;
+        assert_eq!(
+            apply_failure(
+                &mk_lease(&codex_key, NodeType::CodexVm),
+                &unsupported,
+                None,
+                &nodes,
+                &poison_tracker,
+                &provider_last_healthy,
+                &sink_counter,
+                &delta_ring,
+                &events,
+                later,
+            ),
+            FailureVerdict::Recorded
+        );
+        {
+            let st = codex_node.inner.lock();
+            let mc = st
+                .model_cooldowns
+                .get("gpt-6.2-sol")
+                .expect("second signature 400 must extend the model cooldown");
+            assert_eq!(mc.until_ms, later + MODEL_COOLDOWN_LADDER_MS[1]);
+            assert_eq!(mc.ladder_step, 2);
         }
     }
 
