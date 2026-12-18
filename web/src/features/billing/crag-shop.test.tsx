@@ -564,23 +564,31 @@ describe('CRAG buyer presentation and activation wire', () => {
   )
 
   it('times out an application, then preserves an unconfirmed result until the original order confirms it', async () => {
-    vi.useFakeTimers()
     state.values[3] = [{ ...order, activation: { state: 'ready_to_apply' } }]
     vi.mocked(cragDeviceApi)
       .mockImplementationOnce(
         (_path, opts) =>
           new Promise((_resolve, reject) => {
-            opts?.signal?.addEventListener('abort', () =>
-              reject(new DOMException('timeout', 'AbortError'))
-            )
+            const signal = opts?.signal
+            signal?.addEventListener('abort', () => reject(signal.reason))
           })
       )
       .mockRejectedValueOnce(new TypeError('offline'))
     render(true)
-    click('应用到本机')
-    await vi.advanceTimersByTimeAsync(15_000)
+    const nativeTimeout = AbortSignal.timeout
+    const timeout = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockImplementationOnce(() => nativeTimeout(1))
+    try {
+      click('应用到本机')
+      expect(timeout).toHaveBeenCalledWith(15_000)
+    } finally {
+      timeout.mockRestore()
+    }
+    await vi.waitFor(() => {
+      expect(render(true)).toContain('未能确认本机订阅到账')
+    })
     const html = render(true)
-    expect(html).toContain('未能确认本机订阅到账')
     expect(html).toContain('核对原订单')
     expect(html).not.toContain('订阅额度已加入此服务器')
     vi.mocked(cragDeviceApi).mockResolvedValueOnce({
