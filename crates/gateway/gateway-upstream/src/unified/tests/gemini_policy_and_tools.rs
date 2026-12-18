@@ -1750,6 +1750,33 @@ pub(super) fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks
     });
     eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
 
+    for (body, reason) in [
+        (
+            "PERMISSION_DENIED: User location is not supported for the API use.",
+            "location_unsupported",
+        ),
+        (
+            "VALIDATION_REQUIRED: verify your account with captcha",
+            "verification_required",
+        ),
+    ] {
+        apply_upstream_response_telemetry(
+            &eng,
+            "gemini_env:g_sse".into(),
+            StatusCode::FORBIDDEN,
+            &HeaderMap::new(),
+            Some(body),
+        );
+        assert_eq!(
+            eng.live_snapshot().nodes[0].unschedulable_reason.as_deref(),
+            Some(reason)
+        );
+        eng.unrest(scheduler_proto::UnrestRequest {
+            node_key: "gemini_env:g_sse".into(),
+            ..Default::default()
+        });
+    }
+
     let pending = PendingAttemptFailure::from_gemini_canonical(
         CanonicalStreamError {
             code: CompactString::const_new("gemini_account_verification_required"),
@@ -2703,7 +2730,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         body_lens.lock().unwrap().clear();
         let mut bindings = BTreeMap::new();
         bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
-        let (runner, _engine, _gemini_client, _usage, _attempts) = build_runner(bindings, false);
+        let (runner, _engine, _gemini_client, _usage, attempts) = build_runner(bindings, false);
         let mut contents = vec![json!({
             "role": "user",
             "parts": [{ "text": "Opening task: fix auth module" }]
@@ -2757,6 +2784,12 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             observed_lens.len() >= 2
                 && observed_lens.last().unwrap() < observed_lens.first().unwrap(),
             "gateway reactive compact retry must shrink body across attempts: {observed_lens:?}"
+        );
+        let rows = attempts.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].queue_wait_ms.is_some(),
+            "unlogged trim consumed the lease wait"
         );
     }
 

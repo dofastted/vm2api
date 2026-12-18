@@ -983,13 +983,15 @@ pub fn to_scheduler_quota_headers_with_context(
 }
 
 pub(crate) fn is_proxy_edge_403(text_lower: &str) -> bool {
+    is_edge_challenge(text_lower) || text_lower.contains("proxy") || text_lower.contains("captcha")
+}
+
+fn is_edge_challenge(text_lower: &str) -> bool {
     text_lower.contains("<html")
         || text_lower.contains("<!doctype")
         || text_lower.contains("cloudflare")
         || text_lower.contains("cf-ray")
         || text_lower.contains("just a moment")
-        || text_lower.contains("proxy")
-        || text_lower.contains("captcha")
         || text_lower.contains("turnstile")
         || text_lower.contains("challenge-platform")
 }
@@ -1941,19 +1943,34 @@ fn is_gemini_capacity_or_rate_limit_text(text_lower: &str) -> bool {
         || text_lower.contains("too many requests")
 }
 
-fn is_gemini_auth_switch_text(text_lower: &str) -> bool {
-    text_lower.contains("gemini_account_verification_required")
-        || text_lower.contains("validation_required")
-        || text_lower.contains("verification_required")
-        || text_lower.contains("requires verification")
-        || text_lower.contains("verify your account")
-        || text_lower.contains("reauth_required")
-        || text_lower.contains("gemini_location_unsupported")
-        || text_lower.contains("user location is not supported")
+fn gemini_auth_reason(text_lower: &str) -> Option<(&'static str, Option<&'static str>)> {
+    if is_identity_verification_required(text_lower)
+        || text_lower.contains("account verification required")
+        || text_lower.contains("captcha required")
+        || text_lower.contains("captcha_required")
+        || (text_lower.contains("captcha") && text_lower.contains("verify"))
+    {
+        return Some((
+            "gemini_account_verification_required",
+            Some("VALIDATION_REQUIRED"),
+        ));
+    }
+    if text_lower.contains("location_unsupported")
+        || text_lower.contains("unsupported_region")
+        || text_lower.contains("unsupported region")
+        || text_lower.contains("unsupported location")
+        || text_lower.contains("location is not supported")
+        || text_lower.contains("region is not supported")
+        || text_lower.contains("not available in your region")
+    {
+        return Some(("gemini_location_unsupported", Some("UNSUPPORTED_REGION")));
+    }
+    (text_lower.contains("reauth_required")
         || text_lower.contains("gemini_auth_failed")
         || text_lower.contains("gemini_oauth_required")
         || text_lower.contains("gemini_client_unsupported")
-        || text_lower.contains("unauthenticated")
+        || text_lower.contains("unauthenticated"))
+    .then_some(("gemini_auth_failed", None))
 }
 
 fn is_gemini_maintenance_draining_text(text_lower: &str) -> bool {
@@ -1986,6 +2003,17 @@ fn is_gemini_proxy_or_transport_text(text_lower: &str) -> bool {
     text_lower.contains("gemini_proxy_error")
         || text_lower.contains("gemini_proxy_unavailable")
         || is_proxy_edge_403(text_lower)
+}
+
+// Google verification instructions may mention a CAPTCHA or ask the user to
+// disable a proxy. Only explicit transport evidence takes priority over them.
+fn is_gemini_proxy_403(text_lower: &str) -> bool {
+    is_edge_challenge(text_lower)
+        || text_lower.contains("proxy error")
+        || text_lower.contains("proxy_error")
+        || text_lower.contains("proxy_unavailable")
+        || text_lower.contains("proxy authentication required")
+        || text_lower.contains("proxy connection failed")
 }
 
 fn is_gemini_worker_or_timeout_text(text_lower: &str) -> bool {
@@ -2028,7 +2056,7 @@ pub fn classify_gemini_upstream_response(
 
     // A proxy can echo an upstream credential error in its own 403 response.
     // Never let that text install an account lock, including on the SSE path.
-    if code == 403 && is_gemini_proxy_or_transport_text(&text_lower) {
+    if code == 403 && is_gemini_proxy_403(&text_lower) {
         return UpstreamHttpClassification {
             error_class: ErrorClass::Transport,
             retryable: true,
@@ -2106,27 +2134,19 @@ pub fn classify_gemini_upstream_response(
         };
     }
 
-    if is_gemini_auth_switch_text(&text_lower) {
-        let reason = if is_identity_verification_required(&text_lower) {
-            CompactString::const_new("gemini_account_verification_required")
-        } else if text_lower.contains("location_unsupported")
-            || text_lower.contains("unsupported location")
-            || text_lower.contains("unsupported_region")
-        {
-            CompactString::const_new("gemini_location_unsupported")
-        } else {
-            CompactString::const_new("gemini_auth_failed")
-        };
+    if let Some((reason, upstream_reason)) = gemini_auth_reason(&text_lower) {
         return UpstreamHttpClassification {
             error_class: ErrorClass::AuthError,
             retryable: true,
             retry_same_account: false,
             auth_dead: true,
             refusal: false,
-            reason,
+            reason: CompactString::const_new(reason),
             retry_after_sec,
             wording_only_ban: false,
-            upstream_reason: extract_structured_upstream_reason(&text_lower),
+            upstream_reason: upstream_reason
+                .map(CompactString::const_new)
+                .or_else(|| extract_structured_upstream_reason(&text_lower)),
             action_url: extract_google_action_url(raw),
             ..Default::default()
         };
@@ -2405,10 +2425,27 @@ pub fn apply_upstream_response_telemetry(
     let mode = engine.credential_health_mode_for(&node_key);
     let suppress_wording_ban_lock = mode == scheduler_proto::CredentialHealthMode::Enforce
         && body_snippet.is_some_and(|b| is_wording_only_ban_text(&b.to_ascii_lowercase()));
-    let gemini_proxy_403 = status == StatusCode::FORBIDDEN
-        && node_key.starts_with("gemini_env:")
-        && body_snippet.is_some_and(|b| is_gemini_proxy_or_transport_text(&b.to_ascii_lowercase()));
-    let effective_auth_dead = signals.auth_dead && !suppress_wording_ban_lock && !gemini_proxy_403;
+    let mut auth_dead_reason = signals.auth_dead.then(|| {
+        signals
+            .auth_dead_reason
+            .unwrap_or_else(|| CompactString::const_new("auth_dead"))
+    });
+    if status == StatusCode::FORBIDDEN && node_key.starts_with("gemini_env:") {
+        // Passive telemetry precedes the release report. Use the same specific
+        // evidence here so that the first observation cannot install a reauth lock.
+        let class = classify_gemini_upstream_response(status, headers, body_snippet, now_ms);
+        auth_dead_reason = match class.reason.as_str() {
+            "gemini_proxy_error" => None,
+            "gemini_account_verification_required" => {
+                Some(CompactString::const_new("verification_required"))
+            }
+            "gemini_location_unsupported" => Some(CompactString::const_new("location_unsupported")),
+            _ => auth_dead_reason,
+        };
+    }
+    if suppress_wording_ban_lock {
+        auth_dead_reason = None;
+    }
 
     let has_any = util_5h.is_some()
         || util_7d.is_some()
@@ -2416,7 +2453,7 @@ pub fn apply_upstream_response_telemetry(
         || signals.quota.quota_reset_5h_at_ms.is_some()
         || signals.quota.quota_reset_7d_at_ms.is_some()
         || signals.codex_credits.is_some()
-        || effective_auth_dead;
+        || auth_dead_reason.is_some();
 
     if !has_any {
         return None;
@@ -2424,20 +2461,8 @@ pub fn apply_upstream_response_telemetry(
 
     let upd = NodeTelemetryUpdate {
         node_key,
-        schedulable: if effective_auth_dead {
-            Some(false)
-        } else {
-            None
-        },
-        unschedulable_reason: if effective_auth_dead {
-            Some(Some(
-                signals
-                    .auth_dead_reason
-                    .unwrap_or_else(|| CompactString::const_new("auth_dead")),
-            ))
-        } else {
-            None
-        },
+        schedulable: auth_dead_reason.as_ref().map(|_| false),
+        unschedulable_reason: auth_dead_reason.map(Some),
         quota_util_5h_pct: util_5h,
         quota_util_7d_pct: util_7d,
         quota_fable_util_7d_pct: util_fable_7d,
@@ -2837,6 +2862,56 @@ mod tests {
             0,
         );
         assert!(!generic_409.retryable);
+    }
+
+    #[test]
+    fn gemini_review_verification_beats_incidental_proxy_and_captcha() {
+        for body in [
+            "VALIDATION_REQUIRED: verify your account with captcha",
+            "Identity verification is required. Disable your proxy.",
+            "Account verification required: complete the CAPTCHA",
+        ] {
+            let class = classify_gemini_canonical_error(403, "PERMISSION_DENIED", body);
+            assert_eq!(
+                class.reason, "gemini_account_verification_required",
+                "{body}"
+            );
+            assert_eq!(
+                class.upstream_reason.as_deref(),
+                Some("VALIDATION_REQUIRED")
+            );
+            assert!(!class.html_or_edge_403 && class.auth_dead);
+        }
+        for body in [
+            "proxy error: VALIDATION_REQUIRED",
+            "<html>captcha</html>",
+            "gemini_proxy_unavailable",
+        ] {
+            let class = classify_gemini_canonical_error(403, "PERMISSION_DENIED", body);
+            assert_eq!(class.error_class, ErrorClass::Transport);
+            assert!(class.html_or_edge_403 && !class.auth_dead);
+        }
+    }
+
+    #[test]
+    fn gemini_review_plain_region_rejection_keeps_location_reason() {
+        for body in [
+            "User location is not supported for the API use.",
+            "Unsupported region",
+            "Unsupported location",
+            "UNSUPPORTED_REGION",
+            "This service is not available in your region.",
+        ] {
+            let class = classify_gemini_upstream_response(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Some(body),
+                0,
+            );
+            assert_eq!(class.reason, "gemini_location_unsupported", "{body}");
+            assert_eq!(class.upstream_reason.as_deref(), Some("UNSUPPORTED_REGION"));
+            assert!(!class.html_or_edge_403 && class.auth_dead);
+        }
     }
 
     #[test]

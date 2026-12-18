@@ -217,6 +217,7 @@ pub struct CragGeminiResponse<Body = CodexBodyStream> {
 
 #[derive(Default)]
 struct AdmissionBackoff {
+    generation: u64,
     last_failure: Option<Instant>,
     blocked_until: Option<Instant>,
     probe_after: Option<Instant>,
@@ -236,9 +237,17 @@ impl AdmissionBackoff {
         false
     }
 
-    fn record(&mut self, started: Instant, timeout: bool) {
+    fn recovered(&mut self) {
+        *self = Self {
+            generation: self.generation.wrapping_add(1),
+            ..Self::default()
+        };
+    }
+
+    fn record(&mut self, generation: u64, started: Instant, timeout: bool) {
         let now = Instant::now();
-        if self.blocked_until.is_some_and(|until| until > now) {
+        // A check that began before a valid reply cannot reopen the recovered host.
+        if self.generation != generation || self.blocked_until.is_some_and(|until| until > now) {
             return;
         }
         // One timeout must still permit switching environments. The consecutive
@@ -1620,9 +1629,13 @@ impl CragGeminiClient {
         let Some(id) = id.filter(|id| !id.is_empty()) else {
             return Err(DENIED);
         };
-        if !self.admission_backoff.lock().allow(Instant::now()) {
-            return Err(UNAVAILABLE);
-        }
+        let generation = {
+            let mut backoff = self.admission_backoff.lock();
+            if !backoff.allow(Instant::now()) {
+                return Err(UNAVAILABLE);
+            }
+            backoff.generation
+        };
         let (socket, _) = resolve_gemini_host_socket_path(
             self.host_socket_override.as_deref(),
             std::env::var("KIN_GEMINI_HOST_SOCKET").ok().as_deref(),
@@ -1702,11 +1715,11 @@ impl CragGeminiClient {
         if matches!(result, Err(_) | Ok(Err(UNAVAILABLE))) {
             self.admission_backoff
                 .lock()
-                .record(started, result.is_err());
+                .record(generation, started, result.is_err());
         } else {
             // A valid response (including an explicit refusal) proves the host
             // is responsive, even when another in-flight check opened backoff.
-            *self.admission_backoff.lock() = AdmissionBackoff::default();
+            self.admission_backoff.lock().recovered();
         }
         result.unwrap_or(Err(UNAVAILABLE))
     }
@@ -3573,6 +3586,26 @@ mod tests {
         );
         *mode.lock() = (StatusCode::OK, r#"{"allowed":true}"#);
         assert_eq!(client.host_admission(Some("second")).await, Ok(()));
+
+        // Two older checks stall on the legacy fallback while another env recovers.
+        admits.store(0, Ordering::SeqCst);
+        *mode.lock() = (StatusCode::NOT_FOUND, "{}");
+        let recovery = async {
+            while admits.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+            *mode.lock() = (StatusCode::OK, r#"{"allowed":true}"#);
+            client.host_admission(Some("live")).await
+        };
+        let (a, b, live) = tokio::join!(
+            client.host_admission(Some("old-a")),
+            client.host_admission(Some("old-b")),
+            tokio::time::timeout(Duration::from_secs(1), recovery),
+        );
+        assert_eq!(live.unwrap(), Ok(()));
+        assert_eq!(a, Err("gemini_admission_unavailable"));
+        assert_eq!(b, Err("gemini_admission_unavailable"));
+        assert_eq!(client.host_admission(Some("still-live")).await, Ok(()));
 
         // Only the host's own refusal is `gemini_environment_conflict`; a draining, failing or
         // stalled host is not a verdict on the account.

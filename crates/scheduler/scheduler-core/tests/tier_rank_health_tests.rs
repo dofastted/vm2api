@@ -4892,6 +4892,61 @@ async fn gemini_health_403_survives_drain_and_hydration() {
 }
 
 #[tokio::test]
+async fn gemini_unrest_keeps_operator_stop_until_explicit_enable() {
+    for direct in [false, true] {
+        let eng = gemini_health_pool(&["a"]);
+        eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+        let set_enabled = |enabled: bool| {
+            eng.update_telemetry_from(
+                TelemetrySource::ControlPlane,
+                TelemetryBatchRequest {
+                    source: TelemetrySource::ControlPlane,
+                    nodes: vec![NodeTelemetryUpdate {
+                        node_key: "gemini_env:a".into(),
+                        schedulable: Some(enabled),
+                        unschedulable_reason: Some((!enabled).then(|| "manual_off".into())),
+                        ..Default::default()
+                    }],
+                },
+            );
+        };
+        eng.observe_health(HealthObserveRequest {
+            node_key: "gemini_env:a".into(),
+            source: "inference".into(),
+            http_status: Some(403),
+            error_code: Some("auth_dead".into()),
+            ..Default::default()
+        });
+        set_enabled(false);
+        if direct {
+            eng.credential_replaced(HealthCredentialReplacedRequest {
+                node_key: "gemini_env:a".into(),
+                ..Default::default()
+            });
+        } else {
+            eng.unrest(UnrestRequest {
+                node_key: "gemini_env:a".into(),
+                credential_replaced: true,
+                ..Default::default()
+            });
+        }
+        let live = eng.live_snapshot();
+        assert!(
+            !live.nodes[0].schedulable,
+            "credential recovery undid manual_off"
+        );
+        assert_eq!(
+            live.nodes[0].unschedulable_reason.as_deref(),
+            Some("manual_off")
+        );
+        assert!(eng.acquire(gemini_health_req("stopped")).await.is_err());
+        set_enabled(true);
+        let next = eng.acquire(gemini_health_req("enabled")).await.unwrap();
+        release_ok(&eng, &next.lease_id);
+    }
+}
+
+#[tokio::test]
 async fn gemini_review_inflight_success_respects_admin_stop() {
     for reason in [
         "manual_off",

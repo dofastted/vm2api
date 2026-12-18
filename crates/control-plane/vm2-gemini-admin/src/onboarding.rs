@@ -514,7 +514,8 @@ impl GeminiPanel {
             .and_then(|o| o.get("status"))
             .and_then(Value::as_str);
         let started = if status == Some("completed") {
-            self.release_onboarded(id).await;
+            // A reset with no remaining steps merely echoes the old completion.
+            // Only a completed onboarding-step can release credential restrictions.
             false
         } else {
             self.sync_gate(id).await;

@@ -733,7 +733,7 @@ struct CodexCancelDrainCtx<'a> {
     saw_error_event: &'a mut bool,
     saw_refusal: &'a mut bool,
     observed_stop_reason: &'a mut Option<String>,
-    stream_error_code: &'a mut Option<CompactString>,
+    stream_error: &'a mut Option<gateway_ir::CanonicalStreamError>,
     first_token_ms: &'a mut Option<i64>,
     started_at: Instant,
     id_map: &'a AttemptIdMap,
@@ -891,7 +891,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                     ctx.started_at,
                     ctx.first_token_ms,
                     ctx.observed_stop_reason,
-                    ctx.stream_error_code,
+                    ctx.stream_error,
                 );
                 let out_bytes = encode_stream_events(
                     raw_evs,
@@ -947,7 +947,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                             ctx.started_at,
                             ctx.first_token_ms,
                             ctx.observed_stop_reason,
-                            ctx.stream_error_code,
+                            ctx.stream_error,
                         );
                         let out_bytes = encode_stream_events(
                             tail_evs,
@@ -1225,7 +1225,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         saw_error_event: &mut saw_error_event,
                         saw_refusal: &mut saw_refusal,
                         observed_stop_reason: &mut observed_stop_reason,
-                        stream_error_code: &mut stream_error_code,
+                        stream_error: &mut stream_error,
                         first_token_ms: &mut first_token_ms,
                         started_at,
                         id_map: &id_map,
@@ -1339,7 +1339,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             saw_error_event: &mut saw_error_event,
                             saw_refusal: &mut saw_refusal,
                             observed_stop_reason: &mut observed_stop_reason,
-                            stream_error_code: &mut stream_error_code,
+                            stream_error: &mut stream_error,
                             first_token_ms: &mut first_token_ms,
                             started_at,
                             id_map: &id_map,
@@ -1494,7 +1494,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                                         saw_error_event: &mut saw_error_event,
                                         saw_refusal: &mut saw_refusal,
                                         observed_stop_reason: &mut observed_stop_reason,
-                                        stream_error_code: &mut stream_error_code,
+                                        stream_error: &mut stream_error,
                                         first_token_ms: &mut first_token_ms,
                                         started_at,
                                         id_map: &id_map,

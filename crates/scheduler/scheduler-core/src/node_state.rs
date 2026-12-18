@@ -511,6 +511,13 @@ impl Default for NodeMutable {
 }
 
 impl NodeMutable {
+    /// Clearing a credential restriction must leave a separate operator stop in force.
+    pub(crate) fn clear_credential_lock(&mut self) {
+        self.dataplane_locked_unschedulable = false;
+        self.schedulable = self.gemini_operator_stop.is_none();
+        self.unschedulable_reason = self.gemini_operator_stop.clone();
+    }
+
     /// A committed inference can supersede an authentication rejection, but
     /// must never enable a manually disabled or permanently banned environment.
     pub(crate) fn recover_gemini_inference_lock(&mut self) {
@@ -521,9 +528,7 @@ impl NodeMutable {
                 Some("auth_dead" | "reauth_required" | "auth_error")
             )
         {
-            self.dataplane_locked_unschedulable = false;
-            self.schedulable = self.gemini_operator_stop.is_none();
-            self.unschedulable_reason = self.gemini_operator_stop.clone();
+            self.clear_credential_lock();
         }
     }
 

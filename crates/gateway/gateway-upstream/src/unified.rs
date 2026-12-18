@@ -1522,7 +1522,9 @@ impl FailoverRunner {
                 slot_ctx.channel = target_channel;
                 total_hops += 1;
                 hop_in_slot += 1;
-                let attempt_queue_wait_ms = lease_queue_wait_ms.take();
+                // Silent repairs and transport fallbacks reuse the lease. Only a
+                // logged pre-commit failure can consume its wait before the final row.
+                let attempt_queue_wait_ms = lease_queue_wait_ms;
                 let hop_started_at = Instant::now();
                 let hop_started_ms = self.engine().now_ms();
                 if hop_in_slot > 1 {
@@ -1532,11 +1534,11 @@ impl FailoverRunner {
                     });
                 }
                 let mut diagnostics = selection.clone();
-                let make_attempt_log = |diagnostics: &AttemptDiagnostics,
-                                        upstream_status: Option<i32>,
-                                        upstream_type: Option<String>,
-                                        error_scope: &'static str,
-                                        upstream_body: Option<String>|
+                let mut make_attempt_log = |diagnostics: &AttemptDiagnostics,
+                                            upstream_status: Option<i32>,
+                                            upstream_type: Option<String>,
+                                            error_scope: &'static str,
+                                            upstream_body: Option<String>|
                  -> UnifiedAttemptLogCtx<'_> {
                     let engine = Arc::clone(self.engine());
                     let scope = diagnostics.cooldown_scope.clone();
@@ -1551,7 +1553,7 @@ impl FailoverRunner {
                         diagnostics: diagnostics.clone(),
                         hop_started_ms,
                         now_ms: self.engine().now_ms(),
-                        queue_wait_ms: attempt_queue_wait_ms,
+                        queue_wait_ms: lease_queue_wait_ms.take(),
                         scheduling_ms: attempt_scheduling_ms,
                         upstream_status,
                         upstream_type,

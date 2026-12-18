@@ -1945,12 +1945,10 @@ pub fn unrest_node(
                                 st.unschedulable_reason.as_deref(),
                             ))
                     {
-                        st.dataplane_locked_unschedulable = false;
                         if !st.schedulable {
-                            st.schedulable = true;
-                            st.unschedulable_reason = None;
                             cleared_cooldowns += 1;
                         }
+                        st.clear_credential_lock();
                     }
                     st.consecutive_failures = 0;
                     st.anti_avalanche_soft_sinks = 0;
