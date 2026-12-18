@@ -1,7 +1,13 @@
 import { type ReactElement, type ReactNode } from 'react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+  environmentManager,
+} from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '@/lib/api'
 import { useCreateExit } from './create-exit-field'
 import { VmDetailBody, VmDetailPage } from './detail-page'
 import { VmListEmptyState, VmListPage } from './list-page'
@@ -37,7 +43,10 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
   }
 })
 
-vi.mock('@/lib/api', () => ({ api: vi.fn(), isApiError: () => false }))
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>()
+  return { ...actual, api: vi.fn() }
+})
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
   useNavigate: () => vi.fn(),
@@ -405,7 +414,12 @@ describe('VM today sort wording and query convergence', () => {
 })
 
 describe('OfficialCcCard cross-tab progress tracking', () => {
+  const defaultIsServer = environmentManager.isServer()
+
   afterEach(() => {
+    environmentManager.setIsServer(() => defaultIsServer)
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
     vi.resetModules()
     vi.doUnmock('react')
     vi.doUnmock('@tanstack/react-query')
@@ -413,7 +427,9 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
     vi.doUnmock('@/lib/api')
   })
 
-  async function setupStatefulQueryHarness() {
+  async function setupStatefulQueryHarness(opts?: {
+    retry?: boolean | number | ((failureCount: number, error: Error) => boolean)
+  }) {
     vi.resetModules()
     const states: unknown[] = []
     const refs: Array<{ current: unknown }> = []
@@ -522,8 +538,10 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
     hookImpls = reactHooks
     vi.doMock('react', () => reactHooks)
 
+    const actualApi =
+      await vi.importActual<typeof import('@/lib/api')>('@/lib/api')
     const apiMock = vi.fn()
-    vi.doMock('@/lib/api', () => ({ api: apiMock, isApiError: () => false }))
+    vi.doMock('@/lib/api', () => ({ ...actualApi, api: apiMock }))
     const toastMock = {
       success: vi.fn(),
       error: vi.fn(),
@@ -536,7 +554,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       typeof import('@tanstack/react-query')
     >('@tanstack/react-query')
     const client = new actualRQ.QueryClient({
-      defaultOptions: { queries: { retry: false } },
+      defaultOptions: { queries: { retry: opts?.retry ?? false } },
     })
     vi.doMock('@tanstack/react-query', () => ({
       ...actualRQ,
@@ -624,8 +642,12 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
     }
   }
 
-  async function setupStatefulOfficialCcCard() {
-    const h = await setupStatefulQueryHarness()
+  async function setupStatefulOfficialCcCard(opts?: {
+    retry?: boolean | number | ((failureCount: number, error: Error) => boolean)
+  }) {
+    vi.useFakeTimers()
+    environmentManager.setIsServer(() => false)
+    const h = await setupStatefulQueryHarness(opts)
     const { OfficialCcCard } = await import('./official-cc-card')
 
     let lastProps = { vmId: 'vm-01', enabled: false }
@@ -641,15 +663,33 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       } while (h.isRerenderRequested() && guard++ < 15)
     }
 
-    const findButtons = (
+    const advancePoll = async (ms = 2500, props = lastProps) => {
+      await vi.advanceTimersByTimeAsync(ms)
+      await flush(props)
+    }
+
+    const findElements = (
       node: ReactNode,
       pred: (el: ReactElement<Record<string, unknown>>) => boolean
     ): Array<ReactElement<Record<string, unknown>>> => {
       if (!node || typeof node !== 'object') return []
-      if (Array.isArray(node)) return node.flatMap((c) => findButtons(c, pred))
+      if (Array.isArray(node)) return node.flatMap((c) => findElements(c, pred))
       const el = node as ReactElement<Record<string, unknown>>
       const out = pred(el) ? [el] : []
-      return [...out, ...findButtons(el.props?.children as ReactNode, pred)]
+      return [...out, ...findElements(el.props?.children as ReactNode, pred)]
+    }
+
+    const textOf = (node: ReactNode): string => {
+      if (node == null || typeof node === 'boolean') return ''
+      if (typeof node === 'string' || typeof node === 'number') {
+        return String(node)
+      }
+      if (Array.isArray(node)) return node.map(textOf).join('')
+      if (typeof node === 'object') {
+        const el = node as ReactElement<Record<string, unknown>>
+        return textOf(el.props?.children as ReactNode)
+      }
+      return ''
     }
 
     const latestBootstrapQueryOpts = () =>
@@ -666,12 +706,74 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       apiMock: h.apiMock,
       toastMock: h.toastMock,
       flush,
-      findButtons,
+      advancePoll,
+      findButtons: findElements,
+      findElements,
+      textOf,
       latestBootstrapQueryOpts,
       getTree: () => lastTree,
-      unmount: h.unmount,
+      unmount: () => {
+        h.unmount()
+        h.client.clear()
+      },
     }
   }
+
+  it('drives officialCcBootstrapQueryOptions polling across transient 503 retries using a real QueryObserver and timers', async () => {
+    vi.useFakeTimers()
+    environmentManager.setIsServer(() => false)
+    const { api } = await import('@/lib/api')
+    const apiMock = vi.mocked(api)
+    apiMock.mockReset()
+    apiMock
+      .mockResolvedValueOnce({ status: { status: 'running', step: 'hello' } })
+      .mockRejectedValueOnce(new ApiError('上游超时', 503))
+      .mockRejectedValueOnce(new ApiError('上游超时', 503))
+      .mockResolvedValueOnce({
+        status: { status: 'ok', subscription_type: 'max' },
+      })
+
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: {
+          // 沿用 main.tsx 全局重试策略：非 401 重试 1 次
+          retry: (failureCount, error) =>
+            error instanceof ApiError && error.status === 401
+              ? false
+              : failureCount < 1,
+        },
+      },
+    })
+    const observer = new QueryObserver(
+      client,
+      officialCcBootstrapQueryOptions('vm-01', true)
+    )
+    const unsub = observer.subscribe(() => {})
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(apiMock).toHaveBeenCalledTimes(1)
+      expect(observer.getCurrentResult().data?.status?.status).toBe('running')
+
+      // 2500ms 触发首次轮询，连遇两次 503（1000ms 重试）耗尽全局重试 -> 进入 isError 但缓存仍为 running
+      await vi.advanceTimersByTimeAsync(2500)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(apiMock).toHaveBeenCalledTimes(3)
+      expect(observer.getCurrentResult().isError).toBe(true)
+      expect(observer.getCurrentResult().data?.status?.status).toBe('running')
+
+      // 再过 2500ms 真实轮询计时器仍触发并恢复为终态 ok，随后自动停表
+      await vi.advanceTimersByTimeAsync(2500)
+      expect(apiMock).toHaveBeenCalledTimes(4)
+      expect(observer.getCurrentResult().isError).toBe(false)
+      expect(observer.getCurrentResult().data?.status?.status).toBe('ok')
+
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(apiMock).toHaveBeenCalledTimes(4)
+    } finally {
+      unsub()
+      client.clear()
+    }
+  })
 
   it('keeps zero requests when account tab is unvisited, and tracks running job across tabs to ok/error then stops polling', async () => {
     const h = await setupStatefulOfficialCcCard()
@@ -687,8 +789,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
 
       // 2. 切入账号页签（enabled=true），观测到 running
       await h.flush({ vmId: 'vm-01', enabled: true })
-      await new Promise((r) => setTimeout(r, 0))
-      await h.flush({ vmId: 'vm-01', enabled: true })
+      await h.advancePoll(0, { vmId: 'vm-01', enabled: true })
       expect(h.apiMock).toHaveBeenCalledTimes(1)
       const q = h.client
         .getQueryCache()
@@ -704,7 +805,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
       expect(intervalFn(q)).toBe(2500)
 
-      // 4. 下一次轮询返回终态 ok（模拟定时器触发 refetch）：发完成提示、失效详情/概览、停止轮询并关闭查询
+      // 4. 真实 2.5s 轮询计时器触发下一次请求返回终态 ok：发完成提示、失效详情/概览、停止轮询并关闭查询
       h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
       h.client.setQueryData(['panel', 'dashboard'], { ok: true })
       h.apiMock.mockImplementation(async () => ({
@@ -714,8 +815,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
           telemetry_official: true,
         },
       }))
-      await q?.fetch()
-      await h.flush({ vmId: 'vm-01', enabled: false })
+      await h.advancePoll(2500, { vmId: 'vm-01', enabled: false })
 
       expect(h.toastMock.success).toHaveBeenCalledWith(
         '官方初装完成 · max · 遥测已对齐'
@@ -728,6 +828,8 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       ).toBe(true)
       expect(intervalFn(q)).toBe(false)
       expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+      await h.advancePoll(5000, { vmId: 'vm-01', enabled: false })
+      expect(h.apiMock).toHaveBeenCalledTimes(2)
     } finally {
       h.unmount()
     }
@@ -740,8 +842,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         status: { status: 'running', step: 'login' },
       })
       await h.flush({ vmId: 'vm-01', enabled: true })
-      await new Promise((r) => setTimeout(r, 0))
-      await h.flush({ vmId: 'vm-01', enabled: true })
+      await h.advancePoll(0, { vmId: 'vm-01', enabled: true })
 
       await h.flush({ vmId: 'vm-01', enabled: false })
       expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
@@ -754,8 +855,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       const q = h.client
         .getQueryCache()
         .find({ queryKey: ['panel', 'vm', 'vm-01', 'official-cc'] })
-      await q?.fetch()
-      await h.flush({ vmId: 'vm-01', enabled: false })
+      await h.advancePoll(2500, { vmId: 'vm-01', enabled: false })
 
       expect(h.toastMock.error).toHaveBeenCalledWith(
         'timed out。首次对话超时，可在本页重新执行一次官方初装。'
@@ -771,6 +871,8 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       ) => number | false
       expect(intervalFn(q)).toBe(false)
       expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+      await h.advancePoll(5000, { vmId: 'vm-01', enabled: false })
+      expect(h.apiMock).toHaveBeenCalledTimes(2)
     } finally {
       h.unmount()
     }
@@ -795,8 +897,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
 
       // 1. 打开账号页签，旧状态为 ok
       await h.flush({ vmId: 'vm-01', enabled: true })
-      await new Promise((r) => setTimeout(r, 0))
-      await h.flush({ vmId: 'vm-01', enabled: true })
+      await h.advancePoll(0, { vmId: 'vm-01', enabled: true })
       expect(h.toastMock.success).not.toHaveBeenCalled()
 
       // 2. 点击「重新执行官方初装」，POST 尚未返回时就切走页签（enabled=false）
@@ -810,7 +911,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       await h.flush({ vmId: 'vm-01', enabled: false })
       expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
 
-      // 3. POST 返回已排队，随后 GET 读到 running，再下一轮 GET 读到 ok
+      // 3. POST 返回已排队，随后 GET 读到 running，再由真实 2.5s 轮询读到 ok
       h.apiMock.mockImplementation(async (path: string) => {
         if (path.endsWith('/official-cc-bootstrap')) {
           return { status: { status: 'running', step: 'hello' } }
@@ -818,8 +919,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         return {}
       })
       resolvePost({ scheduled: true })
-      await new Promise((r) => setTimeout(r, 0))
-      await h.flush({ vmId: 'vm-01', enabled: false })
+      await h.advancePoll(0, { vmId: 'vm-01', enabled: false })
       expect(h.toastMock.success).toHaveBeenCalledWith(
         '已排入官方初装，正在跟踪进度'
       )
@@ -836,21 +936,197 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       const q = h.client
         .getQueryCache()
         .find({ queryKey: ['panel', 'vm', 'vm-01', 'official-cc'] })
-      await q?.fetch()
-      const callsBeforeFinishFlush = h.apiMock.mock.calls.length
-      await h.flush({ vmId: 'vm-01', enabled: false })
+      await h.advancePoll(2500, { vmId: 'vm-01', enabled: false })
 
       expect(h.toastMock.success).toHaveBeenCalledWith('官方初装完成 · max')
-      expect(h.apiMock).toHaveBeenCalledTimes(callsBeforeFinishFlush)
+      const callsAfterOk = h.apiMock.mock.calls.length
       const intervalFn = h.latestBootstrapQueryOpts()?.refetchInterval as (
         query: unknown
       ) => number | false
       expect(intervalFn(q)).toBe(false)
       expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+      await h.advancePoll(5000, { vmId: 'vm-01', enabled: false })
+      expect(h.apiMock).toHaveBeenCalledTimes(callsAfterOk)
     } finally {
       h.unmount()
     }
   })
+
+  it('isolates an in-flight pre-submit GET that resolves after POST while on overview and blocks duplicate submits until first valid status', async () => {
+    const h = await setupStatefulOfficialCcCard()
+    try {
+      let resolveOldGet: (v: unknown) => void = () => {}
+      let resolvePost: (v: unknown) => void = () => {}
+      let resolveNewGet: (v: unknown) => void = () => {}
+      let getCount = 0
+      h.apiMock.mockImplementation(
+        async (_path: string, init?: { method?: string }) => {
+          if (init?.method === 'POST') {
+            return new Promise((res) => {
+              resolvePost = res
+            })
+          }
+          getCount++
+          if (getCount === 1) {
+            return new Promise((res) => {
+              resolveOldGet = res
+            })
+          }
+          if (getCount === 2) {
+            return new Promise((res) => {
+              resolveNewGet = res
+            })
+          }
+          return {
+            status: { status: 'ok', subscription_type: 'NEW' },
+          }
+        }
+      )
+
+      // 1. 打开账号页签：旧 GET 开始并在途（尚未返回）
+      await h.flush({ vmId: 'vm-01', enabled: true })
+      expect(getCount).toBe(1)
+
+      // 2. 旧 GET 尚在途时点击执行，随后切回概览（enabled=false）
+      const findRunBtn = () =>
+        h.findButtons(
+          h.getTree(),
+          (el) => typeof el.props?.onClick === 'function'
+        )[0]
+      const firstRunBtn = findRunBtn()
+      expect(firstRunBtn.props.disabled).toBe(false)
+      ;(firstRunBtn.props.onClick as () => void)()
+      await h.flush({ vmId: 'vm-01', enabled: false })
+      expect(findRunBtn().props.disabled).toBe(true)
+      // 再次点击应被拦截，不发起第二次 POST
+      ;(findRunBtn().props.onClick as () => void)()
+
+      // 3. POST 返回 scheduled: true，但新 GET 尚未返回，按钮仍应禁用且不会跳过状态读取
+      resolvePost({ scheduled: true })
+      await h.advancePoll(0, { vmId: 'vm-01', enabled: false })
+      expect(getCount).toBe(2)
+      expect(findRunBtn().props.disabled).toBe(true)
+      expect(h.toastMock.success).toHaveBeenCalledTimes(1)
+      expect(h.toastMock.success).toHaveBeenCalledWith(
+        '已排入官方初装，正在跟踪进度'
+      )
+
+      // 4. 提交前的旧 GET 晚于 POST 返回 ok/OLD：不得触发旧任务完成提示或停止跟踪
+      resolveOldGet({ status: { status: 'ok', subscription_type: 'OLD' } })
+      await h.advancePoll(0, { vmId: 'vm-01', enabled: false })
+      expect(h.toastMock.success).toHaveBeenCalledTimes(1)
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
+      expect(findRunBtn().props.disabled).toBe(true)
+
+      // 5. 提交后的新 GET 返回 running，下一轮 2.5s 轮询返回 ok/NEW：只提示一次新任务终态并停止轮询
+      h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
+      h.client.setQueryData(['panel', 'dashboard'], { ok: true })
+      resolveNewGet({ status: { status: 'running', step: 'hello' } })
+      await h.advancePoll(0, { vmId: 'vm-01', enabled: false })
+      expect(h.toastMock.success).toHaveBeenCalledTimes(1)
+
+      await h.advancePoll(2500, { vmId: 'vm-01', enabled: false })
+      expect(h.toastMock.success).toHaveBeenCalledTimes(2)
+      expect(h.toastMock.success).toHaveBeenLastCalledWith('官方初装完成 · NEW')
+      expect(h.toastMock.success).not.toHaveBeenCalledWith('官方初装完成 · OLD')
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+      expect(findRunBtn().props.disabled).toBe(false)
+
+      const callsAtStop = h.apiMock.mock.calls.length
+      await h.advancePoll(5000, { vmId: 'vm-01', enabled: false })
+      expect(h.apiMock).toHaveBeenCalledTimes(callsAtStop)
+      expect(
+        h.apiMock.mock.calls.filter(
+          ([, init]) =>
+            (init as { method?: string } | undefined)?.method === 'POST'
+        )
+      ).toHaveLength(1)
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it.each([
+    {
+      name: 'ok',
+      terminal: {
+        status: { status: 'ok', subscription_type: 'max' },
+      },
+      assertToast: (toastMock: { success: ReturnType<typeof vi.fn> }) =>
+        expect(toastMock.success).toHaveBeenCalledWith('官方初装完成 · max'),
+    },
+    {
+      name: 'error',
+      terminal: {
+        status: { status: 'error', error: 'timed out' },
+      },
+      assertToast: (toastMock: { error: ReturnType<typeof vi.fn> }) =>
+        expect(toastMock.error).toHaveBeenCalledWith(
+          'timed out。首次对话超时，可在本页重新执行一次官方初装。'
+        ),
+    },
+  ])(
+    'keeps polling across transient HTTP 503 retries during running and settles on $name',
+    async ({ terminal, assertToast }) => {
+      const h = await setupStatefulOfficialCcCard({
+        retry: (failureCount, error) =>
+          error instanceof ApiError && error.status === 401
+            ? false
+            : failureCount < 1,
+      })
+      try {
+        const { ApiError: RealApiError } = await import('@/lib/api')
+        h.apiMock
+          .mockResolvedValueOnce({
+            status: { status: 'running', step: 'hello' },
+          })
+          .mockRejectedValueOnce(new RealApiError('服务暂不可用', 503))
+          .mockRejectedValueOnce(new RealApiError('服务暂不可用', 503))
+          .mockResolvedValueOnce(terminal)
+
+        // 1. 账号页读取到 running，随后切回概览（enabled=false）
+        await h.flush({ vmId: 'vm-01', enabled: true })
+        await h.advancePoll(0, { vmId: 'vm-01', enabled: true })
+        await h.flush({ vmId: 'vm-01', enabled: false })
+        expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
+
+        // 2. 2500ms 轮询遇连续两次 503（1000ms 重试耗尽）-> 展示读取失败、保持跟踪、刷新按钮可用
+        await h.advancePoll(2500, { vmId: 'vm-01', enabled: false })
+        await h.advancePoll(1000, { vmId: 'vm-01', enabled: false })
+        expect(h.apiMock).toHaveBeenCalledTimes(3)
+        expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
+        const buttons = h.findButtons(
+          h.getTree(),
+          (el) => typeof el.props?.onClick === 'function'
+        )
+        expect(buttons[0].props.disabled).toBe(true)
+        expect(buttons[1].props.disabled).toBe(false)
+        expect(h.textOf(buttons[1])).toBe('刷新进度')
+        expect(h.textOf(h.getTree())).toContain('状态读取失败')
+        expect(h.toastMock.error).not.toHaveBeenCalled()
+
+        // 3. 下一次 2500ms 轮询恢复并返回终态 ok/error -> 提示终态、失效详情/概览、清除读取失败并停止轮询
+        h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
+        h.client.setQueryData(['panel', 'dashboard'], { ok: true })
+        await h.advancePoll(2500, { vmId: 'vm-01', enabled: false })
+        expect(h.apiMock).toHaveBeenCalledTimes(4)
+        assertToast(h.toastMock)
+        expect(h.textOf(h.getTree())).not.toContain('状态读取失败')
+        expect(
+          h.client.getQueryState(['panel', 'vm', 'vm-01'])?.isInvalidated
+        ).toBe(true)
+        expect(
+          h.client.getQueryState(['panel', 'dashboard'])?.isInvalidated
+        ).toBe(true)
+        expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+
+        await h.advancePoll(5000, { vmId: 'vm-01', enabled: false })
+        expect(h.apiMock).toHaveBeenCalledTimes(4)
+      } finally {
+        h.unmount()
+      }
+    }
+  )
 
   it('registers zero cache observers in VmActionsProvider when slots are provided and one when omitted', async () => {
     const mountWithSlots = async (
