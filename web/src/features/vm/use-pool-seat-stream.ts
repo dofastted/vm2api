@@ -10,6 +10,7 @@ import type {
 } from '@/types/panel-vm'
 import { panelFetch } from '@/lib/api'
 import { hasSession } from '@/lib/session'
+import { isCodexVm } from '@/lib/vm-kind'
 import type {
   GeminiEnvironment,
   GeminiInventory,
@@ -169,9 +170,67 @@ export function mergeGeminiEnvironmentSeat(
   }
 }
 
-/** 会话占位快照只覆盖 Claude 行（`seats_max` 非空）的实时字段；缺席即空闲。 */
+/**
+ * 会话占位快照覆盖实时字段：
+ * - Codex 行只从 `snap.codex_seats` 合并 `inflight`/`queue_depth`/`schedule_rank`/`session_active` 与二态字段，不触碰 Claude `seats_*`；
+ * - Claude 行（`seats_max` 非空）从 `snap.seats` 合并，缺席即清零计数。
+ */
 export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
-  if (vm.gemini || vm.seats_max == null) return vm
+  if (vm.gemini) return vm
+  if (isCodexVm(vm)) {
+    const codexSeats = snap.codex_seats
+    if (!codexSeats) return vm
+    const live = codexSeats[vm.id]
+    const nextInflight = live?.inflight ?? 0
+    const nextQueue = live?.queue_depth ?? 0
+    const nextRank = live?.schedule_rank ?? null
+    const nextRankReason = live?.schedule_rank_reason ?? null
+    const nextSessionActive = live?.seats_used ?? 0
+    const nextSessions = vm.sessions
+      ? { ...vm.sessions, active: nextSessionActive }
+      : undefined
+    const sameSessionsObj =
+      nextSessions === undefined || vm.sessions?.active === nextSessionActive
+    if (
+      vm.inflight === nextInflight &&
+      vm.queue_depth === nextQueue &&
+      vm.schedule_rank === nextRank &&
+      vm.schedule_rank_reason === nextRankReason &&
+      vm.session_active === nextSessionActive &&
+      sameSessionsObj &&
+      (live?.availability_state === undefined ||
+        vm.availability_state === live.availability_state) &&
+      (live?.restricted === undefined || vm.restricted === live.restricted) &&
+      (live?.restrict_reasons === undefined ||
+        sameStringArray(vm.restrict_reasons, live.restrict_reasons)) &&
+      (live?.unavailable_reasons === undefined ||
+        sameStringArray(vm.unavailable_reasons, live.unavailable_reasons))
+    ) {
+      return vm
+    }
+    return {
+      ...vm,
+      inflight: nextInflight,
+      queue_depth: nextQueue,
+      schedule_rank: nextRank,
+      schedule_rank_reason: nextRankReason,
+      session_active: nextSessionActive,
+      ...(nextSessions !== undefined ? { sessions: nextSessions } : {}),
+      ...(live?.availability_state !== undefined
+        ? { availability_state: live.availability_state }
+        : {}),
+      ...(live?.restricted !== undefined
+        ? { restricted: live.restricted }
+        : {}),
+      ...(live?.restrict_reasons !== undefined
+        ? { restrict_reasons: live.restrict_reasons }
+        : {}),
+      ...(live?.unavailable_reasons !== undefined
+        ? { unavailable_reasons: live.unavailable_reasons }
+        : {}),
+    }
+  }
+  if (vm.seats_max == null) return vm
   const live = snap.seats[vm.id]
   // 缺席的 VM 只清零计数；上限不在帧里，保留列表接口给的值。
   const next = {

@@ -432,153 +432,41 @@ impl FailoverRunner {
             },
         );
 
-        let flat_hdrs = flatten_headers_lowercase(&ctx.headers);
-        let pool_jev_profile = self
-            .engine()
-            .config_snapshot()
-            .get_pool(origin_pool_id.as_str())
-            .map(|p| p.jev_profile);
-        let is_auto_mode_classifier = gateway_proto::inbound::is_verified_auto_mode_classifier(
-            inbound_body_json,
-            facts.client_origin.is_verified_official_cc(),
-        );
-        let pre_input = PreDispatchInput {
-            request_id: ctx.request_id.clone(),
-            protocol: CompactString::from(inbound_proto.as_str()),
-            model: CompactString::from(facts.requested_model.as_str()),
-            api_key: &ctx.api_key,
-            resolved_pool_id: Some(origin_pool_id.clone()),
-            pool_jev_profile,
-            session_id: if model_family == ModelFamily::Gemini {
-                gemini_ban_session_id.clone()
-            } else {
-                effective_pre_session_id.clone()
-            },
-            device_id: effective_device_id.clone(),
-            client_ip: ctx.client_ip.clone(),
-            headers: flat_hdrs,
-            messages_tail_text: facts.tail_text_8kb.clone(),
-            refusal_text: gateway_risk::refusal_user_text(inbound_body_json),
+        let pre_dispatch::PreDispatchGateReady {
             is_auto_mode_classifier,
-        };
-        let zero_inject = routing_snap
-            .raw
-            .pointer("/gemini/prompt_policy/preset")
-            .and_then(Value::as_str)
-            .is_some_and(|p| p.eq_ignore_ascii_case("zero"))
-            || routing_snap
-                .raw
-                .pointer("/crag_gemini/prompt_policy/preset")
-                .and_then(Value::as_str)
-                .is_some_and(|p| p.eq_ignore_ascii_case("zero"));
-        let openai_flat_ir = if self.pre_dispatch().has_vm2_engine()
-            && matches!(
+            eff_cfg,
+            account_cap,
+            max_switches,
+            eff_deadline_ms,
+            local_deadline,
+            deadline,
+            jev_downgrade_pool_id,
+            jev_state,
+            account_review,
+        } = match self
+            .evaluate_unified_pre_dispatch_gate(pre_dispatch::PreDispatchGateInput {
+                ctx: &ctx,
+                parsed_inbound: &parsed_inbound,
+                facts: &facts,
+                routing_snap: &routing_snap,
                 inbound_proto,
-                WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
-            ) {
-            parsed_inbound.normalized(&ctx.headers).ok()
-        } else {
-            None
-        };
-        let pre_body_ctx = PreDispatchBodyContext {
-            inbound_json: Some(inbound_body_json),
-            raw_body: Some(ctx.raw_body.as_ref()),
-            method: ctx.method.as_str(),
-            path: ctx.path.as_str(),
-            official_client: facts.client_origin.is_verified_official_cc(),
-            zero_inject,
-            panel_diagnostics,
-            routing_raw: Some(&routing_snap.raw),
-            normalized_flat: openai_flat_ir.as_deref(),
-        };
-
-        let eff_cfg = self.config().resolve_with_routing(&routing_snap.raw);
-        let account_cap = eff_cfg.effective_account_cap();
-        let max_switches = if model_family == ModelFamily::Gemini {
-            eff_cfg.resolve_gemini_max_switches(&routing_snap.raw)
-        } else {
-            eff_cfg.max_account_switches
-        };
-        let eff_deadline_ms = if pre_commit_keepalive && facts.stream && !panel_diagnostics {
-            keepalive_pre_commit_deadline_ms(
-                &eff_cfg,
-                &routing_snap.raw,
-                model_family == ModelFamily::Gemini,
-                &ctx.raw_body,
-            )
-        } else {
-            effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, panel_diagnostics)
-        };
-        let local_deadline =
-            ingress_started_at.unwrap_or(started_at) + Duration::from_millis(eff_deadline_ms);
-        let deadline = match ingress_deadline {
-            Some(d) => d.min(local_deadline),
-            None => local_deadline,
-        };
-        let pre_dispatch_res = if Instant::now() >= deadline {
-            None
-        } else {
-            tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                self.pre_dispatch()
-                    .evaluate_for_selection(&pre_input, &pre_body_ctx),
-            )
-            .await
-            .ok()
-        };
-        let Some(pre_dispatch_outcome) = pre_dispatch_res else {
-            let err = CanonicalStreamError {
-                code: CompactString::const_new("gateway_timeout"),
-                message: format!("upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
-                status: 504,
-                retryable: true,
-                is_context_length_exceeded: false,
-            };
-            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
-                inbound_proto,
-                &err,
-            )));
-        };
-
-        let (decision, account_review) = pre_dispatch_outcome?;
-        let (jev_downgrade_pool_id, jev_state) = match decision {
-            PreDispatchDecision::Allow => (None, None),
-            PreDispatchDecision::Downgrade { pool_id, reason } => {
-                (Some(pool_id.as_pool_id().clone()), Some(reason.to_string()))
-            }
-            PreDispatchDecision::Block {
-                http_status,
-                code,
-                message,
-            } => {
-                let is_refusal_guard = code == "refusal_guard";
-                let err = CanonicalStreamError {
-                    code: code.clone(),
-                    message: message.clone(),
-                    status: http_status,
-                    retryable: false,
-                    is_context_length_exceeded: false,
-                };
-                let mut rendered = write_error_as(inbound_proto, &err);
-                if is_refusal_guard {
-                    rendered = with_no_retry_header(rendered);
-                }
-                self.record_pre_dispatch_block_log(
-                    &ctx,
-                    &facts,
-                    log_cfg,
-                    effective_pre_session_id.as_deref(),
-                    effective_device_id.as_deref(),
-                    gemini_ban_session_id.as_deref(),
-                    started_at,
-                    inbound_body_json,
-                    &code,
-                    &message,
-                    &rendered,
-                    None,
-                );
-                return Ok(UnifiedExecutionOutcome::Immediate(rendered));
-            }
+                model_family,
+                log_cfg,
+                panel_diagnostics,
+                origin_pool_id: &origin_pool_id,
+                effective_pre_session_id: effective_pre_session_id.as_ref(),
+                effective_device_id: effective_device_id.as_ref(),
+                gemini_ban_session_id: gemini_ban_session_id.as_ref(),
+                inbound_body_json,
+                started_at,
+                ingress_started_at,
+                ingress_deadline,
+                pre_commit_keepalive,
+            })
+            .await?
+        {
+            pre_dispatch::PreDispatchGateOutcome::ShortCircuit(outcome) => return Ok(outcome),
+            pre_dispatch::PreDispatchGateOutcome::Continue(ready) => *ready,
         };
 
         // Step 1e: All token-counting endpoints short-circuit locally before scheduling.
@@ -592,119 +480,64 @@ impl FailoverRunner {
         }
 
         // Prepare shared lazy `Arc<NormalizedFlatRequest>` holder (parsed at most ONCE across all attempts).
-        let (redaction_enabled, native_redactor) = build_redactor_from_routing(&routing_snap.raw);
-        let mut anthropic_sanitizer_cfg =
-            AnthropicSanitizerConfig::from_routing_json(&routing_snap.raw);
-        let preserve_thinking_signatures = anthropic_sanitizer_cfg.preserve_thinking_signatures;
-        let gemini_waf_cfg = GeminiWafConfig::from_routing_json(&routing_snap.raw);
-        let official_cc_passthrough_enabled = routing_snap
-            .raw
-            .get("compatibility")
-            .and_then(|c| c.get("official_cc_passthrough"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        let global_persona_preset = routing_snap
-            .raw
-            .get("compatibility")
-            .and_then(|c| {
-                c.get("persona_preset")
-                    .or_else(|| c.get("crag_persona_preset"))
-            })
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let materialize_images_cfg = routing_snap
-            .raw
-            .get("compatibility")
-            .and_then(|c| c.get("materialize_remote_images"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-
+        let pre_dispatch::UnifiedLoopPolicy {
+            redaction_enabled,
+            native_redactor,
+            mut anthropic_sanitizer_cfg,
+            preserve_thinking_signatures,
+            gemini_waf_cfg,
+            official_cc_passthrough_enabled,
+            global_persona_preset,
+            materialize_images_cfg,
+            session_id,
+            active_file_pin,
+            pinned_node_key,
+            effective_node_cap,
+            max_attempts,
+            has_previous_response_id,
+            codex_skip_session_gate,
+            derived_skip_session_gate,
+            keep_pin_on_model_gate,
+            session_affinity_first,
+            anthropic_prompt_risk,
+            quota_turn,
+            gemini_quota_group,
+            gemini_model_group,
+            gap_canonical_model,
+            sched_model,
+            scheduler_request_id,
+            turn_session,
+        } = match self.prepare_unified_loop_policy(pre_dispatch::UnifiedLoopPolicyInput {
+            ctx: &ctx,
+            parsed_inbound: &parsed_inbound,
+            facts: &facts,
+            routing_snap: &routing_snap,
+            inbound_proto,
+            model_family,
+            gemini_transport_override,
+            origin_pool_id: &origin_pool_id,
+            effective_routing_model,
+            effective_pre_session_id: effective_pre_session_id.as_ref(),
+            effective_session_id_source: effective_session_id_source.as_ref(),
+            inbound_body_json,
+            panel_diagnostics,
+            is_ephemeral_probe,
+            has_stable_scheduler_session,
+            has_direct_continuation_binding: direct_continuation_binding.is_some(),
+            account_cap,
+            max_switches,
+            eff_cfg: &eff_cfg,
+        }) {
+            Ok(policy) => policy,
+            Err(outcome) => return Ok(outcome),
+        };
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
-        let session_id = effective_pre_session_id
-            .clone()
-            .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
-
-        let active_file_pin =
-            match self.resolve_codex_file_pin(&ctx, inbound_body_json, inbound_proto, model_family)
-            {
-                Ok(pin) => pin,
-                Err(outcome) => return Ok(outcome),
-            };
-
-        let pinned_node_key = if panel_diagnostics {
-            resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
-        } else {
-            None
-        };
-        let effective_node_cap = if pinned_node_key.is_some() || active_file_pin.is_some() {
-            1
-        } else {
-            account_cap.min(max_switches.saturating_add(1))
-        };
-        let max_attempts = if pinned_node_key.is_some() || active_file_pin.is_some() {
-            1
-        } else {
-            eff_cfg.max_total_attempts.max(1)
-        };
         let can_switch_next = |distinct_count: usize| -> bool {
             pinned_node_key.is_none()
                 && active_file_pin.is_none()
                 && distinct_count < effective_node_cap
                 && Instant::now() < deadline
         };
-        let (eff_body, outer_body) =
-            gateway_proto::session_identity::unwrap_ws_response_envelope(inbound_body_json);
-        let has_previous_response_id = eff_body
-            .get("previous_response_id")
-            .or_else(|| outer_body.and_then(|o| o.get("previous_response_id")))
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty());
-        let codex_skip_session_gate = model_family == ModelFamily::Openai
-            && routing_snap
-                .raw
-                .get("codex")
-                .and_then(|c| c.get("skip_session_gate"))
-                .and_then(Value::as_bool)
-                == Some(true)
-            && !has_previous_response_id;
-        let is_derived_session = matches!(
-            effective_session_id_source.as_deref(),
-            Some("derived_first_turn" | "derived_multi_turn" | "derived_digest")
-        );
-        // Decouple derived stateless cache affinity from strict concurrency-1 FIFO serialization
-        // across Gemini, OpenAI-Codex, and Claude (unless `routing.<platform>.gate_derived_sessions`
-        // opts back in or the turn carries a stateful `previous_response_id`).
-        let gate_derived_sessions = match model_family {
-            ModelFamily::Gemini => {
-                routing_snap
-                    .raw
-                    .get("gemini")
-                    .and_then(|g| g.get("gate_derived_sessions"))
-                    .and_then(Value::as_bool)
-                    == Some(true)
-            }
-            ModelFamily::Openai => {
-                routing_snap
-                    .raw
-                    .get("codex")
-                    .and_then(|c| c.get("gate_derived_sessions"))
-                    .and_then(Value::as_bool)
-                    == Some(true)
-            }
-            ModelFamily::Claude => {
-                routing_snap
-                    .raw
-                    .get("claude")
-                    .and_then(|c| c.get("gate_derived_sessions"))
-                    .and_then(Value::as_bool)
-                    == Some(true)
-            }
-            ModelFamily::Other => false,
-        };
-        let derived_skip_session_gate =
-            is_derived_session && !gate_derived_sessions && !has_previous_response_id;
         let mut distinct_nodes: HashSet<NodeKey> = HashSet::new();
         let mut gemini_429_nodes_hit: HashSet<NodeKey> = HashSet::new();
         // Distinct nodes that answered this request with the Codex account-level "model not
@@ -724,312 +557,57 @@ impl FailoverRunner {
         let mut home_same_account_retries: usize = 0;
         let mut total_hops: usize = 0;
         let mut pinned_anthropic_cache_ttl: Option<ProtoCacheTtl> = None;
-
-        let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
-        let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
-        let anthropic_prompt_risk = (model_family == ModelFamily::Claude).then(|| {
-            estimate_anthropic_large_cold(
-                ctx.raw_body.len(),
-                parsed_inbound.raw_json(),
-                &routing_snap.raw,
-            )
-        });
-        let quota_turn = anthropic_prompt_risk.and_then(|risk| {
-            if ctx.endpoint_kind != InboundEndpointKind::AnthropicMessages
-                || !has_stable_scheduler_session
-                || is_ephemeral_probe
-                || panel_diagnostics
-                || ctx.api_key.id.is_empty()
-                || session_id.is_empty()
-                || risk.threshold == 0
-                || risk.full < risk.threshold
-                || routing_snap.raw.pointer("/quota/guard_large_cold") == Some(&Value::Bool(false))
-            {
-                return None;
-            }
-            quota_reads::QuotaTurn::prepare(
-                &self.quota_reads,
-                &(
-                    &ctx.api_key.owner_id,
-                    &ctx.api_key.id,
-                    &origin_pool_id,
-                    routing_snap.version,
-                    self.engine().config_snapshot().config_version(),
-                    &session_id,
-                    &facts.requested_model,
-                ),
-                inbound_body_json,
-                risk.threshold,
-                self.engine().now_ms(),
-            )
-        });
-        let gemini_quota_group = if model_family == ModelFamily::Gemini {
-            quota_group_for_model(facts.requested_model.as_str())
-        } else {
-            None
-        };
-        let gemini_model_group = if model_family == ModelFamily::Gemini {
-            resolve_gemini_model_group(
-                self.fleet_store().as_ref(),
-                facts.requested_model.as_str(),
-                None,
-            )
-        } else {
-            None
-        };
         let mut attempt_model_gated_nodes: Vec<NodeKey> = Vec::new();
-        let gap_canonical_model =
-            resolve_google_ai_plan_model(facts.requested_model.as_str()).map(|(spec, _)| spec.id);
-        let is_model_only_from_overlay =
-            |snap: &scheduler_core::snapshot::IndexedSnapshot, node_key: &str| -> bool {
-                snap.is_model_only_from_overlay(node_key, facts.requested_model.as_str())
-                    || gap_canonical_model
-                        .is_some_and(|canon| snap.is_model_only_from_overlay(node_key, canon))
-            };
-        let sched_model = if model_family == ModelFamily::Openai {
-            effective_routing_model
-        } else if gemini_transport_override != Some(GeminiTransportOverride::CragGeminiOnly) {
-            gap_canonical_model.unwrap_or(facts.requested_model.as_str())
-        } else {
-            facts.requested_model.as_str()
+        let acq_req_ctx = attempt_prep::AcquireRequestBuildCtx {
+            ctx: &ctx,
+            facts: &facts,
+            inbound_proto,
+            model_family,
+            origin_pool_id: &origin_pool_id,
+            jev_downgrade_pool_id: jev_downgrade_pool_id.as_ref(),
+            panel_diagnostics,
+            pinned_node_key: pinned_node_key.as_ref(),
+            active_file_pin: active_file_pin.as_ref(),
+            sched_model,
+            gap_canonical_model,
+            gap_client: gap_client.as_ref(),
+            gap_config: &gap_config,
+            gemini_transport_override,
+            inbound_body_json,
+            has_previous_response_id,
+            is_ephemeral_probe,
+            has_stable_scheduler_session,
+            codex_skip_session_gate,
+            derived_skip_session_gate,
+            scheduler_request_id: &scheduler_request_id,
+            machine_id: machine_id.as_ref(),
+            session_id: &session_id,
+            effective_legacy_session_id: effective_legacy_session_id.as_ref(),
+            effective_session_id_source: effective_session_id_source.as_ref(),
+            effective_parent_session_id: effective_parent_session_id.as_ref(),
+            keep_pin_on_model_gate,
+            session_affinity_first,
+            gemini_quota_group: gemini_quota_group.as_ref(),
+            gemini_model_group: gemini_model_group.as_ref(),
+            anthropic_prompt_risk,
+            quota_turn: quota_turn.as_ref(),
+            has_trailing_tool_results,
+            deadline,
         };
-
-        let scheduler_request_id = if model_family == ModelFamily::Gemini {
-            CompactString::new(uuid::Uuid::new_v4().to_string())
-        } else {
-            ctx.request_id.clone()
-        };
-        let turn_session = (model_family == ModelFamily::Gemini
-            && has_stable_scheduler_session
-            && !is_ephemeral_probe
-            && (!derived_skip_session_gate || direct_continuation_binding.is_some()))
-        .then(|| {
-            let owner = ctx
-                .api_key
-                .owner_id
-                .as_deref()
-                .filter(|id| !id.is_empty() && *id != gateway_store::PLATFORM_OWNER_SENTINEL)
-                .map(|id| format!("user:{id}"));
-            derive_scoped_gemini_conversation_id(
-                owner.as_deref(),
-                Some(origin_pool_id.as_str()),
-                Some(if ctx.api_key.id.is_empty() {
-                    "anon"
-                } else {
-                    ctx.api_key.id.as_str()
-                }),
-                "",
-                session_id.as_str(),
-            )
-        });
         let build_acq_req = |attempt_no: u32,
-                             mut excluded: Vec<NodeKey>,
+                             excluded: Vec<NodeKey>,
                              transient_tried: Vec<NodeKey>,
                              runtime_model_gated: &[NodeKey],
                              disable_queue: bool|
          -> AcquireRequest {
-            let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
-                ctx.api_key.resolve_scheduler_pool_scope(&origin_pool_id);
-            let mut allowed_node_keys: Vec<NodeKey> = if panel_diagnostics
-                || pool_binding_mode == PoolBindingMode::StrictPool
-                || !allowed_pool_ids.is_empty()
-            {
-                // Pool-bound keys authorize membership via the resolved pool; never intersect stale allowed_vms.
-                Vec::new()
-            } else {
-                resolve_legacy_allowed_node_keys_for_request(
-                    &ctx.api_key,
-                    model_family,
-                    Some(inbound_proto),
-                    Some(facts.requested_model.as_str()),
-                    self.fleet_store().as_ref(),
-                )
-            };
-            if pinned_node_key.is_none() {
-                if let Some(ref file_nk) = active_file_pin {
-                    if allowed_node_keys.is_empty() {
-                        allowed_node_keys.push(file_nk.clone());
-                    } else if allowed_node_keys.contains(file_nk) {
-                        allowed_node_keys.retain(|nk| nk == file_nk);
-                    } else {
-                        allowed_node_keys = vec![CompactString::const_new(
-                            gateway_store::NO_ELIGIBLE_NODE_SENTINEL,
-                        )];
-                    }
-                }
-            }
-            let (sched_owner_id, strict_tenant_only) =
-                ctx.api_key.resolve_scheduler_owner_scope(panel_diagnostics);
-            let mut allowed_models = ctx.api_key.effective_scheduler_allowed_models(sched_model);
-            if sched_model != facts.requested_model.as_str()
-                && ctx.api_key.allows_model(&facts.requested_model)
-                && !allowed_models.is_empty()
-                && !allowed_models
-                    .iter()
-                    .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(sched_model))
-            {
-                allowed_models.push(CompactString::from(sched_model));
-            }
-            let lower_model = facts.requested_model.to_ascii_lowercase();
-            let now_ms = self.engine().now_ms();
-            let mut model_gated_node_keys = collect_model_gated_nodes_for_request(
-                self.fleet_store().as_ref(),
-                facts.requested_model.as_str(),
-                pinned_node_key.as_ref(),
-                model_family,
-                now_ms,
-            );
-            for nk in runtime_model_gated {
-                if !model_gated_node_keys.contains(nk) {
-                    model_gated_node_keys.push(nk.clone());
-                }
-            }
-            for nk in &model_gated_node_keys {
-                if pinned_node_key.as_ref() != Some(nk) && !excluded.contains(nk) {
-                    excluded.push(nk.clone());
-                }
-            }
-            // Google AI Plan / dual-transport candidate filtering:
-            // - Standalone `GoogleAiPlanOnly`: only GeminiEnv accounts with ready Google AI Plan OAuth credentials.
-            // - Explicit `CragGeminiOnly`: exclude standalone-only Google AI Plan accounts.
-            // - Normal routes: exclude standalone-only or strict `google_ai_plan` accounts when the
-            //   requested model is outside the 4-model catalog or Google AI Plan OAuth is not ready.
-            if let Some(ref gap) = gap_client {
-                let gap_store = gap.store();
-                let model_in_gap_catalog = is_google_ai_plan_model(facts.requested_model.as_str());
-                let snap = self.engine().config_snapshot();
-                let snap_nodes = &snap.raw.nodes;
-                for n in snap_nodes {
-                    if pinned_node_key.as_ref() == Some(&n.node_key) {
-                        continue;
-                    }
-                    let should_exclude = match gemini_transport_override {
-                        Some(GeminiTransportOverride::GoogleAiPlanOnly) => {
-                            n.node_type != NodeType::GeminiEnv
-                                || !gap_store.is_account_ready(n.node_id.as_str())
-                        }
-                        Some(GeminiTransportOverride::CragGeminiOnly) => {
-                            n.node_type == NodeType::GeminiEnv
-                                && (gap_store.is_standalone_env(n.node_id.as_str())
-                                    || self.engine().is_node_crag_unavailable(n.node_key.as_str())
-                                    || is_model_only_from_overlay(&snap, n.node_key.as_str()))
-                        }
-                        None => {
-                            if n.node_type == NodeType::GeminiEnv {
-                                let eid = n.node_id.as_str();
-                                let is_standalone = gap_store.is_standalone_env(eid);
-                                let strict_gap = gap_store.get_transport_mode(eid)
-                                    == GoogleAiPlanTransportMode::GoogleAiPlan;
-                                if is_standalone || strict_gap {
-                                    !model_in_gap_catalog || !gap_store.is_account_ready(eid)
-                                } else {
-                                    let (planned_ch, _) = resolve_gemini_target_channel_plan(
-                                        eid,
-                                        facts.requested_model.as_str(),
-                                        None,
-                                        Some(gap.as_ref()),
-                                        &gap_config,
-                                    );
-                                    planned_ch == TargetChannel::GeminiCrag
-                                        && (self
-                                            .engine()
-                                            .is_node_crag_unavailable(n.node_key.as_str())
-                                            || is_model_only_from_overlay(
-                                                &snap,
-                                                n.node_key.as_str(),
-                                            ))
-                                }
-                            } else {
-                                false
-                            }
-                        }
-                    };
-                    if should_exclude && !excluded.contains(&n.node_key) {
-                        excluded.push(n.node_key.clone());
-                    }
-                }
-            }
-            // Codex compaction snapshots (foreground or async V2 background) have no state
-            // dependency on the in-flight main turn; FIFO-serializing them stalls the whole
-            // conversation for the compaction duration (#4181).
-            let is_codex_compaction = model_family == ModelFamily::Openai
-                && !has_previous_response_id
-                && is_codex_compaction_request(&ctx.headers, inbound_body_json);
-            let skip_session_gate = panel_diagnostics
-                || is_ephemeral_probe
-                || !has_stable_scheduler_session
-                || codex_skip_session_gate
-                || derived_skip_session_gate
-                || is_codex_compaction;
-            let continuing_node_keys = resolve_continuing_node_keys_for_family(
-                self.engine(),
-                has_stable_scheduler_session,
-                model_family,
-                &ctx.api_key.id,
-                session_id.as_str(),
-            );
-            let (anthropic_is_large_cold, anthropic_uncached_tokens) = anthropic_prompt_risk
-                .map(|risk| risk.for_attempt(attempt_no))
-                .unwrap_or((false, None));
-            AcquireRequest {
-                request_id: scheduler_request_id.clone(),
+            self.build_unified_acquire_request(
+                &acq_req_ctx,
                 attempt_no,
-                controller_epoch: self.config().controller_epoch.clone(),
-                min_config_version: self.config().min_config_version,
-                origin_pool_id: origin_pool_id.clone(),
-                jev_downgrade_pool_id: jev_downgrade_pool_id.clone(),
-                api_key_scope: ApiKeyScope {
-                    api_key_id: ctx.api_key.id.clone(),
-                    pool_binding_mode,
-                    default_pool_id,
-                    allowed_pool_ids,
-                    allowed_models,
-                    owner_id: sched_owner_id,
-                    strict_tenant_only,
-                    allowed_node_keys,
-                },
-                model: CompactString::from(sched_model),
-                model_family,
-                protocol: CompactString::from(inbound_proto.as_str()),
-                // On failover `switch_to` (`attempt_no > 1`), clear sticky `machine_id` so a bad/full
-                // machine affinity never pins retries onto the failing node!
-                machine_id: if attempt_no > 1 {
-                    None
-                } else {
-                    machine_id.clone()
-                },
-                session_id: session_id.clone(),
-                legacy_session_id: effective_legacy_session_id.clone(),
-                session_id_source: effective_session_id_source.clone(),
-                parent_session_id: effective_parent_session_id.clone(),
-                is_ephemeral_probe,
-                no_queue: disable_queue,
-                is_admin_diagnostic: panel_diagnostics,
-                pin_node_key: pinned_node_key.clone(),
-                exclude_nodes: excluded,
-                transient_tried_nodes: transient_tried,
-                keep_pin_on_model_gate,
-                model_gated_node_keys,
-                skip_session_gate,
-                session_affinity_first,
-                continuing_node_keys,
-                quota_group: gemini_quota_group.clone(),
-                is_large_cold: anthropic_is_large_cold,
-                estimated_uncached_tokens: anthropic_uncached_tokens,
-                verified_quota_read: quota_turn.as_ref().and_then(|turn| turn.read.clone()),
-                is_tool_continuation: has_trailing_tool_results || has_previous_response_id,
-                // Matches `isFableModel` in `src/lib/pool/upstream-error-policy.mjs:208` (`cc_native.rs:939`):
-                // never misclassify `claude-opus-*` as Max-only Fable!
-                is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),
-                model_group: gemini_model_group.as_ref().map(|s| s.to_string()),
-                bypass_model_group_quota: panel_diagnostics && pinned_node_key.is_some(),
-                max_wait_ms: Some(
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis()
-                        .min(u64::MAX as u128) as u64,
-                ),
-            }
+                excluded,
+                transient_tried,
+                runtime_model_gated,
+                disable_queue,
+            )
         };
 
         for attempt_idx in 1..=max_attempts {
@@ -1239,9 +817,11 @@ impl FailoverRunner {
                         && !self
                             .engine()
                             .is_node_crag_unavailable(node.node_key.as_str())
-                        && !is_model_only_from_overlay(
+                        && !attempt_prep::is_model_only_from_overlay(
                             &self.engine().config_snapshot(),
                             node.node_key.as_str(),
+                            facts.requested_model.as_str(),
+                            gap_canonical_model,
                         );
                     (ch, can_fallback_to_crag)
                 } else {
@@ -3832,101 +3412,31 @@ impl FailoverRunner {
                     // Native Anthropic SSE bridge (`SseStreamProcessor` + `RawFastPath` /
                     // `StatefulTransform` + `native_handoff_v1`): preserves official Anthropic
                     // SSE frames verbatim byte-for-byte without lossy `FlatStreamEvent` re-encoding.
-                    let effective_strict_passthrough =
-                        slot_ctx.official_passthrough && !slot_ctx.fixed_official;
-                    let mut rust_sse_caps = BTreeSet::new();
-                    rust_sse_caps.insert(CompactString::const_new("error_remapper"));
-                    rust_sse_caps.insert(CompactString::const_new("tool_id_restore"));
-                    rust_sse_caps.insert(CompactString::const_new("tool_name_restore"));
-                    rust_sse_caps.insert(CompactString::const_new("slot_rewrite"));
-                    rust_sse_caps.insert(CompactString::const_new("persona_mask"));
-                    rust_sse_caps.insert(CompactString::const_new("persona_token_hide"));
-                    let persona_mask_active = attempt_persona_mask.is_some();
-                    let persona_hide_tokens = attempt_persona_hide
-                        .as_ref()
-                        .filter(|h| h.is_active())
-                        .map(|h| h.input_hide.saturating_add(h.cache_hide).max(1))
-                        .unwrap_or(0);
-                    let raw_sse_eligible = inbound_proto == WireProtocol::Anthropic
-                        && upstream_is_sse
-                        && matches!(
+                    if let Some(response_stream::BuiltRawSseProcessor {
+                        delivery_mode,
+                        channel_cap,
+                        body_rx,
+                        tx_watch,
+                        processor,
+                    }) = response_stream::try_build_raw_sse_processor(
+                        response_stream::RawSseFastPathInput {
+                            inbound_proto,
+                            upstream_is_sse,
                             target_channel,
-                            TargetChannel::CcNativeCrag
-                                | TargetChannel::CcNativeShm
-                                | TargetChannel::ApiDirect(WireProtocol::Anthropic)
-                        )
-                        && client_output_limiter.is_none()
-                        && !draft.id_map.has_tool_param_rewrites()
-                        && !draft.id_map.has_text_path_rewrites()
-                        && evaluate_raw_sse_fast_path_parity(&RawSseGateInput {
                             stream: facts.stream,
-                            protocol: CompactString::const_new("anthropic.messages"),
-                            api_non_anthropic: false,
-                            replay_tracking_active: false,
-                            slot_rewrite_active: slot_ctx.slot_rewrite_required
-                                || !draft.id_map.is_empty(),
-                            tool_id_restore_active: slot_ctx.tool_id_seed.is_some()
-                                || !draft.id_map.is_empty(),
-                            tool_name_restore_active: !draft.id_map.is_empty(),
-                            persona_mask_active,
-                            persona_hide_tokens,
-                            error_remapper_active: !effective_strict_passthrough,
-                            strict_passthrough: effective_strict_passthrough,
+                            has_client_output_limiter: client_output_limiter.is_some(),
+                            slot_ctx: &slot_ctx,
+                            draft: &draft,
+                            attempt_persona_mask: attempt_persona_mask.as_ref(),
+                            attempt_persona_hide: attempt_persona_hide.as_ref(),
                             panel_diagnostics,
-                            redaction_enabled: draft.id_map.has_redactions(),
-                            rust_capabilities: rust_sse_caps,
-                        })
-                        .eligible;
-
-                    if raw_sse_eligible {
-                        let delivery_mode = eff_cfg.delivery_mode;
-                        let channel_cap = self.config().stream_channel_capacity.max(8);
-                        let (body_tx, body_rx) = mpsc::channel::<Bytes>(channel_cap);
-                        let tx_watch = body_tx.clone();
-                        let tool_name_restore = draft.id_map.tool_name_restore_map();
-                        let tool_id_restore = draft.id_map.tool_id_restore_map();
-                        let effective_tool_id_seed = draft
-                            .id_map
-                            .tool_id_seed()
-                            .map(str::to_owned)
-                            .or_else(|| slot_ctx.tool_id_seed.as_deref().map(str::to_owned));
-                        let remap_errors = !effective_strict_passthrough;
-                        let transform_plan = if tool_name_restore.is_empty()
-                            && tool_id_restore.is_empty()
-                            && !remap_errors
-                        {
-                            SseTransformPlan::RawFastPath
-                        } else {
-                            SseTransformPlan::StatefulTransform(SseTransformOptions {
-                                tool_name_restore,
-                                tool_id_restore,
-                                strip_slot_markers: false,
-                                remap_errors,
-                            })
-                        };
-                        let sse_cfg = SseProcessorConfig {
-                            native_handoff: self.config().native_handoff_v1,
-                            strict_passthrough: effective_strict_passthrough,
-                            panel_diagnostics,
-                            tool_id_seed: effective_tool_id_seed,
-                            origin_account_id: Some(slot_ctx.account_id.clone()),
-                            persona_hide: attempt_persona_hide.clone(),
-                            persona_mask: attempt_persona_mask.clone(),
-                            max_response_capture_bytes: if log_cfg.is_debug() {
-                                log_cfg.max_debug_body_chars
-                            } else {
-                                0
-                            },
-                            defer_pre_commit_frames: true,
-                            ..Default::default()
-                        };
-                        let processor = SseStreamProcessor::with_config(
-                            delivery_mode,
-                            transform_plan,
-                            sse_cfg,
-                            body_tx,
-                        )
-                        .with_cc_identity(cc_identity.cloned());
+                            delivery_mode: eff_cfg.delivery_mode,
+                            stream_channel_capacity: self.config().stream_channel_capacity,
+                            native_handoff_v1: self.config().native_handoff_v1,
+                            log_cfg,
+                            cc_identity,
+                        },
+                    ) {
                         let mut processor_opt = Some(processor);
                         let mut telemetry = RawAttemptTelemetry::default();
 
