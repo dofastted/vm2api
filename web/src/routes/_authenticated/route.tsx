@@ -10,6 +10,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { ApiError } from '@/lib/api'
 import { hasSession } from '@/lib/session'
 import { AuthenticatedLayout } from '@/components/layout/authenticated-layout'
+import { AuthenticatedError } from '@/features/auth/authenticated-route-shell'
 import { meQueryOptions } from '@/features/auth/queries'
 import { guardPanelRoute } from '@/features/auth/route-guard'
 import { FleetActions } from '@/features/fleet/fleet-actions'
@@ -27,6 +28,20 @@ export const Route = createFileRoute('/_authenticated')({
       preload,
     })
   },
+  pendingMs: 150,
+  pendingMinMs: 0,
+  pendingComponent: () => (
+    <main
+      id='main-content'
+      tabIndex={-1}
+      aria-busy='true'
+      className='mx-auto max-w-7xl space-y-4 p-4'
+    >
+      <div className='h-7 w-48 rounded-md bg-accent motion-safe:animate-pulse' />
+      <div className='h-64 rounded-xl bg-accent motion-safe:animate-pulse' />
+    </main>
+  ),
+  errorComponent: AuthenticatedError,
   component: Authenticated,
 })
 

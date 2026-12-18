@@ -54,10 +54,11 @@ pub fn write_error_as(
         WireProtocol::Anthropic => {
             let err_type = if is_ctx
                 || raw_status == StatusCode::BAD_REQUEST
+                || raw_status == StatusCode::PAYLOAD_TOO_LARGE
                 || raw_status == StatusCode::UNPROCESSABLE_ENTITY
                 || matches!(
                     code_lower.as_str(),
-                    "invalid_request" | "invalid_request_error"
+                    "invalid_request" | "invalid_request_error" | "payload_too_large"
                 ) {
                 "invalid_request_error"
             } else if raw_status == StatusCode::UNAUTHORIZED
@@ -123,10 +124,11 @@ pub fn write_error_as(
         WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => {
             let err_type = if is_ctx
                 || raw_status == StatusCode::BAD_REQUEST
+                || raw_status == StatusCode::PAYLOAD_TOO_LARGE
                 || raw_status == StatusCode::UNPROCESSABLE_ENTITY
                 || matches!(
                     code_lower.as_str(),
-                    "invalid_request" | "invalid_request_error"
+                    "invalid_request" | "invalid_request_error" | "payload_too_large"
                 ) {
                 "invalid_request_error"
             } else if raw_status == StatusCode::UNAUTHORIZED
@@ -289,6 +291,16 @@ mod tests {
         assert_eq!(v_gem_503["error"]["status"], "UNAVAILABLE");
         let (_, v_ant_503) = parse_body(write_error_as(WireProtocol::Anthropic, &overloaded_503));
         assert_eq!(v_ant_503["error"]["type"], "overloaded_error");
+
+        let payload_413 = make_err(413, "payload_too_large", "Request payload exceeds limit");
+        let (st_oai_413, v_oai_413) =
+            parse_body(write_error_as(WireProtocol::OpenAiResponses, &payload_413));
+        assert_eq!(st_oai_413, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(v_oai_413["error"]["type"], "invalid_request_error");
+        let (st_ant_413, v_ant_413) =
+            parse_body(write_error_as(WireProtocol::Anthropic, &payload_413));
+        assert_eq!(st_ant_413, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(v_ant_413["error"]["type"], "invalid_request_error");
 
         // CRAGGemini / ACP overflow markers normalize to context_length_exceeded across protocols
         for msg in [

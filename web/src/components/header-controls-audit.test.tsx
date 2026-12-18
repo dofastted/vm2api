@@ -1,21 +1,102 @@
-import type { ReactNode } from 'react'
+import {
+  Children,
+  isValidElement,
+  type ReactElement,
+  type ReactNode,
+} from 'react'
 import type { MeResponse } from '@/types/panel-auth'
 import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { toast } from 'sonner'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { NO_AUTOFILL_TOKEN } from '@/lib/autofill'
+import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Select, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { CopyButton, CopyChip } from '@/components/copy-chip'
+import { Main } from '@/components/layout/main'
+import { NavGroup } from '@/components/layout/nav-group'
+import { PageHeader } from '@/components/page-header'
 import { PasswordInput } from '@/components/password-input'
+import { SettingRow } from '@/components/setting-row'
+import { SkipToMain } from '@/components/skip-to-main'
+import { ThemeSwitch } from '@/components/theme-switch'
 import { CommandMenu } from './command-menu'
 import { ConfigDrawer } from './config-drawer'
 import { ProfileDropdown } from './profile-dropdown'
+
+const hookState = vi.hoisted(() => ({
+  enabled: false,
+  values: [] as unknown[],
+  refs: [] as Array<{ current: unknown }>,
+  effects: [] as Array<() => void | (() => void)>,
+  cursor: 0,
+  refCursor: 0,
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: ((initial: unknown) => {
+      if (!hookState.enabled) {
+        return actual.useState(initial)
+      }
+      const index = hookState.cursor++
+      if (index >= hookState.values.length) {
+        hookState.values[index] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        hookState.values[index],
+        (next: unknown) => {
+          hookState.values[index] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(hookState.values[index])
+              : next
+        },
+      ]
+    }) as typeof actual.useState,
+    useRef: ((initial: unknown) => {
+      if (!hookState.enabled) {
+        return actual.useRef(initial)
+      }
+      const index = hookState.refCursor++
+      hookState.refs[index] ??= { current: initial }
+      return hookState.refs[index]
+    }) as typeof actual.useRef,
+    useEffect: ((effect: () => void | (() => void), deps?: unknown[]) => {
+      if (!hookState.enabled) {
+        return actual.useEffect(effect, deps)
+      }
+      hookState.effects.push(effect)
+    }) as typeof actual.useEffect,
+  }
+})
 
 const mockAuthState: { user: string; me: MeResponse | null } = {
   user: 'admin',
   me: null,
 }
+
+const mockRouterState = vi.hoisted(() => ({
+  href: '/overview',
+}))
+
+const mockAlertDialogState = vi.hoisted(() => ({
+  onOpenChange: undefined as ((open: boolean) => void) | undefined,
+  onEscapeKeyDown: undefined as
+    ((event: { preventDefault: () => void }) => void) | undefined,
+  onOpenAutoFocus: undefined as
+    ((event: { preventDefault: () => void }) => void) | undefined,
+  onCloseAutoFocus: undefined as
+    ((event: { preventDefault: () => void }) => void) | undefined,
+  contentRef: undefined as unknown,
+  tabIndex: undefined as number | undefined,
+}))
 
 vi.mock('@/stores/auth-store', () => ({
   useAuthStore: <T,>(selector: (state: typeof mockAuthState) => T): T =>
@@ -23,10 +104,78 @@ vi.mock('@/stores/auth-store', () => ({
 }))
 
 vi.mock('@tanstack/react-router', () => ({
-  Link: ({ children, to }: { children: ReactNode; to: string }) => (
-    <a href={to}>{children}</a>
+  Link: ({
+    children,
+    to,
+    ...rest
+  }: {
+    children: ReactNode
+    to: string
+    'aria-current'?: 'page'
+  }) => (
+    <a href={to} aria-current={rest['aria-current']}>
+      {children}
+    </a>
   ),
+  useLocation: ({ select }: { select: (loc: { href: string }) => string }) =>
+    select({ href: mockRouterState.href }),
   useNavigate: () => vi.fn(),
+}))
+
+vi.mock('@radix-ui/react-alert-dialog', () => ({
+  Root: ({
+    children,
+    open,
+    onOpenChange,
+  }: {
+    children: ReactNode
+    open?: boolean
+    onOpenChange?: (open: boolean) => void
+  }) => {
+    mockAlertDialogState.onOpenChange = onOpenChange
+    return open ? <div data-slot='alert-dialog'>{children}</div> : null
+  },
+  Trigger: ({ children }: { children: ReactNode }) => <>{children}</>,
+  Portal: ({ children }: { children: ReactNode }) => <>{children}</>,
+  Overlay: () => <div data-slot='alert-dialog-overlay' />,
+  Content: ({
+    children,
+    onEscapeKeyDown,
+    onOpenAutoFocus,
+    onCloseAutoFocus,
+    tabIndex,
+    ref,
+  }: {
+    children: ReactNode
+    onEscapeKeyDown?: (event: { preventDefault: () => void }) => void
+    onOpenAutoFocus?: (event: { preventDefault: () => void }) => void
+    onCloseAutoFocus?: (event: { preventDefault: () => void }) => void
+    tabIndex?: number
+    ref?: unknown
+  }) => {
+    mockAlertDialogState.onEscapeKeyDown = onEscapeKeyDown
+    mockAlertDialogState.onOpenAutoFocus = onOpenAutoFocus
+    mockAlertDialogState.onCloseAutoFocus = onCloseAutoFocus
+    mockAlertDialogState.tabIndex = tabIndex
+    mockAlertDialogState.contentRef = ref
+    return <div data-slot='alert-dialog-content'>{children}</div>
+  },
+  Title: ({ children }: { children: ReactNode }) => <h2>{children}</h2>,
+  Description: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+  Action: ({
+    children,
+    ...props
+  }: {
+    children: ReactNode
+    disabled?: boolean
+  }) => <button {...props}>{children}</button>,
+  Cancel: ({
+    children,
+    ...props
+  }: {
+    children: ReactNode
+    disabled?: boolean
+  }) => <button {...props}>{children}</button>,
 }))
 
 vi.mock('@/components/sign-out-dialog', () => ({
@@ -110,7 +259,33 @@ vi.mock('@/components/ui/scroll-area', () => ({
 }))
 
 vi.mock('@/components/ui/sidebar', () => ({
-  useSidebar: () => ({ open: true, setOpen: vi.fn() }),
+  useSidebar: () => ({
+    open: true,
+    setOpen: vi.fn(),
+    state: 'expanded',
+    isMobile: false,
+    setOpenMobile: vi.fn(),
+  }),
+  SidebarGroup: ({ children }: { children: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  SidebarGroupLabel: ({ children }: { children: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  SidebarMenu: ({ children }: { children: ReactNode }) => <ul>{children}</ul>,
+  SidebarMenuItem: ({ children }: { children: ReactNode }) => (
+    <li>{children}</li>
+  ),
+  SidebarMenuButton: ({ children }: { children: ReactNode }) => <>{children}</>,
+  SidebarMenuSub: ({ children }: { children: ReactNode }) => (
+    <ul>{children}</ul>
+  ),
+  SidebarMenuSubItem: ({ children }: { children: ReactNode }) => (
+    <li>{children}</li>
+  ),
+  SidebarMenuSubButton: ({ children }: { children: ReactNode }) => (
+    <>{children}</>
+  ),
 }))
 
 vi.mock('@/context/search-provider', () => ({
@@ -148,9 +323,47 @@ vi.mock('@/context/direction-provider', () => ({
 }))
 
 afterEach(() => {
+  hookState.enabled = false
+  hookState.values.length = 0
+  hookState.refs.length = 0
+  hookState.effects.length = 0
+  hookState.cursor = 0
+  hookState.refCursor = 0
   mockAuthState.user = 'admin'
   mockAuthState.me = null
+  mockRouterState.href = '/overview'
+  mockAlertDialogState.onOpenChange = undefined
+  mockAlertDialogState.onEscapeKeyDown = undefined
+  mockAlertDialogState.onOpenAutoFocus = undefined
+  mockAlertDialogState.onCloseAutoFocus = undefined
+  mockAlertDialogState.contentRef = undefined
+  mockAlertDialogState.tabIndex = undefined
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
+
+function findElement(
+  node: ReactNode,
+  predicate: (el: ReactElement<Record<string, unknown>>) => boolean
+): ReactElement<Record<string, unknown>> | null {
+  if (!isValidElement(node)) {
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const match = findElement(item, predicate)
+        if (match) return match
+      }
+    }
+    return null
+  }
+  const el = node as ReactElement<Record<string, unknown>>
+  if (predicate(el)) return el
+  const children = el.props.children as ReactNode
+  for (const child of Children.toArray(children)) {
+    const match = findElement(child, predicate)
+    if (match) return match
+  }
+  return null
+}
 
 describe('P2-02: ProfileDropdown and CommandMenu RBAC filtering', () => {
   it('hides settings, about/update, and users entries in ProfileDropdown for non-admin roles', () => {
@@ -161,6 +374,9 @@ describe('P2-02: ProfileDropdown and CommandMenu RBAC filtering', () => {
       views: ['vm', 'keys', 'logs'],
     }
     const html = renderToStaticMarkup(<ProfileDropdown />)
+    expect(html).toContain('aria-label="账号菜单"')
+    expect(html).toContain('pointer-coarse:after:min-h-11')
+    expect(html).toContain('pointer-coarse:after:min-w-11')
     expect(html).toContain('alice')
     expect(html).toContain('账号安全')
     expect(html).not.toContain('>设置<')
@@ -311,5 +527,401 @@ describe('Chrome autofill suppression outside auth', () => {
 
     expect(allowAutofillFiles).toEqual(['auth/login-page.tsx'])
     expect(formsWithoutOff).toEqual([])
+  })
+})
+
+describe('web-ux foundation primitives', () => {
+  it('adds destructive-outline button variant with destructive semantic classes and standard focus ring', () => {
+    const html = renderToStaticMarkup(
+      <Button variant='destructive-outline'>删除密钥</Button>
+    )
+    expect(html).toContain('border-destructive/45')
+    expect(html).toContain('text-destructive')
+    expect(html).toContain('hover:bg-destructive/10')
+    expect(html).toContain('focus-visible:ring-ring/50')
+    expect(html).toContain('删除密钥')
+  })
+
+  it('localizes ConfirmDialog defaults to Chinese, keeps accessible name while loading, and manages focus', () => {
+    const onOpenChange = vi.fn()
+    const triggerFocus = vi.fn()
+    const fakeTrigger = {
+      isConnected: true,
+      focus: triggerFocus,
+    } as unknown as HTMLElement
+    const doc = {
+      body: {},
+      activeElement: fakeTrigger as unknown,
+    }
+    vi.stubGlobal('HTMLElement', Object)
+    vi.stubGlobal('document', doc)
+
+    // 1) Enter on external trigger opens idle dialog and captures trigger
+    hookState.enabled = true
+    hookState.values.length = 0
+    hookState.refs.length = 0
+    hookState.cursor = 0
+    hookState.refCursor = 0
+    hookState.effects.length = 0
+    const idleEl = ConfirmDialog({
+      open: true,
+      onOpenChange,
+      title: '删除密钥',
+      desc: '删除后立即失效。',
+      handleConfirm: () => undefined,
+    })
+    const idleHtml = renderToStaticMarkup(idleEl)
+    expect(idleHtml).toContain('>取消</button>')
+    expect(idleHtml).toContain('<span class="contents">确认</span></button>')
+    expect(idleHtml).not.toContain('Cancel')
+    expect(idleHtml).not.toContain('Continue')
+    expect(mockAlertDialogState.tabIndex).toBe(-1)
+
+    const openEvent = { preventDefault: vi.fn() }
+    mockAlertDialogState.onOpenAutoFocus?.(openEvent)
+    expect(openEvent.preventDefault).not.toHaveBeenCalled()
+
+    const idleEsc = { preventDefault: vi.fn() }
+    mockAlertDialogState.onEscapeKeyDown?.(idleEsc)
+    expect(idleEsc.preventDefault).not.toHaveBeenCalled()
+    mockAlertDialogState.onOpenChange?.(false)
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+
+    // 2) Tab to confirm button -> Space triggers isLoading while disabled button still holds activeElement
+    onOpenChange.mockClear()
+    hookState.cursor = 0
+    hookState.refCursor = 0
+    hookState.effects.length = 0
+    const loadingEl = ConfirmDialog({
+      open: true,
+      isLoading: true,
+      destructive: true,
+      confirmText: '删除当前密钥',
+      onOpenChange,
+      title: '删除密钥',
+      desc: '删除后立即失效。',
+      handleConfirm: () => undefined,
+    })
+    const loadingHtml = renderToStaticMarkup(loadingEl)
+    expect(loadingHtml).toContain('aria-busy="true"')
+    expect(loadingHtml).toContain('disabled="">取消</button>')
+    expect(loadingHtml).toContain('animate-spin')
+    expect(loadingHtml).toContain('opacity-0">删除当前密钥</span>')
+    expect(loadingHtml).not.toContain('invisible')
+
+    const contentRefObj = mockAlertDialogState.contentRef as {
+      current: unknown
+    }
+    const disabledConfirmBtn = {
+      matches: (selector: string) => selector === ':disabled',
+    }
+    const enabledInternalInput = {
+      matches: () => false,
+    }
+    const contentFocus = vi.fn(() => {
+      doc.activeElement = contentRefObj.current
+    })
+
+    // 2a) contains(active) === true AND active.matches(':disabled') === true -> moves focus to dialog container
+    doc.activeElement = disabledConfirmBtn
+    contentRefObj.current = {
+      contains: (node: unknown) =>
+        node === disabledConfirmBtn || node === contentRefObj.current,
+      focus: contentFocus,
+    }
+    for (const effect of hookState.effects) effect()
+    expect(contentFocus).toHaveBeenCalledTimes(1)
+    expect(contentFocus).toHaveBeenCalledWith({ preventScroll: true })
+    expect(doc.activeElement).toBe(contentRefObj.current)
+
+    // 2b) contains(active) === true AND active is an enabled internal input -> preserves focus on input
+    contentFocus.mockClear()
+    doc.activeElement = enabledInternalInput
+    contentRefObj.current = {
+      contains: (node: unknown) => node === enabledInternalInput,
+      focus: contentFocus,
+    }
+    for (const effect of hookState.effects) effect()
+    expect(contentFocus).not.toHaveBeenCalled()
+    expect(doc.activeElement).toBe(enabledInternalInput)
+
+    // 2c) !contains(active) (focus already dropped to body) -> moves focus back to dialog container
+    contentFocus.mockClear()
+    doc.activeElement = doc.body
+    contentRefObj.current = {
+      contains: (node: unknown) => node === contentRefObj.current,
+      focus: contentFocus,
+    }
+    for (const effect of hookState.effects) effect()
+    expect(contentFocus).toHaveBeenCalledTimes(1)
+    expect(doc.activeElement).toBe(contentRefObj.current)
+
+    const loadingEsc = { preventDefault: vi.fn() }
+    mockAlertDialogState.onEscapeKeyDown?.(loadingEsc)
+    expect(loadingEsc.preventDefault).toHaveBeenCalledTimes(1)
+    mockAlertDialogState.onOpenChange?.(false)
+    expect(onOpenChange).not.toHaveBeenCalled()
+
+    // 3) Closing restores focus to the still-connected external trigger captured on open
+    const closeEvent = { preventDefault: vi.fn() }
+    mockAlertDialogState.onCloseAutoFocus?.(closeEvent)
+    expect(closeEvent.preventDefault).toHaveBeenCalledTimes(1)
+    expect(triggerFocus).toHaveBeenCalledWith({ preventScroll: true })
+  })
+
+  it('renders PageHeader with h1 wrapping text, Main with #main-content, SkipToMain in Chinese, and NavGroup aria-current', () => {
+    const pageHtml = renderToStaticMarkup(
+      <PageHeader title='这是一个非常长且允许自动换行的页面标题'>
+        <div>内容</div>
+      </PageHeader>
+    )
+    expect(pageHtml).toContain('<main id="main-content" tabindex="-1"')
+    expect(pageHtml).toContain('outline-none')
+    expect(pageHtml).toContain('<h1')
+    expect(pageHtml).toContain('break-words')
+    expect(pageHtml).toContain('text-balance')
+    expect(pageHtml).not.toContain('<h2')
+    expect(pageHtml).not.toContain('truncate')
+
+    const mainHtml = renderToStaticMarkup(<Main>正文</Main>)
+    expect(mainHtml).toContain('<main id="main-content" tabindex="-1"')
+
+    const skipEl = SkipToMain()
+    const skipHtml = renderToStaticMarkup(skipEl)
+    expect(skipHtml).toContain('跳到正文')
+    expect(skipHtml).toContain('href="#main-content"')
+    const focus = vi.fn()
+    const preventDefault = vi.fn()
+    vi.stubGlobal('document', {
+      getElementById: (id: string) =>
+        id === 'main-content' ? { focus } : null,
+    })
+    skipEl.props.onClick({ preventDefault } as never)
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(focus).toHaveBeenCalledTimes(1)
+
+    mockRouterState.href = '/logs'
+    const navHtml = renderToStaticMarkup(
+      <NavGroup
+        title='监控'
+        items={[
+          { title: '总览', url: '/overview' },
+          { title: '日志', url: '/logs' },
+        ]}
+      />
+    )
+    expect(navHtml).toContain('<a href="/logs" aria-current="page">')
+    expect(navHtml).toContain('<a href="/overview">')
+  })
+
+  it('links SettingRow Label htmlFor to direct controls, SelectTrigger, and explicit id while avoiding dangling for', () => {
+    const autoHtml = renderToStaticMarkup(
+      <SettingRow label='自动关联'>
+        <Input />
+      </SettingRow>
+    )
+    const labelFor = autoHtml.match(/<label[^>]*for="([^"]+)"/)?.[1]
+    const inputId = autoHtml.match(/<input[^>]*id="([^"]+)"/)?.[1]
+    expect(labelFor).toBeTruthy()
+    expect(inputId).toBe(labelFor)
+
+    const customIdHtml = renderToStaticMarkup(
+      <SettingRow label='自定义 ID' id='custom'>
+        <Input />
+      </SettingRow>
+    )
+    expect(customIdHtml).toContain('for="custom"')
+    expect(customIdHtml).toContain('id="custom"')
+
+    const selectHtml = renderToStaticMarkup(
+      <SettingRow label='记录模式'>
+        <Select value='normal' onValueChange={() => undefined}>
+          <SelectTrigger>
+            <SelectValue />
+          </SelectTrigger>
+        </Select>
+      </SettingRow>
+    )
+    const selectFor = selectHtml.match(/<label[^>]*for="([^"]+)"/)?.[1]
+    const triggerId = selectHtml.match(
+      /<button[^>]*role="combobox"[^>]*id="([^"]+)"|<button[^>]*id="([^"]+)"[^>]*role="combobox"/
+    )
+    expect(selectFor).toBeTruthy()
+    expect(triggerId?.[1] ?? triggerId?.[2]).toBe(selectFor)
+
+    const existingHtml = renderToStaticMarkup(
+      <SettingRow label='保留已有 ID' id='ignored'>
+        <Input id='keep-me' />
+      </SettingRow>
+    )
+    expect(existingHtml).toContain('for="keep-me"')
+    expect(existingHtml).toContain('id="keep-me"')
+
+    const explicitHtml = renderToStaticMarkup(
+      <SettingRow label='显式关联' htmlFor='wrapped-input'>
+        <div>
+          <Input id='wrapped-input' />
+        </div>
+      </SettingRow>
+    )
+    expect(explicitHtml).toContain('for="wrapped-input"')
+    expect(explicitHtml).not.toMatch(/<div[^>]*id="/)
+
+    const explicitTriggerHtml = renderToStaticMarkup(
+      <SettingRow label='保留 Trigger ID'>
+        <Select value='normal' onValueChange={() => undefined}>
+          <SelectTrigger id='explicit-trigger'>
+            <SelectValue />
+          </SelectTrigger>
+        </Select>
+      </SettingRow>
+    )
+    expect(explicitTriggerHtml).toContain('for="explicit-trigger"')
+    expect(explicitTriggerHtml).toContain('id="explicit-trigger"')
+
+    const roleControlHtml = renderToStaticMarkup(
+      <SettingRow label='自定义角色开关'>
+        <div id='role-switch' role='switch' aria-checked='true' />
+      </SettingRow>
+    )
+    expect(roleControlHtml).toContain('for="role-switch"')
+
+    const nonControlHtml = renderToStaticMarkup(
+      <div>
+        <SettingRow label='只读展示'>
+          <span>未启用</span>
+        </SettingRow>
+        <SettingRow label='带 ID 的展示'>
+          <span id='status-badge'>正常</span>
+        </SettingRow>
+        <SettingRow label='多控件组'>
+          <div>
+            <Input aria-label='一' />
+            <Input aria-label='二' />
+          </div>
+        </SettingRow>
+      </div>
+    )
+    expect(nonControlHtml).not.toMatch(/<label[^>]*for="/)
+  })
+
+  it('localizes ThemeSwitch aria-label, keyboard tooltip, coarse hit area, and menu options to Chinese', () => {
+    const html = renderToStaticMarkup(<ThemeSwitch />)
+    expect(html).toContain('aria-label="切换主题"')
+    expect(html).toContain('pointer-coarse:after:min-h-11')
+    expect(html).toContain('pointer-coarse:after:min-w-11')
+    expect(html).not.toContain('scale-95')
+    expect(html).toContain('浅色')
+    expect(html).toContain('深色')
+    expect(html).toContain('跟随系统')
+    expect(html).not.toContain('Toggle theme')
+    expect(html).not.toContain('Light')
+    expect(html).not.toContain('Dark')
+    expect(html).not.toContain('System')
+
+    hookState.enabled = true
+    const renderSwitch = () => {
+      hookState.cursor = 0
+      hookState.refCursor = 0
+      return ThemeSwitch()
+    }
+    const initialTree = renderSwitch()
+    expect(
+      findElement(initialTree, (el) => el.props.role === 'tooltip')
+    ).toBeNull()
+    const triggerBtn = findElement(
+      initialTree,
+      (el) => el.props['aria-label'] === '切换主题'
+    )
+    expect(triggerBtn).not.toBeNull()
+    ;(triggerBtn!.props.onFocus as () => void)()
+    const focusedTree = renderSwitch()
+    const tooltip = findElement(
+      focusedTree,
+      (el) => el.props.role === 'tooltip'
+    )
+    expect(tooltip).not.toBeNull()
+    expect(tooltip!.props.children).toBe('切换主题')
+    ;(
+      findElement(focusedTree, (el) => el.props['aria-label'] === '切换主题')!
+        .props.onKeyDown as (e: { key: string }) => void
+    )({ key: 'Escape' })
+    expect(
+      findElement(renderSwitch(), (el) => el.props.role === 'tooltip')
+    ).toBeNull()
+  })
+
+  it('expands CopyChip/CopyButton hit area, shows keyboard tooltip, and toasts error on click failure', async () => {
+    const chipHtml = renderToStaticMarkup(<CopyChip text='sk-test' />)
+    const btnHtml = renderToStaticMarkup(
+      <CopyButton text='echo hi' label='复制命令' />
+    )
+    expect(chipHtml).toContain('sk-test')
+    expect(chipHtml).toContain('pointer-coarse:after:min-h-11')
+    expect(btnHtml).toContain('aria-label="复制命令"')
+    expect(btnHtml).toContain('pointer-coarse:after:min-h-11')
+
+    const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => '')
+    const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => '')
+    vi.stubGlobal('window', {
+      isSecureContext: true,
+      setTimeout: vi.fn(),
+      clearTimeout: vi.fn(),
+    })
+    vi.stubGlobal('navigator', {
+      clipboard: {
+        writeText: vi.fn().mockRejectedValue(new Error('denied')),
+      },
+    })
+    vi.stubGlobal('document', {
+      activeElement: null,
+      body: { appendChild: vi.fn() },
+      createElement: () => ({
+        value: '',
+        style: {},
+        setAttribute: vi.fn(),
+        focus: vi.fn(),
+        select: vi.fn(),
+        setSelectionRange: vi.fn(),
+        remove: vi.fn(),
+      }),
+      execCommand: () => false,
+    })
+
+    hookState.enabled = true
+    hookState.values.length = 0
+    hookState.refs.length = 0
+    hookState.cursor = 0
+    hookState.refCursor = 0
+    const chipEl = CopyChip({ text: 'sk-test' })
+    const chipBtn = findElement(chipEl, (el) => el.type === 'button')
+    ;(chipBtn!.props.onClick as () => void)()
+    await vi.waitFor(() => {
+      expect(errorSpy).toHaveBeenCalledWith('复制失败，请手动复制')
+    })
+    expect(successSpy).not.toHaveBeenCalled()
+
+    errorSpy.mockClear()
+    hookState.values.length = 0
+    hookState.refs.length = 0
+    const renderCopyBtn = () => {
+      hookState.cursor = 0
+      hookState.refCursor = 0
+      return CopyButton({ text: 'echo hi', label: '复制命令' })
+    }
+    const copyTree = renderCopyBtn()
+    const copyBtn = findElement(copyTree, (el) => el.type === 'button')
+    ;(copyBtn!.props.onFocus as () => void)()
+    const tipTree = renderCopyBtn()
+    const tip = findElement(tipTree, (el) => el.props.role === 'tooltip')
+    expect(tip?.props.children).toBe('复制命令')
+    ;(
+      findElement(tipTree, (el) => el.type === 'button')!.props
+        .onClick as () => void
+    )()
+    await vi.waitFor(() => {
+      expect(errorSpy).toHaveBeenCalledWith('复制失败，请手动复制')
+    })
+    expect(successSpy).not.toHaveBeenCalled()
   })
 })

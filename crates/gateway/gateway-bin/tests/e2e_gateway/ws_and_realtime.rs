@@ -101,29 +101,23 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
     )
     .unwrap();
 
-    // 1. Mock JEV `/v1/systemone` HTTP server verifying live `ReqwestJevTransport`
+    // 1. Mock the live vm2-review JEV client at `/v1/systemone`.
     let jev_calls = Arc::new(AtomicUsize::new(0));
     let jev_calls_srv = Arc::clone(&jev_calls);
     let mock_jev = Router::new().route(
         "/v1/systemone",
-        post(move |body: Bytes| {
+        post(move |Json(body): Json<Value>| {
             let calls = Arc::clone(&jev_calls_srv);
             async move {
+                assert_eq!(body["questions"]["nsfw"]["type"], "noul");
+                let state = body["state"].as_str().unwrap();
                 calls.fetch_add(1, Ordering::SeqCst);
-                let txt = String::from_utf8_lossy(&body);
-                let nsfw_score = if txt.contains("FORBIDDEN_JEV_TRIGGER") {
+                let nsfw_score = if state.contains("FORBIDDEN_JEV_TRIGGER") {
                     0.01
                 } else {
                     0.99
                 };
-                Json(json!({
-                    "answers": {
-                        "usage_policy": { "noul": 0.99 },
-                        "nsfw": { "noul": nsfw_score },
-                        "abuse": { "noul": 0.99 },
-                        "distill": { "noul": 0.99 }
-                    }
-                }))
+                Json(json!({"answers": {"nsfw": {"noul": nsfw_score}}}))
             }
         }),
     );
@@ -213,9 +207,13 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
         ..Default::default()
     };
     seed_e2e_pg(&pg.pool, raw_key, "http://127.0.0.1:1").await;
+    // The temporary project has only the fallback `safety` question. Pin the question
+    // the mock scores so a missing answer cannot turn into a fail-open pass.
     let jev_cfg_str = json!({
         "enabled": true,
         "openai_platform_enabled": true,
+        "questions": [{"id": "nsfw", "instructions": "Is this content safe for work?"}],
+        "fail_open": false,
         "base_url": format!("http://{jev_addr}"),
         "api_key": "jev-secret-k1",
         "safety_threshold": 0.5,
@@ -364,34 +362,40 @@ pub(crate) async fn wave3_websocket_responses_warmup_continuation_platform_fallb
 
     assert_responses_ws_close_reply(tcp).await;
 
-    // B) Live `RemoteHttpJevClassifier` over `ReqwestJevTransport` blocks unsafe prompt before slot acquire!
+    // B) Each independent POST must reach JEV. Only the safe one reaches Codex.
     let all_app = build_gateway_router(ws_state);
-    let jev_blocked = all_app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/responses")
-                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    r#"{"model":"gpt-5.4","stream":false,"input":"Trigger FORBIDDEN_JEV_TRIGGER check"}"#,
-                ))
-                .unwrap(),
-        )
+    let post_response = |input: &str| {
+        let body = json!({"model": "gpt-5.4", "stream": false, "input": input});
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/responses")
+            .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let calls_after_ws = jev_calls.load(Ordering::SeqCst);
+    let allowed = all_app
+        .clone()
+        .oneshot(post_response("Summarize the meeting notes"))
         .await
         .unwrap();
-    assert!(
-        !jev_blocked.status().is_success(),
-        "live JEV classifier must block unsafe prompt, got {}",
-        jev_blocked.status()
-    );
-    assert!(
-        jev_calls.load(Ordering::SeqCst) >= 1,
-        "ReqwestJevTransport must have called mock /v1/systemone"
-    );
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(jev_calls.load(Ordering::SeqCst), calls_after_ws + 1);
+    assert_eq!(codex_turn_bodies.lock().unwrap().len(), 2);
+
+    let blocked = all_app
+        .oneshot(post_response("Trigger FORBIDDEN_JEV_TRIGGER check"))
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    let error: Value =
+        serde_json::from_slice(&blocked.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(error["error"]["code"], "policy_blocked");
+    assert_eq!(jev_calls.load(Ordering::SeqCst), calls_after_ws + 2);
     assert_eq!(
         codex_turn_bodies.lock().unwrap().len(),
-        1,
+        2,
         "JEV-blocked request must never reach upstream slot"
     );
 

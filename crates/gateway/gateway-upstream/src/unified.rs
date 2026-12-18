@@ -146,8 +146,9 @@ use gateway_proto::{
     session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
-    ClaudeAdmissionCheck, ClaudeAdmissionOutcome, ClientClass, GEMINI_429_REFUSAL_REASON,
-    GEMINI_429_SESSION_REASON, PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput,
+    AccountReviewOutcome, ClaudeAdmissionCheck, ClaudeAdmissionOutcome, ClientClass,
+    GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON, PreDispatchBodyContext,
+    PreDispatchDecision, PreDispatchInput, PreDispatchSelectionOutcome,
     UpstreamRefusalRememberInput, classify_upstream_400_error, derive_gemini_prefix_seed_from_json,
     derive_gemini_stateless_session_id, gemini_429_flavour_details, is_gemini_ban_eligible_429,
     is_gemini_ban_eligible_429_message, is_gemini_individual_quota_text,
@@ -193,13 +194,14 @@ use failure_and_retry::{
     PendingAttemptFailure, RawAttemptTelemetry, UnifiedAttemptFailureAction, UnifiedAttemptLogCtx,
     apply_terminal_upstream_error_relay, classify_retryable_gemini_turn_blocked, correlation_id,
     extract_readable_upstream_error, flatten_headers_lowercase, gemini_429_flavour_details_json,
-    insert_gemini_429_flavour_details, is_advisor_tool_result_unprocessable_400,
-    is_codex_account_model_unsupported, is_gemini_model_capacity_exhausted,
-    is_invalid_encrypted_content_400, is_unsatisfiable_schema_400, observe_sse_billing_frame,
-    pending_from_pre_commit_sse_error, push_pre_commit_auth_dead_telemetry,
-    release_active_lease_with_failure, render_pending_terminal_response,
-    render_wire_error_response, resolve_unified_pre_commit_failure, selection_notes,
-    should_repair_thinking_signature, truncate_utf8, with_no_retry_header,
+    has_untried_backup_candidate, insert_gemini_429_flavour_details,
+    is_advisor_tool_result_unprocessable_400, is_codex_account_model_unsupported,
+    is_gemini_model_capacity_exhausted, is_invalid_encrypted_content_400,
+    is_unsatisfiable_schema_400, observe_sse_billing_frame, pending_from_pre_commit_sse_error,
+    push_pre_commit_auth_dead_telemetry, release_active_lease_with_failure,
+    render_pending_terminal_response, render_wire_error_response,
+    resolve_unified_pre_commit_failure, scheduler_attempt_timings, scheduler_wait_ms,
+    selection_notes, should_repair_thinking_signature, truncate_utf8, with_no_retry_header,
 };
 #[cfg(test)]
 use failure_and_retry::{
@@ -443,6 +445,7 @@ impl FailoverRunner {
             jev_downgrade_pool_id,
             jev_state,
             account_review,
+            pre_dispatch_intercept,
         } = match self
             .evaluate_unified_pre_dispatch_gate(pre_dispatch::PreDispatchGateInput {
                 ctx: &ctx,
@@ -625,7 +628,9 @@ impl FailoverRunner {
                 )));
             }
             // Acquire on attempt 1, or switch on subsequent failover attempts.
-            let acquired = if let Some((prev_guard, prev_acq)) = active_lease.take() {
+            let (acquired, attempt_allowed_node_keys) = if let Some((prev_guard, prev_acq)) =
+                active_lease.take()
+            {
                 let exit_id = self.resolve_exit_id(&prev_acq.selected_node);
                 let fail_report = last_attempt_failure
                     .as_ref()
@@ -686,6 +691,7 @@ impl FailoverRunner {
                     &attempt_model_gated_nodes,
                     queue_recovered,
                 );
+                let allowed_keys = next_acq.api_key_scope.allowed_node_keys.clone();
                 match prev_guard
                     .switch_to_before(
                         fail_report,
@@ -696,7 +702,7 @@ impl FailoverRunner {
                 {
                     Ok((next, next_guard)) => {
                         active_lease = Some((next_guard, next.clone()));
-                        next
+                        (next, allowed_keys)
                     }
                     Err(sched_err) => {
                         if let Some(fail) = last_attempt_failure.take() {
@@ -741,6 +747,7 @@ impl FailoverRunner {
                     &attempt_model_gated_nodes,
                     false,
                 );
+                let allowed_keys = acq_req.api_key_scope.allowed_node_keys.clone();
                 let keep_home_eligible = eff_cfg.keep_session_home
                     && model_family != ModelFamily::Gemini
                     && !acq_req.is_admin_diagnostic
@@ -764,7 +771,7 @@ impl FailoverRunner {
                             acq.selected_node.node_key.clone(),
                         );
                         active_lease = Some((guard, acq.clone()));
-                        acq
+                        (acq, allowed_keys)
                     }
                     Err(sched_err) => {
                         self.record_schedule_rejection(
@@ -863,6 +870,18 @@ impl FailoverRunner {
             }
 
             distinct_nodes.insert(node.node_key.clone());
+            let has_backup_candidate = has_untried_backup_candidate(
+                self.engine().as_ref(),
+                &acquired,
+                &node.node_key,
+                &distinct_nodes,
+                &hard_exclude_nodes,
+                &transient_tried_nodes,
+                &attempt_model_gated_nodes,
+                &attempt_allowed_node_keys,
+                allow_queue,
+                pinned_node_key.is_some() || active_file_pin.is_some(),
+            );
             *node_attempt_counts
                 .entry(node.node_key.clone())
                 .or_insert(0) += 1;
@@ -894,75 +913,85 @@ impl FailoverRunner {
                 selection_notes_json: selection_notes(&acquired, is_ephemeral_probe),
                 ..Default::default()
             };
-            let mut lease_queue_wait_ms = Some(
+            let mut lease_timings = Some(scheduler_attempt_timings(
+                acquired.explain.decide_us,
                 acquired
                     .session_gate_wait_ms
-                    .saturating_add(acquired.explain.pool_queue_wait_ms.unwrap_or_default())
-                    as i64,
-            );
-            let attempt_scheduling_ms =
-                Some((acquired.explain.decide_us.saturating_add(500) / 1000) as i64);
+                    .saturating_add(acquired.explain.pool_queue_wait_ms.unwrap_or_default()),
+            ));
             let logged_vm_id = canonical_logged_vm_id(target_channel, node.node_id.as_str());
             let logged_usage_account_id = canonical_logged_usage_account_id(
                 target_channel,
                 node.node_id.as_str(),
                 account_id.as_str(),
             );
+            let mut attempt_intercept = pre_dispatch_intercept.clone();
             if let (Some(review), Some(vm)) = (&account_review, &vm_rec) {
                 let result = tokio::time::timeout_at(
                     deadline.into(),
-                    review.blocked(
+                    review.evaluate(
                         &vm.vm_id,
                         node.node_type == NodeType::CodexVm,
                         vm.plan_tier.as_deref(),
                     ),
                 )
                 .await;
-                if !matches!(result, Ok(None)) {
-                    if let Some((guard, _)) = active_lease.take() {
-                        guard.release_aborted(Some("account_review".into()));
+                match result {
+                    Ok(AccountReviewOutcome::Pass { intercept }) => {
+                        if intercept.is_some() {
+                            attempt_intercept = intercept;
+                        }
                     }
-                    let block = result.ok().flatten();
-                    let err = match &block {
-                        Some(b) => CanonicalStreamError {
-                            code: b.code.clone(),
-                            message: b.message.clone(),
-                            status: b.status,
-                            retryable: false,
-                            is_context_length_exceeded: false,
-                        },
-                        None => CanonicalStreamError {
-                            code: CompactString::const_new("gateway_timeout"),
-                            message: "account review exceeded pre-commit deadline".to_owned(),
-                            status: 504,
-                            retryable: true,
-                            is_context_length_exceeded: false,
-                        },
-                    };
-                    let mut rendered = write_error_as(inbound_proto, &err);
-                    if err.code == "refusal_guard" {
-                        rendered = with_no_retry_header(rendered);
+                    other => {
+                        if let Some((guard, _)) = active_lease.take() {
+                            guard.release_aborted(Some("account_review".into()));
+                        }
+                        let block = match other {
+                            Ok(AccountReviewOutcome::Block(b)) => Some(b),
+                            _ => None,
+                        };
+                        let err = match &block {
+                            Some(b) => CanonicalStreamError {
+                                code: b.code.clone(),
+                                message: b.message.clone(),
+                                status: b.status,
+                                retryable: false,
+                                is_context_length_exceeded: false,
+                            },
+                            None => CanonicalStreamError {
+                                code: CompactString::const_new("gateway_timeout"),
+                                message: "account review exceeded pre-commit deadline".to_owned(),
+                                status: 504,
+                                retryable: true,
+                                is_context_length_exceeded: false,
+                            },
+                        };
+                        let mut rendered = write_error_as(inbound_proto, &err);
+                        if err.code == "refusal_guard" {
+                            rendered = with_no_retry_header(rendered);
+                        }
+                        self.record_pre_dispatch_block_log(
+                            &ctx,
+                            &facts,
+                            log_cfg,
+                            effective_pre_session_id.as_deref(),
+                            effective_device_id.as_deref(),
+                            gemini_ban_session_id.as_deref(),
+                            started_at,
+                            inbound_body_json,
+                            &err.code,
+                            &err.message,
+                            &rendered,
+                            attempt_intercept.as_deref(),
+                            Some((
+                                &logged_vm_id,
+                                &account_id,
+                                total_hops as i32,
+                                block.as_ref(),
+                            )),
+                        );
+                        return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
-                    self.record_pre_dispatch_block_log(
-                        &ctx,
-                        &facts,
-                        log_cfg,
-                        effective_pre_session_id.as_deref(),
-                        effective_device_id.as_deref(),
-                        gemini_ban_session_id.as_deref(),
-                        started_at,
-                        inbound_body_json,
-                        &err.code,
-                        &err.message,
-                        &rendered,
-                        Some((
-                            &logged_vm_id,
-                            &account_id,
-                            total_hops as i32,
-                            block.as_ref(),
-                        )),
-                    );
-                    return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                 }
             }
             inflight_guard.update_phase(|m| {
@@ -1103,9 +1132,12 @@ impl FailoverRunner {
                 slot_ctx.channel = target_channel;
                 total_hops += 1;
                 hop_in_slot += 1;
-                // Silent repairs and transport fallbacks reuse the lease. Only a
-                // logged pre-commit failure can consume its wait before the final row.
-                let attempt_queue_wait_ms = lease_queue_wait_ms;
+                // An acquire happens once per lease, not once per retry. Silent repairs and
+                // transport fallbacks reuse the lease unlogged; only a logged pre-commit
+                // failure consumes the lease's timings before the final row, after which
+                // same-lease retries record measured zero (`Some(0)`) rather than `None`.
+                let (attempt_queue_wait_ms, attempt_scheduling_ms) =
+                    lease_timings.unwrap_or((Some(0), Some(0)));
                 let hop_started_at = Instant::now();
                 let hop_started_ms = self.engine().now_ms();
                 if hop_in_slot > 1 {
@@ -1123,6 +1155,8 @@ impl FailoverRunner {
                  -> UnifiedAttemptLogCtx<'_> {
                     let engine = Arc::clone(self.engine());
                     let scope = diagnostics.cooldown_scope.clone();
+                    let (queue_wait_ms, scheduling_ms) =
+                        lease_timings.take().unwrap_or((Some(0), Some(0)));
                     UnifiedAttemptLogCtx {
                         cooldown_until: Arc::new(move || scope.as_ref()?.lookup(&engine)),
                         log_sink: self.log_sink(),
@@ -1134,8 +1168,8 @@ impl FailoverRunner {
                         diagnostics: diagnostics.clone(),
                         hop_started_ms,
                         now_ms: self.engine().now_ms(),
-                        queue_wait_ms: lease_queue_wait_ms.take(),
-                        scheduling_ms: attempt_scheduling_ms,
+                        queue_wait_ms,
+                        scheduling_ms,
                         upstream_status,
                         upstream_type,
                         error_scope,
@@ -1175,6 +1209,7 @@ impl FailoverRunner {
                         outbound_capture: None,
                         error_details: None,
                         refusal: false,
+                        intercept: attempt_intercept.clone(),
                     };
                 let chosen_sub_key = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
                     if let Some(ref ep) = ep_rec {
@@ -1225,6 +1260,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
@@ -1437,6 +1473,7 @@ impl FailoverRunner {
                                     max_attempts,
                                     distinct_nodes.len(),
                                     effective_node_cap,
+                                    has_backup_candidate,
                                     &mut account_model_unsupported_nodes,
                                     started_at,
                                     deadline,
@@ -1606,6 +1643,10 @@ impl FailoverRunner {
                                     downstream_committed: Some(0),
                                     terminal_state: Some("blocked".to_owned()),
                                     latency_ms: Some(hop_started_at.elapsed().as_millis() as i64),
+                                    wait_ms: scheduler_wait_ms(
+                                        attempt_queue_wait_ms,
+                                        attempt_scheduling_ms,
+                                    ),
                                     queue_wait_ms: attempt_queue_wait_ms,
                                     scheduling_ms: attempt_scheduling_ms,
                                     error_code: Some(code.to_string()),
@@ -1717,6 +1758,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
@@ -1859,6 +1901,7 @@ impl FailoverRunner {
                             outbound_capture: err_outbound_capture.clone(),
                             error_details: None,
                             refusal,
+                            intercept: attempt_intercept.clone(),
                         }
                     };
 
@@ -2724,6 +2767,7 @@ impl FailoverRunner {
                         max_attempts,
                         distinct_nodes.len(),
                         effective_node_cap,
+                        has_backup_candidate,
                         &mut account_model_unsupported_nodes,
                         started_at,
                         deadline,
@@ -2982,6 +3026,7 @@ impl FailoverRunner {
                                             effective_cache_ttl,
                                             effective_fast_mode,
                                             jev_state: &jev_state,
+                                            intercept: &attempt_intercept,
                                             started_at,
                                             deadline,
                                             inflight_token: &inflight_token,
@@ -3025,6 +3070,7 @@ impl FailoverRunner {
                                     max_attempts,
                                     distinct_nodes.len(),
                                     effective_node_cap,
+                                    has_backup_candidate,
                                     &mut account_model_unsupported_nodes,
                                     started_at,
                                     deadline,
@@ -3174,6 +3220,7 @@ impl FailoverRunner {
                                         effective_cache_ttl,
                                         effective_fast_mode,
                                         jev_state: &jev_state,
+                                        intercept: &attempt_intercept,
                                         started_at,
                                         deadline,
                                         inflight_token: &inflight_token,
@@ -3343,6 +3390,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
@@ -3701,6 +3749,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
@@ -3789,6 +3838,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
@@ -3856,6 +3906,7 @@ impl FailoverRunner {
                         let (lease_guard, _) = active_lease.take().expect("active lease present");
                         let _ = lease_guard.commit();
                         let raw_first_byte_ms = started_at.elapsed().as_millis() as i64;
+                        let raw_hop_first_byte_ms = hop_started_at.elapsed().as_millis() as i64;
                         inflight_guard.update_phase(|m| {
                             m.phase = CompactString::const_new("streaming");
                             m.ttft_ms = Some(raw_first_byte_ms);
@@ -3885,6 +3936,7 @@ impl FailoverRunner {
                         let acct_id_str = slot_ctx.account_id.to_string();
                         let outbound_epoch_str = attempt_outbound_epoch.clone();
                         let jev_state_clone = jev_state.clone();
+                        let intercept_clone = attempt_intercept.clone();
                         let client_session_clone = effective_client_session_id.clone();
                         let resume_session_key_clone = (!is_official_aux
                             && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens)
@@ -3965,6 +4017,7 @@ impl FailoverRunner {
                                 queue_wait_ms_val,
                                 scheduling_ms_val,
                                 raw_first_byte_ms,
+                                raw_hop_first_byte_ms,
                                 client_session_clone,
                                 scheduler_session_clone,
                                 outbound_session_clone,
@@ -4003,6 +4056,7 @@ impl FailoverRunner {
                                 effective_cache_ttl,
                                 effective_fast_mode,
                                 jev_state_clone,
+                                intercept_clone,
                             },
                         ));
 
@@ -4194,6 +4248,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
@@ -4329,10 +4384,16 @@ impl FailoverRunner {
                     let stream_session_id_for_cont = session_id.to_string();
                     let record_prev = inbound_proto == WireProtocol::OpenAiResponses
                         && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesCompact;
-                    let base_dirs = response_history_directives(&shared_flat);
-                    let base_items = shared_flat.items.clone();
-                    let base_tools = shared_flat.tools.clone();
-                    let base_custom_call_ids = shared_flat.passthrough.custom_tool_call_ids.clone();
+                    let (base_dirs, base_items, base_tools, base_custom_call_ids) = if record_prev {
+                        (
+                            response_history_directives(&shared_flat),
+                            shared_flat.items.clone(),
+                            shared_flat.tools.clone(),
+                            shared_flat.passthrough.custom_tool_call_ids.clone(),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new(), BTreeSet::new())
+                    };
                     let auth_store = Arc::clone(self.auth_store());
                     let log_sink = Arc::clone(self.log_sink());
                     let pre_dispatch = Arc::clone(self.pre_dispatch());
@@ -4347,6 +4408,7 @@ impl FailoverRunner {
                     let acct_id_str = slot_ctx.account_id.to_string();
                     let outbound_epoch_str = attempt_outbound_epoch.clone();
                     let jev_state_clone = jev_state.clone();
+                    let intercept_clone = attempt_intercept.clone();
                     let client_session_clone = facts.session_key.clone();
                     let resume_session_key_clone = (!is_official_aux
                         && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens)
@@ -4430,6 +4492,7 @@ impl FailoverRunner {
                             up_model_str,
                             log_cfg,
                             started_at,
+                            hop_started_at,
                             conv_logged_vm_id,
                             acct_id_str,
                             conv_logged_usage_account_id,
@@ -4499,6 +4562,7 @@ impl FailoverRunner {
                             effective_cache_ttl,
                             effective_fast_mode,
                             jev_state_clone,
+                            intercept_clone,
                             codex_receipt,
                             stream_outbound_capture,
                             client_cancel: Some(client_cancel.clone()),

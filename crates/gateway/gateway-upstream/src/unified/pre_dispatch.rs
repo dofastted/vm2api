@@ -11,8 +11,8 @@ use super::{
     GeminiTransportOverride, GeminiWafConfig, GoogleAiPlanConfig, HealthProbeConfig,
     InboundEndpointKind, InboundGateOutcome, Instant, ModelFamily, NativeRedactor, NodeKey,
     NodeType, OfficialCcOriginTier, OfficialCcTier, ParsedInbound, PoolBindingMode, PoolId,
-    PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput, ProviderScope,
-    RenderedClientResponse, ResolvedRequestLog, StatusCode, UnifiedExecutionOutcome,
+    PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput, PreDispatchSelectionOutcome,
+    ProviderScope, RenderedClientResponse, ResolvedRequestLog, StatusCode, UnifiedExecutionOutcome,
     UnifiedRequestContext, UsageLogRow, Value, WireProtocol, blocked_client_for,
     build_health_probe_target, build_redactor_from_routing, classify_model_family_and_virtual_pool,
     classify_model_family_for_request, claude_code_only_from_routing,
@@ -1415,7 +1415,11 @@ impl FailoverRunner {
             ));
         };
 
-        let (decision, account_review) = pre_dispatch_outcome?;
+        let PreDispatchSelectionOutcome {
+            decision,
+            account_review,
+            intercept: pre_dispatch_intercept,
+        } = pre_dispatch_outcome?;
         let (jev_downgrade_pool_id, jev_state) = match decision {
             PreDispatchDecision::Allow => (None, None),
             PreDispatchDecision::Downgrade { pool_id, reason } => {
@@ -1450,6 +1454,7 @@ impl FailoverRunner {
                     &code,
                     &message,
                     &rendered,
+                    pre_dispatch_intercept.as_deref(),
                     None,
                 );
                 return Ok(PreDispatchGateOutcome::ShortCircuit(
@@ -1470,6 +1475,7 @@ impl FailoverRunner {
                 jev_downgrade_pool_id,
                 jev_state,
                 account_review,
+                pre_dispatch_intercept,
             },
         )))
     }
@@ -1756,6 +1762,7 @@ pub(super) struct PreDispatchGateReady {
     pub(super) jev_downgrade_pool_id: Option<PoolId>,
     pub(super) jev_state: Option<String>,
     pub(super) account_review: Option<gateway_risk::AccountReview>,
+    pub(super) pre_dispatch_intercept: Option<String>,
 }
 
 pub(super) enum PreDispatchGateOutcome {

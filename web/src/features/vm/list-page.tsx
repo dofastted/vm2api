@@ -1,4 +1,11 @@
-import { Suspense, lazy, useCallback, useMemo, useState } from 'react'
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -323,6 +330,11 @@ export function VmListPage() {
   const [vmTheme, setVmThemeState] = useState<VmPageTheme>(() =>
     readVmPageTheme()
   )
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.title = `${VIEW_TITLES.vm} · vm2api`
+    }
+  }, [])
   const setVmTheme = (next: VmPageTheme) => {
     setVmThemeState(next)
     writeVmPageTheme(next)
@@ -1152,9 +1164,9 @@ export function VmListPage() {
       >
         <header className='mb-2.5 flex min-h-[42px] flex-wrap items-center justify-between gap-2 border-b border-[color:var(--hairline)] pb-2'>
           <div className='flex min-w-0 items-baseline gap-2.5'>
-            <h2 className='truncate text-[15px] font-semibold tracking-[-0.01em]'>
+            <h1 className='text-[15px] font-semibold tracking-[-0.01em] break-words'>
               {VIEW_TITLES.vm}
-            </h2>
+            </h1>
             <span className='hidden text-xs text-muted-foreground sm:inline'>
               热力卡片矩阵
             </span>

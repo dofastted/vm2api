@@ -222,7 +222,7 @@ pub async fn refusal_guard_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     out.insert("device_count".into(), json!(devices.count().await?));
     out.insert(
         "devices".into(),
-        serde_json::to_value(devices.list(None).await?).unwrap_or(Value::Null),
+        serde_json::to_value(devices.list_all(None).await?).unwrap_or(Value::Null),
     );
     let cooldowns: Vec<Value> = s
         .policy_device_cooldowns()
@@ -447,7 +447,7 @@ async fn device_blocks_delete(State(state): State<PanelState>, body: Body) -> Re
     let body = read_json_body_or_empty(body, 8 * 1024).await;
     let device_id = body_text(&body, "device_id");
     if !device_id.is_empty() {
-        let existing = match d.store.refusal_device_blocks().get(&device_id).await {
+        let existing = match d.store.refusal_device_blocks().get_raw(&device_id).await {
             Ok(v) => v,
             Err(e) => return store_failed(&e),
         };

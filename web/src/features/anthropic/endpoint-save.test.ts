@@ -1,4 +1,13 @@
-import { describe, expect, it } from 'vitest'
+import {
+  createElement,
+  type ElementType,
+  type InputHTMLAttributes,
+  type ReactNode,
+} from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import {
   DEFAULT_URL,
   API_DEFAULTS,
@@ -14,6 +23,93 @@ import {
   parseCooldownUntilMs,
   patchCachedApiEndpoint,
 } from './endpoint-save'
+import { AnthropicConsolePage } from './index'
+
+const consoleMock = vi.hoisted(() => ({
+  enabled: false,
+  values: [] as unknown[],
+  cursor: 0,
+  effects: [] as Array<() => void | (() => void)>,
+  inputs: [] as Array<InputHTMLAttributes<HTMLInputElement>>,
+  storedOverride: undefined as Record<string, unknown> | undefined,
+}))
+
+vi.mock('@tanstack/react-query', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tanstack/react-query')>()
+  return {
+    ...actual,
+    useQuery: (options: { queryKey: readonly unknown[] }) => {
+      if (
+        consoleMock.storedOverride &&
+        options.queryKey[1] === 'api-endpoints'
+      ) {
+        return consoleMock.storedOverride
+      }
+      return actual.useQuery(options as never)
+    },
+  }
+})
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      if (!consoleMock.enabled) return actual.useState(initial)
+      const index = consoleMock.cursor++
+      if (index >= consoleMock.values.length) {
+        consoleMock.values[index] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        consoleMock.values[index],
+        (next: unknown) => {
+          consoleMock.values[index] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(consoleMock.values[index])
+              : next
+        },
+      ]
+    },
+    useEffect: (effect: () => void | (() => void)) => {
+      if (!consoleMock.enabled) return actual.useEffect(effect)
+      consoleMock.effects.push(effect)
+    },
+  }
+})
+
+function captureConsoleInputs<Rest extends unknown[], Result>(
+  jsx: (type: ElementType, props: unknown, ...rest: Rest) => Result
+) {
+  return (type: ElementType, props: unknown, ...rest: Rest) => {
+    if (consoleMock.enabled && type === 'input') {
+      consoleMock.inputs.push(props as InputHTMLAttributes<HTMLInputElement>)
+    }
+    return jsx(type, props, ...rest)
+  }
+}
+
+vi.mock('react/jsx-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-runtime')>()
+  return {
+    ...actual,
+    jsx: captureConsoleInputs(actual.jsx),
+    jsxs: captureConsoleInputs(actual.jsxs),
+  }
+})
+
+vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-dev-runtime')>()
+  return {
+    ...actual,
+    jsxDEV: captureConsoleInputs(actual.jsxDEV),
+  }
+})
+
+vi.mock('@/components/page-header', () => ({
+  PageHeader: ({ title, children }: { title: string; children?: ReactNode }) =>
+    createElement('main', null, createElement('h1', null, title), children),
+}))
 
 const stored = draftFromStored({
   id: 'ep_1',
@@ -386,5 +482,100 @@ describe('API channel deletion', () => {
       apiKey: '',
     })
     expect(endpointDeleteRequest(remaining[1])).toBeNull()
+  })
+})
+
+describe('AnthropicConsolePage QueryGate and draft protection', () => {
+  it('hides the editable form with skeleton while loading, shows retry on error, and does not overwrite user edits on refetch', () => {
+    const qcPending = new QueryClient()
+    const loadingHtml = renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qcPending },
+        createElement(AnthropicConsolePage)
+      )
+    )
+    expect(loadingHtml).toContain('aria-busy="true"')
+    expect(loadingHtml).not.toContain('aria-label="地址 1"')
+
+    const qcError = new QueryClient()
+    consoleMock.storedOverride = {
+      data: undefined,
+      isPending: false,
+      isLoading: false,
+      isError: true,
+      error: new Error('upstream fetch failed'),
+      refetch: vi.fn(),
+    }
+    const errorHtml = renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qcError },
+        createElement(AnthropicConsolePage)
+      )
+    )
+    consoleMock.storedOverride = undefined
+    expect(errorHtml).toContain('加载失败')
+    expect(errorHtml).toContain('upstream fetch failed')
+    expect(errorHtml).toContain('重试')
+    expect(errorHtml).not.toContain('aria-label="地址 1"')
+
+    consoleMock.enabled = true
+    consoleMock.values = []
+    try {
+      const qcReady = new QueryClient()
+      qcReady.setQueryData(apiEndpointsQueryOptions().queryKey, {
+        items: [
+          {
+            id: 'ep_1',
+            protocol: 'anthropic',
+            base_url: 'https://initial.example',
+            auth_scheme: 'x_api_key',
+            api_key_entries: [{ id: 'ek_1', api_key: '' }],
+          },
+        ],
+      })
+      const renderReady = () => {
+        consoleMock.cursor = 0
+        consoleMock.effects = []
+        consoleMock.inputs = []
+        return renderToStaticMarkup(
+          createElement(
+            QueryClientProvider,
+            { client: qcReady },
+            createElement(AnthropicConsolePage)
+          )
+        )
+      }
+
+      expect(renderReady()).toContain('https://initial.example')
+      const urlInput = consoleMock.inputs.find(
+        (input) => input['aria-label'] === '地址 1'
+      )
+      urlInput?.onChange?.({
+        target: { value: 'https://user-edited.example' },
+      } as never)
+      expect(renderReady()).toContain('https://user-edited.example')
+
+      // 后台重新拉取到新数据并触发 effects 后，不应覆盖用户已改内容
+      qcReady.setQueryData(apiEndpointsQueryOptions().queryKey, {
+        items: [
+          {
+            id: 'ep_1',
+            protocol: 'anthropic',
+            base_url: 'https://server-refetch.example',
+            auth_scheme: 'x_api_key',
+            api_key_entries: [{ id: 'ek_1', api_key: '' }],
+          },
+        ],
+      })
+      const htmlAfterRefetch = renderReady()
+      for (const effect of consoleMock.effects) effect()
+      expect(renderReady()).toContain('https://user-edited.example')
+      expect(htmlAfterRefetch).not.toContain('https://server-refetch.example')
+    } finally {
+      consoleMock.enabled = false
+      consoleMock.values = []
+    }
   })
 })
