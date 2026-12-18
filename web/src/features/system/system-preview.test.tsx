@@ -896,6 +896,9 @@ describe('Anthropic brand & open-source model sanitizer UI', () => {
     )
     expect(catalogHtml).toContain('role="tablist"')
     expect(catalogHtml).toContain('role="tabpanel"')
+    expect(catalogHtml).toContain('id="anthropic-brand-tabpanel-all"')
+    expect(catalogHtml).toContain('id="anthropic-brand-tabpanel-system"')
+    expect(catalogHtml).toContain('hidden=""')
     expect(catalogHtml).toContain('data-testid="anthropic-brand-catalog-panel"')
     expect(catalogHtml).toContain('data-testid="anthropic-brand-track-system"')
     expect(catalogHtml).toContain(

@@ -19,6 +19,12 @@ import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { Progress } from '@/components/ui/progress'
 import {
   Select,
@@ -47,8 +53,8 @@ import { ArtifactDownload } from './artifact-download'
 import { CodexKernelRow, VersionSelectNotices } from './codex-row'
 import { CragGeminiKernelRow } from './craggemini-row'
 import { createInstallBatch } from './install-batch'
-const LazyKernelLicenseDialog = lazy(() =>
-  import('./license-dialog').then((m) => ({ default: m.KernelLicenseDialog }))
+const LazyKernelLicenseBody = lazy(() =>
+  import('./license-dialog').then((m) => ({ default: m.KernelLicenseBody }))
 )
 import {
   installKernelTargets,
@@ -1355,15 +1361,45 @@ export function WrapSamplePage() {
         className='motion-reduce:animate-none [&_button]:min-h-11'
         handleConfirm={() => void forceCancel()}
       />
-      {licenseVm ? (
-        <Suspense fallback={null}>
-          <LazyKernelLicenseDialog
-            key={licenseVm.id}
-            vm={licenseVm}
-            onClose={() => setLicenseVm(null)}
-          />
-        </Suspense>
-      ) : null}
+      <Dialog
+        open={licenseVm !== null}
+        onOpenChange={(open) => {
+          if (!open) setLicenseVm(null)
+        }}
+      >
+        {licenseVm ? (
+          <DialogContent
+            className='max-h-[88dvh] overflow-y-auto motion-reduce:animate-none sm:max-w-xl [&_button]:min-h-11 [&_svg]:motion-reduce:animate-none [&>section]:border-t-0 [&>section]:pt-0'
+            showCloseButton={false}
+          >
+            <DialogTitle>{licenseVm.name || licenseVm.id}</DialogTitle>
+            <DialogDescription className='sr-only'>
+              查看本槽授权状态。订阅套餐只在订阅页用订阅使用券兑换。
+            </DialogDescription>
+            <Suspense
+              fallback={
+                <div
+                  role='status'
+                  aria-live='polite'
+                  className='flex items-center gap-2 py-6 text-sm text-muted-foreground'
+                >
+                  <Loader2
+                    aria-hidden='true'
+                    className='size-4 animate-spin motion-reduce:animate-none'
+                  />
+                  <span>正在加载授权窗口…</span>
+                </div>
+              }
+            >
+              <LazyKernelLicenseBody
+                key={licenseVm.id}
+                vm={licenseVm}
+                onClose={() => setLicenseVm(null)}
+              />
+            </Suspense>
+          </DialogContent>
+        ) : null}
+      </Dialog>
     </PageHeader>
   )
 }

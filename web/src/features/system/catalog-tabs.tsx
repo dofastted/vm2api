@@ -22,7 +22,6 @@ export default function CatalogTrackTabs({
   tabs: CatalogTabItem[]
   renderContent: () => ReactNode
 }) {
-  const active = tabs.find((tab) => tab.id === value) ?? tabs[0]
   return (
     <div className='space-y-4'>
       <SlidingTabs
@@ -37,14 +36,25 @@ export default function CatalogTrackTabs({
           controlsId: `${panelIdPrefix}-${tab.id}`,
         }))}
       />
-      <div
-        role='tabpanel'
-        id={`${panelIdPrefix}-${value}`}
-        aria-labelledby={active?.tabId}
-        className='divide-y divide-border/60 overflow-hidden rounded-xl border border-border/70 bg-card'
-      >
-        {renderContent()}
-      </div>
+      {tabs.map((tab) => {
+        const isActive = tab.id === value
+        return (
+          <div
+            key={tab.id}
+            role='tabpanel'
+            id={`${panelIdPrefix}-${tab.id}`}
+            aria-labelledby={tab.tabId}
+            hidden={!isActive}
+            className={
+              isActive
+                ? 'divide-y divide-border/60 overflow-hidden rounded-xl border border-border/70 bg-card'
+                : 'hidden'
+            }
+          >
+            {isActive ? renderContent() : null}
+          </div>
+        )
+      })}
     </div>
   )
 }

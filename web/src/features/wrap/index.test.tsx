@@ -41,6 +41,8 @@ const state = vi.hoisted(() => ({
   buttons: [] as ButtonProps[],
   confirm: undefined as ConfirmProps | undefined,
   cancelConfirm: undefined as ConfirmProps | undefined,
+  licenseDialogOpen: false,
+  licenseDialogOnOpenChange: undefined as ((open: boolean) => void) | undefined,
   invalidateQueries: vi.fn(),
 }))
 
@@ -156,6 +158,33 @@ vi.mock('@/components/confirm-dialog', () => ({
     ) : null
   },
 }))
+vi.mock('@/components/ui/dialog', () => ({
+  Dialog: ({
+    open,
+    onOpenChange,
+    children,
+  }: {
+    open?: boolean
+    onOpenChange?: (open: boolean) => void
+    children?: ReactNode
+  }) => {
+    state.licenseDialogOpen = Boolean(open)
+    state.licenseDialogOnOpenChange = onOpenChange
+    return open ? <div data-testid='wrap-license-dialog'>{children}</div> : null
+  },
+  DialogContent: ({ children }: { children?: ReactNode }) => (
+    <div role='dialog'>{children}</div>
+  ),
+  DialogTitle: ({ children }: { children?: ReactNode }) => <h2>{children}</h2>,
+  DialogDescription: ({ children }: { children?: ReactNode }) => (
+    <p>{children}</p>
+  ),
+}))
+vi.mock('./license-dialog', () => ({
+  KernelLicenseBody: () => {
+    throw new Promise(() => {})
+  },
+}))
 vi.mock('@/components/ui/button', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/ui/button')>()
   return {
@@ -208,6 +237,8 @@ beforeEach(() => {
   state.buttons = []
   state.confirm = undefined
   state.cancelConfirm = undefined
+  state.licenseDialogOpen = false
+  state.licenseDialogOnOpenChange = undefined
   state.invalidateQueries.mockReset()
   vi.mocked(installKernelTargets).mockReset()
   vi.mocked(installKernelTargets).mockImplementation(async (targets) => ({
@@ -1055,5 +1086,21 @@ describe('one-click kernel update to latest release', () => {
     )
     expect(bulkBtn?.variant).toBe('destructive-outline')
     expect(html).toContain('role="rowgroup"')
+  })
+
+  it('opens the license dialog shell with loading feedback while the lazy body chunk loads and closes via onOpenChange', () => {
+    render({ runtime_type: 'docker', resolved_dataplane: 'crag' })
+    const trigger = state.buttons.find(
+      (entry) => entry['aria-label'] === '管理 vm-old CRAG 授权'
+    )
+    expect(trigger?.disabled).toBe(false)
+    trigger?.onClick?.({} as Parameters<NonNullable<ButtonProps['onClick']>>[0])
+    const html = render({ runtime_type: 'docker', resolved_dataplane: 'crag' })
+    expect(state.licenseDialogOpen).toBe(true)
+    expect(html).toContain('role="dialog"')
+    expect(html).toContain('正在加载授权窗口…')
+    state.licenseDialogOnOpenChange?.(false)
+    render({ runtime_type: 'docker', resolved_dataplane: 'crag' })
+    expect(state.licenseDialogOpen).toBe(false)
   })
 })
