@@ -50,6 +50,7 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) queue_wait_ms_val: Option<i64>,
     pub(super) scheduling_ms_val: Option<i64>,
     pub(super) raw_first_byte_ms: i64,
+    pub(super) raw_hop_first_byte_ms: i64,
     pub(super) client_session_clone: Option<String>,
     pub(super) scheduler_session_clone: Option<String>,
     pub(super) outbound_session_clone: Option<String>,
@@ -113,6 +114,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         queue_wait_ms_val,
         scheduling_ms_val,
         raw_first_byte_ms,
+        raw_hop_first_byte_ms,
         client_session_clone,
         scheduler_session_clone,
         outbound_session_clone,
@@ -501,8 +503,9 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 mid,
             );
         }
-        // 12-17 A2：成功流把原生泵实测首字节（非流式=整段时长）交给质量档
-        let _ = lease_guard.release_ok(Some(raw_first_byte_ms.max(0) as u64), None, quota_hdrs);
+        // Report per-hop TTFT to scheduler quality stats so queue wait and earlier retries do not
+        // penalize the node that served the stream.
+        let _ = lease_guard.release_ok(Some(raw_hop_first_byte_ms.max(0) as u64), None, quota_hdrs);
     }
 
     let extra_billing = if let Some(ref out) = outcome {
@@ -625,6 +628,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) up_model_str: String,
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) started_at: Instant,
+    pub(super) hop_started_at: Instant,
     pub(super) conv_logged_vm_id: String,
     pub(super) acct_id_str: String,
     pub(super) conv_logged_usage_account_id: String,
@@ -1005,6 +1009,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         up_model_str,
         log_cfg,
         started_at,
+        hop_started_at,
         conv_logged_vm_id,
         acct_id_str,
         conv_logged_usage_account_id,
@@ -1149,6 +1154,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let mut transport_error = None;
     let mut saw_refusal = false;
     let mut first_token_ms: Option<i64> = None;
+    let mut hop_first_token_ms: Option<i64> = None;
     let mut observed_stop_reason: Option<String> = None;
 
     observe_stream_events_for_log(
@@ -1158,13 +1164,9 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         &mut observed_stop_reason,
         &mut stream_error,
     );
-    // Quality stats need the TTFT of *successful* streams (12-17 A2). The
-    // node's release is consumed further down, so capture first-byte here.
-    // Only a measured first token is a TTFT sample: `started_at` is the request
-    // clock, so the end-of-stream elapsed time would charge queue wait, earlier
-    // attempts and the whole generation to the node.
-    let first_byte_ms_early = release_ttft_from_first_token(first_token_ms);
-    let release_ttft_ms = || first_byte_ms_early;
+    if first_token_ms.is_some() {
+        hop_first_token_ms = Some(hop_started_at.elapsed().as_millis() as i64);
+    }
 
     if let Some(iters) = decoder.usage_iterations() {
         let owned = iters.to_vec();
@@ -1440,6 +1442,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             col.set_usage_iterations(Some(owned));
                         }
                     }
+                    let had_first_token = first_token_ms.is_some();
                     observe_stream_events_for_log(
                         &raw_evs,
                         started_at,
@@ -1447,6 +1450,10 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         &mut observed_stop_reason,
                         &mut stream_error,
                     );
+                    if !had_first_token && first_token_ms.is_some() && hop_first_token_ms.is_none()
+                    {
+                        hop_first_token_ms = Some(hop_started_at.elapsed().as_millis() as i64);
+                    }
                     let out_bytes = encode_stream_events(
                         raw_evs,
                         &mut restorer,
@@ -1837,7 +1844,11 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 mid,
             );
         }
-        let _ = lease_guard.release_ok(release_ttft_ms(), None, quota_hdrs);
+        let _ = lease_guard.release_ok(
+            release_ttft_from_first_token(hop_first_token_ms),
+            None,
+            quota_hdrs,
+        );
     }
 
     let final_upstream_service_tier = decoder
@@ -2011,20 +2022,24 @@ fn decoded_stream_failure(
     if codex {
         // Preserve explicit upstream errors even if the socket subsequently resets.
         let class = match event_code {
-            Some("stream_timeout") => Some(ErrorClass::Timeout),
+            Some("stream_timeout") => Some((200, ErrorClass::Timeout)),
+            Some("server_is_overloaded" | "overloaded_error") => {
+                Some((503, ErrorClass::Overloaded529))
+            }
             Some("upstream_stream_error" | "stream_reset" | "stream_disconnected") => {
-                Some(ErrorClass::Transport)
+                Some((200, ErrorClass::Transport))
             }
             Some(_) => None,
-            None => {
-                Some(transport.map_or(ErrorClass::RequestProtocol, |kind| kind.as_error_class()))
-            }
+            None => Some((
+                200,
+                transport.map_or(ErrorClass::RequestProtocol, |kind| kind.as_error_class()),
+            )),
         };
-        if let Some(error_class) = class {
+        if let Some((http_status, error_class)) = class {
             return FailureReport {
-                http_status: 200,
+                http_status,
                 error_class,
-                // Transport faults sink within the tier, without a node-wide cooldown.
+                // Transient stream/overload faults sink within the tier without a node-wide 502 ban.
                 retry_after_sec: Some(0),
                 ..FailureReport::default()
             };
@@ -2105,6 +2120,12 @@ mod decoded_failure_tests {
                 decoded_stream_failure(true, kind, code).error_class,
                 ErrorClass::Timeout
             );
+        }
+        for code in ["server_is_overloaded", "overloaded_error"] {
+            let report = decoded_stream_failure(true, None, Some(code));
+            assert_eq!(report.error_class, ErrorClass::Overloaded529);
+            assert_eq!(report.http_status, 503);
+            assert_eq!(report.retry_after_sec, Some(0));
         }
     }
     #[test]

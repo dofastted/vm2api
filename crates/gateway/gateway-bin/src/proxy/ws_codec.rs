@@ -515,6 +515,60 @@ pub(crate) fn expand_ws_previous_response(
     body.insert("input".to_owned(), serde_json::Value::Array(expanded));
 }
 
+fn estimate_ws_json_bytes(val: &serde_json::Value) -> usize {
+    match val {
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => 8,
+        serde_json::Value::String(s) => s.len().saturating_add(2),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(estimate_ws_json_bytes)
+            .fold(2usize, usize::saturating_add),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| {
+                k.len()
+                    .saturating_add(4)
+                    .saturating_add(estimate_ws_json_bytes(v))
+            })
+            .fold(2usize, usize::saturating_add),
+    }
+}
+
+fn estimate_ws_map_bytes(map: Option<&serde_json::Map<String, serde_json::Value>>) -> usize {
+    map.map(|m| {
+        m.iter()
+            .map(|(k, v)| {
+                k.len()
+                    .saturating_add(4)
+                    .saturating_add(estimate_ws_json_bytes(v))
+            })
+            .fold(2usize, usize::saturating_add)
+    })
+    .unwrap_or(0)
+}
+
+fn ws_input_contains_prior_assistant_turn(items: &[serde_json::Value]) -> bool {
+    items.iter().any(|item| {
+        if item
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|r| r.eq_ignore_ascii_case("assistant"))
+        {
+            return true;
+        }
+        matches!(
+            item.get("type").and_then(serde_json::Value::as_str),
+            Some(
+                "function_call"
+                    | "custom_tool_call"
+                    | "reasoning"
+                    | "compaction"
+                    | "compaction_summary"
+            )
+        )
+    })
+}
+
 pub(crate) struct WsConnectionReplay {
     max_items: usize,
     max_bytes: usize,
@@ -549,7 +603,9 @@ impl WsConnectionReplay {
     }
 
     fn evict(&mut self) {
-        while !self.order.is_empty()
+        // Keep at least the latest snapshot so a single large turn cannot evict itself and
+        // immediately break the next `previous_response_id` turn on the same connection.
+        while self.order.len() > 1
             && (self.order.len() > self.max_items || self.total_bytes > self.max_bytes)
         {
             if let Some(oldest) = self.order.pop_front() {
@@ -582,18 +638,19 @@ impl WsConnectionReplay {
             return;
         }
         self.forget(&id);
-        let size_probe = json!({
-            "id": &id,
-            "input": &input,
-            "output": &output,
-            "sessionFields": &session_fields,
-            "requestDefaults": &request_defaults,
-            "wsChainSessionId": &ws_chain_session_id,
-            "isWarmup": is_warmup,
-        });
-        let entry_bytes = serde_json::to_vec(&size_probe)
-            .map(|v| v.len())
-            .unwrap_or(0);
+        let entry_bytes = id
+            .len()
+            .saturating_add(estimate_ws_json_bytes(&input))
+            .saturating_add(
+                output
+                    .iter()
+                    .map(estimate_ws_json_bytes)
+                    .fold(2usize, usize::saturating_add),
+            )
+            .saturating_add(estimate_ws_map_bytes(session_fields.as_ref()))
+            .saturating_add(estimate_ws_map_bytes(request_defaults.as_ref()))
+            .saturating_add(ws_chain_session_id.as_ref().map_or(0, String::len))
+            .saturating_add(64);
         let snap = WsReplaySnapshot {
             input,
             output,
@@ -672,10 +729,11 @@ impl WsConnectionReplay {
                     return Ok(last_snap.ws_chain_session_id.clone());
                 }
                 let prev_input = normalize_ws_responses_input(Some(&last_snap.input));
-                let already_full = !prev_input.is_empty()
+                let already_full = (!prev_input.is_empty()
                     && incoming_input.len()
                         >= prev_input.len().saturating_add(last_snap.output.len())
-                    && incoming_input.starts_with(&prev_input);
+                    && incoming_input.starts_with(&prev_input))
+                    || ws_input_contains_prior_assistant_turn(&incoming_input);
                 if !already_full {
                     let chain_sid = last_snap.ws_chain_session_id.clone();
                     expand_ws_previous_response(body, &last_snap, true);
