@@ -1,6 +1,7 @@
 pub mod agent_sessions;
 pub mod api_direct;
 pub mod cluster_direct;
+pub mod codex_rate_limits;
 pub mod codex_uds;
 pub mod codex_ws;
 pub mod crag_uds;
@@ -11059,6 +11060,235 @@ mod tests {
         assert_eq!(last_env().1, None);
 
         srv.abort();
+    }
+
+    /// #4496: a Codex WebSocket turn carries its quota reading as an in-stream
+    /// `codex.rate_limits` frame (the kernel forwards it as `event: response`), while the response
+    /// headers are absent or describe the socket's opening turn. Both the scheduler quota state and
+    /// `codex_slot_runtime` must take the frame's reading, for streaming and non-streaming clients.
+    #[tokio::test]
+    async fn codex_in_stream_rate_limit_frames_update_scheduler_and_runtime_over_stale_headers() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "vm2api-codex-ratelimit-frame-{}",
+            std::process::id() ^ 0x4496
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(tmp_dir.join("vms").join("vm-ws")).unwrap();
+        let sock = tmp_dir.join("vms").join("vm-ws").join("codex.sock");
+
+        // Every turn returns stale opening headers (5h 90% / 7d 100%) and, in-stream, the turn's
+        // real reading split over two frames: a full one, then a partial 5h update.
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |_req: Request<Incoming>| async move {
+                                let sse = concat!(
+                                    "event: response\n",
+                                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ws\"}}\n\n",
+                                    "event: response\n",
+                                    "data: {\"type\":\"codex.rate_limits\",\"plan_type\":\"plus\",\"rate_limits\":{\"primary\":{\"used_percent\":41,\"window_minutes\":10080,\"reset_at\":4102444800},\"secondary\":{\"used_percent\":20,\"window_minutes\":300,\"reset_at\":4102440000}},\"credits\":{\"has_credits\":true,\"unlimited\":false,\"balance\":\"7\"}}\n\n",
+                                    "event: response\n",
+                                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                                    "event: response\n",
+                                    "data: {\"type\":\"codex.rate_limits\",\"rate_limits\":{\"secondary\":{\"used_percent\":22}}}\n\n",
+                                    "event: response\n",
+                                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ws\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
+                                );
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "text/event-stream")
+                                        .header("x-codex-primary-used-percent", "100")
+                                        .header("x-codex-primary-window-minutes", "10080")
+                                        .header("x-codex-secondary-used-percent", "90")
+                                        .header("x-codex-secondary-window-minutes", "300")
+                                        .body(http_body_util::Full::new(Bytes::from(sse)))
+                                        .unwrap(),
+                                )
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let node_key = CompactString::const_new("codex_vm:vm-ws");
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-codex-rl"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: node_key.clone(),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("vm-ws"),
+                    provider: Provider::Openai,
+                    protocol: Some(CompactString::const_new("openai_responses")),
+                    owner_id: None,
+                    plan_tier: Some(CompactString::const_new("plus")),
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 2,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: Some(CompactString::const_new("acct-ws")),
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_codex__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: node_key.clone(),
+                        node_type: NodeType::CodexVm,
+                        node_id: CompactString::const_new("vm-ws"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let mut fleet_inner = MockFleetStore::default();
+        fleet_inner.vms.insert(
+            "vm-ws".into(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-ws"),
+                node_key: node_key.clone(),
+                status: CompactString::const_new("running"),
+                dataplane: CompactString::const_new("codex_uds"),
+                kernel_socket: Some(sock.clone()),
+                schedulable: true,
+                ..Default::default()
+            }),
+        );
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet_inner);
+        let api_direct = Arc::new(ApiDirectClient::default());
+        let persist_events = Arc::new(Mutex::new(Vec::<CodexRuntimePersistEvent>::new()));
+        let persist_hook = Arc::clone(&persist_events);
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                tmp_dir.clone(),
+                Arc::clone(&fleet),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::clone(&api_direct),
+        )
+        .with_codex_client(Arc::new(CodexUdsClient::new(
+            tmp_dir.clone(),
+            Arc::clone(&fleet),
+            api_direct,
+        )))
+        .with_codex_runtime_persist_hook(Arc::new(move |ev| {
+            persist_hook.lock().unwrap().push(ev);
+        }));
+
+        let ctx = |id: &'static str, stream: bool| UnifiedRequestContext {
+            request_id: CompactString::const_new(id),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(format!(
+                r#"{{"model":"gpt-5.4","input":"hello","stream":{stream}}}"#
+            )),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("k-1"),
+                rate_multiplier: 1.0,
+                ..ApiKeyAuthRecord::default()
+            },
+            client_ip: Some(CompactString::const_new("127.0.0.1")),
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let assert_frame_reading = |label: &str| {
+            let live = engine.live_snapshot();
+            let n = live.nodes.iter().find(|n| n.node_key == node_key).unwrap();
+            assert!(
+                (n.quota_util_5h_pct - 22.0).abs() < 0.01,
+                "{label}: 5h = {}",
+                n.quota_util_5h_pct
+            );
+            assert!(
+                (n.quota_util_7d_pct - 41.0).abs() < 0.01,
+                "{label}: 7d = {}",
+                n.quota_util_7d_pct
+            );
+            let [s5, s7] = engine.node_quota_samples(&node_key, "acct-ws");
+            let (s5, s7) = (s5.expect("5h sample"), s7.expect("7d sample"));
+            assert!((s5.used_pct - 22.0).abs() < 0.01, "{label}");
+            assert_eq!(s5.reset_ms, Some(4_102_440_000_000), "{label}");
+            assert!((s7.used_pct - 41.0).abs() < 0.01, "{label}");
+            assert_eq!(s7.reset_ms, Some(4_102_444_800_000), "{label}");
+            // The last persisted event (write-behind merges in order) carries the frame reading.
+            let events = persist_events.lock().unwrap();
+            let last = events.last().expect("persist event");
+            assert_eq!(last.vm_id.as_str(), "vm-ws");
+            assert_eq!(last.used_5h_pct, Some(22.0), "{label}");
+            assert_eq!(last.used_7d_pct, Some(41.0), "{label}");
+            assert_eq!(last.reset_5h_at_ms, Some(4_102_440_000_000), "{label}");
+            assert_eq!(last.extra_patch["codex_secondary_window_minutes"], 300);
+            let credits = last.credits.as_ref().expect("credits");
+            assert_eq!(credits.balance.as_deref(), Some("7"));
+        };
+
+        // Non-streaming client.
+        let out = runner
+            .execute_unified(ctx("req-rl-1", false))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected Immediate, got {out:?}");
+        };
+        assert_eq!(resp.status, StatusCode::OK);
+        wait_until_zero_leases(&engine, 1000).await;
+        assert_frame_reading("non-stream");
+        assert!(persist_events.lock().unwrap().len() >= 3);
+
+        // Streaming client.
+        persist_events.lock().unwrap().clear();
+        let out = runner.execute_unified(ctx("req-rl-2", true)).await.unwrap();
+        let UnifiedExecutionOutcome::Stream(resp) = out else {
+            panic!("expected Stream, got {out:?}");
+        };
+        let body = collect_rx_bytes(resp.body_rx).await;
+        assert!(String::from_utf8_lossy(&body).contains("response.completed"));
+        wait_until_zero_leases(&engine, 1000).await;
+        assert_frame_reading("stream");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test]
