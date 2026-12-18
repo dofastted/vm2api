@@ -1868,3 +1868,79 @@ async fn shared_account_generations_singleflight_coalesces_concurrent_gets() {
     srv.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn codex_uds_json_request_rejects_invalid_json_on_200_and_marks_not_listening() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "cu-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let sock = tmp.join("k.sock");
+
+    // 1. Missing socket -> not_listening = true.
+    let missing = codex_uds_json_request(
+        &sock,
+        Method::GET,
+        "/internal/health",
+        None,
+        None,
+        Duration::from_millis(500),
+    )
+    .await;
+    assert!(!missing.ok);
+    assert_eq!(missing.status, 0);
+    assert!(missing.not_listening);
+
+    // 2. Stale regular file -> not_listening = true.
+    std::fs::write(&sock, b"").unwrap();
+    let stale = codex_uds_json_request(
+        &sock,
+        Method::GET,
+        "/internal/health",
+        None,
+        None,
+        Duration::from_millis(500),
+    )
+    .await;
+    assert!(!stale.ok);
+    assert_eq!(stale.status, 0);
+    assert!(stale.not_listening);
+    std::fs::remove_file(&sock).unwrap();
+
+    // 3. HTTP 200 with invalid JSON -> ok = false, error = Some("invalid_json"), json = None.
+    let listener = UnixListener::bind(&sock).unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let body = "<html>bad-json</html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let invalid = codex_uds_json_request(
+        &sock,
+        Method::GET,
+        "/internal/health",
+        None,
+        None,
+        Duration::from_millis(500),
+    )
+    .await;
+    assert_eq!(invalid.status, 200);
+    assert!(!invalid.ok);
+    assert!(invalid.json.is_none());
+    assert_eq!(invalid.error.as_deref(), Some("invalid_json"));
+    assert!(!invalid.not_listening);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

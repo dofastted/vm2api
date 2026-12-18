@@ -21,7 +21,13 @@ import {
   rustKernelHealth,
   toPublicKernelHealth,
 } from '../transport/rust-kernel-client.mjs'
-import { codexKernelHealth, getSharedCodexAccountHealth, healthCodexKernel } from '../transport/codex-kernel-client.mjs'
+import {
+  codexKernelHealth,
+  codexKernelPaths,
+  getSharedCodexAccountHealth,
+  healthCodexKernel,
+  isSharedCodexSocketPath,
+} from '../transport/codex-kernel-client.mjs'
 import {
   codexKernelOwner,
   codexKernelTracked,
@@ -296,17 +302,64 @@ async function identityCheck(vm, projectRoot, probes) {
   return check('identity', label, 'warn', 'legacy_vm_identity', '存量槽位尚未迁移至宿主机物理机特征档案')
 }
 
+function codexErrorCode(resp, fallback = null) {
+  const candidates = [resp?.error?.code, resp?.body?.error?.code, resp?.body?.code, resp?.code]
+  for (const value of candidates) {
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return fallback
+}
+
+function isSharedCodexHealthResponse(health) {
+  if (!health || typeof health !== 'object') return false
+  const abi = Number(health.abi ?? health.abi_version ?? 0)
+  if (Number.isFinite(abi) && abi >= 2) return true
+  if (health.mode === 'shared') return true
+  if (health.registry_state != null) return true
+  if (health.accounts != null) return true
+  const caps = health.capabilities
+  if (Array.isArray(caps)) {
+    if (caps.some((c) => c === 'multi_account' || c === 'shared_host' || c === 'shared_host_v2')) return true
+  } else if (caps && typeof caps === 'object') {
+    if (caps.multi_account === true || caps.shared_host === true || caps.shared_host_v2 === true) return true
+  }
+  return false
+}
+
+function isHealthyCodexHealth(health, { requireStatus = true } = {}) {
+  if (!health || typeof health !== 'object') return false
+  if (health.ok !== true) return false
+  if (requireStatus) return Number(health.status) === 200
+  return health.status == null || Number(health.status) === 200
+}
+
+function isHealthyPerSlotCodexHealth(health, vmId) {
+  if (!isHealthyCodexHealth(health, { requireStatus: true })) return false
+  if (isSharedCodexHealthResponse(health)) return false
+  if (typeof health.vm_id === 'string' && health.vm_id.trim()) {
+    if (health.vm_id.trim() !== String(vmId || '').trim()) return false
+  }
+  return true
+}
+
 /**
  * Shared account 404 on a tracked slot: `ensureCodexKernelOnce` may have fallen back to a per-slot
  * kernel, which `codexKernelTracked` also counts. Probe that socket read-only (`codexHealth`, never
  * `ensureCodexKernel`): a live one serves the slot, so the missing shared registration is a warning.
  */
-async function perSlotFallbackCheck(vm, exec, accountHealth, probes, label) {
+async function perSlotFallbackCheck(vm, exec, target, accountHealth, probes, label) {
   const owner = probes.codexOwner(vm.id)
-  const health = exec ? await probes.codexHealth(exec).catch(() => null) : null
-  // Healthy means 200 / ok, not merely reachable: a per-slot kernel answering 503 does not serve the slot.
-  const healthy = health?.ok === true || (Number(health?.status) === 200 && health?.ok !== false)
-  if (!healthy) return null
+  if (owner && owner !== 'per-slot') return null
+  if (!exec) return null
+  const sharedSocketPath = target?.socketPath || null
+  const configuredSocket = vm?.runtime?.codex_kernel_socket || exec?.vm?.runtime?.codex_kernel_socket || null
+  if (configuredSocket && isSharedCodexSocketPath(configuredSocket, sharedSocketPath)) return null
+  const perSlotExec = { ...exec, mode: 'per-slot', sharedSocketPath }
+  const resolvedPerSlotSocket = codexKernelPaths(perSlotExec).socketPath
+  if (resolvedPerSlotSocket && isSharedCodexSocketPath(resolvedPerSlotSocket, sharedSocketPath)) return null
+  const health = await probes.codexHealth(perSlotExec).catch(() => null)
+  // Healthy means genuine HTTP 200 with explicit JSON ok===true and non-shared per-slot identity.
+  if (!isHealthyPerSlotCodexHealth(health, vm.id)) return null
   return check(
     'kernel',
     label,
@@ -316,9 +369,9 @@ async function perSlotFallbackCheck(vm, exec, accountHealth, probes, label) {
     {
       mode: 'per-slot',
       configured_mode: 'shared',
-      shared_account: accountHealth?.code || 'account_not_found',
+      shared_account: codexErrorCode(accountHealth, 'account_not_found'),
       ...(owner ? { tracked_owner: owner } : {}),
-      status: Number(health?.status) || 200,
+      status: 200,
       ...(health?.abi != null ? { abi: health.abi } : {}),
     },
   )
@@ -331,11 +384,12 @@ async function sharedCodexKernelCheck(vm, exec, target, sharedInfo, probes, inte
     probes.codexSharedAccountHealth(target, vm.id).catch(() => null),
   ])
   const pub = toPublicKernelHealth(health, 'codex')
-  if (!pub.reachable) {
-    const cause = health?.code === 'worker_timeout' ? '无应答（超时）' : `探测失败（${pub.error_code || 'unknown'}）`
+  if (!isHealthyCodexHealth(health, { requireStatus: false })) {
+    const errCode = codexErrorCode(health, pub.error_code) || (Number(health?.status) ? `http_${health.status}` : null)
+    const cause = health?.code === 'worker_timeout' ? '无应答（超时）' : `探测失败（${errCode || 'unknown'}）`
     return check('kernel', label, 'error', 'codex_kernel_down', `Codex 共享内核${cause}`, {
       mode: 'shared',
-      error_code: health?.code || pub.error_code,
+      error_code: errCode,
       status: Number(health?.status) || null,
     })
   }
@@ -347,16 +401,16 @@ async function sharedCodexKernelCheck(vm, exec, target, sharedInfo, probes, inte
         abi: sharedInfo?.abi ?? health?.abi ?? 2,
       })
     }
-    const fallback = await perSlotFallbackCheck(vm, exec, accountHealth, probes, label)
+    const fallback = await perSlotFallbackCheck(vm, exec, target, accountHealth, probes, label)
     if (fallback) return fallback
     return check('kernel', label, 'error', 'codex_kernel_down', 'Codex 共享内核中未找到该槽位账号', {
       mode: 'shared',
-      error_code: accountHealth?.code || 'account_not_found',
+      error_code: codexErrorCode(accountHealth, 'account_not_found'),
       status: 404,
     })
   }
   if (!accountHealth || accountStatus !== 200) {
-    const code = accountHealth?.code || (accountStatus ? `http_${accountStatus}` : 'account_health_failed')
+    const code = codexErrorCode(accountHealth, accountStatus ? `http_${accountStatus}` : 'account_health_failed')
     return check('kernel', label, 'error', 'codex_kernel_down', `Codex 共享内核账号探测失败（${code}）`, {
       mode: 'shared',
       error_code: code,
@@ -368,7 +422,7 @@ async function sharedCodexKernelCheck(vm, exec, target, sharedInfo, probes, inte
   const credentialBad =
     accountHealth.credential != null && accountHealth.credential !== 'ok' && accountHealth.credential !== 'refreshing'
   const unhealthy =
-    accountHealth.ok === false ||
+    accountHealth.ok !== true ||
     accountHealth.proxy_ok === false ||
     credentialBad ||
     (accountHealth.state != null && accountHealth.state !== 'ready')
@@ -409,7 +463,7 @@ async function kernelCheck(vm, projectRoot, engine, hasCredential, probes, inter
     }
     const health = await probes.codexHealth(exec)
     const pub = toPublicKernelHealth(health, 'codex')
-    if (pub.reachable) return check('kernel', label, 'ok', null, 'Codex 内核在线')
+    if (isHealthyCodexHealth(health, { requireStatus: false })) return check('kernel', label, 'ok', null, 'Codex 内核在线')
     // Idle needs evidence: nothing listens on the socket and this Node holds no live child.
     // Codex kernels start per request, and a Node restart leaves none behind.
     const nothingListening = Number(health?.status) === 0 && CODEX_NOT_LISTENING.has(health?.code)
@@ -417,9 +471,10 @@ async function kernelCheck(vm, projectRoot, engine, hasCredential, probes, inter
       return check('kernel', label, 'warn', 'codex_kernel_idle', 'Codex 内核当前未运行，下一次请求会自动拉起')
     }
     // A timeout, an HTTP error, or a tracked child that does not answer is a fault, not idle.
-    const cause = health?.code === 'worker_timeout' ? '无应答（超时）' : `探测失败（${pub.error_code || 'unknown'}）`
+    const errCode = codexErrorCode(health, pub.error_code) || (Number(health?.status) ? `http_${health.status}` : null)
+    const cause = health?.code === 'worker_timeout' ? '无应答（超时）' : `探测失败（${errCode || 'unknown'}）`
     return check('kernel', label, 'error', 'codex_kernel_down', `Codex 内核${cause}`, {
-      error_code: health?.code || pub.error_code,
+      error_code: errCode,
       status: Number(health?.status) || null,
     })
   }

@@ -721,6 +721,9 @@ pub struct CodexUdsJsonResponse {
     pub json: Option<serde_json::Value>,
     pub raw: String,
     pub error: Option<String>,
+    /// True only when `UnixStream::connect` failed with `ENOENT` / `ECONNREFUSED` / `ENOTSOCK`,
+    /// proving no live process is listening on the socket path.
+    pub not_listening: bool,
 }
 
 impl CodexUdsJsonResponse {
@@ -731,6 +734,18 @@ impl CodexUdsJsonResponse {
             json: None,
             raw: String::new(),
             error: Some(msg.into()),
+            not_listening: false,
+        }
+    }
+
+    pub fn not_listening_err(msg: impl Into<String>) -> Self {
+        Self {
+            status: 0,
+            ok: false,
+            json: None,
+            raw: String::new(),
+            error: Some(msg.into()),
+            not_listening: true,
         }
     }
 }
@@ -762,6 +777,16 @@ pub async fn codex_uds_json_request(
     let stream = match tokio::time::timeout(timeout, connect_fut).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
+            use std::os::unix::fs::FileTypeExt;
+            let not_socket_file =
+                std::fs::symlink_metadata(sock_path).is_ok_and(|m| !m.file_type().is_socket());
+            let not_listening = matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) || not_socket_file;
+            if not_listening {
+                return CodexUdsJsonResponse::not_listening_err(format!("uds connect failed: {e}"));
+            }
             return CodexUdsJsonResponse::transport_err(format!("uds connect failed: {e}"));
         }
         Err(_) => {
@@ -854,17 +879,26 @@ pub async fn codex_uds_json_request(
         }
     };
     let raw = String::from_utf8_lossy(&bytes).into_owned();
-    let json = if raw.trim().is_empty() {
-        None
+    let (json, invalid_json) = if raw.trim().is_empty() {
+        (None, false)
     } else {
-        serde_json::from_str::<serde_json::Value>(&raw).ok()
+        match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(v) => (Some(v), false),
+            Err(_) => (None, true),
+        }
     };
+    let is_2xx = (200..300).contains(&status);
     CodexUdsJsonResponse {
         status,
-        ok: (200..300).contains(&status),
+        ok: is_2xx && !invalid_json,
         json,
         raw,
-        error: None,
+        error: if is_2xx && invalid_json {
+            Some("invalid_json".to_owned())
+        } else {
+            None
+        },
+        not_listening: false,
     }
 }
 

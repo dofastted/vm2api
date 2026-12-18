@@ -581,6 +581,30 @@ pub fn kernel_check(engine: &str, has_credential: bool, health: &Value, internal
                 None,
             );
         }
+        if health.get("idle") == Some(&Value::Bool(true)) {
+            let mode = health
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("shared");
+            let mut detail = Map::new();
+            detail.insert("mode".into(), json!(mode));
+            if let Some(missing) = health.get("shared_account").and_then(Value::as_str) {
+                detail.insert("shared_account".into(), json!(missing));
+            }
+            let msg = if mode == "shared" {
+                "Codex 槽位尚未注册到共享内核，下一次请求会自动拉起"
+            } else {
+                "Codex 内核当前未运行，下一次请求会自动拉起"
+            };
+            return check(
+                "kernel",
+                LABEL,
+                "warn",
+                Some("codex_kernel_idle"),
+                msg.into(),
+                Some(detail),
+            );
+        }
         let reason = health
             .get("error")
             .or_else(|| health.get("code"))
@@ -933,13 +957,43 @@ pub async fn codex_kernel_health(
     sup: &crate::codex_supervisor::CodexKernelSupervisor,
     vm_id: &str,
 ) -> Value {
-    let d = sup.diagnose_kernel(vm_id).await;
+    codex_kernel_health_with_runtime_socket(sup, vm_id, None).await
+}
+
+/// Like [`codex_kernel_health`], also inspecting `vm.runtime.codex_kernel_socket` so an aliased
+/// shared socket is rejected as a per-slot fallback.
+pub async fn codex_kernel_health_for_vm(
+    sup: &crate::codex_supervisor::CodexKernelSupervisor,
+    vm: &Value,
+) -> Value {
+    let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    let runtime_socket = vm
+        .pointer("/runtime/codex_kernel_socket")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    codex_kernel_health_with_runtime_socket(sup, vm_id, runtime_socket).await
+}
+
+async fn codex_kernel_health_with_runtime_socket(
+    sup: &crate::codex_supervisor::CodexKernelSupervisor,
+    vm_id: &str,
+    runtime_socket: Option<&Path>,
+) -> Value {
+    let d = sup
+        .diagnose_kernel_with_runtime_socket(vm_id, runtime_socket)
+        .await;
     let h = d.health;
-    let ok = h.ok && h.json.as_ref().and_then(|j| j.get("ok")) != Some(&Value::Bool(false));
-    let err_msg = h.error.or_else(|| {
-        h.json
-            .as_ref()
-            .and_then(|j| j.get("error").and_then(Value::as_str).map(str::to_owned))
+    let ok = crate::codex_supervisor::is_healthy_health_response(&h)
+        && (d.serving_mode != crate::codex_supervisor::CodexKernelMode::PerSlot
+            || crate::codex_supervisor::is_healthy_per_slot_response(&h, vm_id));
+    let err_msg = h.error.clone().or_else(|| {
+        crate::codex_supervisor::kernel_error_code(&h).or_else(|| {
+            h.json
+                .as_ref()
+                .and_then(|j| j.get("error").and_then(Value::as_str).map(str::to_owned))
+        })
     });
     let mut out = json!({
         "ok": ok,
@@ -947,6 +1001,12 @@ pub async fn codex_kernel_health(
         "status": h.status,
         "error": err_msg,
     });
+    if d.idle {
+        out["idle"] = json!(true);
+    }
+    if let Some(owner) = d.tracked_owner {
+        out["tracked_owner"] = json!(owner.as_str());
+    }
     if let Some(missing) = d.shared_account_missing {
         out["configured_mode"] = json!(sup.mode().as_str());
         out["shared_account"] = json!(missing);
@@ -1000,7 +1060,7 @@ pub async fn diagnose_slot(
             .map_or(0, |wd| wd.restarts_in_window(&id));
     }
     if host_codex {
-        f.kernel_health = codex_kernel_health(&host.codex_supervisor, &id).await;
+        f.kernel_health = codex_kernel_health_for_vm(&host.codex_supervisor, vm).await;
     } else if vm2_hostports::host::node_id(vm).is_some() {
         let vm_obj = match &js_vm {
             JsValue::Object(o) => o.clone(),
@@ -1078,7 +1138,7 @@ pub async fn diagnose_slot(
     }
     if !host_codex {
         if engine == "codex" {
-            f.kernel_health = codex_kernel_health(&host.codex_supervisor, &id).await;
+            f.kernel_health = codex_kernel_health_for_vm(&host.codex_supervisor, vm).await;
         } else {
             f.kernel_health = host.supervisor.health(vm, 1500).await;
         }
@@ -1185,11 +1245,30 @@ mod tests {
         assert_eq!(c["status"], "error");
         assert_eq!(c["code"], "codex_kernel_unhealthy");
 
-        // 5. No credential imported: the kernel is not expected to hold the account.
+        // 5. Credentialed, untracked slot with shared 404 and no live per-slot listener -> idle warn.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({
+                "ok": false,
+                "idle": true,
+                "mode": "shared",
+                "status": 404,
+                "configured_mode": "shared",
+                "shared_account": "account_unknown",
+            }),
+            false,
+        );
+        assert_eq!(c["status"], "warn");
+        assert_eq!(c["code"], "codex_kernel_idle");
+        assert_eq!(c["detail"]["mode"], "shared");
+        assert_eq!(c["detail"]["shared_account"], "account_unknown");
+
+        // 6. No credential imported: the kernel is not expected to hold the account (skip, never idle).
         let c = kernel_check(
             "codex",
             false,
-            &json!({ "ok": false, "mode": "shared", "status": 404 }),
+            &json!({ "ok": false, "idle": true, "mode": "shared", "status": 404 }),
             false,
         );
         assert_eq!(c["status"], "skip");
