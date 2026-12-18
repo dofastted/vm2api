@@ -23,9 +23,9 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
-import { SectionSkeleton } from '@/components/page-skeletons'
 import { SettingRow } from '@/components/setting-row'
 import { ChipGroup, PaneSection } from './scheduler-controls'
 
@@ -975,6 +975,125 @@ function GoogleAiPlanAccountCardBody({
   )
 }
 
+const GOOGLE_AI_PLAN_SECTION_TITLE = '官方转发链路（Google AI Plan / pi 协议）'
+const GOOGLE_AI_PLAN_SECTION_DESC =
+  '纯 Rust 网关实现 Google Interactions API (:createPerUserQuota) 与 PKCE + ES256 DPoP 授权，可作为独立接入点使用，也支持每个 Gemini 账号独立选择官方转发或原生 CRAGGemini。'
+
+function GoogleAiPlanLoadingSkeleton() {
+  return (
+    <div id='gemini-google-ai-plan' aria-busy='true'>
+      <PaneSection
+        icon={Link2}
+        title={GOOGLE_AI_PLAN_SECTION_TITLE}
+        desc={GOOGLE_AI_PLAN_SECTION_DESC}
+        aside={
+          <div className='flex items-center gap-1.5'>
+            <Badge variant='secondary'>Rust Native</Badge>
+            <Skeleton className='h-5 w-16 rounded-full' />
+          </div>
+        }
+      >
+        <div className='space-y-4'>
+          <div className='space-y-2 rounded-lg border bg-background/60 p-3'>
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <Skeleton className='h-4 w-72 max-w-full' />
+              <Skeleton className='h-4 w-56 max-w-full' />
+            </div>
+            <div className='grid gap-1.5'>
+              {Array.from({ length: 6 }).map((_, index) => (
+                <div
+                  key={`gap-endpoint-skeleton-${index}`}
+                  className='flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5'
+                >
+                  <Skeleton className='h-4 w-64 max-w-full' />
+                  <Skeleton className='h-6 w-12 shrink-0' />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className='flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3'>
+            <div className='min-w-32 flex-1 space-y-1.5'>
+              <Skeleton className='h-4 w-28' />
+              <Skeleton className='h-4 w-96 max-w-full' />
+            </div>
+            <Skeleton className='ms-auto h-5 w-9 shrink-0 rounded-full' />
+          </div>
+
+          <div className='flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3'>
+            <div className='min-w-32 flex-1 space-y-1.5'>
+              <Skeleton className='h-4 w-28' />
+              <Skeleton className='h-4 w-72 max-w-full' />
+            </div>
+            <div className='ms-auto flex flex-wrap gap-1.5'>
+              <Skeleton className='h-7 w-24' />
+              <Skeleton className='h-7 w-24' />
+              <Skeleton className='h-7 w-24' />
+            </div>
+          </div>
+
+          <div className='grid gap-3 md:grid-cols-2'>
+            {Array.from({ length: 4 }).map((_, index) => (
+              <div key={`gap-field-skeleton-${index}`} className='space-y-1.5'>
+                <Skeleton className='h-4 w-44 max-w-full' />
+                <Skeleton className='h-8 w-full' />
+              </div>
+            ))}
+          </div>
+
+          <div className='space-y-2'>
+            <Skeleton className='h-4 w-36' />
+            <div className='flex flex-wrap gap-1.5'>
+              <Skeleton className='h-7 w-20' />
+              <Skeleton className='h-7 w-20' />
+              <Skeleton className='h-7 w-20' />
+              <Skeleton className='h-7 w-20' />
+            </div>
+          </div>
+
+          <div className='space-y-1.5'>
+            <Skeleton className='h-4 w-64 max-w-full' />
+            <Skeleton className='h-16 w-full' />
+          </div>
+
+          <div className='grid gap-3 md:grid-cols-3'>
+            <div className='space-y-1'>
+              <Skeleton className='h-4 w-28' />
+              <Skeleton className='h-3.5 w-48 max-w-full' />
+              <Skeleton className='h-8 w-full' />
+            </div>
+            <div className='space-y-1'>
+              <Skeleton className='h-4 w-28' />
+              <Skeleton className='h-8 w-full' />
+            </div>
+            <div className='space-y-1'>
+              <Skeleton className='h-4 w-28' />
+              <Skeleton className='h-8 w-full' />
+            </div>
+          </div>
+
+          <div className='flex justify-end'>
+            <Skeleton className='h-8 w-32' />
+          </div>
+
+          <div className='space-y-3 border-t pt-4'>
+            <div className='space-y-1.5'>
+              <Skeleton className='h-5 w-72 max-w-full' />
+              <Skeleton className='h-4 w-96 max-w-full' />
+              <Skeleton className='h-14 w-full rounded-md' />
+            </div>
+            <div className='flex flex-wrap gap-2'>
+              <Skeleton className='h-8 min-w-44 flex-1' />
+              <Skeleton className='h-8 min-w-60 flex-1' />
+              <Skeleton className='h-8 w-28' />
+            </div>
+          </div>
+        </div>
+      </PaneSection>
+    </div>
+  )
+}
+
 /**
  * Settings pane section for Google AI Plan (`pi` protocol / Rust Interactions gateway):
  * - Displays standalone access point endpoints
@@ -985,19 +1104,15 @@ export function GoogleAiPlanConfigSection() {
   const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
   const hasCachedStatus = statusQuery.data !== undefined
   if (statusQuery.isLoading && !hasCachedStatus) {
-    return (
-      <div id='gemini-google-ai-plan'>
-        <SectionSkeleton titleWidth='w-56' descriptionWidth='w-80' rows={4} />
-      </div>
-    )
+    return <GoogleAiPlanLoadingSkeleton />
   }
   if (statusQuery.isError && !hasCachedStatus) {
     return (
       <div id='gemini-google-ai-plan'>
         <PaneSection
           icon={Link2}
-          title='官方转发链路（Google AI Plan / pi 协议）'
-          desc='纯 Rust 网关实现 Google Interactions API (:createPerUserQuota) 与 PKCE + ES256 DPoP 授权，可作为独立接入点使用，也支持每个 Gemini 账号独立选择官方转发或原生 CRAGGemini。'
+          title={GOOGLE_AI_PLAN_SECTION_TITLE}
+          desc={GOOGLE_AI_PLAN_SECTION_DESC}
         >
           <Alert variant='destructive'>
             <AlertTitle>无法读取官方转发链路状态</AlertTitle>
@@ -1215,8 +1330,8 @@ function GoogleAiPlanConfigSectionBody({
     <div id='gemini-google-ai-plan'>
       <PaneSection
         icon={Link2}
-        title='官方转发链路（Google AI Plan / pi 协议）'
-        desc='纯 Rust 网关实现 Google Interactions API (:createPerUserQuota) 与 PKCE + ES256 DPoP 授权，可作为独立接入点使用，也支持每个 Gemini 账号独立选择官方转发或原生 CRAGGemini。'
+        title={GOOGLE_AI_PLAN_SECTION_TITLE}
+        desc={GOOGLE_AI_PLAN_SECTION_DESC}
         aside={
           <div className='flex items-center gap-1.5'>
             <Badge variant='secondary'>Rust Native</Badge>
