@@ -2522,7 +2522,11 @@ fn canonicalize_pool_model_id(raw: &str) -> String {
         "opus" => return "claude-opus-5".to_string(),
         "haiku" => return "claude-haiku-4-5-20251001".to_string(),
         "fable" => return "claude-fable-5".to_string(),
+        "gemini-4-helium" => return "gemini-helium".to_string(),
         _ => {}
+    }
+    if let Some(rest) = lower.strip_prefix("gemini-4-helium-") {
+        return format!("gemini-helium-{rest}");
     }
     if lower.starts_with("claude-") {
         let bytes = lower.as_bytes();
@@ -2596,10 +2600,29 @@ pub fn classify_anthropic_model_tier(model: &str) -> Option<&'static str> {
     }
 }
 
+fn canonicalize_gemini_helium_alias(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "gemini-4-helium" {
+        Some("gemini-helium".to_owned())
+    } else if let Some(rest) = lower.strip_prefix("gemini-4-helium-") {
+        Some(format!("gemini-helium-{rest}"))
+    } else if lower == "gemini-helium" || lower.starts_with("gemini-helium-") {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
 pub fn model_matches(allowed: &[CompactString], model: &str) -> bool {
-    allowed
-        .iter()
-        .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(model))
+    let target_helium = canonicalize_gemini_helium_alias(model);
+    allowed.iter().any(|m| {
+        if m.as_str() == "*" || m.eq_ignore_ascii_case(model) {
+            return true;
+        }
+        target_helium
+            .as_deref()
+            .is_some_and(|t| canonicalize_gemini_helium_alias(m).as_deref() == Some(t))
+    })
 }
 
 /// Prefix-safe per-node `model_allowlist` matcher matching `slot-model-gate.mjs` rules

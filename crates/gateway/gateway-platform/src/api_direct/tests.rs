@@ -1455,6 +1455,34 @@ fn gemini_api_direct_preserves_gemini4_xhigh_and_sanitizes_tool_schemas() {
     let params = &out.payload.tools.as_ref().unwrap()[0]["functionDeclarations"][0]["parameters"];
     assert!(params.get("$schema").is_none());
     assert!(params.get("additionalProperties").is_none());
+
+    // gemini-helium and alias gemini-4-Helium canonicalize path and support MINIMAL + XHIGH
+    for (raw_model, level, expected_level) in [
+        ("gemini-4-Helium", "xhigh", "XHIGH"),
+        ("gemini-Helium", "minimal", "MINIMAL"),
+    ] {
+        let mut h_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            raw_model,
+            false,
+        ));
+        h_req.params.thinking = ThinkingMode::Level {
+            level: CompactString::const_new(level),
+        };
+        h_req.items.push(FlatItem::user_text(0, "Hi"));
+        h_req.after_parse();
+        let h_out = GeminiApiDirectBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(h_req)), &ctx)
+            .unwrap();
+        assert_eq!(
+            h_out.endpoint_path.as_str(),
+            "/v1beta/models/gemini-helium:generateContent"
+        );
+        assert_eq!(
+            h_out.payload.generation_config.as_ref().unwrap()["thinkingConfig"],
+            json!({ "includeThoughts": true, "thinkingLevel": expected_level })
+        );
+    }
 }
 
 #[test]

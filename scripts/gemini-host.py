@@ -501,6 +501,7 @@ _BLOCKED_UPSTREAM_MODEL_RE = re.compile(r"(?:^tab_|(?:-disabled)\Z)", re.I)
 _PREFERRED_SESSION_MODEL_PATTERNS = (
     re.compile(r"^gemini-3\.8-flash-medium\Z", re.I),
     re.compile(r"^gemini-3\.8-flash(?:-(?:low|medium|high))?\Z", re.I),
+    re.compile(r"^gemini-(?:4-)?helium(?:-(?:minimal|low|medium|high|xhigh))?\Z", re.I),
     re.compile(
         r"^gemini-4-(?:neon|hydrogen|argon|carbon)(?:-(?:low|medium|high|xhigh))?\Z",
         re.I,

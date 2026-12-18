@@ -677,11 +677,12 @@ fn build_gemini_direct_thinking_config(
 
     let lower_model = bare_model.to_ascii_lowercase();
     let is_google_gemini = lower_model.starts_with("gemini-");
+    let is_helium = crate::gemini_native::is_gemini_helium_model(&lower_model);
     let is_gemini_3_or_newer =
-        lower_model.starts_with("gemini-3") || lower_model.starts_with("gemini-4");
-    let is_gemini_4 = lower_model.starts_with("gemini-4");
+        lower_model.starts_with("gemini-3") || lower_model.starts_with("gemini-4") || is_helium;
+    let is_gemini_4 = lower_model.starts_with("gemini-4") || is_helium;
     let is_gemini_2 = !is_gemini_3_or_newer;
-    let is_flash = lower_model.contains("flash");
+    let is_flash = lower_model.contains("flash") || is_helium;
     let effort_hint = draft
         .params()
         .effort

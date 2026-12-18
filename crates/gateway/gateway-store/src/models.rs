@@ -484,17 +484,30 @@ impl ApiKeyAuthRecord {
         {
             return true;
         }
+        let canon_helium = |raw: &str| -> String {
+            let lower = strip_cc_1m_suffix(raw).to_ascii_lowercase();
+            if lower == "gemini-4-helium" {
+                "gemini-helium".to_owned()
+            } else if let Some(rest) = lower.strip_prefix("gemini-4-helium-") {
+                format!("gemini-helium-{rest}")
+            } else {
+                lower
+            }
+        };
         let req_base = strip_cc_1m_suffix(req_trimmed);
         let req_lower = req_trimmed.to_ascii_lowercase();
+        let req_canon = canon_helium(req_trimmed);
         self.allowed_models.iter().any(|entry| {
             let entry_trimmed = entry.trim();
-            if strip_cc_1m_suffix(entry_trimmed).eq_ignore_ascii_case(req_base) {
+            if strip_cc_1m_suffix(entry_trimmed).eq_ignore_ascii_case(req_base)
+                || canon_helium(entry_trimmed) == req_canon
+            {
                 return true;
             }
             let pat_lower = entry_trimmed.to_ascii_lowercase();
-            pat_lower
-                .strip_suffix('*')
-                .is_some_and(|prefix| req_lower.starts_with(prefix))
+            pat_lower.strip_suffix('*').is_some_and(|prefix| {
+                req_lower.starts_with(prefix) || req_canon.starts_with(prefix)
+            })
         })
     }
 
