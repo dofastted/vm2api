@@ -309,14 +309,16 @@ fn is_account_level_403_auth_error(failure: &FailureReport) -> bool {
 }
 
 /// Return `resets_at_ms` when it represents a rate-limit / rejected-window reset rather than an
-/// allowed 5h/7d rolling window reset timestamp that leaked into `resets_at_ms`.
+/// allowed 5h/7d/7d_oi rolling window reset timestamp that leaked into `resets_at_ms`.
 fn effective_rate_limit_reset_ms(q: &QuotaHeaders) -> Option<u64> {
     let r = q.resets_at_ms?;
-    if !q.rejected_5h
-        && !q.rejected_7d
-        && !q.rejected_fable_7d
-        && (q.reset_5h_at_ms == Some(r) || q.reset_7d_at_ms == Some(r))
-    {
+    let matches_rejected = (q.rejected_5h && q.reset_5h_at_ms == Some(r))
+        || (q.rejected_7d && q.reset_7d_at_ms == Some(r))
+        || (q.rejected_fable_7d && q.reset_fable_7d_at_ms == Some(r));
+    let matches_allowed = (!q.rejected_5h && q.reset_5h_at_ms == Some(r))
+        || (!q.rejected_7d && q.reset_7d_at_ms == Some(r))
+        || (!q.rejected_fable_7d && q.reset_fable_7d_at_ms == Some(r));
+    if matches_allowed && !matches_rejected {
         return None;
     }
     Some(r)
@@ -1075,7 +1077,7 @@ pub fn apply_failure(
                     let dur_ms = failure
                         .quota_headers
                         .as_ref()
-                        .and_then(|q| q.resets_at_ms)
+                        .and_then(effective_rate_limit_reset_ms)
                         .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                         .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                         .unwrap_or(
@@ -1101,7 +1103,7 @@ pub fn apply_failure(
                     let dur_ms = failure
                         .quota_headers
                         .as_ref()
-                        .and_then(|q| q.resets_at_ms)
+                        .and_then(effective_rate_limit_reset_ms)
                         .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                         .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                         .unwrap_or(
@@ -1150,7 +1152,7 @@ pub fn apply_failure(
                     let dur_ms = failure
                         .quota_headers
                         .as_ref()
-                        .and_then(|q| q.resets_at_ms)
+                        .and_then(effective_rate_limit_reset_ms)
                         .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                         .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                         .unwrap_or(
@@ -1201,7 +1203,7 @@ pub fn apply_failure(
                 let dur_ms = failure
                     .quota_headers
                     .as_ref()
-                    .and_then(|q| q.resets_at_ms)
+                    .and_then(effective_rate_limit_reset_ms)
                     .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                     .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                     .unwrap_or(ladder_ms);

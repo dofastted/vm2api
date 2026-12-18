@@ -424,19 +424,34 @@ pub fn overlay_frame_quota(
     if f.reset_fable_7d_at_ms.is_some() {
         out.reset_fable_7d_at_ms = f.reset_fable_7d_at_ms;
     }
+    let rejected_5h_reset = out.rejected_5h.then_some(out.reset_5h_at_ms).flatten();
+    let rejected_7d_reset = out.rejected_7d.then_some(out.reset_7d_at_ms).flatten();
+    let rejected_fable_reset = out
+        .rejected_fable_7d
+        .then_some(out.reset_fable_7d_at_ms)
+        .flatten();
+    let is_allowed_window_reset = |r: u64| {
+        let matches_rejected = rejected_5h_reset == Some(r)
+            || rejected_7d_reset == Some(r)
+            || rejected_fable_reset == Some(r);
+        let matches_allowed = (!out.rejected_5h && out.reset_5h_at_ms == Some(r))
+            || (!out.rejected_7d && out.reset_7d_at_ms == Some(r))
+            || (!out.rejected_fable_7d && out.reset_fable_7d_at_ms == Some(r));
+        matches_allowed && !matches_rejected
+    };
+    let frame_reset = f.resets_at_ms.filter(|&r| !is_allowed_window_reset(r));
+    let base_reset = non_window_base_reset.filter(|&r| !is_allowed_window_reset(r));
     out.resets_at_ms = if out.rejected_5h || out.rejected_7d {
-        match (out.reset_5h_at_ms, out.reset_7d_at_ms) {
+        match (rejected_5h_reset, rejected_7d_reset) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
-        .or(f.resets_at_ms)
-        .or(non_window_base_reset)
+        .or(frame_reset)
+        .or(base_reset)
     } else if out.rejected_fable_7d {
-        out.reset_fable_7d_at_ms
-            .or(f.resets_at_ms)
-            .or(non_window_base_reset)
+        rejected_fable_reset.or(frame_reset).or(base_reset)
     } else {
-        f.resets_at_ms.or(non_window_base_reset)
+        frame_reset.or(base_reset)
     };
     Some(out)
 }
@@ -620,7 +635,11 @@ mod tests {
         assert!(q.rejected_7d && !q.rejected_5h);
         assert_eq!(q.reset_5h_at_ms, Some(1_800_000_000_000));
         assert_eq!(q.reset_7d_at_ms, Some(1_900_000_000_000));
-        assert_eq!(q.resets_at_ms, Some(1_800_000_000_000));
+        assert_eq!(
+            q.resets_at_ms,
+            Some(1_900_000_000_000),
+            "only the rejected 7d window's reset becomes resets_at_ms"
+        );
 
         let ev = extract_codex_runtime_persist_event("vm-1", StatusCode::OK, &headers, None, 5_000)
             .expect("persist event");
@@ -904,5 +923,39 @@ mod tests {
             Some(1_900_300_000_000)
         );
         assert_eq!(overlaid_fable_no_util.resets_at_ms, Some(1_900_300_000_000));
+    }
+
+    /// Round 2 P1: when 5h is rejected WITHOUT its own reset while 7d is allowed WITH a 6-day
+    /// reset and `retry-after: 60` is present, `resets_at_ms` must stay `None` (NEVER fall back
+    /// to the allowed 7d 6-day reset) so `Retry-After` (60s) governs cooldown.
+    #[test]
+    fn rejected_5h_without_reset_never_falls_back_to_allowed_7d_reset() {
+        let mut mixed = HeaderMap::new();
+        for (k, v) in [
+            ("anthropic-ratelimit-unified-5h-status", "rejected"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-utilization", "0.20"),
+            ("anthropic-ratelimit-unified-7d-reset", "1900518400"),
+            ("retry-after", "60"),
+        ] {
+            mixed.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+        let q = to_scheduler_quota_headers_with_context(&mixed, None, 1_900_000_000_000)
+            .expect("rejected 5h must produce QuotaHeaders");
+        assert!(q.rejected_5h);
+        assert!(!q.rejected_7d);
+        assert_eq!(q.reset_5h_at_ms, None);
+        assert_eq!(q.reset_7d_at_ms, Some(1_900_518_400_000));
+        assert_eq!(
+            q.resets_at_ms, None,
+            "allowed 7d reset must never become resets_at_ms when 5h is rejected without its own reset"
+        );
+        let overlaid = overlay_frame_quota(None, Some(&q)).unwrap();
+        assert!(overlaid.rejected_5h);
+        assert!(!overlaid.rejected_7d);
+        assert_eq!(
+            overlaid.resets_at_ms, None,
+            "overlay must not fall back to allowed 7d reset when rejected 5h lacks a reset"
+        );
     }
 }

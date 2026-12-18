@@ -2716,7 +2716,14 @@ impl FailoverRunner {
                         quota_exhausted_confirmed: class.quota_exhausted_confirmed,
                         auth_dead: false,
                         auth_dead_reason: None,
-                    };
+                    }
+                    .with_frame_observation(
+                        active_lease
+                            .as_ref()
+                            .and_then(|(g, _)| g.frame_observation())
+                            .as_ref(),
+                        None,
+                    );
                     let upstream_body = (!err_text.is_empty())
                         .then(|| truncate_utf8(&err_text, ATTEMPT_ERROR_DETAIL_MAX_BYTES));
                     let mut attempt_log = make_attempt_log(
@@ -3022,7 +3029,14 @@ impl FailoverRunner {
                                     true,
                                 )
                                 .with_sse_timeout_signature(target_channel, upstream_is_sse)
-                                .with_codex_account_model_unsupported(target_channel);
+                                .with_codex_account_model_unsupported(target_channel)
+                                .with_frame_observation(
+                                    active_lease
+                                        .as_ref()
+                                        .and_then(|(g, _)| g.frame_observation())
+                                        .as_ref(),
+                                    parse_retry_after_sec(&up_headers, self.engine().now_ms()),
+                                );
                                 push_pre_commit_auth_dead_telemetry(
                                     self.engine(),
                                     &node.node_key,

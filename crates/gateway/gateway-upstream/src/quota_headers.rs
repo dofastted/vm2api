@@ -954,12 +954,14 @@ pub fn to_scheduler_quota_headers_with_context(
         quota_reset_5h_at_ms: a.quota_reset_5h_at_ms.or(c.quota_reset_5h_at_ms),
         quota_reset_7d_at_ms: a.quota_reset_7d_at_ms.or(c.quota_reset_7d_at_ms),
     };
-    // Only turn 5h/7d/7d_oi rolling window resets into a cooldown `resets_at_ms` when a window
-    // is actually rejected/exhausted. Normal `allowed` responses carry future 5h/7d reset
-    // timestamps hours/days away; treating those as a 429 cooldown target would park a healthy
-    // slot until the next 5h reset on a short-lived burst 429 (#4590).
+    // Only turn a window's rolling reset into a cooldown `resets_at_ms` when THAT window is
+    // actually rejected/exhausted — never fall back to another window whose status is `allowed`
+    // (e.g. 5h=rejected without a 5h reset + 7d=allowed with a 6-day reset must leave
+    // `resets_at_ms` None so `Retry-After` governs cooldown) (#4590).
+    let rejected_5h_reset = rejected_5h.then_some(p.quota_reset_5h_at_ms).flatten();
+    let rejected_7d_reset = rejected_7d.then_some(p.quota_reset_7d_at_ms).flatten();
     let mut resets_at_ms = if rejected_5h || rejected_7d {
-        match (p.quota_reset_5h_at_ms, p.quota_reset_7d_at_ms) {
+        match (rejected_5h_reset, rejected_7d_reset) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
@@ -2745,7 +2747,7 @@ mod tests {
     fn fable_7d_oi_rejected_together_with_5h_or_7d_stays_account_level() {
         for (rejected_window, other_window, reset_5h, reset_7d, expected_reset_ms) in [
             ("5h", "7d", "1796770000", "1797100000", 1_796_770_000_000),
-            ("7d", "5h", "1796770000", "1797100000", 1_796_770_000_000),
+            ("7d", "5h", "1796770000", "1797100000", 1_797_100_000_000),
         ] {
             let mut headers = HeaderMap::new();
             for (name, value) in [

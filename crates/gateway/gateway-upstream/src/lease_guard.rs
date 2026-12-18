@@ -696,6 +696,7 @@ mod tests {
 
         let next_attempt: AcquireRequest = serde_json::from_value(serde_json::json!({
             "request_id": "req-switch-c",
+            "attempt_no": 2,
             "origin_pool_id": "pool-lg",
             "api_key_scope": { "api_key_id": "ak_lg", "allowed_pool_ids": ["pool-lg"] },
             "model": "claude-sonnet-4-6",
@@ -704,7 +705,7 @@ mod tests {
             "skip_session_gate": true
         }))
         .unwrap();
-        let (_resp, next_guard) = c
+        let (resp, next_guard) = c
             .switch_to(
                 FailureReport {
                     http_status: 502,
@@ -716,6 +717,15 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(
+            resp.selected_node.node_key.as_str(),
+            "api_endpoint:ep2",
+            "switch_to must genuinely switch to ep2 rather than idempotently returning ep1"
+        );
+        assert_eq!(
+            next_guard.node_key().map(|k| k.as_str()),
+            Some("api_endpoint:ep2")
+        );
         assert!(
             (quota_5h(&engine, node) - 100.0).abs() < 0.01,
             "C's switch_to regressed live 5h quota from 100% to {}",

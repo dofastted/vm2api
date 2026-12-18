@@ -681,3 +681,207 @@ async fn non_2xx_sse_response_headers_records_actual_http_status_not_200() {
     );
     server.abort();
 }
+
+/// Round 2 P1: 5h=rejected (NO 5h-reset) + 7d=allowed (6-day reset) + Retry-After=60s must cool
+/// down vm1 for ~60s via Retry-After, NEVER for 6 days via the allowed 7d reset.
+#[tokio::test]
+async fn wrap_rejected_5h_without_reset_and_allowed_7d_6day_reset_uses_retry_after_60s() {
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let six_day_reset_sec = now_sec + 6 * 86_400;
+    let frame = format!(
+        "event: response_headers\ndata: {}\n\n",
+        json!({"type":"response_headers","headers":{
+            "anthropic-ratelimit-unified-5h-status": "rejected",
+            "anthropic-ratelimit-unified-7d-status": "allowed",
+            "anthropic-ratelimit-unified-7d-utilization": "0.20",
+            "anthropic-ratelimit-unified-7d-reset": six_day_reset_sec.to_string(),
+            "anthropic-ratelimit-unified-status": "rejected",
+            "retry-after": "60",
+        }})
+    );
+    let error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"rate limited\",\"status\":429}}\n\n";
+    let slot = slot("wrap", vec![], format!("{frame}{error}")).await;
+    let now_before = slot.engine.now_ms();
+    let raw = json!({"model":"claude-sonnet-4-6","stream":true,"max_tokens":128_000,
+        "messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"sess-mixed-5h"}});
+    let mut headers = HeaderMap::new();
+    headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    let ctx = sample_unified_ctx("req-mixed-5h", Bytes::from(raw.to_string()), headers);
+    let _ = slot.runner.execute_unified(ctx).await.unwrap();
+    wait_until_zero_leases(&slot.engine, 2_000).await;
+
+    let vm1 = live_vm1(&slot.engine);
+    let cooldown_until = vm1.node_cooldown_until_ms.max(
+        vm1.model_cooldowns
+            .iter()
+            .map(|m| m.cooldown_until_ms)
+            .max()
+            .unwrap_or(0),
+    );
+    assert!(
+        cooldown_until >= now_before + 50_000,
+        "expected ~60s Retry-After cooldown on vm1, got cooldown_until={cooldown_until} now={now_before} vm1={vm1:?}"
+    );
+    assert!(
+        cooldown_until <= now_before + 120_000,
+        "allowed 7d 6-day reset must NOT cool down vm1 for 6 days: cooldown_until={cooldown_until} now={now_before} vm1={vm1:?}"
+    );
+    slot.server.abort();
+}
+
+/// Round 2 P2-1: native non-streaming (`stream=false, max_tokens=128_000`) and non-2xx HTTP 429
+/// responses carrying an in-stream `response_headers` frame with `7d_oi=rejected` + `retry-after: 37`
+/// must both preserve `group:fable` cooldown scoping (no node-wide cooldown) and client `Retry-After: 37`.
+#[tokio::test]
+async fn wrap_native_non_stream_and_non_2xx_preserve_fable_scope_and_retry_after() {
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let fable_reset_sec = now_sec + 3_600;
+    let frame = format!(
+        "event: response_headers\ndata: {}\n\n",
+        json!({"type":"response_headers","headers":{
+            "anthropic-ratelimit-unified-5h-status": "allowed",
+            "anthropic-ratelimit-unified-5h-utilization": "0.10",
+            "anthropic-ratelimit-unified-7d-status": "allowed",
+            "anthropic-ratelimit-unified-7d-utilization": "0.20",
+            "anthropic-ratelimit-unified-7d_oi-status": "rejected",
+            "anthropic-ratelimit-unified-7d_oi-utilization": "1.0",
+            "anthropic-ratelimit-unified-7d_oi-reset": fable_reset_sec.to_string(),
+            "anthropic-ratelimit-unified-representative-claim": "seven_day_overage_included",
+            "retry-after": "37",
+        }})
+    );
+    let error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"rate limited\",\"status\":429}}\n\n";
+
+    // Case 1: Native non-streaming (HTTP 200 SSE -> `unified.rs:3019`).
+    {
+        let slot = slot("wrap", vec![], format!("{frame}{error}")).await;
+        let raw = json!({"model":"claude-sonnet-4-6","stream":false,"max_tokens":128_000,
+            "messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"sess-fable-ns"}});
+        let mut headers = HeaderMap::new();
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        let ctx = sample_unified_ctx("req-fable-ns", Bytes::from(raw.to_string()), headers);
+        let resp = match slot.runner.execute_unified(ctx).await.unwrap() {
+            UnifiedExecutionOutcome::Immediate(resp) => resp,
+            other => panic!("expected Immediate error response, got {other:?}"),
+        };
+        wait_until_zero_leases(&slot.engine, 2_000).await;
+        assert_eq!(
+            resp.headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("37"),
+            "native non-streaming must preserve frame Retry-After instead of defaulting to 5s"
+        );
+        let vm1 = live_vm1(&slot.engine);
+        assert_eq!(
+            vm1.node_cooldown_until_ms, 0,
+            "7d_oi rejection must stay scoped to group:fable, not cool the whole node: {vm1:?}"
+        );
+        assert!(
+            vm1.model_cooldowns
+                .iter()
+                .any(|m| m.model_scope == "group:fable"),
+            "expected group:fable cooldown on vm1: {vm1:?}"
+        );
+        slot.server.abort();
+    }
+
+    // Case 2: Non-2xx HTTP 429 (`unified.rs:2699`).
+    {
+        let sock = unique_uds_path("wrap-fable-non2xx");
+        let listener = UnixListener::bind(&sock.0).unwrap();
+        let body = format!("{frame}{error}");
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let svc =
+                        service_fn(move |req: Request<Incoming>| {
+                            let body = body.clone();
+                            async move {
+                                let _ = req.into_body().collect().await;
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::TOO_MANY_REQUESTS)
+                                        .header("content-type", "text/event-stream")
+                                        .body(StreamBody::new(futures_util::stream::iter(vec![
+                                            Ok::<_, Infallible>(Frame::data(Bytes::from(body))),
+                                        ])))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        let token = PathBuf::from("/virtual/vm1/internal.token");
+        let mut fleet = MockFleetStore::default();
+        fleet.tokens.insert(token.clone(), Arc::from("tok-vm1"));
+        fleet.vms.insert(
+            "vm1".into(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm1"),
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                account_id: Some(CompactString::const_new("acc-1")),
+                dataplane: "wrap".into(),
+                kernel_socket: Some(sock.0.clone()),
+                worker_token_file: Some(token),
+                ..Default::default()
+            }),
+        );
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let engine = sample_engine_with_claude_vm();
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let raw = json!({"model":"claude-sonnet-4-6","stream":true,"max_tokens":128_000,
+            "messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"sess-fable-429"}});
+        let mut headers = HeaderMap::new();
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        let ctx = sample_unified_ctx("req-fable-non2xx", Bytes::from(raw.to_string()), headers);
+        let resp = match runner.execute_unified(ctx).await.unwrap() {
+            UnifiedExecutionOutcome::Immediate(resp) => resp,
+            other => panic!("expected Immediate error response, got {other:?}"),
+        };
+        wait_until_zero_leases(&engine, 2_000).await;
+        assert_eq!(
+            resp.headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("37"),
+            "non-2xx 429 must preserve frame Retry-After instead of defaulting to 5s"
+        );
+        let vm1 = live_vm1(&engine);
+        assert_eq!(
+            vm1.node_cooldown_until_ms, 0,
+            "7d_oi rejection on non-2xx 429 must stay scoped to group:fable: {vm1:?}"
+        );
+        assert!(
+            vm1.model_cooldowns
+                .iter()
+                .any(|m| m.model_scope == "group:fable"),
+            "expected group:fable cooldown on vm1: {vm1:?}"
+        );
+        server.abort();
+    }
+}

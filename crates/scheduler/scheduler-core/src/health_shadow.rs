@@ -324,11 +324,13 @@ impl CredentialHealthTracker {
             .as_ref()
             .and_then(|q| {
                 let r = q.resets_at_ms?;
-                if !q.rejected_5h
-                    && !q.rejected_7d
-                    && !q.rejected_fable_7d
-                    && (q.reset_5h_at_ms == Some(r) || q.reset_7d_at_ms == Some(r))
-                {
+                let matches_rejected = (q.rejected_5h && q.reset_5h_at_ms == Some(r))
+                    || (q.rejected_7d && q.reset_7d_at_ms == Some(r))
+                    || (q.rejected_fable_7d && q.reset_fable_7d_at_ms == Some(r));
+                let matches_allowed = (!q.rejected_5h && q.reset_5h_at_ms == Some(r))
+                    || (!q.rejected_7d && q.reset_7d_at_ms == Some(r))
+                    || (!q.rejected_fable_7d && q.reset_fable_7d_at_ms == Some(r));
+                if matches_allowed && !matches_rejected {
                     return None;
                 }
                 Some(r)
