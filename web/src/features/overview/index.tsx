@@ -41,6 +41,7 @@ import { TrafficOps } from '@/features/overview/traffic-ops'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 
 type AlertTone = 'caution' | 'warn' | 'bad'
+type AlertTarget = '/import' | '/logs' | '/vm'
 
 const EMPTY_VMS: Vm[] = []
 
@@ -50,7 +51,7 @@ function AlertChip({
   tone,
 }: {
   t: string
-  to: '/import' | '/cluster' | '/overview' | '/logs' | '/vm'
+  to: AlertTarget
   tone: AlertTone
 }) {
   return (
@@ -133,7 +134,7 @@ export function OverviewPage() {
 
   const alerts: {
     t: string
-    to: '/import' | '/cluster' | '/overview' | '/logs' | '/vm'
+    to: AlertTarget
     tone: AlertTone
   }[] = []
   if (available === 0 && withToken)
