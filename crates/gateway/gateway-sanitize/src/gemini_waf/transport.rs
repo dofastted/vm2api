@@ -1,10 +1,9 @@
 //! Step C: Transport character hygiene (ANSI / illegal `Cc` control stripping) and
 //! RFC 4648 DataURL image promotion & folding (16-attachment / 15 MiB budget).
 
-use super::{
-    DataUrlMode, MAX_TEXT_DATA_URL_ATTACHED_BYTES, MAX_TEXT_DATA_URL_ATTACHMENTS,
-    apply_staged_items_with_remap, contains_ascii_ci, scrub_schema_descriptions,
-};
+use super::agy_strip::apply_staged_items_with_remap;
+use super::config::{DataUrlMode, MAX_TEXT_DATA_URL_ATTACHED_BYTES, MAX_TEXT_DATA_URL_ATTACHMENTS};
+use super::waf_v2::{contains_ascii_ci, scrub_schema_descriptions};
 use compact_str::CompactString;
 use gateway_ir::{AttemptDraft, FlatBlock, FlatItem, FlatMedia, FlatRole, MediaKind, MediaSource};
 use regex::Regex;

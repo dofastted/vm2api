@@ -1,6 +1,6 @@
 //! Configuration types, policy constants, and `routing.json` parsers for Gemini WAF v2.
 
-use super::{extract_acp_admission_flag, extract_acp_custom_agent_flag};
+use super::agy_strip::{extract_acp_admission_flag, extract_acp_custom_agent_flag};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
