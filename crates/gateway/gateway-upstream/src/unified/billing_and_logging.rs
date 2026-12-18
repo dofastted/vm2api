@@ -182,6 +182,7 @@ pub(super) struct DispatchedAttemptMeta {
     pub(super) outbound_max_tokens: Option<u32>,
     pub(super) persona_hide: Option<PersonaHideConfig>,
     pub(super) persona_mask: Option<PersonaResponseMaskConfig>,
+    pub(super) codex_interrupt_transport: Option<super::stream_tasks::CodexInterruptTransport>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -795,6 +796,7 @@ impl FailoverRunner {
                 headers,
                 body_rx: rx,
                 selected_node: None,
+                cancel_token: None,
             }));
         }
         rendered_http.map(UnifiedExecutionOutcome::Immediate)
