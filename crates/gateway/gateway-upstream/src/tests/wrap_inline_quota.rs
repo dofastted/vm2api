@@ -288,3 +288,58 @@ async fn crag_v2_head_reading_stays_single_source() {
         slot.server.abort();
     }
 }
+
+/// `wrap` realtime mode commits the HTTP 200 head before the CLI job runs. When upstream then
+/// answers 429, `cli-node` still emits its `response_headers` event before the terminal error, so
+/// the in-band rejection reaches both sinks even though the hop fails.
+#[tokio::test]
+async fn wrap_in_band_error_still_ingests_response_headers() {
+    let r = Readings::now();
+    let frame = format!(
+        "event: response_headers\ndata: {}\n\n",
+        json!({"type":"response_headers","headers":{
+            "anthropic-ratelimit-unified-5h-utilization": "1.0",
+            "anthropic-ratelimit-unified-5h-reset": r.reset_5h_sec.to_string(),
+            "anthropic-ratelimit-unified-5h-status": "rejected",
+            "anthropic-ratelimit-unified-status": "rejected",
+            "retry-after": "60",
+        }})
+    );
+    let error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"rate limited\",\"status\":429}}\n\n";
+    for stream in [true, false] {
+        let slot = slot("wrap", vec![], format!("{frame}{error}")).await;
+        let raw = json!({"model":"claude-sonnet-4-6","stream":stream,"max_tokens":128_000,
+            "messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"sess-1"}});
+        let mut headers = HeaderMap::new();
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        let ctx = sample_unified_ctx("req-wrap-429", Bytes::from(raw.to_string()), headers);
+        let body = match slot.runner.execute_unified(ctx).await.unwrap() {
+            UnifiedExecutionOutcome::Stream(resp) => {
+                String::from_utf8(collect_rx_bytes(resp.body_rx).await).unwrap()
+            }
+            UnifiedExecutionOutcome::Immediate(resp) => {
+                assert_ne!(resp.status, StatusCode::OK, "{resp:?}");
+                String::from_utf8(resp.body.to_vec()).unwrap()
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        };
+        wait_until_zero_leases(&slot.engine, 2_000).await;
+        assert!(!body.contains("response_headers"), "{body}");
+        assert!(!body.contains("anthropic-ratelimit"), "{body}");
+
+        let live = live_vm1(&slot.engine);
+        assert!((live.quota_util_5h_pct - 100.0).abs() < 0.01, "{live:?}");
+        let persisted = slot.persisted.lock().unwrap().clone();
+        assert!(!persisted.is_empty());
+        for ev in &persisted {
+            let five = ev.five_hour.as_ref().unwrap();
+            assert_eq!(five.utilization, Some(1.0));
+            assert_eq!(five.status.as_deref(), Some("rejected"));
+            assert_eq!(
+                five.reset.as_deref(),
+                Some(r.reset_5h_sec.to_string().as_str())
+            );
+        }
+        slot.server.abort();
+    }
+}
