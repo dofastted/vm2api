@@ -18,6 +18,7 @@ const recordedQueries = vi.hoisted(
       queryKey?: readonly unknown[]
       refetchInterval?: unknown
       enabled?: boolean
+      subscribed?: boolean
     }>
 )
 
@@ -335,8 +336,14 @@ describe('VM today sort wording and query convergence', () => {
       )
     }
 
-    expect(renderProvider(true)?.enabled).toBe(false)
-    expect(renderProvider(false)?.enabled).toBe(true)
+    expect(renderProvider(true)).toMatchObject({
+      enabled: false,
+      subscribed: false,
+    })
+    expect(renderProvider(false)).toMatchObject({
+      enabled: true,
+      subscribed: true,
+    })
   })
 
   it('distinguishes empty VM list from empty filter results with clear-filter action', () => {
@@ -378,7 +385,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
     vi.doUnmock('@/lib/api')
   })
 
-  async function setupStatefulOfficialCcCard() {
+  async function setupStatefulQueryHarness() {
     vi.resetModules()
     const states: unknown[] = []
     const refs: Array<{ current: unknown }> = []
@@ -529,10 +536,9 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
         hookImpls.useEffect(() => {
           observer.setOptions(defaulted)
         })
-        const result = hookImpls.useSyncExternalStore(subscribe, () =>
+        return hookImpls.useSyncExternalStore(subscribe, () =>
           observer.getOptimisticResult(defaulted)
         )
-        return result
       }) as typeof actualRQ.useQuery,
       useMutation: ((opts: Record<string, unknown>) => {
         const observerRef = hookImpls.useRef<InstanceType<
@@ -562,17 +568,11 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       }) as unknown as typeof actualRQ.useMutation,
     }))
 
-    const { OfficialCcCard } = await import('./official-cc-card')
-
-    let lastProps = { vmId: 'vm-01', enabled: false }
-    let lastTree: ReactElement | null = null
     const ranEffects = new WeakSet<object>()
-
-    const renderOnce = (props: { vmId: string; enabled: boolean }) => {
-      lastProps = props
+    const render = <P,>(component: (props: P) => ReactNode, props: P) => {
       cursor = { s: 0, r: 0, m: 0, e: 0, u: 0 }
       rerenderRequested = false
-      lastTree = OfficialCcCard(props) as ReactElement
+      const tree = component(props) as ReactElement
       for (const eff of effects) {
         if (!ranEffects.has(eff)) {
           ranEffects.add(eff)
@@ -580,16 +580,40 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
           eff.cleanup = eff.fn()
         }
       }
-      return lastTree
+      return tree
     }
 
+    const unmount = () => {
+      for (const slot of stores) slot.unsub?.()
+      for (const eff of effects) eff.cleanup?.()
+    }
+
+    return {
+      client,
+      apiMock,
+      toastMock,
+      seenQueryOpts,
+      render,
+      isRerenderRequested: () => rerenderRequested,
+      unmount,
+    }
+  }
+
+  async function setupStatefulOfficialCcCard() {
+    const h = await setupStatefulQueryHarness()
+    const { OfficialCcCard } = await import('./official-cc-card')
+
+    let lastProps = { vmId: 'vm-01', enabled: false }
+    let lastTree: ReactElement | null = null
+
     const flush = async (props = lastProps) => {
+      lastProps = props
       let guard = 0
       do {
-        renderOnce(props)
+        lastTree = h.render(OfficialCcCard, props)
         await Promise.resolve()
         await Promise.resolve()
-      } while (rerenderRequested && guard++ < 15)
+      } while (h.isRerenderRequested() && guard++ < 15)
     }
 
     const findButtons = (
@@ -604,7 +628,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
     }
 
     const latestBootstrapQueryOpts = () =>
-      [...seenQueryOpts]
+      [...h.seenQueryOpts]
         .reverse()
         .find(
           (q) =>
@@ -612,20 +636,15 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
             JSON.stringify(['panel', 'vm', 'vm-01', 'official-cc'])
         )
 
-    const unmount = () => {
-      for (const slot of stores) slot.unsub?.()
-      for (const eff of effects) eff.cleanup?.()
-    }
-
     return {
-      client,
-      apiMock,
-      toastMock,
+      client: h.client,
+      apiMock: h.apiMock,
+      toastMock: h.toastMock,
       flush,
       findButtons,
       latestBootstrapQueryOpts,
       getTree: () => lastTree,
-      unmount,
+      unmount: h.unmount,
     }
   }
 
@@ -806,5 +825,68 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
     } finally {
       h.unmount()
     }
+  })
+
+  it('registers zero cache observers in VmActionsProvider when slots are provided and one when omitted', async () => {
+    const mountWithSlots = async (
+      slots?: Array<{ id: string; name?: string }>
+    ) => {
+      const h = await setupStatefulQueryHarness()
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      h.client.setQueryData(['panel', 'vms'], {
+        items: [{ id: 'vm-cache', name: 'from-cache' }],
+      })
+      const { VmActionsProvider } = await import('./vm-actions-provider')
+      const { VmDetailCard } = await import('./vm-detail-card')
+      const findDetailCard = (
+        node: ReactNode
+      ): ReactElement<{ vm: { id: string; name?: string } | null }> | null => {
+        if (!node || typeof node !== 'object') return null
+        if (Array.isArray(node)) {
+          for (const c of node) {
+            const hit = findDetailCard(c)
+            if (hit) return hit
+          }
+          return null
+        }
+        const el = node as ReactElement<{
+          children?: ReactNode
+          vm?: { id: string; name?: string } | null
+        }>
+        if (el.type === VmDetailCard) return el as never
+        return findDetailCard(el.props?.children)
+      }
+      try {
+        let tree = h.render(VmActionsProvider, { slots, children: null })
+        const ctxEl = tree as ReactElement<{
+          value: { openDetail: (vm: { id: string }) => void }
+        }>
+        ctxEl.props.value.openDetail({ id: 'vm-external' })
+        tree = h.render(VmActionsProvider, { slots, children: null })
+        const observers =
+          h.client
+            .getQueryCache()
+            .find({ queryKey: ['panel', 'vms'] })
+            ?.getObserversCount() ?? 0
+        return {
+          observers,
+          detailVm: findDetailCard(tree)?.props.vm ?? null,
+        }
+      } finally {
+        h.unmount()
+      }
+    }
+
+    const withExternal = await mountWithSlots([
+      { id: 'vm-external', name: 'from-prop' },
+    ])
+    expect(withExternal.observers).toBe(0)
+    expect(withExternal.detailVm).toEqual({
+      id: 'vm-external',
+      name: 'from-prop',
+    })
+
+    const withoutExternal = await mountWithSlots(undefined)
+    expect(withoutExternal.observers).toBe(1)
   })
 })

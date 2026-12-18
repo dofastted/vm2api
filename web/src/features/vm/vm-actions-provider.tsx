@@ -80,9 +80,11 @@ export function VmActionsProvider({
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
+  const hasExternalSlots = slots !== undefined
   const list = useQuery({
     ...vmsListQueryOptions(),
-    enabled: slots === undefined,
+    enabled: !hasExternalSlots,
+    subscribed: !hasExternalSlots,
   })
   const [detailId, setDetailId] = useState<string | null>(null)
   const [geminiTarget, setGeminiTarget] = useState<{
@@ -101,12 +103,9 @@ export function VmActionsProvider({
   const [supplierTagId, setSupplierTagId] = useState<string | null>(null)
   const [subExpiryId, setSubExpiryId] = useState<string | null>(null)
   const [reclaimTarget, setReclaimTarget] = useState<Vm | null>(null)
-  const items = list.data?.items
+  const items = hasExternalSlots ? slots : list.data?.items
   const byId = (id: string | null) =>
-    (id &&
-      (slots?.find((vm) => vm.id === id) ||
-        items?.find((vm) => vm.id === id))) ||
-    null
+    (id && items?.find((vm) => vm.id === id)) || null
 
   const invalidate = (vm: Vm) =>
     Promise.all([
