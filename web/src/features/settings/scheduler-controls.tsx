@@ -1,18 +1,28 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ComponentProps } from 'react'
 import { Minus, Plus, RotateCcw, type LucideIcon } from 'lucide-react'
+import { Slider as SliderPrimitive } from 'radix-ui'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Slider } from '@/components/ui/slider'
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { settleInt, stepperCommitters } from './int-input'
+import {
+  handleRovingKeyDown,
+  settleInt,
+  stepperCommitters,
+  typingInt,
+} from './int-input'
+
+const COARSE_HIT_CLASS =
+  'relative pointer-coarse:after:absolute pointer-coarse:after:-inset-2'
+
+export { handleRovingKeyDown }
 
 /** 设置页分组卡：图标 + 标题 + 一句话说明，内容区自由排布。 */
 export function PaneSection({
@@ -51,23 +61,29 @@ export function PaneSection({
 
 function FieldHead({
   id,
+  labelId,
   label,
   desc,
   value,
   fallback,
   onReset,
+  onLabelClick,
 }: {
   id?: string
+  labelId?: string
   label: string
   desc?: React.ReactNode
   value: React.ReactNode
   fallback?: string
   onReset?: () => void
+  onLabelClick?: () => void
 }) {
   return (
     <div className='flex items-start justify-between gap-3'>
       <div className='min-w-0 space-y-0.5'>
-        <Label htmlFor={id}>{label}</Label>
+        <Label id={labelId} htmlFor={id} onClick={onLabelClick}>
+          {label}
+        </Label>
         {desc ? (
           <p className='text-xs leading-5 text-muted-foreground'>{desc}</p>
         ) : null}
@@ -80,6 +96,7 @@ function FieldHead({
             variant='ghost'
             className='h-6 cursor-pointer gap-1 px-1.5 text-[11px] text-muted-foreground'
             onClick={onReset}
+            aria-label={`恢复 ${label} 为默认 ${fallback}`}
             title={`恢复默认 ${fallback}`}
           >
             <RotateCcw className='size-3' aria-hidden />
@@ -125,31 +142,54 @@ export function SliderSetting({
   /** 让滑块轨道与下方 0–100% 的可视化轴对齐（例如 min=30 时偏移 30%）。 */
   sliderClassName?: string
 }) {
+  const thumbRef = useRef<HTMLSpanElement>(null)
+  const labelId = `${id}-label`
   const effectiveMax = sliderClassName ? max : Math.max(max, value)
   return (
     <div className='space-y-2'>
       <FieldHead
         id={id}
+        labelId={labelId}
         label={label}
         desc={desc}
         value={format(value)}
         fallback={fallback == null ? undefined : format(fallback)}
+        onLabelClick={() => thumbRef.current?.focus()}
         onReset={
           fallback != null && fallback !== value
             ? () => onChange(fallback)
             : undefined
         }
       />
-      <Slider
-        id={id}
-        aria-label={label}
-        className={sliderClassName}
+      <SliderPrimitive.Root
+        data-slot='slider'
+        className={cn(
+          'relative flex w-full touch-none items-center py-1.5 select-none data-[disabled]:opacity-50',
+          sliderClassName
+        )}
         min={min}
         max={effectiveMax}
         step={step}
         value={[Math.min(effectiveMax, Math.max(min, value))]}
         onValueChange={([next]) => onChange(next)}
-      />
+      >
+        <SliderPrimitive.Track
+          data-slot='slider-track'
+          className='relative h-1.5 w-full grow overflow-hidden rounded-full bg-muted'
+        >
+          <SliderPrimitive.Range
+            data-slot='slider-range'
+            className='absolute h-full bg-primary'
+          />
+        </SliderPrimitive.Track>
+        <SliderPrimitive.Thumb
+          data-slot='slider-thumb'
+          ref={thumbRef}
+          id={id}
+          aria-labelledby={labelId}
+          className='block size-4 shrink-0 cursor-pointer rounded-full border-2 border-primary bg-background shadow-sm ring-ring/40 transition-[box-shadow] duration-150 hover:ring-4 focus-visible:ring-4 focus-visible:outline-hidden disabled:pointer-events-none'
+        />
+      </SliderPrimitive.Root>
       {presets?.length ? (
         <ChipGroup
           label={`${label}常用值`}
@@ -177,23 +217,36 @@ export function ChipGroup<T extends string | number>({
   onChange: (value: T) => void
   disabled?: boolean
 }) {
+  const selectedIndex = options.findIndex(([v]) => v === value)
   return (
     <div
       role='radiogroup'
       aria-label={label}
       className='flex flex-wrap gap-1.5'
     >
-      {options.map(([v, text]) => {
+      {options.map(([v, text], index) => {
         const on = v === value
+        const isTabbable = selectedIndex >= 0 ? on : index === 0
         return (
           <button
             key={String(v)}
             type='button'
             role='radio'
             aria-checked={on}
+            tabIndex={disabled ? undefined : isTabbable ? 0 : -1}
             disabled={disabled}
             onClick={() => onChange(v)}
+            onKeyDown={(event) =>
+              handleRovingKeyDown(
+                event,
+                options,
+                index,
+                ([nextVal]) => onChange(nextVal),
+                { isDisabled: () => Boolean(disabled) }
+              )
+            }
             className={cn(
+              COARSE_HIT_CLASS,
               'h-7 min-w-9 cursor-pointer rounded-md border px-2 text-xs tabular-nums transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
               on
                 ? 'border-primary bg-primary text-primary-foreground'
@@ -210,6 +263,7 @@ export function ChipGroup<T extends string | number>({
 ChipGroup.settingRowControl = false
 
 export function FamilyLimitSelect({
+  id,
   label,
   value,
   min,
@@ -217,6 +271,7 @@ export function FamilyLimitSelect({
   onChange,
   disabled,
 }: {
+  id?: string
   label: string
   value: number | null
   min: 0 | 1
@@ -226,6 +281,7 @@ export function FamilyLimitSelect({
 }) {
   return (
     <select
+      id={id}
       className='max-w-full rounded-md border bg-background px-2 py-1.5 text-sm'
       aria-label={label}
       value={value ?? ''}
@@ -241,6 +297,76 @@ export function FamilyLimitSelect({
         </option>
       ))}
     </select>
+  )
+}
+
+/** 允许临时清空或输入中间值的整数框，失焦或回车时按 [min, max] 收口。 */
+export function DraftIntInput({
+  value,
+  min,
+  max,
+  fallback,
+  commitOnType,
+  onCommit,
+  ...props
+}: Omit<ComponentProps<typeof Input>, 'value' | 'onChange' | 'onBlur'> & {
+  value: number
+  min: number
+  max: number
+  fallback: number
+  commitOnType?: boolean
+  onCommit: (next: number) => void
+}) {
+  const [text, setText] = useState<string | null>(null)
+  const committedRef = useRef(value)
+  useEffect(() => {
+    if (committedRef.current !== value) {
+      committedRef.current = value
+      setText(null)
+    }
+  }, [value])
+  const commit = (rawText: string) => {
+    const settled = settleInt(rawText, min, max, fallback)
+    setText(null)
+    if (settled !== value) {
+      committedRef.current = settled
+      onCommit(settled)
+    }
+  }
+  const commitRef = useRef<(() => void) | null>(null)
+  commitRef.current = text === null ? null : () => commit(text)
+  useEffect(() => {
+    const flush = () => commitRef.current?.()
+    stepperCommitters.add(flush)
+    return () => {
+      stepperCommitters.delete(flush)
+    }
+  }, [])
+  return (
+    <Input
+      {...props}
+      type='number'
+      inputMode='numeric'
+      min={min}
+      max={max}
+      value={text ?? value}
+      onChange={(event) => {
+        const raw = event.target.value
+        setText(raw)
+        const parsed = typingInt(raw)
+        if (commitOnType && parsed !== null && parsed >= min && parsed <= max) {
+          committedRef.current = parsed
+          onCommit(parsed)
+        }
+      }}
+      onBlur={() => {
+        if (text === null) return
+        commit(text)
+      }}
+      onKeyDown={(event) => {
+        if (text !== null && consumeSubmitEnter(event)) commit(text)
+      }}
+    />
   )
 }
 
@@ -269,25 +395,7 @@ export function StepperSetting({
   onChange: (value: number) => void
 }) {
   const clamp = (n: number) => Math.min(max, Math.max(min, n))
-  const [text, setText] = useState(() => String(value))
-  useEffect(() => {
-    setText(String(value))
-  }, [value])
-
-  const commit = () => {
-    const settled = settleInt(text, min, max, clamp(value))
-    setText(String(settled))
-    if (settled !== value) onChange(settled)
-  }
-  const commitRef = useRef(commit)
-  commitRef.current = commit
-  useEffect(() => {
-    const flush = () => commitRef.current()
-    stepperCommitters.add(flush)
-    return () => {
-      stepperCommitters.delete(flush)
-    }
-  }, [])
+  const clampedValue = clamp(value)
 
   return (
     <div className='flex flex-wrap items-center justify-between gap-x-4 gap-y-2'>
@@ -304,10 +412,8 @@ export function StepperSetting({
             size='sm'
             variant='ghost'
             className='h-7 cursor-pointer gap-1 px-1.5 text-[11px] text-muted-foreground'
-            onClick={() => {
-              setText(String(fallback))
-              onChange(fallback)
-            }}
+            onClick={() => onChange(fallback)}
+            aria-label={`恢复 ${label} 默认值 ${fallback}`}
             title={`恢复默认 ${fallback}`}
           >
             <RotateCcw className='size-3' aria-hidden />
@@ -328,11 +434,7 @@ export function StepperSetting({
                   className='size-8 cursor-pointer rounded-r-none'
                   disabled={value <= min}
                   aria-label={`${label}减少`}
-                  onClick={() => {
-                    const next = clamp(value - step)
-                    setText(String(next))
-                    onChange(next)
-                  }}
+                  onClick={() => onChange(clamp(value - step))}
                 >
                   <Minus className='size-3.5' />
                 </Button>
@@ -342,21 +444,14 @@ export function StepperSetting({
               {value <= min ? `已达最小值 ${min}` : `减少 ${step}`}
             </TooltipContent>
           </Tooltip>
-          <Input
+          <DraftIntInput
             id={id}
-            type='number'
-            inputMode='numeric'
             min={min}
             max={max}
             step={step}
-            value={text}
-            onChange={(event) => {
-              setText(event.target.value)
-            }}
-            onBlur={commit}
-            onKeyDown={(event) => {
-              if (consumeSubmitEnter(event)) commit()
-            }}
+            fallback={clampedValue}
+            value={value}
+            onCommit={onChange}
             className='h-8 w-14 rounded-none border-0 border-x px-1 text-center tabular-nums shadow-none focus-visible:ring-0'
           />
           <Tooltip>
@@ -372,11 +467,7 @@ export function StepperSetting({
                   className='size-8 cursor-pointer rounded-l-none'
                   disabled={value >= max}
                   aria-label={`${label}增加`}
-                  onClick={() => {
-                    const next = clamp(value + step)
-                    setText(String(next))
-                    onChange(next)
-                  }}
+                  onClick={() => onChange(clamp(value + step))}
                 >
                   <Plus className='size-3.5' />
                 </Button>

@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 import { databaseMetricsQueryOptions } from '@/features/database/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
+import { AboutPane } from './about-pane'
 import { BackupPane } from './backup-pane'
 import {
   backupActionDisabled,
@@ -1035,5 +1036,116 @@ describe('NotifyEfficiencyPanel platform account status table', () => {
     expect(html).toContain('h-[252px]')
     expect(html).toContain('h-8')
     expect(html).toContain('data-slot="skeleton"')
+  })
+})
+
+describe('Settings UX accessibility & destructive-outline conformance', () => {
+  it('renders NotifyAuditTable accessible captions, scope=col, aria-label refresh, aria-pressed filters, and button row trigger', () => {
+    const html = renderWithClient(
+      <NotifyAuditTable filter='failed' onFilterChange={() => {}} />,
+      (client) => {
+        client.setQueryData(
+          notifyDeliveriesQueryOptions({ decision: 'failed', limit: 50 })
+            .queryKey,
+          {
+            items: [
+              {
+                id: 'del-1',
+                created_at: '2026-12-08T10:00:00.000Z',
+                event_type: 'pool_empty',
+                category: 'alert',
+                title: '主池空告警',
+                severity: 'critical',
+                decision: 'failed',
+                reason: 'smtp timeout',
+                latency_ms: 120,
+                fingerprint: 'fp-1',
+                platform: 'anthropic',
+                channel: 'email',
+                merged_count: 1,
+                payload_preview: '',
+                error_message: '',
+              },
+            ],
+            next_cursor: '',
+            has_more: false,
+          }
+        )
+      }
+    )
+    expect(html).toContain(
+      '<caption class="sr-only">推送审计日志列表</caption>'
+    )
+    expect(html).toContain('<th scope="col"')
+    expect(html).toContain('aria-label="刷新审计日志"')
+    expect(html).toContain('aria-pressed="true"')
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).toContain('>主池空告警</button>')
+    expect(html).not.toMatch(/<tr[^>]*cursor-pointer/)
+  })
+
+  it('renders NotifyEfficiencyChart figure caption and accessible data table', async () => {
+    const { default: NotifyEfficiencyChart } =
+      await import('./notify/notify-efficiency-chart')
+    const html = renderToStaticMarkup(
+      <NotifyEfficiencyChart
+        series={[
+          {
+            bucket: '2026-12-08T10:00:00Z',
+            label: '10:00',
+            sent: 3,
+            suppressed: 2,
+            merged: 1,
+            skipped_healthy: 0,
+            failed: 0,
+          },
+        ]}
+      />
+    )
+    expect(html).toContain('<figure')
+    expect(html).toContain('通知推送趋势图，共 1 个时段')
+    expect(html).toContain('查看趋势数据明细表（1 个时段）')
+    expect(html).toContain('<th scope="col"')
+  })
+
+  it('renders BackupPane destructive-outline triggers with aria-labels and AboutPane fallback command', () => {
+    const backupHtml = renderWithClient(<BackupPane />, (client) => {
+      client.setQueryData(backupConfigQueryOptions().queryKey, {
+        config: { enabled: true, interval_hours: 24, retention: 7 },
+      })
+      client.setQueryData(backupsQueryOptions().queryKey, {
+        engine: 'postgres',
+        items: [
+          {
+            id: 'bak-1',
+            created_at: '2026-12-08T10:00:00.000Z',
+            kind: 'manual',
+            size_bytes: 1024,
+            status: 'ok',
+            file_exists: true,
+            file_name: 'bak-1.tar.gz',
+            includes: {
+              db: true,
+              engine: 'postgres',
+              format: 'pg_dump_custom',
+            },
+          },
+        ],
+      })
+    })
+    expect(backupHtml).toContain(
+      '<caption class="sr-only">备份记录列表</caption>'
+    )
+    expect(backupHtml).toContain('aria-label="下载备份 bak-1"')
+    expect(backupHtml).toContain('aria-label="恢复备份 bak-1"')
+    expect(backupHtml).toContain('aria-label="删除备份 bak-1"')
+    expect(backupHtml).toContain('border-destructive/45')
+
+    const socksHtml = renderWithClient(<Socks5Pane />)
+    expect(socksHtml).toContain('role="heading" aria-level="2"')
+
+    const aboutHtml = renderWithClient(<AboutPane />)
+    expect(aboutHtml).toContain('复制命令')
+    expect(aboutHtml).toContain('sudo bash -s -- upgrade')
   })
 })

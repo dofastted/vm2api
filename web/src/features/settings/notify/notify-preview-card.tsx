@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import type {
   NotifyPreviewPayload,
@@ -8,6 +8,7 @@ import { RefreshCw, Send } from 'lucide-react'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { handleRovingKeyDown } from '@/features/settings/int-input'
 
 const PREVIEW_TYPES: { key: NotifyPreviewType; label: string }[] = [
   { key: 'daily', label: '日报' },
@@ -174,6 +175,8 @@ export function NotifyPreviewCard({
   onEnsurePreview,
   onRefreshPreview: refreshPreview,
 }: Props) {
+  const tabBaseId = useId()
+  const panelId = `${tabBaseId}-panel`
   const entry = previewEntries[previewType]
   const data = entry?.data ?? null
   const isPending = Boolean(entry?.pending)
@@ -206,7 +209,10 @@ export function NotifyPreviewCard({
             disabled={isPending}
             onClick={() => refreshPreview(previewType)}
           >
-            <RefreshCw className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
+            <RefreshCw
+              className={`mr-1.5 h-3.5 w-3.5 ${isPending ? 'motion-safe:animate-spin' : ''}`}
+              aria-hidden='true'
+            />
             刷新预览
           </Button>
         </div>
@@ -216,14 +222,26 @@ export function NotifyPreviewCard({
           role='tablist'
           aria-label='Telegram 预览模板类型'
         >
-          {PREVIEW_TYPES.map((item) => (
+          {PREVIEW_TYPES.map((item, idx) => (
             <button
               key={item.key}
+              id={`${tabBaseId}-tab-${item.key}`}
               type='button'
               role='tab'
+              tabIndex={previewType === item.key ? 0 : -1}
+              aria-controls={panelId}
               aria-selected={previewType === item.key}
               onClick={() => setPreviewType(item.key)}
-              className={`rounded-xs px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring ${
+              onKeyDown={(e) =>
+                handleRovingKeyDown(
+                  e,
+                  PREVIEW_TYPES.map((t) => t.key),
+                  idx,
+                  setPreviewType,
+                  { vertical: false }
+                )
+              }
+              className={`min-h-7 rounded-xs px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring pointer-coarse:min-h-11 ${
                 previewType === item.key
                   ? 'bg-background text-foreground shadow-xs'
                   : 'text-muted-foreground hover:text-foreground'
@@ -235,7 +253,12 @@ export function NotifyPreviewCard({
         </div>
       </CardHeader>
 
-      <CardContent className='flex flex-1 flex-col gap-3'>
+      <CardContent
+        id={panelId}
+        role='tabpanel'
+        aria-labelledby={`${tabBaseId}-tab-${previewType}`}
+        className='flex flex-1 flex-col gap-3'
+      >
         {error != null && (
           <div
             role='alert'

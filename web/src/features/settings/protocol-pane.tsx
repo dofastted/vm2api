@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   SESSION_IDLE_TTL_SECONDS_DEFAULT,
@@ -62,6 +63,20 @@ function autoCompactWindowValue(value: unknown) {
   return 'model'
 }
 
+function captchaSolverUrlError(raw: unknown): string | null {
+  const s = typeof raw === 'string' ? raw.trim() : ''
+  if (!s) return null
+  try {
+    const parsed = new URL(s)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return 'URL 须以 http:// 或 https:// 开头'
+    }
+    return null
+  } catch {
+    return '请输入合法的服务 URL，例如 https://solver.example'
+  }
+}
+
 export function ProtocolPane({
   compat,
   inference,
@@ -77,6 +92,7 @@ export function ProtocolPane({
   onInferenceChange: (patch: Block) => void
   onOauthChange: (next: Block) => void
 }) {
+  const [captchaUrlFocused, setCaptchaUrlFocused] = useState(false)
   const strict = compat.claude_code_only === true
   const captchaSolver =
     oauth.captcha_solver &&
@@ -85,6 +101,9 @@ export function ProtocolPane({
       ? (oauth.captcha_solver as Block)
       : {}
   const clearCaptchaSolver = captchaSolver.clear_client_key === true
+  const captchaUrlError = captchaSolverUrlError(captchaSolver.base_url)
+  const showCaptchaUrlError =
+    !clearCaptchaSolver && !captchaUrlFocused && Boolean(captchaUrlError)
   const captchaKeySet =
     captchaSolver.client_key_set === true && !clearCaptchaSolver
   const countTokens = countTokensEnabledFromCompat(compat)
@@ -435,28 +454,45 @@ export function ProtocolPane({
         }
       >
         <div className='divide-y'>
-          <SettingRow
-            label='解码服务 URL'
-            desc='服务根地址，helper 分别请求 /createTask 和 /getTaskResult；单次挑战最多等待 120 秒。'
-          >
-            <Input
-              aria-label='hCaptcha 解码服务 URL'
-              className='w-full min-w-56 sm:w-80'
-              type='url'
-              placeholder='https://solver.example'
-              disabled={clearCaptchaSolver}
-              value={String(captchaSolver.base_url || '')}
-              onChange={(event) =>
-                onOauthChange({
-                  ...oauth,
-                  captcha_solver: {
-                    ...captchaSolver,
-                    base_url: event.target.value,
-                  },
-                })
-              }
-            />
-          </SettingRow>
+          <div className='space-y-1.5 py-3 first:pt-0'>
+            <SettingRow
+              label='解码服务 URL'
+              desc='服务根地址，helper 分别请求 /createTask 和 /getTaskResult；单次挑战最多等待 120 秒。'
+            >
+              <Input
+                aria-label='hCaptcha 解码服务 URL'
+                aria-invalid={showCaptchaUrlError}
+                aria-describedby={
+                  showCaptchaUrlError ? 'protocol-captcha-url-error' : undefined
+                }
+                className='w-full max-w-full min-w-0 sm:w-80'
+                type='url'
+                placeholder='https://solver.example'
+                disabled={clearCaptchaSolver}
+                value={String(captchaSolver.base_url || '')}
+                onFocus={() => setCaptchaUrlFocused(true)}
+                onBlur={() => setCaptchaUrlFocused(false)}
+                onChange={(event) =>
+                  onOauthChange({
+                    ...oauth,
+                    captcha_solver: {
+                      ...captchaSolver,
+                      base_url: event.target.value,
+                    },
+                  })
+                }
+              />
+            </SettingRow>
+            {showCaptchaUrlError ? (
+              <p
+                id='protocol-captcha-url-error'
+                aria-live='polite'
+                className='text-xs text-destructive'
+              >
+                {captchaUrlError}
+              </p>
+            ) : null}
+          </div>
           <SettingRow
             label='解码服务 client key'
             desc={
@@ -467,7 +503,7 @@ export function ProtocolPane({
           >
             <Input
               aria-label='hCaptcha 解码服务 client key'
-              className='w-full min-w-56 sm:w-80'
+              className='w-full max-w-full min-w-0 sm:w-80'
               type='password'
               autoComplete='new-password'
               placeholder={

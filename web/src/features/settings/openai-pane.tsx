@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import type { PoolStrategy } from '@/types/panel-routing'
 import type { OpenAIQuotaPolicy } from '@/types/panel-vm'
 import {
@@ -24,7 +25,11 @@ import {
   inspectCodexUserAgent,
   normalizeOptionalPoolStrategy,
 } from './routing-draft'
-import { ChipGroup, PaneSection } from './scheduler-controls'
+import {
+  ChipGroup,
+  PaneSection,
+  handleRovingKeyDown,
+} from './scheduler-controls'
 
 type Block = Record<string, unknown>
 type Transport = 'prefer_websocket' | 'http'
@@ -71,6 +76,54 @@ function asBlock(value: unknown): Block {
 function codexClient(codex: Block, key: string) {
   const clients = asBlock(codex.clients)
   return clients[key] === 'allow'
+}
+
+function CodexCatalogVersionRow({
+  value,
+  saving,
+  onChange,
+}: {
+  value: unknown
+  saving?: boolean
+  onChange: (next: string) => void
+}) {
+  const [focused, setFocused] = useState(false)
+  const err = codexCatalogVersionError(value)
+  const showErr = !focused && Boolean(err)
+  return (
+    <div className='space-y-1.5 py-3'>
+      <SettingRow
+        label='Codex 目录客户端版本'
+        desc='auto 取官方 @openai/codex 版本并缓存；网络不可用且没有缓存时回退到 0.180.0。也可填写语义版本号（如 0.170.0），失焦或保存时若为空自动恢复 auto。'
+      >
+        <Input
+          className='w-32'
+          maxLength={20}
+          value={value == null ? 'auto' : String(value)}
+          placeholder='auto'
+          disabled={saving}
+          aria-label='Codex 目录客户端版本'
+          aria-invalid={showErr}
+          aria-describedby={showErr ? 'codex-catalog-version-error' : undefined}
+          onFocus={() => setFocused(true)}
+          onChange={(e) => onChange(e.target.value)}
+          onBlur={(e) => {
+            setFocused(false)
+            onChange(e.target.value.trim() || 'auto')
+          }}
+        />
+      </SettingRow>
+      {showErr ? (
+        <p
+          id='codex-catalog-version-error'
+          aria-live='polite'
+          className='text-xs text-destructive'
+        >
+          {err}
+        </p>
+      ) : null}
+    </div>
+  )
 }
 
 export function OpenaiPane({
@@ -329,7 +382,7 @@ export function OpenaiPane({
           aria-label='OpenAI 调度策略'
           className='grid gap-3 sm:grid-cols-2 xl:grid-cols-4'
         >
-          {OPENAI_STRATEGY_OPTIONS.map((item) => {
+          {OPENAI_STRATEGY_OPTIONS.map((item, index) => {
             const selected = item.id === strategyChoice
             return (
               <button
@@ -337,8 +390,18 @@ export function OpenaiPane({
                 type='button'
                 role='radio'
                 aria-checked={selected}
+                tabIndex={saving ? undefined : selected ? 0 : -1}
                 disabled={saving}
                 onClick={() => setOpenaiStrategy(item.id)}
+                onKeyDown={(event) =>
+                  handleRovingKeyDown(
+                    event,
+                    OPENAI_STRATEGY_OPTIONS,
+                    index,
+                    (next) => setOpenaiStrategy(next.id),
+                    { isDisabled: () => saving }
+                  )
+                }
                 className={cn(
                   'flex cursor-pointer flex-col gap-1.5 rounded-lg border p-3 text-left transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
                   selected
@@ -420,43 +483,13 @@ export function OpenaiPane({
               aria-label='运行环境 Analytics 上报'
             />
           </SettingRow>
-          <div className='space-y-1.5 py-3'>
-            <SettingRow
-              label='Codex 目录客户端版本'
-              desc='auto 取官方 @openai/codex 版本并缓存；网络不可用且没有缓存时回退到 0.180.0。也可填写语义版本号（如 0.170.0），失焦或保存时若为空自动恢复 auto。'
-            >
-              <Input
-                className='w-32'
-                maxLength={20}
-                value={
-                  codex.catalog_client_version == null
-                    ? 'auto'
-                    : String(codex.catalog_client_version)
-                }
-                placeholder='auto'
-                disabled={saving}
-                aria-label='Codex 目录客户端版本'
-                aria-invalid={
-                  !!codexCatalogVersionError(codex.catalog_client_version)
-                }
-                onChange={(e) =>
-                  update({
-                    catalog_client_version: e.target.value,
-                  })
-                }
-                onBlur={(e) =>
-                  update({
-                    catalog_client_version: e.target.value.trim() || 'auto',
-                  })
-                }
-              />
-            </SettingRow>
-            {codexCatalogVersionError(codex.catalog_client_version) ? (
-              <p role='alert' className='text-xs text-destructive'>
-                {codexCatalogVersionError(codex.catalog_client_version)}
-              </p>
-            ) : null}
-          </div>
+          <CodexCatalogVersionRow
+            value={codex.catalog_client_version}
+            saving={saving}
+            onChange={(catalog_client_version) =>
+              update({ catalog_client_version })
+            }
+          />
           <div className='space-y-2 py-3'>
             <div className='space-y-0.5'>
               <Label htmlFor='codex-user-agent'>上游 User-Agent</Label>
