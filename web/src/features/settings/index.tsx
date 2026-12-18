@@ -239,17 +239,28 @@ export function SettingsPage() {
     setDiscardKey((k) => k + 1)
   }
 
+  const saveShortcutRef = useRef({
+    canSave: false,
+    mutate: save.mutate,
+  })
+  useEffect(() => {
+    saveShortcutRef.current = {
+      canSave: dirty && !save.isPending && !saveBlockedReason,
+      mutate: save.mutate,
+    }
+  }, [dirty, save.isPending, saveBlockedReason, save.mutate])
+
   // Ctrl/Cmd+S = 保存。设置页里浏览器的「保存网页」永远不是本意，直接拦。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.key !== 's') return
       e.preventDefault()
-      if (!dirty || save.isPending || !!saveBlockedReason) return
-      save.mutate()
+      if (!saveShortcutRef.current.canSave) return
+      saveShortcutRef.current.mutate()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  })
+  }, [])
 
   return (
     <PageHeader
