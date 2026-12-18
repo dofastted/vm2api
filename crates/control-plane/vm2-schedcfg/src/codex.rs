@@ -36,6 +36,15 @@ pub struct CodexOut {
     pub auto_tier_part: Option<String>,
 }
 
+/// Match the kernel supervisor's startup/reconcile lifecycle. Hard-down slots
+/// have no registered account and must not be eligible, even before telemetry.
+fn codex_status_is_down(status: &str) -> bool {
+    matches!(
+        status,
+        "stopped" | "dead" | "error" | "disabled" | "deleted"
+    )
+}
+
 // `codex_summary_overlay` carries the account as `org_uuid` before the first runtime
 // write. The first probe must not change the identity of an already active node.
 fn codex_account_id(vm: &Value) -> Option<&str> {
@@ -1183,11 +1192,11 @@ pub fn build_codex_node(
         10.0,
     );
     let status_lower = if truthy(prop(v, "status")) {
-        to_js_string(prop(v, "status")).to_lowercase()
+        to_js_string(prop(v, "status")).trim().to_lowercase()
     } else {
         String::new()
     };
-    let enabled = status_lower != "deleted" && status_lower != "disabled";
+    let enabled = !codex_status_is_down(&status_lower);
     let allowlist = normalize_model_allowlist(vm);
     let active_hours = build_active_hours_window(vm, ctx.now);
 
@@ -1335,7 +1344,7 @@ pub fn codex_telemetry_update(
     let v = Some(vm);
     let node_key = format_node_key("codex_vm", &to_js_string(prop(v, "id")));
     let status = if truthy(prop(v, "status")) {
-        to_js_string(prop(v, "status")).to_lowercase()
+        to_js_string(prop(v, "status")).trim().to_lowercase()
     } else {
         String::new()
     };
@@ -1360,8 +1369,8 @@ pub fn codex_telemetry_update(
     } else if sched_off {
         schedulable = false;
         reason = Some("schedulable_false".into());
-    } else if matches!(status.as_str(), "dead" | "error" | "disabled") {
-        // `stopped` is leftover Claude docker lifecycle: not a Codex hard-down.
+    } else if codex_status_is_down(&status) {
+        // The shared-kernel reconciler excludes these accounts from registration.
         schedulable = false;
         reason = Some(format!("vm_status_{status}"));
     }
@@ -1619,5 +1628,51 @@ mod codex_credits_tests {
         )
         .expect("codex update");
         assert!(upd_none.get("daily_sessions_used").is_none());
+    }
+
+    #[test]
+    fn codex_lifecycle_snapshot_and_telemetry_agree() {
+        let input = crate::TopologyInput::default();
+        let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
+        let ctx = SlotCtx {
+            routing: &input.routing,
+            routing_js: &routing_js,
+            env: &input.slot_env,
+            project_root: &input.project_root,
+            process_arch: "x86_64",
+            manifest_fs: input.manifest_fs.as_ref(),
+            health: None,
+            now: 1_700_000_000_000.0,
+            reset_priority: true,
+            default_vm_conc: 4.0,
+            default_vm_rpm: None,
+            default_primary_sessions: None,
+            default_subagents: None,
+        };
+        // Match the shared-kernel startup/reconcile lifecycle: stopped accounts are not registered.
+        for (status, available) in [
+            ("stopped", false),
+            (" STOPPED ", false),
+            ("dead", false),
+            ("error", false),
+            ("disabled", false),
+            ("deleted", false),
+            ("running", true),
+        ] {
+            let vm = json!({"id": "cx-lifecycle", "platform": "openai",
+                "codex_kernel": true, "status": status, "schedulable": true});
+            let node = build_codex_node(&vm, None, 0, None, None, &ctx).unwrap();
+            let update = codex_telemetry_update(
+                &vm, None, None, ctx.now, true, false, 0.0, true, &ctx, None,
+            )
+            .unwrap();
+            assert_eq!(node.node["enabled"], json!(available), "snapshot: {status}");
+            assert_eq!(node.member["enabled"], json!(available), "member: {status}");
+            assert_eq!(
+                update["schedulable"],
+                json!(available),
+                "telemetry: {status}"
+            );
+        }
     }
 }

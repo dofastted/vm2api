@@ -1,30 +1,36 @@
 //! Pre-dispatch ingress routing, cutover/policy gates, session identity, count-tokens short-circuit,
-//! and Codex `file_id` ownership pinning.
+//! pre-dispatch selection gate evaluation, pre-loop policy preparation, and Codex `file_id` ownership pinning.
 //!
-//! Extracted verbatim from `execute_unified_inner` Step 1a–1e. All helpers here are strictly
-//! synchronous (zero `.await` points) and execute prior to acquiring any scheduler lease or permit.
+//! Extracted verbatim from `execute_unified_inner` Step 1a–1e and pre-loop policy setup. All helpers
+//! here execute prior to acquiring any scheduler lease or permit.
 
 use super::{
-    Arc, Bytes, CanonicalStreamError, CcIdentity, ClaudeAdmissionCheck, ClaudeAdmissionOutcome,
-    ClientCancelDropState, ClientClass, ClientOrigin, CompactString, FailoverRunner, GatewayError,
-    GeminiToolContinuationEntry, GeminiTransportOverride, GoogleAiPlanConfig, HealthProbeConfig,
-    InboundEndpointKind, InboundGateOutcome, Instant, ModelFamily, NodeKey, NodeType,
-    OfficialCcOriginTier, OfficialCcTier, ParsedInbound, PoolBindingMode, PoolId, ProviderScope,
-    RenderedClientResponse, ResolvedRequestLog, StatusCode, UnifiedExecutionOutcome,
+    AnthropicSanitizerConfig, Arc, Bytes, CanonicalStreamError, CcIdentity, ClaudeAdmissionCheck,
+    ClaudeAdmissionOutcome, ClientCancelDropState, ClientClass, ClientOrigin, CompactString,
+    Duration, FailoverConfig, FailoverRunner, GatewayError, GeminiToolContinuationEntry,
+    GeminiTransportOverride, GeminiWafConfig, GoogleAiPlanConfig, HealthProbeConfig,
+    InboundEndpointKind, InboundGateOutcome, Instant, ModelFamily, NativeRedactor, NodeKey,
+    NodeType, OfficialCcOriginTier, OfficialCcTier, ParsedInbound, PoolBindingMode, PoolId,
+    PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput, PreDispatchSelectionOutcome,
+    ProviderScope, RenderedClientResponse, ResolvedRequestLog, StatusCode, UnifiedExecutionOutcome,
     UnifiedRequestContext, UsageLogRow, Value, WireProtocol, blocked_client_for,
-    build_health_probe_target, classify_model_family_and_virtual_pool,
+    build_health_probe_target, build_redactor_from_routing, classify_model_family_and_virtual_pool,
     classify_model_family_for_request, claude_code_only_from_routing,
     decide_health_probe_intercept, derive_gemini_prefix_seed_from_json,
-    derive_gemini_stateless_session_id, detect_warmup_intercept,
+    derive_gemini_stateless_session_id, derive_scoped_gemini_conversation_id,
+    detect_warmup_intercept, effective_pre_commit_deadline_ms, estimate_anthropic_large_cold,
     estimate_calibrated_flat_input_tokens, evaluate_inbound_gates_from_parts,
     extract_device_id_from_body, extract_inbound_parent_session_id,
-    extract_trailing_tool_result_call_ids, format_warmup_sse, has_compact_header,
-    is_count_tokens_enabled, is_gemini_scope_model, is_google_ai_plan_model,
+    extract_trailing_tool_result_call_ids, flatten_headers_lowercase, format_warmup_sse,
+    has_compact_header, is_count_tokens_enabled, is_gemini_scope_model, is_google_ai_plan_model,
     is_panel_diagnostics_request, is_valid_previous_response_id, json,
-    render_anthropic_count_tokens, render_gemini_count_tokens, render_openai_chat_count_tokens,
-    render_responses_input_tokens, render_wire_error_response, resolve_codex_inbound_model_mapping,
-    resolve_gemini_transport_override, resolve_request_log, resolve_unified_scheduler_identity,
-    warmup_mock_message, write_error_as,
+    keep_pin_on_model_gate_enabled, keepalive_pre_commit_deadline_ms, quota_group_for_model,
+    quota_reads, render_anthropic_count_tokens, render_gemini_count_tokens,
+    render_openai_chat_count_tokens, render_responses_input_tokens, render_wire_error_response,
+    request_prep::AnthropicPromptRisk, resolve_codex_inbound_model_mapping,
+    resolve_gemini_model_group, resolve_gemini_transport_override, resolve_google_ai_plan_model,
+    resolve_pinned_node_key, resolve_request_log, resolve_unified_scheduler_identity,
+    session_affinity_first_enabled, warmup_mock_message, with_no_retry_header, write_error_as,
 };
 
 pub(super) struct PreDispatchIngressState {
@@ -1277,4 +1283,540 @@ impl FailoverRunner {
             None
         })
     }
+
+    pub(super) async fn evaluate_unified_pre_dispatch_gate(
+        &self,
+        input: PreDispatchGateInput<'_>,
+    ) -> Result<PreDispatchGateOutcome, GatewayError> {
+        let PreDispatchGateInput {
+            ctx,
+            parsed_inbound,
+            facts,
+            routing_snap,
+            inbound_proto,
+            model_family,
+            log_cfg,
+            panel_diagnostics,
+            origin_pool_id,
+            effective_pre_session_id,
+            effective_device_id,
+            gemini_ban_session_id,
+            inbound_body_json,
+            started_at,
+            ingress_started_at,
+            ingress_deadline,
+            pre_commit_keepalive,
+        } = input;
+
+        let flat_hdrs = flatten_headers_lowercase(&ctx.headers);
+        let pool_jev_profile = self
+            .engine()
+            .config_snapshot()
+            .get_pool(origin_pool_id.as_str())
+            .map(|p| p.jev_profile);
+        let is_auto_mode_classifier = gateway_proto::inbound::is_verified_auto_mode_classifier(
+            inbound_body_json,
+            facts.client_origin.is_verified_official_cc(),
+        );
+        let pre_input = PreDispatchInput {
+            request_id: ctx.request_id.clone(),
+            protocol: CompactString::from(inbound_proto.as_str()),
+            model: CompactString::from(facts.requested_model.as_str()),
+            api_key: &ctx.api_key,
+            resolved_pool_id: Some(origin_pool_id.clone()),
+            pool_jev_profile,
+            session_id: if model_family == ModelFamily::Gemini {
+                gemini_ban_session_id.cloned()
+            } else {
+                effective_pre_session_id.cloned()
+            },
+            device_id: effective_device_id.cloned(),
+            client_ip: ctx.client_ip.clone(),
+            headers: flat_hdrs,
+            messages_tail_text: facts.tail_text_8kb.clone(),
+            refusal_text: gateway_risk::refusal_user_text(inbound_body_json),
+            is_auto_mode_classifier,
+        };
+        let zero_inject = routing_snap
+            .raw
+            .pointer("/gemini/prompt_policy/preset")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.eq_ignore_ascii_case("zero"))
+            || routing_snap
+                .raw
+                .pointer("/crag_gemini/prompt_policy/preset")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.eq_ignore_ascii_case("zero"));
+        let openai_flat_ir = if self.pre_dispatch().has_vm2_engine()
+            && matches!(
+                inbound_proto,
+                WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
+            ) {
+            parsed_inbound.normalized(&ctx.headers).ok()
+        } else {
+            None
+        };
+        let pre_body_ctx = PreDispatchBodyContext {
+            inbound_json: Some(inbound_body_json),
+            raw_body: Some(ctx.raw_body.as_ref()),
+            method: ctx.method.as_str(),
+            path: ctx.path.as_str(),
+            official_client: facts.client_origin.is_verified_official_cc(),
+            zero_inject,
+            panel_diagnostics,
+            routing_raw: Some(&routing_snap.raw),
+            normalized_flat: openai_flat_ir.as_deref(),
+        };
+
+        let eff_cfg = self.config().resolve_with_routing(&routing_snap.raw);
+        let account_cap = eff_cfg.effective_account_cap();
+        let max_switches = if model_family == ModelFamily::Gemini {
+            eff_cfg.resolve_gemini_max_switches(&routing_snap.raw)
+        } else {
+            eff_cfg.max_account_switches
+        };
+        let eff_deadline_ms = if pre_commit_keepalive && facts.stream && !panel_diagnostics {
+            keepalive_pre_commit_deadline_ms(
+                &eff_cfg,
+                &routing_snap.raw,
+                model_family == ModelFamily::Gemini,
+                &ctx.raw_body,
+            )
+        } else {
+            effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, panel_diagnostics)
+        };
+        let local_deadline =
+            ingress_started_at.unwrap_or(started_at) + Duration::from_millis(eff_deadline_ms);
+        let deadline = match ingress_deadline {
+            Some(d) => d.min(local_deadline),
+            None => local_deadline,
+        };
+        let pre_dispatch_res = if Instant::now() >= deadline {
+            None
+        } else {
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                self.pre_dispatch()
+                    .evaluate_for_selection(&pre_input, &pre_body_ctx),
+            )
+            .await
+            .ok()
+        };
+        let Some(pre_dispatch_outcome) = pre_dispatch_res else {
+            let err = CanonicalStreamError {
+                code: CompactString::const_new("gateway_timeout"),
+                message: format!("upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+                status: 504,
+                retryable: true,
+                is_context_length_exceeded: false,
+            };
+            return Ok(PreDispatchGateOutcome::ShortCircuit(
+                UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+            ));
+        };
+
+        let PreDispatchSelectionOutcome {
+            decision,
+            account_review,
+            intercept: pre_dispatch_intercept,
+        } = pre_dispatch_outcome?;
+        let (jev_downgrade_pool_id, jev_state) = match decision {
+            PreDispatchDecision::Allow => (None, None),
+            PreDispatchDecision::Downgrade { pool_id, reason } => {
+                (Some(pool_id.as_pool_id().clone()), Some(reason.to_string()))
+            }
+            PreDispatchDecision::Block {
+                http_status,
+                code,
+                message,
+            } => {
+                let is_refusal_guard = code == "refusal_guard";
+                let err = CanonicalStreamError {
+                    code: code.clone(),
+                    message: message.clone(),
+                    status: http_status,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                let mut rendered = write_error_as(inbound_proto, &err);
+                if is_refusal_guard {
+                    rendered = with_no_retry_header(rendered);
+                }
+                self.record_pre_dispatch_block_log(
+                    ctx,
+                    facts,
+                    log_cfg,
+                    effective_pre_session_id.map(CompactString::as_str),
+                    effective_device_id.map(CompactString::as_str),
+                    gemini_ban_session_id.map(CompactString::as_str),
+                    started_at,
+                    inbound_body_json,
+                    &code,
+                    &message,
+                    &rendered,
+                    pre_dispatch_intercept.as_deref(),
+                    None,
+                );
+                return Ok(PreDispatchGateOutcome::ShortCircuit(
+                    UnifiedExecutionOutcome::Immediate(rendered),
+                ));
+            }
+        };
+
+        Ok(PreDispatchGateOutcome::Continue(Box::new(
+            PreDispatchGateReady {
+                is_auto_mode_classifier,
+                eff_cfg,
+                account_cap,
+                max_switches,
+                eff_deadline_ms,
+                local_deadline,
+                deadline,
+                jev_downgrade_pool_id,
+                jev_state,
+                account_review,
+                pre_dispatch_intercept,
+            },
+        )))
+    }
+
+    pub(super) fn prepare_unified_loop_policy<'a>(
+        &self,
+        input: UnifiedLoopPolicyInput<'a>,
+    ) -> Result<UnifiedLoopPolicy<'a>, UnifiedExecutionOutcome> {
+        let UnifiedLoopPolicyInput {
+            ctx,
+            parsed_inbound,
+            facts,
+            routing_snap,
+            inbound_proto,
+            model_family,
+            gemini_transport_override,
+            origin_pool_id,
+            effective_routing_model,
+            effective_pre_session_id,
+            effective_session_id_source,
+            inbound_body_json,
+            panel_diagnostics,
+            is_ephemeral_probe,
+            has_stable_scheduler_session,
+            has_direct_continuation_binding,
+            account_cap,
+            max_switches,
+            eff_cfg,
+        } = input;
+
+        let (redaction_enabled, native_redactor) = build_redactor_from_routing(&routing_snap.raw);
+        let anthropic_sanitizer_cfg =
+            AnthropicSanitizerConfig::from_routing_json(&routing_snap.raw);
+        let preserve_thinking_signatures = anthropic_sanitizer_cfg.preserve_thinking_signatures;
+        let gemini_waf_cfg = GeminiWafConfig::from_routing_json(&routing_snap.raw);
+        let official_cc_passthrough_enabled = routing_snap
+            .raw
+            .get("compatibility")
+            .and_then(|c| c.get("official_cc_passthrough"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let global_persona_preset = routing_snap
+            .raw
+            .get("compatibility")
+            .and_then(|c| {
+                c.get("persona_preset")
+                    .or_else(|| c.get("crag_persona_preset"))
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let materialize_images_cfg = routing_snap
+            .raw
+            .get("compatibility")
+            .and_then(|c| c.get("materialize_remote_images"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let session_id = effective_pre_session_id
+            .cloned()
+            .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
+
+        let active_file_pin =
+            self.resolve_codex_file_pin(ctx, inbound_body_json, inbound_proto, model_family)?;
+
+        let pinned_node_key = if panel_diagnostics {
+            resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
+        } else {
+            None
+        };
+        let effective_node_cap = if pinned_node_key.is_some() || active_file_pin.is_some() {
+            1
+        } else {
+            account_cap.min(max_switches.saturating_add(1))
+        };
+        let max_attempts = if pinned_node_key.is_some() || active_file_pin.is_some() {
+            1
+        } else {
+            eff_cfg.max_total_attempts.max(1)
+        };
+        let (eff_body, outer_body) =
+            gateway_proto::session_identity::unwrap_ws_response_envelope(inbound_body_json);
+        let has_previous_response_id = eff_body
+            .get("previous_response_id")
+            .or_else(|| outer_body.and_then(|o| o.get("previous_response_id")))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let codex_skip_session_gate = model_family == ModelFamily::Openai
+            && routing_snap
+                .raw
+                .get("codex")
+                .and_then(|c| c.get("skip_session_gate"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            && !has_previous_response_id;
+        let is_derived_session = matches!(
+            effective_session_id_source.map(CompactString::as_str),
+            Some("derived_first_turn" | "derived_multi_turn" | "derived_digest")
+        );
+        // Decouple derived stateless cache affinity from strict concurrency-1 FIFO serialization
+        // across Gemini, OpenAI-Codex, and Claude (unless `routing.<platform>.gate_derived_sessions`
+        // opts back in or the turn carries a stateful `previous_response_id`).
+        let gate_derived_sessions = match model_family {
+            ModelFamily::Gemini => {
+                routing_snap
+                    .raw
+                    .get("gemini")
+                    .and_then(|g| g.get("gate_derived_sessions"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            }
+            ModelFamily::Openai => {
+                routing_snap
+                    .raw
+                    .get("codex")
+                    .and_then(|c| c.get("gate_derived_sessions"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            }
+            ModelFamily::Claude => {
+                routing_snap
+                    .raw
+                    .get("claude")
+                    .and_then(|c| c.get("gate_derived_sessions"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            }
+            ModelFamily::Other => false,
+        };
+        let derived_skip_session_gate =
+            is_derived_session && !gate_derived_sessions && !has_previous_response_id;
+
+        let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
+        let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
+        let anthropic_prompt_risk = (model_family == ModelFamily::Claude).then(|| {
+            estimate_anthropic_large_cold(
+                ctx.raw_body.len(),
+                parsed_inbound.raw_json(),
+                &routing_snap.raw,
+            )
+        });
+        let quota_turn = anthropic_prompt_risk.and_then(|risk| {
+            if ctx.endpoint_kind != InboundEndpointKind::AnthropicMessages
+                || !has_stable_scheduler_session
+                || is_ephemeral_probe
+                || panel_diagnostics
+                || ctx.api_key.id.is_empty()
+                || session_id.is_empty()
+                || risk.threshold == 0
+                || risk.full < risk.threshold
+                || routing_snap.raw.pointer("/quota/guard_large_cold") == Some(&Value::Bool(false))
+            {
+                return None;
+            }
+            quota_reads::QuotaTurn::prepare(
+                &self.quota_reads,
+                &(
+                    &ctx.api_key.owner_id,
+                    &ctx.api_key.id,
+                    origin_pool_id,
+                    routing_snap.version,
+                    self.engine().config_snapshot().config_version(),
+                    &session_id,
+                    &facts.requested_model,
+                ),
+                inbound_body_json,
+                risk.threshold,
+                self.engine().now_ms(),
+            )
+        });
+        let gemini_quota_group = if model_family == ModelFamily::Gemini {
+            quota_group_for_model(facts.requested_model.as_str())
+        } else {
+            None
+        };
+        let gemini_model_group = if model_family == ModelFamily::Gemini {
+            resolve_gemini_model_group(
+                self.fleet_store().as_ref(),
+                facts.requested_model.as_str(),
+                None,
+            )
+        } else {
+            None
+        };
+        let gap_canonical_model =
+            resolve_google_ai_plan_model(facts.requested_model.as_str()).map(|(spec, _)| spec.id);
+        let sched_model = if model_family == ModelFamily::Openai {
+            effective_routing_model
+        } else if gemini_transport_override != Some(GeminiTransportOverride::CragGeminiOnly) {
+            gap_canonical_model.unwrap_or(facts.requested_model.as_str())
+        } else {
+            facts.requested_model.as_str()
+        };
+
+        let scheduler_request_id = if model_family == ModelFamily::Gemini {
+            CompactString::new(uuid::Uuid::new_v4().to_string())
+        } else {
+            ctx.request_id.clone()
+        };
+        let turn_session = (model_family == ModelFamily::Gemini
+            && has_stable_scheduler_session
+            && !is_ephemeral_probe
+            && (!derived_skip_session_gate || has_direct_continuation_binding))
+            .then(|| {
+                let owner = ctx
+                    .api_key
+                    .owner_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty() && *id != gateway_store::PLATFORM_OWNER_SENTINEL)
+                    .map(|id| format!("user:{id}"));
+                derive_scoped_gemini_conversation_id(
+                    owner.as_deref(),
+                    Some(origin_pool_id.as_str()),
+                    Some(if ctx.api_key.id.is_empty() {
+                        "anon"
+                    } else {
+                        ctx.api_key.id.as_str()
+                    }),
+                    "",
+                    session_id.as_str(),
+                )
+            });
+
+        Ok(UnifiedLoopPolicy {
+            redaction_enabled,
+            native_redactor,
+            anthropic_sanitizer_cfg,
+            preserve_thinking_signatures,
+            gemini_waf_cfg,
+            official_cc_passthrough_enabled,
+            global_persona_preset,
+            materialize_images_cfg,
+            session_id,
+            active_file_pin,
+            pinned_node_key,
+            effective_node_cap,
+            max_attempts,
+            has_previous_response_id,
+            codex_skip_session_gate,
+            derived_skip_session_gate,
+            keep_pin_on_model_gate,
+            session_affinity_first,
+            anthropic_prompt_risk,
+            quota_turn,
+            gemini_quota_group,
+            gemini_model_group,
+            gap_canonical_model,
+            sched_model,
+            scheduler_request_id,
+            turn_session,
+        })
+    }
+}
+
+pub(super) struct PreDispatchGateInput<'a> {
+    pub(super) ctx: &'a UnifiedRequestContext,
+    pub(super) parsed_inbound: &'a ParsedInbound,
+    pub(super) facts: &'a gateway_ir::RoutingFacts,
+    pub(super) routing_snap: &'a gateway_store::RoutingSnapshot,
+    pub(super) inbound_proto: WireProtocol,
+    pub(super) model_family: ModelFamily,
+    pub(super) log_cfg: ResolvedRequestLog,
+    pub(super) panel_diagnostics: bool,
+    pub(super) origin_pool_id: &'a PoolId,
+    pub(super) effective_pre_session_id: Option<&'a CompactString>,
+    pub(super) effective_device_id: Option<&'a CompactString>,
+    pub(super) gemini_ban_session_id: Option<&'a CompactString>,
+    pub(super) inbound_body_json: &'a Value,
+    pub(super) started_at: Instant,
+    pub(super) ingress_started_at: Option<Instant>,
+    pub(super) ingress_deadline: Option<Instant>,
+    pub(super) pre_commit_keepalive: bool,
+}
+
+pub(super) struct PreDispatchGateReady {
+    pub(super) is_auto_mode_classifier: bool,
+    pub(super) eff_cfg: FailoverConfig,
+    pub(super) account_cap: usize,
+    pub(super) max_switches: usize,
+    pub(super) eff_deadline_ms: u64,
+    pub(super) local_deadline: Instant,
+    pub(super) deadline: Instant,
+    pub(super) jev_downgrade_pool_id: Option<PoolId>,
+    pub(super) jev_state: Option<String>,
+    pub(super) account_review: Option<gateway_risk::AccountReview>,
+    pub(super) pre_dispatch_intercept: Option<String>,
+}
+
+pub(super) enum PreDispatchGateOutcome {
+    ShortCircuit(UnifiedExecutionOutcome),
+    Continue(Box<PreDispatchGateReady>),
+}
+
+pub(super) struct UnifiedLoopPolicyInput<'a> {
+    pub(super) ctx: &'a UnifiedRequestContext,
+    pub(super) parsed_inbound: &'a ParsedInbound,
+    pub(super) facts: &'a gateway_ir::RoutingFacts,
+    pub(super) routing_snap: &'a gateway_store::RoutingSnapshot,
+    pub(super) inbound_proto: WireProtocol,
+    pub(super) model_family: ModelFamily,
+    pub(super) gemini_transport_override: Option<GeminiTransportOverride>,
+    pub(super) origin_pool_id: &'a PoolId,
+    pub(super) effective_routing_model: &'a str,
+    pub(super) effective_pre_session_id: Option<&'a CompactString>,
+    pub(super) effective_session_id_source: Option<&'a CompactString>,
+    pub(super) inbound_body_json: &'a Value,
+    pub(super) panel_diagnostics: bool,
+    pub(super) is_ephemeral_probe: bool,
+    pub(super) has_stable_scheduler_session: bool,
+    pub(super) has_direct_continuation_binding: bool,
+    pub(super) account_cap: usize,
+    pub(super) max_switches: usize,
+    pub(super) eff_cfg: &'a FailoverConfig,
+}
+
+pub(super) struct UnifiedLoopPolicy<'a> {
+    pub(super) redaction_enabled: bool,
+    pub(super) native_redactor: NativeRedactor,
+    pub(super) anthropic_sanitizer_cfg: AnthropicSanitizerConfig,
+    pub(super) preserve_thinking_signatures: bool,
+    pub(super) gemini_waf_cfg: GeminiWafConfig,
+    pub(super) official_cc_passthrough_enabled: bool,
+    pub(super) global_persona_preset: Option<String>,
+    pub(super) materialize_images_cfg: bool,
+    pub(super) session_id: CompactString,
+    pub(super) active_file_pin: Option<NodeKey>,
+    pub(super) pinned_node_key: Option<NodeKey>,
+    pub(super) effective_node_cap: usize,
+    pub(super) max_attempts: usize,
+    pub(super) has_previous_response_id: bool,
+    pub(super) codex_skip_session_gate: bool,
+    pub(super) derived_skip_session_gate: bool,
+    pub(super) keep_pin_on_model_gate: bool,
+    pub(super) session_affinity_first: bool,
+    pub(super) anthropic_prompt_risk: Option<AnthropicPromptRisk>,
+    pub(super) quota_turn: Option<quota_reads::QuotaTurn>,
+    pub(super) gemini_quota_group: Option<CompactString>,
+    pub(super) gemini_model_group: Option<CompactString>,
+    pub(super) gap_canonical_model: Option<&'static str>,
+    pub(super) sched_model: &'a str,
+    pub(super) scheduler_request_id: CompactString,
+    pub(super) turn_session: Option<String>,
 }

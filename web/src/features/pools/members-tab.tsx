@@ -64,6 +64,7 @@ import {
   NODE_TYPE_LABELS,
   nodeKeyOf,
   normalizePromptMaskOverride,
+  shouldResetPoolDraft,
 } from './pool-rules'
 import { SCHEDULER_POOLS_KEY, schedulerPoolDetailKey } from './queries'
 
@@ -96,17 +97,7 @@ export function toPercentUsed(value: number | null | undefined): number | null {
   return Math.round(n <= 1 ? n * 100 : n)
 }
 
-export function shouldResetPoolMembersDraft({
-  dirty,
-  syncedPoolId,
-  nextPoolId,
-}: {
-  dirty: boolean
-  syncedPoolId: string
-  nextPoolId: string
-}): boolean {
-  return !(dirty && syncedPoolId === nextPoolId)
-}
+export const shouldResetPoolMembersDraft = shouldResetPoolDraft
 
 export function isPoolMemberUnavailable(
   member: Pick<SchedulerPoolMember, 'enabled' | 'availability_state'>,
@@ -251,9 +242,11 @@ function toMemberInputs(
 export function PoolMembersTab({
   pool,
   allPools,
+  onDirtyChange,
 }: {
   pool: SchedulerPool
   allPools: SchedulerPool[]
+  onDirtyChange?: (dirty: boolean) => void
 }) {
   const qc = useQueryClient()
   const vmsQ = useQuery(vmsListQueryOptions())
@@ -294,6 +287,14 @@ export function PoolMembersTab({
     setDraft(pool.members || [])
     setDirty(false)
   }, [pool.id, pool.members, dirty])
+
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty, onDirtyChange])
+
+  useEffect(() => {
+    return () => onDirtyChange?.(false)
+  }, [onDirtyChange])
 
   const saveMut = useMutation({
     mutationFn: (members: SchedulerPoolMemberInput[]) =>

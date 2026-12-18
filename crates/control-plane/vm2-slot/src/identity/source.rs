@@ -126,12 +126,24 @@ impl SlotIdentity {
 
     /// `assignComputerFingerprint(projectRoot, vm, { taken })`.
     pub fn assign(&self, vm: &JsValue, taken: &TakenKeys) -> Result<JsObject, ComputerError> {
+        self.assign_with(vm, taken, false)
+    }
+
+    /// [`Self::assign`] for a new slot (`fresh`): a directory left under its id by an older
+    /// failed create is rebuilt, never reused.
+    pub fn assign_with(
+        &self,
+        vm: &JsValue,
+        taken: &TakenKeys,
+        fresh: bool,
+    ) -> Result<JsObject, ComputerError> {
         assign_computer_fingerprint(
             &self.project_root,
             vm,
             taken,
             &self.now_iso(),
             None,
+            fresh,
             &self.computer_env(),
         )
         .map(|(pack, _, _)| pack)
@@ -221,7 +233,48 @@ impl IdentitySource for SlotIdentity {
         let live = self.live_records();
         let taken = taken_fingerprint_keys(live.iter(), except);
         self.assign(&JsValue::Object(prev.clone()), &taken)
-            .map_err(|e| step_error(e, "computer_create_failed", 500))
+            .map_err(|e| {
+                // A refusal of the slot's source (pinned copy, kin-computer flags) is a conflict
+                // with the slot's state, not a server fault.
+                let status = match e.code.as_deref() {
+                    Some("computer_spec_snapshot_missing")
+                    | Some("kin_computer_custom_corpus_unsupported") => 409,
+                    _ => 500,
+                };
+                step_error(e, "computer_create_failed", status)
+            })
+    }
+
+    fn preflight_rebuild(&self, prev: &JsObject) -> Result<(), StepError> {
+        let vm = JsValue::Object(prev.clone());
+        let input = super::custom_spec::slot_computer_input(&self.project_root, &self.env, &vm)
+            .map_err(|e| StepError::new(e.status, e.code, &e.message))?;
+        let Some(input) = input else {
+            return Ok(());
+        };
+        if !self.tool.exists() {
+            return Err(StepError::new(
+                409,
+                "computer_service_missing",
+                super::computer::SERVICE_MISSING_MESSAGE,
+            ));
+        }
+        let flags = self.tool.create_flags();
+        let missing: Vec<&str> = input
+            .required_flags()
+            .into_iter()
+            .filter(|f| !flags.as_ref().is_some_and(|set| set.contains(*f)))
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(StepError::new(
+                409,
+                "kin_computer_custom_corpus_unsupported",
+                &super::computer::CUSTOM_CORPUS_UNSUPPORTED_MESSAGE
+                    .replace("{flags}", &missing.join(" ")),
+            ))
+        }
     }
 
     fn regenerate_machine(&self, machine: Option<&JsObject>) -> JsObject {
@@ -347,8 +400,33 @@ impl CreateEnv for IdentityCreateEnv {
         let live: Vec<JsValue> = live.iter().map(|o| JsValue::Object(o.clone())).collect();
         let taken = taken_fingerprint_keys(live.iter(), None);
         self.identity
-            .assign(&JsValue::Object(probe.clone()), &taken)
+            .assign_with(&JsValue::Object(probe.clone()), &taken, true)
             .map_err(|e| (e.code.unwrap_or_default(), e.message))
+    }
+
+    fn slot_dir_exists(&self, id: &str) -> bool {
+        crate::vm_file::is_valid_vm_id(id)
+            && std::path::Path::new(&self.identity.project_root)
+                .join("vms")
+                .join(id)
+                .exists()
+    }
+
+    fn discard_computer(&self, id: &str, slot_dir_existed: bool) {
+        if !crate::vm_file::is_valid_vm_id(id) {
+            return;
+        }
+        let slot = std::path::Path::new(&self.identity.project_root)
+            .join("vms")
+            .join(id);
+        if slot_dir_existed {
+            let _ = std::fs::remove_dir_all(super::computer::fingerprint_dir(
+                &self.identity.project_root,
+                id,
+            ));
+        } else {
+            let _ = std::fs::remove_dir_all(slot);
+        }
     }
 
     fn ensure_slot(
@@ -418,6 +496,7 @@ impl PackageIdentity for IdentityPackage {
         locale: &JsValue,
         runtime: &str,
         computer_os: Option<&str>,
+        source: Option<&JsObject>,
     ) -> Result<JsObject, PkgError> {
         let mut probe = JsObject::new();
         probe.set("id", id);
@@ -429,15 +508,33 @@ impl PackageIdentity for IdentityPackage {
             probe.set("computer_os", os);
             probe.set("target_computer_os", os);
         }
+        // A package's custom spec / database copy, already pinned for this slot.
+        if let Some(src) = source {
+            probe.assign(src);
+        }
         let live = self.identity.live_records();
         let taken = taken_fingerprint_keys(live.iter(), None);
+        // A new slot of the import: an orphan directory under its id is rebuilt, never reused.
         self.identity
-            .assign(&JsValue::Object(probe), &taken)
+            .assign_with(&JsValue::Object(probe), &taken, true)
             .map_err(|e| PkgError {
-                status: 500,
+                status: match e.code.as_deref() {
+                    Some("computer_spec_snapshot_missing")
+                    | Some("kin_computer_custom_corpus_unsupported") => 409,
+                    _ => 500,
+                },
                 code: e.code.unwrap_or_else(|| "computer_create_failed".into()),
                 message: e.message,
             })
+    }
+
+    fn computer_specs(&self) -> Option<super::custom_spec::ComputerSpecStore> {
+        Some(super::custom_spec::ComputerSpecStore::new(
+            super::custom_spec::computer_specs_root(
+                &self.identity.project_root,
+                &self.identity.env,
+            ),
+        ))
     }
 
     fn machine_spec(&self, runtime: &str) -> JsObject {

@@ -1760,6 +1760,7 @@ impl vm2_slot::package_import::PackageIdentity for PackageRest {
         _locale: &JsValue,
         _runtime: &str,
         _computer_os: Option<&str>,
+        _source: Option<&JsObject>,
     ) -> Result<JsObject, vm2_slot::package_import::PkgError> {
         Err(vm2_slot::package_import::PkgError {
             status: 500,
@@ -2146,6 +2147,7 @@ impl P6Runtime {
             ),
             codex_supervisor: i.codex_cred.codex_supervisor.clone(),
             routing: i.codex_cred.routing.clone(),
+            store: i.store.clone(),
         };
         Arc::new(Self {
             proxies_view: PoolProxies(i.slots.proxies.clone()),
@@ -2901,6 +2903,7 @@ struct GatewayPackageCredentials {
     claude: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials,
     codex_supervisor: Arc<crate::codex_supervisor::CodexKernelSupervisor>,
     routing: Arc<vm2_panel::routing::RoutingRuntime>,
+    store: vm2_store::Store,
 }
 
 impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials {
@@ -2945,10 +2948,8 @@ impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials 
             .import_package_credential(&vm_val, &routing, &account);
         // The commit is synchronous on the slot queue; the kernel call needs the gateway's
         // multi-thread runtime (it may start the shared daemon, which must outlive this call).
-        let out = match tokio::runtime::Handle::try_current() {
-            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| h.block_on(fut))
-            }
+        let h = match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => h,
             _ => {
                 return Err(pkg_err(
                     503,
@@ -2957,10 +2958,39 @@ impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials 
                 ));
             }
         };
-        out.map_err(|e| {
+        let out = tokio::task::block_in_place(|| h.block_on(fut));
+        let written = out.map_err(|e| {
             tracing::error!(vm_id = %vm_id, error = %e, "codex package credential import through the shared kernel failed");
             pkg_err(e.status, &e.code, e.message)
-        })
+        })?;
+        let store = self.store.clone();
+        let vid = vm_id.to_owned();
+        let delete_res = tokio::task::block_in_place(|| {
+            h.block_on(async move { store.codex_slot_runtime().delete(&vid).await })
+        });
+        handle_codex_runtime_delete_after_import(vm_id, delete_res, self.store.cache().as_ref());
+        Ok(written)
+    }
+}
+
+fn handle_codex_runtime_delete_after_import<E: std::fmt::Display>(
+    vm_id: &str,
+    result: Result<vm2_core::Committed<bool>, E>,
+    cache: &dyn vm2_core::InvalidationSink,
+) -> bool {
+    match result {
+        Ok(committed) => {
+            let _ = committed.publish(cache);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                vm_id = %vm_id,
+                error = %e,
+                "[p6r] codex_slot_runtime.delete failed after package credential import"
+            );
+            false
+        }
     }
 }
 
@@ -4221,6 +4251,18 @@ impl SlotCredRuntime for P6Runtime {
                         "[p6r] codex_supervisor.stop_codex_kernel_and_wait failed during credential wipe"
                     );
                 }
+                match self.store.codex_slot_runtime().delete(&id).await {
+                    Ok(c) => {
+                        let _ = c.publish(self.store.cache().as_ref());
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            vm = %id,
+                            error = %e,
+                            "[p6r] codex_slot_runtime.delete failed during credential wipe"
+                        );
+                    }
+                }
             }
             return;
         }
@@ -4973,6 +5015,93 @@ mod usage_window_tests {
             json!({"5h":{"at_ms":now+510,"generation":1}});
         merge_passive_windows(&mut row, [Some(sample), None], (now + 550) as f64);
         assert_eq!(row["unified"]["headers"]["5h"]["utilization"], 0);
+    }
+
+    #[test]
+    fn codex_runtime_delete_after_import_warns_on_db_error_and_publishes_on_ok() {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingSink {
+            invalidations: Mutex<Vec<vm2_core::Invalidation>>,
+        }
+        impl vm2_core::InvalidationSink for RecordingSink {
+            fn publish(&self, inv: &vm2_core::Invalidation) {
+                self.invalidations.lock().unwrap().push(inv.clone());
+            }
+        }
+
+        let logs = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish();
+        let sink = RecordingSink::default();
+
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!handle_codex_runtime_delete_after_import(
+                "vm-pkg-err",
+                Err("pg connection refused"),
+                &sink,
+            ));
+            assert!(
+                sink.invalidations.lock().unwrap().is_empty(),
+                "DB delete error must not publish cache invalidation"
+            );
+
+            let ok_committed = vm2_core::Committed::new(
+                true,
+                vm2_core::Invalidation::prefixes(["codex_slot_runtime"]),
+            );
+            assert!(handle_codex_runtime_delete_after_import::<&str>(
+                "vm-pkg-ok",
+                Ok(ok_committed),
+                &sink,
+            ));
+            assert_eq!(
+                sink.invalidations.lock().unwrap().len(),
+                1,
+                "successful delete must publish cache invalidation"
+            );
+        });
+
+        let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            captured.contains("WARN"),
+            "expected WARN log on DB delete error, got: {captured}"
+        );
+        assert!(
+            captured.contains("vm-pkg-err"),
+            "expected vm_id in WARN log, got: {captured}"
+        );
+        assert!(
+            captured.contains("pg connection refused"),
+            "expected error detail in WARN log, got: {captured}"
+        );
+        assert!(
+            !captured.contains("vm-pkg-ok"),
+            "successful delete must not emit warning, got: {captured}"
+        );
     }
 }
 

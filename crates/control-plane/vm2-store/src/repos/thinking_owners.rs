@@ -146,6 +146,12 @@ impl ThinkingOwnersRepo {
                 match found.get(k) {
                     Some(a) => {
                         neg.remove(k);
+                        if owners.len() >= 32_768 {
+                            owners.retain(|_, (_, exp)| *exp > now);
+                            if owners.len() >= 32_768 {
+                                owners.clear();
+                            }
+                        }
                         owners.insert(k.clone(), (a.clone(), now + OWNER_CACHE_TTL_MS));
                     }
                     None => {

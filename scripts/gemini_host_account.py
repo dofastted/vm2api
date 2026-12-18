@@ -858,6 +858,26 @@ def refresh_oauth_token(
     return out
 
 
+# Import fields that tell us the account type; with none of them, the refresh token is bare.
+_ACCOUNT_TYPE_HINTS = (
+    "auth_method",
+    "unified",
+    "is_gcp_tos",
+    "wif_provider",
+    "oauth_client_key",
+    "oauth_client_id",
+)
+
+
+def _is_bare_cloud_refresh(oauth_token, token_doc):
+    """True for a hint-free refresh token that only the cloud OAuth client accepted."""
+    for key in _ACCOUNT_TYPE_HINTS:
+        value = oauth_token.get(key)
+        if isinstance(value, bool) or (isinstance(value, str) and value.strip()):
+            return False
+    return token_doc.get("oauth_client_key") == "cloud" and not token_doc.get("wif_provider")
+
+
 def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None, platform=None):
     if not isinstance(oauth_token, dict):
         return {"account": checked("error")}
@@ -899,6 +919,13 @@ def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None, pl
             token_doc["auth_method"] = declared_method
         elif unified_hint:
             token_doc["auth_method"] = "consumer"
+        elif _is_bare_cloud_refresh(oauth_token, token_doc):
+            # A bare refresh token that only the cloud client accepts is what AGY >= 1.5.2x
+            # unified sign-in mints: AGY itself stores it as `consumer` + `unified` and
+            # rejects `gcp` without a GCP project as "not logged in" (#4392). Explicit
+            # hints (auth_method / unified / is_gcp_tos / WIF / client) always win.
+            token_doc["auth_method"] = "consumer"
+            unified_hint = True
         if unified_hint:
             token_doc["unified"] = True
         if oauth_client_id_hint and not token_doc.get("oauth_client_id"):
