@@ -4,6 +4,8 @@
 //! - Per-account dual-transport switching (`google_ai_plan` vs `craggemini`) & same-account `auto_fallback`
 //! - Native Rust panel management APIs (`/api/panel/gemini/google-ai-plan/*`) + admin auth + secret masking
 
+mod google_ai_plan;
+
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, StatusCode, header};
@@ -11,29 +13,36 @@ use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_bin::{
     DataplaneMode, DataplanePlatforms, GatewayDataPlane, GatewayHttpState, GatewayRole,
-    GatewayRuntimeMeta, HandoverCoordinator, build_gateway_router, encode_base64url_nopad,
+    GatewayRuntimeMeta, HandoverCoordinator, build_gateway_router,
 };
 use gateway_platform::google_interactions::{
-    GOOGLE_AI_PLAN_OAUTH_SCOPES, GOOGLE_AI_PLAN_SECRET_MASK, GoogleAiPlanTransportMode,
+    GOOGLE_AI_PLAN_SECRET_MASK, GoogleAiPlanTransportMode,
 };
-use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
+use gateway_risk::NoopPreDispatchGate;
 use gateway_store::{
-    ApiEndpointRecord, ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, DrainStats,
-    FleetSnapshotStore, InflightMeta, LogSink, MASTER_API_KEY_ID, RequestAttemptRow,
-    RequestDebugRow, RoutingSnapshot, RuntimeViewConfig, RuntimeViewStore, StoreError, UsageLogRow,
-    VmRuntimeRecord,
+    ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, FleetSnapshotStore,
+    RuntimeViewConfig, RuntimeViewStore, StoreError, VmRuntimeRecord,
 };
 use gateway_upstream::{
     AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CragGeminiClient, CragUdsClient,
     FailoverRunner, GoogleAiPlanClient, GoogleAiPlanStore, PriceCatalog,
-    StoredGoogleAiPlanCredential, current_time_ms, current_unix_secs, generate_dpop_key,
+    StoredGoogleAiPlanCredential, current_time_ms, generate_dpop_key,
+};
+use google_ai_plan::fixtures::{
+    AllowAllLicense, FileBackedTestFleet, MutableTestFleet, TestAuthStore, TestLogSink,
+    bootstrap_gemini_engine, json_body, temp_test_dir,
+};
+#[cfg(unix)]
+use google_ai_plan::mock_upstreams::spawn_mock_craggemini_uds;
+use google_ai_plan::mock_upstreams::{
+    MockInteractionsMode, spawn_controllable_google_server, spawn_mock_google_server,
+    spawn_recording_http_proxy,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use parking_lot::RwLock;
 use scheduler_core::{EngineOptions, SchedulerEngine};
 use scheduler_proto::{
     BackendNodeConfig, BootstrapRequest, ConfigSnapshot, ConfigSyncRequest, MemberRole,
@@ -42,411 +51,12 @@ use scheduler_proto::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::net::{TcpListener, UnixListener};
-use tower::ServiceExt;
-
-struct AllowAllLicense;
-impl CragLicenseVerifier for AllowAllLicense {
-    fn check_slot(&self, _: &Path, _: &VmRuntimeRecord, _: i64) -> CragLicenseVerdict {
-        CragLicenseVerdict::Allowed
-    }
-}
-
-struct FileBackedTestFleet {
-    routing_path: PathBuf,
-    routing_cache: RwLock<Value>,
-}
-
-impl FileBackedTestFleet {
-    fn new(routing_path: PathBuf, initial: Value) -> Arc<Self> {
-        if let Some(p) = routing_path.parent() {
-            let _ = std::fs::create_dir_all(p);
-        }
-        std::fs::write(&routing_path, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
-        Arc::new(Self {
-            routing_path,
-            routing_cache: RwLock::new(initial),
-        })
-    }
-}
-
-impl FleetSnapshotStore for FileBackedTestFleet {
-    fn routing(&self) -> Arc<RoutingSnapshot> {
-        Arc::new(RoutingSnapshot {
-            raw: self.routing_cache.read().clone(),
-            ..RoutingSnapshot::default()
-        })
-    }
-    fn routing_file_path(&self) -> Option<PathBuf> {
-        Some(self.routing_path.clone())
-    }
-    fn reload_routing_now(&self) {
-        if let Ok(raw) = std::fs::read_to_string(&self.routing_path) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                *self.routing_cache.write() = v;
-            }
-        }
-    }
-    fn get_vm(&self, _: &str) -> Option<Arc<VmRuntimeRecord>> {
-        None
-    }
-    fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
-        vec![]
-    }
-    fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
-        None
-    }
-    fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
-        vec![]
-    }
-    fn read_token_cached(&self, _: &Path) -> Result<Arc<str>, StoreError> {
-        Err(StoreError::NotFound("no token".into()))
-    }
-}
-
-struct TestAuthStore {
-    keys: HashMap<String, ApiKeyAuthRecord>,
-    billing: Mutex<Vec<BillingDelta>>,
-}
-
-impl TestAuthStore {
-    fn new() -> Arc<Self> {
-        let mut keys = HashMap::new();
-        keys.insert(
-            "sk-master-admin".to_owned(),
-            ApiKeyAuthRecord {
-                id: CompactString::const_new(MASTER_API_KEY_ID),
-                role: CompactString::const_new("master"),
-                status: CompactString::const_new("active"),
-                ..Default::default()
-            },
-        );
-        keys.insert(
-            "sk-user-all".to_owned(),
-            ApiKeyAuthRecord {
-                id: CompactString::const_new("ak_user_all"),
-                role: CompactString::const_new("user"),
-                status: CompactString::const_new("active"),
-                ..Default::default()
-            },
-        );
-        keys.insert(
-            "sk-user-hydrogen-only".to_owned(),
-            ApiKeyAuthRecord {
-                id: CompactString::const_new("ak_hydro"),
-                role: CompactString::const_new("user"),
-                status: CompactString::const_new("active"),
-                allowed_models: vec![CompactString::const_new("gemini-4-hydrogen")],
-                ..Default::default()
-            },
-        );
-        Arc::new(Self {
-            keys,
-            billing: Mutex::new(Vec::new()),
-        })
-    }
-}
-
-#[async_trait]
-impl AuthStore for TestAuthStore {
-    async fn authenticate_api_key(
-        &self,
-        raw_key: &str,
-    ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
-        Ok(self.keys.get(raw_key).cloned())
-    }
-    async fn acquire_concurrency(
-        &self,
-        key_id: &str,
-        _max: u32,
-    ) -> Result<ConcurrencyPermit, StoreError> {
-        Ok(ConcurrencyPermit::new(key_id, "slot-1", None))
-    }
-    async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
-        self.billing.lock().unwrap().push(delta);
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct TestLogSink {
-    usage: Mutex<Vec<UsageLogRow>>,
-}
-
-#[async_trait]
-impl LogSink for TestLogSink {
-    fn enqueue_usage(&self, row: UsageLogRow) {
-        self.usage.lock().unwrap().push(row);
-    }
-    fn enqueue_attempt(&self, _: RequestAttemptRow) {}
-    fn enqueue_debug(&self, _: RequestDebugRow) {}
-    fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
-    fn clear_inflight(&self, _: &str) {}
-    async fn drain(&self, _: std::time::Duration) -> Result<DrainStats, StoreError> {
-        Ok(DrainStats::default())
-    }
-}
-
-fn temp_test_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "vm2api-gap-e2e-{tag}-{}-{}",
-        std::process::id(),
-        current_time_ms()
-    ));
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
-
-fn bootstrap_gemini_engine(env_ids: &[&str]) -> Arc<SchedulerEngine> {
-    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
-    let mut nodes = Vec::new();
-    let mut members = Vec::new();
-    for (i, id) in env_ids.iter().enumerate() {
-        let nk = CompactString::from(format!("gemini_env:{id}"));
-        nodes.push(BackendNodeConfig {
-            node_key: nk.clone(),
-            node_type: NodeType::GeminiEnv,
-            node_id: CompactString::from(*id),
-            provider: Provider::Google,
-            protocol: Some(CompactString::const_new("gemini")),
-            owner_id: None,
-            plan_tier: None,
-            weight_tier_mode: WeightTierMode::Manual,
-            weight_tier: 10u16.saturating_sub(i as u16).max(1),
-            auto_weight_tier: None,
-            sub_weight: 10,
-            supported_models: vec![],
-            capacity: NodeCapacityConfig {
-                max_concurrency: 4,
-                ..Default::default()
-            },
-            enabled: true,
-            temp_unschedulable_until_ms: None,
-            temp_unschedulable_reason: None,
-            quota_override: None,
-            model_allowlist: vec![],
-            active_hours_window: None,
-            account_session_key: None,
-            has_spendable_credits: None,
-            codex_credits_expires_at_ms: None,
-            codex_credits_balance: None,
-        });
-        members.push(PoolMemberConfig {
-            node_key: nk,
-            node_type: NodeType::GeminiEnv,
-            node_id: CompactString::from(*id),
-            enabled: true,
-            member_role: MemberRole::Active,
-            weight_tier_override: Some(10u16.saturating_sub(i as u16).max(1)),
-            sub_weight_override: None,
-            prompt_mask_override: None,
-            member_order: (i as i32) + 1,
-        });
-    }
-    engine.bootstrap(BootstrapRequest {
-        controller_epoch: CompactString::const_new("ep-gap"),
-        role: Role::Leader,
-        config_version: Some(1),
-        config_snapshot: ConfigSnapshot {
-            config_version: 1,
-            nodes,
-            pools: vec![
-                PoolConfig {
-                    id: CompactString::const_new("__virtual_gemini__"),
-                    members: members.clone(),
-                    ..Default::default()
-                },
-                PoolConfig {
-                    id: CompactString::const_new("__virtual_all__"),
-                    members,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    engine
-}
-
-async fn spawn_mock_google_server(
-    fail_interactions: Arc<AtomicBool>,
-    expected_nonce: Arc<Mutex<String>>,
-) -> (
-    String,
-    Arc<Mutex<Vec<(String, String, Option<String>, bool, Value)>>>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let captured = Arc::new(Mutex::new(Vec::<(
-        String,
-        String,
-        Option<String>,
-        bool,
-        Value,
-    )>::new()));
-    let cap_srv = Arc::clone(&captured);
-
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let cap = Arc::clone(&cap_srv);
-            let fail_flag = Arc::clone(&fail_interactions);
-            let nonce_ref = Arc::clone(&expected_nonce);
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let cap = Arc::clone(&cap);
-                    let fail_flag = Arc::clone(&fail_flag);
-                    let nonce_ref = Arc::clone(&nonce_ref);
-                    async move {
-                        let path = req.uri().path().to_owned();
-                        let auth = req
-                            .headers()
-                            .get("authorization")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_owned();
-                        let ua = req
-                            .headers()
-                            .get("user-agent")
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned);
-                        let has_dpop = req.headers().get("dpop").is_some();
-                        let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
-                        let body_json =
-                            serde_json::from_slice::<Value>(&body_bytes).unwrap_or(Value::Null);
-                        cap.lock().unwrap().push((
-                            path.clone(),
-                            auth,
-                            ua,
-                            has_dpop,
-                            body_json.clone(),
-                        ));
-
-                        if path == "/token" {
-                            let nonce = nonce_ref.lock().unwrap().clone();
-                            let claims = json!({
-                                "iss": "https://accounts.google.com",
-                                "aud": "e2e-cid",
-                                "nonce": nonce,
-                                "exp": current_unix_secs() + 3600,
-                                "email": "e2e@ultra.dev",
-                                "sub": "sub-e2e"
-                            });
-                            let id_token = format!(
-                                "{}.{}.sig",
-                                encode_base64url_nopad(br#"{"alg":"RS256"}"#),
-                                encode_base64url_nopad(&serde_json::to_vec(&claims).unwrap())
-                            );
-                            let body = json!({
-                                "access_token": "e2e-access-token",
-                                "refresh_token": "e2e-refresh-token",
-                                "expires_in": 3599,
-                                "scope": GOOGLE_AI_PLAN_OAUTH_SCOPES,
-                                "id_token": id_token
-                            })
-                            .to_string();
-                            return Ok::<_, Infallible>(
-                                axum::http::Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::from(body)))
-                                    .unwrap(),
-                            );
-                        }
-
-                        if fail_flag.load(Ordering::SeqCst) {
-                            return Ok(axum::http::Response::builder()
-                                .status(StatusCode::SERVICE_UNAVAILABLE)
-                                .body(Full::new(Bytes::from(
-                                    r#"{"error":{"message":"Interactions temporarily unavailable"}}"#,
-                                )))
-                                .unwrap());
-                        }
-
-                        let model = body_json
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .unwrap_or("gemini-4-hydrogen");
-                        let sse = format!(
-                            concat!(
-                                "data: {{\"event_type\":\"step.start\",\"index\":0,\"step\":{{\"type\":\"thought\"}}}}\n\n",
-                                "data: {{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{{\"type\":\"thought_summary\",\"content\":{{\"type\":\"text\",\"text\":\"Reasoning on {model}\"}}}}}}\n\n",
-                                "data: {{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{{\"type\":\"thought_signature\",\"signature\":\"sig_e2e_1\"}}}}\n\n",
-                                "data: {{\"event_type\":\"step.stop\",\"index\":0}}\n\n",
-                                "data: {{\"event_type\":\"step.start\",\"index\":1,\"step\":{{\"type\":\"model_output\"}}}}\n\n",
-                                "data: {{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{{\"type\":\"text\",\"text\":\"Hello from Google AI Plan ({model})\"}}}}\n\n",
-                                "data: {{\"event_type\":\"step.stop\",\"index\":1}}\n\n",
-                                "data: {{\"event_type\":\"interaction.completed\",\"interaction\":{{\"id\":\"inter_e2e\",\"status\":\"completed\",\"usage\":{{\"total_input_tokens\":120,\"total_cached_tokens\":20,\"total_output_tokens\":15,\"total_thought_tokens\":5,\"total_tokens\":140}}}}}}\n\n",
-                                "data: [DONE]\n\n"
-                            ),
-                            model = model
-                        );
-                        Ok(axum::http::Response::builder()
-                            .status(StatusCode::OK)
-                            .header("content-type", "text/event-stream")
-                            .body(Full::new(Bytes::from(sse)))
-                            .unwrap())
-                    }
-                });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            });
-        }
-    });
-
-    (format!("http://127.0.0.1:{port}"), captured)
-}
-
+use tokio::net::TcpListener;
 #[cfg(unix)]
-async fn spawn_mock_craggemini_uds(sock_path: &Path) -> Arc<AtomicUsize> {
-    let _ = std::fs::remove_file(sock_path);
-    let listener = UnixListener::bind(sock_path).unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let hits_srv = Arc::clone(&hits);
-
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let h = Arc::clone(&hits_srv);
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let h = Arc::clone(&h);
-                    async move {
-                        let _ = req.into_body().collect().await;
-                        h.fetch_add(1, Ordering::SeqCst);
-                        let sse = concat!(
-                            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hello from CRAGGemini fallback\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":8,\"totalTokenCount\":28}}\n\n"
-                        );
-                        Ok::<_, Infallible>(
-                            axum::http::Response::builder()
-                                .status(StatusCode::OK)
-                                .header("content-type", "text/event-stream")
-                                .body(Full::new(Bytes::from(sse)))
-                                .unwrap(),
-                        )
-                    }
-                });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            });
-        }
-    });
-    hits
-}
-
-async fn json_body(resp: axum::response::Response) -> Value {
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-        panic!(
-            "failed to parse JSON body ({e}): {}",
-            String::from_utf8_lossy(&bytes)
-        )
-    })
-}
+use tokio::net::UnixListener;
+use tower::ServiceExt;
 
 #[tokio::test]
 async fn standalone_access_point_panel_api_and_dual_transport_auto_fallback_e2e() {
@@ -937,148 +547,6 @@ async fn standalone_access_point_panel_api_and_dual_transport_auto_fallback_e2e(
     }
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[derive(Clone, Debug)]
-enum MockInteractionsMode {
-    Normal,
-    TruncatedAfterFirstDelta,
-    SseErrorFrame,
-    QuotaPerDayExhausted,
-    QuotaPerDayZero,
-    ServiceDisabled,
-}
-
-async fn spawn_controllable_google_server(
-    mode: Arc<Mutex<MockInteractionsMode>>,
-) -> (
-    String,
-    Arc<Mutex<Vec<(String, Option<String>, Value)>>>,
-    Arc<AtomicUsize>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let captured = Arc::new(Mutex::new(Vec::<(String, Option<String>, Value)>::new()));
-    let interactions_hits = Arc::new(AtomicUsize::new(0));
-    let cap_srv = Arc::clone(&captured);
-    let hits_srv = Arc::clone(&interactions_hits);
-
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let cap = Arc::clone(&cap_srv);
-            let mode_ref = Arc::clone(&mode);
-            let hits = Arc::clone(&hits_srv);
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let cap = Arc::clone(&cap);
-                    let mode_ref = Arc::clone(&mode_ref);
-                    let hits = Arc::clone(&hits);
-                    async move {
-                        let path = req.uri().path().to_owned();
-                        let ua = req
-                            .headers()
-                            .get("user-agent")
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned);
-                        let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
-                        let body_json =
-                            serde_json::from_slice::<Value>(&body_bytes).unwrap_or(Value::Null);
-                        cap.lock()
-                            .unwrap()
-                            .push((path.clone(), ua, body_json.clone()));
-                        hits.fetch_add(1, Ordering::SeqCst);
-
-                        let current_mode = mode_ref.lock().unwrap().clone();
-                        match current_mode {
-                            MockInteractionsMode::QuotaPerDayExhausted => {
-                                let raw = r#"{"error":{"code":429,"message":"Resource exhausted.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerUserPerModel","quotaValue":"1000000"}]}]}}"#;
-                                Ok::<_, Infallible>(
-                                    axum::http::Response::builder()
-                                        .status(StatusCode::TOO_MANY_REQUESTS)
-                                        .header("content-type", "application/json")
-                                        .header("retry-after", "3660")
-                                        .body(Full::new(Bytes::from(raw)))
-                                        .unwrap(),
-                                )
-                            }
-                            MockInteractionsMode::QuotaPerDayZero => {
-                                let raw = r#"{"error":{"code":429,"message":"Resource exhausted.","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerUserPerModel","quotaValue":"0"}]}]}}"#;
-                                Ok(axum::http::Response::builder()
-                                    .status(StatusCode::TOO_MANY_REQUESTS)
-                                    .header("content-type", "application/json")
-                                    .body(Full::new(Bytes::from(raw)))
-                                    .unwrap())
-                            }
-                            MockInteractionsMode::ServiceDisabled => {
-                                let raw = r#"[{"error":{"code":403,"message":"Service disabled.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"SERVICE_DISABLED"}]}}]"#;
-                                Ok(axum::http::Response::builder()
-                                    .status(StatusCode::FORBIDDEN)
-                                    .header("content-type", "application/json")
-                                    .body(Full::new(Bytes::from(raw)))
-                                    .unwrap())
-                            }
-                            MockInteractionsMode::TruncatedAfterFirstDelta => {
-                                let partial = concat!(
-                                    "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
-                                    "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"Partial chunk before drop\"}}\n\n"
-                                );
-                                Ok(axum::http::Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "text/event-stream")
-                                    .body(Full::new(Bytes::from(partial)))
-                                    .unwrap())
-                            }
-                            MockInteractionsMode::SseErrorFrame => {
-                                let err_sse = concat!(
-                                    "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n",
-                                    "data: {\"event_type\":\"error\",\"error\":{\"code\":\"internal\",\"message\":\"Upstream generation exploded\"}}\n\n"
-                                );
-                                Ok(axum::http::Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "text/event-stream")
-                                    .body(Full::new(Bytes::from(err_sse)))
-                                    .unwrap())
-                            }
-                            MockInteractionsMode::Normal => {
-                                let model = body_json
-                                    .get("model")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("gemini-4-hydrogen");
-                                let sse = format!(
-                                    concat!(
-                                        "data: {{\"event_type\":\"step.start\",\"index\":0,\"step\":{{\"type\":\"thought\"}}}}\n\n",
-                                        "data: {{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{{\"type\":\"thought_summary\",\"content\":{{\"type\":\"text\",\"text\":\"Thinking\"}}}}}}\n\n",
-                                        "data: {{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{{\"type\":\"thought_signature\",\"signature\":\"sig_real_google_e2e\"}}}}\n\n",
-                                        "data: {{\"event_type\":\"step.stop\",\"index\":0}}\n\n",
-                                        "data: {{\"event_type\":\"step.start\",\"index\":1,\"step\":{{\"type\":\"model_output\"}}}}\n\n",
-                                        "data: {{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{{\"type\":\"text\",\"text\":\"Reply ({model})\"}}}}\n\n",
-                                        "data: {{\"event_type\":\"step.stop\",\"index\":1}}\n\n",
-                                        "data: {{\"event_type\":\"interaction.completed\",\"interaction\":{{\"id\":\"inter_reg\",\"status\":\"completed\",\"usage\":{{\"total_input_tokens\":50,\"total_cached_tokens\":10,\"total_output_tokens\":12,\"total_thought_tokens\":4,\"total_tokens\":62}}}}}}\n\n",
-                                        "data: [DONE]\n\n"
-                                    ),
-                                    model = model
-                                );
-                                Ok(axum::http::Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "text/event-stream")
-                                    .body(Full::new(Bytes::from(sse)))
-                                    .unwrap())
-                            }
-                        }
-                    }
-                });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            });
-        }
-    });
-
-    (
-        format!("http://127.0.0.1:{port}"),
-        captured,
-        interactions_hits,
-    )
 }
 
 #[tokio::test]
@@ -2085,106 +1553,6 @@ async fn regression_ssot_routing_overlay_protocols_errors_and_truncation_e2e() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-struct MutableTestFleet {
-    routing: RwLock<Value>,
-    vms: RwLock<HashMap<String, Arc<VmRuntimeRecord>>>,
-}
-
-impl MutableTestFleet {
-    fn new(routing: Value, vms: Vec<(String, VmRuntimeRecord)>) -> Arc<Self> {
-        Arc::new(Self {
-            routing: RwLock::new(routing),
-            vms: RwLock::new(vms.into_iter().map(|(k, v)| (k, Arc::new(v))).collect()),
-        })
-    }
-
-    fn set_vm(&self, key: impl Into<String>, rec: VmRuntimeRecord) {
-        self.vms.write().insert(key.into(), Arc::new(rec));
-    }
-}
-
-impl FleetSnapshotStore for MutableTestFleet {
-    fn routing(&self) -> Arc<RoutingSnapshot> {
-        Arc::new(RoutingSnapshot {
-            raw: self.routing.read().clone(),
-            ..RoutingSnapshot::default()
-        })
-    }
-    fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
-        self.vms.read().get(vm_id).cloned()
-    }
-    fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
-        self.vms.read().values().cloned().collect()
-    }
-    fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
-        None
-    }
-    fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
-        vec![]
-    }
-    fn read_token_cached(&self, _: &Path) -> Result<Arc<str>, StoreError> {
-        Err(StoreError::NotFound("no token".into()))
-    }
-}
-
-async fn spawn_recording_http_proxy(target_origin: String) -> (String, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let proxy_hits = Arc::new(AtomicUsize::new(0));
-    let hits_srv = Arc::clone(&proxy_hits);
-
-    tokio::spawn(async move {
-        let forward_client = reqwest::Client::builder().no_proxy().build().unwrap();
-        while let Ok((stream, _)) = listener.accept().await {
-            let hits = Arc::clone(&hits_srv);
-            let fwd = forward_client.clone();
-            let origin = target_origin.clone();
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let hits = Arc::clone(&hits);
-                    let fwd = fwd.clone();
-                    let origin = origin.clone();
-                    async move {
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        let path_q = req
-                            .uri()
-                            .path_and_query()
-                            .map(|pq| pq.as_str())
-                            .unwrap_or("/");
-                        let url = format!("{origin}{path_q}");
-                        let method =
-                            reqwest::Method::from_bytes(req.method().as_str().as_bytes()).unwrap();
-                        let mut rb = fwd.request(method, &url);
-                        for (k, v) in req.headers() {
-                            if k != header::HOST && k != header::CONTENT_LENGTH {
-                                if let Ok(val) = v.to_str() {
-                                    rb = rb.header(k.as_str(), val);
-                                }
-                            }
-                        }
-                        let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
-                        let up = rb.body(body_bytes).send().await.unwrap();
-                        let status = StatusCode::from_u16(up.status().as_u16()).unwrap();
-                        let mut builder = axum::http::Response::builder().status(status);
-                        for (k, v) in up.headers() {
-                            if let Ok(val) = HeaderValue::from_bytes(v.as_bytes()) {
-                                builder = builder.header(k.as_str(), val);
-                            }
-                        }
-                        let bytes = up.bytes().await.unwrap();
-                        Ok::<_, Infallible>(builder.body(Full::new(bytes)).unwrap())
-                    }
-                });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            });
-        }
-    });
-
-    (format!("http://127.0.0.1:{port}"), proxy_hits)
 }
 
 #[tokio::test]
