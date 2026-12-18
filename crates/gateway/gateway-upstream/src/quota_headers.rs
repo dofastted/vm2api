@@ -927,14 +927,18 @@ pub fn to_scheduler_quota_headers_with_context(
             || rep_claim.contains("7d_oi");
     let fable_util_pct = parse_pct_header(headers, "anthropic-ratelimit-unified-7d_oi-utilization");
     let fable_reset_ms = parse_reset_ms_header(headers, "anthropic-ratelimit-unified-7d_oi-reset");
+    let requests_reset_ms = parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset");
     let (body_retry_ms, body_reset_ms, _) = parse_body_retry_and_reset_ms(body_snippet, now_ms);
     let header_retry_ms = parse_retry_after_ms_only(headers);
 
     if anth.is_none()
         && codex.is_none()
+        && !rejected_5h
+        && !rejected_7d
         && !rejected_fable_7d
         && fable_util_pct.is_none()
         && fable_reset_ms.is_none()
+        && requests_reset_ms.is_none()
         && body_reset_ms.is_none()
         && header_retry_ms.is_none()
         && body_retry_ms.is_none()
@@ -950,16 +954,21 @@ pub fn to_scheduler_quota_headers_with_context(
         quota_reset_5h_at_ms: a.quota_reset_5h_at_ms.or(c.quota_reset_5h_at_ms),
         quota_reset_7d_at_ms: a.quota_reset_7d_at_ms.or(c.quota_reset_7d_at_ms),
     };
-    let mut resets_at_ms = if rejected_fable_7d && !rejected_5h && !rejected_7d {
-        fable_reset_ms
-            .or_else(|| parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"))
-    } else {
+    // Only turn 5h/7d/7d_oi rolling window resets into a cooldown `resets_at_ms` when a window
+    // is actually rejected/exhausted. Normal `allowed` responses carry future 5h/7d reset
+    // timestamps hours/days away; treating those as a 429 cooldown target would park a healthy
+    // slot until the next 5h reset on a short-lived burst 429 (#4590).
+    let mut resets_at_ms = if rejected_5h || rejected_7d {
         match (p.quota_reset_5h_at_ms, p.quota_reset_7d_at_ms) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
-            (None, None) => parse_reset_ms_header(headers, "anthropic-ratelimit-requests-reset"),
+            (None, None) => requests_reset_ms,
         }
+    } else if rejected_fable_7d {
+        fable_reset_ms.or(requests_reset_ms)
+    } else {
+        requests_reset_ms
     };
     if resets_at_ms.is_none() {
         resets_at_ms = body_reset_ms.or_else(|| {
@@ -979,6 +988,7 @@ pub fn to_scheduler_quota_headers_with_context(
         reset_5h_at_ms: p.quota_reset_5h_at_ms,
         reset_7d_at_ms: p.quota_reset_7d_at_ms,
         reset_fable_7d_at_ms: fable_reset_ms,
+        skip_live_telemetry: false,
     })
 }
 

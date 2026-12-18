@@ -343,3 +343,341 @@ async fn wrap_in_band_error_still_ingests_response_headers() {
         slot.server.abort();
     }
 }
+
+/// #4590 review P1-2: a short-lived SSE 429 (burst/concurrency limit with `retry-after: 5`)
+/// whose `response_headers` carry `allowed` 5h/7d windows resetting hours away must preserve
+/// `Retry-After` and cool down for ~5s rather than hours until the normal 5h window reset.
+#[tokio::test]
+async fn wrap_short_lived_sse_429_with_allowed_5h_reset_uses_retry_after_not_5h_reset() {
+    let r = Readings::now();
+    let frame = format!(
+        "event: response_headers\ndata: {}\n\n",
+        json!({"type":"response_headers","headers":{
+            "anthropic-ratelimit-unified-5h-utilization": "0.25",
+            "anthropic-ratelimit-unified-5h-reset": (r.reset_5h_sec + 3 * 3_600).to_string(),
+            "anthropic-ratelimit-unified-5h-status": "allowed",
+            "anthropic-ratelimit-unified-7d-utilization": "0.10",
+            "anthropic-ratelimit-unified-7d-reset": r.reset_7d_sec.to_string(),
+            "anthropic-ratelimit-unified-7d-status": "allowed",
+            "anthropic-ratelimit-unified-status": "allowed",
+            "retry-after": "5",
+        }})
+    );
+    let error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"rate limited\",\"status\":429}}\n\n";
+
+    // Build a 2-node pool (`vm1` + `vm2`) so `vm1` is NOT the last dispatchable node and thus
+    // enters a real timed cooldown (allowing us to assert exact Retry-After duration vs 4h reset).
+    let sock1 = unique_uds_path("wrap-short-429-vm1");
+    let listener1 = UnixListener::bind(&sock1.0).unwrap();
+    let body1 = format!("{frame}{error}");
+    let server1 = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener1.accept().await {
+            let body1 = body1.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let body1 = body1.clone();
+                    async move {
+                        let _ = req.into_body().collect().await;
+                        let chunks: Vec<_> = body1
+                            .as_bytes()
+                            .chunks(19)
+                            .map(|p| Ok::<_, Infallible>(Frame::data(Bytes::copy_from_slice(p))))
+                            .collect();
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(StreamBody::new(futures_util::stream::iter(chunks)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper_http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    let sock2 = unique_uds_path("wrap-short-429-vm2");
+    let listener2 = UnixListener::bind(&sock2.0).unwrap();
+    let body2 = format!("{MESSAGE_SSE}{}", r.kernel_frame());
+    let server2 =
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener2.accept().await {
+                let body2 = body2.clone();
+                tokio::spawn(async move {
+                    let svc =
+                        service_fn(move |req: Request<Incoming>| {
+                            let body2 = body2.clone();
+                            async move {
+                                let _ = req.into_body().collect().await;
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "text/event-stream")
+                                        .body(StreamBody::new(futures_util::stream::iter(vec![
+                                            Ok::<_, Infallible>(Frame::data(Bytes::from(body2))),
+                                        ])))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+    let tok1 = PathBuf::from("/virtual/vm1/internal.token");
+    let tok2 = PathBuf::from("/virtual/vm2/internal.token");
+    let mut fleet = MockFleetStore::default();
+    fleet.tokens.insert(tok1.clone(), Arc::from("tok-vm1"));
+    fleet.tokens.insert(tok2.clone(), Arc::from("tok-vm2"));
+    fleet.vms.insert(
+        "vm1".into(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm1"),
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            account_id: Some(CompactString::const_new("acc-1")),
+            dataplane: "wrap".into(),
+            kernel_socket: Some(sock1.0.clone()),
+            worker_token_file: Some(tok1),
+            ..Default::default()
+        }),
+    );
+    fleet.vms.insert(
+        "vm2".into(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm2"),
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            account_id: Some(CompactString::const_new("acc-2")),
+            dataplane: "wrap".into(),
+            kernel_socket: Some(sock2.0.clone()),
+            worker_token_file: Some(tok2),
+            ..Default::default()
+        }),
+    );
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let mk_node = |id: &str, tier: u16| BackendNodeConfig {
+        node_key: CompactString::from(format!("claude_vm:{id}")),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::from(id),
+        provider: Provider::Anthropic,
+        protocol: None,
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: tier,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 2,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
+    };
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        nodes: vec![mk_node("vm1", 2), mk_node("vm2", 1)],
+        pools: vec![PoolConfig {
+            id: CompactString::const_new("__virtual_claude__"),
+            slug: CompactString::const_new("__virtual_claude__"),
+            members: vec![
+                PoolMemberConfig {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm1"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                },
+                PoolMemberConfig {
+                    node_key: CompactString::const_new("claude_vm:vm2"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm2"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 2,
+                },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        ..Default::default()
+    });
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet),
+        Arc::new(MockLogSink::default()),
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            fleet,
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+    );
+
+    let now_before = engine.now_ms();
+    let raw = json!({"model":"claude-sonnet-4-6","stream":true,"max_tokens":128_000,
+        "messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"sess-short-429"}});
+    let mut headers = HeaderMap::new();
+    headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    let ctx = sample_unified_ctx("req-short-429", Bytes::from(raw.to_string()), headers);
+    let resp = match runner.execute_unified(ctx).await.unwrap() {
+        UnifiedExecutionOutcome::Stream(resp) => resp,
+        other => panic!("expected failover stream from vm2, got {other:?}"),
+    };
+    let _body = collect_rx_bytes(resp.body_rx).await;
+    wait_until_zero_leases(&engine, 2_000).await;
+
+    let vm1 = live_vm1(&engine);
+    assert!((vm1.quota_util_5h_pct - 25.0).abs() < 0.01, "{vm1:?}");
+    let cooldown_until = vm1
+        .model_cooldowns
+        .iter()
+        .map(|m| m.cooldown_until_ms)
+        .max()
+        .unwrap_or(vm1.node_cooldown_until_ms);
+    assert!(
+        cooldown_until >= now_before + 4_000,
+        "expected ~5s Retry-After cooldown on vm1, got cooldown_until={cooldown_until} now={now_before} vm1={vm1:?}"
+    );
+    assert!(
+        cooldown_until <= now_before + 30_000,
+        "allowed 5h reset hours away must NOT cool down vm1 for hours: cooldown_until={cooldown_until} now={now_before} vm1={vm1:?}"
+    );
+    server1.abort();
+    server2.abort();
+}
+
+/// Non-2xx HTTP responses whose body carries a `response_headers` SSE frame must record their
+/// actual HTTP status rather than hardcoding 200.
+#[tokio::test]
+async fn non_2xx_sse_response_headers_records_actual_http_status_not_200() {
+    let r = Readings::now();
+    let frame = format!(
+        "event: response_headers\ndata: {}\n\n",
+        json!({"type":"response_headers","headers":{
+            "anthropic-ratelimit-unified-5h-utilization": "1.0",
+            "anthropic-ratelimit-unified-5h-reset": r.reset_5h_sec.to_string(),
+            "anthropic-ratelimit-unified-5h-status": "rejected",
+            "anthropic-ratelimit-unified-status": "rejected",
+        }})
+    );
+    let sock = unique_uds_path("wrap-non2xx");
+    let listener = UnixListener::bind(&sock.0).unwrap();
+    let body = format!(
+        "{frame}event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"rate_limit_error\",\"message\":\"rate limited\"}}}}\n\n"
+    );
+    let server =
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let svc =
+                        service_fn(move |req: Request<Incoming>| {
+                            let body = body.clone();
+                            async move {
+                                let _ = req.into_body().collect().await;
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::TOO_MANY_REQUESTS)
+                                        .header("content-type", "text/event-stream")
+                                        .body(StreamBody::new(futures_util::stream::iter(vec![
+                                            Ok::<_, Infallible>(Frame::data(Bytes::from(body))),
+                                        ])))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+    let token = PathBuf::from("/virtual/vm1/internal.token");
+    let mut fleet = MockFleetStore::default();
+    fleet.tokens.insert(token.clone(), Arc::from("tok-vm1"));
+    fleet.vms.insert(
+        "vm1".into(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm1"),
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            account_id: Some(CompactString::const_new("acc-1")),
+            dataplane: "wrap".into(),
+            kernel_socket: Some(sock.0.clone()),
+            worker_token_file: Some(token),
+            ..Default::default()
+        }),
+    );
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let engine = sample_engine_with_claude_vm();
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+    let persisted = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&persisted);
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet),
+        Arc::new(MockLogSink::default()),
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            fleet,
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+    )
+    .with_anthropic_quota_persist_hook(Arc::new(move |ev| sink.lock().unwrap().push(ev)));
+
+    let raw = json!({"model":"claude-sonnet-4-6","stream":true,"max_tokens":128_000,
+        "messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"sess-429"}});
+    let mut headers = HeaderMap::new();
+    headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    let ctx = sample_unified_ctx("req-non2xx-429", Bytes::from(raw.to_string()), headers);
+    let _ = runner.execute_unified(ctx).await.unwrap();
+    wait_until_zero_leases(&engine, 2_000).await;
+
+    let persisted = persisted.lock().unwrap().clone();
+    assert!(!persisted.is_empty());
+    assert!(
+        persisted.iter().all(|ev| ev.http_status == 429),
+        "non-2xx response_headers tap must not record http_status=200: {persisted:?}"
+    );
+    server.abort();
+}

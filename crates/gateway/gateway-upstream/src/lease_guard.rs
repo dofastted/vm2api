@@ -1,4 +1,6 @@
-use crate::codex_rate_limits::{FrameQuotaCell, overlay_frame_quota};
+use crate::codex_rate_limits::{
+    FrameQuotaCell, FrameQuotaObservation, failure_classification_quota, overlay_frame_quota,
+};
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, CommitRequest, CommitResponse, FailureReport, LeaseId,
@@ -69,14 +71,28 @@ impl LeaseGuard {
         self.frame_quota = cell;
     }
 
-    /// Failure / switch reports: the attempt's freshest reading (frame over response header),
-    /// because the scheduler classifies the failure (quota exhaustion, cooldown until reset)
-    /// from these values.
-    fn overlay_frame_quota(&self, quota_headers: Option<QuotaHeaders>) -> Option<QuotaHeaders> {
-        let Some(cell) = self.frame_quota.as_ref() else {
-            return quota_headers;
+    /// Snapshot the attempt's latest in-stream frame observation, if any.
+    pub fn frame_observation(&self) -> Option<FrameQuotaObservation> {
+        self.frame_quota
+            .as_ref()
+            .and_then(|cell| cell.lock().clone())
+    }
+
+    /// Failure / switch reports: once the tap has already ingested live quota telemetry in real
+    /// time for this attempt, NEVER replay utilization/window telemetry onto live scheduler state
+    /// (which would clobber newer concurrent turns). Instead, forward only failure-classification
+    /// metadata (rejected window flags, cooldown reset targets, and `Retry-After`) (#4590).
+    fn failure_quota_and_retry(
+        &self,
+        quota_headers: Option<QuotaHeaders>,
+        retry_after_sec: Option<u64>,
+    ) -> (Option<QuotaHeaders>, Option<u64>) {
+        let Some(obs) = self.frame_observation() else {
+            return (quota_headers, retry_after_sec);
         };
-        overlay_frame_quota(quota_headers, cell.lock().as_ref())
+        let merged = overlay_frame_quota(quota_headers, obs.quota.as_ref());
+        let classification = merged.and_then(failure_classification_quota);
+        (classification, retry_after_sec.or(obs.retry_after_sec))
     }
 
     /// Successful releases only write quota state. Once the tap has pushed an in-stream reading
@@ -125,11 +141,14 @@ impl LeaseGuard {
     /// Explicitly release the lease with a custom `ReleaseRequest`.
     pub fn release(mut self, mut req: ReleaseRequest) -> ReleaseResponse {
         req.lease_id = self.lease_id.clone();
-        req.quota_headers = if matches!(req.outcome, ReleaseOutcome::Ok | ReleaseOutcome::Aborted) {
-            self.success_quota(req.quota_headers.take())
+        if matches!(req.outcome, ReleaseOutcome::Ok | ReleaseOutcome::Aborted) {
+            req.quota_headers = self.success_quota(req.quota_headers.take());
         } else {
-            self.overlay_frame_quota(req.quota_headers.take())
-        };
+            let (qh, retry) =
+                self.failure_quota_and_retry(req.quota_headers.take(), req.retry_after_sec.take());
+            req.quota_headers = qh;
+            req.retry_after_sec = retry;
+        }
         if req.exit_id.is_none() {
             req.exit_id = self.exit_id.take();
         }
@@ -248,7 +267,10 @@ impl LeaseGuard {
         if failure.exit_id.is_none() {
             failure.exit_id = self.exit_id.clone();
         }
-        failure.quota_headers = self.overlay_frame_quota(failure.quota_headers.take());
+        let (qh, retry) = self
+            .failure_quota_and_retry(failure.quota_headers.take(), failure.retry_after_sec.take());
+        failure.quota_headers = qh;
+        failure.retry_after_sec = retry;
         self.released = true;
 
         let resp = engine
@@ -468,11 +490,12 @@ mod tests {
     }
 
     fn codex_quota(pct_5h: f32, reset_5h_at_ms: u64) -> QuotaHeaders {
+        let rejected = pct_5h >= 100.0;
         QuotaHeaders {
             quota_util_5h_pct: Some(pct_5h),
             reset_5h_at_ms: Some(reset_5h_at_ms),
-            resets_at_ms: Some(reset_5h_at_ms),
-            rejected_5h: pct_5h >= 100.0,
+            resets_at_ms: rejected.then_some(reset_5h_at_ms),
+            rejected_5h: rejected,
             ..Default::default()
         }
     }
@@ -502,7 +525,10 @@ mod tests {
             &headers,
             None,
         );
-        *cell.lock() = Some(q);
+        *cell.lock() = Some(FrameQuotaObservation {
+            quota: Some(q),
+            retry_after_sec: None,
+        });
     }
 
     fn quota_5h(engine: &SchedulerEngine, node_key: &str) -> f32 {
@@ -615,5 +641,87 @@ mod tests {
             None,
         );
         assert!((quota_5h(&engine, "api_endpoint:ep1") - 100.0).abs() < 0.01);
+    }
+
+    /// #4590 review P1-1: concurrent turn A observes 42%, concurrent turn B observes 100%, then
+    /// A fails (e.g. truncated 502) or switches. Replaying A's older frame reading on failure/switch
+    /// must NEVER overwrite B's newer live 100% reading in scheduler state.
+    #[tokio::test]
+    async fn failure_release_and_switch_never_replay_stale_quota_over_concurrent_turn() {
+        let engine = test_engine_two_nodes();
+        let node = "api_endpoint:ep1";
+        let node_key: NodeKey = CompactString::const_new(node);
+        let reset = engine.now_ms() + 3_600_000;
+
+        // 1. Failure release path: A(42%) -> B(100%) -> A fails 502 -> stays 100%.
+        let mut a = acquire_on(&engine, "req-fail-a", "api_endpoint:ep2").await;
+        let mut b = acquire_on(&engine, "req-fail-b", "api_endpoint:ep2").await;
+        let (cell_a, cell_b): (FrameQuotaCell, FrameQuotaCell) = (Arc::default(), Arc::default());
+        a.set_frame_quota(Some(Arc::clone(&cell_a)));
+        b.set_frame_quota(Some(Arc::clone(&cell_b)));
+
+        tap_frame(&engine, &node_key, &cell_a, codex_quota(42.0, reset));
+        tap_frame(&engine, &node_key, &cell_b, codex_quota(100.0, reset));
+        assert!((quota_5h(&engine, node) - 100.0).abs() < 0.01);
+
+        let _ = a.release_failure(
+            ReleaseOutcome::Error,
+            FailureReport {
+                http_status: 502,
+                error_class: ErrorClass::Server5xx,
+                quota_headers: Some(codex_quota(10.0, reset)),
+                ..FailureReport::default()
+            },
+            None,
+        );
+        assert!(
+            (quota_5h(&engine, node) - 100.0).abs() < 0.01,
+            "A's failure release regressed live 5h quota from 100% to {}",
+            quota_5h(&engine, node)
+        );
+        let _ = b.release_ok(None, None, None);
+
+        // 2. Switch path: C(42%) -> D(100%) -> C switches away on 502 -> stays 100%.
+        let engine = test_engine_two_nodes();
+        let reset = engine.now_ms() + 3_600_000;
+        let mut c = acquire_on(&engine, "req-switch-c", "api_endpoint:ep2").await;
+        let mut d = acquire_on(&engine, "req-switch-d", "api_endpoint:ep2").await;
+        let (cell_c, cell_d): (FrameQuotaCell, FrameQuotaCell) = (Arc::default(), Arc::default());
+        c.set_frame_quota(Some(Arc::clone(&cell_c)));
+        d.set_frame_quota(Some(Arc::clone(&cell_d)));
+
+        tap_frame(&engine, &node_key, &cell_c, codex_quota(42.0, reset));
+        tap_frame(&engine, &node_key, &cell_d, codex_quota(100.0, reset));
+        assert!((quota_5h(&engine, node) - 100.0).abs() < 0.01);
+
+        let next_attempt: AcquireRequest = serde_json::from_value(serde_json::json!({
+            "request_id": "req-switch-c",
+            "origin_pool_id": "pool-lg",
+            "api_key_scope": { "api_key_id": "ak_lg", "allowed_pool_ids": ["pool-lg"] },
+            "model": "claude-sonnet-4-6",
+            "session_id": "req-switch-c",
+            "exclude_nodes": [node],
+            "skip_session_gate": true
+        }))
+        .unwrap();
+        let (_resp, next_guard) = c
+            .switch_to(
+                FailureReport {
+                    http_status: 502,
+                    error_class: ErrorClass::Server5xx,
+                    quota_headers: Some(codex_quota(15.0, reset)),
+                    ..FailureReport::default()
+                },
+                next_attempt,
+            )
+            .await
+            .unwrap();
+        assert!(
+            (quota_5h(&engine, node) - 100.0).abs() < 0.01,
+            "C's switch_to regressed live 5h quota from 100% to {}",
+            quota_5h(&engine, node)
+        );
+        let _ = next_guard.release_ok(None, None, None);
+        let _ = d.release_ok(None, None, None);
     }
 }

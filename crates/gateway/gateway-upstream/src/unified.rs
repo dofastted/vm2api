@@ -74,7 +74,7 @@ use crate::pricing::{
 use crate::quota_headers::{
     apply_upstream_response_telemetry, classify_gemini_canonical_error,
     classify_gemini_upstream_response, classify_upstream_http_response, is_codex_token_expired_401,
-    should_failover_header_or_body, to_scheduler_quota_headers,
+    parse_retry_after_sec, should_failover_header_or_body, to_scheduler_quota_headers,
     to_scheduler_quota_headers_with_context,
 };
 use bytes::{Bytes, BytesMut};
@@ -1913,6 +1913,7 @@ impl FailoverRunner {
                     let (tap, frame_quota) = self.anthropic_response_headers_tap(
                         node.node_key.clone(),
                         node.node_id.as_str(),
+                        up_status,
                         hop_started_ms,
                     );
                     up_stream = up_stream.with_anthropic_response_headers_tap(tap);
@@ -3330,6 +3331,13 @@ impl FailoverRunner {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
                                     .with_sse_timeout_signature(target_channel, upstream_is_sse)
                                     .with_codex_account_model_unsupported(target_channel)
+                                    .with_frame_observation(
+                                        active_lease
+                                            .as_ref()
+                                            .and_then(|(g, _)| g.frame_observation())
+                                            .as_ref(),
+                                        parse_retry_after_sec(&up_headers, self.engine().now_ms()),
+                                    )
                             };
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
@@ -3697,7 +3705,14 @@ impl FailoverRunner {
                             let pending =
                                 pending_from_pre_commit_sse_error(sse_err, quota_hdrs.clone())
                                     .with_sse_timeout_signature(target_channel, true)
-                                    .with_codex_account_model_unsupported(target_channel);
+                                    .with_codex_account_model_unsupported(target_channel)
+                                    .with_frame_observation(
+                                        active_lease
+                                            .as_ref()
+                                            .and_then(|(g, _)| g.frame_observation())
+                                            .as_ref(),
+                                        parse_retry_after_sec(&up_headers, self.engine().now_ms()),
+                                    );
                             push_pre_commit_auth_dead_telemetry(
                                 self.engine(),
                                 &node.node_key,
@@ -4181,6 +4196,13 @@ impl FailoverRunner {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
                                     .with_sse_timeout_signature(target_channel, upstream_is_sse)
                                     .with_codex_account_model_unsupported(target_channel)
+                                    .with_frame_observation(
+                                        active_lease
+                                            .as_ref()
+                                            .and_then(|(g, _)| g.frame_observation())
+                                            .as_ref(),
+                                        parse_retry_after_sec(&up_headers, self.engine().now_ms()),
+                                    )
                             };
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;

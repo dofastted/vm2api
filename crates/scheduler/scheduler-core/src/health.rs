@@ -308,6 +308,20 @@ fn is_account_level_403_auth_error(failure: &FailureReport) -> bool {
     ACCOUNT_AUTH_TOKENS.iter().any(|tok| hay.contains(tok))
 }
 
+/// Return `resets_at_ms` when it represents a rate-limit / rejected-window reset rather than an
+/// allowed 5h/7d rolling window reset timestamp that leaked into `resets_at_ms`.
+fn effective_rate_limit_reset_ms(q: &QuotaHeaders) -> Option<u64> {
+    let r = q.resets_at_ms?;
+    if !q.rejected_5h
+        && !q.rejected_7d
+        && !q.rejected_fable_7d
+        && (q.reset_5h_at_ms == Some(r) || q.reset_7d_at_ms == Some(r))
+    {
+        return None;
+    }
+    Some(r)
+}
+
 /// Apply upstream quota response headers to a node's runtime state.
 pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     let mut st = node_rt.inner.lock();
@@ -520,7 +534,9 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     }
 
-    if let Some(qh) = &failure.quota_headers {
+    if let Some(qh) = &failure.quota_headers
+        && !qh.skip_live_telemetry
+    {
         apply_quota_headers(&node_rt, qh);
     }
 
@@ -673,7 +689,7 @@ pub fn apply_failure(
                 let header_reset_ms = failure
                     .quota_headers
                     .as_ref()
-                    .and_then(|q| q.resets_at_ms)
+                    .and_then(effective_rate_limit_reset_ms)
                     .filter(|&r| r > now_ms)
                     .map(|r| r.saturating_sub(now_ms).max(1_000));
                 let retry_ms = header_reset_ms
@@ -890,7 +906,7 @@ pub fn apply_failure(
                 let deterministic_overload = failure
                     .quota_headers
                     .as_ref()
-                    .and_then(|q| q.resets_at_ms)
+                    .and_then(effective_rate_limit_reset_ms)
                     .is_some_and(|r| r > now_ms)
                     || failure
                         .retry_after_sec

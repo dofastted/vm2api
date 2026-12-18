@@ -559,6 +559,11 @@ pub struct QuotaHeaders {
     pub reset_7d_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_fable_7d_at_ms: Option<u64>,
+    /// When true, this payload carries failure-classification metadata only (rejection flags and
+    /// cooldown reset timestamps); live utilization/reset telemetry was already ingested in real
+    /// time by a stream tap and MUST NOT be replayed onto live `NodeRuntimeState` (#4590).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_live_telemetry: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

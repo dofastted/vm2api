@@ -1,6 +1,6 @@
 use crate::anthropic_rate_limits::AnthropicResponseHeadersTap;
 use crate::api_direct::{ApiDirectClient, UpstreamTlsMode};
-use crate::codex_rate_limits::{CodexRateLimitTap, FrameQuotaCell};
+use crate::codex_rate_limits::{CodexRateLimitTap, FrameQuotaCell, FrameQuotaObservation};
 use crate::codex_uds::CodexUdsClient;
 use crate::crag_uds::CragUdsClient;
 use crate::craggemini_client::CragGeminiClient;
@@ -9,7 +9,7 @@ use crate::pricing::PriceCatalog;
 use crate::quota_headers::{
     AnthropicQuotaPersistEvent, CodexRuntimePersistEvent, apply_upstream_response_telemetry,
     extract_anthropic_quota_persist_event, extract_codex_runtime_persist_event,
-    to_scheduler_quota_headers_with_context,
+    parse_retry_after_sec, to_scheduler_quota_headers_with_context,
 };
 use bytes::Bytes;
 use compact_str::CompactString;
@@ -524,7 +524,14 @@ impl FailoverRunner {
             {
                 hook(ev);
             }
-            *sink.lock() = to_scheduler_quota_headers_with_context(headers, None, now_ms);
+            let quota = to_scheduler_quota_headers_with_context(headers, None, now_ms);
+            let retry_after_sec = parse_retry_after_sec(headers, now_ms);
+            if quota.is_some() || retry_after_sec.is_some() {
+                *sink.lock() = Some(FrameQuotaObservation {
+                    quota,
+                    retry_after_sec,
+                });
+            }
         }));
         (tap, cell)
     }
@@ -535,11 +542,13 @@ impl FailoverRunner {
     /// headers only inside the SSE body (`event: response_headers`, after `message_stop`). Every
     /// such frame feeds the same two sinks as dispatch-time response headers: the scheduler
     /// (`DataPlane` telemetry) and the `accounts.extra` write-behind. The returned cell lets the
-    /// attempt's lease release treat the frame as its newest reading, as for Codex (#4496).
+    /// attempt's lease release attach failure-classification metadata (rejected windows,
+    /// `Retry-After`) without replaying stale live telemetry over concurrent turns.
     pub fn anthropic_response_headers_tap(
         &self,
         node_key: NodeKey,
         vm_id: &str,
+        status: StatusCode,
         request_started_at_ms: u64,
     ) -> (AnthropicResponseHeadersTap, FrameQuotaCell) {
         let cell: FrameQuotaCell = Arc::default();
@@ -550,18 +559,13 @@ impl FailoverRunner {
         let sink = Arc::clone(&cell);
         let tap = AnthropicResponseHeadersTap::new(Box::new(move |headers: &HeaderMap| {
             let now_ms = engine.now_ms();
-            let _ = apply_upstream_response_telemetry(
-                &engine,
-                node_key.clone(),
-                StatusCode::OK,
-                headers,
-                None,
-            );
+            let _ =
+                apply_upstream_response_telemetry(&engine, node_key.clone(), status, headers, None);
             if let Some(hook) = hook.as_ref()
                 && let Some(ev) = extract_anthropic_quota_persist_event(
                     &vm_id,
                     &account,
-                    StatusCode::OK,
+                    status,
                     headers,
                     now_ms,
                     request_started_at_ms,
@@ -569,9 +573,12 @@ impl FailoverRunner {
             {
                 hook(ev);
             }
-            if let Some(q) = to_scheduler_quota_headers_with_context(headers, None, now_ms) {
-                *sink.lock() = Some(q);
-            }
+            let quota = to_scheduler_quota_headers_with_context(headers, None, now_ms);
+            let retry_after_sec = parse_retry_after_sec(headers, now_ms);
+            *sink.lock() = Some(FrameQuotaObservation {
+                quota,
+                retry_after_sec,
+            });
         }));
         (tap, cell)
     }

@@ -375,6 +375,39 @@ impl PendingAttemptFailure {
         self
     }
 
+    /// Enrich an in-band SSE failure with `Retry-After` and rejected-window classification from
+    /// any `response_headers` / `codex.rate_limits` frame observed on the same stream (#4590).
+    pub(super) fn with_frame_observation(
+        mut self,
+        obs: Option<&crate::codex_rate_limits::FrameQuotaObservation>,
+        header_retry_after_sec: Option<u64>,
+    ) -> Self {
+        let frame_retry = obs.and_then(|o| o.retry_after_sec);
+        if self.retry_after_sec.is_none() {
+            self.retry_after_sec = frame_retry.or(header_retry_after_sec);
+        }
+        if self.error_class == ErrorClass::RateLimit429
+            && let Some(q) = obs.and_then(|o| o.quota.as_ref())
+        {
+            if q.rejected_5h || q.rejected_7d {
+                self.error_class = ErrorClass::QuotaExhausted;
+                if self.scheduler_signature.is_none() {
+                    self.scheduler_signature =
+                        Some(CompactString::const_new("account_quota_exhausted"));
+                }
+            } else if q.rejected_fable_7d {
+                self.error_class = ErrorClass::QuotaExhausted;
+                if self.scheduler_signature.is_none() {
+                    self.scheduler_signature = Some(CompactString::const_new("fable_rate_limited"));
+                }
+                if self.cooldown_scope.is_none() {
+                    self.cooldown_scope = Some(CompactString::const_new("group:fable"));
+                }
+            }
+        }
+        self
+    }
+
     pub(super) fn to_failure_report(&self, exit_id: Option<String>) -> FailureReport {
         FailureReport {
             http_status: self.canonical.status,

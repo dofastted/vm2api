@@ -322,7 +322,17 @@ impl CredentialHealthTracker {
         let retry_at_ms = failure
             .quota_headers
             .as_ref()
-            .and_then(|q| q.resets_at_ms)
+            .and_then(|q| {
+                let r = q.resets_at_ms?;
+                if !q.rejected_5h
+                    && !q.rejected_7d
+                    && !q.rejected_fable_7d
+                    && (q.reset_5h_at_ms == Some(r) || q.reset_7d_at_ms == Some(r))
+                {
+                    return None;
+                }
+                Some(r)
+            })
             .or_else(|| {
                 failure
                     .retry_after_sec
