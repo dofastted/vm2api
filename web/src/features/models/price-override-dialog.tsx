@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Price, PricingEntry } from '@/types/panel-pricing'
 import { Plus, RotateCcw, Trash2 } from 'lucide-react'
@@ -337,6 +337,12 @@ export function PriceOverrideDialog({
 }) {
   const qc = useQueryClient()
   const [confirmReset, setConfirmReset] = useState(false)
+  const [confirmDeleteTierIndex, setConfirmDeleteTierIndex] = useState<
+    number | null
+  >(null)
+  const addTierBtnRef = useRef<HTMLButtonElement>(null)
+  const tierDeleteBtnRefs = useRef<Record<number, HTMLButtonElement | null>>({})
+  const tierRestoreFocusRef = useRef<HTMLElement | null>(null)
   const [formError, setFormError] = useState<{
     fieldId: string
     message: string
@@ -350,10 +356,12 @@ export function PriceOverrideDialog({
   useEffect(() => {
     if (open && entry) {
       setDraft(fromEntry(entry))
+      setConfirmDeleteTierIndex(null)
       setFormError(null)
     }
     if (!open) {
       setConfirmReset(false)
+      setConfirmDeleteTierIndex(null)
       setFormError(null)
     }
   }, [open, entry])
@@ -457,6 +465,7 @@ export function PriceOverrideDialog({
               <div className='flex items-center justify-between gap-2'>
                 <h4 className='text-sm font-medium'>长上下文档</h4>
                 <Button
+                  ref={addTierBtnRef}
                   type='button'
                   size='sm'
                   variant='outline'
@@ -514,6 +523,7 @@ export function PriceOverrideDialog({
                         <div className='flex items-center gap-2'>
                           <Checkbox
                             id={`tier-${i}-unpriced`}
+                            className='relative after:absolute after:-inset-1 pointer-coarse:after:-inset-3.5'
                             checked={tier.unpriced}
                             onCheckedChange={(v) => {
                               setFormError(null)
@@ -524,27 +534,28 @@ export function PriceOverrideDialog({
                           />
                           <Label
                             htmlFor={`tier-${i}-unpriced`}
-                            className='cursor-pointer text-xs font-normal'
+                            className='flex min-h-6 cursor-pointer items-center py-1 text-xs font-normal pointer-coarse:min-h-11'
                           >
                             该档未定价
                           </Label>
                         </div>
                         <Button
+                          ref={(el) => {
+                            tierDeleteBtnRefs.current[i] = el
+                          }}
                           type='button'
                           size='sm'
-                          variant='ghost'
+                          variant='destructive-outline'
                           className='ms-auto'
                           aria-label={`删除第 ${i + 1} 档`}
                           onClick={() => {
-                            setFormError(null)
-                            setDraft({
-                              ...draft,
-                              tiers: draft.tiers.filter((_, j) => j !== i),
-                            })
+                            tierRestoreFocusRef.current =
+                              tierDeleteBtnRefs.current[i]
+                            setConfirmDeleteTierIndex(i)
                           }}
                         >
                           <Trash2 className='size-3.5' aria-hidden='true' />
-                          删除
+                          删除档位
                         </Button>
                       </div>
                       {tier.unpriced ? null : (
@@ -592,6 +603,7 @@ export function PriceOverrideDialog({
                         <div className='flex items-center gap-2'>
                           <Checkbox
                             id={`mode-${mode}-enabled`}
+                            className='relative after:absolute after:-inset-1 pointer-coarse:after:-inset-3.5'
                             checked={Boolean(modeDraft)}
                             onCheckedChange={(v) => {
                               setFormError(null)
@@ -606,7 +618,7 @@ export function PriceOverrideDialog({
                           />
                           <Label
                             htmlFor={`mode-${mode}-enabled`}
-                            className='cursor-pointer text-sm font-normal'
+                            className='flex min-h-6 cursor-pointer items-center py-1 text-sm font-normal pointer-coarse:min-h-11'
                           >
                             {MODE_LABEL[mode]}
                           </Label>
@@ -737,6 +749,39 @@ export function PriceOverrideDialog({
         destructive
         isLoading={reset.isPending}
         handleConfirm={() => reset.mutate()}
+      />
+      <ConfirmDialog
+        open={confirmDeleteTierIndex !== null}
+        onOpenChange={(next) => {
+          if (!next) {
+            setConfirmDeleteTierIndex(null)
+            const target = tierRestoreFocusRef.current
+            tierRestoreFocusRef.current = null
+            if (typeof requestAnimationFrame === 'function') {
+              requestAnimationFrame(() => {
+                if (target?.isConnected) target.focus()
+                else addTierBtnRef.current?.focus()
+              })
+            }
+          }
+        }}
+        title={`删除第 ${(confirmDeleteTierIndex ?? 0) + 1} 档计价？`}
+        desc='确认后将从此价格草稿中移除该长上下文档位（点击保存覆盖后提交生效）。'
+        confirmText='删除档位'
+        destructive
+        isLoading={false}
+        cancelBtnText='取消'
+        handleConfirm={() => {
+          if (confirmDeleteTierIndex === null) return
+          const targetIdx = confirmDeleteTierIndex
+          setFormError(null)
+          tierRestoreFocusRef.current = addTierBtnRef.current
+          setDraft({
+            ...draft,
+            tiers: draft.tiers.filter((_, j) => j !== targetIdx),
+          })
+          setConfirmDeleteTierIndex(null)
+        }}
       />
     </>
   )

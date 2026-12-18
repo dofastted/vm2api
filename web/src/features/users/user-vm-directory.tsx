@@ -4,17 +4,26 @@ import { Link } from '@tanstack/react-router'
 import type { PanelRole } from '@/types/panel-auth'
 import type { UserVmEntry, UserVmRow } from '@/types/panel-users'
 import type { Vm } from '@/types/panel-vm'
-import { ChevronLeft, ChevronRight, Search } from 'lucide-react'
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Info,
+  Search,
+} from 'lucide-react'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from '@/components/ui/popover'
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
 import {
   Select,
   SelectContent,
@@ -57,13 +66,16 @@ function vmState(vm: UserVmEntry): { dot: string; label: string } {
 }
 
 function VmChip({ vm }: { vm: UserVmEntry }) {
+  const [infoOpen, setInfoOpen] = useState(false)
+
   if (vm.kind === 'gemini') {
     const label = vm.name || vm.id
     return (
-      <Popover>
-        <PopoverTrigger asChild>
+      <Dialog open={infoOpen} onOpenChange={setInfoOpen}>
+        <DialogTrigger asChild>
           <button
             type='button'
+            aria-expanded={infoOpen}
             aria-label={`Gemini ${label}，查看环境 ID`}
             className='relative inline-flex min-h-6 cursor-pointer items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-xs hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
           >
@@ -72,52 +84,98 @@ function VmChip({ vm }: { vm: UserVmEntry }) {
             </span>
             <span>{label}</span>
           </button>
-        </PopoverTrigger>
-        <PopoverContent className='w-auto max-w-xs space-y-1 p-2.5 text-xs'>
-          <div className='font-medium'>{label}</div>
-          <div className='font-mono text-muted-foreground'>
-            环境 ID：{vm.id}
-          </div>
-        </PopoverContent>
-      </Popover>
+        </DialogTrigger>
+        {infoOpen ? (
+          <DialogContent className='sm:max-w-xs'>
+            <DialogHeader>
+              <DialogTitle className='text-base'>{label}</DialogTitle>
+              <DialogDescription>Gemini 环境标识</DialogDescription>
+            </DialogHeader>
+            <p className='font-mono text-xs break-all text-muted-foreground'>
+              环境 ID：{vm.id}
+            </p>
+          </DialogContent>
+        ) : null}
+      </Dialog>
     )
   }
   const tier = tierVisual(vm as unknown as Vm)
   const state = vmState(vm)
+  const label = vm.name || vm.id
   const tip = [vm.email, tier.key !== 'none' ? tier.label : null, state.label]
     .filter(Boolean)
     .join(' · ')
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Link
-          to='/vm/$id'
-          params={{ id: vm.id }}
-          className='relative inline-flex min-h-6 items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-xs hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
-        >
-          <span
-            aria-hidden='true'
-            className={cn('size-1.5 shrink-0 rounded-full', state.dot)}
-          />
-          <span>{vm.name || vm.id}</span>
-          {tier.key !== 'none' ? (
+    <span className='inline-flex items-center rounded-md border text-xs'>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Link
+            to='/vm/$id'
+            params={{ id: vm.id }}
+            className='relative inline-flex min-h-6 items-center gap-1.5 rounded-l-md px-1.5 py-0.5 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+          >
             <span
-              className={cn(
-                'rounded px-1 text-[10px] leading-4 font-semibold',
-                tier.badge
-              )}
-            >
-              {tier.label}
+              aria-hidden='true'
+              className={cn('size-1.5 shrink-0 rounded-full', state.dot)}
+            />
+            <span>{label}</span>
+            {tier.key !== 'none' ? (
+              <span
+                className={cn(
+                  'rounded px-1 text-[10px] leading-4 font-semibold',
+                  tier.badge
+                )}
+              >
+                {tier.label}
+              </span>
+            ) : null}
+            <span className='sr-only'>
+              {state.label}
+              {vm.email ? ` · ${vm.email}` : ''}
             </span>
-          ) : null}
-          <span className='sr-only'>
-            {state.label}
-            {vm.email ? ` · ${vm.email}` : ''}
-          </span>
-        </Link>
-      </TooltipTrigger>
-      <TooltipContent>{tip}</TooltipContent>
-    </Tooltip>
+          </Link>
+        </TooltipTrigger>
+        <TooltipContent>{tip}</TooltipContent>
+      </Tooltip>
+      <Dialog open={infoOpen} onOpenChange={setInfoOpen}>
+        <DialogTrigger asChild>
+          <button
+            type='button'
+            aria-expanded={infoOpen}
+            aria-label={`查看 ${label} 详情与状态`}
+            className='relative inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-r-md border-l px-1 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+          >
+            <Info className='size-3' aria-hidden='true' />
+          </button>
+        </DialogTrigger>
+        {infoOpen ? (
+          <DialogContent className='sm:max-w-xs'>
+            <DialogHeader>
+              <DialogTitle className='text-base'>{label}</DialogTitle>
+              <DialogDescription>
+                {[tier.key !== 'none' ? tier.label : null, state.label]
+                  .filter(Boolean)
+                  .join(' · ') || '—'}
+              </DialogDescription>
+            </DialogHeader>
+            <div className='space-y-2 text-xs'>
+              {vm.email ? (
+                <p className='font-mono break-all text-muted-foreground'>
+                  {vm.email}
+                </p>
+              ) : null}
+              <Link
+                to='/vm/$id'
+                params={{ id: vm.id }}
+                className='inline-block text-primary underline underline-offset-4'
+              >
+                打开虚拟机详情
+              </Link>
+            </div>
+          </DialogContent>
+        ) : null}
+      </Dialog>
+    </span>
   )
 }
 
@@ -136,11 +194,12 @@ function VmChips({ vms }: { vms: UserVmEntry[] }) {
           type='button'
           variant='ghost'
           size='sm'
-          className='h-6 px-1.5 text-xs'
+          className='relative h-6 gap-0.5 px-1.5 text-xs pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
           aria-label={`+${hidden}，展开其余虚拟机`}
           onClick={() => setExpanded(true)}
         >
-          +{hidden}
+          <span>+{hidden}</span>
+          <ChevronDown className='size-3' aria-hidden='true' />
         </Button>
       ) : null}
     </div>
@@ -176,7 +235,7 @@ export function UserVmRowsTable({ rows }: { rows: UserVmRow[] }) {
       tabIndex={0}
       role='region'
       aria-label='用户与虚拟机列表'
-      className='overflow-x-auto rounded-md border focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+      className='overflow-x-auto rounded-md border focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none [&_[data-slot=table-container]]:overflow-visible'
     >
       <Table>
         <caption className='sr-only'>用户与虚拟机列表</caption>
@@ -310,35 +369,52 @@ export function UserVmDirectory({
         </span>
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button
-              type='button'
-              variant='outline'
-              size='icon'
-              className='size-8'
-              aria-label='上一页'
-              disabled={page <= 1}
-              onClick={() => onChange({ page: page - 1 })}
+            <span
+              tabIndex={page <= 1 ? 0 : undefined}
+              className={cn('inline-flex', page <= 1 && 'cursor-not-allowed')}
             >
-              <ChevronLeft aria-hidden='true' />
-            </Button>
+              <Button
+                type='button'
+                variant='outline'
+                size='icon'
+                className='size-8'
+                aria-label='上一页'
+                disabled={page <= 1}
+                onClick={() => onChange({ page: page - 1 })}
+              >
+                <ChevronLeft aria-hidden='true' />
+              </Button>
+            </span>
           </TooltipTrigger>
-          <TooltipContent>上一页</TooltipContent>
+          <TooltipContent>
+            {page <= 1 ? '上一页（已是第一页）' : '上一页'}
+          </TooltipContent>
         </Tooltip>
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button
-              type='button'
-              variant='outline'
-              size='icon'
-              className='size-8'
-              aria-label='下一页'
-              disabled={page >= pages}
-              onClick={() => onChange({ page: page + 1 })}
+            <span
+              tabIndex={page >= pages ? 0 : undefined}
+              className={cn(
+                'inline-flex',
+                page >= pages && 'cursor-not-allowed'
+              )}
             >
-              <ChevronRight aria-hidden='true' />
-            </Button>
+              <Button
+                type='button'
+                variant='outline'
+                size='icon'
+                className='size-8'
+                aria-label='下一页'
+                disabled={page >= pages}
+                onClick={() => onChange({ page: page + 1 })}
+              >
+                <ChevronRight aria-hidden='true' />
+              </Button>
+            </span>
           </TooltipTrigger>
-          <TooltipContent>下一页</TooltipContent>
+          <TooltipContent>
+            {page >= pages ? '下一页（已是最后一页）' : '下一页'}
+          </TooltipContent>
         </Tooltip>
       </div>
     </div>

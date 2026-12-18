@@ -1,9 +1,98 @@
-import { describe, expect, it } from 'vitest'
+import {
+  createElement,
+  type ElementType,
+  type FormEvent,
+  type InputHTMLAttributes,
+} from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import { KeyLimitsDialog, parseQuotaUsdText } from './key-limits-dialog'
 import {
   keyLimitsPayload,
   parseModelList,
   type KeyLimitsDraft,
 } from './key-payload'
+
+const formMock = vi.hoisted(() => ({
+  enabled: false,
+  values: [] as unknown[],
+  cursor: 0,
+  inputs: [] as Array<InputHTMLAttributes<HTMLInputElement>>,
+  forms: [] as Array<{ onSubmit?: (e: FormEvent<HTMLFormElement>) => void }>,
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      if (!formMock.enabled) return actual.useState(initial)
+      const index = formMock.cursor++
+      if (index >= formMock.values.length) {
+        formMock.values[index] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        formMock.values[index],
+        (next: unknown) => {
+          formMock.values[index] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(formMock.values[index])
+              : next
+        },
+      ]
+    },
+  }
+})
+
+vi.mock('@/components/ui/dialog', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/dialog')>()
+  const Pass = ({ children }: { children?: React.ReactNode }) =>
+    createElement('div', null, children)
+  return {
+    ...actual,
+    Dialog: Pass,
+    DialogContent: Pass,
+    DialogHeader: Pass,
+    DialogTitle: Pass,
+    DialogDescription: Pass,
+    DialogFooter: Pass,
+  }
+})
+
+function captureFormNodes<Rest extends unknown[], Result>(
+  jsx: (type: ElementType, props: unknown, ...rest: Rest) => Result
+) {
+  return (type: ElementType, props: unknown, ...rest: Rest) => {
+    if (formMock.enabled) {
+      if (type === 'input') {
+        formMock.inputs.push(props as InputHTMLAttributes<HTMLInputElement>)
+      } else if (type === 'form') {
+        formMock.forms.push(
+          props as { onSubmit?: (e: FormEvent<HTMLFormElement>) => void }
+        )
+      }
+    }
+    return jsx(type, props, ...rest)
+  }
+}
+
+vi.mock('react/jsx-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-runtime')>()
+  return {
+    ...actual,
+    jsx: captureFormNodes(actual.jsx),
+    jsxs: captureFormNodes(actual.jsxs),
+  }
+})
+
+vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-dev-runtime')>()
+  return {
+    ...actual,
+    jsxDEV: captureFormNodes(actual.jsxDEV),
+  }
+})
 
 const draft: KeyLimitsDraft = {
   name: ' ops ',
@@ -304,5 +393,98 @@ describe('API key limit payload', () => {
       allowed_pool_ids: ['my-custom-pool'],
       group_type: 'anthropic',
     })
+  })
+
+  it('rejects negative and invalid USD quotas on blur and both click and Enter submit in create and edit modes', () => {
+    expect(parseQuotaUsdText('-5')).toEqual({
+      ok: false,
+      message: 'USD 额度必须是 ≥ 0 的数字',
+    })
+    expect(parseQuotaUsdText('', true)).toEqual({
+      ok: false,
+      message: 'USD 额度必须是 ≥ 0 的数字',
+    })
+    expect(parseQuotaUsdText('0')).toEqual({
+      ok: true,
+      value: 0,
+      formatted: '0',
+    })
+
+    for (const mode of ['create', 'edit'] as const) {
+      formMock.enabled = true
+      formMock.values = []
+      const submitted: KeyLimitsDraft[] = []
+      try {
+        const render = () => {
+          formMock.cursor = 0
+          formMock.inputs = []
+          formMock.forms = []
+          return renderToStaticMarkup(
+            createElement(KeyLimitsDialog, {
+              mode,
+              open: true,
+              onOpenChange: () => {},
+              initial:
+                mode === 'edit'
+                  ? ({
+                      id: 'key_1',
+                      name: 'ops',
+                      category: 'oauth',
+                      quota_usd: 10,
+                    } as never)
+                  : undefined,
+              pending: false,
+              onSubmit: (d) => submitted.push(d),
+            })
+          )
+        }
+
+        render()
+        if (mode === 'create') {
+          const nameInput = formMock.inputs.find(
+            (i) => i.placeholder === 'client-a'
+          )
+          nameInput?.onChange?.({ target: { value: 'ops-key' } } as never)
+          render()
+        }
+
+        const usdInput = () => formMock.inputs.find((i) => i.type === 'number')
+        usdInput()?.onChange?.({
+          target: { value: '-5' },
+          currentTarget: { validity: { badInput: false } },
+        } as never)
+        render()
+
+        // Clicking submit first blurs the USD input: negative value must NOT be overwritten to 0
+        usdInput()?.onBlur?.({
+          currentTarget: { validity: { badInput: false } },
+        } as never)
+        const afterBlurHtml = render()
+        expect(usdInput()?.value).toBe('-5')
+        expect(usdInput()?.['aria-invalid']).toBe(true)
+        expect(afterBlurHtml).toContain('USD 额度必须是 ≥ 0 的数字')
+
+        // Both Enter submit and button-click after blur must block submission
+        formMock.forms[0]?.onSubmit?.({
+          preventDefault: () => {},
+        } as never)
+        expect(submitted).toHaveLength(0)
+
+        // Fixing to a valid non-negative number allows submit with that exact value
+        usdInput()?.onChange?.({
+          target: { value: '12.5' },
+          currentTarget: { validity: { badInput: false } },
+        } as never)
+        render()
+        formMock.forms[0]?.onSubmit?.({
+          preventDefault: () => {},
+        } as never)
+        expect(submitted).toHaveLength(1)
+        expect(submitted[0]?.quota_usd).toBe(12.5)
+      } finally {
+        formMock.enabled = false
+        formMock.values = []
+      }
+    }
   })
 })

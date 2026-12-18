@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { PolicyPrice } from '@/types/panel-pricing'
 import { BadgeDollarSign, Gauge, SlidersHorizontal } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -13,6 +13,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DialogTrigger,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -87,6 +88,7 @@ export function ModelRow({
   onPass1m,
 }: Props) {
   const uid = useId()
+  const configBtnRef = useRef<HTMLButtonElement>(null)
   const on = model.enabled !== false
   const win = contextWindowLabel(model)
   const caps = model.capabilities || {}
@@ -264,22 +266,32 @@ export function ModelRow({
               />
               <span>启用</span>
             </Label>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              className='gap-1.5'
-              aria-label={`配置 ${displayName}`}
-              onClick={onToggleOpen}
-            >
-              <SlidersHorizontal className='size-3.5' aria-hidden='true' />
-              配置
-            </Button>
+            <DialogTrigger asChild>
+              <Button
+                ref={configBtnRef}
+                type='button'
+                size='sm'
+                variant='outline'
+                className='gap-1.5'
+                aria-label={`配置 ${displayName}`}
+              >
+                <SlidersHorizontal className='size-3.5' aria-hidden='true' />
+                配置
+              </Button>
+            </DialogTrigger>
           </div>
         </div>
       </div>
 
-      <DialogContent className='max-h-[min(92svh,760px)] overflow-y-auto sm:max-w-3xl'>
+      <DialogContent
+        className='max-h-[min(92svh,760px)] overflow-y-auto sm:max-w-3xl'
+        onCloseAutoFocus={(e) => {
+          if (configBtnRef.current?.isConnected) {
+            e.preventDefault()
+            configBtnRef.current.focus()
+          }
+        }}
+      >
         <DialogHeader className='gap-3'>
           <div className='flex items-start gap-3'>
             <div className='grid size-11 shrink-0 place-items-center rounded-xl bg-muted ring-1 ring-border/70'>

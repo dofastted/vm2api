@@ -1,12 +1,21 @@
-import { useId, useMemo, useState } from 'react'
+import { lazy, Suspense, useId, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { PricingEntry } from '@/types/panel-pricing'
-import { Pencil, RefreshCw } from 'lucide-react'
+import { RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { fmtAgo, fmtNum } from '@/lib/format'
-import { Badge } from '@/components/ui/badge'
+import { cn } from '@/lib/utils'
+import { Badge, badgeVariants } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import {
@@ -17,11 +26,6 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from '@/components/ui/tooltip'
 import { EmptyState } from '@/components/empty-state'
 import { QueryGate } from '@/components/query-gate'
 import {
@@ -39,8 +43,13 @@ import {
   invalidatePricing,
   pricingQueryOptions,
 } from '@/features/models/queries'
-import { RepriceDialog } from '@/features/models/reprice-dialog'
 import { type ModelsDevSyncResult, modelsDevSyncOutcome } from './page-messages'
+
+const RepriceDialog = lazy(() =>
+  import('@/features/models/reprice-dialog').then((m) => ({
+    default: m.RepriceDialog,
+  }))
+)
 
 function modelsDevCopy(status: {
   fetched_at: string | null
@@ -66,29 +75,35 @@ function modelsDevCopy(status: {
   }
 }
 
-function DiffMark({ entry }: { entry: PricingEntry }) {
+export function DiffMark({ entry }: { entry: PricingEntry }) {
+  const [open, setOpen] = useState(false)
   if (!entry.diff) return null
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Badge
-          asChild
-          variant='outline'
-          className='relative min-h-6 cursor-pointer font-mono pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <button
+          type='button'
+          aria-expanded={open}
+          aria-label={`差异：查看 ${entry.id} 内置与 models.dev 价格差异`}
+          className={cn(
+            badgeVariants({ variant: 'outline' }),
+            'relative cursor-pointer overflow-visible font-mono after:absolute after:-inset-1 pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+          )}
         >
-          <button
-            type='button'
-            aria-label={`差异：查看 ${entry.id} 内置与 models.dev 价格差异`}
-          >
-            差异
-          </button>
-        </Badge>
-      </TooltipTrigger>
-      <TooltipContent className='max-w-xs space-y-1'>
-        <p>内置 {fmtBaseRates(entry.builtin)}</p>
-        <p>models.dev {fmtBaseRates(entry.models_dev)}</p>
-      </TooltipContent>
-    </Tooltip>
+          差异
+        </button>
+      </DialogTrigger>
+      <DialogContent className='sm:max-w-sm'>
+        <DialogHeader>
+          <DialogTitle className='font-mono text-base'>{entry.id}</DialogTitle>
+          <DialogDescription>内置价目与 models.dev 价格对比</DialogDescription>
+        </DialogHeader>
+        <div className='space-y-1.5 text-sm'>
+          <p>内置 {fmtBaseRates(entry.builtin)}</p>
+          <p>models.dev {fmtBaseRates(entry.models_dev)}</p>
+        </div>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -295,7 +310,19 @@ function CatalogTable({
                       aria-label={`覆盖 ${row.id} 价格`}
                       onClick={() => onEdit(row)}
                     >
-                      <Pencil className='size-3.5' aria-hidden='true' />
+                      <svg
+                        viewBox='0 0 24 24'
+                        fill='none'
+                        stroke='currentColor'
+                        strokeWidth='2'
+                        strokeLinecap='round'
+                        strokeLinejoin='round'
+                        className='size-3.5'
+                        aria-hidden='true'
+                      >
+                        <path d='M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z' />
+                        <path d='m15 5 4 4' />
+                      </svg>
                       覆盖
                     </Button>
                   </TableCell>
@@ -434,7 +461,11 @@ export function PricingTab() {
           if (!next) setEdit(null)
         }}
       />
-      <RepriceDialog open={repriceOpen} onOpenChange={setRepriceOpen} />
+      {repriceOpen ? (
+        <Suspense fallback={null}>
+          <RepriceDialog open onOpenChange={setRepriceOpen} />
+        </Suspense>
+      ) : null}
     </QueryGate>
   )
 }

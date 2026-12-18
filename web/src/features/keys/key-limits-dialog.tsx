@@ -48,6 +48,24 @@ const DAYS = [0, 7, 30, 90, 365]
 
 export type { KeyLimitsDraft } from './key-payload'
 
+export const QUOTA_USD_ERROR = 'USD 额度必须是 ≥ 0 的数字'
+
+export function parseQuotaUsdText(
+  raw: string,
+  badInput = false
+):
+  | { ok: true; value: number; formatted: string }
+  | { ok: false; message: string } {
+  if (badInput) return { ok: false, message: QUOTA_USD_ERROR }
+  const trimmed = raw.trim()
+  if (trimmed === '') return { ok: true, value: 0, formatted: '0' }
+  const n = Number(trimmed)
+  if (!Number.isFinite(n) || n < 0) {
+    return { ok: false, message: QUOTA_USD_ERROR }
+  }
+  return { ok: true, value: n, formatted: trimmed }
+}
+
 function withCurrent(opts: number[], current: number): number[] {
   if (opts.includes(current)) return opts
   return [...opts, current].sort((a, b) => a - b)
@@ -126,6 +144,26 @@ function NumSelect({
   )
 }
 
+export type KeyLimitsDialogProps = {
+  mode: 'create' | 'edit'
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  initial?: ApiKeyItem | null
+  pending: boolean
+  onSubmit: (draft: KeyLimitsDraft) => void
+  vms?: Vm[]
+  vmsReady?: boolean
+  vmsError?: boolean
+  pools?: SchedulerPool[]
+  poolsLoading?: boolean
+  poolsError?: boolean
+  channels?: ApiEndpoint[]
+  channelsLoading?: boolean
+  channelsError?: boolean
+  users?: PanelUser[]
+  geminiEnvs?: GeminiEnvironment[]
+}
+
 export function KeyLimitsDialog({
   mode,
   open,
@@ -144,93 +182,30 @@ export function KeyLimitsDialog({
   channelsError,
   users,
   geminiEnvs,
-}: {
-  mode: 'create' | 'edit'
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  initial?: ApiKeyItem | null
-  pending: boolean
-  onSubmit: (draft: KeyLimitsDraft) => void
-  vms?: Vm[]
-  vmsReady?: boolean
-  vmsError?: boolean
-  pools?: SchedulerPool[]
-  poolsLoading?: boolean
-  poolsError?: boolean
-  channels?: ApiEndpoint[]
-  channelsLoading?: boolean
-  channelsError?: boolean
-  users?: PanelUser[]
-  geminiEnvs?: GeminiEnvironment[]
-}) {
+}: KeyLimitsDialogProps) {
   const uid = useId()
-  const [draft, setDraft] = useState<KeyLimitsDraft>(blankDraft())
-  const [quotaUsdText, setQuotaUsdText] = useState('0')
+  const isAdmin = pools !== undefined
+  const [draft, setDraft] = useState<KeyLimitsDraft>(() =>
+    buildDraftFor(mode, initial, isAdmin)
+  )
+  const [quotaUsdText, setQuotaUsdText] = useState(() =>
+    String(buildDraftFor(mode, initial, isAdmin).quota_usd)
+  )
+  const [quotaUsdBadInput, setQuotaUsdBadInput] = useState(false)
   const [submitError, setSubmitError] = useState<{
     fieldId: string
     message: string
   } | null>(null)
-  const isAdmin = pools !== undefined
 
   useEffect(() => {
     if (!open) {
       setSubmitError(null)
+      setQuotaUsdBadInput(false)
       return
     }
     setSubmitError(null)
-    if (mode === 'edit' && initial) {
-      const defPool = initial.default_pool_id || initial.vm_pool_id || ''
-      const allowedPools = [
-        ...new Set([
-          ...(initial.allowed_pool_ids || []),
-          ...(defPool ? [defPool] : []),
-        ]),
-      ]
-      const bindingMode: PoolBindingMode =
-        initial.pool_binding_mode === 'strict_pool' ||
-        (initial.pool_binding_mode == null && Boolean(defPool))
-          ? 'strict_pool'
-          : 'legacy_scope'
-      const group = groupOf(initial.group_type)
-      const usd = Number(initial.quota_usd ?? 0)
-      setQuotaUsdText(String(usd))
-      setDraft({
-        name: initial.name || '',
-        category:
-          initial.category === 'api'
-            ? 'api'
-            : initial.category === 'all'
-              ? 'all'
-              : 'oauth',
-        api_endpoint_id: initial.api_endpoint_id || '',
-        permission_tier: initial.permission_tier || 'platform',
-        owner_id: initial.owner_id ?? '',
-        allowed_endpoints: initial.allowed_endpoints || [],
-        allowed_gemini_envs: initial.allowed_gemini_envs || [],
-        ...(isAdmin
-          ? {
-              device_id_trust:
-                initial.device_id_trust === 'untrusted'
-                  ? ('untrusted' as const)
-                  : ('trusted' as const),
-              pool_binding_mode: bindingMode,
-              default_pool_id: defPool,
-              allowed_pool_ids: allowedPools,
-              vm_pool_id: defPool,
-            }
-          : {}),
-        max_concurrency: Number(initial.max_concurrency ?? 20),
-        quota_requests: Number(initial.quota_requests ?? 0),
-        quota_usd: usd,
-        rpm: Number(initial.rpm ?? 0),
-        expires_in_days: 0,
-        group_type: group,
-        allowed_vms: group === 'all' ? [] : initial.allowed_vms || [],
-        allowed_models: (initial.allowed_models || []).join(', '),
-      })
-      return
-    }
-    const next = blankDraft(isAdmin)
+    setQuotaUsdBadInput(false)
+    const next = buildDraftFor(mode, initial, isAdmin)
     setQuotaUsdText(String(next.quota_usd))
     setDraft(next)
   }, [open, mode, initial, isAdmin])
@@ -271,6 +246,12 @@ export function KeyLimitsDialog({
   const errorMsgId = `${uid}-submit-error`
 
   function focusField(fieldId: string) {
+    if (
+      typeof document === 'undefined' ||
+      typeof requestAnimationFrame !== 'function'
+    ) {
+      return
+    }
     requestAnimationFrame(() => {
       document.getElementById(fieldId)?.focus()
     })
@@ -284,11 +265,10 @@ export function KeyLimitsDialog({
       focusField(fieldId)
       return
     }
-    const trimmedUsd = quotaUsdText.trim()
-    const parsedUsd = trimmedUsd === '' ? 0 : Number(trimmedUsd)
-    if (!Number.isFinite(parsedUsd) || parsedUsd < 0) {
+    const parsedUsd = parseQuotaUsdText(quotaUsdText, quotaUsdBadInput)
+    if (!parsedUsd.ok) {
       const fieldId = `${uid}-quota-usd`
-      setSubmitError({ fieldId, message: 'USD 额度必须是 ≥ 0 的数字' })
+      setSubmitError({ fieldId, message: parsedUsd.message })
       focusField(fieldId)
       return
     }
@@ -332,7 +312,7 @@ export function KeyLimitsDialog({
       return
     }
     setSubmitError(null)
-    onSubmit({ ...selection.draft, quota_usd: parsedUsd })
+    onSubmit({ ...selection.draft, quota_usd: parsedUsd.value })
   }
 
   return (
@@ -466,22 +446,40 @@ export function KeyLimitsDialog({
                   value={quotaUsdText}
                   onChange={(e) => {
                     const next = e.target.value
-                    setSubmitError(null)
+                    const badInput = Boolean(
+                      e.currentTarget?.validity?.badInput
+                    )
                     setQuotaUsdText(next)
-                    if (next.trim() === '') return
-                    const n = Number(next)
-                    if (Number.isFinite(n) && n >= 0) {
-                      setDraft((d) => ({ ...d, quota_usd: n }))
+                    setQuotaUsdBadInput(badInput)
+                    const parsed = parseQuotaUsdText(next, badInput)
+                    if (!parsed.ok) {
+                      setSubmitError({
+                        fieldId: `${uid}-quota-usd`,
+                        message: parsed.message,
+                      })
+                      return
+                    }
+                    setQuotaUsdText(next)
+                    setDraft((d) => ({ ...d, quota_usd: parsed.value }))
+                    if (submitError?.fieldId === `${uid}-quota-usd`) {
+                      setSubmitError(null)
                     }
                   }}
-                  onBlur={() => {
-                    const n = Number(quotaUsdText)
-                    const clamped =
-                      quotaUsdText.trim() === '' || !Number.isFinite(n) || n < 0
-                        ? 0
-                        : n
-                    setQuotaUsdText(String(clamped))
-                    setDraft((d) => ({ ...d, quota_usd: clamped }))
+                  onBlur={(e) => {
+                    const badInput = Boolean(
+                      e.currentTarget?.validity?.badInput ?? quotaUsdBadInput
+                    )
+                    setQuotaUsdBadInput(badInput)
+                    const parsed = parseQuotaUsdText(quotaUsdText, badInput)
+                    if (!parsed.ok) {
+                      setSubmitError({
+                        fieldId: `${uid}-quota-usd`,
+                        message: parsed.message,
+                      })
+                      return
+                    }
+                    setQuotaUsdText(parsed.formatted)
+                    setDraft((d) => ({ ...d, quota_usd: parsed.value }))
                   }}
                 />
               </Field>
@@ -1218,6 +1216,64 @@ export function KeyLimitsDialog({
       </DialogContent>
     </Dialog>
   )
+}
+
+function buildDraftFor(
+  mode: 'create' | 'edit',
+  initial: ApiKeyItem | null | undefined,
+  isAdmin: boolean
+): KeyLimitsDraft {
+  if (mode === 'edit' && initial) {
+    const defPool = initial.default_pool_id || initial.vm_pool_id || ''
+    const allowedPools = [
+      ...new Set([
+        ...(initial.allowed_pool_ids || []),
+        ...(defPool ? [defPool] : []),
+      ]),
+    ]
+    const bindingMode: PoolBindingMode =
+      initial.pool_binding_mode === 'strict_pool' ||
+      (initial.pool_binding_mode == null && Boolean(defPool))
+        ? 'strict_pool'
+        : 'legacy_scope'
+    const group = groupOf(initial.group_type)
+    const usd = Number(initial.quota_usd ?? 0)
+    return {
+      name: initial.name || '',
+      category:
+        initial.category === 'api'
+          ? 'api'
+          : initial.category === 'all'
+            ? 'all'
+            : 'oauth',
+      api_endpoint_id: initial.api_endpoint_id || '',
+      permission_tier: initial.permission_tier || 'platform',
+      owner_id: initial.owner_id ?? '',
+      allowed_endpoints: initial.allowed_endpoints || [],
+      allowed_gemini_envs: initial.allowed_gemini_envs || [],
+      ...(isAdmin
+        ? {
+            device_id_trust:
+              initial.device_id_trust === 'untrusted'
+                ? ('untrusted' as const)
+                : ('trusted' as const),
+            pool_binding_mode: bindingMode,
+            default_pool_id: defPool,
+            allowed_pool_ids: allowedPools,
+            vm_pool_id: defPool,
+          }
+        : {}),
+      max_concurrency: Number(initial.max_concurrency ?? 20),
+      quota_requests: Number(initial.quota_requests ?? 0),
+      quota_usd: usd,
+      rpm: Number(initial.rpm ?? 0),
+      expires_in_days: 0,
+      group_type: group,
+      allowed_vms: group === 'all' ? [] : initial.allowed_vms || [],
+      allowed_models: (initial.allowed_models || []).join(', '),
+    }
+  }
+  return blankDraft(isAdmin)
 }
 
 function blankDraft(isAdmin = false): KeyLimitsDraft {

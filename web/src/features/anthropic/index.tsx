@@ -1,19 +1,19 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import {
+  type ReactNode,
+  Suspense,
+  lazy,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { VIEW_TITLES } from '@/config/nav'
 import type {
   ApiEndpoint,
   ApiEndpointsPayload,
 } from '@/types/panel-api-endpoints'
-import {
-  Boxes,
-  MoreHorizontal,
-  Play,
-  Plus,
-  RefreshCw,
-  Save,
-  Trash2,
-} from 'lucide-react'
 import { toast } from 'sonner'
 import { ApiError, api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
@@ -28,12 +28,6 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from '@/components/ui/popover'
 import {
   Select,
   SelectContent,
@@ -78,6 +72,68 @@ import {
   endpointSaveRequest,
   patchCachedApiEndpoint,
 } from './endpoint-save'
+
+const ProxyPopover = lazy(() => import('./proxy-popover'))
+
+const MAX_TOKENS_ERR = 'max_tokens 必须是正整数（≥ 1）'
+const SPIN_D =
+  'M3 12a9 9 0 0 1 15-6.7L21 8M21 3v5h-5M21 12a9 9 0 0 1-15 6.7L3 16M8 16H3v5'
+
+function MiniIcon({ d, cls = 'size-4' }: { d: string; cls?: string }) {
+  return (
+    <svg
+      viewBox='0 0 24 24'
+      fill='none'
+      stroke='currentColor'
+      strokeWidth='2'
+      strokeLinecap='round'
+      strokeLinejoin='round'
+      className={cls}
+      aria-hidden='true'
+    >
+      <path d={d} />
+    </svg>
+  )
+}
+
+function Tip({
+  text,
+  wrap = true,
+  children,
+}: {
+  text?: string
+  wrap?: boolean
+  children: ReactNode
+}) {
+  return text ? (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        {wrap ? (
+          <span tabIndex={0} className='inline-flex cursor-not-allowed'>
+            {children}
+          </span>
+        ) : (
+          children
+        )}
+      </TooltipTrigger>
+      <TooltipContent>{text}</TooltipContent>
+    </Tooltip>
+  ) : (
+    children
+  )
+}
+
+const SR_LBL = 'mb-1 block text-xs text-muted-foreground @2xl/content:sr-only'
+const FORM_LBL = 'mb-1 block text-sm leading-none font-medium'
+const EP_GRID =
+  'grid gap-2 @2xl/content:grid-cols-[minmax(10rem,1.1fr)_8rem_minmax(0,1.4fr)_8rem_auto]'
+const POST_HDR = { 'content-type': 'application/json' }
+const onErr = (e: Error) => toast.error(e.message)
+
+function focusLater(el?: HTMLElement | null) {
+  if (el?.isConnected && typeof requestAnimationFrame === 'function')
+    requestAnimationFrame(() => el.focus())
+}
 
 type ModelList = {
   models?: { id?: string; name?: string; alias?: string }[]
@@ -128,8 +184,12 @@ export function AnthropicConsolePage() {
     [allEndpoints, protocol]
   )
   const defaultUrl = API_DEFAULTS[protocol].baseUrl
-  const [deleteId, setDeleteId] = useState<string | null>(null)
+  const [removeId, setRemoveId] = useState<string | null>(null)
+  const [inFlight, setInFlight] = useState<string[]>([])
+  const inFlightRef = useRef(new Set<string>())
+  const moreTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({})
   const [openProxy, setOpenProxy] = useState<string | null>(null)
+  const epKey = apiEndpointsQueryOptions().queryKey
   const [selectedModel, setModel] = useState('')
   const models = useMemo(
     () => [
@@ -185,20 +245,25 @@ export function AnthropicConsolePage() {
     firstInputRef.current?.focus()
   }, [loaded, stored.error])
 
+  function mapRow(id: string, fn: (row: EndpointDraft) => EndpointDraft) {
+    setEndpoints((c) => c.map((r) => (r.id === id ? fn(r) : r)))
+  }
+
+  function syncEps() {
+    return qc.invalidateQueries({ queryKey: epKey })
+  }
+
   function patchEndpoint(id: string, patch: Partial<EndpointDraft>) {
-    setEndpoints((current) =>
-      current.map((item) => {
-        if (item.id !== id) return item
-        const changedSource = (
-          ['baseUrl', 'authScheme', 'apiKey', 'proxyId'] as const
-        ).some((field) => field in patch && patch[field] !== item[field])
-        return {
-          ...item,
-          ...(changedSource ? { fetchedModels: undefined } : {}),
-          ...patch,
-        }
-      })
-    )
+    mapRow(id, (item) => {
+      const changed = (
+        ['baseUrl', 'authScheme', 'apiKey', 'proxyId'] as const
+      ).some((f) => f in patch && patch[f] !== item[f])
+      return {
+        ...item,
+        ...(changed ? { fetchedModels: undefined } : {}),
+        ...patch,
+      }
+    })
   }
 
   function proxyName(id: string) {
@@ -223,7 +288,7 @@ export function AnthropicConsolePage() {
     mutationFn: (index: number | null) =>
       api<ConsoleResult>('/api/panel/api/messages', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: POST_HDR,
         body: JSON.stringify({
           model: model.trim(),
           max_tokens: Number(maxTokens),
@@ -246,117 +311,109 @@ export function AnthropicConsolePage() {
       if (data.ok === false)
         toast.error(data.error || `上游返回 ${data.status || ''}`)
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: onErr,
   })
 
+  function markFlight(keys: string[], active: boolean) {
+    keys.forEach((k) =>
+      active ? inFlightRef.current.add(k) : inFlightRef.current.delete(k)
+    )
+    setInFlight([...inFlightRef.current])
+  }
+
   const fetchModels = useMutation({
-    mutationFn: (endpointId?: string) => {
-      const endpoint = endpoints.find(
-        (item) =>
-          (!endpointId || item.id === endpointId) &&
-          (item.apiKey.trim() || item.keyId)
-      )
-      if (!endpoint) throw new Error('先保存或填写一把密钥')
+    mutationFn: ({
+      endpoint,
+    }: {
+      endpoint: EndpointDraft
+      bottom: boolean
+    }) => {
       const request = endpointModelRequest(endpoint)
       return api<ModelList>(request.path, {
         method: 'POST',
         body: JSON.stringify(request.body),
       }).then((data) => ({ data, endpoint, request }))
     },
+    onSettled: (_d, _e, v) =>
+      markFlight(
+        v.bottom ? [`f:${v.endpoint.id}`, 'fb'] : [`f:${v.endpoint.id}`],
+        false
+      ),
     onSuccess: ({ data, endpoint, request }) => {
-      const seen: Record<string, true> = {}
-      const ids: string[] = []
-      for (const item of data.models || []) {
-        const id = (item.alias || item.name || item.id || '').trim()
-        if (!id || seen[id]) continue
-        seen[id] = true
-        ids.push(id)
-      }
-      setEndpoints((current) =>
-        current.map((row) => {
-          if (
-            row.id !== endpoint.id ||
-            JSON.stringify(endpointModelRequest(row)) !==
-              JSON.stringify(request)
-          )
-            return row
-          return request.apply
+      const ids = [
+        ...new Set(
+          (data.models || [])
+            .map((m) => (m.alias || m.name || m.id || '').trim())
+            .filter(Boolean)
+        ),
+      ]
+      mapRow(endpoint.id, (row) =>
+        JSON.stringify(endpointModelRequest(row)) !== JSON.stringify(request)
+          ? row
+          : request.apply
             ? {
                 ...row,
                 savedModels: (data.item?.models || []).map(
-                  (item) => item.alias || item.name
+                  (m) => m.alias || m.name
                 ),
                 fetchedModels: undefined,
               }
             : { ...row, fetchedModels: ids }
-        })
       )
       if (!ids.length) toast.error('上游没有返回模型')
       else if (request.apply) toast.success(`已保存 ${ids.length} 个上游模型`)
       else toast.success(`获取到 ${ids.length} 个模型，保存渠道后生效`)
-      if (request.apply)
-        qc.invalidateQueries({ queryKey: apiEndpointsQueryOptions().queryKey })
+      if (request.apply) syncEps()
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: onErr,
   })
   const save = useMutation({
-    mutationFn: async (item: EndpointDraft) => {
+    mutationFn: (item: EndpointDraft) => {
       const request = endpointSaveRequest(item, model)
       return api<{ item?: ApiEndpoint }>(request.path, {
         method: request.method,
-        headers: { 'content-type': 'application/json' },
+        headers: POST_HDR,
         body: JSON.stringify(request.body),
       })
     },
+    onSettled: (_d, _e, item) => markFlight([`s:${item.id}`], false),
     onSuccess: async (data, item) => {
       const saved = data.item
       if (saved?.id) {
         const savedBodyPolicy = asBodyPolicy(
           saved.body_policy ?? item.bodyPolicy
         )
-        setEndpoints((current) =>
-          current.map((row) =>
-            row.id === item.id
-              ? {
-                  ...row,
-                  storedId: saved.id,
-                  keyId: saved.api_key_entries?.[0]?.id || row.keyId,
-                  keyEntries:
-                    saved.api_key_entries as EndpointDraft['keyEntries'],
-                  apiKey: '',
-                  fetchedModels: undefined,
-                  bodyPolicy: savedBodyPolicy,
-                  savedModels: (saved.models || []).map(
-                    (m) => m.alias || m.name
-                  ),
-                  stored: {
-                    protocol: item.protocol,
-                    riskReviewEnabled: item.riskReviewEnabled === true,
-                    bodyPolicy: savedBodyPolicy,
-                    baseUrl: item.baseUrl.trim() || defaultUrl,
-                    authScheme: item.authScheme,
-                    headers: row.stored?.headers,
-                    proxyId: item.proxyId,
-                  },
-                }
-              : row
-          )
-        )
-        qc.setQueryData<ApiEndpointsPayload>(
-          apiEndpointsQueryOptions().queryKey,
-          (prev) => patchCachedApiEndpoint(prev, saved)
+        mapRow(item.id, (row) => ({
+          ...row,
+          storedId: saved.id,
+          keyId: saved.api_key_entries?.[0]?.id || row.keyId,
+          keyEntries: saved.api_key_entries as EndpointDraft['keyEntries'],
+          apiKey: '',
+          fetchedModels: undefined,
+          bodyPolicy: savedBodyPolicy,
+          savedModels: (saved.models || []).map((m) => m.alias || m.name),
+          stored: {
+            protocol: item.protocol,
+            riskReviewEnabled: item.riskReviewEnabled === true,
+            bodyPolicy: savedBodyPolicy,
+            baseUrl: item.baseUrl.trim() || defaultUrl,
+            authScheme: item.authScheme,
+            headers: row.stored?.headers,
+            proxyId: item.proxyId,
+          },
+        }))
+        qc.setQueryData<ApiEndpointsPayload>(epKey, (prev) =>
+          patchCachedApiEndpoint(prev, saved)
         )
       }
       toast.success('已接入 API 密钥路径')
-      await qc.invalidateQueries({
-        queryKey: apiEndpointsQueryOptions().queryKey,
-      })
+      await syncEps()
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: onErr,
   })
 
   const saveBodyPolicy = useMutation({
-    mutationFn: async (vars: {
+    mutationFn: (vars: {
       id: string
       storedId: string
       next: BodyPolicy
@@ -365,80 +422,60 @@ export function AnthropicConsolePage() {
       const request = endpointBodyPolicyRequest(vars.storedId, vars.next)
       return api<{ item?: ApiEndpoint }>(request.path, {
         method: request.method,
-        headers: { 'content-type': 'application/json' },
+        headers: POST_HDR,
         body: JSON.stringify(request.body),
       })
     },
     onSuccess: async (data, vars) => {
       const persisted = asBodyPolicy(data.item?.body_policy ?? vars.next)
-      setEndpoints((current) =>
-        current.map((row) =>
-          row.id === vars.id
+      mapRow(vars.id, (row) => ({
+        ...row,
+        bodyPolicy: persisted,
+        stored: row.stored
+          ? { ...row.stored, bodyPolicy: persisted }
+          : row.stored,
+      }))
+      qc.setQueryData<ApiEndpointsPayload>(epKey, (prev) =>
+        data.item
+          ? patchCachedApiEndpoint(prev, data.item)
+          : prev
             ? {
-                ...row,
-                bodyPolicy: persisted,
-                stored: row.stored
-                  ? { ...row.stored, bodyPolicy: persisted }
-                  : row.stored,
+                ...prev,
+                items: prev.items?.map((entry) =>
+                  entry.id === vars.storedId
+                    ? { ...entry, body_policy: persisted }
+                    : entry
+                ),
               }
-            : row
-        )
-      )
-      qc.setQueryData<ApiEndpointsPayload>(
-        apiEndpointsQueryOptions().queryKey,
-        (prev) =>
-          data.item
-            ? patchCachedApiEndpoint(prev, data.item)
             : prev
-              ? {
-                  ...prev,
-                  items: prev.items?.map((entry) =>
-                    entry.id === vars.storedId
-                      ? { ...entry, body_policy: persisted }
-                      : entry
-                  ),
-                }
-              : prev
       )
       toast.success(
         persisted === 'caller'
           ? '已开启转发调用方原始正文'
           : '已关闭转发原始正文，改用项目人设注入'
       )
-      await qc.invalidateQueries({
-        queryKey: apiEndpointsQueryOptions().queryKey,
-      })
+      await syncEps()
     },
     onError: (error: Error, vars) => {
-      setEndpoints((current) =>
-        current.map((row) =>
-          row.id === vars.id && asBodyPolicy(row.bodyPolicy) === vars.next
-            ? { ...row, bodyPolicy: vars.prev }
-            : row
-        )
+      mapRow(vars.id, (row) =>
+        asBodyPolicy(row.bodyPolicy) === vars.next
+          ? { ...row, bodyPolicy: vars.prev }
+          : row
       )
-      toast.error(error.message)
+      onErr(error)
     },
   })
 
-  const deleteTarget = endpoints.find((item) => item.id === deleteId)
-  const busy =
-    testing !== null ||
-    save.isPending ||
-    saveBodyPolicy.isPending ||
-    fetchModels.isPending
-
   function parseMaxTokens(raw: string): number | null {
-    const trimmed = raw.trim()
-    if (!/^[1-9]\d*$/.test(trimmed)) return null
-    const parsed = Number(trimmed)
-    return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null
+    const t = raw.trim()
+    const n = Number(t)
+    return /^[1-9]\d*$/.test(t) && Number.isSafeInteger(n) ? n : null
   }
 
   function submitTest(index: number | null) {
     if (parseMaxTokens(maxTokens) == null) {
-      setMaxTokensError('max_tokens 必须是正整数（≥ 1）')
-      requestAnimationFrame(() => maxTokensRef.current?.focus())
+      setMaxTokensError(MAX_TOKENS_ERR)
+      focusLater(maxTokensRef.current)
       return
     }
     setMaxTokensError('')
@@ -467,18 +504,62 @@ export function AnthropicConsolePage() {
     },
     onSuccess: async (storedId, item) => {
       discardRow(item.id)
-      setDeleteId(null)
-      const queryKey = apiEndpointsQueryOptions().queryKey
-      qc.setQueryData<ApiEndpointsPayload>(queryKey, (prev) =>
+      setRemoveId(null)
+      qc.setQueryData<ApiEndpointsPayload>(epKey, (prev) =>
         prev
           ? { ...prev, items: prev.items?.filter((ep) => ep.id !== storedId) }
           : prev
       )
       toast.success('已删除 API 渠道')
-      await qc.invalidateQueries({ queryKey })
+      await syncEps()
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: onErr,
   })
+
+  const dialogEndpoint = endpoints.find((item) => item.id === removeId)
+  const isDiscard = !dialogEndpoint?.storedId
+  const busy =
+    testing !== null ||
+    inFlight.length > 0 ||
+    saveBodyPolicy.isPending ||
+    remove.isPending
+  const rowLockReason = (id: string, hasKey: boolean) =>
+    inFlight.includes(`s:${id}`)
+      ? '保存中'
+      : inFlight.includes(`f:${id}`)
+        ? '获取中'
+        : hasKey
+          ? ''
+          : '缺密钥'
+  const bottomFetchTarget = endpoints.find(endpointHasTestableKey)
+  const bottomFetchReason = inFlight.includes('fb')
+    ? '获取中'
+    : bottomFetchTarget
+      ? rowLockReason(bottomFetchTarget.id, true)
+      : '缺密钥'
+
+  function startRowAction(kind: 'save' | 'fetch', target?: EndpointDraft) {
+    const endpoint = target ?? bottomFetchTarget
+    if (!endpoint) {
+      toast.error('先保存或填写一把密钥')
+      return
+    }
+    const bottom = !target && kind === 'fetch'
+    if (
+      inFlightRef.current.has(`s:${endpoint.id}`) ||
+      inFlightRef.current.has(`f:${endpoint.id}`) ||
+      (bottom && inFlightRef.current.has('fb')) ||
+      !endpointHasTestableKey(endpoint)
+    )
+      return
+    if (kind === 'save') {
+      markFlight([`s:${endpoint.id}`], true)
+      save.mutate(endpoint)
+      return
+    }
+    markFlight(bottom ? [`f:${endpoint.id}`, 'fb'] : [`f:${endpoint.id}`], true)
+    fetchModels.mutate({ endpoint, bottom })
+  }
 
   return (
     <PageHeader
@@ -486,12 +567,7 @@ export function AnthropicConsolePage() {
       description='配置上游 API 渠道。客户端密钥、调用日志和风险策略分别在密钥、日志和风险审计页。'
     >
       <QueryGate
-        loading={
-          stored.isPending ||
-          stored.isLoading ||
-          (!stored.data && !stored.error) ||
-          (Boolean(stored.data) && !loaded)
-        }
+        loading={!loaded && !stored.error}
         error={stored.error}
         skeleton={
           <div aria-busy='true' className='space-y-3'>
@@ -510,9 +586,8 @@ export function AnthropicConsolePage() {
               <Button
                 key={kind}
                 variant={protocol === kind ? 'secondary' : 'outline'}
-                disabled={
-                  testing !== null || fetchModels.isPending || save.isPending
-                }
+                disabled={busy}
+                title={busy ? '请求进行中，暂不可切换' : undefined}
                 aria-pressed={protocol === kind}
                 onClick={() => {
                   setProtocol(kind)
@@ -523,15 +598,23 @@ export function AnthropicConsolePage() {
               </Button>
             ))}
           </div>
-          <div>
-            <div className='mb-2 hidden grid-cols-[minmax(10rem,1.1fr)_8rem_minmax(0,1.4fr)_8rem_auto] gap-2 px-1 text-xs text-muted-foreground @2xl/content:grid'>
-              <span>地址</span>
-              <span>认证</span>
-              <span>密钥</span>
-              <span>代理</span>
-              <span />
+          <div role='table' aria-label='API 渠道列表'>
+            <div
+              role='rowgroup'
+              className='sr-only @2xl/content:not-sr-only @2xl/content:mb-2'
+            >
+              <div
+                role='row'
+                className={`${EP_GRID} px-1 text-xs text-muted-foreground`}
+              >
+                {['地址', '认证', '密钥', '代理', '操作'].map((h) => (
+                  <span key={h} role='columnheader'>
+                    {h}
+                  </span>
+                ))}
+              </div>
             </div>
-            <div className='divide-y rounded-md border'>
+            <div role='none' className='divide-y rounded-md border'>
               {endpoints.map((item, index) => {
                 const result = results[item.id]
                 const custom = item.baseUrl.trim() !== defaultUrl
@@ -544,18 +627,31 @@ export function AnthropicConsolePage() {
                   storedEndpoint?.api_key_entries ?? item.keyEntries,
                   now
                 )
+                const rowSaving = inFlight.includes(`s:${item.id}`)
+                const rowFetching = inFlight.includes(`f:${item.id}`)
+                const hasRowKey = endpointHasTestableKey(item)
+                const rowBlockReason = rowLockReason(item.id, hasRowKey)
+                const removeDisabled =
+                  rowSaving ||
+                  rowFetching ||
+                  remove.isPending ||
+                  (!item.storedId && endpoints.length === 1)
+                const hasExtraContent =
+                  cooldowns.length > 0 ||
+                  protocol === 'anthropic' ||
+                  Boolean(result)
                 return (
-                  <div key={item.id} className='px-2 py-2'>
-                    <div className='grid items-end gap-2 @2xl/content:grid-cols-[minmax(10rem,1.1fr)_8rem_minmax(0,1.4fr)_8rem_auto] @2xl/content:items-center'>
-                      <div className='space-y-1'>
-                        <Label
-                          htmlFor={`${uid}-url-${item.id}`}
-                          className='text-xs text-muted-foreground @2xl/content:sr-only'
-                        >
+                  <div key={item.id} role='rowgroup' className='px-2 py-2'>
+                    <div
+                      role='row'
+                      className={`${EP_GRID} items-end @2xl/content:items-center`}
+                    >
+                      <div role='cell'>
+                        <label htmlFor={`url-${item.id}`} className={SR_LBL}>
                           地址 {index + 1}
-                        </Label>
+                        </label>
                         <Input
-                          id={`${uid}-url-${item.id}`}
+                          id={`url-${item.id}`}
                           ref={index === 0 ? firstInputRef : undefined}
                           value={item.baseUrl}
                           onChange={(event) =>
@@ -570,13 +666,10 @@ export function AnthropicConsolePage() {
                           )}
                         />
                       </div>
-                      <div className='space-y-1'>
-                        <Label
-                          htmlFor={`${uid}-auth-${item.id}`}
-                          className='text-xs text-muted-foreground @2xl/content:sr-only'
-                        >
+                      <div role='cell'>
+                        <label htmlFor={`auth-${item.id}`} className={SR_LBL}>
                           认证 {index + 1}
-                        </Label>
+                        </label>
                         <Select
                           value={item.authScheme}
                           disabled={protocol === 'openai'}
@@ -587,9 +680,8 @@ export function AnthropicConsolePage() {
                           }
                         >
                           <SelectTrigger
-                            id={`${uid}-auth-${item.id}`}
+                            id={`auth-${item.id}`}
                             className='w-full'
-                            aria-label={`认证 ${index + 1}`}
                           >
                             <SelectValue />
                           </SelectTrigger>
@@ -606,15 +698,12 @@ export function AnthropicConsolePage() {
                           </SelectContent>
                         </Select>
                       </div>
-                      <div className='space-y-1'>
-                        <Label
-                          htmlFor={`${uid}-key-${item.id}`}
-                          className='text-xs text-muted-foreground @2xl/content:sr-only'
-                        >
+                      <div role='cell'>
+                        <label htmlFor={`key-${item.id}`} className={SR_LBL}>
                           密钥 {index + 1}
-                        </Label>
+                        </label>
                         <Input
-                          id={`${uid}-key-${item.id}`}
+                          id={`key-${item.id}`}
                           type='password'
                           autoComplete='off'
                           value={item.apiKey}
@@ -633,75 +722,57 @@ export function AnthropicConsolePage() {
                           aria-label={`密钥 ${index + 1}`}
                         />
                       </div>
-                      <div className='space-y-1'>
-                        <Label
-                          htmlFor={`${uid}-proxy-${item.id}`}
-                          className='text-xs text-muted-foreground @2xl/content:sr-only'
-                        >
+                      <div role='cell'>
+                        <label htmlFor={`proxy-${item.id}`} className={SR_LBL}>
                           代理 {index + 1}
-                        </Label>
-                        <Popover
-                          open={openProxy === item.id}
-                          onOpenChange={(open) =>
-                            setOpenProxy(open ? item.id : null)
-                          }
-                        >
-                          <PopoverTrigger asChild>
+                        </label>
+                        {(() => {
+                          const pId = `proxy-${item.id}`
+                          const pLabel = `渠道 ${index + 1} 代理：${proxyName(item.proxyId)}`
+                          const trigger = (
                             <Button
-                              id={`${uid}-proxy-${item.id}`}
+                              id={pId}
                               type='button'
                               variant='outline'
-                              aria-label={`渠道 ${index + 1} 代理：${proxyName(item.proxyId)}`}
+                              aria-label={pLabel}
                               className='w-full justify-start font-normal'
+                              onClick={() => setOpenProxy(item.id)}
                             >
                               <span className='truncate'>
                                 {proxyName(item.proxyId)}
                               </span>
                             </Button>
-                          </PopoverTrigger>
-                          <PopoverContent
-                            align='end'
-                            className='grid max-h-72 gap-1 overflow-auto p-2'
-                          >
-                            <Button
-                              type='button'
-                              variant={
-                                item.proxyId === DIRECT ? 'secondary' : 'ghost'
-                              }
-                              className='justify-start'
-                              onClick={() => {
-                                patchEndpoint(item.id, { proxyId: DIRECT })
-                                setOpenProxy(null)
-                              }}
-                            >
-                              直连
-                            </Button>
-                            {options.map((proxy) => (
-                              <Button
-                                key={proxy.id}
-                                type='button'
-                                variant={
-                                  item.proxyId === proxy.id
-                                    ? 'secondary'
-                                    : 'ghost'
-                                }
-                                className='justify-start'
-                                onClick={() => {
+                          )
+                          return openProxy === item.id ? (
+                            <Suspense fallback={trigger}>
+                              <ProxyPopover
+                                id={pId}
+                                label={pLabel}
+                                proxyId={item.proxyId}
+                                proxyTitle={proxyName(item.proxyId)}
+                                directId={DIRECT}
+                                options={options}
+                                onOpenChange={(open) => {
+                                  if (!open) {
+                                    setOpenProxy(null)
+                                    focusLater(document.getElementById(pId))
+                                  }
+                                }}
+                                onSelect={(nextProxyId) => {
                                   patchEndpoint(item.id, {
-                                    proxyId: proxy.id || DIRECT,
+                                    proxyId: nextProxyId,
                                   })
                                   setOpenProxy(null)
+                                  focusLater(document.getElementById(pId))
                                 }}
-                              >
-                                <span className='truncate'>
-                                  {proxyLabel(proxy)}
-                                </span>
-                              </Button>
-                            ))}
-                          </PopoverContent>
-                        </Popover>
+                              />
+                            </Suspense>
+                          ) : (
+                            trigger
+                          )
+                        })()}
                       </div>
-                      <div className='flex items-center gap-1'>
+                      <div role='cell' className='flex items-center gap-1'>
                         <Button
                           type='button'
                           variant='outline'
@@ -711,194 +782,219 @@ export function AnthropicConsolePage() {
                           disabled={testing !== null}
                           onClick={() => submitTest(index)}
                         >
-                          <Play className='size-3.5' aria-hidden='true' />
+                          <MiniIcon
+                            d='M22 2 11 13M22 2l-7 20-4-9-9-4Z'
+                            cls='size-3.5'
+                          />
                           测试
                         </Button>
-                        <Button
-                          type='button'
-                          variant='outline'
-                          size='sm'
-                          aria-label={`保存渠道 ${index + 1}`}
-                          loading={
-                            save.isPending && save.variables?.id === item.id
-                          }
-                          disabled={
-                            (save.isPending &&
-                              save.variables?.id === item.id) ||
-                            (fetchModels.isPending &&
-                              fetchModels.variables === item.id) ||
-                            (!item.apiKey.trim() && !item.keyId)
-                          }
-                          onClick={() => save.mutate(item)}
-                        >
-                          <Save className='size-3.5' aria-hidden='true' />
-                          保存
-                        </Button>
+                        <Tip text={rowBlockReason}>
+                          <Button
+                            type='button'
+                            variant='outline'
+                            size='sm'
+                            aria-label={`保存渠道 ${index + 1}`}
+                            loading={rowSaving}
+                            disabled={Boolean(rowBlockReason)}
+                            onClick={() => startRowAction('save', item)}
+                          >
+                            <MiniIcon d='M20 6 9 17l-5-5' cls='size-3.5' />
+                            保存
+                          </Button>
+                        </Tip>
                         <DropdownMenu>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <DropdownMenuTrigger asChild>
-                                <Button
-                                  type='button'
-                                  variant='ghost'
-                                  size='icon'
-                                  aria-label={`更多操作 · 渠道 ${index + 1}`}
-                                >
-                                  <MoreHorizontal
-                                    className='size-4'
-                                    aria-hidden='true'
-                                  />
-                                </Button>
-                              </DropdownMenuTrigger>
-                            </TooltipTrigger>
-                            <TooltipContent>更多操作</TooltipContent>
-                          </Tooltip>
+                          <Tip
+                            wrap={false}
+                            text={rowFetching ? '正在获取模型…' : '更多操作'}
+                          >
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                ref={(el) => {
+                                  moreTriggerRefs.current[item.id] = el
+                                }}
+                                type='button'
+                                variant='ghost'
+                                size='icon'
+                                aria-label={`更多操作 · 渠道 ${index + 1}`}
+                                aria-busy={rowFetching || undefined}
+                              >
+                                {rowFetching ? (
+                                  <>
+                                    <MiniIcon
+                                      d={SPIN_D}
+                                      cls='size-4 animate-spin'
+                                    />
+                                    <span className='sr-only'>
+                                      正在获取渠道 {index + 1} 模型
+                                    </span>
+                                  </>
+                                ) : (
+                                  <MiniIcon d='M5 12h.01M12 12h.01M19 12h.01' />
+                                )}
+                              </Button>
+                            </DropdownMenuTrigger>
+                          </Tip>
                           <DropdownMenuContent align='end'>
                             <DropdownMenuItem
-                              disabled={
-                                fetchModels.isPending ||
-                                (!item.apiKey.trim() && !item.keyId)
-                              }
-                              onSelect={() => fetchModels.mutate(item.id)}
+                              aria-label={`获取渠道 ${index + 1} 模型`}
+                              disabled={Boolean(rowBlockReason)}
+                              onSelect={() => startRowAction('fetch', item)}
                             >
-                              <Boxes className='size-4' aria-hidden='true' />
-                              获取模型
+                              <MiniIcon d='M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16ZM3.3 7l8.7 5 8.7-5M12 22V12' />
+                              {rowFetching
+                                ? '获取模型中…'
+                                : rowBlockReason
+                                  ? `获取渠道模型（${rowBlockReason}）`
+                                  : '获取渠道模型'}
                             </DropdownMenuItem>
                             <DropdownMenuSeparator />
                             <DropdownMenuItem
                               variant='destructive'
-                              disabled={
-                                busy ||
-                                remove.isPending ||
-                                (!item.storedId && endpoints.length === 1)
+                              aria-label={
+                                item.storedId
+                                  ? `删除渠道 ${index + 1}`
+                                  : `移除未保存渠道 ${index + 1}`
                               }
+                              disabled={removeDisabled}
                               onSelect={() => {
-                                if (item.storedId) setDeleteId(item.id)
-                                else discardRow(item.id)
+                                moreTriggerRefs.current[item.id]?.focus()
+                                setRemoveId(item.id)
                               }}
                             >
-                              <Trash2 className='size-4' aria-hidden='true' />
-                              {item.storedId ? '删除渠道' : '移除地址'}
+                              <MiniIcon d='M3 6h18M8 6V4h8v2M6 6v14h12V6' />
+                              {item.storedId ? '删除渠道' : '移除未保存地址'}
                             </DropdownMenuItem>
                           </DropdownMenuContent>
                         </DropdownMenu>
                       </div>
                     </div>
-                    {cooldowns.length ? (
-                      <div
-                        className='mt-2 flex flex-wrap gap-1.5 px-1'
-                        data-testid='api-key-cooldowns'
-                      >
-                        {cooldowns.map((cool, idx) => (
-                          <Badge
-                            key={cool.keyId || `${item.id}-cool-${idx}`}
-                            variant='outline'
-                            className='border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                            title={new Date(cool.untilMs).toISOString()}
-                          >
-                            {cool.label}
-                          </Badge>
-                        ))}
-                      </div>
-                    ) : null}
-                    {protocol === 'anthropic' ? (
-                      <div className='mt-3 flex items-start gap-3 px-1 pb-1'>
-                        <Switch
-                          id={`risk-review-${item.id}`}
-                          aria-describedby={`risk-review-help-${item.id}`}
-                          checked={item.riskReviewEnabled === true}
-                          disabled={save.isPending}
-                          onCheckedChange={(checked) =>
-                            patchEndpoint(item.id, {
-                              riskReviewEnabled: checked,
-                            })
-                          }
-                        />
-                        <div className='grid gap-1 text-sm'>
-                          <label htmlFor={`risk-review-${item.id}`}>
-                            风控前置审查
-                          </label>
-                          <p
-                            id={`risk-review-help-${item.id}`}
-                            className='text-xs text-muted-foreground'
-                          >
-                            默认关闭，修改后需保存。开启后，API Key 推理请求先按
-                            <a
-                              href='#/risk'
-                              className='underline underline-offset-4'
+                    {hasExtraContent ? (
+                      <div role='row'>
+                        <div role='cell' aria-colspan={5}>
+                          {cooldowns.length ? (
+                            <div
+                              className='mt-2 flex flex-wrap gap-1.5 px-1'
+                              data-testid='api-key-cooldowns'
                             >
-                              风险审计
-                            </a>
-                            中启用的规则与决策模型审查，通过后再调用此端点；不影响本页连通性测试。
-                          </p>
+                              {cooldowns.map((cool, idx) => (
+                                <Badge
+                                  key={cool.keyId || `${item.id}-cool-${idx}`}
+                                  variant='outline'
+                                  className='border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                  title={new Date(cool.untilMs).toISOString()}
+                                >
+                                  {cool.label}
+                                </Badge>
+                              ))}
+                            </div>
+                          ) : null}
+                          {protocol === 'anthropic' ? (
+                            <>
+                              <div className='mt-3 flex items-start gap-3 px-1 pb-1'>
+                                <Switch
+                                  id={`risk-review-${item.id}`}
+                                  aria-describedby={`risk-review-help-${item.id}`}
+                                  checked={item.riskReviewEnabled === true}
+                                  disabled={rowSaving || rowFetching}
+                                  onCheckedChange={(checked) =>
+                                    patchEndpoint(item.id, {
+                                      riskReviewEnabled: checked,
+                                    })
+                                  }
+                                />
+                                <div className='grid gap-1 text-sm'>
+                                  <label htmlFor={`risk-review-${item.id}`}>
+                                    风控前置审查
+                                  </label>
+                                  <p
+                                    id={`risk-review-help-${item.id}`}
+                                    className='text-xs text-muted-foreground'
+                                  >
+                                    默认关闭，修改后需保存。开启后，API Key
+                                    推理请求先按
+                                    <a
+                                      href='#/risk'
+                                      className='underline underline-offset-4'
+                                    >
+                                      风险审计
+                                    </a>
+                                    中启用的规则与决策模型审查，通过后再调用此端点；不影响本页连通性测试。
+                                  </p>
+                                </div>
+                              </div>
+                              <div className='mt-3 flex items-start gap-3 px-1 pb-1'>
+                                <Switch
+                                  id={`body-policy-${item.id}`}
+                                  aria-describedby={`body-policy-help-${item.id}`}
+                                  checked={
+                                    asBodyPolicy(item.bodyPolicy) === 'caller'
+                                  }
+                                  disabled={
+                                    rowSaving ||
+                                    rowFetching ||
+                                    (saveBodyPolicy.isPending &&
+                                      saveBodyPolicy.variables?.id === item.id)
+                                  }
+                                  onCheckedChange={(checked) => {
+                                    const next: BodyPolicy = checked
+                                      ? 'caller'
+                                      : 'persona'
+                                    const prev = asBodyPolicy(item.bodyPolicy)
+                                    patchEndpoint(item.id, { bodyPolicy: next })
+                                    if (item.storedId) {
+                                      saveBodyPolicy.mutate({
+                                        id: item.id,
+                                        storedId: item.storedId,
+                                        next,
+                                        prev,
+                                      })
+                                    }
+                                  }}
+                                />
+                                <div className='grid gap-1 text-sm'>
+                                  <label htmlFor={`body-policy-${item.id}`}>
+                                    转发调用方原始正文
+                                  </label>
+                                  <p
+                                    id={`body-policy-help-${item.id}`}
+                                    className='text-xs text-muted-foreground'
+                                  >
+                                    默认开启，已保存地址点击切换即保存（新地址随保存生效）。开启时直接转发调用方原始正文，保留自带的
+                                    system、计费标记与工具身份；关闭时按
+                                    <a
+                                      href='#/settings/protocol'
+                                      className='underline underline-offset-4'
+                                    >
+                                      协议
+                                    </a>
+                                    里配置的人设与 system
+                                    注入改写请求。只影响人设注入，不改变风控、配额、模型映射与预算下限。
+                                  </p>
+                                </div>
+                              </div>
+                            </>
+                          ) : null}
+                          {result ? (
+                            <p
+                              role='status'
+                              aria-live='polite'
+                              className={cn(
+                                'mt-2 px-1 text-sm whitespace-pre-wrap',
+                                result.ok
+                                  ? 'text-foreground'
+                                  : 'text-destructive'
+                              )}
+                            >
+                              {result.ok ? '可用' : '不可用'} · HTTP{' '}
+                              {result.status || 0}
+                              {result.proxy ? ' · 经代理' : ' · 直连'}
+                              {result.error || result.text
+                                ? `\n${result.error || result.text}`
+                                : ''}
+                            </p>
+                          ) : null}
                         </div>
                       </div>
-                    ) : null}
-                    {protocol === 'anthropic' ? (
-                      <div className='mt-3 flex items-start gap-3 px-1 pb-1'>
-                        <Switch
-                          id={`body-policy-${item.id}`}
-                          aria-describedby={`body-policy-help-${item.id}`}
-                          checked={asBodyPolicy(item.bodyPolicy) === 'caller'}
-                          disabled={
-                            save.isPending ||
-                            (saveBodyPolicy.isPending &&
-                              saveBodyPolicy.variables?.id === item.id)
-                          }
-                          onCheckedChange={(checked) => {
-                            const next: BodyPolicy = checked
-                              ? 'caller'
-                              : 'persona'
-                            const prev = asBodyPolicy(item.bodyPolicy)
-                            patchEndpoint(item.id, { bodyPolicy: next })
-                            if (item.storedId) {
-                              saveBodyPolicy.mutate({
-                                id: item.id,
-                                storedId: item.storedId,
-                                next,
-                                prev,
-                              })
-                            }
-                          }}
-                        />
-                        <div className='grid gap-1 text-sm'>
-                          <label htmlFor={`body-policy-${item.id}`}>
-                            转发调用方原始正文
-                          </label>
-                          <p
-                            id={`body-policy-help-${item.id}`}
-                            className='text-xs text-muted-foreground'
-                          >
-                            默认开启，已保存地址点击切换即保存（新地址随保存生效）。开启时直接转发调用方原始正文，保留自带的
-                            system、计费标记与工具身份；关闭时按
-                            <a
-                              href='#/settings/protocol'
-                              className='underline underline-offset-4'
-                            >
-                              协议
-                            </a>
-                            里配置的人设与 system
-                            注入改写请求。只影响人设注入，不改变风控、配额、模型映射与预算下限。
-                          </p>
-                        </div>
-                      </div>
-                    ) : null}
-                    {result ? (
-                      <p
-                        role='status'
-                        aria-live='polite'
-                        className={cn(
-                          'mt-2 px-1 text-sm whitespace-pre-wrap',
-                          result.ok ? 'text-foreground' : 'text-destructive'
-                        )}
-                      >
-                        {result.ok ? '可用' : '不可用'} · HTTP{' '}
-                        {result.status || 0}
-                        {result.proxy ? ' · 经代理' : ' · 直连'}
-                        {result.error || result.text
-                          ? `\n${result.error || result.text}`
-                          : ''}
-                      </p>
                     ) : null}
                   </div>
                 )
@@ -912,7 +1008,7 @@ export function AnthropicConsolePage() {
                 setEndpoints((current) => [...current, freshEndpoint(protocol)])
               }
             >
-              <Plus className='size-4' aria-hidden='true' />
+              <MiniIcon d='M5 12h14M12 5v14' />
               添加一个地址
             </Button>
           </div>
@@ -926,15 +1022,13 @@ export function AnthropicConsolePage() {
             }}
           >
             <div className='grid items-end gap-3 sm:grid-cols-[minmax(0,1fr)_8rem_auto]'>
-              <div className='space-y-1.5'>
-                <Label htmlFor={`${uid}-console-model`}>模型</Label>
+              <div>
+                <label htmlFor={`${uid}m`} className={FORM_LBL}>
+                  模型
+                </label>
                 {models.length ? (
                   <Select value={model} onValueChange={setModel}>
-                    <SelectTrigger
-                      id={`${uid}-console-model`}
-                      className='w-full'
-                      aria-label='模型'
-                    >
+                    <SelectTrigger id={`${uid}m`} className='w-full'>
                       <SelectValue placeholder='选择模型' />
                     </SelectTrigger>
                     <SelectContent>
@@ -947,26 +1041,25 @@ export function AnthropicConsolePage() {
                   </Select>
                 ) : (
                   <Input
-                    id={`${uid}-console-model`}
+                    id={`${uid}m`}
                     value={model}
                     onChange={(event) => setModel(event.target.value)}
                     placeholder='模型'
-                    aria-label='模型'
                     spellCheck={false}
                   />
                 )}
               </div>
-              <div className='space-y-1.5'>
-                <Label htmlFor={`${uid}-console-max-tokens`}>max_tokens</Label>
+              <div>
+                <label htmlFor={`${uid}t`} className={FORM_LBL}>
+                  max_tokens
+                </label>
                 <Input
-                  id={`${uid}-console-max-tokens`}
+                  id={`${uid}t`}
                   ref={maxTokensRef}
                   inputMode='numeric'
                   value={maxTokens}
                   aria-invalid={Boolean(maxTokensError)}
-                  aria-describedby={
-                    maxTokensError ? `${uid}-max-tokens-error` : undefined
-                  }
+                  aria-describedby={maxTokensError ? `${uid}e` : undefined}
                   onChange={(event) => {
                     const next = event.target.value
                     setMaxTokens(next)
@@ -976,39 +1069,40 @@ export function AnthropicConsolePage() {
                   }}
                   onBlur={() => {
                     setMaxTokensError(
-                      parseMaxTokens(maxTokens) == null
-                        ? 'max_tokens 必须是正整数（≥ 1）'
-                        : ''
+                      parseMaxTokens(maxTokens) == null ? MAX_TOKENS_ERR : ''
                     )
                   }}
                 />
               </div>
-              <Button
-                type='button'
-                variant='outline'
-                loading={fetchModels.isPending && !fetchModels.variables}
-                disabled={fetchModels.isPending}
-                onClick={() => fetchModels.mutate(undefined)}
-              >
-                <RefreshCw className='size-4' aria-hidden='true' />
-                获取模型
-              </Button>
+              <Tip text={bottomFetchReason}>
+                <Button
+                  type='button'
+                  variant='outline'
+                  loading={inFlight.includes('fb')}
+                  disabled={Boolean(bottomFetchReason)}
+                  onClick={() => startRowAction('fetch')}
+                >
+                  <MiniIcon d={SPIN_D} />
+                  获取模型
+                </Button>
+              </Tip>
             </div>
             {maxTokensError ? (
               <p
-                id={`${uid}-max-tokens-error`}
+                id={`${uid}e`}
                 role='alert'
                 className='text-xs text-destructive'
               >
                 {maxTokensError}
               </p>
             ) : null}
-            <div className='space-y-1.5'>
-              <Label htmlFor={`${uid}-console-message`}>消息</Label>
+            <div>
+              <label htmlFor={`${uid}g`} className={FORM_LBL}>
+                消息
+              </label>
               <Textarea
-                id={`${uid}-console-message`}
+                id={`${uid}g`}
                 rows={3}
-                className='[field-sizing:content] max-h-60 min-h-20'
                 value={message}
                 onChange={(event) => setMessage(event.target.value)}
               />
@@ -1020,35 +1114,50 @@ export function AnthropicConsolePage() {
                 loading={testing === 'all'}
                 disabled={testing !== null}
               >
-                <Play className='size-4' aria-hidden='true' />
+                <MiniIcon d='M22 2 11 13M22 2l-7 20-4-9-9-4Z' />
                 全部测试
               </Button>
             </div>
           </form>
         </div>
         <ConfirmDialog
-          open={!!deleteTarget}
+          open={Boolean(dialogEndpoint)}
           onOpenChange={(open) => {
-            if (!open && !remove.isPending) setDeleteId(null)
+            if (!open && !remove.isPending) {
+              const id = removeId
+              setRemoveId(null)
+              if (id) focusLater(moreTriggerRefs.current[id])
+            }
           }}
-          title='删除 API 渠道？'
+          title={isDiscard ? '移除未保存渠道？' : '删除 API 渠道？'}
           desc={
-            <div className='space-y-2'>
-              <p className='break-all'>{deleteTarget?.stored?.baseUrl}</p>
-              <p className='font-mono text-xs break-all'>
-                {deleteTarget?.storedId}
-              </p>
-              <p>确认后立即删除此渠道及其上游密钥和模型配置，无法撤销。</p>
-            </div>
+            <p className='break-all'>
+              {dialogEndpoint?.stored?.baseUrl ||
+                dialogEndpoint?.baseUrl ||
+                defaultUrl}
+              {dialogEndpoint?.storedId ? ` (${dialogEndpoint.storedId})` : ''}
+              ：
+              {isDiscard
+                ? '确认后丢弃此未保存草稿。'
+                : '确认后立即删除此渠道及其密钥与模型配置，无法撤销。'}
+            </p>
           }
           destructive
           isLoading={remove.isPending}
-          disabled={busy || !deleteTarget?.storedId}
+          disabled={
+            busy || !dialogEndpoint || (isDiscard && endpoints.length === 1)
+          }
           cancelBtnText='取消'
-          confirmText='删除渠道'
+          confirmText={isDiscard ? '移除未保存地址' : '删除渠道'}
           handleConfirm={() => {
-            if (deleteTarget?.storedId && !busy && !remove.isPending)
-              remove.mutate(deleteTarget)
+            if (!dialogEndpoint || busy) return
+            if (!isDiscard) {
+              if (dialogEndpoint.storedId) remove.mutate(dialogEndpoint)
+              return
+            }
+            discardRow(dialogEndpoint.id)
+            setRemoveId(null)
+            focusLater(firstInputRef.current)
           }}
         />
       </QueryGate>

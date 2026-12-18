@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -20,6 +20,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { routingQueryOptions } from '@/features/settings/queries'
 import {
   ALIAS_PROBLEM_TEXT,
@@ -49,6 +50,14 @@ export function ModelMappingCard({ targets, imageIds }: Props) {
   const serverMap = storedMappings(q.data)
   const serverSnap = JSON.stringify(rowsToMap(mappingRows(serverMap)))
   const [rows, setRows] = useState<MappingRow[]>([])
+  const [pendingAction, setPendingAction] = useState<{
+    type: 'reset' | 'delete'
+    index: number
+    alias: string
+  } | null>(null)
+  const addMappingBtnRef = useRef<HTMLButtonElement>(null)
+  const rowActionBtnRefs = useRef<Record<number, HTMLButtonElement | null>>({})
+  const restoreTargetRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
     setRows(mappingRows(JSON.parse(serverSnap)))
@@ -95,6 +104,7 @@ export function ModelMappingCard({ targets, imageIds }: Props) {
         </div>
         <div className='flex flex-wrap gap-2'>
           <Button
+            ref={addMappingBtnRef}
             type='button'
             variant='outline'
             size='sm'
@@ -211,30 +221,48 @@ export function ModelMappingCard({ targets, imageIds }: Props) {
               <div className='flex justify-end'>
                 {row.fixed ? (
                   <Button
+                    ref={(el) => {
+                      rowActionBtnRefs.current[i] = el
+                    }}
                     type='button'
                     size='sm'
-                    variant='ghost'
+                    variant='destructive-outline'
                     className='cursor-pointer gap-1.5'
                     aria-label={`恢复 ${row.alias} 默认映射`}
                     disabled={row.target === AUTO_REVIEW_DEFAULT}
-                    onClick={() => patch(i, { target: AUTO_REVIEW_DEFAULT })}
+                    onClick={() => {
+                      restoreTargetRef.current = rowActionBtnRefs.current[i]
+                      setPendingAction({
+                        type: 'reset',
+                        index: i,
+                        alias: row.alias,
+                      })
+                    }}
                   >
                     <RotateCcw className='size-3.5' aria-hidden='true' />
-                    恢复默认
+                    恢复默认映射
                   </Button>
                 ) : (
                   <Button
+                    ref={(el) => {
+                      rowActionBtnRefs.current[i] = el
+                    }}
                     type='button'
                     size='sm'
-                    variant='ghost'
+                    variant='destructive-outline'
                     className='cursor-pointer gap-1.5'
                     aria-label={`删除映射 ${row.alias || `第 ${i + 1} 条`}`}
-                    onClick={() =>
-                      setRows((prev) => prev.filter((_, j) => j !== i))
-                    }
+                    onClick={() => {
+                      restoreTargetRef.current = rowActionBtnRefs.current[i]
+                      setPendingAction({
+                        type: 'delete',
+                        index: i,
+                        alias: row.alias,
+                      })
+                    }}
                   >
                     <Trash2 className='size-3.5' aria-hidden='true' />
-                    删除
+                    删除映射
                   </Button>
                 )}
               </div>
@@ -242,6 +270,49 @@ export function ModelMappingCard({ targets, imageIds }: Props) {
           )
         })}
       </ul>
+      <ConfirmDialog
+        open={Boolean(pendingAction)}
+        onOpenChange={(next) => {
+          if (!next) {
+            setPendingAction(null)
+            const target = restoreTargetRef.current
+            restoreTargetRef.current = null
+            if (typeof requestAnimationFrame === 'function') {
+              requestAnimationFrame(() => {
+                if (target?.isConnected) target.focus()
+                else addMappingBtnRef.current?.focus()
+              })
+            }
+          }
+        }}
+        title={
+          pendingAction?.type === 'reset'
+            ? `恢复 ${pendingAction.alias} 默认映射？`
+            : `删除映射 ${pendingAction?.alias || '（未命名）'}？`
+        }
+        desc={
+          pendingAction?.type === 'reset'
+            ? `确认后将本地草稿中的 ${pendingAction.alias} 恢复为默认目标 ${AUTO_REVIEW_DEFAULT}（需保存映射后生效）。`
+            : '确认后将从此映射草稿列表中移除该条目（需保存映射后生效）。'
+        }
+        destructive
+        isLoading={false}
+        cancelBtnText='取消'
+        confirmText={
+          pendingAction?.type === 'reset' ? '恢复默认映射' : '删除映射'
+        }
+        handleConfirm={() => {
+          if (!pendingAction) return
+          if (pendingAction.type === 'reset') {
+            patch(pendingAction.index, { target: AUTO_REVIEW_DEFAULT })
+            setPendingAction(null)
+            return
+          }
+          restoreTargetRef.current = addMappingBtnRef.current
+          setRows((prev) => prev.filter((_, j) => j !== pendingAction.index))
+          setPendingAction(null)
+        }}
+      />
     </section>
   )
 }

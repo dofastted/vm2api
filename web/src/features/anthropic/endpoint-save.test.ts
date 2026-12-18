@@ -31,8 +31,24 @@ const consoleMock = vi.hoisted(() => ({
   cursor: 0,
   effects: [] as Array<() => void | (() => void)>,
   inputs: [] as Array<InputHTMLAttributes<HTMLInputElement>>,
+  buttons: [] as Array<Record<string, unknown>>,
+  confirmDialogs: [] as Array<Record<string, unknown>>,
+  menuItems: [] as Array<Record<string, unknown>>,
+  apiHandler: undefined as
+    ((path: string, init?: RequestInit) => Promise<unknown>) | undefined,
   storedOverride: undefined as Record<string, unknown> | undefined,
 }))
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>()
+  return {
+    ...actual,
+    api: (path: string, init?: RequestInit) => {
+      if (consoleMock.apiHandler) return consoleMock.apiHandler(path, init)
+      return actual.api(path, init)
+    },
+  }
+})
 
 vi.mock('@tanstack/react-query', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@tanstack/react-query')>()
@@ -71,6 +87,14 @@ vi.mock('react', async (importOriginal) => {
         },
       ]
     },
+    useRef: (initial: unknown) => {
+      if (!consoleMock.enabled) return actual.useRef(initial)
+      const index = consoleMock.cursor++
+      if (index >= consoleMock.values.length) {
+        consoleMock.values[index] = { current: initial }
+      }
+      return consoleMock.values[index]
+    },
     useEffect: (effect: () => void | (() => void)) => {
       if (!consoleMock.enabled) return actual.useEffect(effect)
       consoleMock.effects.push(effect)
@@ -78,12 +102,26 @@ vi.mock('react', async (importOriginal) => {
   }
 })
 
+function nodeText(node: unknown): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(nodeText).join('')
+  if (node && typeof node === 'object' && 'props' in node) {
+    const props = (node as { props?: { children?: unknown } }).props
+    return nodeText(props?.children)
+  }
+  return ''
+}
+
 function captureConsoleInputs<Rest extends unknown[], Result>(
   jsx: (type: ElementType, props: unknown, ...rest: Rest) => Result
 ) {
   return (type: ElementType, props: unknown, ...rest: Rest) => {
-    if (consoleMock.enabled && type === 'input') {
-      consoleMock.inputs.push(props as InputHTMLAttributes<HTMLInputElement>)
+    if (consoleMock.enabled) {
+      if (type === 'input') {
+        consoleMock.inputs.push(props as InputHTMLAttributes<HTMLInputElement>)
+      } else if (type === 'button') {
+        consoleMock.buttons.push(props as Record<string, unknown>)
+      }
     }
     return jsx(type, props, ...rest)
   }
@@ -110,6 +148,75 @@ vi.mock('@/components/page-header', () => ({
   PageHeader: ({ title, children }: { title: string; children?: ReactNode }) =>
     createElement('main', null, createElement('h1', null, title), children),
 }))
+
+vi.mock('@/components/ui/dropdown-menu', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/ui/dropdown-menu')>()
+  const Pass = ({ children }: { children?: ReactNode }) =>
+    createElement('div', null, children)
+  return {
+    ...actual,
+    DropdownMenu: ({ children }: { children?: ReactNode }) =>
+      consoleMock.enabled
+        ? createElement('div', null, children)
+        : createElement(actual.DropdownMenu, null, children),
+    DropdownMenuTrigger: ({ children }: { children?: ReactNode }) =>
+      consoleMock.enabled
+        ? children
+        : createElement(actual.DropdownMenuTrigger, null, children),
+    DropdownMenuContent: ({ children }: { children?: ReactNode }) =>
+      consoleMock.enabled
+        ? createElement('div', { role: 'menu' }, children)
+        : createElement(actual.DropdownMenuContent, null, children),
+    DropdownMenuItem: (props: Record<string, unknown>) => {
+      if (!consoleMock.enabled) {
+        return createElement(actual.DropdownMenuItem, props as never)
+      }
+      consoleMock.menuItems.push(props)
+      return createElement(
+        'button',
+        {
+          type: 'button',
+          role: 'menuitem',
+          'aria-label': props['aria-label'],
+          disabled: props.disabled,
+        },
+        props.children as ReactNode
+      )
+    },
+    DropdownMenuSeparator: () =>
+      consoleMock.enabled
+        ? createElement('hr')
+        : createElement(actual.DropdownMenuSeparator),
+    _Pass: Pass,
+  }
+})
+
+vi.mock('@/components/confirm-dialog', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/confirm-dialog')>()
+  return {
+    ...actual,
+    ConfirmDialog: (props: Record<string, unknown>) => {
+      if (!consoleMock.enabled) {
+        return createElement(actual.ConfirmDialog, props as never)
+      }
+      consoleMock.confirmDialogs.push(props)
+      if (!props.open) return null
+      return createElement(
+        'div',
+        { 'data-testid': 'confirm-dialog', role: 'alertdialog' },
+        createElement('h2', null, props.title as ReactNode),
+        props.desc as ReactNode,
+        createElement(
+          'button',
+          { type: 'button', disabled: Boolean(props.disabled) },
+          props.confirmText as ReactNode
+        )
+      )
+    },
+  }
+})
 
 const stored = draftFromStored({
   id: 'ep_1',
@@ -580,6 +687,190 @@ describe('AnthropicConsolePage QueryGate and draft protection', () => {
       expect(renderReady()).toContain('https://user-edited.example')
       expect(htmlAfterRefetch).not.toContain('https://server-refetch.example')
     } finally {
+      consoleMock.enabled = false
+      consoleMock.values = []
+    }
+  })
+
+  it('locks concurrent saves independently until out-of-order responses settle, locks bottom fetch target row, exposes table semantics, and confirms unsaved row discard', async () => {
+    function deferred<T>() {
+      let resolve!: (value: T) => void
+      let reject!: (err: unknown) => void
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+      return { promise, resolve, reject }
+    }
+
+    const saveA = deferred<{ item: { id: string; base_url: string } }>()
+    const saveB = deferred<{ item: { id: string; base_url: string } }>()
+    const fetch1 = deferred<{ models: Array<{ id: string }> }>()
+    const apiSpy = vi.fn((path: string, init?: RequestInit) => {
+      const body = typeof init?.body === 'string' ? init.body : ''
+      if (path === '/api/panel/api-endpoints' && init?.method === 'POST') {
+        if (body.includes('https://a.example')) return saveA.promise
+        if (body.includes('https://b.example')) return saveB.promise
+      }
+      if (
+        path.startsWith('/api/panel/api-endpoints') &&
+        path.endsWith('/fetch-models')
+      ) {
+        return fetch1.promise
+      }
+      return Promise.resolve({})
+    })
+    consoleMock.apiHandler = apiSpy
+
+    consoleMock.enabled = true
+    consoleMock.values = []
+    try {
+      const qc = new QueryClient()
+      qc.setQueryData(apiEndpointsQueryOptions().queryKey, {
+        items: [
+          {
+            id: 'ep_saved',
+            protocol: 'anthropic',
+            base_url: 'https://saved.example',
+            auth_scheme: 'x_api_key',
+            api_key_entries: [{ id: 'ek_saved', api_key: '' }],
+          },
+        ],
+      })
+
+      const render = () => {
+        consoleMock.cursor = 0
+        consoleMock.effects = []
+        consoleMock.inputs = []
+        consoleMock.buttons = []
+        consoleMock.menuItems = []
+        consoleMock.confirmDialogs = []
+        return renderToStaticMarkup(
+          createElement(
+            QueryClientProvider,
+            { client: qc },
+            createElement(AnthropicConsolePage)
+          )
+        )
+      }
+
+      // Semantics + menu disambiguation on initial render
+      const initialHtml = render()
+      expect(initialHtml).toContain('role="table"')
+      expect(initialHtml).toContain('role="columnheader">操作</span>')
+      expect(initialHtml).toContain('aria-label="获取渠道 1 模型"')
+      expect(initialHtml).toContain('aria-label="删除渠道 1"')
+
+      // Bottom fetchModels locks only the selected row (ep_saved), leaving other rows unlocked
+      const addBtn = consoleMock.buttons.find((b) =>
+        nodeText(b.children).includes('添加一个地址')
+      )
+      ;(addBtn?.onClick as (() => void) | undefined)?.()
+      render()
+      const bottomFetchBtn = consoleMock.buttons.find((b) =>
+        nodeText(b.children).includes('获取模型')
+      )
+      ;(bottomFetchBtn?.onClick as (() => void) | undefined)?.()
+      const duringFetchHtml = render()
+      const more1 = consoleMock.buttons.find(
+        (b) => b['aria-label'] === '更多操作 · 渠道 1'
+      )
+      expect(more1?.['aria-busy']).toBe(true)
+      const saveBtn1WhileFetching = consoleMock.buttons.find(
+        (b) => b['aria-label'] === '保存渠道 1'
+      )
+      expect(saveBtn1WhileFetching?.disabled).toBe(true)
+      const menuFetch1 = consoleMock.menuItems.find(
+        (m) => m['aria-label'] === '获取渠道 1 模型'
+      )
+      expect(menuFetch1?.disabled).toBe(true)
+      expect(duringFetchHtml).toContain('正在获取渠道 1 模型')
+
+      // Discarding an unsaved draft row opens ConfirmDialog instead of deleting directly
+      const menuRemove2 = consoleMock.menuItems.find(
+        (m) => m['aria-label'] === '移除未保存渠道 2'
+      )
+      ;(menuRemove2?.onSelect as (() => void) | undefined)?.()
+      const confirmHtml = render()
+      expect(confirmHtml).toContain('移除未保存渠道？')
+      expect(confirmHtml).toContain('移除未保存地址')
+      expect(render()).toContain('aria-label="保存渠道 2"')
+      const openDialog =
+        consoleMock.confirmDialogs[consoleMock.confirmDialogs.length - 1]
+      ;(openDialog?.onOpenChange as ((open: boolean) => void) | undefined)?.(
+        false
+      )
+      expect(render()).not.toContain('移除未保存渠道？')
+
+      // Resolve fetchModels first before testing concurrent out-of-order saves
+      fetch1.resolve({
+        models: [{ id: 'claude-3' }],
+        item: { models: [{ name: 'claude-3', alias: 'claude-3' }] },
+      } as never)
+      await new Promise((r) => setTimeout(r, 10))
+      render()
+
+      // Add a 3rd draft to test two new rows saving concurrently out of order
+      ;(addBtn?.onClick as (() => void) | undefined)?.()
+      render()
+      const url2 = consoleMock.inputs.find((i) => i['aria-label'] === '地址 2')
+      const key2 = consoleMock.inputs.find((i) => i['aria-label'] === '密钥 2')
+      const url3 = consoleMock.inputs.find((i) => i['aria-label'] === '地址 3')
+      const key3 = consoleMock.inputs.find((i) => i['aria-label'] === '密钥 3')
+      url2?.onChange?.({ target: { value: 'https://a.example' } } as never)
+      key2?.onChange?.({ target: { value: 'sk-a' } } as never)
+      url3?.onChange?.({ target: { value: 'https://b.example' } } as never)
+      key3?.onChange?.({ target: { value: 'sk-b' } } as never)
+      render()
+
+      const getSaveBtn = (label: string) =>
+        consoleMock.buttons.find((b) => b['aria-label'] === label)
+      expect(getSaveBtn('保存渠道 2')?.disabled).toBe(false)
+      expect(getSaveBtn('保存渠道 3')?.disabled).toBe(false)
+      ;(getSaveBtn('保存渠道 2')?.onClick as (() => void) | undefined)?.()
+      render()
+      ;(getSaveBtn('保存渠道 3')?.onClick as (() => void) | undefined)?.()
+      render()
+
+      // Re-clicking row 2 while in flight must NOT fire a duplicate POST
+      ;(getSaveBtn('保存渠道 2')?.onClick as (() => void) | undefined)?.()
+      await new Promise((r) => setTimeout(r, 10))
+      expect(apiSpy.mock.calls.map(([p, opts]) => [p, opts?.method])).toEqual([
+        ['/api/panel/api-endpoints/ep_saved/fetch-models', 'POST'],
+        ['/api/panel/api-endpoints', 'POST'],
+        ['/api/panel/api-endpoints', 'POST'],
+      ])
+
+      expect(getSaveBtn('保存渠道 2')?.disabled).toBe(true)
+      expect(getSaveBtn('保存渠道 2')?.['aria-busy']).toBe(true)
+      expect(getSaveBtn('保存渠道 3')?.disabled).toBe(true)
+
+      // Out-of-order: B (row 3) resolves FIRST -> A (row 2) must stay locked and busy!
+      saveB.resolve({ item: { id: 'ep_b', base_url: 'https://b.example' } })
+      await new Promise((r) => setTimeout(r, 10))
+      render()
+      expect(getSaveBtn('保存渠道 2')?.disabled).toBe(true)
+      expect(getSaveBtn('保存渠道 2')?.['aria-busy']).toBe(true)
+      ;(getSaveBtn('保存渠道 2')?.onClick as (() => void) | undefined)?.()
+      await new Promise((r) => setTimeout(r, 10))
+      expect(
+        apiSpy.mock.calls.filter(
+          ([p, opts]) =>
+            p === '/api/panel/api-endpoints' && opts?.method === 'POST'
+        )
+      ).toHaveLength(2)
+
+      // Now A resolves -> lock clears
+      saveA.resolve({ item: { id: 'ep_a', base_url: 'https://a.example' } })
+      await new Promise((r) => setTimeout(r, 10))
+      render()
+      expect(getSaveBtn('保存渠道 2')?.['aria-busy']).toBeUndefined()
+    } finally {
+      fetch1.resolve({ models: [] })
+      saveA.resolve({ item: { id: 'ep_a', base_url: 'https://a.example' } })
+      saveB.resolve({ item: { id: 'ep_b', base_url: 'https://b.example' } })
+      await new Promise((r) => setTimeout(r, 15))
+      consoleMock.apiHandler = undefined
       consoleMock.enabled = false
       consoleMock.values = []
     }
