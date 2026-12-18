@@ -22,13 +22,13 @@ export function OverviewSkeleton() {
       <Card className='shadow-none'>
         <CardContent className='flex flex-wrap items-center gap-6 pt-6'>
           <Sk className='size-[92px] shrink-0 rounded-full' />
-          <div className='min-w-0 flex-1 space-y-2.5 sm:min-w-60'>
+          <div className='min-w-[min(100%,15rem)] flex-1 space-y-2.5'>
             <Sk className='h-2.5 w-full max-w-md rounded-full' />
             <Sk className='h-5 w-40' />
             <div className='flex flex-wrap items-center gap-2'>
-              <Sk className='h-6 w-44' />
-              <Sk className='h-6 w-40' />
-              <Sk className='h-6 w-40' />
+              <Sk className='h-6 w-44 max-w-full' />
+              <Sk className='h-6 w-40 max-w-full' />
+              <Sk className='h-6 w-40 max-w-full' />
             </div>
             <Sk className='h-8 w-32 rounded-full' />
           </div>
@@ -53,7 +53,7 @@ export function OverviewSkeleton() {
       </PanelCard>
       <div className='grid grid-cols-2 gap-3 xl:grid-cols-4'>
         {repeat(4, (i) => (
-          <Sk key={i} className='h-24 rounded-xl' />
+          <Sk key={i} className='h-32 rounded-xl min-[440px]:h-24' />
         ))}
       </div>
       <PanelCard title={skTitle} meta={skMeta}>

@@ -136,7 +136,7 @@ export function OverviewPage() {
           <Card className='shadow-none'>
             <CardContent className='flex flex-wrap items-center gap-6 pt-6'>
               <HealthDonut score={score} label='健康' />
-              <div className='min-w-0 flex-1 space-y-2.5 sm:min-w-60'>
+              <div className='min-w-[min(100%,15rem)] flex-1 space-y-2.5'>
                 <HealthBar buckets={buckets} total={vms.length} />
                 <HealthLegend buckets={buckets} />
                 <div
