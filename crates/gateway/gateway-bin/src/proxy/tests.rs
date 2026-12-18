@@ -1,3 +1,8 @@
+use super::agent_sessions_billing::{
+    AgentSessionBillingCtx, AgentSessionExtraBilling, AgentSessionExtraBillingObserver,
+    AgentSessionOutcomeRecorder, agent_stream_initial_first_chunk_ms,
+    build_agent_session_body_stream,
+};
 use super::unified_http::{
     PreCommitRace, PreCommitTail, canonical_from_rendered, race_pre_commit_keepalive,
 };
