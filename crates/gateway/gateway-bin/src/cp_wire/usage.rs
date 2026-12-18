@@ -1154,6 +1154,49 @@ mod codex_monitor_tests {
         ));
     }
 
+    /// A healthy runtime row (the shape `codex_slot_runtime().get` decodes to) keeps the slot a
+    /// usage-probe target: merging the row must not drop what `isUsageProbeTarget` reads.
+    #[test]
+    fn codex_slot_with_a_healthy_runtime_row_stays_a_usage_probe_target() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-healthy-{}", std::process::id()));
+        let slot = dir.join("vms").join("vm-cx");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(
+            slot.join("codex-credentials.json"),
+            r#"{"accounts":[{"access_token":"a","refresh_token":"r"}]}"#,
+        )
+        .unwrap();
+        let vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "status": "running",
+            "proxy": { "id": "px-local" },
+            "codex": { "chatgpt_account_id": "acct-cx" },
+        });
+        let runtime = serde_json::to_value(
+            vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
+                vm_id: "vm-cx".into(),
+                extra: json!({
+                    "codex_usage_updated_at": "2027-01-15T03:30:00.000Z",
+                    "codex_primary_used_percent": 40, "codex_primary_window_minutes": 300,
+                    "codex_primary_reset_at": "2027-01-15T08:30:00.000Z",
+                }),
+                usage_updated_at: Some("2027-01-15T03:30:00.000Z".into()),
+                updated_at: "2027-01-15T03:30:00.000Z".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let view = monitor_slot_view(&dir, vm, Some(&runtime), NOW as f64);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            vm2_oauth::usage_monitor::is_usage_probe_target(&view, false),
+            "{view}"
+        );
+    }
+
     /// A newer reading on the runtime row (passive traffic) is what the monitor's due check
     /// reads, not the stale vm.json extra.
     #[test]
