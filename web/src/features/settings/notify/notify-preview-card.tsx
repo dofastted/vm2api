@@ -160,38 +160,28 @@ export function useNotifyPreview() {
 }
 
 type Props = {
-  previewType?: NotifyPreviewType
-  onPreviewTypeChange?: (next: NotifyPreviewType) => void
-  previewEntries?: NotifyPreviewMap
-  onEnsurePreview?: (type: NotifyPreviewType) => void
-  onRefreshPreview?: (type: NotifyPreviewType) => void
-  previewCache?: Partial<Record<NotifyPreviewType, NotifyPreviewPayload>>
+  previewType: NotifyPreviewType
+  onPreviewTypeChange: (next: NotifyPreviewType) => void
+  previewEntries: NotifyPreviewMap
+  onEnsurePreview: (type: NotifyPreviewType) => void
+  onRefreshPreview: (type: NotifyPreviewType) => void
 }
 
 export function NotifyPreviewCard({
-  previewType: controlledPreviewType,
-  onPreviewTypeChange,
-  previewEntries: controlledEntries,
+  previewType,
+  onPreviewTypeChange: setPreviewType,
+  previewEntries,
   onEnsurePreview,
-  onRefreshPreview,
-  previewCache,
-}: Props = {}) {
-  const local = useNotifyPreview()
-
-  const previewType = controlledPreviewType ?? local.previewType
-  const setPreviewType = onPreviewTypeChange ?? local.setPreviewType
-  const entries = controlledEntries ?? local.entries
-  const ensurePreview = onEnsurePreview ?? local.ensurePreview
-  const refreshPreview = onRefreshPreview ?? local.refreshPreview
-  const entry = entries[previewType]
-  const data = entry?.data ?? previewCache?.[previewType] ?? null
+  onRefreshPreview: refreshPreview,
+}: Props) {
+  const entry = previewEntries[previewType]
+  const data = entry?.data ?? null
   const isPending = Boolean(entry?.pending)
   const error = entry?.error ?? null
 
   useEffect(() => {
-    if (previewCache?.[previewType]) return
-    ensurePreview(previewType)
-  }, [previewType, previewCache, ensurePreview])
+    onEnsurePreview(previewType)
+  }, [previewType, onEnsurePreview])
 
   const charCount = data?.char_count ?? 0
   const maxChars = data?.max_chars ?? 4096

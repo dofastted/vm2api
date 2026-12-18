@@ -462,18 +462,25 @@ describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
       <NotifyPreviewCard
         previewType='weekly'
         onPreviewTypeChange={() => {}}
-        previewCache={{
+        previewEntries={{
           weekly: {
-            type: 'weekly',
-            title: '运维周报',
-            html: '<p>周报快照正文 #weekly</p>',
-            text: '周报快照正文 #weekly',
-            char_count: 13,
-            max_chars: 4096,
-            chunks: 1,
-            parse_mode: 'HTML' as const,
+            requestId: 1,
+            pending: false,
+            error: null,
+            data: {
+              type: 'weekly',
+              title: '运维周报',
+              html: '<p>周报快照正文 #weekly</p>',
+              text: '周报快照正文 #weekly',
+              char_count: 13,
+              max_chars: 4096,
+              chunks: 1,
+              parse_mode: 'HTML' as const,
+            },
           },
         }}
+        onEnsurePreview={() => {}}
+        onRefreshPreview={() => {}}
       />
     )
     expect(weeklyPreviewHtml).toMatch(
