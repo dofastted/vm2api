@@ -9,7 +9,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
-import { ReportView, rejectionText } from './computer-database-manager'
+import {
+  ReportView,
+  rejectionText,
+  validateDatabaseImport,
+} from './computer-database-manager'
 import {
   canImportDatabase,
   claudeComputerFields,
@@ -242,6 +246,22 @@ describe('shared database dry run and import', () => {
       mode: 'replace',
     })
   })
+
+  it.each(['append', 'replace'] as const)(
+    '「校验并预览」sends the chosen mode (%s) with the content',
+    async (mode) => {
+      apiMock.mockReset()
+      apiMock.mockResolvedValueOnce(report)
+      await expect(
+        validateDatabaseImport({ content: '[{"a":1}]', mode })
+      ).resolves.toBe(report)
+      expect(apiMock).toHaveBeenCalledTimes(1)
+      const [url, init] = apiMock.mock.calls[0]
+      expect(url).toBe('/api/panel/computer-databases/validate')
+      expect(init.method).toBe('POST')
+      expect(JSON.parse(init.body)).toEqual({ content: '[{"a":1}]', mode })
+    }
+  )
 
   it('a secret refusal names the path, never the value', async () => {
     const { ApiError } = await import('@/lib/api')
