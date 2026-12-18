@@ -1163,8 +1163,6 @@ impl NodeMutable {
             || upd.codex_credits_expires_at_ms.is_some()
             || upd.codex_credits_balance.is_some()
         {
-            let incoming_expires = upd.codex_credits_expires_at_ms.flatten().unwrap_or(0);
-            let current_expires = self.codex_credits_expires_at_ms.unwrap_or(0);
             let allow_credits = if source == TelemetrySource::DataPlane {
                 self.dataplane_reported_codex_credits = true;
                 true
@@ -1172,7 +1170,17 @@ impl NodeMutable {
                 true
             } else {
                 // Allow a newer control-plane `/wham/usage` probe to refresh older dataplane state.
-                incoming_expires > current_expires
+                // Compared by fetch time (`expires - TTL`): a dataplane "none spendable" reading
+                // has no expiry, but its sample time still makes an older probe reading stale.
+                let fetched = |expires: Option<u64>| {
+                    expires
+                        .filter(|ms| *ms > 0)
+                        .map(|ms| ms.saturating_sub(scheduler_proto::CODEX_CREDITS_TTL_MS))
+                };
+                let current = fetched(self.codex_credits_expires_at_ms)
+                    .max(self.quota_reading_sampled_ms[2])
+                    .unwrap_or(0);
+                fetched(upd.codex_credits_expires_at_ms.flatten()).is_some_and(|at| at > current)
             };
             if allow_credits {
                 let prev_spendable = self.has_spendable_credits_live == Some(true);
@@ -2175,6 +2183,47 @@ mod official_probe_ordering_tests {
 
         assert_eq!(spendable(&rt), Some(true));
         assert_eq!(reading(&rt), (100.0, 40.0, None));
+    }
+
+    fn apply_control_plane(rt: &NodeRuntimeState, upd: &NodeTelemetryUpdate, at: u64) {
+        rt.apply_telemetry_scoped_synced_at(
+            upd,
+            true,
+            TelemetrySource::ControlPlane,
+            at,
+            Some(&CompactString::from("acct")),
+        );
+    }
+
+    /// The control-plane telemetry tick re-reads vm.json credits the refresh persisted
+    /// (`credits=true`, fetched before a traffic response said none are spendable): that older
+    /// reading must not turn the credits back on either.
+    #[test]
+    fn an_older_control_plane_credits_reading_does_not_overwrite_newer_traffic_credits() {
+        let rt = NodeRuntimeState::new();
+        let mut traffic = passive(100.0, 40.0);
+        traffic.has_spendable_credits = Some(false);
+        traffic.codex_credits_expires_at_ms = Some(None);
+        apply(&rt, &traffic, T0 + 5_000, "acct");
+
+        apply_control_plane(&rt, &credits(true, T0), T0 + 9_000);
+
+        assert_eq!(spendable(&rt), Some(false));
+    }
+
+    /// A control-plane credits reading fetched after the last traffic response still refreshes
+    /// the dataplane state (#4403).
+    #[test]
+    fn a_newer_control_plane_credits_reading_replaces_older_traffic_credits() {
+        let rt = NodeRuntimeState::new();
+        let mut traffic = passive(100.0, 40.0);
+        traffic.has_spendable_credits = Some(false);
+        traffic.codex_credits_expires_at_ms = Some(None);
+        apply(&rt, &traffic, T0 + 5_000, "acct");
+
+        apply_control_plane(&rt, &credits(true, T0 + 10_000), T0 + 12_000);
+
+        assert_eq!(spendable(&rt), Some(true));
     }
 
     /// Two official readings pushed in reverse order (the first probe's answer arrives last, or a
