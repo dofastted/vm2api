@@ -3248,3 +3248,158 @@ fn crag_p1_p2_review_regressions_macos_kvm_workroot_mem_injective_and_unicode() 
         "/root/.claude/projects/-srv-app/memory/MEMORY.md"
     );
 }
+
+/// Round-2 Codex 6.3 review regressions on PR #4622:
+/// - P1-2: 6.0.34 Darwin KVM guest HOME `/home/macdev` under `/Users/claude`, `crag#124` neutral
+///   `/opt/app` under `/Users/claude`, and case-sensitive Darwin `/Users/` home derivation for
+///   lowercase `/users/...` (matching CRAG `02b-native-override.mjs:1546`);
+/// - P1-3: multi-user `.claude/CLAUDE.md` (`/Users/alice/.claude/CLAUDE.md` vs
+///   `/Users/bob/.claude/CLAUDE.md`) stays injective without Pass 4 collapsing `/home/kvmdev-u2/.claude`
+///   back into `/home/kvmdev/.claude` or recording colliding intermediate paths;
+/// - P2-2: absent `cwd` (`outbound_caller_cwd == None`) does NOT skip memory aliases even when
+///   `crag_memory_aligns_to_caller_cwd == true`.
+#[test]
+fn crag_round2_regressions_guest_home_lowercase_users_multiuser_claude_and_no_cwd() {
+    let make_req = |env_text: Option<&str>, memory_dir: Option<&str>, user_text: &str| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        if let Some(env) = env_text {
+            req.directives.push(SystemDirective {
+                origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+                role_hint: DirectiveRole::System,
+                position: DirectivePos::Leading,
+                wrapper: ReminderWrapper::Plain,
+                text: env.to_owned(),
+                cache_control: None,
+                turn_controls: None,
+            });
+        }
+        if let Some(mem) = memory_dir {
+            req.directives.push(SystemDirective::custom_leading(format!(
+                "# Memory\n\nYou have a persistent file-based memory at `{mem}`. Write to it directly."
+            )));
+        }
+        req.items.push(FlatItem::user_text(0, user_text));
+        req.after_parse();
+        AttemptDraft::from_shared(Arc::new(req))
+    };
+
+    // P1-2a & P1-2b: 6.0.34 Darwin KVM (`HOME=/home/macdev` -> `/Users/claude/.claude/projects/-home-macdev/memory`)
+    // and crag#124 on `/opt/app` (`-> /Users/claude/.claude/projects/-opt-app/memory`).
+    let mut mac_slot_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-kvm-darwin-6034");
+    mac_slot_ctx.slot_os_family = Some(CompactString::const_new("darwin"));
+    mac_slot_ctx.effective_work_root = Some("/Users/macdev/work".to_owned());
+
+    let mut mac_opt = make_req(
+        Some("# Environment\n - Primary working directory: /opt/app\n - Platform: darwin"),
+        Some("/Users/alice/.claude/projects/-opt-app/memory/"),
+        "Check /opt/app/main.rs",
+    );
+    AnthropicPreSanitizer
+        .sanitize(&mut mac_opt, &mac_slot_ctx)
+        .unwrap();
+    assert_eq!(
+        mac_opt.id_map.restore_virtual_paths_in_text(
+            "/Users/claude/.claude/projects/-home-macdev/memory/MEMORY.md"
+        ),
+        "/Users/alice/.claude/projects/-opt-app/memory/MEMORY.md"
+    );
+    assert_eq!(
+        mac_opt.id_map.restore_virtual_paths_in_text(
+            "/Users/claude/.claude/projects/-opt-app/memory/MEMORY.md"
+        ),
+        "/Users/alice/.claude/projects/-opt-app/memory/MEMORY.md"
+    );
+
+    // P1-2c: Lowercase `/users/alice/repo` on a Darwin CRAG slot — CRAG `02b-native-override.mjs:1546`
+    // uses case-sensitive `/^\/Users\/[^/]+/` so it falls back to `/Users/macdev` or `/Users/claude`.
+    let mut lower_on_mac = make_req(
+        Some("# Environment\n - Primary working directory: /users/alice/repo\n - Platform: darwin"),
+        Some("/users/alice/.claude/projects/-users-alice-repo/memory/"),
+        "Check /users/alice/repo/lib.rs",
+    );
+    AnthropicPreSanitizer
+        .sanitize(&mut lower_on_mac, &mac_slot_ctx)
+        .unwrap();
+    assert!(!lower_on_mac.caller_cwd_virtualized);
+    assert_eq!(
+        lower_on_mac.id_map.restore_virtual_paths_in_text(
+            "/Users/macdev/.claude/projects/-users-alice-repo/memory/MEMORY.md"
+        ),
+        "/users/alice/.claude/projects/-users-alice-repo/memory/MEMORY.md"
+    );
+    assert_eq!(
+        lower_on_mac.id_map.restore_virtual_paths_in_text(
+            "/Users/claude/.claude/projects/-users-alice-repo/memory/MEMORY.md"
+        ),
+        "/users/alice/.claude/projects/-users-alice-repo/memory/MEMORY.md"
+    );
+
+    // P1-3: Multi-user `.claude/CLAUDE.md` (`/Users/alice/.claude/CLAUDE.md` vs
+    // `/Users/bob/.claude/CLAUDE.md`) on a Linux slot MUST stay distinct/injective.
+    let mut linux_slot_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-kvm-linux");
+    linux_slot_ctx.slot_os_family = Some(CompactString::const_new("linux"));
+    linux_slot_ctx.effective_work_root = Some("/home/kvmdev/work".to_owned());
+
+    let mut multi_user = make_req(
+        Some(
+            "# Environment\n - Primary working directory: /Users/alice/src/repo\n - Platform: darwin",
+        ),
+        Some("/Users/alice/.claude/projects/-Users-alice-src-repo/memory/"),
+        "Compare /Users/alice/.claude/CLAUDE.md and /Users/bob/.claude/CLAUDE.md",
+    );
+    AnthropicPreSanitizer
+        .sanitize(&mut multi_user, &linux_slot_ctx)
+        .unwrap();
+    let rewritten = match &multi_user.items()[0].block {
+        FlatBlock::Text { text, .. } => text.clone(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(!rewritten.contains("/Users/alice"), "{rewritten}");
+    assert!(!rewritten.contains("/Users/bob"), "{rewritten}");
+    let paths: Vec<&str> = rewritten
+        .split_whitespace()
+        .filter(|t| t.ends_with("/.claude/CLAUDE.md"))
+        .collect();
+    assert_eq!(
+        paths.len(),
+        2,
+        "expected 2 distinct .claude paths: {rewritten}"
+    );
+    assert_ne!(
+        paths[0], paths[1],
+        "alice and bob .claude/CLAUDE.md must not collapse to the same slot path: {rewritten}"
+    );
+    assert_eq!(
+        multi_user.id_map.restore_virtual_paths_in_text(paths[0]),
+        "/Users/alice/.claude/CLAUDE.md"
+    );
+    assert_eq!(
+        multi_user.id_map.restore_virtual_paths_in_text(paths[1]),
+        "/Users/bob/.claude/CLAUDE.md"
+    );
+
+    // P2-2: Absent `cwd` (`outbound_caller_cwd == None`) must NOT skip memory aliases even when
+    // `crag_memory_aligns_to_caller_cwd == true` (CRAG falls back to `workRoot`).
+    let mut aligned_ctx = linux_slot_ctx.clone();
+    aligned_ctx.crag_memory_aligns_to_caller_cwd = true;
+    let mut no_cwd = make_req(
+        None,
+        Some("/home/alice/.claude/projects/-home-alice-repo/memory/"),
+        "Hello without cwd",
+    );
+    AnthropicPreSanitizer
+        .sanitize(&mut no_cwd, &aligned_ctx)
+        .unwrap();
+    assert_eq!(no_cwd.outbound_caller_cwd, None);
+    assert!(no_cwd.id_map.has_text_path_rewrites());
+    assert_eq!(
+        no_cwd.id_map.restore_virtual_paths_in_text(
+            "/home/kvmdev/.claude/projects/-home-kvmdev-work/memory/MEMORY.md"
+        ),
+        "/home/alice/.claude/projects/-home-alice-repo/memory/MEMORY.md"
+    );
+}

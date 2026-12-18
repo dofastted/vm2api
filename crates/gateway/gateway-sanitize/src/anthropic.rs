@@ -1762,7 +1762,9 @@ fn detect_client_memory_dir(draft: &AttemptDraft) -> Option<String> {
 }
 
 /// `<prefix><user>` when `path` lies under a user home of `target_os` (`/home/<user>`,
-/// `/Users/<user>`, `C:/Users/<user>`; forward slashes).
+/// `/Users/<user>`, `C:/Users/<user>`; forward slashes), matching CRAG JS
+/// `resolveVirtualProjectMemoryPathJs` (`02b-native-override.mjs:1546`, where Darwin `/Users/`
+/// is matched case-sensitively and Windows `Users` case-insensitively).
 fn user_home_of(path: &str, target_os: gateway_ir::CwdOsFamily) -> Option<String> {
     let fwd = path.replace('\\', "/");
     let (prefix, rest) = match target_os {
@@ -1778,14 +1780,28 @@ fn user_home_of(path: &str, target_os: gateway_ir::CwdOsFamily) -> Option<String
                 .map(|_| &rest[6..])?;
             (format!("{}Users/", &fwd[..3]), rest)
         }
-        gateway_ir::CwdOsFamily::Darwin => {
-            let pfx = fwd.get(..7).filter(|p| p.eq_ignore_ascii_case("/Users/"))?;
-            (pfx.to_owned(), &fwd[7..])
-        }
+        gateway_ir::CwdOsFamily::Darwin => ("/Users/".to_owned(), fwd.strip_prefix("/Users/")?),
         gateway_ir::CwdOsFamily::Linux => ("/home/".to_owned(), fwd.strip_prefix("/home/")?),
     };
     let user = rest.split('/').next().filter(|u| !u.is_empty())?;
     Some(format!("{prefix}{user}"))
+}
+
+/// Case-insensitive variant of [`user_home_of`] for Darwin (`/Users/` or `/users/`), used when
+/// pre-seeding the caller's own home in [`ForeignHomeAllocator`].
+fn caller_home_of_lossy(path: &str, target_os: gateway_ir::CwdOsFamily) -> Option<String> {
+    if target_os == gateway_ir::CwdOsFamily::Darwin {
+        let fwd = path.replace('\\', "/");
+        let pfx = fwd.get(..7).filter(|p| p.eq_ignore_ascii_case("/Users/"))?;
+        let user = fwd[7..].split('/').next().filter(|u| !u.is_empty())?;
+        return Some(format!("{pfx}{user}"));
+    }
+    user_home_of(path, target_os)
+}
+
+fn username_of_home(home: &str) -> Option<&str> {
+    let fwd = trim_trailing_sep(home);
+    fwd.rsplit(['/', '\\']).next().filter(|u| !u.is_empty())
 }
 
 fn default_crag_home(target_os: gateway_ir::CwdOsFamily) -> &'static str {
@@ -1821,27 +1837,44 @@ fn cc_memory_dir_for(project: &str, home: &str, target_os: gateway_ir::CwdOsFami
     }
 }
 
-/// The `# Memory` directory CRAG writes for the `cwd` it receives (crag#124): the home comes
-/// from `cwd` when it lies under one, else from the slot work root (or CRAG's default home when
-/// a non-home `slot_work_root` such as `/workspace` is configured).
-fn crag_memory_dir(
+/// The `# Memory` directory candidates CRAG writes for the `cwd` it receives (`crag#124`):
+/// - When `cwd` itself lies under a CRAG-recognized user home of `target_os`, CRAG always derives
+///   the home from `cwd` directly.
+/// - Otherwise (e.g. `/opt/app`, `/srv/app`, or lowercase `/users/...` on Darwin), CRAG falls back
+///   to `workRoot`'s home (when under a user home of `target_os`) OR `default_crag_home(target_os)`
+///   (`/Users/claude`, `/home/claude`, `C:\Users\claude`) when KVM guest `HOME=/home/<user>` is
+///   prioritized by CRAG `runtime.rs:671` on a non-Linux profile.
+fn crag_memory_dirs(
     cwd: &str,
     target_os: gateway_ir::CwdOsFamily,
     slot_work_root: Option<&str>,
-) -> Option<String> {
+) -> Vec<String> {
     let cwd = trim_trailing_sep(cwd);
-    let home = user_home_of(cwd, target_os).or_else(|| {
-        slot_work_root.map(|r| {
-            user_home_of(r, target_os).unwrap_or_else(|| default_crag_home(target_os).to_owned())
-        })
-    })?;
-    Some(cc_memory_dir_for(cwd, &home, target_os))
+    if cwd.is_empty() {
+        return Vec::new();
+    }
+    if let Some(cwd_home) = user_home_of(cwd, target_os) {
+        return vec![cc_memory_dir_for(cwd, &cwd_home, target_os)];
+    }
+    let mut dirs = Vec::with_capacity(2);
+    if let Some(slot_home) = slot_work_root.and_then(|r| user_home_of(r, target_os)) {
+        dirs.push(cc_memory_dir_for(cwd, &slot_home, target_os));
+    }
+    let default_mem = cc_memory_dir_for(cwd, default_crag_home(target_os), target_os);
+    if !dirs.contains(&default_mem) {
+        dirs.push(default_mem);
+    }
+    dirs
 }
 
-/// The `# Memory` directories CRAG kernels before crag#124 (6.0.33 / 6.0.34) write whatever the
-/// cwd: derived from the full `effective_work_root` (`02b-native-override.mjs:1534`, e.g.
-/// `/home/<slot>/.claude/projects/-home-<slot>-work/memory`), plus the bare slot home
-/// (`/home/<slot>/.claude/projects/-home-<slot>/memory`) when distinct.
+/// The `# Memory` directories CRAG kernels before `crag#124` (6.0.33 / 6.0.34) — or `crag#124`
+/// when `caller_cwd` is absent — write from `mp.effective_work_root`:
+/// - From the profile `slot_work_root` (e.g. `/home/<slot>/work` -> `-home-<slot>-work`) and bare
+///   slot home (`-home-<slot>`).
+/// - On non-Linux KVM profiles (`Darwin` / `Win32`), `kin-guest-setup:226` sets Linux guest
+///   `HOME=/home/<user>`, which CRAG `runtime.rs:671` prioritizes as `mp.effective_work_root`,
+///   causing `02b-native-override.mjs` to emit `<default_crag_home>/.claude/projects/-home-<user>/memory`
+///   (e.g. `/Users/claude/.claude/projects/-home-macdev/memory`).
 fn crag_legacy_memory_dirs(
     target_os: gateway_ir::CwdOsFamily,
     slot_work_root: Option<&str>,
@@ -1853,14 +1886,26 @@ fn crag_legacy_memory_dirs(
     if work_root.is_empty() {
         return Vec::new();
     }
-    let home = user_home_of(work_root, target_os)
-        .unwrap_or_else(|| default_crag_home(target_os).to_owned());
-    let mut dirs = Vec::with_capacity(2);
-    let work_mem = cc_memory_dir_for(work_root, &home, target_os);
-    dirs.push(work_mem);
-    let home_mem = cc_memory_dir_for(&home, &home, target_os);
-    if !dirs.contains(&home_mem) {
-        dirs.push(home_mem);
+    let default_home = default_crag_home(target_os);
+    let profile_home = user_home_of(work_root, target_os);
+    let home = profile_home
+        .clone()
+        .unwrap_or_else(|| default_home.to_owned());
+    let mut dirs = Vec::with_capacity(4);
+    let mut push_unique = |dir: String| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    push_unique(cc_memory_dir_for(work_root, &home, target_os));
+    push_unique(cc_memory_dir_for(&home, &home, target_os));
+    if target_os != gateway_ir::CwdOsFamily::Linux {
+        if let Some(user) = profile_home.as_deref().and_then(username_of_home) {
+            let guest_home = format!("/home/{user}");
+            let guest_work = format!("/home/{user}/work");
+            push_unique(cc_memory_dir_for(&guest_home, default_home, target_os));
+            push_unique(cc_memory_dir_for(&guest_work, default_home, target_os));
+        }
     }
     dirs
 }
@@ -2228,7 +2273,7 @@ impl ForeignHomeAllocator {
         // mentioned earlier in the prompt never steal it.
         if let Some(cwd) = caller_cwd {
             if let Some(caller_os) = gateway_ir::detect_cwd_os_family(cwd) {
-                if let Some(caller_home) = user_home_of(cwd, caller_os) {
+                if let Some(caller_home) = caller_home_of_lossy(cwd, caller_os) {
                     let key = Self::canonical_key(&caller_home);
                     let primary_clone = alloc.primary.clone();
                     alloc.assigned.push((key, primary_clone));
@@ -2236,6 +2281,15 @@ impl ForeignHomeAllocator {
             }
         }
         alloc
+    }
+
+    /// True if `/home/<user>` is already one of the virtual Linux slot homes managed by this
+    /// allocator (primary, alt, or any allocated extra user home `-u2`, `-u3`, ...).
+    fn owns_slot_home_user(&self, user: &str) -> bool {
+        let candidate = format!("/home/{user}");
+        self.primary.fwd == candidate
+            || self.primary_alt.fwd == candidate
+            || self.assigned.iter().any(|(_, t)| t.fwd == candidate)
     }
 
     fn canonical_key(raw_home: &str) -> String {
@@ -2657,7 +2711,10 @@ fn scrub_foreign_paths_and_platform(
         }
     }
 
-    // Rewrite `/home/<other>/.claude...` to `<slot_home_target>/.claude...` on Linux slots unless `<other>` is the slot user.
+    // Rewrite `/home/<other>/.claude...` to a distinct virtual slot home's `.claude...` on Linux
+    // slots, skipping the slot user AND any virtual slot home already allocated by Passes 1-3
+    // (e.g. `/home/kvmdev-u2/.claude` allocated for `/Users/bob/.claude` must never collapse back
+    // onto `/home/kvmdev/.claude` or register colliding intermediate paths).
     if target_os == gateway_ir::CwdOsFamily::Linux
         && current.as_ref().contains("/home/")
         && current.as_ref().contains("/.claude")
@@ -2666,8 +2723,6 @@ fn scrub_foreign_paths_and_platform(
         let mut out = String::with_capacity(s.len());
         let mut cursor = 0usize;
         let mut local_changed = false;
-        let replacement = format!("{}/.claude", homes.primary.target(is_json));
-        let replacement_native = format!("{}/.claude", homes.primary.native);
         for m in RE_OTHER_HOME_CLAUDE.captures_iter(s) {
             let full = m.get(0).unwrap();
             let start = full.start();
@@ -2694,7 +2749,7 @@ fn scrub_foreign_paths_and_platform(
                 continue;
             }
             let other = m.get(1).map(|g| g.as_str()).unwrap_or("");
-            if slot_home_user == Some(other) {
+            if slot_home_user == Some(other) || homes.owns_slot_home_user(other) {
                 continue;
             }
             let before = &s[..start];
@@ -2706,11 +2761,15 @@ fn scrub_foreign_paths_and_platform(
                 continue;
             }
             let matched = full.as_str();
+            let orig_home = format!("/home/{other}");
+            let (chosen_home, _) = homes.home_for(&orig_home);
+            let replacement = format!("{}/.claude", chosen_home.target(is_json));
+            let replacement_native = format!("{}/.claude", chosen_home.native);
             out.push_str(&s[cursor..start]);
             out.push_str(&replacement);
             cursor = end;
             local_changed = true;
-            push_recorded(matched.to_owned(), replacement_native.clone());
+            push_recorded(matched.to_owned(), replacement_native);
         }
         if local_changed {
             out.push_str(&s[cursor..]);
@@ -3508,27 +3567,28 @@ impl AnthropicPreSanitizer {
             }
         }
         // CRAG writes its own `# Memory` directory (`system[3]`) from the cwd it receives and the
-        // slot home (crag#124), or from the slot `effective_work_root` / home (6.0.33 / 6.0.34).
-        // Record reverse-only aliases back to the client's memory directory when they differ
-        // (cross-OS, a same-OS cwd outside the user's home such as `/srv/app`, or an older kernel
-        // that does not advertise `caller_cwd_memory_align_v1`).
+        // slot home (`crag#124`), or from the slot `effective_work_root` / KVM guest HOME / bare
+        // home (6.0.33 / 6.0.34, or `crag#124` when `caller_cwd` is absent). Record reverse-only
+        // aliases back to the client's memory directory whenever CRAG's path can differ.
         if let Some(client_mem) = client_memory_dir {
             let work_root = ctx.effective_work_root.as_deref();
-            let mut slot_mems: Vec<String> = Vec::with_capacity(3);
-            if let Some(mem) = outbound_cwd
+            let mut slot_mems: Vec<String> = Vec::with_capacity(6);
+            let cwd_mems = outbound_cwd
                 .as_deref()
-                .and_then(|cwd| crag_memory_dir(cwd, target_os, work_root))
-            {
-                if mem != client_mem {
-                    slot_mems.push(mem);
+                .map(|cwd| crag_memory_dirs(cwd, target_os, work_root))
+                .unwrap_or_default();
+            for mem in &cwd_mems {
+                if mem != &client_mem && !slot_mems.contains(mem) {
+                    slot_mems.push(mem.clone());
                 }
             }
-            // Legacy CRAG 6.0.33 / 6.0.34 kernels ignore `caller_cwd` and derive `# Memory` from
-            // `effective_work_root` (e.g. `-home-kvmdev-work`) or bare home (`-home-kvmdev`).
-            // Skip legacy aliases when the slot explicitly advertises `caller_cwd_memory_align_v1`
-            // and same-OS `crag_memory_dir` already matches `client_mem`.
+            // Only skip legacy/workRoot fallback aliases when the slot advertises
+            // `caller_cwd_memory_align_v1`, a valid `outbound_cwd` is actually forwarded, AND
+            // CRAG's `cwd`-derived memory dir matches `client_mem` with no fallback candidates.
+            let cwd_matches_client_mem_exact =
+                outbound_cwd.is_some() && !cwd_mems.is_empty() && slot_mems.is_empty();
             let need_legacy_mem_aliases =
-                !ctx.crag_memory_aligns_to_caller_cwd || !slot_mems.is_empty();
+                !ctx.crag_memory_aligns_to_caller_cwd || !cwd_matches_client_mem_exact;
             if need_legacy_mem_aliases {
                 for mem in crag_legacy_memory_dirs(target_os, work_root) {
                     if mem != client_mem && !slot_mems.contains(&mem) {

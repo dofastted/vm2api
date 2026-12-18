@@ -1373,6 +1373,12 @@ impl SseStreamProcessor {
                     "text_delta" => (PathRestoreBlockKind::Text, "text", false),
                     "thinking_delta" => (PathRestoreBlockKind::Thinking, "thinking", false),
                     "input_json_delta" => (PathRestoreBlockKind::ToolUse, "partial_json", true),
+                    // Flush any held thinking tail BEFORE emitting `signature_delta` so a
+                    // `thinking_delta` can never be reordered after `signature_delta`.
+                    "signature_delta" => {
+                        let extras = self.flush_path_restorer(idx).into_iter().collect();
+                        return (false, false, extras);
+                    }
                     _ => return (false, false, Vec::new()),
                 };
                 self.path_block_kinds.insert(idx, kind);
@@ -1544,6 +1550,10 @@ impl SseStreamProcessor {
                 let (btype, field) = match dtype.as_str() {
                     "text_delta" => ("text", "text"),
                     "thinking_delta" => ("thinking", "thinking"),
+                    "signature_delta" => {
+                        let extras = self.flush_persona_masker(idx).into_iter().collect();
+                        return (false, false, extras);
+                    }
                     _ => return (false, false, Vec::new()),
                 };
                 self.persona_block_types

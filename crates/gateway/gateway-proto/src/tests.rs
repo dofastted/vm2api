@@ -745,6 +745,83 @@ async fn sse_text_path_restoration_preserves_native_anthropic_fields_and_chunked
     assert_eq!(parsed["file_path"], r"C:\Users\bob\win-repo\src\a.rs");
 }
 
+/// P2-1 regression: `SseStreamProcessor` must flush any held path-restoration buffer on a
+/// `thinking` block BEFORE emitting `signature_delta`, so a `thinking_delta` is never reordered
+/// after `signature_delta`.
+#[tokio::test]
+async fn sse_path_restorer_flushes_thinking_delta_before_signature_delta() {
+    let mut id_map = gateway_ir::AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\bob\win-repo", "/home/kvmdev/work/win-repo");
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut proc = SseStreamProcessor::new(SseMode::Realtime, SseTransformPlan::RawFastPath, tx)
+        .with_text_path_id_map(Some(std::sync::Arc::new(id_map)));
+
+    // Last `thinking_delta` ends with an unterminated cross-OS virtual path (held in buffer)
+    // right before `signature_delta`.
+    let payload = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sig_ord\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Inspecting /home/kvmdev/work/win-repo/src/lib.rs\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc123\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":8}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    proc.push_chunk(payload.as_bytes()).await.unwrap();
+    let outcome = proc.finish().await.unwrap();
+    assert!(outcome.terminal_verified);
+
+    let mut raw = Vec::new();
+    while let Some(b) = rx.recv().await {
+        raw.extend_from_slice(&b);
+    }
+    let out = String::from_utf8(raw).unwrap();
+
+    let mut delta_types = Vec::new();
+    let mut thinking = String::new();
+    let mut sig = String::new();
+    for line in out.lines() {
+        if let Some(data) = line.strip_prefix("data: ") {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                if v["type"] == "content_block_delta" {
+                    let dtype = v["delta"]["type"].as_str().unwrap_or("").to_owned();
+                    match dtype.as_str() {
+                        "thinking_delta" => {
+                            thinking.push_str(v["delta"]["thinking"].as_str().unwrap_or(""));
+                        }
+                        "signature_delta" => {
+                            sig.push_str(v["delta"]["signature"].as_str().unwrap_or(""));
+                        }
+                        _ => {}
+                    }
+                    delta_types.push(dtype);
+                }
+            }
+        }
+    }
+    assert_eq!(thinking, r"Inspecting C:\Users\bob\win-repo\src\lib.rs");
+    assert_eq!(sig, "sig_abc123");
+    let first_sig = delta_types
+        .iter()
+        .position(|d| d == "signature_delta")
+        .expect("signature_delta must be emitted");
+    assert!(
+        !delta_types[first_sig..]
+            .iter()
+            .any(|d| d == "thinking_delta"),
+        "thinking_delta emitted after signature_delta: {delta_types:?}"
+    );
+}
+
 // --- native_handoff_v1 / provider_result_v2 internal frame stripping & authoritative usage ---
 
 #[tokio::test]
