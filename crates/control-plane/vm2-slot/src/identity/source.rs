@@ -375,6 +375,14 @@ impl CreateEnv for IdentityCreateEnv {
         self.host.sync_slot_display_name(id, provider, display_name)
     }
 
+    fn ensure_profile(&self, vm: &mut JsObject) {
+        super::profile::ensure_new_slot_machine_profile(
+            vm,
+            &self.identity.pepper.pepper(),
+            &self.identity.env,
+        );
+    }
+
     fn picked_proxy_state(&self, proxy_id: &str, owner: Option<&str>, role: &str) -> Option<bool> {
         self.host.picked_proxy_state(proxy_id, owner, role)
     }
@@ -400,6 +408,7 @@ impl PackageIdentity for IdentityPackage {
         timezone: &JsValue,
         locale: &JsValue,
         runtime: &str,
+        computer_os: Option<&str>,
     ) -> Result<JsObject, PkgError> {
         let mut probe = JsObject::new();
         probe.set("id", id);
@@ -407,6 +416,10 @@ impl PackageIdentity for IdentityPackage {
         probe.set("timezone", timezone.clone());
         probe.set("locale", locale.clone());
         probe.set("runtime", JsObject::new().with("type", runtime));
+        if let Some(os) = computer_os {
+            probe.set("computer_os", os);
+            probe.set("target_computer_os", os);
+        }
         let live = self.identity.live_records();
         let taken = taken_fingerprint_keys(live.iter(), None);
         self.identity

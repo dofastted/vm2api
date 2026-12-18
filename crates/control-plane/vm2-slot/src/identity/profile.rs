@@ -175,6 +175,13 @@ pub fn is_legacy_slot_without_machine_profile(vm: &JsValue) -> bool {
     {
         return false;
     }
+    // A slot created with a computer system choice is never a legacy slot: its profile
+    // follows that system even when the record has no profile yet.
+    if let JsValue::Object(o) = vm {
+        if !record_computer_os_family(o).is_empty() {
+            return false;
+        }
+    }
     let Some(fp) = vm.get("fingerprint").filter(|v| is_object_like(Some(v))) else {
         return false;
     };
@@ -245,6 +252,187 @@ fn parse_int10(s: &str) -> f64 {
     }
     let n: f64 = digits.parse().unwrap_or(f64::NAN);
     if neg { -n } else { n }
+}
+
+/// The `os_family` a slot's computer system pins its machine profile to:
+/// `target_computer_os`, else a concrete (non-`auto`) `computer_os`; empty for
+/// slots created before the choice existed (their profile keeps its own draw).
+pub fn record_computer_os_family(vm: &JsObject) -> &'static str {
+    let concrete = |k: &str| {
+        crate::machine_spec::normalize_computer_os(vm.get(k).and_then(JsValue::as_str))
+            .filter(|os| *os != "auto")
+    };
+    concrete("target_computer_os")
+        .or_else(|| concrete("computer_os"))
+        .map(crate::machine_spec::computer_os_family)
+        .unwrap_or("")
+}
+
+/// macOS major version → marketing name (public release names).
+fn macos_release_name(version: &str) -> &'static str {
+    match version.split('.').next().unwrap_or("") {
+        "11" => "Big Sur",
+        "12" => "Monterey",
+        "13" => "Ventura",
+        "14" => "Sonoma",
+        "15" => "Sequoia",
+        "26" => "Tahoe",
+        _ => "",
+    }
+}
+
+/// Align a `darwin` machine profile with the Apple computer `kin-computer` stamped
+/// (`vm.fingerprint.macos_persona`, see `computer::macos_persona_summary`), so the
+/// profile and the computer tell one story: OS release,
+/// kernel, CPU architecture, hostname, hardware and (when the computer names its
+/// user) the `/Users/<user>` home. Returns whether the profile changed.
+pub fn merge_macos_persona_into_profile(profile: &mut JsObject, persona: &JsObject) -> bool {
+    if profile.get("os_family").and_then(JsValue::as_str) != Some("darwin") {
+        return false;
+    }
+    let before = profile.clone();
+    let text = |o: &JsObject, keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|k| match o.get(k) {
+                Some(JsValue::String(s)) if !js_trim(s).is_empty() => Some(js_trim(s).to_string()),
+                Some(JsValue::Number(n)) if *n > 0.0 => Some(js_number_to_string(*n)),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    let kernel = text(persona, &["darwin_kernel_release", "kernel_release"]);
+    if !kernel.is_empty() {
+        profile.set("kernel_release", kernel.as_str());
+        profile.set("os_version", format!("Darwin {kernel}"));
+    }
+    let version = text(persona, &["macos_product_version", "product_version"]);
+    if !version.is_empty() {
+        let name = macos_release_name(&version);
+        profile.set(
+            "os_pretty",
+            if name.is_empty() {
+                format!("macOS {version}")
+            } else {
+                format!("macOS {name} {version}")
+            },
+        );
+    }
+    // Current `kin-computer` keys first (`chip_brand`, `cores_total`, `ssd_model`,
+    // `serial_number`), then the older summary names.
+    let cpu = text(
+        persona,
+        &["cpu_brand", "chip_brand", "cpu_brand_string", "cpu_model"],
+    );
+    let arch = match text(persona, &["arch"]).as_str() {
+        a @ ("x64" | "arm64") => a.to_string(),
+        _ if cpu.is_empty() => String::new(),
+        _ if cpu.starts_with("Apple") => "arm64".into(),
+        _ => "x64".into(),
+    };
+    if !arch.is_empty() {
+        profile.set("arch", arch.as_str());
+        profile.set("stainless_arch", arch.as_str());
+    }
+    let host = text(persona, &["computer_hostname"]);
+    if super::workstation::is_hostname(&host) {
+        profile.set("hostname", host.as_str());
+    }
+    let user = text(persona, &["computer_username"]);
+    if crate::kind::is_valid_slot_username(&JsValue::from(user.as_str())) {
+        let home = format!("/Users/{user}");
+        profile.set("username", user.as_str());
+        profile.set("ls_owner", user.as_str());
+        profile.set("claude_config_dir", format!("{home}/.claude"));
+        profile.set("work_root", format!("{home}/work"));
+        profile.set("machine_home", home);
+    }
+    let terminal = text(persona, &["terminal", "term_program"]);
+    if !terminal.is_empty() {
+        profile.set("terminal", terminal.as_str());
+    }
+    let mut hw = match profile.get("hardware") {
+        Some(JsValue::Object(h)) => h.clone(),
+        _ => JsObject::new(),
+    };
+    let mut dmi = match hw.get("dmi") {
+        Some(JsValue::Object(d)) => d.clone(),
+        _ => JsObject::new(),
+    };
+    for (hk, pk) in [
+        ("model_id", &["model_identifier", "model_id"][..]),
+        ("model_name", &["marketing_name", "model_name"][..]),
+        (
+            "cpu_model",
+            &["cpu_brand", "chip_brand", "cpu_brand_string", "cpu_model"][..],
+        ),
+        ("root_disk", &["disk_model", "ssd_model", "root_disk"][..]),
+        (
+            "serial",
+            &["serial_number", "serial_number_12", "serial"][..],
+        ),
+        ("board_serial", &["mlb"][..]),
+        ("smc_version", &["smc_version"][..]),
+        ("hardware_uuid", &["hardware_uuid"][..]),
+        ("board_name", &["board_id", "board_name"][..]),
+        ("bios_version", &["boot_rom_version", "bios_version"][..]),
+    ] {
+        let v = text(persona, pk);
+        if !v.is_empty() {
+            hw.set(hk, v.as_str());
+        }
+    }
+    let cores = ["physical_cores", "cores_total"].iter().find_map(|k| {
+        persona
+            .get(k)
+            .and_then(JsValue::as_f64)
+            .filter(|n| *n > 0.0)
+    });
+    if let Some(n) = cores {
+        hw.set("cpu_cores", n);
+    }
+    if let Some(gb) = persona
+        .get("ram_gb")
+        .and_then(JsValue::as_f64)
+        .filter(|n| *n > 0.0)
+    {
+        hw.set("memory_gb", gb);
+        hw.set("memory_bytes", gb * 1024f64.powi(3));
+    }
+    let mac = text(persona, &["en0_mac"]).to_lowercase();
+    if !mac.is_empty() {
+        hw.set("mac", mac);
+    }
+    if !arch.is_empty() && !cpu.is_empty() && arch == "x64" {
+        // An Intel Mac ships a discrete AMD GPU, not an "Apple M… GPU".
+        if hw
+            .get("gpu_model")
+            .and_then(JsValue::as_str)
+            .is_some_and(|g| g.starts_with("Apple"))
+        {
+            hw.set("gpu_model", "AMD Radeon Pro 5300M");
+        }
+    }
+    for (dk, hk) in [
+        ("product", "model_id"),
+        ("version", "model_name"),
+        ("serial", "serial"),
+        ("uuid", "hardware_uuid"),
+    ] {
+        if let Some(v) = hw.get(hk).cloned() {
+            dmi.set(dk, v);
+        }
+    }
+    hw.set("dmi", dmi);
+    profile.set("hardware", hw);
+    *profile != before
+}
+
+/// [`merge_macos_persona_into_profile`] with the record's `fingerprint.macos_persona`.
+fn merge_record_persona(vm: &JsObject, profile: &mut JsObject) -> bool {
+    match vm.get("fingerprint").and_then(|f| f.get("macos_persona")) {
+        Some(JsValue::Object(p)) => merge_macos_persona_into_profile(profile, p),
+        _ => false,
+    }
 }
 
 /// What `ensureVmSlotMachineProfile` returns.
@@ -336,10 +524,15 @@ pub fn ensure_vm_slot_machine_profile(
         h("osFamily"),
         h("os_family"),
     ])));
+    // The slot's chosen computer system pins the family (legacy slots: none).
+    let record_os = record_computer_os_family(vm);
+    let record_os_differs =
+        !record_os.is_empty() && ex("os_family").and_then(JsValue::as_str) != Some(record_os);
     let ex_ephemeral = ex("ephemeral").is_some_and(JsValue::truthy);
     if complete
         && !force
         && explicit_os.is_empty()
+        && !record_os_differs
         && (!has_real_account
             || (!ex_ephemeral
                 && ex("account_key").and_then(JsValue::as_str) == Some(account_key.as_str())))
@@ -356,6 +549,10 @@ pub fn ensure_vm_slot_machine_profile(
         if !tz.is_empty() && Some(tz.as_str()) != profile.get("timezone").and_then(JsValue::as_str)
         {
             profile.set("timezone", tz);
+            vm.set("machine_profile", profile.clone());
+            changed = true;
+        }
+        if merge_record_persona(vm, &mut profile) {
             vm.set("machine_profile", profile.clone());
             changed = true;
         }
@@ -383,6 +580,8 @@ pub fn ensure_vm_slot_machine_profile(
         && ex("account_key").and_then(JsValue::as_str) != Some(account_key.as_str());
     let preserved_os = if !explicit_os.is_empty() {
         explicit_os
+    } else if !record_os.is_empty() {
+        record_os
     } else if !force
         && !account_changed
         && existing.as_ref().is_some_and(JsValue::truthy)
@@ -429,7 +628,8 @@ pub fn ensure_vm_slot_machine_profile(
         locale: string_nullish(nullish(&[h("locale"), vm.get("locale"), ex("locale")])),
         observed_at: o("now").filter(|v| v.truthy()).map(JsValue::to_js_string),
     };
-    let profile = derive_slot_machine_profile(&input);
+    let mut profile = derive_slot_machine_profile(&input);
+    merge_record_persona(vm, &mut profile);
     vm.set("machine_profile", profile.clone());
     let fp =
         project_profile_to_vm_fingerprint(&JsValue::Object(profile.clone()), vm.get("fingerprint"));
@@ -440,6 +640,35 @@ pub fn ensure_vm_slot_machine_profile(
         account_changed,
         legacy_preserved: false,
     }
+}
+
+/// The machine profile of a new Claude slot that chose a computer system, drawn when the
+/// slot is created (account-less, `fallbackSeed` = the slot id, the record's timezone as
+/// hint) so its first kernel.json carries the profile. Slots without a computer system
+/// choice are left alone (`None`).
+pub fn ensure_new_slot_machine_profile(
+    vm: &mut JsObject,
+    pepper: &str,
+    env: &SlotEnv,
+) -> Option<JsObject> {
+    if record_computer_os_family(vm).is_empty() {
+        return None;
+    }
+    let mut hints = JsObject::new();
+    if let Some(tz) = vm.get("timezone").filter(|v| v.truthy()).cloned() {
+        hints.set("timezoneHint", tz);
+    }
+    let ensured = ensure_vm_slot_machine_profile(
+        vm,
+        &JsValue::Object(hints),
+        &JsValue::Object(JsObject::new()),
+        pepper,
+        env,
+    );
+    if ensured.profile.is_some() {
+        vm.set("machine_profile_opt_in", true);
+    }
+    ensured.profile
 }
 
 /// `cloneSafeProfileValue(value)` (= `cloneSafeIdentityValue`): plain JSON

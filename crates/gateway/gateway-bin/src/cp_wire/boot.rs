@@ -1559,6 +1559,19 @@ impl LocalSlots {
             fallback_uuid: vm2_slot::lifecycle::power::uuid_v4(),
             accel: accel.clone(),
             custom,
+            // Local Docker slots only: a cluster node does not receive the persona, `System`
+            // or `Library` trees (`node_files` syncs the Linux computer files), so a node slot
+            // keeps the plain Linux projection instead of mounting paths its host lacks.
+            macos: (!kvm && !node && computer.target_guest_os == "macos").then(|| {
+                let dir = Path::new(&computer.dir);
+                vm2_slot::spec::MacosFacts {
+                    system_rel: ["system/System", "persona/System"]
+                        .into_iter()
+                        .find(|rel| dir.join(rel).is_dir())
+                        .map(str::to_owned),
+                    library: dir.join("system").join("Library").is_dir(),
+                }
+            }),
         };
         // `dockerSlotUserArgs` (vm-runtime.mjs:1559): a custom-username Docker slot bind-mounts
         // `runtime-etc/{passwd,group}` as `/etc/passwd` / `/etc/group`, so they must exist as

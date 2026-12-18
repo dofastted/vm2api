@@ -116,6 +116,7 @@ pub fn apply_generated_fingerprint(prev: &JsObject, generated: &JsObject) -> JsO
         "linux_kernel",
         "timezone",
         "locale",
+        "macos_persona",
     ] {
         put(&mut next, k, generated.get(k));
     }
@@ -636,6 +637,8 @@ pub fn build_recreated_vm_record(
         "dataplane",
         "crag_kernel_version",
         "persona_preset",
+        "computer_os",
+        "target_computer_os",
         "node_id",
         "owner_user_id",
         "origin",

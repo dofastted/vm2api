@@ -671,6 +671,36 @@ pub struct SlotFacts {
     pub accel: String,
     /// custom-erofs / custom-OS facts (not used in production).
     pub custom: CustomFacts,
+    /// The computer is an Apple persona (`macos_persona.json`): a Docker slot shows it as a Mac.
+    pub macos: Option<MacosFacts>,
+}
+
+/// What a macOS computer directory offers for the Docker projection.
+#[derive(Clone, Debug, Default)]
+pub struct MacosFacts {
+    /// `/System` source relative to the computer dir: `system/System` (new layout) or
+    /// `persona/System` (older `kin-computer`); `None` = neither exists.
+    pub system_rel: Option<String>,
+    /// `system/Library` exists (`/Library/Application Support/ClaudeCode/…`).
+    pub library: bool,
+}
+
+/// Where the macOS persona tools (`sw_vers`, `system_profiler`, `uname`, …) sit inside a Docker slot.
+pub const MACOS_PERSONA_BIN: &str = "/var/lib/kin-persona/persona/usr/local/bin";
+/// The slot images' `PATH` (a superset of every `docker/kin-os/*` image `ENV PATH`).
+pub const SLOT_IMAGE_PATH: &str = "/usr/local/lib/nodejs/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// The `/Users/<user>` home of a macOS Docker slot: the darwin profile's `machine_home`
+/// when it is a plain `/Users/<name>`, else `/Users/<slot user>`.
+fn macos_user_home(vm: &JsValue, slot_user: &str) -> String {
+    let profile_home = vm
+        .get("machine_profile")
+        .filter(|p| p.get("os_family").and_then(JsValue::as_str) == Some("darwin"))
+        .and_then(|p| p.get("machine_home"))
+        .and_then(JsValue::as_str)
+        .and_then(|h| h.strip_prefix("/Users/"))
+        .filter(|u| crate::kind::is_valid_slot_username(&JsValue::from(*u)));
+    format!("/Users/{}", profile_home.unwrap_or(slot_user))
 }
 
 /// Facts only the custom-OS branches read (production runs none of them).
@@ -1187,6 +1217,30 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             });
         }
     }
+    // The macOS projection: `/Users/<user>` (same host dir as the Linux home), read-only
+    // `/System` and `/Library` from the computer (top-level mounts: the root is read-only).
+    let macos = s.macos.as_ref().filter(|_| !is_codex_vm(vm));
+    if let Some(m) = macos {
+        a.push(RunArg::Tmpfs {
+            path: "/Users".into(),
+            opts: DOCKER_HOME_TMPFS_OPTS.into(),
+        });
+        a.push(vol(h.host_of(&home), &macos_user_home(vm, &user), false));
+        if let Some(rel) = &m.system_rel {
+            a.push(vol(
+                h.host_of(&jspath::join(&[&computer_dir, rel])),
+                "/System",
+                true,
+            ));
+        }
+        if m.library {
+            a.push(vol(
+                h.host_of(&jspath::join(&[&computer_dir, "system", "Library"])),
+                "/Library",
+                true,
+            ));
+        }
+    }
     // dockerLxcfsMountArgs
     let lxcfs = js_trim(env.get_or_empty("KIN_DOCKER_LXCFS")).to_lowercase();
     if matches!(lxcfs.as_str(), "1" | "true" | "yes") && h.lxcfs_files {
@@ -1244,6 +1298,21 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     a.push(RunArg::Env(format!("KIN_VM_ID={id}")));
     a.push(RunArg::Env(format!("KIN_VM_NAME={}", display_name(&id))));
     a.push(RunArg::Env(format!("KIN_VM_OS={kernel}")));
+    if macos.is_some() {
+        a.push(RunArg::Env("CLAUDE_CODE_HOST_PLATFORM=darwin".into()));
+        let terminal = vm
+            .get("machine_profile")
+            .and_then(|p| p.get("terminal"))
+            .and_then(JsValue::as_str)
+            .map(js_trim)
+            .filter(|t| !t.is_empty() && *t != "unknown");
+        if let Some(t) = terminal {
+            a.push(RunArg::Env(format!("TERM_PROGRAM={t}")));
+        }
+        a.push(RunArg::Env(format!(
+            "PATH={MACOS_PERSONA_BIN}:{SLOT_IMAGE_PATH}"
+        )));
+    }
     a.extend(
         native_profile_env(vm, routing, &opts, env)
             .into_iter()
@@ -1702,4 +1771,166 @@ pub fn is_custom_erofs(vm: &JsValue, env: &SlotEnv) -> bool {
 /// `isCragDebian13Kernel` for callers outside this module.
 pub fn crag_debian13(vm: &JsValue) -> bool {
     is_crag_debian13_kernel(&str_or_empty(vm.get("kernel")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host() -> HostFacts {
+        HostFacts {
+            project_root: "/srv/vm2".into(),
+            cwd: "/".into(),
+            host_map: Vec::new(),
+            running_as_root: true,
+            gid: 0,
+            seccomp_dir: "/srv/vm2/seccomp".into(),
+            linux: true,
+            apparmor_enabled: false,
+            userns_restricted: false,
+            vhost_vsock_usable: false,
+            vsock_device: false,
+            lxcfs_files: false,
+            worker_bin: false,
+            kernel_bin: false,
+            oauth_helper: false,
+        }
+    }
+
+    fn docker_args(vm: &JsValue, macos: Option<MacosFacts>) -> Vec<RunArg> {
+        let env = SlotEnv::empty();
+        let h = host();
+        let slot = SlotFacts {
+            computer_mac: "02:aa:bb:cc:dd:ee".into(),
+            computer_hostname: "mbp-a1".into(),
+            macos,
+            ..SlotFacts::default()
+        };
+        let routing = JsValue::Object(JsObject::new());
+        build_spec(&SpecInput {
+            vm,
+            routing: &routing,
+            env: &env,
+            host: &h,
+            slot: &slot,
+            zone: "",
+            image: start_image(vm, &env),
+        })
+        .unwrap()
+        .args
+    }
+
+    fn slot_vm() -> JsValue {
+        let profile = crate::machine_profile::derive_slot_machine_profile(
+            &crate::machine_profile::ProfileInput {
+                fallback_seed: "vm-07".into(),
+                os_family: "darwin".into(),
+                ..Default::default()
+            },
+        );
+        JsValue::Object(
+            JsObject::new()
+                .with("id", "vm-07")
+                .with("kernel", "debian-13")
+                .with("target_computer_os", "macos")
+                .with("fingerprint", JsObject::new().with("username", "alice"))
+                .with("machine_profile", profile)
+                .with(
+                    "proxy",
+                    JsObject::new().with("id", "px-local").with("kind", "local"),
+                ),
+        )
+    }
+
+    fn envs(args: &[RunArg]) -> Vec<String> {
+        args.iter()
+            .filter_map(|a| match a {
+                RunArg::Env(e) => Some(e.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn mount<'a>(args: &'a [RunArg], target: &str) -> Option<(&'a str, bool)> {
+        args.iter().find_map(|a| match a {
+            RunArg::Volume {
+                source,
+                target: t,
+                readonly,
+            } if t == target => Some((source.as_str(), *readonly)),
+            _ => None,
+        })
+    }
+
+    /// A macOS Docker slot shows `/Users/<user>` (the same host dir as `/home/<user>`),
+    /// read-only `/System` and `/Library`, a darwin host platform and the persona tools
+    /// first on `PATH`; a Linux slot gets none of it.
+    #[test]
+    fn docker_macos_slot_projects_the_apple_persona() {
+        let vm = slot_vm();
+        let args = docker_args(
+            &vm,
+            Some(MacosFacts {
+                system_rel: Some("system/System".into()),
+                library: true,
+            }),
+        );
+        assert!(args.contains(&RunArg::ReadOnly));
+        assert!(args.contains(&RunArg::Tmpfs {
+            path: "/Users".into(),
+            opts: DOCKER_HOME_TMPFS_OPTS.into(),
+        }));
+        let user = vm
+            .get("machine_profile")
+            .and_then(|p| p.get("username"))
+            .and_then(JsValue::as_str)
+            .unwrap()
+            .to_string();
+        let home = mount(&args, "/home/alice").expect("linux home");
+        let users = mount(&args, &format!("/Users/{user}")).expect("/Users home");
+        assert_eq!(users, (home.0, false));
+        assert_eq!(
+            mount(&args, "/System"),
+            Some(("/srv/vm2/vms/vm-07/kvm/fingerprint/system/System", true))
+        );
+        assert_eq!(
+            mount(&args, "/Library"),
+            Some(("/srv/vm2/vms/vm-07/kvm/fingerprint/system/Library", true))
+        );
+        let e = envs(&args);
+        assert!(e.contains(&"CLAUDE_CODE_HOST_PLATFORM=darwin".to_string()));
+        assert!(e.iter().any(|v| v.starts_with("TERM_PROGRAM=")));
+        assert!(e.contains(&format!("PATH={MACOS_PERSONA_BIN}:{SLOT_IMAGE_PATH}")));
+        assert!(
+            SLOT_IMAGE_PATH
+                .ends_with(":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        );
+
+        // Older computer layout: `/System` from the persona tree, no `/Library`.
+        let old = docker_args(
+            &vm,
+            Some(MacosFacts {
+                system_rel: Some("persona/System".into()),
+                library: false,
+            }),
+        );
+        assert_eq!(
+            mount(&old, "/System"),
+            Some(("/srv/vm2/vms/vm-07/kvm/fingerprint/persona/System", true))
+        );
+        assert!(mount(&old, "/Library").is_none());
+
+        let linux = docker_args(&vm, None);
+        assert!(mount(&linux, "/System").is_none());
+        assert!(
+            !linux
+                .iter()
+                .any(|a| matches!(a, RunArg::Tmpfs { path, .. } if path == "/Users"))
+        );
+        assert!(
+            !envs(&linux)
+                .iter()
+                .any(|e| e.starts_with("PATH=") || e.starts_with("CLAUDE_CODE_HOST_PLATFORM="))
+        );
+    }
 }
