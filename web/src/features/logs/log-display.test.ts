@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { ERROR_CLASS_TONE, errorClassTone } from '@/lib/log-tone'
 import {
   queueWaitMs,
+  chainTimings,
   cacheCostSplit,
   cacheReadTokenClass,
   cacheReadTokenStyle,
@@ -380,6 +381,17 @@ describe('display helpers', () => {
     ).toBe(true)
     expect(
       isGeminiTierEquivalentModel('gemini-4-neon-ultra', 'gemini-4-neon-high')
+    ).toBe(false)
+
+    // gemini-4-helium alias matches canonical gemini-helium across tiers and casing.
+    expect(
+      isGeminiTierEquivalentModel('gemini-4-helium', 'gemini-helium')
+    ).toBe(true)
+    expect(
+      isGeminiTierEquivalentModel('gemini-4-Helium-high', 'gemini-helium')
+    ).toBe(true)
+    expect(
+      isGeminiTierEquivalentModel('gemini-4-helium-high', 'gemini-helium-low')
     ).toBe(false)
   })
 
@@ -934,5 +946,79 @@ describe('hasFastMode', () => {
     expect(hasFastMode({ serviceTier: 'standard' } as UsageLogRow)).toBe(false)
     expect(hasFastMode({ serviceTier: 'ultrafast' } as UsageLogRow)).toBe(false)
     expect(hasFastMode({ speed: 'fast' } as UsageLogRow)).toBe(true)
+  })
+})
+
+describe('retry-chain scheduling timing regression', () => {
+  it('separates the observed legacy FIFO wait from upstream response time', () => {
+    const timings = chainTimings([
+      attempt({ waitMs: null, queueWaitMs: 25987, schedulingMs: 25987 }),
+      attempt({ waitMs: null, queueWaitMs: 0, schedulingMs: 3657 }),
+    ])
+    expect(timings).toEqual({
+      waitMs: 29644,
+      queueWaitMs: 25987,
+      schedulingMs: 3657,
+    })
+    const parts = latencySegments({
+      ...timings,
+      firstByteMs: 30728,
+      ttftMs: 33527,
+      generationMs: 3102,
+      durationMs: 33830,
+    })!
+    expect(parts.find((p) => p.key === 'prefill')?.ms).toBe(1084)
+    expect(parts.reduce((total, p) => total + p.ms, 0)).toBe(33830)
+  })
+
+  it('sums exclusive timings across retries, preserving measured zero', () => {
+    const chain = [
+      attempt({ waitMs: 26000, queueWaitMs: 25987, schedulingMs: 13 }),
+      attempt({ waitMs: 3657, queueWaitMs: 0, schedulingMs: 3657 }),
+    ]
+    expect(chainTimings(chain)).toEqual({
+      waitMs: 29657,
+      queueWaitMs: 25987,
+      schedulingMs: 3670,
+    })
+    expect(queueWaitMs(chain)).toBe(25987)
+    expect(
+      queueWaitMs([attempt({ queueWaitMs: 10 }), attempt({ queueWaitMs: 20 })])
+    ).toBe(30)
+    expect(chainTimings([])).toEqual({
+      waitMs: null,
+      queueWaitMs: null,
+      schedulingMs: null,
+    })
+  })
+
+  it('keeps missing or invalid historical measurements unknown', () => {
+    expect(chainTimings([attempt({ waitMs: 5500 })])).toEqual({
+      waitMs: 5500,
+      queueWaitMs: null,
+      schedulingMs: null,
+    })
+    expect(queueWaitMs([attempt({ queueWaitMs: Number.NaN })])).toBeNull()
+    expect(queueWaitMs([attempt({ queueWaitMs: 20 }), attempt({})])).toBeNull()
+  })
+})
+
+describe('measured retry timing', () => {
+  it('includes queue residence across retries', () => {
+    expect(
+      queueWaitMs([attempt({ queueWaitMs: 10 }), attempt({ queueWaitMs: 20 })])
+    ).toBe(30)
+  })
+  it('uses the recorded split without a legacy wait total', () => {
+    const parts = latencySegments({
+      waitMs: null,
+      queueWaitMs: 25987,
+      schedulingMs: 3657,
+      firstByteMs: 30728,
+      ttftMs: 33527,
+      generationMs: 3102,
+      durationMs: 33830,
+    })!
+    expect(parts.find((p) => p.key === 'prefill')?.ms).toBe(1084)
   })
 })

@@ -33,7 +33,7 @@ export function statisticsQueryOptions(
     queryKey: [...STATS_KEY, 'chart', range, dimension, tz] as const,
     queryFn: () => {
       const qs = new URLSearchParams({ range, dimension, tz })
-      return api<StatisticsData>(`/api/panel/statistics?${qs.toString()}`)
+      return api<StatisticsData>(`/api/panel/statistics?${qs}`)
     },
     staleTime: 30_000,
     placeholderData: keepPreviousData,
@@ -58,9 +58,7 @@ export function leaderboardQueryOptions(
         limit: String(limit),
         tz,
       })
-      return api<LeaderboardData>(
-        `/api/panel/statistics/leaderboard?${qs.toString()}`
-      )
+      return api<LeaderboardData>(`/api/panel/statistics/leaderboard?${qs}`)
     },
     staleTime: 60_000,
     placeholderData: keepPreviousData,

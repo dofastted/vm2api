@@ -176,8 +176,11 @@ pub fn detect_cwd_os_family(path: &str) -> Option<CwdOsFamily> {
     if normalized.starts_with(r"\\") {
         return Some(CwdOsFamily::Win32);
     }
-    if normalized == "/Users"
-        || normalized.starts_with("/Users/")
+    let is_darwin_users = normalized.eq_ignore_ascii_case("/users")
+        || normalized
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("/users/"));
+    if is_darwin_users
         || normalized.starts_with("/Volumes/")
         || normalized.starts_with("/Applications/")
         || normalized.starts_with("/Library/")

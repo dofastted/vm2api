@@ -68,6 +68,12 @@ function SessionIdInput({
               <div className='p-2 text-center text-sm text-muted-foreground'>
                 加载中...
               </div>
+            ) : suggestions.isError && !suggestions.data ? (
+              <div className='p-2 text-center text-sm text-destructive'>
+                {suggestions.error instanceof Error && suggestions.error.message
+                  ? `Session 建议加载失败：${suggestions.error.message}`
+                  : 'Session 建议加载失败'}
+              </div>
             ) : (
               <CommandEmpty>未找到匹配的 Session ID</CommandEmpty>
             )}

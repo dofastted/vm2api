@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowRight, ArrowUp, type LucideIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
-type Accent = 'primary' | 'emerald' | 'blue' | 'amber' | 'purple' | 'rose'
+type Accent = 'primary' | 'emerald' | 'blue' | 'amber' | 'purple'
 
 function MetricComparisonBadge({
   value,
@@ -62,11 +62,6 @@ const ACCENTS: Record<Accent, { glow: string; iconBg: string; text: string }> =
       iconBg: 'bg-purple-500/10 dark:bg-purple-500/15',
       text: 'text-purple-500',
     },
-    rose: {
-      glow: 'bg-rose-500/10',
-      iconBg: 'bg-rose-500/10 dark:bg-rose-500/15',
-      text: 'text-rose-500',
-    },
   }
 
 export type MetricComparison = {
@@ -75,7 +70,7 @@ export type MetricComparison = {
   isPercentage?: boolean
 }
 
-const ANIMATION_MS = 400
+const ANIMATION_MS = 200
 
 /** 数值变化时按 ease-out-cubic 在 400ms 内滚动到新值（hub BentoMetricCard）。 */
 function useAnimatedNumber(value: number) {
@@ -86,6 +81,12 @@ function useAnimatedNumber(value: number) {
   useEffect(() => {
     const start = fromRef.current
     if (start === value) return
+    if (globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
+      fromRef.current = value
+      setDisplay(value)
+      setAnimating(false)
+      return
+    }
     let frame = 0
     const startedAt = performance.now()
     setAnimating(true)
@@ -186,20 +187,20 @@ export function BentoMetricCard({
             >
               <Icon className={cn('h-4 w-4', colors.text)} />
             </div>
-            <p className='truncate text-sm font-medium text-muted-foreground transition-colors group-hover:text-foreground/80'>
+            <h2 className='truncate text-sm font-medium text-muted-foreground transition-colors group-hover:text-foreground/80'>
               {title}
-            </p>
+            </h2>
           </div>
         </div>
 
         <div className='mt-3'>
-          <h3 className='text-2xl font-bold tracking-tight text-foreground tabular-nums md:text-3xl'>
+          <p className='text-2xl font-bold tracking-tight text-foreground tabular-nums md:text-3xl'>
             {value == null ? (
               '—'
             ) : (
               <AnimatedMetric value={value} formatter={formatter} />
             )}
-          </h3>
+          </p>
         </div>
       </div>
 

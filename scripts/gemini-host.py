@@ -501,6 +501,7 @@ _BLOCKED_UPSTREAM_MODEL_RE = re.compile(r"(?:^tab_|(?:-disabled)\Z)", re.I)
 _PREFERRED_SESSION_MODEL_PATTERNS = (
     re.compile(r"^gemini-3\.8-flash-medium\Z", re.I),
     re.compile(r"^gemini-3\.8-flash(?:-(?:low|medium|high))?\Z", re.I),
+    re.compile(r"^gemini-(?:4-)?helium(?:-(?:minimal|low|medium|high|xhigh))?\Z", re.I),
     re.compile(
         r"^gemini-4-(?:neon|hydrogen|argon|carbon)(?:-(?:low|medium|high|xhigh))?\Z",
         re.I,
@@ -2331,39 +2332,240 @@ _SAFE_ERROR_SECRET_RE = re.compile(
     r'''|(?:code|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|password)[\\"']*\s*[:=]\s*.*''',
     re.IGNORECASE,
 )
-_SAFE_VALIDATION_ACTION_URL_RE = re.compile(
-    r"https://accounts\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,2000}\Z"
+_SAFE_URL_SECRET_RE = re.compile(
+    r"Bearer\s+\S+|(?:ya29\.|1//|4/0|AIza|eyJ[\w-]+\.)[^\s\"'<>]*|postgres(?:ql)?://[^\s\"'<>]+"
+    r"|[a-z][a-z0-9+.-]*://[^\s/\"'<>]*@[^\s\"'<>]*",
+    re.IGNORECASE,
 )
-_SAFE_APPEAL_ACTION_URL_RE = re.compile(
-    r"https://(?:forms\.gle/[A-Za-z0-9_-]{6,64}|support\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,1800})\Z"
+_SAFE_ACTION_ORIGIN_RE = re.compile(
+    r"https://(?:accounts\.google\.com|support\.google\.com|forms\.gle)\Z"
 )
+_SAFE_ACTION_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]+\Z")
+_SAFE_CONTINUE_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]*\Z")
+_SAFE_QUERY_KEY_RAW_RE = re.compile(r"[A-Za-z0-9._~+%-]+\Z")
+_SAFE_QUERY_VAL_RAW_RE = re.compile(r"[A-Za-z0-9._~:/?@!$'()*+,;=%-]+\Z")
+_SAFE_QUERY_KEY_DECODED_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}\Z")
+_SAFE_FORMS_PATH_RE = re.compile(r"/[A-Za-z0-9_-]{6,64}\Z")
+_UNICODE_ESCAPE_RE = re.compile(r"\\u[0-9a-fA-F]{4}")
+_FORBIDDEN_ACTION_QUERY_KEYS = frozenset({
+    "code",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+    "password",
+    "token",
+    "oauth_token",
+    "redirect_uri",
+    "redirect",
+    "redirect_url",
+    "return_to",
+    "next",
+    "dest",
+    "destination",
+    "url",
+    "target",
+    "callback",
+    "post_logout_redirect_uri",
+})
+
+
+def _percent_decode_once_strict(text):
+    out = bytearray()
+    i = 0
+    raw = text.encode("utf-8")
+    n = len(raw)
+    while i < n:
+        b = raw[i]
+        if b == 0x25:  # '%'
+            if i + 2 >= n:
+                return None
+            hex_bytes = raw[i + 1 : i + 3]
+            try:
+                val = int(hex_bytes, 16)
+            except ValueError:
+                return None
+            if len(hex_bytes) != 2 or not all(
+                0x30 <= h <= 0x39 or 0x41 <= h <= 0x46 or 0x61 <= h <= 0x66 for h in hex_bytes
+            ):
+                return None
+            if val <= 0x1F or val == 0x7F:
+                return None
+            out.append(val)
+            i += 3
+        else:
+            out.append(b)
+            i += 1
+    try:
+        decoded = out.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if any(ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in decoded):
+        return None
+    return decoded
+
+
+def _has_url_secret_or_bad_encoding(value):
+    cur = value
+    for _ in range(3):
+        if _SAFE_URL_SECRET_RE.search(cur):
+            return True
+        nxt = _percent_decode_once_strict(cur)
+        if nxt is None:
+            return True
+        if nxt == cur:
+            break
+        cur = nxt
+    return bool(_SAFE_URL_SECRET_RE.search(cur))
+
+
+def _is_google_continue_host(host):
+    h = (host or "").lower()
+    return h == "google.com" or h.endswith(".google.com") or h.endswith(".google")
+
+
+def _validate_google_action_query(query, depth):
+    if not query:
+        return True
+    for segment in query.split("&"):
+        if "=" not in segment:
+            if segment.lower() == "authuser":
+                continue
+            return False
+        raw_key, raw_val = segment.split("=", 1)
+        if not raw_val:
+            if raw_key.lower() == "authuser":
+                continue
+            return False
+        if not raw_key:
+            return False
+        if not _SAFE_QUERY_KEY_RAW_RE.fullmatch(raw_key):
+            return False
+        if not _SAFE_QUERY_VAL_RAW_RE.fullmatch(raw_val):
+            return False
+        decoded_key = raw_key
+        for _ in range(3):
+            nxt = _percent_decode_once_strict(decoded_key)
+            if nxt is None:
+                return False
+            if nxt == decoded_key:
+                break
+            decoded_key = nxt
+        if not _SAFE_QUERY_KEY_DECODED_RE.fullmatch(decoded_key):
+            return False
+        lower_key = decoded_key.lower()
+        if lower_key in _FORBIDDEN_ACTION_QUERY_KEYS:
+            return False
+        if lower_key in ("continue", "followup"):
+            if depth >= 2:
+                return False
+            target = _percent_decode_once_strict(raw_val)
+            if target is None:
+                return False
+            if (
+                not target
+                or "#" in target
+                or any(ch.isspace() or ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in target)
+                or _UNICODE_ESCAPE_RE.search(target)
+            ):
+                return False
+            try:
+                sub = urlsplit(target)
+            except ValueError:
+                return False
+            if (
+                sub.scheme != "https"
+                or not sub.netloc
+                or "@" in sub.netloc
+                or ":" in sub.netloc
+                or sub.username
+                or sub.password
+                or sub.port is not None
+                or sub.fragment
+                or not _is_google_continue_host(sub.hostname)
+            ):
+                return False
+            sub_path = sub.path or ""
+            if sub_path:
+                if (
+                    not _SAFE_CONTINUE_PATH_RE.fullmatch(sub_path)
+                    or "//" in sub_path
+                    or "\\" in sub_path
+                    or ".." in sub_path.split("/")
+                ):
+                    return False
+            if _has_url_secret_or_bad_encoding(target):
+                return False
+            if not _validate_google_action_query(sub.query, depth + 1):
+                return False
+        else:
+            rounds = [raw_val]
+            cur = raw_val
+            for _ in range(3):
+                nxt = _percent_decode_once_strict(cur)
+                if nxt is None:
+                    return False
+                rounds.append(nxt)
+                if nxt == cur:
+                    break
+                cur = nxt
+            for item in rounds:
+                lower_item = item.lower()
+                if (
+                    "http://" in lower_item
+                    or "https://" in lower_item
+                    or "//" in lower_item
+                    or "javascript:" in lower_item
+                    or "data:" in lower_item
+                    or _SAFE_URL_SECRET_RE.search(item)
+                ):
+                    return False
+    return True
 
 
 def _safe_error_action_url(value):
-    if not isinstance(value, str) or len(value) > 2048:
+    if not isinstance(value, str):
         return None
     candidate = value.strip()
-    if not candidate or "#" in candidate:
-        return None
-    if not (
-        _SAFE_VALIDATION_ACTION_URL_RE.fullmatch(candidate)
-        or _SAFE_APPEAL_ACTION_URL_RE.fullmatch(candidate)
+    if (
+        not candidate
+        or len(candidate) > 2048
+        or "#" in candidate
+        or any(ch.isspace() or ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in candidate)
+        or _UNICODE_ESCAPE_RE.search(candidate)
     ):
         return None
-    # Only passive Google challenge/support parameters. Reject encoded delimiters,
-    # nested redirects and credentials before either persisting or rendering a link.
-    parts = urlsplit(candidate)
-    if not re.fullmatch(r"/[A-Za-z0-9._~/-]+", parts.path) or _SAFE_ERROR_SECRET_RE.search(candidate):
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
         return None
-    if parts.query and not all(
-        re.fullmatch(
-            r"(?:(?:plt|sarp|scc|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+"
-            r"|authuser"
-            r"|continue=https://developers\.google\.com/gemini-code-assist/auth/[A-Za-z0-9._~/-]+)",
-            item,
-        )
-        for item in parts.query.split("&")
+    if (
+        parts.scheme != "https"
+        or not parts.netloc
+        or "@" in parts.netloc
+        or ":" in parts.netloc
+        or parts.username
+        or parts.password
+        or parts.port is not None
+        or parts.fragment
     ):
+        return None
+    origin = f"{parts.scheme}://{parts.netloc.lower()}"
+    if not _SAFE_ACTION_ORIGIN_RE.fullmatch(origin):
+        return None
+    if (
+        not parts.path
+        or not _SAFE_ACTION_PATH_RE.fullmatch(parts.path)
+        or "//" in parts.path
+        or "\\" in parts.path
+        or ".." in parts.path.split("/")
+    ):
+        return None
+    if origin == "https://forms.gle" and (not _SAFE_FORMS_PATH_RE.fullmatch(parts.path) or parts.query):
+        return None
+    if _has_url_secret_or_bad_encoding(candidate):
+        return None
+    if not _validate_google_action_query(parts.query, 0):
         return None
     return candidate
 

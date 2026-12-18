@@ -135,6 +135,28 @@ test('a failed step is marked red with its reason, safe links and retry actions'
   expect(t).toContain('已保存的授权凭据保留')
 })
 
+test('failed onboarding step renders real percent-encoded Google validation continue links', () => {
+  const realUrl =
+    'https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7_xyz-123'
+  const html = render(
+    <GeminiOnboardingPanel
+      onboarding={onboarding(
+        { status: 'failed', current_step: 'smoke_chat' },
+        {
+          smoke_chat: {
+            status: 'failed',
+            error_code: 'gemini_account_verification_required',
+            validation_url: realUrl,
+          },
+        }
+      )}
+    />
+  )
+  expect(text(html)).toContain('前往 Google 验证')
+  expect(html).toContain('href=')
+  expect(html).toContain('accounts.google.com/signin/continue')
+})
+
 test('unsafe verification and appeal links are never rendered', () => {
   const html = render(
     <GeminiOnboardingPanel

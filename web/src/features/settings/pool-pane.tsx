@@ -553,7 +553,7 @@ export function PoolPane({
                     </Label>
                     <p className='text-xs leading-5 text-muted-foreground'>
                       缓存优先下，无会话绑定的新请求优先避开此窗口内有异机活跃对话的节点（默认
-                      300 秒，仅对 Claude / 混合池生效；设 0
+                      300 秒，仅对 Claude / Google / 混合池生效；设 0
                       关闭空闲优先，各分组池可独立覆盖）。
                     </p>
                   </div>

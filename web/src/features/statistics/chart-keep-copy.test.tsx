@@ -62,5 +62,8 @@ describe('statistics legend action wording', () => {
     )
     expect(html).toContain('仅保留一项')
     expect(html).not.toContain('清空')
+    expect(html).toContain('aria-label="图例批量操作"')
+    expect(html).toContain('aria-label="图例系列筛选"')
+    expect(html).toContain('pointer-coarse:after:min-h-11')
   })
 })

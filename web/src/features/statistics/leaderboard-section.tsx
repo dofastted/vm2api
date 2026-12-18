@@ -1,4 +1,4 @@
-import { type ReactNode, useContext, useMemo, useState } from 'react'
+import { type ReactNode, useContext, useMemo, useRef, useState } from 'react'
 import { QueryClientContext, useQuery } from '@tanstack/react-query'
 import type {
   LeaderboardEntry,
@@ -12,6 +12,7 @@ import {
   Award,
   Medal,
   Trophy,
+  XCircle,
 } from 'lucide-react'
 import {
   formatCurrency,
@@ -31,21 +32,20 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { EntryName } from './leaderboard-card'
 import { LEADERBOARD_DEFAULT_LIMIT, leaderboardQueryOptions } from './queries'
-import { STATS_RANGES } from './stats-format'
+import {
+  COARSE_TAP,
+  STATS_RANGES,
+  cacheHitClass,
+  formatTtft,
+} from './stats-format'
 
-const PERIODS: { id: StatsRange; label: string; empty: string }[] =
-  STATS_RANGES.map((range) => ({
-    ...range,
-    empty:
-      range.id === 'today'
-        ? '今日暂无数据'
-        : range.id === 'thisMonth'
-          ? '本月暂无数据'
-          : '暂无数据',
-  }))
+const PERIOD_EMPTY: Partial<Record<StatsRange, string>> = {
+  today: '今日暂无数据',
+  thisMonth: '本月暂无数据',
+}
 
 const SCOPE_LABELS: Record<LeaderboardScope, string> = {
   user: '用户',
@@ -76,12 +76,6 @@ type Column = {
   defaultBold?: boolean
   value: (row: LeaderboardEntry) => number | null
   cell: (row: LeaderboardEntry) => ReactNode
-}
-
-function cacheHitClass(pct: number) {
-  if (pct >= 85) return 'text-green-600 dark:text-green-400'
-  if (pct >= 60) return 'text-yellow-600 dark:text-yellow-400'
-  return 'text-orange-600 dark:text-orange-400'
 }
 
 const COLUMNS: Column[] = [
@@ -157,10 +151,7 @@ const COLUMNS: Column[] = [
     key: 'avgTtftMs',
     header: '平均 TTFT',
     value: (row) => row.avgTtftMs,
-    cell: (row) =>
-      row.avgTtftMs && row.avgTtftMs > 0
-        ? `${Math.round(row.avgTtftMs).toLocaleString()} ms`
-        : '-',
+    cell: (row) => formatTtft(row.avgTtftMs),
   },
   {
     key: 'cacheHitRate',
@@ -173,31 +164,35 @@ const COLUMNS: Column[] = [
   },
 ]
 
+const RANK_STYLES = [
+  [Trophy, 'text-yellow-500', 'default', 'bg-yellow-500 hover:bg-yellow-600'],
+  [
+    Medal,
+    'text-gray-400',
+    'secondary',
+    'bg-gray-400 text-white hover:bg-gray-500',
+  ],
+  [
+    Award,
+    'text-orange-600',
+    'secondary',
+    'bg-orange-600 text-white hover:bg-orange-700',
+  ],
+] as const
+
 function RankCell({ rank }: { rank: number }) {
-  const icon =
-    rank === 1 ? (
-      <Trophy className='h-4 w-4 text-yellow-500' />
-    ) : rank === 2 ? (
-      <Medal className='h-4 w-4 text-gray-400' />
-    ) : rank === 3 ? (
-      <Award className='h-4 w-4 text-orange-600' />
-    ) : (
-      <div className='h-4 w-4' />
-    )
-  const badgeClass =
-    rank === 1
-      ? 'bg-yellow-500 hover:bg-yellow-600'
-      : rank === 2
-        ? 'bg-gray-400 text-white hover:bg-gray-500'
-        : rank === 3
-          ? 'bg-orange-600 text-white hover:bg-orange-700'
-          : undefined
+  const style = RANK_STYLES[rank - 1]
+  const Icon = style?.[0]
   return (
     <div className='flex items-center gap-1.5'>
-      {icon}
+      {Icon ? (
+        <Icon className={cn('h-4 w-4', style[1])} />
+      ) : (
+        <div className='h-4 w-4' />
+      )}
       <Badge
-        variant={rank === 1 ? 'default' : rank <= 3 ? 'secondary' : 'outline'}
-        className={cn('min-w-[32px] justify-center', badgeClass)}
+        variant={style?.[2] ?? 'outline'}
+        className={cn('min-w-[32px] justify-center', style?.[3])}
       >
         #{rank}
       </Badge>
@@ -224,6 +219,7 @@ export function LeaderboardSection({
   const [period, setPeriod] = useState<StatsRange>('today')
   const [sortKey, setSortKey] = useState<SortKey | null>(null)
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
+  const sortSelectRef = useRef<HTMLSelectElement>(null)
   const board = useQuery(leaderboardQueryOptions(period, scope, entryLimit, tz))
   const entries = board.data?.entries
 
@@ -266,45 +262,25 @@ export function LeaderboardSection({
 
   const isBold = (col: Column) =>
     sortKey === col.key || (sortKey === null && col.defaultBold)
-  const empty = PERIODS.find((p) => p.id === period)?.empty ?? '暂无数据'
+  const colTextCls = (col: Column) =>
+    cn('tabular-nums', col.mono && 'font-mono', isBold(col) && 'font-bold')
+  const loading = board.isLoading || board.isPlaceholderData
+  const err = Boolean(board.error && !board.data)
+  const empty = PERIOD_EMPTY[period] ?? '暂无数据'
 
-  return (
-    <section className='w-full'>
-      <h3 className='mb-3 text-base font-semibold'>排行榜</h3>
-      <div className='mb-4 flex flex-wrap items-start gap-4'>
-        <div className='flex min-w-[220px] flex-1 flex-col gap-2'>
-          <Tabs
-            value={scope}
-            onValueChange={(value) => onScopeChange(value as LeaderboardScope)}
-          >
-            <TabsList
-              className='grid w-full'
-              style={{
-                gridTemplateColumns: `repeat(${scopes.length}, minmax(0, 1fr))`,
-              }}
-            >
-              {scopes.map((item) => (
-                <TabsTrigger
-                  key={item}
-                  value={item}
-                  onMouseEnter={() => prefetchBoard(period, item)}
-                  onFocus={() => prefetchBoard(period, item)}
-                >
-                  {scopeLabels?.[item] ?? SCOPE_LABELS[item]}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-          </Tabs>
-        </div>
-      </div>
-
-      <div className='mb-6 flex flex-wrap items-center gap-1'>
-        {PERIODS.map((item) => (
+  const boardBody = (
+    <>
+      <div
+        role='group'
+        aria-label='时间范围'
+        className='mb-6 flex flex-wrap items-center gap-1'
+      >
+        {STATS_RANGES.map((item) => (
           <Button
             key={item.id}
             variant={period === item.id ? 'default' : 'outline'}
             size='sm'
-            className='h-8'
+            aria-pressed={period === item.id}
             onClick={() => setPeriod(item.id)}
             onMouseEnter={() => prefetchBoard(item.id, scope)}
             onFocus={() => prefetchBoard(item.id, scope)}
@@ -314,87 +290,176 @@ export function LeaderboardSection({
         ))}
       </div>
 
-      {board.isLoading || board.isPlaceholderData ? (
-        <Card>
-          <CardContent className='space-y-4 py-6'>
-            <div className='space-y-2'>
-              {Array.from({ length: 6 }).map((_, row) => (
-                <div
-                  key={row}
-                  className='grid gap-4'
-                  style={{
-                    gridTemplateColumns: `repeat(${COLUMNS.length + 2}, minmax(0, 1fr))`,
-                  }}
-                >
-                  {Array.from({ length: COLUMNS.length + 2 }).map((_, col) => (
-                    <Skeleton key={col} className='h-4 w-full' />
-                  ))}
-                </div>
-              ))}
-            </div>
-            <div className='text-center text-xs text-muted-foreground'>
-              加载中...
-            </div>
-          </CardContent>
-        </Card>
-      ) : board.error && !board.data ? (
-        <Card>
-          <CardContent className='py-8'>
-            <div className='text-center text-destructive'>
-              获取排行榜数据失败
-            </div>
-          </CardContent>
-        </Card>
-      ) : sorted.length === 0 ? (
-        <Card>
-          <CardContent className='py-8'>
-            <div className='text-center text-muted-foreground'>{empty}</div>
+      {loading || err || sorted.length === 0 ? (
+        <Card
+          role={loading ? 'status' : undefined}
+          aria-busy={loading || undefined}
+          aria-label={loading ? '加载排行榜' : undefined}
+        >
+          <CardContent
+            className={cn(
+              loading ? 'space-y-2 py-6' : 'py-8 text-center',
+              !loading && (err ? 'text-destructive' : 'text-muted-foreground')
+            )}
+          >
+            {loading ? (
+              <>
+                <Skeleton aria-hidden='true' className='h-16 w-full' />
+                <p className='text-center text-xs text-muted-foreground'>
+                  加载中...
+                </p>
+              </>
+            ) : err ? (
+              '获取排行榜数据失败'
+            ) : (
+              empty
+            )}
           </CardContent>
         </Card>
       ) : (
         <Card className='py-0'>
           <CardContent className='p-0'>
-            <div className='rounded-md border'>
+            <div className='divide-y rounded-md border sm:hidden'>
+              <div className='flex flex-wrap items-center gap-1.5 px-3 py-2 text-xs'>
+                <label
+                  htmlFor='leaderboard-mobile-sort'
+                  className='text-muted-foreground'
+                >
+                  排序
+                </label>
+                <select
+                  ref={sortSelectRef}
+                  id='leaderboard-mobile-sort'
+                  aria-label='排序字段'
+                  value={sortKey ?? ''}
+                  onChange={(e) => {
+                    const next = e.target.value as SortKey | ''
+                    setSortKey(next || null)
+                    if (next) setSortDir('asc')
+                  }}
+                  className='min-h-8 rounded-md border bg-background px-2 text-xs pointer-coarse:min-h-11'
+                >
+                  <option value=''>默认排名</option>
+                  {COLUMNS.map((col) => (
+                    <option key={col.key} value={col.key}>
+                      {col.header}
+                    </option>
+                  ))}
+                </select>
+                {sortKey ? (
+                  <>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      className='text-xs'
+                      onClick={() =>
+                        setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+                      }
+                    >
+                      {sortDir === 'asc' ? '升序' : '降序'}
+                    </Button>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      className='text-xs'
+                      onClick={() => {
+                        setSortKey(null)
+                        sortSelectRef.current?.focus({ preventScroll: true })
+                      }}
+                    >
+                      <XCircle className='size-3.5' aria-hidden='true' />
+                      取消排序
+                    </Button>
+                  </>
+                ) : null}
+              </div>
+              {sorted.map((row, index) => (
+                <div
+                  key={row.id}
+                  className={cn('space-y-2 p-3', index < 3 && 'bg-muted/50')}
+                >
+                  <div className='flex items-center justify-between gap-2'>
+                    <RankCell rank={index + 1} />
+                    <EntryName
+                      entry={row}
+                      scope={scope}
+                      className={cn(
+                        'min-w-0 flex-1',
+                        scope === 'model' && 'font-mono text-sm'
+                      )}
+                    />
+                  </div>
+                  <dl className='grid grid-cols-2 gap-x-3 gap-y-1 text-xs'>
+                    {COLUMNS.map((col) => (
+                      <div
+                        key={col.key}
+                        className='flex items-baseline justify-between gap-1'
+                      >
+                        <dt className='text-muted-foreground'>{col.header}</dt>
+                        <dd className={colTextCls(col)}>{col.cell(row)}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              ))}
+            </div>
+            <div className='hidden rounded-md border sm:block'>
               <Table>
+                <caption className='sr-only'>
+                  {`${scopeLabels?.[scope] ?? SCOPE_LABELS[scope]}排行`}
+                </caption>
                 <TableHeader>
                   <TableRow>
-                    <TableHead className='w-24'>排名</TableHead>
-                    <TableHead>
+                    <TableHead scope='col' className='w-24'>
+                      排名
+                    </TableHead>
+                    <TableHead scope='col'>
                       {scopeLabels?.[scope] ?? SCOPE_LABELS[scope]}
                     </TableHead>
-                    {COLUMNS.map((col) => (
-                      <TableHead
-                        key={col.key}
-                        className={cn(
-                          'cursor-pointer text-right transition-colors select-none hover:bg-muted/50',
-                          col.mono && 'font-mono'
-                        )}
-                        aria-sort={
-                          sortKey === col.key
-                            ? sortDir === 'asc'
-                              ? 'ascending'
-                              : 'descending'
-                            : undefined
-                        }
-                        onClick={() => handleSort(col.key)}
-                      >
-                        <div
-                          className={cn(
-                            'flex items-center justify-end',
-                            isBold(col) && 'font-bold'
-                          )}
+                    {COLUMNS.map((col) => {
+                      const SortIcon =
+                        sortKey !== col.key
+                          ? ArrowUpDown
+                          : sortDir === 'asc'
+                            ? ArrowUp
+                            : ArrowDown
+                      return (
+                        <TableHead
+                          key={col.key}
+                          scope='col'
+                          className={cn('text-right', col.mono && 'font-mono')}
+                          aria-sort={
+                            sortKey === col.key
+                              ? sortDir === 'asc'
+                                ? 'ascending'
+                                : 'descending'
+                              : undefined
+                          }
                         >
-                          {col.header}
-                          {sortKey !== col.key ? (
-                            <ArrowUpDown className='ml-1 h-3 w-3 text-muted-foreground/50' />
-                          ) : sortDir === 'asc' ? (
-                            <ArrowUp className='ml-1 h-3 w-3' />
-                          ) : (
-                            <ArrowDown className='ml-1 h-3 w-3' />
-                          )}
-                        </div>
-                      </TableHead>
-                    ))}
+                          <button
+                            type='button'
+                            onClick={() => handleSort(col.key)}
+                            className={cn(
+                              COARSE_TAP,
+                              'inline-flex w-full cursor-pointer items-center justify-end gap-1 rounded px-1 py-1 transition-colors select-none hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring',
+                              isBold(col) && 'font-bold'
+                            )}
+                          >
+                            {col.header}
+                            <SortIcon
+                              aria-hidden='true'
+                              className={cn(
+                                'ml-1 h-3 w-3',
+                                sortKey !== col.key &&
+                                  'text-muted-foreground/50'
+                              )}
+                            />
+                          </button>
+                        </TableHead>
+                      )
+                    })}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -417,11 +482,7 @@ export function LeaderboardSection({
                       {COLUMNS.map((col) => (
                         <TableCell
                           key={col.key}
-                          className={cn(
-                            'text-right tabular-nums',
-                            col.mono && 'font-mono',
-                            isBold(col) && 'font-bold'
-                          )}
+                          className={cn('text-right', colTextCls(col))}
                         >
                           {col.cell(row)}
                         </TableCell>
@@ -434,6 +495,46 @@ export function LeaderboardSection({
           </CardContent>
         </Card>
       )}
+    </>
+  )
+
+  return (
+    <section className='w-full'>
+      <h2 className='mb-3 text-base font-semibold'>排行榜</h2>
+      <Tabs
+        value={scope}
+        onValueChange={(value) => onScopeChange(value as LeaderboardScope)}
+      >
+        <TabsList
+          aria-label='排行榜维度'
+          className='mb-4 grid w-full'
+          style={{
+            gridTemplateColumns: `repeat(${scopes.length}, minmax(0, 1fr))`,
+          }}
+        >
+          {scopes.map((item) => (
+            <TabsTrigger
+              key={item}
+              value={item}
+              onMouseEnter={() => prefetchBoard(period, item)}
+              onFocus={() => prefetchBoard(period, item)}
+            >
+              {scopeLabels?.[item] ?? SCOPE_LABELS[item]}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+
+        {scopes.map((item) => (
+          <TabsContent
+            key={item}
+            value={item}
+            forceMount
+            className='mt-0 data-[state=inactive]:hidden'
+          >
+            {item === scope ? boardBody : null}
+          </TabsContent>
+        ))}
+      </Tabs>
     </section>
   )
 }

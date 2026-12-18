@@ -131,13 +131,15 @@ export function ImportProxyStep({
   })
 
   /**
-   * 落地粘贴框。返回是否成功绑上——onBlur 与显式按钮共用这一条路径，
-   * 保证「粘了但没点按钮就去换票」不会走旧代理（对齐 index 的 ensureImportProxy）。
+   * 落地粘贴框。由明确的「保存代理配置」按钮触发，避免失焦自动写服务端。
    */
   async function flushPaste() {
     const el = pasteRef.current
     const text = (el?.value || '').trim()
-    if (!text) return true
+    if (!text) {
+      toast.error('请先粘贴代理配置')
+      return false
+    }
     if (!vmId) {
       toast.error('请先选择空槽')
       return false
@@ -254,21 +256,21 @@ export function ImportProxyStep({
           placeholder={
             'host:port:user:pass\nsocks5://user:pass@host:1080\nhttp://user:pass@host:8080'
           }
-          onBlur={() => void flushPaste()}
         />
         <Button
+          type='button'
           size='sm'
-          variant='outline'
+          variant='default'
           disabled={pending}
           loading={pending}
           onClick={() => void flushPaste()}
         >
-          导入并绑定
+          保存代理配置
         </Button>
       </div>
 
       <p className='text-xs text-muted-foreground'>
-        账密只入库不回显。换票前会先落地未提交的粘贴，避免还走旧代理。
+        账密只入库不回显。粘贴代理配置后请点击「保存代理配置」导入并绑定到本槽。
       </p>
     </div>
   )

@@ -12,7 +12,16 @@ import { proxyHealthKey, proxyHostText } from './proxy-sort'
 import { PROXY_HEALTH_SOLID, proxyStatusTone } from './proxy-tone'
 
 /** Same columns as the main table; this table has no Anthropic reading and no row actions. */
-const COLUMNS = ['节点', '地区', '状态', '延迟', '', '环境名额', '已绑 Gemini', '']
+const COLUMNS = [
+  '节点',
+  '地区',
+  '状态',
+  '延迟',
+  '',
+  '环境名额',
+  '已绑 Gemini',
+  '',
+]
 
 /**
  * Gemini 表：同一批代理，每条只看它的 Gemini 环境名额和绑在上面的 Gemini 环境。
@@ -48,30 +57,34 @@ export function GeminiProxyTable({
         </span>
       </div>
       {rows.length ? (
-        <>
-          <div
-            className={cn(
-              'hidden border-b bg-muted/30 px-4 py-1 text-[11px] font-medium text-muted-foreground',
-              PROXY_ROW_GRID
-            )}
-          >
-            {/* 空列也占位：sr-only 是绝对定位，会让后面的表头左移一格。 */}
-            {COLUMNS.map((label, i) => (
-              <span
-                key={i}
-                aria-hidden={label ? undefined : true}
-                className={cn(i === 0 && 'ms-[18px]')}
-              >
-                {label}
-              </span>
-            ))}
+        <div role='table' aria-label='Gemini 代理环境名额'>
+          <div role='rowgroup'>
+            <div
+              role='row'
+              className={cn(
+                'hidden border-b bg-muted/30 px-4 py-1 text-[11px] font-medium text-muted-foreground',
+                PROXY_ROW_GRID
+              )}
+            >
+              {/* 空列也占位：sr-only 是绝对定位，会让后面的表头左移一格。 */}
+              {COLUMNS.map((label, i) => (
+                <span
+                  key={i}
+                  role={label ? 'columnheader' : 'presentation'}
+                  aria-hidden={label ? undefined : true}
+                  className={cn(i === 0 && 'ms-[18px]')}
+                >
+                  {label}
+                </span>
+              ))}
+            </div>
           </div>
-          <ul className='divide-y divide-border/60'>
+          <ul role='rowgroup' className='divide-y divide-border/60'>
             {rows.map((proxy) => (
               <GeminiProxyRow key={proxy.id} proxy={proxy} seats={seats} />
             ))}
           </ul>
-        </>
+        </div>
       ) : (
         <p className='px-4 py-6 text-center text-sm text-muted-foreground'>
           没有符合条件的代理。
@@ -93,15 +106,19 @@ function GeminiProxyRow({
   const health = proxyHealthKey(proxy)
   const name = proxy.label || proxyHostText(proxy)
   return (
-    <li data-gemini-proxy={id}>
+    <li role='none' data-gemini-proxy={id}>
       <div
+        role='row'
         className={cn(
           'flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-1.5',
           PROXY_ROW_GRID
         )}
       >
         {/* ps-[22px]：主表这里是展开箭头（14px + 8px 间距），名称对齐。 */}
-        <span className='flex min-w-0 basis-full items-center gap-2 ps-[22px] @3xl/plist:basis-auto'>
+        <span
+          role='cell'
+          className='flex min-w-0 basis-full items-center gap-2 ps-[22px] @3xl/plist:basis-auto'
+        >
           <span
             className={cn(
               'min-w-0 shrink truncate text-[13px] font-medium',
@@ -116,40 +133,51 @@ function GeminiProxyRow({
             </span>
           ) : null}
         </span>
-        <GeoText proxy={proxy} />
-        <StatusMark tone={proxyStatusTone(proxy)} />
-        <Latency proxy={proxy} local={false} />
-        <span aria-hidden='true' />
-        <div
-          role='meter'
-          aria-label='Gemini 环境名额'
-          aria-valuemin={0}
-          aria-valuemax={limit}
-          aria-valuenow={used}
-          aria-valuetext={`已绑 ${used} / ${limit}`}
-          className='flex w-[88px] shrink-0 items-center gap-2 @3xl/plist:w-auto'
-        >
-          <span className='w-9 shrink-0 text-xs tabular-nums'>
-            <span
-              className={cn(
-                'font-semibold',
-                used > limit
-                  ? 'text-[color:var(--status-warn)]'
-                  : !used && 'text-muted-foreground'
-              )}
-            >
-              {used}
-            </span>
-            <span className='text-muted-foreground'>/{limit}</span>
-          </span>
-          <SeatCells
-            used={used}
-            limit={limit}
-            color={PROXY_HEALTH_SOLID[health]}
-            className='min-w-0 flex-1'
-          />
+        <div role='cell' className='min-w-0'>
+          <GeoText proxy={proxy} />
         </div>
-        <div className='flex min-w-[180px] flex-1 flex-wrap items-center gap-1 @3xl/plist:min-w-0'>
+        <div role='cell'>
+          <StatusMark tone={proxyStatusTone(proxy)} />
+        </div>
+        <div role='cell'>
+          <Latency proxy={proxy} local={false} />
+        </div>
+        <span aria-hidden='true' />
+        <div role='cell'>
+          <div
+            role='meter'
+            aria-label='Gemini 环境名额'
+            aria-valuemin={0}
+            aria-valuemax={limit}
+            aria-valuenow={used}
+            aria-valuetext={`已绑 ${used} / ${limit}`}
+            className='flex w-[88px] shrink-0 items-center gap-2 @3xl/plist:w-auto'
+          >
+            <span className='w-9 shrink-0 text-xs tabular-nums'>
+              <span
+                className={cn(
+                  'font-semibold',
+                  used > limit
+                    ? 'text-[color:var(--status-warn)]'
+                    : !used && 'text-muted-foreground'
+                )}
+              >
+                {used}
+              </span>
+              <span className='text-muted-foreground'>/{limit}</span>
+            </span>
+            <SeatCells
+              used={used}
+              limit={limit}
+              color={PROXY_HEALTH_SOLID[health]}
+              className='min-w-0 flex-1'
+            />
+          </div>
+        </div>
+        <div
+          role='cell'
+          className='flex min-w-[180px] flex-1 flex-wrap items-center gap-1 @3xl/plist:min-w-0'
+        >
           {ids.map((envId) => {
             const envName = seats.names.get(envId)
             return (

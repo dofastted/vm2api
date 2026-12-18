@@ -988,14 +988,14 @@ impl SlotRuntime for EngineSlotRuntime {
                 }
                 let mut kernel_ok = false;
                 if let Some(host) = self.host.get() {
-                    let h = host.codex_supervisor.account_health(&id).await;
-                    kernel_ok = h.ok
-                        && h.json.as_ref().and_then(|j| j.get("ok")) != Some(&Value::Bool(false));
-                    checks.push((
-                        "kernel".into(),
-                        if kernel_ok { "ok" } else { "error" }.into(),
-                        (!kernel_ok).then(|| "codex_kernel_unhealthy".into()),
-                    ));
+                    let h = crate::cp_wire::diagnose::codex_kernel_health_for_vm(
+                        &host.codex_supervisor,
+                        &v,
+                    )
+                    .await;
+                    let (ok, status, code) = codex_kernel_slotexec_check(&h);
+                    kernel_ok = ok;
+                    checks.push(("kernel".into(), status.into(), code.map(str::to_owned)));
                 }
                 let ok = container_ok && kernel_ok;
                 return Diagnosis {
@@ -1201,6 +1201,24 @@ fn sync_slot_timezone_identity_files(project_root: &Path, vm: &JsValue, zone: &s
             "[slot-timezone] skipped identity file sync"
         );
     }
+}
+
+/// Map a `codex_kernel_health*` fact to `(kernel_ok, check_status, check_code)` for
+/// `SlotRuntime::diagnose` (used by recovery & migration readiness gates in `lifecycle/power.rs`).
+pub(crate) fn codex_kernel_slotexec_check(h: &Value) -> (bool, &'static str, Option<&'static str>) {
+    let kernel_ok = h.get("ok") == Some(&Value::Bool(true));
+    let fallback = kernel_ok && h.get("shared_account").is_some();
+    let status = match (kernel_ok, fallback) {
+        (true, false) => "ok",
+        (true, true) => "warn",
+        (false, _) => "error",
+    };
+    let code = match (kernel_ok, fallback) {
+        (true, false) => None,
+        (true, true) => Some("codex_kernel_per_slot_fallback"),
+        (false, _) => Some("codex_kernel_unhealthy"),
+    };
+    (kernel_ok, status, code)
 }
 
 #[cfg(test)]

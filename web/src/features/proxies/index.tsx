@@ -1,4 +1,12 @@
-import { useCallback, useDeferredValue, useMemo, useState } from 'react'
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react'
 import { useMutation, useMutationState, useQuery } from '@tanstack/react-query'
 import { VIEW_TITLES } from '@/config/nav'
 import type { VmProxySnap } from '@/types/panel-vm'
@@ -43,7 +51,6 @@ import {
 import { createProxyHover } from './proxy-hover'
 import { ProxyImportPanel } from './proxy-import-panel'
 import { ProxyList } from './proxy-list'
-import { ProxyManagePanel } from './proxy-manage-panel'
 import { ProxyOverview } from './proxy-overview'
 import {
   type ProxyRegionFilter,
@@ -59,6 +66,7 @@ import {
   disableConfirmText,
 } from './proxy-results'
 import type { ProxyRowActions } from './proxy-row'
+import { SeatCells } from './proxy-seats'
 import {
   PROXY_SORT_DEFAULT_DIR,
   type ProxyFilter,
@@ -72,6 +80,10 @@ import {
   sortedProxies,
 } from './proxy-sort'
 import { proxiesQueryOptions, useRefreshProxies } from './queries'
+
+const LazyProxyManagePanel = lazy(() =>
+  import('./proxy-manage-panel').then((m) => ({ default: m.ProxyManagePanel }))
+)
 
 const PROBE_KEY = ['panel', 'proxies', 'probe'] as const
 const ANTHROPIC_KEY = ['panel', 'proxies', 'anthropic'] as const
@@ -153,6 +165,10 @@ export function ProxiesPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
   const [batchAction, setBatchAction] = useState<ProxyBatchAction | null>(null)
+  const [manageLoaded, setManageLoaded] = useState(false)
+  useEffect(() => {
+    if (drawer.open && drawer.kind === 'settings') setManageLoaded(true)
+  }, [drawer.open, drawer.kind])
   const deferredQuery = useDeferredValue(query.trim().toLowerCase())
 
   const list = useMemo(() => px.data?.proxies || [], [px.data?.proxies])
@@ -754,14 +770,19 @@ export function ProxiesPage() {
             </SheetDescription>
           </SheetHeader>
           {drawer.kind === 'settings' ? (
-            <ProxyManagePanel
-              proxies={list}
-              bindLimit={bindLimit}
-              probeMin={probeMin}
-              dnsPrimary={String(cfg.dns_primary || 'auto')}
-              followProxyTimezone={cfg.follow_proxy_timezone !== false}
-              onDirtyChange={setSettingsDirty}
-            />
+            drawer.open || manageLoaded ? (
+              <Suspense fallback={null}>
+                <LazyProxyManagePanel
+                  proxies={list}
+                  bindLimit={bindLimit}
+                  probeMin={probeMin}
+                  dnsPrimary={String(cfg.dns_primary || 'auto')}
+                  followProxyTimezone={cfg.follow_proxy_timezone !== false}
+                  onDirtyChange={setSettingsDirty}
+                  seatCells={SeatCells}
+                />
+              </Suspense>
+            ) : null
           ) : (
             <div className='min-h-0 flex-1 overflow-y-auto p-4'>
               <ProxyImportPanel hasLocal={list.some(proxyIsControlLocal)} />
@@ -794,7 +815,7 @@ export function ProxiesPage() {
         desc={`解绑后 ${
           vmById.get(unbindTarget?.vmId || '')?.name || unbindTarget?.vmId || ''
         } 将无法转发，确认？`}
-        confirmText='解绑'
+        confirmText='解绑代理'
         cancelBtnText='取消'
         destructive
         isLoading={unbind.isPending}
@@ -807,7 +828,7 @@ export function ProxiesPage() {
         onOpenChange={() => setDelId('')}
         title='删除代理'
         desc={deleteConfirmText(delBound)}
-        confirmText='删除'
+        confirmText='删除代理'
         cancelBtnText='取消'
         destructive
         isLoading={remove.isPending}
@@ -820,7 +841,7 @@ export function ProxiesPage() {
         onOpenChange={() => setDisableId('')}
         title='禁用代理'
         desc={disableConfirmText(proxyBoundIds(disabling).length)}
-        confirmText='禁用'
+        confirmText='禁用代理'
         cancelBtnText='取消'
         destructive
         isLoading={setEnabled.isPending}

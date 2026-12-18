@@ -1,14 +1,147 @@
+import type { ElementType, ReactNode } from 'react'
+import type * as JsxDevRuntime from 'react/jsx-dev-runtime'
+import type * as JsxRuntime from 'react/jsx-runtime'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ApiError, api } from '@/lib/api'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import type { CragCloudOrdersResponse } from '@/features/vm/queries'
 import { CragCloudOrdersPanel } from './crag-cloud-orders'
+import { GeminiRedeemDialog } from './gemini-redeem-dialog'
 
 const HOST_ID = 'a1'.repeat(32)
 
 const mockResponse = vi.hoisted(() => ({
   data: undefined as CragCloudOrdersResponse | undefined,
   isError: false,
+  harness: false,
+  values: [] as unknown[],
+  refs: [] as Array<{ current: unknown }>,
+  cursor: 0,
+  refCursor: 0,
+  rebuildConfirm: undefined as
+    | {
+        open: boolean
+        destructive?: boolean
+        isLoading?: boolean
+        handleConfirm?: () => void
+        children?: unknown
+      }
+    | undefined,
+  redeemSubmit: undefined as
+    ((event: { preventDefault: () => void }) => void) | undefined,
+  migrateConfirm: undefined as
+    { open: boolean; destructive?: boolean } | undefined,
 }))
+
+function captureFormSubmit<Rest extends unknown[], Result>(
+  jsx: (type: ElementType, props: unknown, ...rest: Rest) => Result
+) {
+  return (type: ElementType, props: unknown, ...rest: Rest) => {
+    if (
+      type === 'form' &&
+      mockResponse.harness &&
+      props &&
+      typeof (props as { onSubmit?: unknown }).onSubmit === 'function'
+    ) {
+      mockResponse.redeemSubmit = (
+        props as { onSubmit: (event: { preventDefault: () => void }) => void }
+      ).onSubmit
+    }
+    return jsx(type, props, ...rest)
+  }
+}
+
+vi.mock('react/jsx-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof JsxRuntime>()
+  return {
+    ...actual,
+    jsx: captureFormSubmit(actual.jsx),
+    jsxs: captureFormSubmit(actual.jsxs),
+  }
+})
+vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof JsxDevRuntime>()
+  return { ...actual, jsxDEV: captureFormSubmit(actual.jsxDEV) }
+})
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      if (!mockResponse.harness) return actual.useState(initial)
+      const idx = mockResponse.cursor++
+      if (idx >= mockResponse.values.length) mockResponse.values[idx] = initial
+      return [
+        mockResponse.values[idx],
+        (next: unknown) => {
+          mockResponse.values[idx] =
+            typeof next === 'function' ? next(mockResponse.values[idx]) : next
+        },
+      ]
+    },
+    useRef: (initial: unknown) => {
+      if (!mockResponse.harness) return actual.useRef(initial)
+      const idx = mockResponse.refCursor++
+      mockResponse.refs[idx] ??= { current: initial }
+      return mockResponse.refs[idx]
+    },
+    useEffect: (fn: () => void, deps?: unknown[]) => {
+      if (!mockResponse.harness) return actual.useEffect(fn, deps)
+    },
+  }
+})
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/api')>()),
+  api: vi.fn(),
+}))
+vi.mock('@/components/confirm-dialog', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/confirm-dialog')>()
+  return {
+    ...actual,
+    ConfirmDialog: (props: {
+      title: string
+      open: boolean
+      destructive?: boolean
+      isLoading?: boolean
+      handleConfirm?: () => void
+      children?: unknown
+    }) => {
+      if (props.title === '重建 CRAGGemini 设备标识？')
+        mockResponse.rebuildConfirm = props
+      if (props.title === '迁移宿主机 ID') mockResponse.migrateConfirm = props
+      return null
+    },
+  }
+})
+vi.mock('@/components/ui/dialog', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/dialog')>()
+  return {
+    ...actual,
+    Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) => (
+      <div>{open || !mockResponse.harness ? children : null}</div>
+    ),
+    DialogTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
+    DialogContent: ({ children }: { children?: ReactNode }) => (
+      <div>{children}</div>
+    ),
+    DialogHeader: ({ children }: { children?: ReactNode }) => (
+      <div>{children}</div>
+    ),
+    DialogTitle: ({ children }: { children?: ReactNode }) => (
+      <h2>{children}</h2>
+    ),
+    DialogDescription: ({ children }: { children?: ReactNode }) => (
+      <p>{children}</p>
+    ),
+    DialogFooter: ({ children }: { children?: ReactNode }) => (
+      <div>{children}</div>
+    ),
+    DialogClose: ({ children }: { children?: ReactNode }) => <>{children}</>,
+  }
+})
 
 vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tanstack/react-query')>()),
@@ -323,5 +456,104 @@ describe('CragCloudOrdersPanel', () => {
     expect(html).toContain('一键原价续费 (¥60)')
     expect(html).not.toContain('一键原价续费 (¥100)')
     expect(html).not.toContain('一键原价续费 (¥140)')
+    expect(html).toContain('border-destructive')
+    expect(mockResponse.migrateConfirm?.destructive).toBe(true)
+  })
+})
+
+describe('Tabs forceMount and GeminiRedeemDialog safety', () => {
+  afterEach(() => {
+    mockResponse.harness = false
+    mockResponse.values = []
+    mockResponse.refs = []
+    mockResponse.rebuildConfirm = undefined
+    vi.mocked(api).mockReset()
+  })
+
+  it('keeps real Radix aria-controls pointing to mounted tabpanels with forceMount', () => {
+    const html = renderToStaticMarkup(
+      <Tabs value='crag-v2'>
+        <TabsList aria-label='订阅产品'>
+          <TabsTrigger value='crag-v2'>Claude CRAG</TabsTrigger>
+          <TabsTrigger value='craggemini'>CRAGGemini</TabsTrigger>
+        </TabsList>
+        <TabsContent value='crag-v2' forceMount>
+          claude
+        </TabsContent>
+        <TabsContent value='craggemini' forceMount>
+          {null}
+        </TabsContent>
+      </Tabs>
+    )
+    const controls = [...html.matchAll(/aria-controls="([^"]+)"/g)].map(
+      (m) => m[1]
+    )
+    const panelIds = [
+      ...html.matchAll(
+        /role="tabpanel"[^>]*id="([^"]+)"|id="([^"]+)"[^>]*role="tabpanel"/g
+      ),
+    ].map((m) => m[1] || m[2])
+    expect(controls).toHaveLength(2)
+    for (const id of controls) {
+      expect(panelIds).toContain(id)
+    }
+  })
+
+  it('blocks concurrent redeem during rebuild-identity and preserves dialog error on failure', async () => {
+    mockResponse.harness = true
+    mockResponse.values = [
+      true, // open
+      'CRAGR1.testtoken123456789012345678901234567890123', // code
+      undefined, // successMessage
+      {
+        message: '设备冲突',
+        code: 'auth_forbidden',
+        recovery: 'host_id_collision',
+      }, // error
+      false, // pending
+      false, // rebuilding
+      true, // confirmRebuild
+      null, // rebuildError
+      undefined, // rebuildNotice
+    ]
+    const renderRedeem = () => {
+      mockResponse.cursor = 0
+      mockResponse.refCursor = 0
+      return renderToStaticMarkup(<GeminiRedeemDialog onRedeemed={() => {}} />)
+    }
+
+    renderRedeem()
+    expect(mockResponse.rebuildConfirm?.open).toBe(true)
+    expect(mockResponse.rebuildConfirm?.destructive).toBe(true)
+
+    let rejectRebuild!: (err: unknown) => void
+    vi.mocked(api).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectRebuild = reject
+        })
+    )
+
+    mockResponse.rebuildConfirm?.handleConfirm?.()
+    const duringHtml = renderRedeem()
+    expect(mockResponse.rebuildConfirm?.isLoading).toBe(true)
+    expect(duringHtml).toContain('disabled=""')
+    expect(duringHtml).toContain('readOnly=""')
+    mockResponse.redeemSubmit?.({ preventDefault: vi.fn() })
+    expect(api).toHaveBeenCalledTimes(1)
+
+    rejectRebuild(
+      new ApiError('authority down', 503, {
+        code: 'gemini_subscription_authority_unavailable',
+      })
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+
+    renderRedeem()
+    expect(mockResponse.rebuildConfirm?.open).toBe(true)
+    expect(
+      renderToStaticMarkup(mockResponse.rebuildConfirm?.children as never)
+    ).toContain('authority down')
   })
 })

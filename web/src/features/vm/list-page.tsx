@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -288,6 +289,11 @@ export function VmListPage() {
   const [vmTheme, setVmThemeState] = useState<VmPageTheme>(() =>
     readVmPageTheme()
   )
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.title = `${VIEW_TITLES.vm} · vm2api`
+    }
+  }, [])
   const setVmTheme = (next: VmPageTheme) => {
     setVmThemeState(next)
     writeVmPageTheme(next)
@@ -987,12 +993,12 @@ export function VmListPage() {
           aria-label='确认 ID'
           value={resetInput}
           onChange={(e) => setResetInput(e.target.value)}
-          onKeyDown={(e) => {
+          onKeyDown={(event) => {
             if (
-              e.key === 'Enter' &&
               resetInput.trim() === resetTarget?.id &&
               !resetVm.isPending &&
-              resetTarget
+              resetTarget &&
+              consumeSubmitEnter(event)
             ) {
               resetVm.mutate({ id: resetTarget.id, mode: resetMode })
             }
@@ -1061,12 +1067,12 @@ export function VmListPage() {
           aria-label='确认 ID'
           value={deleteInput}
           onChange={(e) => setDeleteInput(e.target.value)}
-          onKeyDown={(e) => {
+          onKeyDown={(event) => {
             if (
-              e.key === 'Enter' &&
               deleteInput.trim() === deleteTarget?.id &&
               !deleteVm.isPending &&
-              !deleteBlocked
+              !deleteBlocked &&
+              consumeSubmitEnter(event)
             ) {
               deleteVm.mutate({
                 id: deleteTarget.id,
@@ -1110,9 +1116,9 @@ export function VmListPage() {
       >
         <header className='mb-2.5 flex min-h-[42px] flex-wrap items-center justify-between gap-2 border-b border-[color:var(--hairline)] pb-2'>
           <div className='flex min-w-0 items-baseline gap-2.5'>
-            <h2 className='truncate text-[15px] font-semibold tracking-[-0.01em]'>
+            <h1 className='text-[15px] font-semibold tracking-[-0.01em] break-words'>
               {VIEW_TITLES.vm}
-            </h2>
+            </h1>
             <span className='hidden text-xs text-muted-foreground sm:inline'>
               热力卡片矩阵
             </span>

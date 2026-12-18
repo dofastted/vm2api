@@ -20,8 +20,9 @@ use scheduler_core::SchedulerEngine;
 use scheduler_core::node_state::QuotaSample;
 use scheduler_proto::{NodeKey, UnrestRequest};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use vm2_hostports::credentials::HostCredentialsService;
@@ -1608,6 +1609,141 @@ impl vm2_slot::slot_code::SlotIdentityRepo for PgSlotRegistry {
 
 static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 
+/// What one retry of a pending registry release did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryStep {
+    /// The row is inactive now; the release is settled.
+    Done,
+    /// The slot was activated again (or a newer release took over): nothing to give back.
+    Cancelled,
+    /// PG still fails; try again later.
+    Again,
+}
+
+/// Registry rows a rolled-back create could not give back (`mark_inactive` failed, e.g. PG
+/// down): slot id → generation of the release. Every step runs under [`REGISTRY_LOCK`].
+struct PendingSlotReleases {
+    next: AtomicU64,
+    pending: Mutex<BTreeMap<String, u64>>,
+}
+
+static PENDING_SLOT_RELEASES: PendingSlotReleases = PendingSlotReleases::new();
+
+impl PendingSlotReleases {
+    const fn new() -> Self {
+        Self {
+            next: AtomicU64::new(0),
+            pending: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Give the row back with `mark`. On failure the release is queued under a new
+    /// generation, returned for the retry task. The caller holds [`REGISTRY_LOCK`].
+    fn release<E: std::fmt::Display>(
+        &self,
+        slot_id: &str,
+        mark: impl FnOnce(&str) -> Result<(), E>,
+    ) -> Option<u64> {
+        match mark(slot_id) {
+            Ok(()) => {
+                self.pending.lock().remove(slot_id);
+                None
+            }
+            Err(err) => {
+                eprintln!("[p6r] release_slot mark_inactive failed for {slot_id}: {err}");
+                let generation = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+                self.pending.lock().insert(slot_id.to_owned(), generation);
+                Some(generation)
+            }
+        }
+    }
+
+    /// The slot is active again (`ensure_slot_code`, under [`REGISTRY_LOCK`]): no pending
+    /// release may touch it.
+    fn cancel(&self, slot_id: &str) {
+        self.pending.lock().remove(slot_id);
+    }
+
+    #[cfg(test)]
+    fn is_pending(&self, slot_id: &str) -> bool {
+        self.pending.lock().contains_key(slot_id)
+    }
+
+    /// One retry of release `generation`, under [`REGISTRY_LOCK`] like every activation:
+    /// cancelled when the slot was activated again (or released anew) since.
+    fn retry_step<E: std::fmt::Display>(
+        &self,
+        slot_id: &str,
+        generation: u64,
+        mark: impl FnOnce(&str) -> Result<(), E>,
+    ) -> RetryStep {
+        if self.pending.lock().get(slot_id) != Some(&generation) {
+            return RetryStep::Cancelled;
+        }
+        match mark(slot_id) {
+            Ok(()) => {
+                self.pending.lock().remove(slot_id);
+                RetryStep::Done
+            }
+            Err(err) => {
+                eprintln!("[p6r] release_slot mark_inactive retry failed for {slot_id}: {err}");
+                RetryStep::Again
+            }
+        }
+    }
+}
+
+/// Run `step` (on the blocking pool: it takes [`REGISTRY_LOCK`]) with exponential backoff
+/// (1 s doubling to 60 s) until it is done or cancelled.
+async fn retry_with_backoff(step: Arc<dyn Fn() -> RetryStep + Send + Sync>) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let s = step.clone();
+        match tokio::task::spawn_blocking(move || s()).await {
+            Ok(RetryStep::Again) => {}
+            Ok(RetryStep::Done | RetryStep::Cancelled) => return,
+            Err(err) => {
+                eprintln!("[p6r] release_slot retry task failed: {err}");
+                return;
+            }
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+/// `mark_inactive` on the registry row, publishing the cache on success.
+fn mark_slot_inactive(store: &vm2_store::Store, slot_id: &str) -> Result<(), String> {
+    let (st, id) = (store.clone(), slot_id.to_owned());
+    block(async move {
+        let c = st.slot_identities().mark_inactive(&id, None).await?;
+        c.publish(st.cache().as_ref());
+        Ok::<(), vm2_store::StoreError>(())
+    })
+    .ok_or_else(|| "no multi-thread tokio runtime".to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// A rolled-back create gives its registry row back; a PG failure is retried in the
+/// background until the row is inactive or the slot is activated again.
+fn release_slot_row(store: &vm2_store::Store, slot_id: &str) {
+    let _g = REGISTRY_LOCK.lock();
+    let Some(generation) =
+        PENDING_SLOT_RELEASES.release(slot_id, |id| mark_slot_inactive(store, id))
+    else {
+        return;
+    };
+    let Ok(h) = tokio::runtime::Handle::try_current() else {
+        eprintln!("[p6r] release_slot retry for {slot_id} not scheduled: no tokio runtime");
+        return;
+    };
+    let (store, slot_id) = (store.clone(), slot_id.to_owned());
+    h.spawn(retry_with_backoff(Arc::new(move || {
+        let _g = REGISTRY_LOCK.lock();
+        PENDING_SLOT_RELEASES.retry_step(&slot_id, generation, |id| mark_slot_inactive(&store, id))
+    })));
+}
+
 fn ensure_slot_code(
     store: &vm2_store::Store,
     vm_id: &str,
@@ -1617,6 +1753,9 @@ fn ensure_slot_code(
     created_at: Option<&str>,
 ) -> Option<vm2_slot::slot_code::SlotIdentity> {
     let _g = REGISTRY_LOCK.lock();
+    // The id is (re)activated: a pending release of an earlier rolled-back create must never
+    // mark this row inactive (round 5 P2).
+    PENDING_SLOT_RELEASES.cancel(&vm2_slot::slot_code::canonical_slot_id(vm_id, provider));
     let mut repo = PgSlotRegistry {
         store: store.clone(),
     };
@@ -1760,6 +1899,7 @@ impl vm2_slot::package_import::PackageIdentity for PackageRest {
         _locale: &JsValue,
         _runtime: &str,
         _computer_os: Option<&str>,
+        _source: Option<&JsObject>,
     ) -> Result<JsObject, vm2_slot::package_import::PkgError> {
         Err(vm2_slot::package_import::PkgError {
             status: 500,
@@ -2082,6 +2222,7 @@ impl P6Runtime {
         };
         let store_e = i.store.clone();
         let store_sync = i.store.clone();
+        let store_release = i.store.clone();
         let proxies_c = i.slots.proxies.clone();
         let create_host = Arc::new(vm2_hostports::create_env::HostCreateEnv {
             kvm: host.kvm_probe.clone(),
@@ -2109,6 +2250,14 @@ impl P6Runtime {
                     });
                 },
             )),
+            // A rolled-back create gives its registry row back (inactive, code kept for a
+            // retry under the same id). Synchronous like `ensure_slot`, before the id is free
+            // again, so it can never land on the row a retry has just activated. A PG failure
+            // is logged and retried; a later activation of the id cancels that retry.
+            release_slot: Some(Arc::new(move |id: &str, provider: &str| {
+                let slot_id = vm2_slot::slot_code::canonical_slot_id(id, provider);
+                release_slot_row(&store_release, &slot_id);
+            })),
             proxy_row: Arc::new({
                 let svc = proxies_c.clone();
                 move |proxy_id: &str| {
@@ -2146,6 +2295,7 @@ impl P6Runtime {
             ),
             codex_supervisor: i.codex_cred.codex_supervisor.clone(),
             routing: i.codex_cred.routing.clone(),
+            store: i.store.clone(),
         };
         Arc::new(Self {
             proxies_view: PoolProxies(i.slots.proxies.clone()),
@@ -2901,6 +3051,7 @@ struct GatewayPackageCredentials {
     claude: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials,
     codex_supervisor: Arc<crate::codex_supervisor::CodexKernelSupervisor>,
     routing: Arc<vm2_panel::routing::RoutingRuntime>,
+    store: vm2_store::Store,
 }
 
 impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials {
@@ -2945,10 +3096,8 @@ impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials 
             .import_package_credential(&vm_val, &routing, &account);
         // The commit is synchronous on the slot queue; the kernel call needs the gateway's
         // multi-thread runtime (it may start the shared daemon, which must outlive this call).
-        let out = match tokio::runtime::Handle::try_current() {
-            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| h.block_on(fut))
-            }
+        let h = match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => h,
             _ => {
                 return Err(pkg_err(
                     503,
@@ -2957,10 +3106,39 @@ impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials 
                 ));
             }
         };
-        out.map_err(|e| {
+        let out = tokio::task::block_in_place(|| h.block_on(fut));
+        let written = out.map_err(|e| {
             tracing::error!(vm_id = %vm_id, error = %e, "codex package credential import through the shared kernel failed");
             pkg_err(e.status, &e.code, e.message)
-        })
+        })?;
+        let store = self.store.clone();
+        let vid = vm_id.to_owned();
+        let delete_res = tokio::task::block_in_place(|| {
+            h.block_on(async move { store.codex_slot_runtime().delete(&vid).await })
+        });
+        handle_codex_runtime_delete_after_import(vm_id, delete_res, self.store.cache().as_ref());
+        Ok(written)
+    }
+}
+
+fn handle_codex_runtime_delete_after_import<E: std::fmt::Display>(
+    vm_id: &str,
+    result: Result<vm2_core::Committed<bool>, E>,
+    cache: &dyn vm2_core::InvalidationSink,
+) -> bool {
+    match result {
+        Ok(committed) => {
+            let _ = committed.publish(cache);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                vm_id = %vm_id,
+                error = %e,
+                "[p6r] codex_slot_runtime.delete failed after package credential import"
+            );
+            false
+        }
     }
 }
 
@@ -4221,6 +4399,18 @@ impl SlotCredRuntime for P6Runtime {
                         "[p6r] codex_supervisor.stop_codex_kernel_and_wait failed during credential wipe"
                     );
                 }
+                match self.store.codex_slot_runtime().delete(&id).await {
+                    Ok(c) => {
+                        let _ = c.publish(self.store.cache().as_ref());
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            vm = %id,
+                            error = %e,
+                            "[p6r] codex_slot_runtime.delete failed during credential wipe"
+                        );
+                    }
+                }
             }
             return;
         }
@@ -4973,6 +5163,185 @@ mod usage_window_tests {
             json!({"5h":{"at_ms":now+510,"generation":1}});
         merge_passive_windows(&mut row, [Some(sample), None], (now + 550) as f64);
         assert_eq!(row["unified"]["headers"]["5h"]["utilization"], 0);
+    }
+
+    #[test]
+    fn codex_runtime_delete_after_import_warns_on_db_error_and_publishes_on_ok() {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingSink {
+            invalidations: Mutex<Vec<vm2_core::Invalidation>>,
+        }
+        impl vm2_core::InvalidationSink for RecordingSink {
+            fn publish(&self, inv: &vm2_core::Invalidation) {
+                self.invalidations.lock().unwrap().push(inv.clone());
+            }
+        }
+
+        let logs = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish();
+        let sink = RecordingSink::default();
+
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!handle_codex_runtime_delete_after_import(
+                "vm-pkg-err",
+                Err("pg connection refused"),
+                &sink,
+            ));
+            assert!(
+                sink.invalidations.lock().unwrap().is_empty(),
+                "DB delete error must not publish cache invalidation"
+            );
+
+            let ok_committed = vm2_core::Committed::new(
+                true,
+                vm2_core::Invalidation::prefixes(["codex_slot_runtime"]),
+            );
+            assert!(handle_codex_runtime_delete_after_import::<&str>(
+                "vm-pkg-ok",
+                Ok(ok_committed),
+                &sink,
+            ));
+            assert_eq!(
+                sink.invalidations.lock().unwrap().len(),
+                1,
+                "successful delete must publish cache invalidation"
+            );
+        });
+
+        let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            captured.contains("WARN"),
+            "expected WARN log on DB delete error, got: {captured}"
+        );
+        assert!(
+            captured.contains("vm-pkg-err"),
+            "expected vm_id in WARN log, got: {captured}"
+        );
+        assert!(
+            captured.contains("pg connection refused"),
+            "expected error detail in WARN log, got: {captured}"
+        );
+        assert!(
+            !captured.contains("vm-pkg-ok"),
+            "successful delete must not emit warning, got: {captured}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod slot_release_tests {
+    use super::{PendingSlotReleases, RetryStep, retry_with_backoff};
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn pg_down(_: &str) -> Result<(), String> {
+        Err("pg connection refused".into())
+    }
+
+    /// Round 5 P2 ①: a failed `mark_inactive` queues the release; once PG is back the retry
+    /// gives the row back and the queue is empty.
+    #[test]
+    fn a_failed_release_is_retried_until_pg_is_back() {
+        let q = PendingSlotReleases::new();
+        let generation = q.release("vm-01", pg_down).expect("queued");
+        assert!(q.is_pending("vm-01"));
+        assert_eq!(q.retry_step("vm-01", generation, pg_down), RetryStep::Again);
+        assert!(q.is_pending("vm-01"));
+        let marked = Cell::new(0);
+        let step = q.retry_step("vm-01", generation, |id| {
+            assert_eq!(id, "vm-01");
+            marked.set(marked.get() + 1);
+            Ok::<(), String>(())
+        });
+        assert_eq!((step, marked.get()), (RetryStep::Done, 1));
+        assert!(!q.is_pending("vm-01"));
+        // A release PG takes at once queues nothing.
+        assert_eq!(q.release("vm-02", |_| Ok::<(), String>(())), None);
+        assert!(!q.is_pending("vm-02"));
+    }
+
+    /// Round 5 P2 ②: the slot is activated again before the retry runs: the old release is
+    /// cancelled and never marks the new live row inactive, not even after a newer release of
+    /// the same id is queued.
+    #[test]
+    fn a_reactivated_slot_cancels_the_pending_release() {
+        let q = PendingSlotReleases::new();
+        let old = q.release("gemini:vm-01", pg_down).expect("queued");
+        q.cancel("gemini:vm-01");
+        assert!(!q.is_pending("gemini:vm-01"));
+        let marked = Cell::new(false);
+        let mark = |_: &str| {
+            marked.set(true);
+            Ok::<(), String>(())
+        };
+        assert_eq!(
+            q.retry_step("gemini:vm-01", old, mark),
+            RetryStep::Cancelled
+        );
+        assert!(!marked.get());
+        // The new row is rolled back too and that release fails as well: only its own
+        // generation may give it back.
+        let new = q.release("gemini:vm-01", pg_down).expect("queued");
+        assert_ne!(new, old);
+        assert_eq!(
+            q.retry_step("gemini:vm-01", old, mark),
+            RetryStep::Cancelled
+        );
+        assert!(!marked.get());
+        assert!(q.is_pending("gemini:vm-01"));
+        assert_eq!(q.retry_step("gemini:vm-01", new, mark), RetryStep::Done);
+        assert!(marked.get());
+        assert!(!q.is_pending("gemini:vm-01"));
+    }
+
+    /// The retry task backs off and stops once the step is done or cancelled.
+    #[tokio::test(start_paused = true)]
+    async fn the_retry_task_runs_until_settled() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        retry_with_backoff(Arc::new(move || {
+            if c.fetch_add(1, Ordering::SeqCst) < 2 {
+                RetryStep::Again
+            } else {
+                RetryStep::Done
+            }
+        }))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        retry_with_backoff(Arc::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            RetryStep::Cancelled
+        }))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
 

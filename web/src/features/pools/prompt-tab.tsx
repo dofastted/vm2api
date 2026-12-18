@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type {
   ClientSystemPolicy,
@@ -45,12 +45,38 @@ import {
   normalizePoolPromptPreset,
   normalizePromptMaskMode,
   PROVIDER_SCOPE_LABELS,
+  shouldResetPoolDraft,
   SYSTEM_PROMPT_MAX_BYTES,
   SYSTEM_PROMPT_PRESET_LABELS,
   utf8ByteLength,
   validatePoolPromptPolicy,
 } from './pool-rules'
-import { SCHEDULER_POOLS_KEY } from './queries'
+import { SCHEDULER_POOLS_KEY, schedulerPoolDetailKey } from './queries'
+
+type PromptSnapshot = {
+  mode: SystemPromptMode
+  preset: SystemPromptPreset
+  text: string
+  clientPolicy: ClientSystemPolicy
+  promptMaskMode: PromptMaskMode
+  allowedModels: string[]
+}
+
+function promptSnapshotFromPool(
+  pool: SchedulerPool,
+  locked: boolean
+): PromptSnapshot {
+  return {
+    mode: locked ? 'passthrough' : pool.system_prompt_mode,
+    preset: normalizePoolPromptPreset(pool.system_prompt_preset),
+    text: locked ? '' : pool.system_prompt_text || '',
+    clientPolicy: pool.client_system_policy || 'prepend_pool',
+    promptMaskMode: locked
+      ? 'off'
+      : normalizePromptMaskMode(pool.prompt_mask_mode),
+    allowedModels: normalizePoolAllowedModelsList(pool.allowed_models),
+  }
+}
 
 const MODE_CARDS: Array<{
   mode: SystemPromptMode
@@ -103,36 +129,79 @@ const MODE_CARDS: Array<{
   },
 ]
 
-export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
+export function PoolPromptTab({
+  pool,
+  onDirtyChange,
+}: {
+  pool: SchedulerPool
+  onDirtyChange?: (dirty: boolean) => void
+}) {
   const qc = useQueryClient()
+  const radioGroupName = useId()
   const locked = isPromptLockedProvider(pool.provider_scope)
 
-  const [mode, setMode] = useState<SystemPromptMode>(pool.system_prompt_mode)
-  const [preset, setPreset] = useState<SystemPromptPreset>(() =>
-    normalizePoolPromptPreset(pool.system_prompt_preset)
+  const [baseline, setBaseline] = useState<PromptSnapshot>(() =>
+    promptSnapshotFromPool(pool, locked)
   )
-  const [text, setText] = useState(pool.system_prompt_text || '')
+  const [mode, setMode] = useState<SystemPromptMode>(() => baseline.mode)
+  const [preset, setPreset] = useState<SystemPromptPreset>(
+    () => baseline.preset
+  )
+  const [text, setText] = useState(() => baseline.text)
   const [clientPolicy, setClientPolicy] = useState<ClientSystemPolicy>(
-    pool.client_system_policy
+    () => baseline.clientPolicy
   )
-  const [promptMaskMode, setPromptMaskMode] = useState<PromptMaskMode>(() =>
-    normalizePromptMaskMode(pool.prompt_mask_mode)
+  const [promptMaskMode, setPromptMaskMode] = useState<PromptMaskMode>(
+    () => baseline.promptMaskMode
   )
-  const [allowedModels, setAllowedModels] = useState<string[]>(() =>
-    normalizePoolAllowedModelsList(pool.allowed_models)
+  const [allowedModels, setAllowedModels] = useState<string[]>(
+    () => baseline.allowedModels
   )
   const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
 
+  const allowedModelsDirty =
+    allowedModels.join('\0') !== baseline.allowedModels.join('\0')
+
+  const dirty = locked
+    ? allowedModelsDirty
+    : allowedModelsDirty ||
+      mode !== baseline.mode ||
+      preset !== baseline.preset ||
+      promptMaskMode !== baseline.promptMaskMode ||
+      (mode === 'override' || mode === 'append'
+        ? text !== baseline.text
+        : false) ||
+      (mode === 'override' && clientPolicy !== baseline.clientPolicy)
+
+  const syncedPoolId = useRef(pool.id)
   useEffect(() => {
-    setMode(locked ? 'passthrough' : pool.system_prompt_mode)
-    setPreset(normalizePoolPromptPreset(pool.system_prompt_preset))
-    setText(locked ? '' : pool.system_prompt_text || '')
-    setClientPolicy(pool.client_system_policy || 'prepend_pool')
-    setPromptMaskMode(
-      locked ? 'off' : normalizePromptMaskMode(pool.prompt_mask_mode)
-    )
-    setAllowedModels(normalizePoolAllowedModelsList(pool.allowed_models))
-  }, [pool, locked])
+    if (
+      !shouldResetPoolDraft({
+        dirty,
+        syncedPoolId: syncedPoolId.current,
+        nextPoolId: pool.id,
+      })
+    ) {
+      return
+    }
+    syncedPoolId.current = pool.id
+    const next = promptSnapshotFromPool(pool, locked)
+    setBaseline(next)
+    setMode(next.mode)
+    setPreset(next.preset)
+    setText(next.text)
+    setClientPolicy(next.clientPolicy)
+    setPromptMaskMode(next.promptMaskMode)
+    setAllowedModels(next.allowedModels)
+  }, [pool, locked, dirty])
+
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty, onDirtyChange])
+
+  useEffect(() => {
+    return () => onDirtyChange?.(false)
+  }, [onDirtyChange])
 
   const bytes = utf8ByteLength(text)
   const bytePct = Math.min(
@@ -146,30 +215,56 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
   })
 
   const saveMut = useMutation({
-    mutationFn: () =>
+    mutationFn: (submitted: PromptSnapshot) =>
       updateSchedulerPool(pool.id, {
-        allowed_models: allowedModels,
+        allowed_models: submitted.allowedModels,
         ...(locked
           ? {}
           : {
-              system_prompt_mode: mode,
-              system_prompt_preset: preset,
+              system_prompt_mode: submitted.mode,
+              system_prompt_preset: submitted.preset,
               system_prompt_text:
-                mode === 'override' || mode === 'append' ? text : '',
-              client_system_policy: clientPolicy,
-              prompt_mask_mode: promptMaskMode,
+                submitted.mode === 'override' || submitted.mode === 'append'
+                  ? submitted.text
+                  : '',
+              client_system_policy: submitted.clientPolicy,
+              prompt_mask_mode: submitted.promptMaskMode,
             }),
       }),
-    onSuccess: async () => {
+    onSuccess: async (savedPool, submitted) => {
       toast.success('池级模型与提示词策略已保存并热生效')
+      const next =
+        savedPool?.id === pool.id
+          ? promptSnapshotFromPool(savedPool, locked)
+          : submitted
+      syncedPoolId.current = pool.id
+      setBaseline(submitted)
+      setText((prev) => (prev === submitted.text ? next.text : prev))
+      setAllowedModels((prev) =>
+        prev.join('\0') === submitted.allowedModels.join('\0')
+          ? next.allowedModels
+          : prev
+      )
+      if (savedPool?.id === pool.id) {
+        qc.setQueryData(schedulerPoolDetailKey(pool.id), savedPool)
+      }
       await Promise.all([
         qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
         qc.invalidateQueries({
-          queryKey: ['panel', 'scheduler-pools', pool.id],
+          queryKey: schedulerPoolDetailKey(pool.id),
         }),
       ])
     },
     onError: (err: Error) => toast.error(err.message),
+  })
+
+  const buildSnapshot = (): PromptSnapshot => ({
+    mode: locked ? 'passthrough' : mode,
+    preset,
+    text: locked ? '' : mode === 'override' || mode === 'append' ? text : '',
+    clientPolicy,
+    promptMaskMode: locked ? 'off' : promptMaskMode,
+    allowedModels: [...allowedModels],
   })
 
   const { anthropicMembers, nonAnthropicMembers } = useMemo(() => {
@@ -183,10 +278,6 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
     const other = members.filter((m) => !anth.includes(m))
     return { anthropicMembers: anth, nonAnthropicMembers: other }
   }, [pool.members])
-
-  const allowedModelsDirty =
-    allowedModels.join('\0') !==
-    normalizePoolAllowedModelsList(pool.allowed_models).join('\0')
 
   // OpenAI / Google 分组池强锁 passthrough，但仍允许配置池级模型策略
   if (locked) {
@@ -222,7 +313,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
             size='sm'
             disabled={!allowedModelsDirty || saveMut.isPending}
             loading={saveMut.isPending}
-            onClick={() => saveMut.mutate()}
+            onClick={() => saveMut.mutate(buildSnapshot())}
           >
             <Save className='size-3.5' />
             保存模型策略
@@ -231,16 +322,6 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
       </div>
     )
   }
-
-  const dirty =
-    allowedModelsDirty ||
-    mode !== pool.system_prompt_mode ||
-    preset !== pool.system_prompt_preset ||
-    promptMaskMode !== normalizePromptMaskMode(pool.prompt_mask_mode) ||
-    (mode === 'override' || mode === 'append'
-      ? text !== (pool.system_prompt_text || '')
-      : false) ||
-    (mode === 'override' && clientPolicy !== pool.client_system_policy)
 
   return (
     <div className='space-y-5'>
@@ -265,10 +346,10 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
       ) : null}
 
       {/* 6 选 1 策略卡片 */}
-      <section className='space-y-2.5'>
-        <Label className='text-sm font-semibold'>
+      <fieldset className='space-y-2.5'>
+        <legend className='text-sm font-semibold'>
           选择 Anthropic 池级 System Prompt 策略（6 选 1）
-        </Label>
+        </legend>
         <div
           role='radiogroup'
           aria-label='System Prompt 策略模式'
@@ -276,15 +357,13 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
         >
           {MODE_CARDS.map((card) => {
             const active = mode === card.mode
+            const itemId = `${radioGroupName}-prompt-mode-${card.mode}`
             return (
-              <button
+              <label
                 key={card.mode}
-                type='button'
-                role='radio'
-                aria-checked={active}
-                onClick={() => setMode(card.mode)}
+                htmlFor={itemId}
                 className={cn(
-                  'flex cursor-pointer flex-col gap-1.5 rounded-xl border p-3.5 text-left transition-all',
+                  'relative flex cursor-pointer flex-col gap-1.5 rounded-xl border p-3.5 text-left transition-all has-focus-visible:border-ring has-focus-visible:ring-[3px] has-focus-visible:ring-ring/50',
                   active
                     ? card.highlight === 'official'
                       ? 'border-emerald-500 bg-emerald-500/10 ring-1 ring-emerald-500/40'
@@ -294,14 +373,32 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
                     : 'border-border bg-card hover:border-primary/40 hover:bg-muted/30'
                 )}
               >
+                <input
+                  type='radio'
+                  name={radioGroupName}
+                  id={itemId}
+                  value={card.mode}
+                  checked={active}
+                  onChange={() => setMode(card.mode)}
+                  className='sr-only'
+                />
                 <div className='flex items-center justify-between gap-2'>
                   <span className='inline-flex items-center gap-1.5 text-sm font-semibold'>
                     {card.highlight === 'official' ? (
-                      <ShieldCheck className='size-4 text-emerald-600 dark:text-emerald-400' />
+                      <ShieldCheck
+                        className='size-4 text-emerald-600 dark:text-emerald-400'
+                        aria-hidden='true'
+                      />
                     ) : card.highlight === 'zero' ? (
-                      <ShieldOff className='size-4 text-amber-600 dark:text-amber-400' />
+                      <ShieldOff
+                        className='size-4 text-amber-600 dark:text-amber-400'
+                        aria-hidden='true'
+                      />
                     ) : card.mode === 'override' ? (
-                      <Sparkles className='size-4 text-purple-600 dark:text-purple-400' />
+                      <Sparkles
+                        className='size-4 text-purple-600 dark:text-purple-400'
+                        aria-hidden='true'
+                      />
                     ) : null}
                     {card.title}
                   </span>
@@ -317,11 +414,11 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
                 <p className='text-xs leading-5 text-muted-foreground'>
                   {card.detail}
                 </p>
-              </button>
+              </label>
             )
           })}
         </div>
-      </section>
+      </fieldset>
 
       {/* 模式专属参数 */}
       {mode === 'zero_inject' ? <ZeroInjectNotice /> : null}
@@ -376,31 +473,46 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
                 KiB 上限）
               </span>
             </div>
-            <Progress value={bytePct} className='h-1.5' />
+            <Progress
+              value={bytePct}
+              aria-label='提示词字节配额'
+              aria-valuetext={`${bytes.toLocaleString()} / ${SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} 字节（${bytePct}%）`}
+              className='h-1.5'
+            />
             <Textarea
               id='prompt-body-textarea'
               rows={8}
               value={text}
               onChange={(e) => setText(e.target.value)}
+              aria-invalid={!validation.ok ? 'true' : 'false'}
+              aria-describedby={
+                !validation.ok && validation.message
+                  ? 'prompt-body-error'
+                  : undefined
+              }
               placeholder={
                 mode === 'override'
                   ? '输入用于覆盖内置人设的完整 System Prompt 正文…'
                   : '输入追加在客户端 system 尾部的约束/说明文本…'
               }
-              className='font-mono text-xs leading-5'
+              className='[field-sizing:content] max-h-96 min-h-40 w-full font-mono text-xs leading-5'
             />
             {!validation.ok && validation.message ? (
-              <p role='alert' className='text-xs text-destructive'>
+              <p
+                id='prompt-body-error'
+                role='alert'
+                className='text-xs text-destructive'
+              >
                 {validation.message}
               </p>
             ) : null}
           </div>
 
           {mode === 'override' ? (
-            <div className='space-y-2 border-t pt-3'>
-              <Label className='text-xs font-semibold'>
+            <fieldset className='space-y-2 border-t pt-3'>
+              <legend className='text-xs font-semibold'>
                 客户端自带 system 合并策略（仅 override 模式显示）
-              </Label>
+              </legend>
               <div
                 role='radiogroup'
                 aria-label='客户端 system 合并策略'
@@ -410,26 +522,33 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
                   ['prepend_pool', 'append_pool', 'replace_client'] as const
                 ).map((pol) => {
                   const selected = clientPolicy === pol
+                  const polId = `${radioGroupName}-client-${pol}`
                   return (
-                    <button
+                    <label
                       key={pol}
-                      type='button'
-                      role='radio'
-                      aria-checked={selected}
-                      onClick={() => setClientPolicy(pol)}
+                      htmlFor={polId}
                       className={cn(
-                        'cursor-pointer rounded-lg border px-3 py-2 text-left text-xs transition-colors',
+                        'relative cursor-pointer rounded-lg border px-3 py-2 text-left text-xs transition-colors has-focus-visible:border-ring has-focus-visible:ring-[3px] has-focus-visible:ring-ring/50',
                         selected
                           ? 'border-primary bg-primary/5 font-medium text-foreground'
                           : 'border-border bg-background text-muted-foreground hover:border-primary/40'
                       )}
                     >
+                      <input
+                        type='radio'
+                        name={`${radioGroupName}-client`}
+                        id={polId}
+                        value={pol}
+                        checked={selected}
+                        onChange={() => setClientPolicy(pol)}
+                        className='sr-only'
+                      />
                       {CLIENT_SYSTEM_POLICY_LABELS[pol]}
-                    </button>
+                    </label>
                   )
                 })}
               </div>
-            </div>
+            </fieldset>
           ) : (
             <p className='text-xs text-muted-foreground'>
               尾部追加模式恒定在原有/客户端 system 末尾追加文本块，最大程度保留
@@ -521,7 +640,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
               setZeroConfirmOpen(true)
               return
             }
-            saveMut.mutate()
+            saveMut.mutate(buildSnapshot())
           }}
         >
           <Save className='size-3.5' />
@@ -533,7 +652,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
         open={zeroConfirmOpen}
         onOpenChange={setZeroConfirmOpen}
         confirmLabel='已知晓风险，确认保存'
-        onConfirm={() => saveMut.mutate()}
+        onConfirm={() => saveMut.mutate(buildSnapshot())}
       />
     </div>
   )

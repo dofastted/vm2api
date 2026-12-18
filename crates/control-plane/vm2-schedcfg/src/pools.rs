@@ -58,37 +58,9 @@ fn default_system_prompt_mode_for_provider(scope: &str) -> &'static str {
     }
 }
 
-/// `normalizePoolStrategy(raw, fallback)` (pool-scheduler.mjs:61).
-pub fn normalize_pool_strategy(raw: Js<'_>, fallback: &str) -> String {
-    let v = match raw {
-        Some(Value::String(x)) => js_trim(x).to_lowercase(),
-        _ => String::new(),
-    };
-    match v.as_str() {
-        "fill" => "fill".into(),
-        "cache_first" => "cache_first".into(),
-        "balanced" | "least_inflight_swrr" | "round_robin" => "balanced".into(),
-        _ => fallback.into(),
-    }
-}
-
-/// `normalizeIntraTierStrategy(raw, fallback)` (:828).
-fn normalize_intra_tier_strategy(raw: Js<'_>, fallback: &str) -> String {
-    let v = match raw {
-        Some(Value::String(x)) => js_trim(x).to_lowercase(),
-        _ => String::new(),
-    };
-    if v == "ordered" {
-        return "ordered".into();
-    }
-    normalize_pool_strategy(Some(&s(&v)), fallback)
-}
-
-/// `normalizeCodexPoolStrategy(raw)` (protocol/codex-route.mjs:16).
-fn normalize_codex_pool_strategy(raw: Js<'_>) -> Option<String> {
-    if is_nullish(raw) || raw.and_then(Value::as_str) == Some("") {
-        return None;
-    }
+/// Canonical optional strategy parser: `fill`, `cache_first`, and `balanced` aliases return
+/// `Some(canonical)`; `null`, `""`, `"inherit"`, and unrecognized tokens return `None`.
+fn normalize_optional_pool_strategy(raw: Js<'_>) -> Option<String> {
     let v = match raw {
         Some(Value::String(x)) => js_trim(x).to_lowercase(),
         _ => String::new(),
@@ -101,9 +73,25 @@ fn normalize_codex_pool_strategy(raw: Js<'_>) -> Option<String> {
     }
 }
 
-/// `normalizeGeminiPoolStrategy(raw, fallback)` (gemini/routing-config.mjs:28).
-fn normalize_gemini_pool_strategy(raw: Js<'_>, fallback: &str) -> String {
-    normalize_pool_strategy(raw, fallback)
+/// `normalizePoolStrategy(raw, fallback)` (pool-scheduler.mjs:61).
+pub fn normalize_pool_strategy(raw: Js<'_>, fallback: &str) -> String {
+    normalize_optional_pool_strategy(raw).unwrap_or_else(|| fallback.into())
+}
+
+/// `normalizeIntraTierStrategy(raw, fallback)` (:828). `"inherit"` / `""` / `null` fall back to
+/// the caller-resolved scope strategy (`fallback`).
+fn normalize_intra_tier_strategy(raw: Js<'_>, fallback: &str) -> String {
+    let v = match raw {
+        Some(Value::String(x)) => js_trim(x).to_lowercase(),
+        _ => String::new(),
+    };
+    if v == "ordered" {
+        return "ordered".into();
+    }
+    if v.is_empty() || v == "inherit" {
+        return fallback.into();
+    }
+    normalize_pool_strategy(Some(&s(&v)), fallback)
 }
 
 /// `Boolean(Number(x))`-free reads: pool rows are already typed (`rowToPool`).
@@ -111,8 +99,8 @@ fn bool_of(v: Js<'_>) -> bool {
     truthy(v)
 }
 
-/// One DB pool (`p` = a `rowToPool` object with `members`) → `(poolCfg, downgrade)`.
-pub fn map_db_pool(p: &Value, pool_routing: Js<'_>) -> Value {
+/// One DB pool (`p` = a `rowToPool` object with `members`) → pool config JSON.
+pub fn map_db_pool(p: &Value, pool_routing: Js<'_>, vcfg: &VirtualCfg) -> Value {
     let pv = Some(p);
     let members: Vec<Value> = match prop(pv, "members") {
         Some(Value::Array(ms)) => ms
@@ -226,7 +214,7 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>) -> Value {
         "intra_tier_strategy".into(),
         s(&normalize_intra_tier_strategy(
             prop(pv, "intra_tier_strategy"),
-            "balanced",
+            vcfg.strategy_for_scope(&provider_scope),
         )),
     );
     let ci = |k: &str, lo: f64, hi: f64, d: f64| n(clamp_int(prop(pv, k), lo, hi, d));
@@ -399,12 +387,20 @@ pub struct VirtualCfg {
 }
 
 impl VirtualCfg {
+    pub fn strategy_for_scope(&self, provider_scope: &str) -> &str {
+        match provider_scope {
+            "openai" => &self.codex_strategy,
+            "google" => &self.gemini_strategy,
+            _ => &self.strategy,
+        }
+    }
+
     pub fn from_routing(routing: &Value) -> Self {
         let r = Some(routing);
         let pool = prop(r, "pool");
         let strategy = normalize_pool_strategy(prop(pool, "strategy"), "balanced");
         let codex_pool = crate::js::path(r, &["codex", "pool"]);
-        let codex_strategy = normalize_codex_pool_strategy(prop(codex_pool, "strategy"))
+        let codex_strategy = normalize_optional_pool_strategy(prop(codex_pool, "strategy"))
             .unwrap_or_else(|| strategy.clone());
         let queue_wait_ms = clamp_int(
             coalesce(&[
@@ -490,14 +486,8 @@ impl VirtualCfg {
             Some(v @ Value::Object(_)) => Some(v),
             _ => None,
         };
-        let explicit_strategy = prop(g_pool, "strategy")
-            .and_then(Value::as_str)
-            .is_some_and(|x| !js_trim(x).is_empty());
-        let gemini_strategy = if explicit_strategy {
-            normalize_gemini_pool_strategy(prop(g_pool, "strategy"), &strategy)
-        } else {
-            strategy.clone()
-        };
+        let gemini_strategy = normalize_optional_pool_strategy(prop(g_pool, "strategy"))
+            .unwrap_or_else(|| strategy.clone());
         let gqw = prop(g_pool, "queue_timeout_ms");
         let gemini_queue_wait_ms = if !is_nullish(gqw) && is_finite_number(gqw) {
             clamp_int(gqw, 0.0, 600_000.0, queue_wait_ms)
@@ -1026,6 +1016,7 @@ fn codex_daily_session_limit_survives_panel_normalization_and_snapshot_projectio
 
 #[test]
 fn gemini_pools_and_virtual_gemini_default_unbound_idle_first_to_300_and_allow_override() {
+    let default_vcfg = VirtualCfg::from_routing(&json!({}));
     let default_db_pool = map_db_pool(
         &json!({
             "id": "pool_gem_default",
@@ -1034,12 +1025,15 @@ fn gemini_pools_and_virtual_gemini_default_unbound_idle_first_to_300_and_allow_o
             "members": [],
         }),
         None,
+        &default_vcfg,
     );
     assert_eq!(
         default_db_pool.get("unbound_idle_first_window_seconds"),
         Some(&json!(300))
     );
 
+    let inherited_pool_routing = json!({ "unbound_idle_first_window_seconds": 180 });
+    let inherited_vcfg = VirtualCfg::from_routing(&json!({ "pool": inherited_pool_routing }));
     let inherited_db_pool = map_db_pool(
         &json!({
             "id": "pool_gem_inherit",
@@ -1047,13 +1041,16 @@ fn gemini_pools_and_virtual_gemini_default_unbound_idle_first_to_300_and_allow_o
             "enabled": true,
             "members": [],
         }),
-        Some(&json!({ "unbound_idle_first_window_seconds": 180 })),
+        Some(&inherited_pool_routing),
+        &inherited_vcfg,
     );
     assert_eq!(
         inherited_db_pool.get("unbound_idle_first_window_seconds"),
         Some(&json!(180))
     );
 
+    let zero_pool_routing = json!({ "unbound_idle_first_window_seconds": 300 });
+    let zero_vcfg = VirtualCfg::from_routing(&json!({ "pool": zero_pool_routing }));
     let explicit_zero_pool = map_db_pool(
         &json!({
             "id": "pool_gem_zero",
@@ -1062,7 +1059,8 @@ fn gemini_pools_and_virtual_gemini_default_unbound_idle_first_to_300_and_allow_o
             "unbound_idle_first_window_seconds": 0,
             "members": [],
         }),
-        Some(&json!({ "unbound_idle_first_window_seconds": 300 })),
+        Some(&zero_pool_routing),
+        &zero_vcfg,
     );
     assert_eq!(
         explicit_zero_pool.get("unbound_idle_first_window_seconds"),
@@ -1185,4 +1183,102 @@ fn fable_7d_gate_is_off_by_default_and_projected_when_set() {
             "non-boolean value must stay off: {bad}"
         );
     }
+}
+
+#[test]
+fn db_pools_and_virtual_pools_resolve_global_and_provider_strategy_inheritance() {
+    // Global = cache_first, Codex = fill override, Gemini = null (inherits global).
+    let routing = json!({
+        "pool": { "strategy": "cache_first" },
+        "codex": { "pool": { "strategy": "fill" } },
+        "gemini": { "pool": { "strategy": null } },
+    });
+    let vcfg = VirtualCfg::from_routing(&routing);
+    let vps = vcfg.virtual_pools(vec![], vec![], vec![], vec![]);
+    let strat_of = |pools: &[Value], id: &str| -> String {
+        pools
+            .iter()
+            .find(|p| p.get("id").and_then(Value::as_str) == Some(id))
+            .and_then(|p| p.get("intra_tier_strategy"))
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(strat_of(&vps, VIRTUAL_CLAUDE), "cache_first");
+    assert_eq!(strat_of(&vps, VIRTUAL_CODEX), "fill");
+    assert_eq!(strat_of(&vps, VIRTUAL_GEMINI), "cache_first");
+    assert_eq!(strat_of(&vps, VIRTUAL_API), "cache_first");
+    assert_eq!(strat_of(&vps, VIRTUAL_ALL), "cache_first");
+
+    // DB pools with "inherit", null, or "" resolve by provider_scope.
+    for (scope, expected) in [
+        ("anthropic", "cache_first"),
+        ("openai", "fill"),
+        ("google", "cache_first"),
+        ("api", "cache_first"),
+        ("mixed", "cache_first"),
+    ] {
+        for raw_strat in [json!("inherit"), json!("INHERIT"), json!(null), json!("")] {
+            let mapped = map_db_pool(
+                &json!({
+                    "id": format!("pool_{scope}"),
+                    "provider_scope": scope,
+                    "intra_tier_strategy": raw_strat,
+                    "members": [],
+                }),
+                routing.get("pool"),
+                &vcfg,
+            );
+            assert_eq!(
+                mapped.get("intra_tier_strategy").and_then(Value::as_str),
+                Some(expected),
+                "scope={scope} raw_strat={raw_strat}"
+            );
+        }
+    }
+
+    // Explicit DB pool strategies stay unchanged regardless of global/provider overrides.
+    for (raw, expected) in [
+        ("balanced", "balanced"),
+        ("least_inflight_swrr", "balanced"),
+        ("fill", "fill"),
+        ("cache_first", "cache_first"),
+        ("ordered", "ordered"),
+    ] {
+        let mapped = map_db_pool(
+            &json!({
+                "id": "pool_explicit",
+                "provider_scope": "anthropic",
+                "intra_tier_strategy": raw,
+                "members": [],
+            }),
+            routing.get("pool"),
+            &vcfg,
+        );
+        assert_eq!(
+            mapped.get("intra_tier_strategy").and_then(Value::as_str),
+            Some(expected),
+            "explicit raw={raw}"
+        );
+    }
+
+    // Explicit gemini override + codex null fallback back to global fill.
+    let routing_gem_override = json!({
+        "pool": { "strategy": "fill" },
+        "codex": { "pool": { "strategy": null } },
+        "gemini": { "pool": { "strategy": "cache_first" } },
+    });
+    let vcfg2 = VirtualCfg::from_routing(&routing_gem_override);
+    let mapped_oai = map_db_pool(
+        &json!({ "id": "p_oai", "provider_scope": "openai", "intra_tier_strategy": "inherit", "members": [] }),
+        routing_gem_override.get("pool"),
+        &vcfg2,
+    );
+    let mapped_gem = map_db_pool(
+        &json!({ "id": "p_gem", "provider_scope": "google", "intra_tier_strategy": "inherit", "members": [] }),
+        routing_gem_override.get("pool"),
+        &vcfg2,
+    );
+    assert_eq!(mapped_oai["intra_tier_strategy"], json!("fill"));
+    assert_eq!(mapped_gem["intra_tier_strategy"], json!("cache_first"));
 }

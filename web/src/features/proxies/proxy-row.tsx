@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { type ComponentProps, type ReactNode, useRef, useState } from 'react'
 import type { Vm, VmProxySnap } from '@/types/panel-vm'
 // 与 vendor-icons.tsx 同一套深导入：Mono 版是 currentColor，能压在品牌色底上。
 import AnthropicMark from '@lobehub/icons/es/Anthropic/components/Mono'
@@ -13,7 +13,6 @@ import {
   Network,
   Pencil,
   Power,
-  PowerOff,
   Trash2,
   TriangleAlert,
 } from 'lucide-react'
@@ -28,6 +27,11 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { StatusMark } from '@/components/status-mark'
 import { anthropicBadgeView } from './proxy-anthropic'
 import { ProxyBindPicker } from './proxy-bind-picker'
@@ -95,12 +99,51 @@ export const PROXY_ROW_GRID =
 export const PROXY_ROW_GRID_SELECT =
   '@3xl/plist:grid @3xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_36px_88px_minmax(0,1.3fr)_56px] @5xl/plist:grid-cols-[20px_minmax(0,1.5fr)_minmax(0,0.9fr)_68px_72px_80px_88px_minmax(0,1.3fr)_56px] @3xl/plist:items-center @3xl/plist:gap-x-3'
 
-/** 行内点到这些元素时不触发批量选中。 */
-const ROW_INTERACTIVE =
-  'button, a, input, select, textarea, label, [role="switch"], [role="checkbox"], [role="menuitem"], [data-row-stop]'
-
 /** 行内最多铺几片槽位，再多折成「+N」，展开后看全。 */
 const INLINE_CHIPS = 2
+
+function blockedReasonText(proxy: VmProxySnap): string {
+  return proxy.blocked_reason === 'ipv6_disabled'
+    ? 'IPv6 出口已关闭'
+    : '受策略限制'
+}
+
+function TooltipActionButton({
+  disabledReason,
+  tip,
+  children,
+  ...btnProps
+}: ComponentProps<typeof Button> & {
+  disabledReason?: string
+  tip: string
+  children: ReactNode
+}) {
+  const button = (
+    <Button
+      {...btnProps}
+      disabled={Boolean(disabledReason) || btnProps.disabled}
+    >
+      {children}
+    </Button>
+  )
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        {disabledReason ? (
+          <span
+            tabIndex={0}
+            className='inline-flex rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+          >
+            {button}
+          </span>
+        ) : (
+          button
+        )}
+      </TooltipTrigger>
+      <TooltipContent>{disabledReason || tip}</TooltipContent>
+    </Tooltip>
+  )
+}
 
 /**
  * 一条代理一行：只放找节点时要扫的东西（名称、地区、状态、延迟、槽位绑定、绑了谁），
@@ -118,6 +161,7 @@ export function ProxyRow({
   actions,
   selected,
   onToggleSelect,
+  deferRender = false,
 }: {
   proxy: VmProxySnap
   vms: Vm[]
@@ -131,6 +175,7 @@ export function ProxyRow({
   actions: ProxyRowActions
   selected?: boolean
   onToggleSelect?: (id: string, shiftKey?: boolean) => void
+  deferRender?: boolean
 }) {
   const id = proxy.id || ''
   const { onBind, onUnbind, onProbe } = actions
@@ -166,12 +211,14 @@ export function ProxyRow({
       ? proxyHostText(proxy)
       : ''
   const hidden = Math.max(0, ids.length - INLINE_CHIPS)
+  const shiftPressedRef = useRef(false)
 
   const selectable = Boolean(onToggleSelect)
 
   return (
     <li
       id={`proxy-row-${id}`}
+      role='none'
       data-selected={selectable && selected ? 'true' : undefined}
       onMouseEnter={() => hover.set(id)}
       onMouseLeave={() => hover.set('')}
@@ -195,6 +242,8 @@ export function ProxyRow({
       }}
       className={cn(
         'scroll-mt-24 transition-[background-color,opacity,box-shadow] duration-200',
+        deferRender &&
+          '[contain-intrinsic-size:auto_48px] [content-visibility:auto]',
         dead && 'bg-red-1/60',
         lit && !dragVm && 'bg-accent/40',
         open && !lit && 'bg-muted/25',
@@ -209,133 +258,152 @@ export function ProxyRow({
       )}
     >
       <div
-        onClick={
-          onToggleSelect
-            ? (e) => {
-                if (
-                  (e.target as HTMLElement | null)?.closest(ROW_INTERACTIVE)
-                ) {
-                  return
-                }
-                onToggleSelect(id, e.shiftKey)
-              }
-            : undefined
-        }
+        role='row'
         className={cn(
-          'flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-1.5',
-          selectable ? PROXY_ROW_GRID_SELECT : PROXY_ROW_GRID,
-          selectable && 'cursor-pointer'
+          'flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-1.5 pointer-coarse:min-h-12 pointer-coarse:py-2.5',
+          selectable ? PROXY_ROW_GRID_SELECT : PROXY_ROW_GRID
         )}
       >
         {onToggleSelect ? (
-          <div className='flex shrink-0 items-center justify-center'>
+          <div
+            role='cell'
+            className='flex shrink-0 items-center justify-center'
+          >
             <Checkbox
               checked={Boolean(selected)}
               aria-label={`选择 ${name}`}
-              onClick={(e) => {
-                e.stopPropagation()
-                onToggleSelect(id, e.shiftKey)
+              className='relative after:absolute after:top-1/2 after:left-1/2 after:min-h-6 after:min-w-6 after:-translate-x-1/2 after:-translate-y-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-[55%]'
+              onPointerDown={(e) => {
+                shiftPressedRef.current = e.shiftKey
+              }}
+              onKeyDown={(e) => {
+                shiftPressedRef.current = e.shiftKey
+              }}
+              onCheckedChange={() => {
+                const shift = shiftPressedRef.current
+                shiftPressedRef.current = false
+                onToggleSelect(id, shift)
               }}
             />
           </div>
         ) : null}
-        <button
-          type='button'
-          aria-expanded={open}
-          aria-controls={detailId}
-          onClick={() => setOpen((v) => !v)}
-          title={open ? '收起详情' : '展开详情'}
+        <div
+          role='cell'
           className={cn(
-            'group/name flex min-w-0 items-center gap-2 rounded-sm text-start focus-visible:outline-2 focus-visible:outline-ring @3xl/plist:basis-auto',
+            'min-w-0 @3xl/plist:basis-auto',
             selectable ? 'basis-[calc(100%-32px)]' : 'basis-full'
           )}
         >
-          <ChevronDown
-            aria-hidden='true'
-            className={cn(
-              'size-3.5 shrink-0 text-muted-foreground/60 transition-transform duration-200 group-hover/name:text-foreground',
-              !open && '-rotate-90'
-            )}
-          />
-          <span
-            className={cn(
-              'min-w-0 shrink truncate text-[13px] font-medium group-hover/name:underline group-hover/name:underline-offset-2',
-              !proxy.label && !local && 'field-host'
-            )}
+          <button
+            type='button'
+            aria-expanded={open}
+            aria-controls={open ? detailId : undefined}
+            onClick={() => setOpen((v) => !v)}
+            title={open ? '收起详情' : '展开详情'}
+            className='group/name flex w-full min-w-0 items-center gap-2 rounded-sm text-start focus-visible:outline-2 focus-visible:outline-ring'
           >
-            {name}
-          </span>
-          {sub ? (
+            <ChevronDown
+              aria-hidden='true'
+              className={cn(
+                'size-3.5 shrink-0 text-muted-foreground/60 transition-transform duration-200 group-hover/name:text-foreground',
+                !open && '-rotate-90'
+              )}
+            />
             <span
               className={cn(
-                'min-w-0 flex-1 truncate text-[11px] text-muted-foreground',
-                !local && 'field-host'
+                'min-w-0 shrink truncate text-[13px] font-medium group-hover/name:underline group-hover/name:underline-offset-2',
+                !proxy.label && !local && 'field-host'
               )}
             >
-              {sub}
+              {name}
             </span>
-          ) : (
-            <span className='flex-1' />
-          )}
-          {proxy.has_auth ? (
-            <Lock
-              className='size-3 shrink-0 text-muted-foreground'
-              aria-label='已配账密'
-            />
-          ) : null}
-          {error ? (
-            <TriangleAlert
-              className={cn(
-                'size-3.5 shrink-0',
-                dead
-                  ? 'text-[color:var(--status-bad)]'
-                  : 'text-[color:var(--status-warn)]'
-              )}
-              aria-label={`最近错误：${error}`}
-            />
-          ) : null}
-        </button>
-
-        <GeoText proxy={proxy} local={local} />
-
-        <StatusMark tone={proxyStatusTone(proxy)} />
-
-        <Latency proxy={proxy} local={local} />
-
-        <AnthropicBadge proxy={proxy} pending={pending.anthropic === id} />
-
-        <div
-          role='meter'
-          aria-label='已绑槽位'
-          aria-valuemin={0}
-          aria-valuemax={limit}
-          aria-valuenow={ids.length}
-          aria-valuetext={`已绑 ${ids.length} / ${limit}`}
-          className='flex w-[88px] shrink-0 items-center gap-2 @3xl/plist:w-auto'
-        >
-          <span className='w-9 shrink-0 text-xs tabular-nums'>
-            <span
-              className={cn(
-                'font-semibold',
-                ids.length > limit
-                  ? 'text-[color:var(--status-warn)]'
-                  : !ids.length && 'text-muted-foreground'
-              )}
-            >
-              {ids.length}
-            </span>
-            <span className='text-muted-foreground'>/{limit}</span>
-          </span>
-          <SeatCells
-            used={ids.length}
-            limit={limit}
-            color={PROXY_HEALTH_SOLID[health]}
-            className='min-w-0 flex-1'
-          />
+            {sub ? (
+              <span
+                className={cn(
+                  'min-w-0 flex-1 truncate text-[11px] text-muted-foreground',
+                  !local && 'field-host'
+                )}
+              >
+                {sub}
+              </span>
+            ) : (
+              <span className='flex-1' />
+            )}
+            {proxy.has_auth ? (
+              <Lock
+                role='img'
+                className='size-3 shrink-0 text-muted-foreground'
+                aria-label='已配账密'
+              />
+            ) : null}
+            {error ? (
+              <TriangleAlert
+                role='img'
+                className={cn(
+                  'size-3.5 shrink-0',
+                  dead
+                    ? 'text-[color:var(--status-bad)]'
+                    : 'text-[color:var(--status-warn)]'
+                )}
+                aria-label={`最近错误：${error}`}
+              />
+            ) : null}
+          </button>
         </div>
 
-        {/* 卡片排布时放不下就整体换到下一行，不在行内被裁掉。 */}
-        <div className='flex min-w-[180px] flex-1 items-center gap-1 overflow-hidden @3xl/plist:min-w-0'>
+        <div role='cell' className='min-w-0'>
+          <GeoText proxy={proxy} local={local} />
+        </div>
+
+        <div role='cell'>
+          <StatusMark tone={proxyStatusTone(proxy)} />
+        </div>
+
+        <div role='cell'>
+          <Latency proxy={proxy} local={local} />
+        </div>
+
+        <div role='cell'>
+          <AnthropicBadge proxy={proxy} pending={pending.anthropic === id} />
+        </div>
+
+        <div role='cell'>
+          <div
+            role='meter'
+            aria-label='已绑槽位'
+            aria-valuemin={0}
+            aria-valuemax={limit}
+            aria-valuenow={ids.length}
+            aria-valuetext={`已绑 ${ids.length} / ${limit}`}
+            className='flex w-[88px] shrink-0 items-center gap-2 @3xl/plist:w-auto'
+          >
+            <span className='w-9 shrink-0 text-xs tabular-nums'>
+              <span
+                className={cn(
+                  'font-semibold',
+                  ids.length > limit
+                    ? 'text-[color:var(--status-warn)]'
+                    : !ids.length && 'text-muted-foreground'
+                )}
+              >
+                {ids.length}
+              </span>
+              <span className='text-muted-foreground'>/{limit}</span>
+            </span>
+            <SeatCells
+              used={ids.length}
+              limit={limit}
+              color={PROXY_HEALTH_SOLID[health]}
+              className='min-w-0 flex-1'
+            />
+          </div>
+        </div>
+
+        {/* 空间不够时在格内换行，避免链接被压成 0 宽或解绑覆盖 +N / 绑定按钮。 */}
+        <div
+          role='cell'
+          className='flex min-w-[180px] flex-1 flex-wrap items-center gap-1.5 @3xl/plist:min-w-0 pointer-coarse:gap-5 pointer-coarse:pe-2'
+        >
           {ids.slice(0, INLINE_CHIPS).map((vmId) => (
             <VmChip
               key={vmId}
@@ -353,7 +421,7 @@ export function ProxyRow({
               type='button'
               onClick={() => setOpen(true)}
               aria-label={`还有 ${hidden} 台，展开查看`}
-              className='inline-flex h-6 shrink-0 items-center rounded-md bg-muted px-1.5 text-xs text-muted-foreground tabular-nums transition-colors hover:text-foreground'
+              className='relative inline-flex h-6 shrink-0 items-center rounded-md bg-muted px-1.5 text-xs text-muted-foreground tabular-nums transition-colors hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
             >
               +{hidden}
             </button>
@@ -379,23 +447,31 @@ export function ProxyRow({
           ) : null}
         </div>
 
-        <div className='ms-auto flex shrink-0 items-center @3xl/plist:ms-0'>
+        <div
+          role='cell'
+          className='ms-auto flex shrink-0 items-center gap-0.5 @3xl/plist:ms-0 pointer-coarse:gap-4'
+        >
           {onProbe ? (
-            <Button
+            <TooltipActionButton
               size='icon'
               variant='ghost'
               className='size-7'
               onClick={() => onProbe(id)}
               loading={pending.probe === id}
-              disabled={!!proxy.blocked_reason}
-              aria-label='测通'
-              title='测通：只测 SOCKS TCP，不打 Anthropic'
+              aria-label={`测通 ${name}`}
+              disabledReason={
+                proxy.blocked_reason
+                  ? `测通不可用：${blockedReasonText(proxy)}`
+                  : undefined
+              }
+              tip='测通：只测 SOCKS TCP，不打 Anthropic'
             >
-              <Activity />
-            </Button>
+              <Activity aria-hidden='true' />
+            </TooltipActionButton>
           ) : null}
           <RowMenu
             proxy={proxy}
+            name={name}
             local={local}
             pending={pending}
             actions={actions}
@@ -404,101 +480,157 @@ export function ProxyRow({
       </div>
 
       {open ? (
-        <ProxyDetail
-          id={detailId}
-          proxy={proxy}
-          vms={vms}
-          vmById={vmById}
-          ownerOf={ownerOf}
-          ids={ids}
-          free={free}
-          bindable={bindable}
-          dead={dead}
-          local={local}
-          error={error}
-          pending={pending}
-          actions={actions}
-        />
+        <div role='row'>
+          <div role='cell'>
+            <ProxyDetail
+              id={detailId}
+              proxy={proxy}
+              vms={vms}
+              vmById={vmById}
+              ownerOf={ownerOf}
+              ids={ids}
+              free={free}
+              bindable={bindable}
+              dead={dead}
+              local={local}
+              error={error}
+              pending={pending}
+              actions={actions}
+            />
+          </div>
+        </div>
       ) : null}
     </li>
   )
 }
 
+function ProxyMenuItems({
+  proxy,
+  id,
+  local,
+  actions,
+  includeAnthropic = false,
+  includeCopy = false,
+}: {
+  proxy: VmProxySnap
+  id: string
+  local: boolean
+  actions: ProxyRowActions
+  includeAnthropic?: boolean
+  includeCopy?: boolean
+}) {
+  const { onGeo, onAnthropicProbe, onToggleEnabled } = actions
+  const safeTop =
+    (includeAnthropic && !!onAnthropicProbe) ||
+    !!onGeo ||
+    !local ||
+    (!!onToggleEnabled && proxy.enabled === false)
+  return (
+    <>
+      {includeAnthropic && onAnthropicProbe ? (
+        <DropdownMenuItem
+          disabled={!anthropicCheckable(proxy)}
+          onSelect={() => onAnthropicProbe(id)}
+        >
+          <Network />测 Anthropic
+        </DropdownMenuItem>
+      ) : null}
+      {onGeo ? (
+        <DropdownMenuItem
+          disabled={!!proxy.blocked_reason}
+          onSelect={() => onGeo(id)}
+        >
+          <Globe />
+          测地理
+        </DropdownMenuItem>
+      ) : null}
+      {local ? null : (
+        <>
+          {includeCopy ? (
+            <DropdownMenuItem onSelect={() => actions.onCopy(id)}>
+              <Copy />
+              复制地址（含账密）
+            </DropdownMenuItem>
+          ) : null}
+          <DropdownMenuItem onSelect={() => actions.onEdit(id)}>
+            <Pencil />
+            编辑 / 改名
+          </DropdownMenuItem>
+        </>
+      )}
+      {onToggleEnabled && proxy.enabled === false ? (
+        <DropdownMenuItem onSelect={() => onToggleEnabled(proxy)}>
+          <Power />
+          启用代理
+        </DropdownMenuItem>
+      ) : null}
+      {safeTop ? <DropdownMenuSeparator /> : null}
+      {onToggleEnabled && proxy.enabled !== false ? (
+        <DropdownMenuItem
+          variant='destructive'
+          onSelect={() => onToggleEnabled(proxy)}
+        >
+          <Power />
+          禁用代理
+        </DropdownMenuItem>
+      ) : null}
+      <DropdownMenuItem
+        variant='destructive'
+        onSelect={() => actions.onDelete(id)}
+      >
+        <Trash2 />
+        删除代理
+      </DropdownMenuItem>
+    </>
+  )
+}
+
 function RowMenu({
   proxy,
+  name,
   local,
   pending,
   actions,
 }: {
   proxy: VmProxySnap
+  name: string
   local: boolean
   pending: ProxyRowPending
   actions: ProxyRowActions
 }) {
   const id = proxy.id || ''
-  const { onGeo, onAnthropicProbe, onToggleEnabled } = actions
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button
-          size='icon'
-          variant='ghost'
-          className='size-7'
-          aria-label='更多操作'
-          loading={
-            pending.geo === id ||
-            pending.anthropic === id ||
-            pending.copy === id ||
-            pending.toggle === id
-          }
-        >
-          <Ellipsis />
-        </Button>
-      </DropdownMenuTrigger>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <Button
+              size='icon'
+              variant='ghost'
+              className='size-7'
+              aria-label={`更多操作 ${name}`}
+              loading={
+                pending.geo === id ||
+                pending.anthropic === id ||
+                pending.copy === id ||
+                pending.toggle === id
+              }
+            >
+              <Ellipsis aria-hidden='true' />
+            </Button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent>更多操作</TooltipContent>
+      </Tooltip>
       <DropdownMenuContent align='end' className='w-44'>
-        {onAnthropicProbe ? (
-          <DropdownMenuItem
-            disabled={!anthropicCheckable(proxy)}
-            onSelect={() => onAnthropicProbe(id)}
-          >
-            <Network />测 Anthropic
-          </DropdownMenuItem>
-        ) : null}
-        {onGeo ? (
-          <DropdownMenuItem
-            disabled={!!proxy.blocked_reason}
-            onSelect={() => onGeo(id)}
-          >
-            <Globe />
-            测地理
-          </DropdownMenuItem>
-        ) : null}
-        {local ? null : (
-          <>
-            <DropdownMenuItem onSelect={() => actions.onCopy(id)}>
-              <Copy />
-              复制地址（含账密）
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => actions.onEdit(id)}>
-              <Pencil />
-              编辑 / 改名
-            </DropdownMenuItem>
-          </>
-        )}
-        {onToggleEnabled ? (
-          <DropdownMenuItem onSelect={() => onToggleEnabled(proxy)}>
-            {proxy.enabled === false ? <Power /> : <PowerOff />}
-            {proxy.enabled === false ? '启用' : '禁用'}
-          </DropdownMenuItem>
-        ) : null}
-        <DropdownMenuSeparator />
-        <DropdownMenuItem
-          variant='destructive'
-          onSelect={() => actions.onDelete(id)}
-        >
-          <Trash2 />
-          删除
-        </DropdownMenuItem>
+        <ProxyMenuItems
+          proxy={proxy}
+          id={id}
+          local={local}
+          actions={actions}
+          includeAnthropic
+          includeCopy
+        />
       </DropdownMenuContent>
     </DropdownMenu>
   )
@@ -538,7 +670,7 @@ export function ProxyDetail({
   actions: ProxyRowActions
 }) {
   const pxId = proxy.id || ''
-  const { onBind, onUnbind, onGeo, onAnthropicProbe, onToggleEnabled } = actions
+  const { onBind, onUnbind, onGeo, onAnthropicProbe } = actions
   const geo = proxy.geo
   const anthropic = anthropicBadgeView(proxy)
   // 本地代理一台 VPS 一条：绑定入口只列这台机器上的槽位。
@@ -630,8 +762,8 @@ export function ProxyDetail({
           </span>
         </DetailField>
         <DetailField label='已绑槽位'>
-          <div className='space-y-1.5'>
-            <div className='flex flex-wrap items-center gap-1'>
+          <div className='space-y-1.5 pointer-coarse:space-y-4'>
+            <div className='flex flex-wrap items-center gap-1.5 pointer-coarse:gap-5'>
               {ids.map(chip)}
               {!ids.length ? (
                 <span className='text-muted-foreground'>还没有绑定槽位</span>
@@ -658,80 +790,95 @@ export function ProxyDetail({
           </div>
         </DetailField>
       </dl>
-      <div className='flex flex-wrap gap-1.5'>
+      <div className='flex flex-wrap items-center gap-1.5'>
         {onAnthropicProbe ? (
-          <Button
-            size='sm'
-            variant='outline'
-            className='h-7 text-xs'
-            onClick={() => onAnthropicProbe(pxId)}
-            loading={pending.anthropic === pxId}
-            disabled={!anthropicCheckable(proxy)}
-          >
-            <Network aria-hidden='true' />测 Anthropic
-          </Button>
-        ) : null}
-        {onGeo ? (
-          <Button
-            size='sm'
-            variant='outline'
-            className='h-7 text-xs'
-            onClick={() => onGeo(pxId)}
-            loading={pending.geo === pxId}
-            disabled={!!proxy.blocked_reason}
-          >
-            <Globe aria-hidden='true' />
-            测地理
-          </Button>
-        ) : null}
-        {local ? null : (
-          <>
+          anthropicCheckable(proxy) ? (
             <Button
               size='sm'
               variant='outline'
               className='h-7 text-xs'
-              onClick={() => actions.onCopy(pxId)}
-              loading={pending.copy === pxId}
+              onClick={() => onAnthropicProbe(pxId)}
+              loading={pending.anthropic === pxId}
             >
-              <Copy aria-hidden='true' />
-              复制地址
+              <Network aria-hidden='true' />测 Anthropic
             </Button>
-            <Button
+          ) : (
+            <TooltipActionButton
               size='sm'
               variant='outline'
               className='h-7 text-xs'
-              onClick={() => actions.onEdit(pxId)}
+              disabledReason={`暂不支持测 Anthropic：${blockedReasonText(proxy)}`}
+              tip=''
             >
-              <Pencil aria-hidden='true' />
-              编辑 / 改名
-            </Button>
-          </>
-        )}
-        {onToggleEnabled ? (
+              <Network aria-hidden='true' />测 Anthropic
+            </TooltipActionButton>
+          )
+        ) : null}
+        {!local ? (
           <Button
             size='sm'
             variant='outline'
             className='h-7 text-xs'
-            onClick={() => onToggleEnabled(proxy)}
-            loading={pending.toggle === pxId}
+            onClick={() => actions.onCopy(pxId)}
+            loading={pending.copy === pxId}
           >
-            {proxy.enabled === false ? (
-              <Power aria-hidden='true' />
-            ) : (
-              <PowerOff aria-hidden='true' />
-            )}
-            {proxy.enabled === false ? '启用' : '禁用'}
+            <Copy aria-hidden='true' />
+            复制地址
           </Button>
+        ) : onGeo ? (
+          proxy.blocked_reason ? (
+            <TooltipActionButton
+              size='sm'
+              variant='outline'
+              className='h-7 text-xs'
+              disabledReason={`测地理不可用：${blockedReasonText(proxy)}`}
+              tip=''
+            >
+              <Globe aria-hidden='true' />
+              测地理
+            </TooltipActionButton>
+          ) : (
+            <Button
+              size='sm'
+              variant='outline'
+              className='h-7 text-xs'
+              onClick={() => onGeo(pxId)}
+              loading={pending.geo === pxId}
+            >
+              <Globe aria-hidden='true' />
+              测地理
+            </Button>
+          )
         ) : null}
-        <Button
-          size='sm'
-          variant='ghost'
-          className='ms-auto h-7 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive'
-          onClick={() => actions.onDelete(pxId)}
-        >
-          <Trash2 aria-hidden='true' />
-          删除
-        </Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              size='sm'
+              variant='outline'
+              className='h-7 text-xs'
+              aria-label={`更多操作 ${proxy.label || proxyHostText(proxy)}`}
+              loading={
+                pending.geo === pxId ||
+                pending.toggle === pxId ||
+                (!onAnthropicProbe && pending.copy === pxId)
+              }
+            >
+              <Ellipsis aria-hidden='true' />
+              更多
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align='end' className='w-44'>
+            <ProxyMenuItems
+              proxy={proxy}
+              id={pxId}
+              local={local}
+              actions={{
+                ...actions,
+                onGeo: local ? undefined : onGeo,
+              }}
+            />
+          </DropdownMenuContent>
+        </DropdownMenu>
       </div>
     </div>
   )

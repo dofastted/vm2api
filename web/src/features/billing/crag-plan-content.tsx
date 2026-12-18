@@ -264,6 +264,10 @@ export function CommercePlanContent({
   )
 }
 
+export { yuan } from './crag-catalog'
+export const paymentLabels = { wxpay: '微信支付', alipay: '支付宝' } as const
+export type PaymentMethod = keyof typeof paymentLabels
+
 export function CommerceRulesSummary({ rules }: { rules: CommerceRules }) {
   return (
     <p className='rounded-lg border border-border/60 bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground tabular-nums'>

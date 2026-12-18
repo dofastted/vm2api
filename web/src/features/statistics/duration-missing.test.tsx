@@ -18,13 +18,13 @@ function renderDuration(value: number | null) {
 describe('missing duration metric', () => {
   it('shows a dash when no duration sample exists', () => {
     const html = renderDuration(null)
-    expect(html).toContain('>—</h3>')
+    expect(html).toContain('>—</p>')
     expect(html).not.toContain('0 ms')
   })
 
   it('keeps a measured zero distinct from a missing sample', () => {
     const html = renderDuration(0)
     expect(html).toContain('>0ms<')
-    expect(html).not.toContain('>—</h3>')
+    expect(html).not.toContain('>—</p>')
   })
 })

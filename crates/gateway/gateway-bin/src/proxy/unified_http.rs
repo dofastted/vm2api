@@ -54,6 +54,37 @@ pub(crate) fn localized_error_response(
     rendered_to_axum_response(write_error_as(proto, &canonical))
 }
 
+pub(crate) fn is_body_length_limit_error(err: &axum::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        cur = e.source();
+    }
+    err.to_string()
+        .to_ascii_lowercase()
+        .contains("length limit exceeded")
+}
+
+pub(crate) fn body_read_error_response(proto: WireProtocol, err: axum::Error) -> Response {
+    if is_body_length_limit_error(&err) {
+        localized_error_response(
+            proto,
+            413,
+            "payload_too_large",
+            format!("request body error: {err}"),
+        )
+    } else {
+        localized_error_response(
+            proto,
+            400,
+            "request_stream_error",
+            format!("request body read error: {err}"),
+        )
+    }
+}
+
 /// Response extension set on anything streamed back from hosted Node: Node already owns that
 /// response's `x-request-id` header and `error.request_id`, so [`stamp_dataplane_response`] leaves
 /// it untouched (a Rust-generated id would disagree with Node's header).
@@ -295,12 +326,7 @@ async fn handle_unified_http_inner(
     {
         Ok(Ok(b)) => b,
         Ok(Err(e)) => {
-            return localized_error_response(
-                proto,
-                413,
-                "payload_too_large",
-                format!("request body error: {e}"),
-            );
+            return body_read_error_response(proto, e);
         }
         Err(_) => {
             return localized_error_response(
@@ -831,6 +857,19 @@ impl PreCommitErrorCtx {
                     .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
                 if rendered.status.is_success() && is_sse {
                     PreCommitTail::Bytes(rendered.body)
+                } else if self.proto == WireProtocol::Gemini
+                    && self.endpoint_kind.gemini_alt_sse()
+                    && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&rendered.body)
+                    && val
+                        .get("error")
+                        .and_then(|e| e.get("details"))
+                        .and_then(|d| d.as_array())
+                        .is_some_and(|a| !a.is_empty())
+                {
+                    PreCommitTail::Bytes(Bytes::from(format!(
+                        "data: {}\n\n",
+                        serde_json::to_string(&val).unwrap_or_default()
+                    )))
                 } else {
                     self.sse_error(canonical_from_rendered(self.proto, &rendered))
                 }

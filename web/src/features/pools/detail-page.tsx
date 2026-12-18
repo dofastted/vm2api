@@ -1,6 +1,11 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, useNavigate, useParams } from '@tanstack/react-router'
+import {
+  Link,
+  useBlocker,
+  useNavigate,
+  useParams,
+} from '@tanstack/react-router'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -51,13 +56,75 @@ import {
 } from './queries'
 import { PoolStickyTab } from './sticky-tab'
 
+function TabDirtyDot({ dirty }: { dirty: boolean }) {
+  if (!dirty) return null
+  return (
+    <>
+      <span
+        aria-hidden='true'
+        className='size-1.5 shrink-0 rounded-full bg-warn-4'
+      />
+      <span className='sr-only'>（有未保存修改）</span>
+    </>
+  )
+}
+
 export function PoolDetailPage() {
   const { poolId } = useParams({ from: '/_authenticated/pools/$poolId' })
   const navigate = useNavigate()
   const qc = useQueryClient()
   const [tab, setTab] = useState('members')
+  const [visitedTabs, setVisitedTabs] = useState({
+    sticky: false,
+    prompt: false,
+  })
+  const handleTabChange = (next: string) => {
+    setTab(next)
+    if (next === 'sticky' || next === 'prompt') {
+      setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }))
+    }
+  }
   const [editOpen, setEditOpen] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
+  const [dirtyTabs, setDirtyTabs] = useState({
+    members: false,
+    sticky: false,
+    prompt: false,
+  })
+  const allowLeaveRef = useRef(false)
+
+  const setTabDirty = useCallback(
+    (key: 'members' | 'sticky' | 'prompt', dirty: boolean) => {
+      setDirtyTabs((prev) =>
+        prev[key] === dirty ? prev : { ...prev, [key]: dirty }
+      )
+    },
+    []
+  )
+  const onMembersDirty = useCallback(
+    (dirty: boolean) => setTabDirty('members', dirty),
+    [setTabDirty]
+  )
+  const onStickyDirty = useCallback(
+    (dirty: boolean) => setTabDirty('sticky', dirty),
+    [setTabDirty]
+  )
+  const onPromptDirty = useCallback(
+    (dirty: boolean) => setTabDirty('prompt', dirty),
+    [setTabDirty]
+  )
+  const hasUnsavedChanges =
+    dirtyTabs.members || dirtyTabs.sticky || dirtyTabs.prompt
+
+  useBlocker({
+    enableBeforeUnload: hasUnsavedChanges,
+    shouldBlockFn: () => {
+      if (!hasUnsavedChanges || allowLeaveRef.current) return false
+      return !window.confirm(
+        '有未保存的修改。离开当前页面会丢弃这些改动，确认离开？'
+      )
+    },
+  })
 
   const poolsQ = useQuery(schedulerPoolsQueryOptions())
   const detailQ = useQuery(schedulerPoolDetailQueryOptions(poolId, 8000))
@@ -90,6 +157,7 @@ export function PoolDetailPage() {
     mutationFn: () => deleteSchedulerPool(poolId),
     onSuccess: async () => {
       toast.success('分组池已删除')
+      allowLeaveRef.current = true
       setDeleteOpen(false)
       await qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY })
       await navigate({ to: '/pools' })
@@ -194,19 +262,24 @@ export function PoolDetailPage() {
                 </Button>
                 <Button
                   size='sm'
-                  variant='ghost'
-                  className='h-8 text-xs text-destructive hover:text-destructive'
+                  variant='destructive-outline'
+                  className='h-8 text-xs'
+                  aria-label={`删除分组池 ${pool.name}`}
                   onClick={() => setDeleteOpen(true)}
                 >
-                  <Trash2 className='size-3.5' />
-                  删除
+                  <Trash2 className='size-3.5' aria-hidden='true' />
+                  删除分组池
                 </Button>
               </div>
             </div>
 
             {/* 5 个聚焦 Tab */}
-            <Tabs value={tab} onValueChange={setTab} className='space-y-4'>
-              <TabsList className='flex h-auto w-full flex-wrap justify-start gap-1 p-1'>
+            <Tabs
+              value={tab}
+              onValueChange={handleTabChange}
+              className='space-y-4'
+            >
+              <TabsList className='w-full justify-start gap-1 sm:justify-start'>
                 <TabsTrigger value='members' className='flex-none gap-1.5 px-3'>
                   <Server className='size-3.5' />
                   成员与权重等级
@@ -216,14 +289,17 @@ export function PoolDetailPage() {
                   >
                     {metrics?.totalMembers ?? 0}
                   </Badge>
+                  <TabDirtyDot dirty={dirtyTabs.members} />
                 </TabsTrigger>
                 <TabsTrigger value='sticky' className='flex-none gap-1.5 px-3'>
                   <SlidersHorizontal className='size-3.5' />
                   粘性与溢出策略
+                  <TabDirtyDot dirty={dirtyTabs.sticky} />
                 </TabsTrigger>
                 <TabsTrigger value='prompt' className='flex-none gap-1.5 px-3'>
                   <MessageSquareText className='size-3.5' />
                   模型与提示词策略
+                  <TabDirtyDot dirty={dirtyTabs.prompt} />
                 </TabsTrigger>
                 <TabsTrigger value='keys' className='flex-none gap-1.5 px-3'>
                   <KeyRound className='size-3.5' />
@@ -241,14 +317,41 @@ export function PoolDetailPage() {
                 </TabsTrigger>
               </TabsList>
 
-              <TabsContent value='members'>
-                <PoolMembersTab pool={pool} allPools={allPools} />
+              <TabsContent
+                value='members'
+                forceMount
+                hidden={tab !== 'members'}
+                className='data-[state=inactive]:hidden'
+              >
+                <PoolMembersTab
+                  pool={pool}
+                  allPools={allPools}
+                  onDirtyChange={onMembersDirty}
+                />
               </TabsContent>
-              <TabsContent value='sticky'>
-                <PoolStickyTab pool={pool} allPools={allPools} />
+              <TabsContent
+                value='sticky'
+                forceMount={visitedTabs.sticky || undefined}
+                hidden={tab !== 'sticky'}
+                className='data-[state=inactive]:hidden'
+              >
+                {visitedTabs.sticky || tab === 'sticky' ? (
+                  <PoolStickyTab
+                    pool={pool}
+                    allPools={allPools}
+                    onDirtyChange={onStickyDirty}
+                  />
+                ) : null}
               </TabsContent>
-              <TabsContent value='prompt'>
-                <PoolPromptTab pool={pool} />
+              <TabsContent
+                value='prompt'
+                forceMount={visitedTabs.prompt || undefined}
+                hidden={tab !== 'prompt'}
+                className='data-[state=inactive]:hidden'
+              >
+                {visitedTabs.prompt || tab === 'prompt' ? (
+                  <PoolPromptTab pool={pool} onDirtyChange={onPromptDirty} />
+                ) : null}
               </TabsContent>
               <TabsContent value='keys'>
                 <PoolKeysTab pool={pool} />
@@ -289,7 +392,7 @@ export function PoolDetailPage() {
                   ) : null}
                 </div>
               }
-              confirmText='确认删除'
+              confirmText='删除分组池'
               cancelBtnText='取消'
               destructive
               isLoading={deleteMut.isPending}

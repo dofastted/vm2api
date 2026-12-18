@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use crate::js::{entries, is_obj, locale_cmp, num, obj, sort_key, truthy};
 
 pub const SETTINGS_KEY: &str = "gemini_model_policy";
-pub const SEED_VERSION: i64 = 5;
+pub const SEED_VERSION: i64 = 6;
 const DEFAULT_EFFORT: &str = "medium";
 const EFFORT_VALUES: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -36,6 +36,10 @@ static NON_CHAT_RE: LazyJsRegex = js_re!(
 );
 static DEFAULT_4_RE: LazyJsRegex = js_re!(
     r"^gemini-4-(?:neon|hydrogen|argon|carbon)(?:-(?:low|medium|high|xhigh))?$",
+    "i"
+);
+static DEFAULT_HELIUM_RE: LazyJsRegex = js_re!(
+    r"^gemini-(?:4-)?helium(?:-(?:minimal|low|medium|high|xhigh))?$",
     "i"
 );
 static DEFAULT_3_FLASH_RE: LazyJsRegex = js_re!(
@@ -368,6 +372,7 @@ pub fn is_default_supported(model_id: &str) -> bool {
         return true;
     }
     DEFAULT_4_RE.test(&bare)
+        || DEFAULT_HELIUM_RE.test(&bare)
         || DEFAULT_3_FLASH_RE.test(&bare)
         || DEFAULT_31_PRO_RE.test(&bare)
         || AG_CLAUDE_RE.test(&bare)
@@ -737,6 +742,21 @@ pub fn load(stored: Option<&Value>, now_iso: &str) -> (Value, Option<Value>) {
         }
         if sv < 5.0 {
             migrate_preferred_defaults(&mut normalized);
+        }
+        if sv < 6.0 {
+            if let Some(seed_row) = obj(seed_doc.get("models")).get("gemini-helium") {
+                if let Some(existing) = normalized.get_mut("gemini-helium") {
+                    let has_aliases = existing
+                        .get("aliases")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    if !has_aliases && let Some(seed_aliases) = seed_row.get("aliases") {
+                        existing["aliases"] = seed_aliases.clone();
+                    }
+                } else {
+                    normalized.insert("gemini-helium".into(), entry("gemini-helium", seed_row));
+                }
+            }
         }
         let allow = if legacy {
             true
@@ -1355,4 +1375,201 @@ pub fn sync_ids(
         Some(policy),
         json!({ "ok": true, "synced": n, "added": added, "ids": ids }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gemini_policy::catalog::{
+        ResolveOpts, is_gemini_model_enabled, resolve_upstream_model,
+    };
+    use crate::gemini_policy::model_ids::{quota_group_for_model, resolve_gemini_model_alias};
+    use crate::gemini_policy::policy::{ModelPolicy, resolve_canonical_model_id, thinking_profile};
+
+    #[test]
+    fn seed_includes_gemini_helium_with_alias_and_five_thinking_levels() {
+        let doc = seed("2026-12-19T00:00:00Z");
+        assert_eq!(doc["seed_version"], json!(SEED_VERSION));
+        let row = &doc["models"]["gemini-helium"];
+        assert_eq!(row["id"], json!("gemini-helium"));
+        assert_eq!(row["display_name"], json!("Gemini Helium"));
+        assert_eq!(row["enabled"], json!(true));
+        assert_eq!(row["aliases"], json!(["gemini-4-helium"]));
+        assert_eq!(row["capabilities"]["context_window"], json!(1_000_000));
+        assert_eq!(row["capabilities"]["supports_1m"], json!(true));
+        assert_eq!(
+            row["capabilities"]["supported_efforts"],
+            json!(["minimal", "low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(row["capabilities"]["min_effort"], json!("minimal"));
+        assert_eq!(
+            row["capabilities"]["effort"]["minimal"]["supported"],
+            json!(true)
+        );
+        assert_eq!(
+            row["capabilities"]["effort"]["xhigh"]["supported"],
+            json!(true)
+        );
+        assert_eq!(row["params"]["default_effort"], json!("medium"));
+        assert_eq!(row["params"]["max_tokens_cap"], json!(65536));
+    }
+
+    #[test]
+    fn load_migrates_seed_version_5_to_include_gemini_helium_and_alias() {
+        let legacy_v5 = json!({
+            "version": 1,
+            "seed_version": 5,
+            "source": "panel",
+            "platform": "google",
+            "allow_third_party_models": true,
+            "models": {
+                "gemini-4-neon": {
+                    "id": "gemini-4-neon",
+                    "display_name": "Custom Neon",
+                    "enabled": true,
+                    "params": { "default_effort": "high" }
+                }
+            }
+        });
+        let (migrated, persisted) = load(Some(&legacy_v5), "2026-12-19T00:00:00Z");
+        assert!(persisted.is_some());
+        assert_eq!(migrated["seed_version"], json!(6));
+        assert_eq!(
+            migrated["models"]["gemini-4-neon"]["display_name"],
+            json!("Custom Neon")
+        );
+        assert_eq!(
+            migrated["models"]["gemini-helium"]["display_name"],
+            json!("Gemini Helium")
+        );
+        assert_eq!(
+            migrated["models"]["gemini-helium"]["aliases"],
+            json!(["gemini-4-helium"])
+        );
+
+        // Existing synced gemini-helium with empty aliases gets gemini-4-helium backfilled.
+        let synced_v5 = json!({
+            "version": 1,
+            "seed_version": 5,
+            "source": "google",
+            "platform": "google",
+            "models": {
+                "gemini-helium": {
+                    "id": "gemini-helium",
+                    "display_name": "Gemini Helium",
+                    "enabled": true,
+                    "aliases": []
+                }
+            }
+        });
+        let (migrated2, _) = load(Some(&synced_v5), "2026-12-19T00:00:00Z");
+        assert_eq!(
+            migrated2["models"]["gemini-helium"]["aliases"],
+            json!(["gemini-4-helium"])
+        );
+    }
+
+    #[test]
+    fn helium_and_gemini_4_helium_aliases_resolve_case_insensitively() {
+        let policy = ModelPolicy::seed();
+        let alias_map = policy.alias_map();
+        for raw in [
+            "gemini-helium",
+            "gemini-Helium",
+            "GEMINI-HELIUM",
+            "gemini-4-helium",
+            "gemini-4-Helium",
+            "models/gemini-4-Helium",
+            "gemini-vm/gemini-4-Helium",
+        ] {
+            assert!(
+                is_default_supported(raw),
+                "{raw} should be default supported"
+            );
+            assert!(
+                is_gemini_model_enabled(&policy, raw, None),
+                "{raw} should be enabled in seed policy"
+            );
+            let canon = resolve_canonical_model_id(&policy, raw);
+            assert_eq!(canon.canonical_id, "gemini-helium", "canonical for {raw}");
+            assert_eq!(canon.base_id, "gemini-helium", "base for {raw}");
+            assert_eq!(canon.provider, "google");
+            assert_eq!(quota_group_for_model(raw, None), "gemini");
+        }
+
+        assert_eq!(
+            resolve_gemini_model_alias("gemini-4-Helium-high", &alias_map),
+            "gemini-helium-high"
+        );
+        let tiered = resolve_canonical_model_id(&policy, "gemini-4-Helium-xhigh");
+        assert_eq!(tiered.canonical_id, "gemini-helium");
+        assert_eq!(tiered.implied_effort, Some("xhigh"));
+
+        let available = vec![
+            "gemini-helium-low".to_owned(),
+            "gemini-helium-medium".to_owned(),
+            "gemini-helium-high".to_owned(),
+            "gemini-helium-xhigh".to_owned(),
+        ];
+        let empty_idx = Vec::new();
+        let resolved = resolve_upstream_model(
+            "gemini-4-Helium-high",
+            &available,
+            &empty_idx,
+            &ResolveOpts {
+                default_effort: Some("medium"),
+                alias_map: &alias_map,
+                ..ResolveOpts::default()
+            },
+        )
+        .expect("gemini-4-Helium-high should resolve to gemini-helium-high");
+        assert_eq!(resolved.public_id, "gemini-helium");
+        assert_eq!(resolved.upstream_model, "gemini-helium-high");
+        assert_eq!(resolved.resolved_effort, "high");
+        assert_eq!(resolved.quota_group, "gemini");
+
+        // Minimal clamps to lowest available upstream tier on agy accounts lacking minimal.
+        let resolved_min = resolve_upstream_model(
+            "gemini-4-helium-minimal",
+            &available,
+            &empty_idx,
+            &ResolveOpts {
+                default_effort: Some("medium"),
+                alias_map: &alias_map,
+                ..ResolveOpts::default()
+            },
+        )
+        .expect("gemini-4-helium-minimal should clamp to gemini-helium-low");
+        assert_eq!(resolved_min.upstream_model, "gemini-helium-low");
+
+        // Thinking profile supports level mode and falls back to seed's 5 efforts when no custom row exists.
+        let empty_policy = ModelPolicy {
+            allow_third_party_models: true,
+            rows: Vec::new(),
+        };
+        let tp = thinking_profile(&empty_policy, "gemini-4-Helium", None);
+        assert!(tp.supported);
+        assert_eq!(tp.mode, "level");
+        assert_eq!(
+            tp.supported_efforts,
+            vec!["minimal", "low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(tp.default_effort, "medium");
+
+        // When an account also exposes `gemini-helium-minimal`, minimal resolves directly without clamping.
+        let mut available_with_min = available.clone();
+        available_with_min.push("gemini-helium-minimal".to_owned());
+        let resolved_exact_min = resolve_upstream_model(
+            "gemini-4-helium-minimal",
+            &available_with_min,
+            &empty_idx,
+            &ResolveOpts {
+                default_effort: Some("medium"),
+                alias_map: &alias_map,
+                ..ResolveOpts::default()
+            },
+        )
+        .expect("gemini-4-helium-minimal should resolve directly when available");
+        assert_eq!(resolved_exact_min.upstream_model, "gemini-helium-minimal");
+    }
 }

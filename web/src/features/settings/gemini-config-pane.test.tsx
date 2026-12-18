@@ -1,10 +1,13 @@
+import type { ReactNode } from 'react'
 import type {
   useMutation,
+  UseMutationOptions,
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as apiModule from '@/lib/api'
 import * as switchModule from '@/components/ui/switch'
 import {
   GEMINI_DEFAULTS,
@@ -19,17 +22,53 @@ import {
   DEFAULT_GOOGLE_AI_PLAN_CONFIG,
   formatTransportLabel,
   GoogleAiPlanAccountCard,
+  GoogleAiPlanConfigSection,
   normalizeGoogleAiPlanStatus,
   resolveOAuthPollOutcome,
 } from './google-ai-plan-section'
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
 import { updatePanelRouting } from './queries'
 import { buildRoutingSavePayload } from './routing-draft'
+import * as schedulerControls from './scheduler-controls'
 
 const slotFixture = vi.hoisted(() => ({
   unknown: false,
   inventoryQueryFn: null as
     ((ctx: { signal: AbortSignal }) => Promise<unknown>) | null,
+  googleAiPlanStatus: null as null | Record<string, unknown>,
+  hookHarness: null as null | { values: unknown[]; cursor: number },
+  confirmDialogs: [] as Array<{
+    open: boolean
+    title: ReactNode
+    desc: ReactNode
+    isLoading?: boolean
+    disabled?: boolean
+    onOpenChange: (open: boolean) => void
+    handleConfirm?: () => void
+  }>,
+  buttonClicks: [] as Array<{
+    label: string
+    onClick?: () => void
+    disabled?: boolean
+  }>,
+  mutations: [] as Array<{
+    options: UseMutationOptions<unknown, Error, unknown, unknown>
+    mutateSpy: ReturnType<typeof vi.fn>
+  }>,
+  inputs: [] as Array<{
+    ariaLabel?: string
+    value?: unknown
+    onChange?: (e: { target: { value: string } }) => void
+    onKeyDown?: (e: {
+      key: string
+      preventDefault: () => void
+      nativeEvent: { isComposing: boolean }
+      keyCode: number
+    }) => void
+  }>,
+  pendingPredicate: null as
+    | null
+    | ((opts: UseMutationOptions<unknown, Error, unknown, unknown>) => boolean),
 }))
 const configFixture = vi.hoisted(() => ({
   telemetry_enabled: true,
@@ -42,6 +81,134 @@ type ReactQuery = {
   useMutation: typeof useMutation
   useQuery: typeof useQuery
 }
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      const harness = slotFixture.hookHarness
+      if (!harness) return actual.useState(initial as never)
+      const idx = harness.cursor++
+      if (idx >= harness.values.length) {
+        harness.values[idx] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        harness.values[idx],
+        (next: unknown) => {
+          harness.values[idx] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(harness.values[idx])
+              : next
+        },
+      ]
+    },
+    useEffect: (
+      effect: () => void | (() => void),
+      deps?: readonly unknown[]
+    ) => {
+      if (slotFixture.hookHarness) return
+      return actual.useEffect(effect, deps)
+    },
+  }
+})
+
+vi.mock('@/components/confirm-dialog', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/confirm-dialog')>()
+  return {
+    ConfirmDialog: (props: (typeof slotFixture.confirmDialogs)[number]) => {
+      slotFixture.confirmDialogs.push(props)
+      return actual.ConfirmDialog(props as never)
+    },
+  }
+})
+
+vi.mock('@/components/ui/alert-dialog', () => ({
+  AlertDialog: ({
+    open,
+    children,
+  }: {
+    open?: boolean
+    children?: ReactNode
+  }) => (open ? <div data-slot='alert-dialog'>{children}</div> : null),
+  AlertDialogContent: ({ children }: { children?: ReactNode }) => (
+    <div data-slot='alert-dialog-content'>{children}</div>
+  ),
+  AlertDialogHeader: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogFooter: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogTitle: ({ children }: { children?: ReactNode }) => (
+    <h2>{children}</h2>
+  ),
+  AlertDialogDescription: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogCancel: ({
+    children,
+    disabled,
+  }: {
+    children?: ReactNode
+    disabled?: boolean
+  }) => (
+    <button type='button' disabled={disabled}>
+      {children}
+    </button>
+  ),
+}))
+
+vi.mock('@/components/ui/button', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/button')>()
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number')
+      return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && 'props' in node) {
+      return textOf(
+        (node as { props?: { children?: unknown } }).props?.children
+      )
+    }
+    return ''
+  }
+  return {
+    ...actual,
+    Button: (props: React.ComponentProps<typeof actual.Button>) => {
+      slotFixture.buttonClicks.push({
+        label: textOf(props.children).trim(),
+        onClick: props.onClick as (() => void) | undefined,
+        disabled: props.disabled,
+      })
+      return actual.Button(props)
+    },
+  }
+})
+
+vi.mock('@/components/ui/input', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/input')>()
+  return {
+    ...actual,
+    Input: (props: React.ComponentProps<typeof actual.Input>) => {
+      slotFixture.inputs.push({
+        ariaLabel: props['aria-label'],
+        value: props.value,
+        onChange: props.onChange as unknown as (e: {
+          target: { value: string }
+        }) => void,
+        onKeyDown: props.onKeyDown as unknown as (e: {
+          key: string
+          preventDefault: () => void
+          nativeEvent: { isComposing: boolean }
+          keyCode: number
+        }) => void,
+      })
+      return actual.Input(props)
+    },
+  }
+})
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({
@@ -62,12 +229,37 @@ vi.mock('@tanstack/react-router', () => ({
 vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...((await importOriginal()) as ReactQuery),
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
-  useMutation: () => ({ isPending: false, mutate: vi.fn() }),
+  useMutation: (
+    options?: UseMutationOptions<unknown, Error, unknown, unknown>
+  ) => {
+    const mutateSpy = vi.fn((vars: unknown) => {
+      if (options?.mutationFn) {
+        return options.mutationFn(vars, {} as never)
+      }
+      return undefined
+    })
+    if (options) {
+      slotFixture.mutations.push({ options, mutateSpy })
+    }
+    return {
+      isPending: Boolean(options && slotFixture.pendingPredicate?.(options)),
+      mutate: mutateSpy,
+    }
+  },
   useQuery: (options?: {
     queryKey?: readonly unknown[]
     queryFn?: (ctx: { signal: AbortSignal }) => Promise<unknown>
   }) => {
     const key = Array.isArray(options?.queryKey) ? options.queryKey : []
+    if (key.includes('google-ai-plan') && slotFixture.googleAiPlanStatus) {
+      return {
+        data: slotFixture.googleAiPlanStatus,
+        dataUpdatedAt: 1,
+        isFetching: false,
+        isError: false,
+        refetch: vi.fn(),
+      }
+    }
     if (key.includes('gemini-environments')) {
       slotFixture.inventoryQueryFn = options?.queryFn ?? null
       return {
@@ -226,6 +418,7 @@ describe('settings Gemini entry & scheduling config pane', () => {
     expect(html).toContain('入口与协议准入')
     expect(html).toContain('官方 Gemini 请求体透传')
     expect(html).toContain('调度策略与粘性会话')
+    expect(html).toContain('>跟随全局<')
     expect(html).toContain('>平衡<')
     expect(html).toContain('>填充<')
     expect(html).toContain('>缓存优先<')
@@ -265,6 +458,7 @@ describe('settings Gemini entry & scheduling config pane', () => {
   })
 
   it('defaults the Gemini first-byte timeout and the Google AI Plan header timeout to 180s', () => {
+    expect(GEMINI_DEFAULTS.pool.strategy).toBeNull()
     expect(GEMINI_DEFAULTS.pool.first_byte_timeout_ms).toBe(180_000)
     expect(DEFAULT_GOOGLE_AI_PLAN_CONFIG.header_timeout_ms).toBe(180_000)
     expect(
@@ -667,5 +861,284 @@ describe('GeminiConfigPane native side-request controls', () => {
       )
       value = next
     }
+  })
+
+  it('requires typing ID before deleting a standalone Google AI Plan account, clears input on cancel/target change/success, and locks confirm while isLoading', () => {
+    const apiSpy = vi
+      .spyOn(apiModule, 'api')
+      .mockResolvedValue({ ok: true } as never)
+    const makeEnv = (id: string, name: string) => ({
+      id,
+      name,
+      proxy_configured: false,
+      schedulable: true,
+      schedule_level: 0,
+      weight: 10,
+      standalone: true as const,
+      transport_mode: 'google_ai_plan' as const,
+      effective_transport: 'google_ai_plan' as const,
+      credential: {
+        bound: true,
+        ready: true,
+        email: `${id}@example.com`,
+        reauth_required: false,
+        has_dpop_key: true,
+      },
+    })
+    slotFixture.googleAiPlanStatus = {
+      ok: true,
+      runtime: 'rust',
+      config: DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+      endpoints: {
+        base: '/v1/google-ai-plan',
+        anthropic_messages: '/v1/google-ai-plan/v1/messages',
+        openai_chat: '/v1/google-ai-plan/v1/chat/completions',
+        openai_responses: '/v1/google-ai-plan/v1/responses',
+        gemini_v1beta:
+          '/v1/google-ai-plan/v1beta/models/{model}:streamGenerateContent',
+        interactions:
+          '/v1/google-ai-plan/v1beta/interactions:createPerUserQuota',
+        interactions_root: '/v1beta/interactions:createPerUserQuota',
+        models: '/v1/google-ai-plan/v1/models',
+      },
+      ready_account_count: 2,
+      accounts: {},
+      standalone_environments: [
+        makeEnv('gap-standalone-1', 'Ultra-01'),
+        makeEnv('gap-standalone-2', 'Ultra-02'),
+      ],
+    }
+    slotFixture.hookHarness = { values: [], cursor: 0 }
+
+    const renderSection = () => {
+      slotFixture.hookHarness!.cursor = 0
+      slotFixture.confirmDialogs.length = 0
+      slotFixture.buttonClicks.length = 0
+      slotFixture.inputs.length = 0
+      slotFixture.mutations.length = 0
+      return renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+    }
+
+    const enterEvent = () => ({
+      key: 'Enter',
+      preventDefault: vi.fn(),
+      nativeEvent: { isComposing: false },
+      keyCode: 13,
+    })
+
+    try {
+      renderSection()
+      const deleteTriggers = slotFixture.buttonClicks.filter(
+        (b) => b.label === '删除账号'
+      )
+      expect(deleteTriggers).toHaveLength(2)
+      deleteTriggers[0]?.onClick?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      // Empty value -> disabled & Enter/handleConfirm blocked
+      const openHtml = renderSection()
+      const emptyDialog =
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
+      expect(emptyDialog?.open).toBe(true)
+      expect(emptyDialog?.title).toBe('删除独立账号 gap-standalone-1')
+      expect(emptyDialog?.disabled).toBe(true)
+      expect(openHtml).toContain('输入独立账号 ID')
+      emptyDialog?.handleConfirm?.()
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onKeyDown?.(enterEvent())
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      // Wrong ID -> stays disabled & blocked
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onChange?.({ target: { value: 'wrong-id' } })
+      renderSection()
+      const wrongDialog =
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
+      expect(wrongDialog?.disabled).toBe(true)
+      wrongDialog?.handleConfirm?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      // Cancel clears input
+      wrongDialog?.onOpenChange(false)
+      renderSection()
+      expect(
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]?.open
+      ).toBe(false)
+
+      // Switching target opens with clean empty input
+      slotFixture.buttonClicks
+        .filter((b) => b.label === '删除账号')[1]
+        ?.onClick?.()
+      renderSection()
+      expect(
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]?.title
+      ).toBe('删除独立账号 gap-standalone-2')
+      expect(
+        slotFixture.inputs.find((i) => i.ariaLabel === '确认 ID')?.value
+      ).toBe('')
+
+      // Matching ID (with whitespace) enables confirm & triggers DELETE via Enter and handleConfirm
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onChange?.({ target: { value: ' gap-standalone-2 ' } })
+      renderSection()
+      const matchedDialog =
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
+      expect(matchedDialog?.disabled).toBe(false)
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onKeyDown?.(enterEvent())
+      expect(apiSpy).toHaveBeenCalledWith(
+        '/api/panel/gemini/google-ai-plan/environments/gap-standalone-2',
+        { method: 'DELETE' }
+      )
+
+      // During isLoading, confirm button inside dialog is disabled and Enter/confirm ignored
+      slotFixture.pendingPredicate = (opts) =>
+        String(opts.mutationFn).includes('DELETE')
+      apiSpy.mockClear()
+      const pendingHtml = renderSection()
+      const pendingDialog =
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
+      expect(pendingDialog?.isLoading).toBe(true)
+      const dialogBtns =
+        (pendingHtml.split('data-slot="alert-dialog-content"')[1] || '').match(
+          /<button\b[^>]*>[\s\S]*?<\/button>/g
+        ) || []
+      expect(dialogBtns.find((b) => b.includes('>删除账号<'))).toContain(
+        'disabled=""'
+      )
+      pendingDialog?.handleConfirm?.()
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onKeyDown?.(enterEvent())
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      // Success callback closes dialog and clears input
+      slotFixture.pendingPredicate = null
+      const delMut = slotFixture.mutations.find((m) =>
+        String(m.options.mutationFn).includes('DELETE')
+      )
+      delMut?.options.onSuccess?.(
+        { ok: true },
+        'gap-standalone-2',
+        undefined,
+        {} as never
+      )
+      renderSection()
+      expect(
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]?.open
+      ).toBe(false)
+    } finally {
+      slotFixture.googleAiPlanStatus = null
+      slotFixture.hookHarness = null
+      slotFixture.pendingPredicate = null
+      apiSpy.mockRestore()
+    }
+  })
+})
+
+describe('GeminiConfigPane scheduling strategy inherit (null) support', () => {
+  it('defaults to 跟随全局 (inherit) when strategy is null/empty/omitted, highlights explicit overrides, and emits null on 跟随全局 click', async () => {
+    const selectedTitleFor = (strategy: unknown, pending = false) => {
+      const html = renderToStaticMarkup(
+        <GeminiConfigPane
+          value={{
+            enabled: true,
+            pool: strategy === undefined ? {} : { strategy },
+          }}
+          pendingCards={pending ? { strategy: true } : undefined}
+          onChange={vi.fn()}
+        />
+      )
+      const groupStart = html.indexOf('aria-label="Gemini 调度策略"')
+      const groupEnd = html.indexOf('aria-label="单 CRAGGemini', groupStart)
+      const groupSlice = html.slice(
+        groupStart,
+        groupEnd > groupStart ? groupEnd : undefined
+      )
+      const selected = [
+        ...groupSlice.matchAll(
+          /role="radio" aria-checked="true"[\s\S]*?<span class="text-sm font-semibold">([^<]+)<\/span>/g
+        ),
+      ].map((m) => m[1])
+      return { selected, html }
+    }
+
+    for (const inheritVal of [undefined, null, '', 'inherit']) {
+      expect(selectedTitleFor(inheritVal).selected).toEqual(['跟随全局'])
+    }
+    expect(selectedTitleFor('balanced').selected).toEqual(['平衡'])
+    expect(selectedTitleFor('round_robin').selected).toEqual(['平衡'])
+    expect(selectedTitleFor('fill').selected).toEqual(['填充'])
+    expect(selectedTitleFor('cache_first').selected).toEqual(['缓存优先'])
+
+    const pendingRes = selectedTitleFor('cache_first', true)
+    expect(pendingRes.html).toContain('待保存')
+
+    const { isValidElement } = await import('react')
+    const sectionSpy = vi.spyOn(schedulerControls, 'PaneSection')
+    const onChange = vi.fn()
+    renderToStaticMarkup(
+      <GeminiConfigPane
+        value={{
+          enabled: true,
+          pool: { strategy: 'cache_first', accounts_per_daemon: 50 },
+        }}
+        onChange={onChange}
+      />
+    )
+    const strategySection = sectionSpy.mock.calls.find(
+      ([props]) => props.title === '调度策略与粘性会话'
+    )?.[0]
+    expect(strategySection).toBeDefined()
+
+    const findRadioByTitle = (
+      node: React.ReactNode,
+      title: string
+    ): (() => void) | undefined => {
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findRadioByTitle(item, title)
+          if (hit) return hit
+        }
+        return undefined
+      }
+      if (
+        isValidElement<{
+          role?: string
+          onClick?: () => void
+          children?: React.ReactNode
+        }>(node)
+      ) {
+        if (
+          node.props.role === 'radio' &&
+          renderToStaticMarkup(<>{node.props.children}</>).includes(title)
+        ) {
+          return node.props.onClick
+        }
+        return findRadioByTitle(node.props.children, title)
+      }
+      return undefined
+    }
+
+    const clickInherit = findRadioByTitle(strategySection?.children, '跟随全局')
+    const clickFill = findRadioByTitle(strategySection?.children, '填充')
+    expect(clickInherit).toBeTypeOf('function')
+    expect(clickFill).toBeTypeOf('function')
+
+    clickInherit?.()
+    expect(onChange).toHaveBeenLastCalledWith({
+      enabled: true,
+      pool: { strategy: null, accounts_per_daemon: 50 },
+    })
+
+    clickFill?.()
+    expect(onChange).toHaveBeenLastCalledWith({
+      enabled: true,
+      pool: { strategy: 'fill', accounts_per_daemon: 50 },
+    })
   })
 })

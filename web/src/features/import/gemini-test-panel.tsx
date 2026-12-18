@@ -229,8 +229,8 @@ export function GeminiTestPanel({
       : defaultEffort
     : ''
   const trimmedPrompt = prompt.trim()
-  const promptTooLong =
-    promptEncoder.encode(trimmedPrompt).length > MAX_PROMPT_BYTES
+  const promptBytes = promptEncoder.encode(trimmedPrompt).length
+  const promptTooLong = promptBytes > MAX_PROMPT_BYTES
   const inputDisabled = busy || !!unavailable
   const startDisabled =
     inputDisabled ||
@@ -430,8 +430,9 @@ export function GeminiTestPanel({
                     : 'text-xs text-muted-foreground'
                 }
               >
-                {promptTooLong ? '提示词过长，' : ''}上限 {MAX_PROMPT_BYTES} 个
-                UTF-8 字节。
+                {promptTooLong ? '提示词过长，' : ''}当前 {promptBytes} /{' '}
+                {MAX_PROMPT_BYTES} UTF-8 字节（上限 {MAX_PROMPT_BYTES} 个 UTF-8
+                字节）。
               </p>
             </div>
             <div className='flex flex-wrap gap-2'>

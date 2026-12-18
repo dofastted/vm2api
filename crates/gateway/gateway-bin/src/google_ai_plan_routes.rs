@@ -609,12 +609,7 @@ pub async fn handle_native_interactions(
         match tokio::time::timeout_at(req_deadline, axum::body::to_bytes(body, body_limit)).await {
             Ok(Ok(b)) => b,
             Ok(Err(e)) => {
-                return localized_error_response(
-                    WireProtocol::Gemini,
-                    413,
-                    "payload_too_large",
-                    format!("request body error: {e}"),
-                );
+                return crate::proxy::body_read_error_response(WireProtocol::Gemini, e);
             }
             Err(_) => {
                 return localized_error_response(

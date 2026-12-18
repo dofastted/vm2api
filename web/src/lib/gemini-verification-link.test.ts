@@ -136,4 +136,58 @@ describe('paid-tier verification link is an action, not an eligibility verdict',
       })?.validationUrl
     ).toBeNull()
   })
+
+  it('accepts real percent-encoded Google continue/AccountChooser URLs while rejecting open redirects', () => {
+    const realUrl =
+      'https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7_xyz-123'
+    const nestedUrl =
+      'https://accounts.google.com/v3/signin/challenge/pwd?TL=abc&ifkv=def&continue=https%3A%2F%2Faccounts.google.com%2FAccountChooser%3Fcontinue%3Dhttps%253A%252F%252Fdevelopers.google.com%252Fgemini-code-assist%252Fauth%252Fauth_success_gemini'
+
+    expect(
+      geminiEligibilityNotice({
+        eligibility: 'verification_required',
+        validation_url: realUrl,
+      })?.validationUrl
+    ).toBe(realUrl)
+    expect(
+      geminiEligibilityNotice({
+        eligibility: 'verification_required',
+        validation_url: nestedUrl,
+      })?.validationUrl
+    ).toBe(nestedUrl)
+
+    for (const badUrl of [
+      'https://accounts.google.com/signin/continue?continue=https%3A%2F%2Fevil.example%2Fphish',
+      'https://accounts.google.com/signin/continue?plt=eyJabc.def.sig',
+      'https://accounts.google.com/signin/continue?%2563ode=SENTINEL',
+      'https://accounts.google.com/v3/signin/continue?plt=AKgnsbu_123&code',
+      'https://accounts.google.com/v3/signin/continue?plt=AKgnsbu_123&evil',
+      'https://accounts.google.com/v3/signin/continue?plt=AKgnsbu_123&evil=',
+    ]) {
+      expect(
+        geminiEligibilityNotice({
+          eligibility: 'verification_required',
+          validation_url: badUrl,
+        })?.validationUrl
+      ).toBeNull()
+    }
+
+    const bareAuthuser =
+      'https://accounts.google.com/v3/signin/continue?plt=AKgnsbu_123&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser'
+    expect(
+      geminiEligibilityNotice({
+        eligibility: 'verification_required',
+        validation_url: bareAuthuser,
+      })?.validationUrl
+    ).toBe(bareAuthuser)
+
+    const encodedNestedBareAuthuser =
+      'https://accounts.google.com/signin/continue?sarp=1&continue=https%3A%2F%2Faccounts.google.com%2FAccountChooser%3Fcontinue%3Dhttps%253A%252F%252Fdevelopers.google.com%252Fgemini-code-assist%252Fauth%252Fauth_success_gemini%26authuser&plt=AKgnsbt7_xyz-123'
+    expect(
+      geminiEligibilityNotice({
+        eligibility: 'verification_required',
+        validation_url: encodedNestedBareAuthuser,
+      })?.validationUrl
+    ).toBe(encodedNestedBareAuthuser)
+  })
 })

@@ -1,7 +1,13 @@
-import type { ReactNode } from 'react'
+import type {
+  ButtonHTMLAttributes,
+  ElementType,
+  ReactNode,
+  TextareaHTMLAttributes,
+} from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
+import { api } from '@/lib/api'
 import { GeminiEnvironments } from './gemini-environments'
 import {
   geminiBatchProxyIds,
@@ -11,6 +17,71 @@ import {
   type GeminiProxy,
 } from './gemini-operations'
 import { GeminiProxyPanel } from './gemini-proxy-panel'
+import { ImportProxyStep } from './import-proxy-step'
+
+const importStepMock = vi.hoisted(() => ({
+  capture: false,
+  textareaProps: undefined as
+    TextareaHTMLAttributes<HTMLTextAreaElement> | undefined,
+  buttons: [] as Array<ButtonHTMLAttributes<HTMLButtonElement>>,
+  refValue: '',
+})) as {
+  capture: boolean
+  textareaProps: TextareaHTMLAttributes<HTMLTextAreaElement> | undefined
+  buttons: Array<ButtonHTMLAttributes<HTMLButtonElement>>
+  refValue: string
+}
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useRef: (initial: unknown) => {
+      if (!importStepMock.capture) return actual.useRef(initial)
+      return { current: { value: importStepMock.refValue } }
+    },
+  }
+})
+
+function captureImportStep<Rest extends unknown[], Result>(
+  jsx: (type: ElementType, props: unknown, ...rest: Rest) => Result
+) {
+  return (type: ElementType, props: unknown, ...rest: Rest) => {
+    if (importStepMock.capture) {
+      if (type === 'textarea') {
+        importStepMock.textareaProps =
+          props as TextareaHTMLAttributes<HTMLTextAreaElement>
+      } else if (type === 'button') {
+        importStepMock.buttons.push(
+          props as ButtonHTMLAttributes<HTMLButtonElement>
+        )
+      }
+    }
+    return jsx(type, props, ...rest)
+  }
+}
+
+vi.mock('react/jsx-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-runtime')>()
+  return {
+    ...actual,
+    jsx: captureImportStep(actual.jsx),
+    jsxs: captureImportStep(actual.jsxs),
+  }
+})
+
+vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-dev-runtime')>()
+  return {
+    ...actual,
+    jsxDEV: captureImportStep(actual.jsxDEV),
+  }
+})
+
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/api')>()),
+  api: vi.fn(),
+}))
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: ReactNode }) => <a>{children}</a>,
@@ -153,7 +224,9 @@ test('the create form only offers rows with a free Gemini seat', () => {
     client([row('px-full')], [env('gemini-a', 'px-full')])
   )
   expect(allTaken).not.toContain('value="px-full"')
-  expect(allTaken).toContain('每条代理的 Gemini 环境名额都已占用（每条 1 个）。')
+  expect(allTaken).toContain(
+    '每条代理的 Gemini 环境名额都已占用（每条 1 个）。'
+  )
 
   // An older server without the cap keeps every row and shows no seat note.
   const oldServer = renderCreateForm(
@@ -233,4 +306,61 @@ test('the change-proxy picker says so when every other row is taken', () => {
     </QueryClientProvider>
   )
   expect(unknown).toContain('data-item="px-full"')
+})
+
+test('ImportProxyStep saves only on explicit primary button click, not on textarea blur', async () => {
+  const qc = new QueryClient()
+  qc.setQueryData(['panel', 'proxies'], { proxies: [] })
+  vi.mocked(api).mockReset()
+  vi.mocked(api).mockResolvedValue({
+    bound: { id: 'px-1', bound_vm_id: 'vm-1' },
+  })
+  importStepMock.capture = true
+  importStepMock.textareaProps = undefined
+  importStepMock.buttons = []
+  importStepMock.refValue = '1.2.3.4:1080:user:pass'
+
+  try {
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <ImportProxyStep vmId='vm-1' />
+      </QueryClientProvider>
+    )
+    const capturedTextarea = (
+      importStepMock as {
+        textareaProps?: TextareaHTMLAttributes<HTMLTextAreaElement>
+      }
+    ).textareaProps
+    expect(capturedTextarea).toBeDefined()
+    expect(capturedTextarea?.onBlur).toBeUndefined()
+    expect(html).toContain('保存代理配置')
+    expect(html).not.toContain('>导入并绑定<')
+
+    const saveBtn = importStepMock.buttons.find((b) =>
+      String(b.className || '').includes('bg-primary')
+    )
+    expect(saveBtn).toBeDefined()
+    expect(saveBtn?.type).toBe('button')
+    expect(renderToStaticMarkup(<>{saveBtn?.children}</>)).toContain(
+      '保存代理配置'
+    )
+    expect(api).not.toHaveBeenCalled()
+
+    saveBtn?.onClick?.({} as never)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(api).toHaveBeenCalledWith(
+      '/api/panel/proxies/import',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          text: '1.2.3.4:1080:user:pass',
+          bind_vm_id: 'vm-1',
+        }),
+      })
+    )
+  } finally {
+    importStepMock.capture = false
+    importStepMock.refValue = ''
+  }
 })

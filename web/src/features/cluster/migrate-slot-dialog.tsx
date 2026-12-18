@@ -205,9 +205,10 @@ function MigrationForm({ vm, nodes }: { vm: Vm; nodes: ClusterApiNode[] }) {
           unchanged ||
           vm.status !== 'running'
         }
+        loading={pending}
         onClick={() => start.mutate()}
       >
-        {pending ? '正在处理…' : '预检并执行'}
+        预检并执行
       </Button>
     </div>
   )

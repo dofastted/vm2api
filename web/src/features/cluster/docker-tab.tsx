@@ -8,10 +8,24 @@ import type {
   DockerLogs,
 } from '@/types/panel-cluster'
 import type { Vm } from '@/types/panel-vm'
+import {
+  MoreHorizontal,
+  Play,
+  RotateCw,
+  ScrollText,
+  Trash2,
+} from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -22,15 +36,22 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
-import {
-  CLUSTER_NODES_KEY,
-  dockerContainersQueryOptions,
-  dockerInfoQueryOptions,
-  jsonBody,
-} from '@/features/cluster/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+import type * as clusterQueries from './queries'
+
+export type DockerTabQueries = {
+  clusterNodesKey: typeof clusterQueries.CLUSTER_NODES_KEY
+  dockerInfoQueryOptions: typeof clusterQueries.dockerInfoQueryOptions
+  dockerContainersQueryOptions: typeof clusterQueries.dockerContainersQueryOptions
+  jsonBody: typeof clusterQueries.jsonBody
+}
 
 const STATE_TONE: Record<string, { key: string; cls: string; text: string }> = {
   running: { key: 'ok', cls: 'ok', text: '运行中' },
@@ -44,6 +65,61 @@ const STATE_TONE: Record<string, { key: string; cls: string; text: string }> = {
 /** 与节点槽位容器名一致：`vm-14` → `kin-14`。 */
 function slotContainerName(vmId: string) {
   return `kin-${vmId.replace(/^vm-/, '')}`
+}
+
+type ContainerAction = 'start' | 'stop' | 'restart' | 'remove'
+
+function PowerIcon() {
+  return (
+    <svg
+      xmlns='http://www.w3.org/2000/svg'
+      viewBox='0 0 24 24'
+      fill='none'
+      stroke='currentColor'
+      strokeWidth='2'
+      strokeLinecap='round'
+      strokeLinejoin='round'
+      aria-hidden='true'
+      className='size-3.5'
+    >
+      <path d='M12 2v10' />
+      <path d='M18.4 6.6a9 9 0 1 1-12.77.04' />
+    </svg>
+  )
+}
+
+type ConfirmContainerTarget = {
+  id: string
+  name: string
+  act: Exclude<ContainerAction, 'start'>
+}
+
+const ACTION_CONFIRM: Record<
+  Exclude<ContainerAction, 'start'>,
+  { verb: string; desc: (t: ConfirmContainerTarget) => string }
+> = {
+  stop: {
+    verb: '停止',
+    desc: (t) =>
+      `将停止容器 ${t.name}（${t.id.slice(0, 12)}），内部服务将中断，确认停止？`,
+  },
+  restart: {
+    verb: '重启',
+    desc: (t) =>
+      `将重启容器 ${t.name}（${t.id.slice(0, 12)}），运行中的连接会被中断，确认重启？`,
+  },
+  remove: {
+    verb: '删除',
+    desc: (t) =>
+      `强制删除容器 ${t.name}（${t.id.slice(0, 12)}）及其匿名卷，远端立即生效且不可恢复。`,
+  },
+}
+
+const ACTION_SUCCESS_VERB: Record<ContainerAction, string> = {
+  start: '启动',
+  stop: '停止',
+  restart: '重启',
+  remove: '删除',
 }
 
 /** 槽位已登记但节点上还没有容器时，Docker 表仍要能看到它。 */
@@ -65,36 +141,77 @@ function absentSlotRow(vm: Vm): DockerContainer & { absent: true } {
     absent: true,
   }
 }
-export function DockerTab({ node }: { node: ClusterApiNode }) {
+export function DockerTab({
+  node,
+  queries,
+}: {
+  node: ClusterApiNode
+  queries: DockerTabQueries
+}) {
   const qc = useQueryClient()
   const ready = node.link.state === 'ready'
   const dockerOk = ready && node.health?.docker.ok === true
-  const info = useQuery(dockerInfoQueryOptions(node.id, dockerOk))
-  const containers = useQuery(dockerContainersQueryOptions(node.id, dockerOk))
+  const info = useQuery(queries.dockerInfoQueryOptions(node.id, dockerOk))
+  const containers = useQuery(
+    queries.dockerContainersQueryOptions(node.id, dockerOk)
+  )
   const slots = useQuery(vmsListQueryOptions())
   const [logsFor, setLogsFor] = useState<string | null>(null)
-  const [removeTarget, setRemoveTarget] = useState<string | null>(null)
+  const [confirmTarget, setConfirmTarget] =
+    useState<ConfirmContainerTarget | null>(null)
+  const [pendingOps, setPendingOps] = useState<Record<string, boolean>>({})
   const base = `/api/panel/cluster/nodes/${node.id}/docker`
   const refresh = () =>
     qc.invalidateQueries({ queryKey: ['panel', 'cluster', node.id, 'docker'] })
 
-  const action = useMutation({
-    mutationFn: ({ id, act }: { id: string; act: string }) =>
-      act === 'remove'
+  const opKey = (id: string, act: ContainerAction) => `${act}:${id}`
+  const isRowBusy = (id: string) =>
+    Object.entries(pendingOps).some(([k, v]) => v && k.endsWith(`:${id}`))
+
+  const runAction = async ({
+    id,
+    name,
+    act,
+  }: {
+    id: string
+    name: string
+    act: ContainerAction
+  }) => {
+    const key = opKey(id, act)
+    if (pendingOps[key]) return
+    setPendingOps((prev) => ({ ...prev, [key]: true }))
+    try {
+      await (act === 'remove'
         ? api(`${base}/containers/${encodeURIComponent(id)}`, {
             method: 'DELETE',
           })
         : api(`${base}/containers/${encodeURIComponent(id)}/${act}`, {
             method: 'POST',
-          }),
-    onSuccess: refresh,
-    onError: (err) => toast.error(err.message),
-  })
+          }))
+      toast.success(`已${ACTION_SUCCESS_VERB[act]}容器「${name}」`)
+      if (act === 'remove' && logsFor === id) {
+        setLogsFor(null)
+      }
+      setConfirmTarget((prev) =>
+        prev && prev.id === id && prev.act === act ? null : prev
+      )
+      await refresh()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setPendingOps((prev) => {
+        const next = { ...prev }
+        delete next[key]
+        return next
+      })
+    }
+  }
 
   const install = useMutation({
     mutationFn: () =>
       api<DockerInstallJob>(`${base}/install`, { method: 'POST' }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: CLUSTER_NODES_KEY }),
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: queries.clusterNodesKey }),
     onError: (err) => toast.error(err.message),
   })
 
@@ -180,17 +297,37 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
         </span>
       </div>
 
-      <CreateContainerForm base={base} onCreated={refresh} />
+      <CreateContainerForm
+        base={base}
+        jsonBody={queries.jsonBody}
+        onCreated={refresh}
+      />
 
-      <div className='overflow-x-auto rounded-md border'>
+      <div
+        tabIndex={0}
+        role='region'
+        aria-label='Docker 容器列表'
+        className='overflow-x-auto rounded-md border focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+      >
         <table className='w-full min-w-[640px] text-sm'>
+          <caption className='sr-only'>Docker 容器列表</caption>
           <thead className='bg-muted/30 text-[11px] text-muted-foreground'>
             <tr>
-              <th className='px-3 py-1.5 text-left font-medium'>容器</th>
-              <th className='px-3 py-1.5 text-left font-medium'>镜像</th>
-              <th className='px-3 py-1.5 text-left font-medium'>状态</th>
-              <th className='px-3 py-1.5 text-left font-medium'>端口</th>
-              <th className='px-3 py-1.5 text-right font-medium'>操作</th>
+              <th scope='col' className='px-3 py-1.5 text-left font-medium'>
+                容器
+              </th>
+              <th scope='col' className='px-3 py-1.5 text-left font-medium'>
+                镜像
+              </th>
+              <th scope='col' className='px-3 py-1.5 text-left font-medium'>
+                状态
+              </th>
+              <th scope='col' className='px-3 py-1.5 text-left font-medium'>
+                端口
+              </th>
+              <th scope='col' className='px-3 py-1.5 text-right font-medium'>
+                操作
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -213,7 +350,7 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
                 // A crash-looping container reports `restarting`; it still needs 停止, not 启动.
                 const running =
                   c.state === 'running' || c.state === 'restarting'
-                const busy = action.isPending && action.variables?.id === c.id
+                const busy = isRowBusy(c.id)
                 return (
                   <tr key={c.id} className='border-t border-border/40'>
                     <td className='px-3 py-1.5'>
@@ -256,47 +393,148 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
                         <span className='text-[11px] text-muted-foreground'>
                           无容器
                         </span>
-                      ) : (
-                        <>
-                          {(running
-                            ? (['stop', 'restart'] as const)
-                            : (['start'] as const)
-                          ).map((act) => (
-                            <Button
-                              key={act}
-                              size='sm'
-                              variant='ghost'
-                              className='h-7 px-2 text-xs'
-                              disabled={busy}
-                              onClick={() => action.mutate({ id: c.id, act })}
-                            >
-                              {act === 'stop'
-                                ? '停止'
-                                : act === 'restart'
-                                  ? '重启'
-                                  : '启动'}
-                            </Button>
-                          ))}
+                      ) : running ? (
+                        <div className='inline-flex items-center gap-1'>
+                          <Button
+                            size='sm'
+                            variant='destructive-outline'
+                            className='h-7 px-2 text-xs'
+                            aria-label={`停止容器 ${c.name}`}
+                            disabled={busy}
+                            loading={!!pendingOps[opKey(c.id, 'stop')]}
+                            onClick={() =>
+                              setConfirmTarget({
+                                id: c.id,
+                                name: c.name,
+                                act: 'stop',
+                              })
+                            }
+                          >
+                            <PowerIcon />
+                            停止容器
+                          </Button>
                           <Button
                             size='sm'
                             variant='ghost'
                             className='h-7 px-2 text-xs'
+                            aria-label={`查看容器 ${c.name} 日志`}
                             onClick={() =>
                               setLogsFor(logsFor === c.id ? null : c.id)
                             }
                           >
+                            <ScrollText
+                              className='size-3.5'
+                              aria-hidden='true'
+                            />
                             日志
+                          </Button>
+                          <DropdownMenu>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <DropdownMenuTrigger asChild>
+                                  <Button
+                                    size='icon'
+                                    variant='ghost'
+                                    className='size-7'
+                                    aria-label={`更多操作 ${c.name}`}
+                                    disabled={busy}
+                                  >
+                                    <MoreHorizontal
+                                      className='size-3.5'
+                                      aria-hidden='true'
+                                    />
+                                  </Button>
+                                </DropdownMenuTrigger>
+                              </TooltipTrigger>
+                              <TooltipContent>更多操作</TooltipContent>
+                            </Tooltip>
+                            <DropdownMenuContent align='end'>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                variant='destructive'
+                                disabled={busy}
+                                onSelect={() =>
+                                  setConfirmTarget({
+                                    id: c.id,
+                                    name: c.name,
+                                    act: 'restart',
+                                  })
+                                }
+                              >
+                                <RotateCw aria-hidden='true' />
+                                重启容器
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                variant='destructive'
+                                disabled={busy}
+                                onSelect={() =>
+                                  setConfirmTarget({
+                                    id: c.id,
+                                    name: c.name,
+                                    act: 'remove',
+                                  })
+                                }
+                              >
+                                <Trash2 aria-hidden='true' />
+                                删除容器
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
+                      ) : (
+                        <div className='inline-flex items-center gap-1'>
+                          <Button
+                            size='sm'
+                            variant='ghost'
+                            className='h-7 px-2 text-xs'
+                            aria-label={`启动容器 ${c.name}`}
+                            disabled={busy}
+                            loading={!!pendingOps[opKey(c.id, 'start')]}
+                            onClick={() =>
+                              void runAction({
+                                id: c.id,
+                                name: c.name,
+                                act: 'start',
+                              })
+                            }
+                          >
+                            <Play className='size-3.5' aria-hidden='true' />
+                            启动容器
                           </Button>
                           <Button
                             size='sm'
                             variant='ghost'
-                            className='h-7 px-2 text-xs text-red-3'
-                            disabled={busy}
-                            onClick={() => setRemoveTarget(c.id)}
+                            className='h-7 px-2 text-xs'
+                            aria-label={`查看容器 ${c.name} 日志`}
+                            onClick={() =>
+                              setLogsFor(logsFor === c.id ? null : c.id)
+                            }
                           >
-                            删除
+                            <ScrollText
+                              className='size-3.5'
+                              aria-hidden='true'
+                            />
+                            日志
                           </Button>
-                        </>
+                          <Button
+                            size='sm'
+                            variant='destructive-outline'
+                            className='h-7 px-2 text-xs'
+                            aria-label={`删除容器 ${c.name}`}
+                            disabled={busy}
+                            loading={!!pendingOps[opKey(c.id, 'remove')]}
+                            onClick={() =>
+                              setConfirmTarget({
+                                id: c.id,
+                                name: c.name,
+                                act: 'remove',
+                              })
+                            }
+                          >
+                            <Trash2 className='size-3.5' aria-hidden='true' />
+                            删除容器
+                          </Button>
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -310,20 +548,34 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
       {logsFor ? <ContainerLogs base={base} id={logsFor} /> : null}
 
       <ConfirmDialog
-        open={!!removeTarget}
+        open={!!confirmTarget}
         onOpenChange={(open) => {
-          if (!open) setRemoveTarget(null)
+          if (!open) setConfirmTarget(null)
         }}
-        title='删除容器'
-        desc='强制删除容器及其匿名卷，远端立即生效。'
-        confirmText='删除'
+        title={
+          confirmTarget
+            ? `${ACTION_CONFIRM[confirmTarget.act].verb}容器 · ${confirmTarget.name}`
+            : ''
+        }
+        desc={
+          confirmTarget
+            ? ACTION_CONFIRM[confirmTarget.act].desc(confirmTarget)
+            : ''
+        }
+        confirmText={
+          confirmTarget
+            ? `${ACTION_CONFIRM[confirmTarget.act].verb}容器`
+            : '确认'
+        }
         cancelBtnText='取消'
         destructive
+        isLoading={
+          !!confirmTarget &&
+          !!pendingOps[opKey(confirmTarget.id, confirmTarget.act)]
+        }
         handleConfirm={() => {
-          if (!removeTarget) return
-          action.mutate({ id: removeTarget, act: 'remove' })
-          if (logsFor === removeTarget) setLogsFor(null)
-          setRemoveTarget(null)
+          if (!confirmTarget) return
+          void runAction(confirmTarget)
         }}
       />
     </div>
@@ -332,9 +584,11 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
 
 function CreateContainerForm({
   base,
+  jsonBody,
   onCreated,
 }: {
   base: string
+  jsonBody: DockerTabQueries['jsonBody']
   onCreated: () => void
 }) {
   const [image, setImage] = useState('')
@@ -374,10 +628,19 @@ function CreateContainerForm({
   })
 
   return (
-    <div className='grid grid-cols-12 gap-2 rounded-md border p-3'>
+    <form
+      onSubmit={(e) => {
+        e.preventDefault()
+        if (image.trim() && !create.isPending) create.mutate()
+      }}
+      className='grid grid-cols-12 gap-2 rounded-md border p-3'
+    >
       <div className='col-span-12 space-y-1 sm:col-span-4'>
-        <Label className='text-xs'>镜像</Label>
+        <Label htmlFor='docker-create-image' className='text-xs'>
+          镜像
+        </Label>
         <Input
+          id='docker-create-image'
           placeholder='nginx:alpine'
           spellCheck={false}
           value={image}
@@ -385,8 +648,11 @@ function CreateContainerForm({
         />
       </div>
       <div className='col-span-6 space-y-1 sm:col-span-3'>
-        <Label className='text-xs'>名称</Label>
+        <Label htmlFor='docker-create-name' className='text-xs'>
+          名称
+        </Label>
         <Input
+          id='docker-create-name'
           placeholder='可选'
           spellCheck={false}
           value={name}
@@ -394,8 +660,11 @@ function CreateContainerForm({
         />
       </div>
       <div className='col-span-6 space-y-1 sm:col-span-3'>
-        <Label className='text-xs'>端口</Label>
+        <Label htmlFor='docker-create-ports' className='text-xs'>
+          端口
+        </Label>
         <Input
+          id='docker-create-ports'
           placeholder='8080:80, 8443:443'
           spellCheck={false}
           value={ports}
@@ -403,12 +672,14 @@ function CreateContainerForm({
         />
       </div>
       <div className='col-span-12 space-y-1 sm:col-span-2'>
-        <Label className='text-xs'>重启</Label>
+        <Label htmlFor='docker-create-restart' className='text-xs'>
+          重启
+        </Label>
         <Select
           value={restart}
           onValueChange={(v) => setRestart(v as typeof restart)}
         >
-          <SelectTrigger className='w-full'>
+          <SelectTrigger id='docker-create-restart' className='w-full'>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -420,8 +691,11 @@ function CreateContainerForm({
         </Select>
       </div>
       <div className='col-span-12 space-y-1 sm:col-span-10'>
-        <Label className='text-xs'>环境变量</Label>
+        <Label htmlFor='docker-create-env' className='text-xs'>
+          环境变量
+        </Label>
         <Textarea
+          id='docker-create-env'
           placeholder={'KEY=value，每行一个'}
           spellCheck={false}
           className='h-16 font-mono text-[11px]'
@@ -431,14 +705,15 @@ function CreateContainerForm({
       </div>
       <div className='col-span-12 flex items-end sm:col-span-2'>
         <Button
+          type='submit'
           className='w-full'
           disabled={!image.trim() || create.isPending}
-          onClick={() => create.mutate()}
+          loading={create.isPending}
         >
-          {create.isPending ? '创建中…' : '创建并启动'}
+          创建并启动
         </Button>
       </div>
-    </div>
+    </form>
   )
 }
 
