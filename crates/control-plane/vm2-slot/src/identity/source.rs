@@ -408,6 +408,7 @@ impl PackageIdentity for IdentityPackage {
         timezone: &JsValue,
         locale: &JsValue,
         runtime: &str,
+        computer_os: Option<&str>,
     ) -> Result<JsObject, PkgError> {
         let mut probe = JsObject::new();
         probe.set("id", id);
@@ -415,6 +416,10 @@ impl PackageIdentity for IdentityPackage {
         probe.set("timezone", timezone.clone());
         probe.set("locale", locale.clone());
         probe.set("runtime", JsObject::new().with("type", runtime));
+        if let Some(os) = computer_os {
+            probe.set("computer_os", os);
+            probe.set("target_computer_os", os);
+        }
         let live = self.identity.live_records();
         let taken = taken_fingerprint_keys(live.iter(), None);
         self.identity

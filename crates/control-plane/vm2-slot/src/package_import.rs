@@ -2440,7 +2440,8 @@ fn newer_on_disk_error(why: &str) -> PkgError {
 
 /// Identity steps of a commit (S2 identity package).
 pub trait PackageIdentity: Send + Sync {
-    /// `assignComputerFingerprint(...)` for a new slot without imported identity.
+    /// `assignComputerFingerprint(...)` for a new slot without imported identity;
+    /// `computer_os` = the concrete system the package names (`None` = older package).
     fn computer_pack(
         &self,
         id: &str,
@@ -2448,6 +2449,7 @@ pub trait PackageIdentity: Send + Sync {
         timezone: &JsValue,
         locale: &JsValue,
         runtime: &str,
+        computer_os: Option<&str>,
     ) -> Result<JsObject, PkgError>;
     /// `resolveMachineSpec({ config: normalizeVmConfig(), runtime })`.
     fn machine_spec(&self, runtime: &str) -> JsObject;
@@ -2682,6 +2684,27 @@ impl PackageCommit<'_> {
             .tenant_owner
             .clone()
             .or_else(|| opts.owner_override.clone());
+        // The computer system a new slot is built as, before its computer and profile exist
+        // (as a create does): the package's `target_computer_os`, else its `computer_os`, `auto`
+        // resolved by the slot's 3-OS draw; the record then carries both, like a create. Older
+        // packages name none and keep a Linux computer.
+        let pkg_computer_os: Option<&'static str> = if create && !pkg_is_codex {
+            let named = |k: &str| {
+                crate::machine_spec::normalize_computer_os(spec.vm.get(k).and_then(JsValue::as_str))
+            };
+            let target = match (named("target_computer_os"), named("computer_os")) {
+                (Some(t), _) => Some(t),
+                (None, Some("auto")) => Some(crate::lifecycle::create::auto_computer_os(&id)),
+                (None, c) => c,
+            };
+            if let Some(t) = target {
+                spec.vm.set("target_computer_os", t);
+            }
+            target
+        } else {
+            None
+        };
+        let fresh_identity = create && !imported_identity && !host_codex_create;
         let mut status = "stopped".to_string();
         let mut fingerprint_preserved = false;
         let mut prev_raw: Option<String> = None;
@@ -2701,6 +2724,7 @@ impl PackageCommit<'_> {
                     spec.vm.get("timezone").unwrap_or(&JsValue::Null),
                     spec.vm.get("locale").unwrap_or(&JsValue::Null),
                     &create_runtime,
+                    pkg_computer_os,
                 )?)
             };
             created_files = generated.is_some();
@@ -2995,6 +3019,16 @@ impl PackageCommit<'_> {
         }
         apply_traits(&mut vm, &spec, &now_iso);
         apply_account_meta(&mut vm, &spec);
+        // A new computer built as a chosen system gets its profile now, like a create: the
+        // first boot already sees that system (older packages name none: unchanged).
+        if fresh_identity
+            && !vm.contains_key("machine_profile")
+            && !crate::identity::profile::record_computer_os_family(&vm).is_empty()
+        {
+            let hints = account_hints(&spec, &vm);
+            self.identity
+                .ensure_profile(&mut vm, hints.0.as_deref(), hints.1.as_deref());
+        }
         if create && opts.telemetry_default_enabled {
             vm.set(
                 "seed_policy",
@@ -3694,6 +3728,7 @@ mod codex_credential_writer_tests {
             _: &JsValue,
             _: &JsValue,
             _: &str,
+            _: Option<&str>,
         ) -> Result<JsObject, PkgError> {
             unreachable!()
         }
@@ -3979,5 +4014,251 @@ mod computer_system_import_tests {
             let err = parse_vm_package(&JsValue::Object(bad), false, true, 0).unwrap_err();
             assert_eq!(err.code, "invalid_package", "{k}={v}");
         }
+    }
+
+    /// Round-2 P2-2: a package without identity files that names `computer_os` builds a new
+    /// slot as that system, through the full commit: the computer is created with `--os
+    /// macos` (persona stamped on the record) and the profile is `darwin` from the start. An
+    /// older package (no `computer_os`) still gets a Linux computer and no profile.
+    #[test]
+    fn identityless_package_builds_the_named_computer_system() {
+        use crate::identity::computer::ComputerTool;
+        use crate::identity::source::{FixedPepper, IdentityPackage, SlotIdentity};
+        use std::collections::BTreeSet;
+        use std::sync::{Arc, Mutex};
+
+        /// A `kin-computer` stand-in: records each argv, writes a container computer (and a
+        /// persona for `--os macos`).
+        #[derive(Default)]
+        struct Tool(Mutex<Vec<Vec<String>>>);
+        impl ComputerTool for Tool {
+            fn bin(&self) -> String {
+                "/opt/kin/bin/kin-computer".into()
+            }
+            fn exists(&self) -> bool {
+                true
+            }
+            fn create_flags(&self) -> Option<BTreeSet<String>> {
+                None
+            }
+            fn run(&self, argv: &[String], _: u64) -> Result<(), String> {
+                self.0.lock().unwrap().push(argv.to_vec());
+                let arg = |f: &str| {
+                    let i = argv.iter().position(|a| a == f)?;
+                    argv.get(i + 1).map(String::as_str)
+                };
+                let out = Path::new(arg("--out").unwrap());
+                let put = |rel: &str, body: &str| {
+                    let p = out.join(rel);
+                    fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    fs::write(p, body).unwrap();
+                };
+                put("system/etc/hostname", "pc-a1\n");
+                put(
+                    "system/etc/machine-id",
+                    "0123456789abcdef0123456789abcdef\n",
+                );
+                put("system/hardware/mac", "aa:bb:cc:dd:ee:01\n");
+                fs::create_dir_all(out.join("system/dmi/id")).unwrap();
+                if arg("--os") == Some("macos") {
+                    put(
+                        "macos_persona.json",
+                        r#"{"macos_product_version":"14.5","darwin_kernel_release":"23.5.0","model_identifier":"MacBookPro16,1"}"#,
+                    );
+                }
+                Ok(())
+            }
+        }
+        struct Exit;
+        impl PackageExit for Exit {
+            fn exists(&self, _: &str) -> bool {
+                unreachable!()
+            }
+            fn find_socks_owner(&self, _: &JsObject) -> Option<Option<String>> {
+                unreachable!()
+            }
+            fn attach_socks(
+                &self,
+                _: &str,
+                _: &JsObject,
+                _: Option<&str>,
+            ) -> Result<(String, bool), (String, String)> {
+                unreachable!()
+            }
+            fn attach_local(&self, _: &str) -> Result<String, (String, String)> {
+                unreachable!()
+            }
+            fn attach_override(&self, _: &str, _: &str) -> Result<String, (String, String)> {
+                unreachable!()
+            }
+            fn attach_allocate(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<String, (String, String)> {
+                unreachable!()
+            }
+            fn detach(&self, _: &str) {}
+            fn rollback_create(&self, _: &str, _: Option<&str>) {}
+        }
+        /// The host half of the identity package (no kernel, home or registry here).
+        struct Rest;
+        impl PackageIdentity for Rest {
+            fn computer_pack(
+                &self,
+                _: &str,
+                _: &str,
+                _: &JsValue,
+                _: &JsValue,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<JsObject, PkgError> {
+                unreachable!("the identity half builds the computer")
+            }
+            fn machine_spec(&self, _: &str) -> JsObject {
+                unreachable!()
+            }
+            fn restore_machine_profile(
+                &self,
+                _: &JsObject,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: Option<&str>,
+                _: &str,
+            ) -> Option<JsObject> {
+                unreachable!()
+            }
+            fn project_profile(&self, _: &JsObject, _: &JsObject) -> JsObject {
+                unreachable!()
+            }
+            fn ensure_profile(&self, _: &mut JsObject, _: Option<&str>, _: Option<&str>) {
+                unreachable!()
+            }
+            fn kernel_supports_profile(&self, _: &JsObject) -> bool {
+                false
+            }
+            fn sync_claude_profile(&self, _: &JsObject, _: bool) {}
+            fn seed_fresh_home(&self, _: &JsObject) {}
+            fn ensure_slot(&self, _: &str, _: Option<&str>) -> Option<(String, f64)> {
+                None
+            }
+            fn lifecycle(&self, _: JsObject) {}
+        }
+
+        let import = |os: Option<&str>| {
+            let root = scratch("named-os");
+            fs::create_dir_all(root.join("vms")).unwrap();
+            let root_str = root.to_string_lossy().to_string();
+            let tool = Arc::new(Tool::default());
+            let identity = IdentityPackage {
+                identity: Arc::new(SlotIdentity::new(
+                    root_str.clone(),
+                    tool.clone(),
+                    Arc::new(crate::machine_spec::SystemRandom),
+                    crate::env::SlotEnv::empty(),
+                    Arc::new(FixedPepper("pepper".into())),
+                    Arc::new(crate::util::FixedClock(1_700_000_000_000)),
+                )),
+                rest: Arc::new(Rest),
+            };
+            let store = crate::vm_file::VmStore::new(
+                root_str.clone(),
+                Arc::new(crate::util::FixedClock(1_700_000_000_000)),
+            );
+            // An exported package with no identity files (no `environment`).
+            let mut src = JsObject::new()
+                .with("id", "vm-a-07")
+                .with("platform", "anthropic")
+                .with("kernel", DEFAULT_KERNEL)
+                .with("runtime", JsObject::new().with("type", "docker"));
+            if let Some(os) = os {
+                src.set("computer_os", os);
+            }
+            let pkg = crate::package::build_vm_package(&src, None, None, None, None, 0);
+            let spec = parse_vm_package(&JsValue::Object(pkg), false, true, 0).unwrap();
+            assert!(spec.environment.is_none());
+            let commit = PackageCommit {
+                project_root: &root_str,
+                store: &store,
+                exit: &Exit,
+                identity: &identity,
+                credentials: &UnlockedPackageCredentials,
+                now_ms: 1_700_000_000_000,
+            };
+            let out = commit
+                .commit(&spec, None, &CommitOpts::default(), &|_| true)
+                .unwrap();
+            let id = out
+                .vm
+                .get("id")
+                .and_then(JsValue::as_str)
+                .unwrap()
+                .to_owned();
+            let saved = store.read(&id).unwrap().unwrap();
+            let runs = tool.0.lock().unwrap().clone();
+            let _ = fs::remove_dir_all(&root);
+            (saved, runs)
+        };
+        let os_arg = |runs: &[Vec<String>]| {
+            assert_eq!(runs.len(), 1, "one computer created: {runs:?}");
+            let i = runs[0].iter().position(|a| a == "--os")?;
+            runs[0].get(i + 1).cloned()
+        };
+
+        let (mac, runs) = import(Some("macos"));
+        assert_eq!(os_arg(&runs).as_deref(), Some("macos"));
+        assert_eq!(
+            mac.get("target_computer_os").and_then(JsValue::as_str),
+            Some("macos")
+        );
+        let persona = mac
+            .get("fingerprint")
+            .and_then(|f| f.get("macos_persona"))
+            .and_then(JsValue::as_object)
+            .expect("fingerprint.macos_persona");
+        assert_eq!(
+            persona.get("macos_product_version"),
+            Some(&JsValue::from("14.5"))
+        );
+        let mp = mac
+            .get("machine_profile")
+            .and_then(JsValue::as_object)
+            .expect("machine_profile");
+        assert_eq!(mp.get("os_family"), Some(&JsValue::from("darwin")));
+        assert_eq!(mp.get("kernel_release"), Some(&JsValue::from("23.5.0")));
+        assert_eq!(
+            mac.get("machine_profile_opt_in"),
+            Some(&JsValue::Bool(true))
+        );
+
+        // `auto` resolves to the system its profile draw picks, computer and profile agreeing.
+        let (auto, runs) = import(Some("auto"));
+        let target = auto
+            .get("target_computer_os")
+            .and_then(JsValue::as_str)
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            os_arg(&runs).unwrap_or_else(|| "linux".into()),
+            target,
+            "computer built as the drawn system"
+        );
+        assert_eq!(
+            auto.get("machine_profile")
+                .and_then(|m| m.get("os_family"))
+                .and_then(JsValue::as_str),
+            Some(crate::machine_spec::computer_os_family(&target))
+        );
+
+        // An older package: Linux computer, no system, no profile, as before.
+        let (old, runs) = import(None);
+        assert_eq!(os_arg(&runs), None);
+        assert!(!old.contains_key("computer_os") && !old.contains_key("target_computer_os"));
+        assert!(
+            old.get("fingerprint")
+                .and_then(|f| f.get("macos_persona"))
+                .is_none()
+        );
+        assert!(!old.contains_key("machine_profile"));
     }
 }
