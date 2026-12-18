@@ -984,10 +984,10 @@ impl SlotLifecycle {
     }
 
     /// Undo a reset that failed after the teardown (rebuild, exit boot or start): whatever was
-    /// rebuilt goes, the old tree comes back from the bin entry (which is then removed) and the
-    /// old record is written back. Returns the error to answer with: `err` itself, or
-    /// `reset_rollback_failed` when the old tree or record could not be put back (the bin entry
-    /// is then kept, nothing is swallowed).
+    /// rebuilt goes, the old tree comes back from the bin entry, the old record is written back,
+    /// and only then is the entry removed. Returns the error to answer with: `err` itself, or
+    /// `reset_rollback_failed` when the old tree or record could not be put back — the bin entry
+    /// is then kept with its `record.json` and `computer-spec/` backups (Codex round 3 P1-5).
     async fn roll_back_reset(
         &self,
         prev: &JsObject,
@@ -1010,12 +1010,18 @@ impl SlotLifecycle {
         }
         if self.read(&id).as_ref() != Some(prev) {
             if let Err(w) = self.write(&id, prev).await {
+                let kept = entry.map_or(String::new(), |e| {
+                    format!("，回收站条目 {} 已保留", e.entry)
+                });
                 return StepError::new(
                     500,
                     "reset_rollback_failed",
-                    &format!("{}；旧槽位记录写回失败：{}", err.message, w.message),
+                    &format!("{}；旧槽位记录写回失败：{}{kept}", err.message, w.message),
                 );
             }
+        }
+        if let Some(entry) = entry {
+            let _ = fs::remove_dir_all(Path::new(&self.deps.trash.trash_dir()).join(&entry.entry));
         }
         err
     }
@@ -1051,8 +1057,6 @@ impl SlotLifecycle {
                 strip_credential_email(&slot_dir.join("cli-home"));
             }
         }
-        let chat = jspath::join(&[&self.deps.project_root, "vms", &format!("{id}-chat.json")]);
-        let _ = fs::remove_file(chat);
         let prev_val = JsValue::Object(prev.clone());
         let host_runtime = is_host_runtime(&prev_val);
         let host_codex = is_host_codex_slot(&prev_val);
@@ -1194,8 +1198,9 @@ impl SlotLifecycle {
         Ok(vm)
     }
 
-    /// Undo a reset's move into the bin: anything the rebuild left in `vms/<id>/` goes, the old
-    /// tree comes back from the entry, and the entry is removed.
+    /// Undo a reset's move into the bin: anything the rebuild left in `vms/<id>/` goes and the
+    /// old tree comes back from the entry. The entry itself (old `record.json`, `computer-spec/`)
+    /// stays until the old record is written back ([`Self::roll_back_reset`]).
     /// `true`: the old tree is back.
     fn put_back_reset_tree(&self, slot_dir: &Path, entry: &crate::trash::TrashEntry) -> bool {
         let from = Path::new(&self.deps.trash.trash_dir())
@@ -1205,11 +1210,7 @@ impl SlotLifecycle {
             return false;
         }
         let _ = fs::remove_dir_all(slot_dir);
-        if fs::rename(&from, slot_dir).is_ok() {
-            let _ = fs::remove_dir_all(Path::new(&self.deps.trash.trash_dir()).join(&entry.entry));
-            return true;
-        }
-        false
+        fs::rename(&from, slot_dir).is_ok()
     }
 
     /// `POST /vms/:id/reset { mode }` (exclusive job).
@@ -1415,6 +1416,10 @@ impl SlotLifecycle {
         if !keep {
             self.mark_unschedulable(id, "no_credential", None).await;
         }
+        // The reset is done (nothing rolls back past here): only now does the old chat go, so a
+        // failed reset leaves it with the old tree (Codex round 3 P1-5).
+        let chat = jspath::join(&[&self.deps.project_root, "vms", &format!("{id}-chat.json")]);
+        let _ = fs::remove_file(chat);
         extra.set("recreated", true);
         Ok(Done {
             vm: self.read(id),
