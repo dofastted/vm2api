@@ -72,6 +72,8 @@ pub(super) struct PreviousResponseStoreState {
     pub(super) map: HashMap<String, StoredResponseTurn>,
     pub(super) order: VecDeque<String>,
     pub(super) session_turns: HashMap<CompactString, VecDeque<String>>,
+    pub(super) session_roots: HashMap<String, (CompactString, Instant)>,
+    pub(super) session_root_order: VecDeque<String>,
     pub(super) total_bytes: usize,
     pub(super) max_items: usize,
     pub(super) max_bytes: usize,
@@ -85,6 +87,8 @@ impl Default for PreviousResponseStoreState {
             map: HashMap::new(),
             order: VecDeque::new(),
             session_turns: HashMap::new(),
+            session_roots: HashMap::new(),
+            session_root_order: VecDeque::new(),
             total_bytes: 0,
             max_items: MAX_PREV_RESPONSES,
             max_bytes: MAX_PREV_RESPONSE_BYTES,
@@ -113,6 +117,28 @@ impl PreviousResponseStoreState {
         true
     }
 
+    fn remove_session_root(&mut self, id: &str) -> bool {
+        let removed = self.session_roots.remove(id).is_some();
+        if removed {
+            if let Some(pos) = self.session_root_order.iter().position(|x| x == id) {
+                self.session_root_order.remove(pos);
+            }
+        }
+        removed
+    }
+
+    fn record_session_root(&mut self, id: &str, sid: CompactString, now: Instant) {
+        self.remove_session_root(id);
+        while self.session_roots.len() >= self.max_items {
+            let Some(oldest) = self.session_root_order.pop_front() else {
+                break;
+            };
+            self.session_roots.remove(&oldest);
+        }
+        self.session_root_order.push_back(id.to_owned());
+        self.session_roots.insert(id.to_owned(), (sid, now));
+    }
+
     fn prune_expired(&mut self, now: Instant) -> usize {
         let mut removed = 0usize;
         while let Some(front) = self.order.front() {
@@ -125,6 +151,31 @@ impl PreviousResponseStoreState {
                         break;
                     };
                     if self.remove_id(&oldest) {
+                        removed += 1;
+                    }
+                    if self
+                        .session_roots
+                        .get(&oldest)
+                        .is_some_and(|(_, stored_at)| {
+                            now.duration_since(*stored_at) > PREV_RESPONSE_TTL
+                        })
+                    {
+                        self.remove_session_root(&oldest);
+                    }
+                }
+                Some(_) => break,
+            }
+        }
+        while let Some(front) = self.session_root_order.front() {
+            match self.session_roots.get(front) {
+                None => {
+                    self.session_root_order.pop_front();
+                }
+                Some((_, stored_at)) if now.duration_since(*stored_at) > PREV_RESPONSE_TTL => {
+                    let Some(oldest) = self.session_root_order.pop_front() else {
+                        break;
+                    };
+                    if self.session_roots.remove(&oldest).is_some() {
                         removed += 1;
                     }
                 }
@@ -260,7 +311,18 @@ impl PreviousResponseStore {
         };
         let now = Instant::now();
         guard.prune_expired(now);
+        let clean_sid = root_session_id.filter(|s| !s.trim().is_empty());
+        if let Some(ref sid) = clean_sid {
+            guard.record_session_root(&id, sid.clone(), now);
+        } else {
+            guard.remove_session_root(&id);
+        }
         if estimated_bytes > guard.max_entry_bytes || estimated_bytes > guard.max_bytes {
+            if guard.remove_id(&id) {
+                if let Some(pos) = guard.order.iter().position(|x| x == &id) {
+                    guard.order.remove(pos);
+                }
+            }
             return;
         }
 
@@ -270,7 +332,6 @@ impl PreviousResponseStore {
             }
         }
 
-        let clean_sid = root_session_id.filter(|s| !s.trim().is_empty());
         if let Some(ref sid) = clean_sid {
             let max_per_session = guard.max_per_session;
             let mut to_evict: Vec<String> = Vec::new();
@@ -330,6 +391,12 @@ impl PreviousResponseStore {
             return None;
         };
         let now = Instant::now();
+        if let Some((sid, stored_at)) = guard.session_roots.get(trimmed) {
+            if now.duration_since(*stored_at) <= PREV_RESPONSE_TTL {
+                return Some(sid.clone());
+            }
+            guard.remove_session_root(trimmed);
+        }
         if let Some(entry) = guard.map.get(trimmed) {
             if now.duration_since(entry.stored_at) <= PREV_RESPONSE_TTL {
                 return entry.root_session_id.clone();
@@ -1794,5 +1861,135 @@ mod prev_response_store_memory_tests {
         assert!(store.total_bytes() <= 4_096);
         assert!(!store.contains_fresh("resp_a_3"));
         assert!(store.contains_fresh("resp_b_8"));
+    }
+
+    #[test]
+    fn oversized_turn_preserves_session_root_without_storing_payload() {
+        use super::super::{HeaderMap, InboundEndpointKind, json};
+
+        let parse_responses = |body: Value| {
+            gateway_proto::convert::parse_inbound(
+                &InboundEndpointKind::OpenAiResponsesHttp,
+                &serde_json::to_vec(&body).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap()
+        };
+
+        let store = PreviousResponseStore::with_limits(4, 4_096, 2_048, 2);
+        let normal_sid = Some(CompactString::from("sess-normal"));
+        let sticky_sid = Some(CompactString::from("sess-sticky"));
+
+        store.record_with_session(
+            "resp_normal",
+            Vec::new(),
+            vec![make_text_item(&"n".repeat(200))],
+            normal_sid,
+        );
+        let bytes_before = store.total_bytes();
+
+        // Turn exceeding `max_entry_bytes` drops full items but keeps lightweight id -> root_session_id.
+        let seed_turn = parse_responses(json!({
+            "model": "gpt-5.4",
+            "instructions": "keep sticky",
+            "input": "hello"
+        }));
+        store.record_with_session(
+            "resp_oversized_1",
+            seed_turn.directives,
+            vec![make_text_item(&"z".repeat(3_000))],
+            sticky_sid,
+        );
+
+        assert_eq!(
+            store.lookup_session_root("resp_oversized_1").as_deref(),
+            Some("sess-sticky")
+        );
+        assert!(!store.contains_fresh("resp_oversized_1"));
+        assert!(store.lookup("resp_oversized_1").is_none());
+        assert!(store.contains_fresh("resp_normal"));
+        assert_eq!(store.total_bytes(), bytes_before);
+
+        // Expansion failure matches missing/expired behavior: previous_response_id stays intact.
+        let mut req_oversized = parse_responses(json!({
+            "model": "gpt-5.4",
+            "previous_response_id": "resp_oversized_1",
+            "input": "follow-up"
+        }));
+        let mut req_missing = parse_responses(json!({
+            "model": "gpt-5.4",
+            "previous_response_id": "resp_never_seen",
+            "input": "follow-up"
+        }));
+        assert!(!store.expand_and_finalize(&mut req_oversized));
+        assert!(!store.expand_and_finalize(&mut req_missing));
+        assert_eq!(
+            req_oversized.passthrough.previous_response_id.as_deref(),
+            Some("resp_oversized_1")
+        );
+        assert!(!req_oversized.passthrough.responses_prev_expanded);
+        assert_eq!(req_oversized.items.len(), req_missing.items.len());
+        assert_eq!(req_oversized.directives.len(), req_missing.directives.len());
+
+        // Chained oversized turns collapse back to the same root session.
+        let chained_root = store.lookup_session_root("resp_oversized_1");
+        store.record_with_session(
+            "resp_oversized_2",
+            Vec::new(),
+            vec![make_text_item(&"z".repeat(3_500))],
+            chained_root,
+        );
+        assert_eq!(
+            store.lookup_session_root("resp_oversized_2").as_deref(),
+            Some("sess-sticky")
+        );
+
+        // Overwriting an existing normal turn with an oversized turn evicts its stale payload
+        // while keeping the updated lightweight root_session_id mapping.
+        store.record_with_session(
+            "resp_normal",
+            Vec::new(),
+            vec![make_text_item(&"w".repeat(3_000))],
+            Some(CompactString::from("sess-rebound")),
+        );
+        assert!(!store.contains_fresh("resp_normal"));
+        assert!(store.lookup("resp_normal").is_none());
+        assert_eq!(
+            store.lookup_session_root("resp_normal").as_deref(),
+            Some("sess-rebound")
+        );
+        assert_eq!(store.total_bytes(), 0);
+
+        // Lightweight session_roots table itself stays bounded by max_items (4).
+        for idx in 1..=6 {
+            store.record_with_session(
+                format!("resp_over_cap_{idx}"),
+                Vec::new(),
+                vec![make_text_item(&"x".repeat(3_000))],
+                Some(CompactString::from(format!("sess-cap-{idx}"))),
+            );
+        }
+        assert_eq!(store.lookup_session_root("resp_oversized_1"), None);
+        assert_eq!(
+            store.lookup_session_root("resp_over_cap_6").as_deref(),
+            Some("sess-cap-6")
+        );
+
+        // Expired lightweight session_root entries are cleaned up by prune_expired / lookup.
+        if let Some(expired_at) =
+            Instant::now().checked_sub(PREV_RESPONSE_TTL + Duration::from_secs(1))
+        {
+            if let Some((_, ts)) = store
+                .inner
+                .lock()
+                .unwrap()
+                .session_roots
+                .get_mut("resp_over_cap_3")
+            {
+                *ts = expired_at;
+            }
+            assert_eq!(store.prune_expired(), 1);
+            assert_eq!(store.lookup_session_root("resp_over_cap_3"), None);
+        }
     }
 }

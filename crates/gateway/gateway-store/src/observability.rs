@@ -419,8 +419,9 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
             if let Some(sess) = clean_opt_str(input.session_key.as_deref()) {
                 if let Some((_, old_bytes)) = p.staged_snapshots.remove(&sess) {
                     p.pending_evidence_bytes = p.pending_evidence_bytes.saturating_sub(old_bytes);
-                } else {
-                    p.snapshot_order.push_back(sess.clone());
+                    if let Some(pos) = p.snapshot_order.iter().position(|k| k == &sess) {
+                        p.snapshot_order.remove(pos);
+                    }
                 }
                 while p.staged_snapshots.len() >= self.max_pending
                     || p.pending_evidence_bytes.saturating_add(entry_bytes)
@@ -440,6 +441,7 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
                     return;
                 }
                 p.pending_evidence_bytes = p.pending_evidence_bytes.saturating_add(entry_bytes);
+                p.snapshot_order.push_back(sess.clone());
                 p.staged_snapshots.insert(sess, (input, entry_bytes));
                 return;
             }
@@ -2963,6 +2965,87 @@ mod tests {
         let p = store.pending.lock();
         assert!(p.pending_evidence_bytes <= MAX_PENDING_OBSERVABILITY_BYTES);
         assert!(p.staged_snapshots.len() <= 8);
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updated_session_snapshot_moves_to_tail_and_remains_evictable_under_byte_pressure() {
+        use std::collections::HashSet;
+
+        let dir = std::env::temp_dir().join(format!("vm2api-obs-order-{}", Uuid::new_v4()));
+        let db = StoreDatabase::Postgres(
+            crate::db::build_pg_pool("postgresql://t:t@127.0.0.1:1/t", 1).expect("lazy pool"),
+        );
+        let store = GatewayObservabilityStore::new(db, None, dir.clone());
+
+        let record_snapshot = |session_key: &str, req_id: &str, payload_bytes: usize| {
+            store.record_evidence_capture(EvidenceCaptureInput {
+                kind: EVIDENCE_KIND_SESSION_SNAPSHOT.to_string(),
+                request_id: req_id.to_string(),
+                account_id: None,
+                vm_id: Some("vm-1".to_string()),
+                session_key: Some(session_key.to_string()),
+                status: Some(200),
+                error_code: None,
+                error_class: None,
+                summary_json: json!({}),
+                inbound_body_json: json!({ "payload": "a".repeat(payload_bytes) }),
+                created_at: now_iso(),
+            });
+        };
+
+        let assert_invariants = || {
+            let p = store.pending.lock();
+            assert_eq!(
+                p.snapshot_order.len(),
+                p.staged_snapshots.len(),
+                "snapshot_order and staged_snapshots must stay 1-to-1"
+            );
+            let order_set: HashSet<&String> = p.snapshot_order.iter().collect();
+            let map_set: HashSet<&String> = p.staged_snapshots.keys().collect();
+            assert_eq!(order_set, map_set);
+            let expected_bytes: usize = p
+                .staged_snapshots
+                .values()
+                .map(|(_, b)| *b)
+                .chain(p.evidence_captures.iter().map(|(_, b)| *b))
+                .sum();
+            assert_eq!(p.pending_evidence_bytes, expected_bytes);
+            assert!(p.pending_evidence_bytes <= MAX_PENDING_OBSERVABILITY_BYTES);
+        };
+
+        // Stage 6 sessions x 5 MiB = 30 MiB (fits within 32 MiB cap), with sess-a at the front.
+        for key in ["sess-a", "sess-b", "sess-c", "sess-d", "sess-e", "sess-f"] {
+            record_snapshot(key, &format!("req-init-{key}"), 5 * 1024 * 1024);
+            assert_invariants();
+        }
+
+        // Repeatedly update sess-a with 7 MiB (> remaining headroom), triggering eviction.
+        // sess-a must move to the tail of snapshot_order instead of getting detached.
+        for round in 1..=3 {
+            record_snapshot("sess-a", &format!("req-update-{round}"), 7 * 1024 * 1024);
+            assert_invariants();
+            let p = store.pending.lock();
+            assert_eq!(p.snapshot_order.back().map(String::as_str), Some("sess-a"));
+            assert!(p.staged_snapshots.contains_key("sess-a"));
+        }
+
+        // Apply byte pressure with fresh sessions; sess-a must now be evictable.
+        for idx in 0..8 {
+            record_snapshot(
+                &format!("sess-new-{idx}"),
+                &format!("req-new-{idx}"),
+                5 * 1024 * 1024,
+            );
+            assert_invariants();
+        }
+
+        let p = store.pending.lock();
+        assert!(
+            !p.staged_snapshots.contains_key("sess-a"),
+            "sess-a must be evicted under subsequent byte pressure"
+        );
         drop(p);
         let _ = std::fs::remove_dir_all(&dir);
     }
