@@ -1623,3 +1623,188 @@ test('shared Codex kernel diagnosis probes shared socket + account health withou
   assert.equal(staleDiag.checks.find((c) => c.id === 'kernel').code, 'codex_kernel_down')
   assert.match(staleDiag.checks.find((c) => c.id === 'kernel').message, /^Codex 共享内核(无应答|探测失败)/)
 })
+
+test('shared mode: account 404 but the slot is served by a healthy per-slot kernel is not codex_kernel_down (#4550)', async () => {
+  const vm = {
+    id: 'vm-example',
+    status: 'running',
+    platform: 'openai',
+    family: 'codex',
+    runtime: { type: 'host' },
+    codex: { has_access: true, has_refresh: true },
+    proxy: { id: 'px-example', kind: 'local' },
+    schedulable: true,
+  }
+  const root = project([vm])
+  const readyAccount = { ok: true, status: 200, state: 'ready', credential: 'ok', proxy_ok: true }
+  const unknownAccount = { ok: false, status: 404, code: 'account_unknown' }
+  const run = async ({ mode = 'shared', tracked = true, account = unknownAccount, perSlot } = {}) => {
+    const calls = { codexHealth: [], accountHealth: 0 }
+    const probes = {
+      ...healthyProbes(),
+      codexMode: () => mode,
+      sharedCodexInfo: () => ({ abi: 2, running: true, socketPath: 'mock.sock' }),
+      codexTracked: () => tracked,
+      codexSharedHealth: async () => ({ ok: true, status: 200, abi: 2, registry_state: 'ready' }),
+      codexSharedAccountHealth: async () => {
+        calls.accountHealth++
+        return account
+      },
+      codexHealth: async (exec) => {
+        calls.codexHealth.push(exec)
+        if (perSlot === null) throw new Error('probe failed')
+        return perSlot ?? { ok: true, status: 200, abi: 1, proxy_ok: true }
+      },
+      computerProfile: () => ({ device: { installation_id: 'fixture' } }),
+    }
+    const d = await diagnoseSlotServices(vm, { projectRoot: root, probes })
+    return { d, kernel: d.checks.find((c) => c.id === 'kernel'), calls }
+  }
+
+  // Exact repro from #4550: shared daemon up, account 404, per-slot kernel healthy.
+  for (const mode of ['shared', 'per-slot']) {
+    const { d, kernel, calls } = await run({ mode })
+    assert.notEqual(kernel.code, 'codex_kernel_down', mode)
+    assert.notEqual(kernel.status, 'error', mode)
+    assert.equal(d.first_failure, null, mode)
+    assert.equal(calls.codexHealth.length, 1, `${mode}: per-slot kernel probed exactly once`)
+    assert.equal(calls.codexHealth[0].vmId, vm.id, mode)
+  }
+
+  // 1. Shared account registered and healthy -> ok, the per-slot socket is never probed (#3858).
+  {
+    const { d, kernel, calls } = await run({ account: readyAccount })
+    assert.equal(kernel.status, 'ok')
+    assert.equal(kernel.code, null)
+    assert.equal(kernel.detail.mode, 'shared')
+    assert.equal(d.ok, true)
+    assert.equal(calls.codexHealth.length, 0)
+  }
+
+  // 2. Shared account registered but unhealthy -> codex_kernel_down, no per-slot probe.
+  {
+    const { kernel, calls } = await run({ account: { ...readyAccount, ok: false, state: 'failing', proxy_ok: false } })
+    assert.equal(kernel.status, 'error')
+    assert.equal(kernel.code, 'codex_kernel_down')
+    assert.equal(kernel.detail.mode, 'shared')
+    assert.equal(calls.codexHealth.length, 0)
+  }
+
+  // 3. Shared account 404 + per-slot kernel serving and healthy -> warn with the actual mode and the
+  //    missing shared registration, never codex_kernel_down.
+  {
+    const { d, kernel, calls } = await run()
+    assert.equal(kernel.status, 'warn')
+    assert.equal(kernel.code, 'codex_kernel_per_slot_fallback')
+    assert.equal(kernel.detail.mode, 'per-slot')
+    assert.equal(kernel.detail.configured_mode, 'shared')
+    assert.equal(kernel.detail.shared_account, 'account_unknown')
+    assert.equal(kernel.detail.status, 200)
+    assert.match(kernel.message, /独立内核/)
+    assert.match(kernel.message, /共享内核/)
+    assert.equal(d.ok, true)
+    assert.equal(d.first_failure, null)
+    assert.equal(calls.codexHealth.length, 1)
+  }
+
+  // 4. Shared account 404 + tracked but no live per-slot kernel -> codex_kernel_down (shared detail kept).
+  for (const [label, perSlot] of [
+    ['nothing listening', { ok: false, status: 0, code: 'ENOENT' }],
+    ['stale socket', { ok: false, status: 0, code: 'ECONNREFUSED' }],
+    ['hung per-slot kernel', { ok: false, status: 0, code: 'worker_timeout' }],
+    ['per-slot answers non-200', { ok: false, status: 503 }],
+    ['per-slot answers 503 with a version', { ok: false, status: 503, worker_version: '0.5.9' }],
+    ['per-slot answers 200 but ok=false', { ok: false, status: 200 }],
+    ['per-slot probe throws', null],
+  ]) {
+    const { d, kernel, calls } = await run({ perSlot })
+    assert.equal(kernel.status, 'error', label)
+    assert.equal(kernel.code, 'codex_kernel_down', label)
+    assert.equal(kernel.detail.mode, 'shared', label)
+    assert.equal(kernel.detail.status, 404, label)
+    assert.equal(kernel.detail.error_code, 'account_unknown', label)
+    assert.equal(d.first_failure, 'kernel', label)
+    assert.equal(calls.codexHealth.length, 1, label)
+  }
+
+  // 5. Untracked + shared account 404 -> codex_kernel_idle, nothing else probed.
+  {
+    const { d, kernel, calls } = await run({ tracked: false })
+    assert.equal(kernel.status, 'warn')
+    assert.equal(kernel.code, 'codex_kernel_idle')
+    assert.equal(d.ok, true)
+    assert.equal(calls.codexHealth.length, 0)
+  }
+})
+
+test('shared-mode per-slot fallback diagnosis stays read-only against real sockets (#4550)', async () => {
+  const http = await import('node:http')
+  const vm = {
+    id: 'vm-cx4550',
+    status: 'running',
+    platform: 'openai',
+    family: 'codex',
+    runtime: { type: 'host' },
+    codex: { has_access: true, has_refresh: true },
+    proxy: SOCKS,
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sr4550-'))
+  fs.mkdirSync(path.join(root, 'vms'))
+  fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+  const sharedRunDir = path.join(root, 'vms', 'run')
+  const slotRunDir = path.join(root, 'vms', vm.id, 'run')
+  fs.mkdirSync(sharedRunDir, { recursive: true })
+  fs.mkdirSync(slotRunDir, { recursive: true })
+  fs.writeFileSync(path.join(sharedRunDir, 'codex-shared-kernel.token'), 'shared-test-token\n')
+  const sharedSock = path.join(sharedRunDir, 'codex-shared-kernel.sock')
+  const slotSock = path.join(slotRunDir, 'codex-kernel.sock')
+  const seen = { shared: [], perSlot: [] }
+  const json = (res, status, body) => {
+    res.writeHead(status, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(body))
+  }
+  const shared = http.createServer((req, res) => {
+    seen.shared.push(`${req.method} ${req.url}`)
+    if (req.url === '/internal/health') return json(res, 200, { ok: true, abi: 2, registry_state: 'ready' })
+    return json(res, 404, { ok: false, code: 'account_unknown' })
+  })
+  const perSlot = http.createServer((req, res) => {
+    seen.perSlot.push(`${req.method} ${req.url}`)
+    json(res, 200, { ok: true, abi: 1, proxy_ok: true, worker_version: '0.5.9' })
+  })
+  await new Promise((resolve) => shared.listen(sharedSock, resolve))
+  await new Promise((resolve) => perSlot.listen(slotSock, resolve))
+  const snapshot = () => fs.readdirSync(root, { recursive: true }).sort()
+  try {
+    const before = snapshot()
+    // Real codexHealth / codexSharedHealth / codexSharedAccountHealth: only the mode and tracking are stubbed.
+    const { codexHealth: _real, ...base } = healthyProbes()
+    const d = await diagnoseSlotServices(vm, {
+      projectRoot: root,
+      probes: {
+        ...base,
+        codexMode: () => 'shared',
+        sharedCodexInfo: () => ({ mode: 'shared', running: true, abi: 2, socketPath: null, tokenPath: null }),
+        codexTracked: () => true,
+        computerProfile: () => ({ device: { installation_id: 'fixture' } }),
+      },
+    })
+    const kernel = d.checks.find((c) => c.id === 'kernel')
+    assert.equal(kernel.code, 'codex_kernel_per_slot_fallback')
+    assert.equal(kernel.detail.mode, 'per-slot')
+    assert.equal(d.first_failure, null)
+    // Only GETs, only health endpoints: no registration, no kernel start, no file written or removed.
+    assert.ok(
+      seen.shared.every((r) => r.startsWith('GET ')),
+      seen.shared.join(', '),
+    )
+    assert.ok(
+      seen.perSlot.length >= 1 && seen.perSlot.every((r) => r === 'GET /internal/health'),
+      seen.perSlot.join(', '),
+    )
+    assert.deepEqual(snapshot(), before)
+  } finally {
+    await new Promise((resolve) => shared.close(resolve))
+    await new Promise((resolve) => perSlot.close(resolve))
+  }
+})

@@ -23,6 +23,7 @@ import {
 } from '../transport/rust-kernel-client.mjs'
 import { codexKernelHealth, getSharedCodexAccountHealth, healthCodexKernel } from '../transport/codex-kernel-client.mjs'
 import {
+  codexKernelOwner,
   codexKernelTracked,
   getCodexKernelMode,
   getSharedCodexKernelInfo,
@@ -158,6 +159,7 @@ const DEFAULT_PROBES = Object.freeze({
     return { exists: !!info, running: info?.State?.Running === true, status: info?.State?.Status || null }
   },
   codexTracked: (vmId) => codexKernelTracked(vmId),
+  codexOwner: (vmId) => codexKernelOwner(vmId),
   computerProfile: (projectRoot, vmId) =>
     projectRoot && vmId ? readComputerProfile(path.join(projectRoot, 'data', 'computers', vmId)) : null,
   cluster,
@@ -294,7 +296,35 @@ async function identityCheck(vm, projectRoot, probes) {
   return check('identity', label, 'warn', 'legacy_vm_identity', '存量槽位尚未迁移至宿主机物理机特征档案')
 }
 
-async function sharedCodexKernelCheck(vm, target, sharedInfo, probes, internal) {
+/**
+ * Shared account 404 on a tracked slot: `ensureCodexKernelOnce` may have fallen back to a per-slot
+ * kernel, which `codexKernelTracked` also counts. Probe that socket read-only (`codexHealth`, never
+ * `ensureCodexKernel`): a live one serves the slot, so the missing shared registration is a warning.
+ */
+async function perSlotFallbackCheck(vm, exec, accountHealth, probes, label) {
+  const owner = probes.codexOwner(vm.id)
+  const health = exec ? await probes.codexHealth(exec).catch(() => null) : null
+  // Healthy means 200 / ok, not merely reachable: a per-slot kernel answering 503 does not serve the slot.
+  const healthy = health?.ok === true || (Number(health?.status) === 200 && health?.ok !== false)
+  if (!healthy) return null
+  return check(
+    'kernel',
+    label,
+    'warn',
+    'codex_kernel_per_slot_fallback',
+    'Codex 独立内核在线（共享内核中未注册该槽位账号，当前由独立内核服务）',
+    {
+      mode: 'per-slot',
+      configured_mode: 'shared',
+      shared_account: accountHealth?.code || 'account_not_found',
+      ...(owner ? { tracked_owner: owner } : {}),
+      status: Number(health?.status) || 200,
+      ...(health?.abi != null ? { abi: health.abi } : {}),
+    },
+  )
+}
+
+async function sharedCodexKernelCheck(vm, exec, target, sharedInfo, probes, internal) {
   const label = '推理内核'
   const [health, accountHealth] = await Promise.all([
     probes.codexSharedHealth(target),
@@ -317,6 +347,8 @@ async function sharedCodexKernelCheck(vm, target, sharedInfo, probes, internal) 
         abi: sharedInfo?.abi ?? health?.abi ?? 2,
       })
     }
+    const fallback = await perSlotFallbackCheck(vm, exec, accountHealth, probes, label)
+    if (fallback) return fallback
     return check('kernel', label, 'error', 'codex_kernel_down', 'Codex 共享内核中未找到该槽位账号', {
       mode: 'shared',
       error_code: accountHealth?.code || 'account_not_found',
@@ -373,7 +405,7 @@ async function kernelCheck(vm, projectRoot, engine, hasCredential, probes, inter
       getInfo: probes.sharedCodexInfo,
     })
     if (mode === 'shared' && target) {
-      return sharedCodexKernelCheck(vm, target, sharedInfo, probes, internal)
+      return sharedCodexKernelCheck(vm, exec, target, sharedInfo, probes, internal)
     }
     const health = await probes.codexHealth(exec)
     const pub = toPublicKernelHealth(health, 'codex')

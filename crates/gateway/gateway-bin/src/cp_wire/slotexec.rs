@@ -988,13 +988,24 @@ impl SlotRuntime for EngineSlotRuntime {
                 }
                 let mut kernel_ok = false;
                 if let Some(host) = self.host.get() {
-                    let h = host.codex_supervisor.account_health(&id).await;
-                    kernel_ok = h.ok
-                        && h.json.as_ref().and_then(|j| j.get("ok")) != Some(&Value::Bool(false));
+                    let h =
+                        crate::cp_wire::diagnose::codex_kernel_health(&host.codex_supervisor, &id)
+                            .await;
+                    kernel_ok = h.get("ok") == Some(&Value::Bool(true));
+                    let fallback = kernel_ok && h.get("shared_account").is_some();
                     checks.push((
                         "kernel".into(),
-                        if kernel_ok { "ok" } else { "error" }.into(),
-                        (!kernel_ok).then(|| "codex_kernel_unhealthy".into()),
+                        match (kernel_ok, fallback) {
+                            (true, false) => "ok",
+                            (true, true) => "warn",
+                            (false, _) => "error",
+                        }
+                        .into(),
+                        match (kernel_ok, fallback) {
+                            (true, false) => None,
+                            (true, true) => Some("codex_kernel_per_slot_fallback".into()),
+                            (false, _) => Some("codex_kernel_unhealthy".into()),
+                        },
                     ));
                 }
                 let ok = container_ok && kernel_ok;

@@ -544,6 +544,24 @@ pub fn kernel_check(engine: &str, has_credential: bool, health: &Value, internal
             if let Some(st) = health.get("status") {
                 detail.insert("status".into(), st.clone());
             }
+            // #4550: the shared daemon does not know the account, but a live per-slot kernel
+            // serves the slot. Not a failure; show the real mode and the missing registration.
+            if let Some(missing) = health.get("shared_account").and_then(Value::as_str) {
+                let configured = health
+                    .get("configured_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("shared");
+                detail.insert("configured_mode".into(), json!(configured));
+                detail.insert("shared_account".into(), json!(missing));
+                return check(
+                    "kernel",
+                    LABEL,
+                    "warn",
+                    Some("codex_kernel_per_slot_fallback"),
+                    "Codex 独立内核在线（共享内核中未注册该槽位账号，当前由独立内核服务）".into(),
+                    Some(detail),
+                );
+            }
             return check(
                 "kernel",
                 LABEL,
@@ -907,6 +925,35 @@ fn check_local_egress_helper(project_root: &str, proxy: &Value, ipv6_enabled: bo
     json!({ "ok": true })
 }
 
+/// The Codex kernel fact for [`kernel_check`]: health of the kernel actually serving the slot
+/// ([`crate::codex_supervisor::CodexKernelSupervisor::diagnose_kernel`], read-only). `mode` is the
+/// serving kernel's mode; `configured_mode` / `shared_account` are set when a shared-mode slot the
+/// shared daemon does not know (`404`) is served by a per-slot kernel (#4550).
+pub async fn codex_kernel_health(
+    sup: &crate::codex_supervisor::CodexKernelSupervisor,
+    vm_id: &str,
+) -> Value {
+    let d = sup.diagnose_kernel(vm_id).await;
+    let h = d.health;
+    let ok = h.ok && h.json.as_ref().and_then(|j| j.get("ok")) != Some(&Value::Bool(false));
+    let err_msg = h.error.or_else(|| {
+        h.json
+            .as_ref()
+            .and_then(|j| j.get("error").and_then(Value::as_str).map(str::to_owned))
+    });
+    let mut out = json!({
+        "ok": ok,
+        "mode": d.serving_mode.as_str(),
+        "status": h.status,
+        "error": err_msg,
+    });
+    if let Some(missing) = d.shared_account_missing {
+        out["configured_mode"] = json!(sup.mode().as_str());
+        out["shared_account"] = json!(missing);
+    }
+    out
+}
+
 /// Gather live container, egress, kernel, and watchdog facts from [`SlotPlane`] and [`HostPlane`]
 /// and produce the full Node-parity diagnosis document (with `checked_at`).
 pub async fn diagnose_slot(
@@ -953,19 +1000,7 @@ pub async fn diagnose_slot(
             .map_or(0, |wd| wd.restarts_in_window(&id));
     }
     if host_codex {
-        let h = host.codex_supervisor.account_health(&id).await;
-        let ok = h.ok && h.json.as_ref().and_then(|j| j.get("ok")) != Some(&Value::Bool(false));
-        let err_msg = h.error.or_else(|| {
-            h.json
-                .as_ref()
-                .and_then(|j| j.get("error").and_then(Value::as_str).map(str::to_owned))
-        });
-        f.kernel_health = json!({
-            "ok": ok,
-            "mode": host.codex_supervisor.mode().as_str(),
-            "status": h.status,
-            "error": err_msg,
-        });
+        f.kernel_health = codex_kernel_health(&host.codex_supervisor, &id).await;
     } else if vm2_hostports::host::node_id(vm).is_some() {
         let vm_obj = match &js_vm {
             JsValue::Object(o) => o.clone(),
@@ -1043,19 +1078,7 @@ pub async fn diagnose_slot(
     }
     if !host_codex {
         if engine == "codex" {
-            let h = host.codex_supervisor.account_health(&id).await;
-            let ok = h.ok && h.json.as_ref().and_then(|j| j.get("ok")) != Some(&Value::Bool(false));
-            let err_msg = h.error.or_else(|| {
-                h.json
-                    .as_ref()
-                    .and_then(|j| j.get("error").and_then(Value::as_str).map(str::to_owned))
-            });
-            f.kernel_health = json!({
-                "ok": ok,
-                "mode": host.codex_supervisor.mode().as_str(),
-                "status": h.status,
-                "error": err_msg,
-            });
+            f.kernel_health = codex_kernel_health(&host.codex_supervisor, &id).await;
         } else {
             f.kernel_health = host.supervisor.health(vm, 1500).await;
         }
@@ -1100,6 +1123,122 @@ mod tests {
             .iter()
             .find(|c| c["id"] == id)
             .unwrap()
+    }
+
+    /// #4550: the five Codex kernel states `kernel_check` must keep apart.
+    #[test]
+    fn codex_kernel_check_tells_per_slot_fallback_from_a_down_kernel() {
+        // 1. Shared account registered and healthy.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({ "ok": true, "mode": "shared", "status": 200 }),
+            false,
+        );
+        assert_eq!(c["status"], "ok");
+        assert_eq!(c["code"], Value::Null);
+        assert_eq!(c["detail"]["mode"], "shared");
+
+        // 2. Shared account registered but unhealthy.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({ "ok": false, "mode": "shared", "status": 200 }),
+            false,
+        );
+        assert_eq!(c["status"], "error");
+        assert_eq!(c["code"], "codex_kernel_unhealthy");
+
+        // 3. Shared account 404, a live per-slot kernel serves the slot: warn, real mode shown.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({
+                "ok": true,
+                "mode": "per-slot",
+                "status": 200,
+                "configured_mode": "shared",
+                "shared_account": "account_unknown",
+            }),
+            false,
+        );
+        assert_eq!(c["status"], "warn");
+        assert_eq!(c["code"], "codex_kernel_per_slot_fallback");
+        assert_eq!(c["detail"]["mode"], "per-slot");
+        assert_eq!(c["detail"]["configured_mode"], "shared");
+        assert_eq!(c["detail"]["shared_account"], "account_unknown");
+        assert!(c["message"].as_str().unwrap().contains("独立内核"));
+
+        // 4. Shared account 404 and no live per-slot kernel: still a failure.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({
+                "ok": false,
+                "mode": "shared",
+                "status": 404,
+                "configured_mode": "shared",
+                "shared_account": "account_unknown",
+            }),
+            false,
+        );
+        assert_eq!(c["status"], "error");
+        assert_eq!(c["code"], "codex_kernel_unhealthy");
+
+        // 5. No credential imported: the kernel is not expected to hold the account.
+        let c = kernel_check(
+            "codex",
+            false,
+            &json!({ "ok": false, "mode": "shared", "status": 404 }),
+            false,
+        );
+        assert_eq!(c["status"], "skip");
+    }
+
+    /// The full document: a per-slot fallback is not the first failure (#4550 repro).
+    #[test]
+    fn codex_per_slot_fallback_does_not_fail_the_diagnosis() {
+        let vm = json!({
+            "id": "vm-example",
+            "status": "running",
+            "platform": "openai",
+            "family": "codex",
+            "codex_kernel": true,
+            "runtime": { "type": "host" },
+            "codex": { "has_access": true, "has_refresh": true, "installation_id": "fixture" },
+            "proxy": { "id": "px-example", "url": "socks5://203.0.113.7:1080" },
+        });
+        let mut f = Facts {
+            engine: "codex".into(),
+            has_credential: true,
+            host_codex: true,
+            egress: json!({ "ok": true }),
+            kernel_health: json!({
+                "ok": true,
+                "mode": "per-slot",
+                "status": 200,
+                "configured_mode": "shared",
+                "shared_account": "account_unknown",
+            }),
+            ..Default::default()
+        };
+        let d = diagnose(&vm, &f, false);
+        let k = find_check(&d, "kernel");
+        assert_eq!(k["code"], "codex_kernel_per_slot_fallback");
+        assert_eq!(d["first_failure"], Value::Null, "{d}");
+        assert_eq!(d["ok"], true);
+
+        f.kernel_health = json!({
+            "ok": false,
+            "mode": "shared",
+            "status": 404,
+            "error": "account_unknown",
+            "configured_mode": "shared",
+            "shared_account": "account_unknown",
+        });
+        let d = diagnose(&vm, &f, false);
+        assert_eq!(find_check(&d, "kernel")["code"], "codex_kernel_unhealthy");
+        assert_eq!(d["first_failure"], "kernel");
     }
 
     #[test]
