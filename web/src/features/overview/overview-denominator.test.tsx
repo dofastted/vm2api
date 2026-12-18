@@ -1,4 +1,5 @@
 import type * as ReactQueryModule from '@tanstack/react-query'
+import type { Vm } from '@/types/panel-vm'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { OverviewPage } from './index'
@@ -7,11 +8,91 @@ vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
 }))
 
-const mockQueryState = {
+type HookHarness = {
+  memoCursor: number
+  stateCursor: number
+  effectCursor: number
+  memos: Array<{ deps: readonly unknown[]; value: unknown }>
+  memoMisses: number
+  states: unknown[]
+  setStateCount: number
+  effects: Array<{
+    deps?: readonly unknown[]
+    effect: () => void | (() => void)
+    cleanup?: void | (() => void)
+  }>
+}
+
+const mockQueryState = vi.hoisted(() => ({
   role: 'user' as 'admin' | 'super' | 'user',
+  vmsOverride: null as null | Vm[],
+  geminiLoading: false,
   geminiEnvironments: [] as Array<Record<string, unknown>>,
   geminiCalls: [] as Array<{ enabled?: boolean; refetchInterval?: unknown }>,
-}
+  hookHarness: null as null | HookHarness,
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useMemo: <T,>(factory: () => T, deps: readonly unknown[]): T => {
+      const h = mockQueryState.hookHarness
+      if (!h) return actual.useMemo(factory, deps)
+      const idx = h.memoCursor++
+      const prev = h.memos[idx]
+      if (
+        prev &&
+        prev.deps.length === deps.length &&
+        deps.every((d, i) => Object.is(d, prev.deps[i]))
+      ) {
+        return prev.value as T
+      }
+      h.memoMisses += 1
+      const value = factory()
+      h.memos[idx] = { deps, value }
+      return value
+    },
+    useState: <T,>(initial: T | (() => T)) => {
+      const h = mockQueryState.hookHarness
+      if (!h) return actual.useState(initial as never)
+      const idx = h.stateCursor++
+      if (idx >= h.states.length) {
+        h.states[idx] =
+          typeof initial === 'function' ? (initial as () => T)() : initial
+      }
+      return [
+        h.states[idx] as T,
+        (next: T | ((prev: T) => T)) => {
+          h.setStateCount += 1
+          h.states[idx] =
+            typeof next === 'function'
+              ? (next as (prev: T) => T)(h.states[idx] as T)
+              : next
+        },
+      ] as const
+    },
+    useEffect: (
+      effect: () => void | (() => void),
+      deps?: readonly unknown[]
+    ) => {
+      const h = mockQueryState.hookHarness
+      if (!h) return actual.useEffect(effect, deps)
+      const idx = h.effectCursor++
+      const prev = h.effects[idx]
+      const sameDeps =
+        prev &&
+        prev.deps &&
+        deps &&
+        prev.deps.length === deps.length &&
+        deps.every((d, i) => Object.is(d, prev.deps![i]))
+      if (!sameDeps) {
+        if (prev?.cleanup) prev.cleanup()
+        h.effects[idx] = { deps, effect, cleanup: effect() }
+      }
+    },
+  }
+})
 
 vi.mock('@tanstack/react-query', async (importOriginal) => {
   const actual = await importOriginal<typeof ReactQueryModule>()
@@ -38,6 +119,9 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
         if (options?.enabled === false) {
           return { data: undefined, isLoading: false, error: null }
         }
+        if (mockQueryState.geminiLoading) {
+          return { data: undefined, isLoading: true, error: null }
+        }
         return {
           data: {
             available: true,
@@ -49,7 +133,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       }
       return {
         data: {
-          vms: [
+          vms: mockQueryState.vmsOverride ?? [
             { id: 'a', has_token: true },
             { id: 'b', has_token: false },
           ],
@@ -126,6 +210,68 @@ describe('OverviewPage Google main-pool counter', () => {
       mockQueryState.role = 'user'
       mockQueryState.geminiCalls = []
       mockQueryState.geminiEnvironments = []
+    }
+  })
+
+  it('drops expired Fable cooldown alert when time crosses deadline with same vms reference', () => {
+    vi.useFakeTimers()
+    const t0 = 1_700_000_000_000
+    vi.setSystemTime(t0)
+    const sameVms: Vm[] = [
+      { id: 'vm-1', has_token: true, fable_cooldown_until: t0 + 500 },
+    ]
+    const harness: HookHarness = {
+      memoCursor: 0,
+      stateCursor: 0,
+      effectCursor: 0,
+      memos: [],
+      memoMisses: 0,
+      states: [],
+      setStateCount: 0,
+      effects: [],
+    }
+
+    mockQueryState.role = 'admin'
+    mockQueryState.vmsOverride = sameVms
+    mockQueryState.geminiLoading = true
+    mockQueryState.geminiEnvironments = []
+    try {
+      const renderOnce = () => {
+        harness.memoCursor = 0
+        harness.stateCursor = 0
+        harness.effectCursor = 0
+        mockQueryState.hookHarness = harness
+        const element = OverviewPage()
+        mockQueryState.hookHarness = null
+        return renderToStaticMarkup(element)
+      }
+
+      const initialHtml = renderOnce()
+      expect(initialHtml).toContain('Fable 冷却 1')
+      const missesAfterFirst = harness.memoMisses
+
+      // 500ms 到期点触发定时刷新；随后 1150ms Gemini 返回，vms 引用保持不变。
+      vi.advanceTimersByTime(500)
+      expect(harness.setStateCount).toBe(1)
+
+      vi.setSystemTime(t0 + 1150)
+      mockQueryState.geminiLoading = false
+      mockQueryState.geminiEnvironments = [sampleGeminiEnv]
+
+      const nextHtml = renderOnce()
+      expect(nextHtml).not.toContain('Fable 冷却')
+      // vms 引用未变，仅依赖 vms 的聚合缓存未重算（只重算了依赖 gemini.data 的 memo）。
+      expect(harness.memoMisses - missesAfterFirst).toBe(2)
+    } finally {
+      for (const eff of harness.effects) {
+        if (eff.cleanup) eff.cleanup()
+      }
+      mockQueryState.hookHarness = null
+      mockQueryState.role = 'user'
+      mockQueryState.vmsOverride = null
+      mockQueryState.geminiLoading = false
+      mockQueryState.geminiEnvironments = []
+      vi.useRealTimers()
     }
   })
 })

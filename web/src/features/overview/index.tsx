@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_DESCRIPTIONS, VIEW_TITLES } from '@/config/nav'
@@ -89,21 +89,51 @@ export function OverviewPage() {
   const vms: Vm[] = d.vms ?? EMPTY_VMS
   const summary = (d.summary || {}) as Record<string, unknown>
   const gstat = (d.gateway_stats || {}) as Record<string, unknown>
-  const { running, withToken, available, noToken, buckets, score, fableCool } =
-    useMemo(() => {
-      const now = Date.now()
-      return {
-        running: vms.filter(vmRunning).length,
-        withToken: vms.filter((v) => v.has_token).length,
-        available: vms.filter((v) => v.has_token && accountUsable(v)).length,
-        noToken: vms.filter((v) => !v.has_token).length,
-        buckets: vmBuckets(vms),
-        score: healthScore(vms),
-        fableCool: vms.filter(
-          (v) => v.fable_cooldown_until && Number(v.fable_cooldown_until) > now
-        ).length,
+  const {
+    running,
+    withToken,
+    available,
+    noToken,
+    buckets,
+    score,
+    fableCooldownDeadlines,
+  } = useMemo(() => {
+    const deadlines: number[] = []
+    for (const v of vms) {
+      if (v.fable_cooldown_until) {
+        const until = Number(v.fable_cooldown_until)
+        if (until > 0) deadlines.push(until)
       }
-    }, [vms])
+    }
+    return {
+      running: vms.filter(vmRunning).length,
+      withToken: vms.filter((v) => v.has_token).length,
+      available: vms.filter((v) => v.has_token && accountUsable(v)).length,
+      noToken: vms.filter((v) => !v.has_token).length,
+      buckets: vmBuckets(vms),
+      score: healthScore(vms),
+      fableCooldownDeadlines: deadlines,
+    }
+  }, [vms])
+  const [, setCooldownTick] = useState(0)
+  const now = Date.now()
+  let fableCool = 0
+  let nextCooldownExpiry = Number.POSITIVE_INFINITY
+  for (const until of fableCooldownDeadlines) {
+    if (until > now) {
+      fableCool += 1
+      if (until < nextCooldownExpiry) nextCooldownExpiry = until
+    }
+  }
+  useEffect(() => {
+    if (!Number.isFinite(nextCooldownExpiry)) return
+    const delay = Math.min(
+      Math.max(nextCooldownExpiry - Date.now(), 1),
+      2_147_483_647
+    )
+    const id = setTimeout(() => setCooldownTick((n) => n + 1), delay)
+    return () => clearTimeout(id)
+  }, [nextCooldownExpiry])
   const tokensIn = Number(summary.tokens_in ?? 0)
   const tokensOut = Number(summary.tokens_out ?? 0)
   const reqs = Number(summary.requests ?? 0)
