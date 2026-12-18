@@ -3,6 +3,7 @@
 from contextlib import closing
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import stat
@@ -1314,6 +1315,121 @@ stop_control_plane docker ""
         self.assert_untouched(self.run_script())
         self.assertTrue(live.is_dir())
         self.assertFalse(live.is_symlink())
+
+
+
+# `curl` stub: `/health` answers per HEALTH_OK; each `/api/panel/version` probe prints the next
+# status code from PANEL_CODES (the last one repeats). Every call is logged to TRACE.
+READY_CURL_MOCK = r'''
+sleep() { echo "sleep $*" >> "$TRACE"; }
+curl() {
+  local url="${!#}"
+  echo "curl $url" >> "$TRACE"
+  case "$url" in
+    */health) [ "${HEALTH_OK:-1}" = 1 ] ;;
+    */api/panel/version)
+      local n codes
+      n="$(grep -c '/api/panel/version' "$TRACE")"
+      read -r -a codes <<< "$PANEL_CODES"
+      [ "$n" -le "${#codes[@]}" ] || n="${#codes[@]}"
+      printf '%s' "${codes[$((n - 1))]}"
+      [ "${codes[$((n - 1))]}" != 000 ]
+      ;;
+    *) return 1 ;;
+  esac
+}
+'''
+
+
+class ControlPlaneReadyTests(unittest.TestCase):
+    """`/health` is kin-gateway liveness; panel calls must wait for hosted Node (#4513)."""
+
+    def wait(self, panel_codes, health_ok="1"):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace"
+            trace.write_text("")
+            res = run_defs(
+                READY_CURL_MOCK + f'INSTALL_DIR="{tmp}"; if wait_health; then echo rc=0; else echo "rc=$?"; fi\n',
+                extra_env={"TRACE": str(trace), "PANEL_CODES": panel_codes, "HEALTH_OK": health_ok},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return res, trace.read_text().splitlines()
+
+    def test_wait_health_holds_until_hosted_node_serves_the_panel(self):
+        res, calls = self.wait("000 502 503 401")
+        self.assertIn("rc=0", res.stdout)
+        probes = [c for c in calls if c.endswith("/api/panel/version")]
+        self.assertEqual(len(probes), 4)
+        self.assertEqual(calls[0], "curl http://127.0.0.1:8787/health")
+        self.assertIn("面板就绪", res.stdout)
+
+    def test_wait_health_passes_at_once_when_the_panel_already_answers(self):
+        res, calls = self.wait("200")
+        self.assertIn("rc=0", res.stdout)
+        self.assertEqual(calls, ["curl http://127.0.0.1:8787/health", "curl http://127.0.0.1:8787/api/panel/version"])
+        self.assertNotIn("等待面板就绪", res.stdout)
+
+    def test_wait_health_fails_after_bounded_wait_when_hosted_node_never_listens(self):
+        res, calls = self.wait("502")
+        self.assertIn("rc=1", res.stdout)
+        self.assertEqual(sum(c.endswith("/api/panel/version") for c in calls), 45)
+        self.assertIn("面板就绪超时（最后状态 502）", res.stdout + res.stderr)
+
+    def test_wait_health_does_not_probe_the_panel_before_liveness(self):
+        res, calls = self.wait("200", health_ok="0")
+        self.assertIn("rc=1", res.stdout)
+        self.assertFalse(any(c.endswith("/api/panel/version") for c in calls))
+
+    def test_upgrade_slot_refresh_runs_only_after_panel_is_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace"
+            trace.write_text("")
+            mock = READY_CURL_MOCK + r'''
+docker() { echo "docker $*" >> "$TRACE"; }
+verify_db_runtime() { :; }
+'''
+            res = run_defs(
+                mock + f'INSTALL_DIR="{tmp}"; wait_health || true; refresh_slot_services; echo done\n',
+                extra_env={"TRACE": str(trace), "PANEL_CODES": "502 502 401"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            calls = trace.read_text().splitlines()
+            first_exec = next(i for i, c in enumerate(calls) if c.startswith("docker exec"))
+            last_probe = max(i for i, c in enumerate(calls) if c.endswith("/api/panel/version"))
+            self.assertLess(last_probe, first_exec)
+
+
+
+class ReplaceDbPanelReadyTests(unittest.TestCase):
+    """replace-db-to-pg.sh reads /api/panel/database/metrics right after /health (#4513)."""
+
+    def run_wait(self, panel_codes):
+        text = REPLACE_PG.read_text()
+        match = re.search(r"^wait_panel_ready\(\) \{\n.*?^\}\n", text, re.S | re.M)
+        self.assertIsNotNone(match, "wait_panel_ready not found in replace-db-to-pg.sh")
+        self.assertIn('\nwait_panel_ready "$PORT_VAL"\n', text)
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "trace"
+            trace.write_text("")
+            script = (
+                'err() { echo "$*" >&2; }\n' + READY_CURL_MOCK + match.group(0)
+                + 'if wait_panel_ready 8790 5; then echo rc=0; else echo "rc=$?"; fi\n'
+            )
+            env = os.environ.copy()
+            env.update({"TRACE": str(trace), "PANEL_CODES": panel_codes})
+            res = subprocess.run(["bash", "-s"], input=script, env=env, capture_output=True, text=True, timeout=10)
+            return res, trace.read_text().splitlines()
+
+    def test_waits_through_startup_codes(self):
+        res, calls = self.run_wait("000 502 503 401")
+        self.assertIn("rc=0", res.stdout)
+        self.assertEqual(sum(c == "curl http://127.0.0.1:8790/api/panel/version" for c in calls), 4)
+
+    def test_bounded_failure(self):
+        res, calls = self.run_wait("502")
+        self.assertIn("rc=1", res.stdout)
+        self.assertEqual(sum(c.endswith("/api/panel/version") for c in calls), 5)
+        self.assertIn("面板就绪超时", res.stderr)
 
 
 if __name__ == "__main__":

@@ -826,11 +826,35 @@ wait_health() {
   for i in $(seq 1 45); do
     if curl -fsS --noproxy '*' "$url" >/dev/null 2>&1; then
       ok "探活通过"
-      return 0
+      wait_panel_ready "$port"
+      return
     fi
     sleep 2
   done
   warn "探活超时。看日志: docker logs ${SERVICE_NAME}"
+  return 1
+}
+
+# /health is answered by kin-gateway itself. With KIN_CONTROL_PLANE=node the panel routes go to
+# the hosted Node child, which may still be binding its port: the gateway then answers 502
+# (node_control_plane_unreachable) or 503 while it starts. Any other status, 401 included, means
+# the panel is serving, so the slot refresh and panel calls that follow do not race it (#4513).
+wait_panel_ready() {
+  local port="$1" url code i
+  url="http://127.0.0.1:${port}/api/panel/version"
+  for i in $(seq 1 45); do
+    code="$(curl -sS --noproxy '*' -m 3 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)"
+    case "$code" in
+      '' | 000 | 502 | 503) ;;
+      *)
+        [ "$i" = 1 ] || ok "面板就绪"
+        return 0
+        ;;
+    esac
+    [ "$i" = 1 ] && info "等待面板就绪 ${url}"
+    sleep 2
+  done
+  warn "面板就绪超时（最后状态 ${code:-000}）。看日志: docker logs ${SERVICE_NAME}"
   return 1
 }
 
