@@ -1,5 +1,4 @@
 import {
-  QueryCache,
   QueryClient,
   QueryClientProvider,
   QueryObserver,
@@ -7,8 +6,8 @@ import {
 } from '@tanstack/react-query'
 import { Route as OverviewRoute } from '@/routes/_authenticated/overview'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { toast } from 'sonner'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '@/lib/api'
 import { LS_TOKEN } from '@/lib/session'
 import { OverviewPage } from './index'
 import { OverviewSkeleton } from './overview-skeleton'
@@ -178,217 +177,93 @@ describe('/overview route loader', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
-  it('shares a single retry round, one error notification, and failure UI on cold-start 503', async () => {
+  it('recovers and refetches dashboard after a 401 error followed by re-login', async () => {
     stubSession(true)
-    const fetchMock = vi.fn(
-      async (_input: RequestInfo | URL) =>
-        new Response(JSON.stringify({ message: 'service unavailable' }), {
-          status: 503,
-          headers: { 'Content-Type': 'application/json' },
-        })
-    )
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(
+        async (_input: RequestInfo | URL) =>
+          new Response(JSON.stringify({ message: 'unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          })
+      )
+      .mockImplementationOnce(
+        async (_input: RequestInfo | URL) =>
+          new Response(
+            JSON.stringify({
+              vms: [{ id: 'vm-1', has_token: true }],
+              summary: { active_vm: 'vm-1', requests: 12 },
+              ops: {},
+            }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }
+          )
+      )
     vi.stubGlobal('fetch', fetchMock)
 
-    const onError = vi.fn()
-    const createClient = () => {
-      const client = new QueryClient({
-        defaultOptions: {
-          queries: {
-            retry: (failureCount) => failureCount < 1,
-            retryDelay: 0,
-            staleTime: 30_000,
-          },
-        },
-        queryCache: new QueryCache({ onError }),
-      })
-      client.setQueryData(['panel', 'me'], {
-        user: 'ops',
-        role: 'super',
-        views: ['overview', 'vm'],
-      })
-      return client
-    }
-
-    // 场景 1：loader 启动后页面立即挂载（仍在请求中），随后连续 503 失败。
-    const inFlightClient = createClient()
-    overviewState.current = null
-    runOverviewLoader(inFlightClient)
-
-    const pendingHtml = renderToStaticMarkup(
-      <QueryClientProvider client={inFlightClient}>
-        <OverviewPage />
-      </QueryClientProvider>
-    )
-    expect(pendingHtml).not.toContain('加载失败')
-    expect(overviewState.dashOptions).not.toBeNull()
-
-    const observer1 = new QueryObserver(
-      inFlightClient,
-      overviewState.dashOptions!
-    )
-    const unsubscribe1 = observer1.subscribe(() => {})
-    await inFlightClient
-      .getQueryCache()
-      .find({ queryKey: ['panel', 'dashboard'] })
-      ?.promise?.catch(() => undefined)
-
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-    expect(onError).toHaveBeenCalledTimes(1)
-    const failedHtml1 = renderToStaticMarkup(
-      <QueryClientProvider client={inFlightClient}>
-        <OverviewPage />
-      </QueryClientProvider>
-    )
-    expect(failedHtml1).toContain('加载失败')
-    expect(failedHtml1).toContain('service unavailable')
-    unsubscribe1()
-
-    // 场景 2：预取已整轮 503 失败后页面才挂载，不再发起第二轮重试。
-    fetchMock.mockClear()
-    onError.mockClear()
-    const settledClient = createClient()
-    runOverviewLoader(settledClient)
-    await settledClient
-      .getQueryCache()
-      .find({ queryKey: ['panel', 'dashboard'] })
-      ?.promise?.catch(() => undefined)
-
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-    expect(onError).toHaveBeenCalledTimes(1)
-
-    renderToStaticMarkup(
-      <QueryClientProvider client={settledClient}>
-        <OverviewPage />
-      </QueryClientProvider>
-    )
-    const observer2 = new QueryObserver(
-      settledClient,
-      overviewState.dashOptions!
-    )
-    const unsubscribe2 = observer2.subscribe(() => {})
-    await Promise.resolve()
-
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-    expect(onError).toHaveBeenCalledTimes(1)
-    const failedHtml2 = renderToStaticMarkup(
-      <QueryClientProvider client={settledClient}>
-        <OverviewPage />
-      </QueryClientProvider>
-    )
-    expect(failedHtml2).toContain('加载失败')
-    unsubscribe2()
-
-    // 场景 3：悬停预取（preload=true）503 静默失败后，紧接着点击触发导航 loader（preload=false）
-    // 应共享同一轮失败预算（仍为 2 次请求）、进入页面时仅提示 1 次，且支持手动刷新/超时恢复。
-    fetchMock.mockClear()
-    const toastSpy = vi.spyOn(toast, 'error').mockImplementation(() => '')
-    const notifyCalls: unknown[] = []
-    const preloadClient = new QueryClient({
+    const client = new QueryClient({
       defaultOptions: {
         queries: {
-          retry: (failureCount) => failureCount < 1,
-          retryDelay: 0,
+          retry: (failureCount, error) => {
+            if (error instanceof ApiError && error.status === 401) return false
+            return failureCount < 1
+          },
           staleTime: 30_000,
         },
       },
-      queryCache: new QueryCache({
-        onError: (err, query) => {
-          if (query.meta?.silent) return
-          notifyCalls.push(err)
-          toast.error(err instanceof Error ? err.message : '请求失败')
-        },
-      }),
     })
-    preloadClient.setQueryData(['panel', 'me'], {
+    client.setQueryData(['panel', 'me'], {
       user: 'ops',
       role: 'super',
       views: ['overview', 'vm'],
     })
 
-    try {
-      runOverviewLoader(preloadClient, true)
-      await preloadClient
-        .getQueryCache()
-        .find({ queryKey: ['panel', 'dashboard'] })
-        ?.promise?.catch(() => undefined)
+    // 旧会话首次进入总览触发 401，session 被清理。
+    overviewState.current = null
+    runOverviewLoader(client)
+    await client
+      .getQueryCache()
+      .find({ queryKey: ['panel', 'dashboard'] })
+      ?.promise?.catch(() => undefined)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
 
-      // 悬停阶段仍在原页面，静默处理预取 503，不弹全局错误。
-      expect(fetchMock).toHaveBeenCalledTimes(2)
-      expect(notifyCalls).toHaveLength(0)
-      expect(toastSpy).not.toHaveBeenCalled()
+    // 模拟在登录页完成重新登录：写入新会话 token，清理并刷新 me 缓存，未手动清理 dashboard 缓存。
+    stubSession(true)
+    client.removeQueries({ queryKey: ['panel', 'me'] })
+    client.setQueryData(['panel', 'me'], {
+      user: 'ops',
+      role: 'super',
+      views: ['overview', 'vm'],
+    })
 
-      // 紧接着点击触发实际导航 loader 与页面挂载，不重发第二轮请求，补发一次进入页错误提示。
-      runOverviewLoader(preloadClient, false)
-      renderToStaticMarkup(
-        <QueryClientProvider client={preloadClient}>
-          <OverviewPage />
-        </QueryClientProvider>
-      )
-      const observer3 = new QueryObserver(
-        preloadClient,
-        overviewState.dashOptions!
-      )
-      const unsubscribe3 = observer3.subscribe(() => {})
-      await Promise.resolve()
+    // 重新进入总览：loader 立即重发 dashboard 请求，页面自动恢复渲染。
+    runOverviewLoader(client)
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <OverviewPage />
+      </QueryClientProvider>
+    )
+    expect(overviewState.dashOptions).not.toBeNull()
+    expect(overviewState.dashOptions?.retryOnMount).not.toBe(false)
 
-      expect(fetchMock).toHaveBeenCalledTimes(2)
-      expect(toastSpy).toHaveBeenCalledTimes(1)
-      const failedHtml3 = renderToStaticMarkup(
-        <QueryClientProvider client={preloadClient}>
-          <OverviewPage />
-        </QueryClientProvider>
-      )
-      expect(failedHtml3).toContain('加载失败')
+    const observer = new QueryObserver(client, overviewState.dashOptions!)
+    const unsubscribe = observer.subscribe(() => {})
+    await client
+      .getQueryCache()
+      .find({ queryKey: ['panel', 'dashboard'] })
+      ?.promise?.catch(() => undefined)
 
-      // 再次触发导航 loader 不会重复弹错或重发。
-      runOverviewLoader(preloadClient, false)
-      expect(fetchMock).toHaveBeenCalledTimes(2)
-      expect(toastSpy).toHaveBeenCalledTimes(1)
-
-      // 超过错误冷却窗口后再次导航可自动重试恢复。
-      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31_000)
-      fetchMock.mockImplementationOnce(
-        async () =>
-          new Response(JSON.stringify({ vms: [], summary: {}, ops: {} }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          })
-      )
-      runOverviewLoader(preloadClient, false)
-      await preloadClient
-        .getQueryCache()
-        .find({ queryKey: ['panel', 'dashboard'] })
-        ?.promise?.catch(() => undefined)
-      nowSpy.mockRestore()
-      expect(fetchMock).toHaveBeenCalledTimes(3)
-      const cooldownRecoveredHtml = renderToStaticMarkup(
-        <QueryClientProvider client={preloadClient}>
-          <OverviewPage />
-        </QueryClientProvider>
-      )
-      expect(cooldownRecoveredHtml).not.toContain('加载失败')
-
-      // 手动刷新（invalidateQueries）也可立即触发重取并更新。
-      fetchMock.mockImplementationOnce(
-        async () =>
-          new Response(JSON.stringify({ vms: [], summary: {}, ops: {} }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          })
-      )
-      await preloadClient.invalidateQueries({
-        queryKey: ['panel', 'dashboard'],
-      })
-      expect(fetchMock).toHaveBeenCalledTimes(4)
-      const recoveredHtml = renderToStaticMarkup(
-        <QueryClientProvider client={preloadClient}>
-          <OverviewPage />
-        </QueryClientProvider>
-      )
-      expect(recoveredHtml).not.toContain('加载失败')
-      unsubscribe3()
-    } finally {
-      toastSpy.mockRestore()
-    }
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const recoveredHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <OverviewPage />
+      </QueryClientProvider>
+    )
+    expect(recoveredHtml).toContain('vm-1')
+    expect(recoveredHtml).not.toContain('加载失败')
+    unsubscribe()
   })
 })

@@ -1,45 +1,17 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { canOpenPath } from '@/config/nav'
-import { handleServerError } from '@/lib/handle-server-error'
 import { hasSession } from '@/lib/session'
 import { meQueryOptions } from '@/features/auth/queries'
 import { OverviewPage } from '@/features/overview'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 
-// 与全局 staleTime 对齐：悬停预取刚失败后紧接着点击共享同一轮失败结果，
-// 避免重复发请求与二次弹错；超过冷却窗口或手动 invalidate 后可自动恢复。
-const ERROR_COOLDOWN_MS = 30_000
-
 export const Route = createFileRoute('/_authenticated/overview')({
-  loader: ({ context, preload }) => {
+  loader: ({ context }) => {
     if (!hasSession()) return
     const qc = context.queryClient
     const prefetch = (views?: readonly string[] | null) => {
       if (!canOpenPath(views, '/overview')) return
-      const options = dashboardQueryOptions()
-      const query = qc.getQueryCache().find({ queryKey: options.queryKey })
-      const state = query?.state
-      const meta = query?.options.meta as { silent?: boolean } | undefined
-      const wasSilent = !preload && Boolean(meta?.silent)
-      if (wasSilent) meta!.silent = false
-      if (
-        state?.status === 'error' &&
-        state.data === undefined &&
-        Date.now() - state.errorUpdatedAt < ERROR_COOLDOWN_MS
-      ) {
-        if (
-          wasSilent &&
-          (state.error as { status?: number } | null)?.status !== 401
-        ) {
-          handleServerError(state.error)
-        }
-        return
-      }
-      void qc
-        .ensureQueryData(
-          preload ? { ...options, meta: { silent: true } } : options
-        )
-        .catch(() => undefined)
+      void qc.ensureQueryData(dashboardQueryOptions()).catch(() => undefined)
     }
     const cachedMe = qc.getQueryData(meQueryOptions().queryKey)
     if (cachedMe) return prefetch(cachedMe.views)

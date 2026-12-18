@@ -55,11 +55,7 @@ const kpiSub = (text: React.ReactNode) => (
 )
 
 export function OverviewPage() {
-  const dash = useQuery({
-    ...dashboardQueryOptions(),
-    // loader 非阻塞预取失败后已写入错误态并触发一次提示，挂载时复用该结果，不再重跑一轮。
-    retryOnMount: false,
-  })
+  const dash = useQuery(dashboardQueryOptions())
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
   const gemini = useQuery({
