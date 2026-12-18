@@ -1392,9 +1392,25 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
         ));
     }
 
-    // Absorb brief OpenAI/Codex upstream overload spikes (`503 server_is_overloaded`) with short
-    // same-slot retries even when `keep_session_home` is off (parity with `handle-codex.mjs`),
-    // while keeping Anthropic `overloaded_error` immediate failover behavior unchanged.
+    // #4504 follow-up: the wording is identical when NO account can serve the model (retired or
+    // bare model id). One distinct account saying so still switches (a revoked seat or a free
+    // account); a second distinct account answering the same stops the failover, so the client
+    // gets its 400 immediately instead of re-uploading the full prompt to the rest of the pool
+    // and cooling healthy slots for a model nobody has.
+    let stop_account_model_fanout =
+        account_model_unsupported && prior_account_model_unsupported_nodes >= 1;
+    if !stop_account_model_fanout
+        && pending.canonical.retryable
+        && distinct_nodes_count < effective_node_cap
+        && now < deadline
+    {
+        return UnifiedAttemptFailureAction::SwitchToNextNode;
+    }
+
+    // Once distinct backup nodes are exhausted (e.g. single-slot pool or pool-wide spike),
+    // absorb brief OpenAI/Codex upstream overload (`503 server_is_overloaded`) with short
+    // same-slot retries instead of hard-failing immediately, while preserving immediate
+    // failover to healthy backups whenever another node is available.
     let is_codex_overload = matches!(
         inbound_proto,
         WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
@@ -1422,21 +1438,6 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
             tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
         }
         return UnifiedAttemptFailureAction::RetrySameSlot;
-    }
-
-    // #4504 follow-up: the wording is identical when NO account can serve the model (retired or
-    // bare model id). One distinct account saying so still switches (a revoked seat or a free
-    // account); a second distinct account answering the same stops the failover, so the client
-    // gets its 400 immediately instead of re-uploading the full prompt to the rest of the pool
-    // and cooling healthy slots for a model nobody has.
-    let stop_account_model_fanout =
-        account_model_unsupported && prior_account_model_unsupported_nodes >= 1;
-    if !stop_account_model_fanout
-        && pending.canonical.retryable
-        && distinct_nodes_count < effective_node_cap
-        && now < deadline
-    {
-        return UnifiedAttemptFailureAction::SwitchToNextNode;
     }
 
     release_active_lease_with_failure(active_lease, pending, exit_id);
@@ -1817,7 +1818,7 @@ mod overload_retry_tests {
     use super::*;
 
     #[tokio::test]
-    async fn overloaded_529_retries_same_slot_before_switching_when_keep_home_is_off() {
+    async fn overloaded_529_switches_when_backup_exists_and_retries_same_slot_when_exhausted() {
         let pending = PendingAttemptFailure {
             canonical: CanonicalStreamError {
                 code: CompactString::const_new("server_is_overloaded"),
@@ -1851,44 +1852,16 @@ mod overload_retry_tests {
         let mut retries = 0usize;
         let mut lease = None;
 
-        // First two transient overloads retry the same slot instead of immediately cooling it.
-        for expected in 1..=2 {
-            let action = resolve_unified_pre_commit_failure_inner(
-                &pending,
-                false,
-                false,
-                true,
-                false,
-                50,
-                expected as u32,
-                expected,
-                12,
-                1,
-                4,
-                0,
-                started,
-                deadline,
-                &cfg,
-                &mut retries,
-                &mut lease,
-                None,
-                WireProtocol::OpenAiResponses,
-            )
-            .await;
-            assert!(matches!(action, UnifiedAttemptFailureAction::RetrySameSlot));
-            assert_eq!(retries, expected);
-        }
-
-        // Third consecutive overload switches to the next node.
-        let third = resolve_unified_pre_commit_failure_inner(
+        // When healthy backup nodes remain and keep_session_home is off, switch immediately.
+        let switched = resolve_unified_pre_commit_failure_inner(
             &pending,
             false,
             false,
             true,
             false,
             50,
-            3,
-            3,
+            1,
+            1,
             12,
             1,
             4,
@@ -1903,8 +1876,66 @@ mod overload_retry_tests {
         )
         .await;
         assert!(matches!(
-            third,
+            switched,
             UnifiedAttemptFailureAction::SwitchToNextNode
+        ));
+        assert_eq!(retries, 0);
+
+        // Once distinct nodes are exhausted (e.g. single-slot or pool-wide spike), absorb brief
+        // overload with up to 2 short same-slot retries before failing terminally.
+        for expected in 1..=2 {
+            let action = resolve_unified_pre_commit_failure_inner(
+                &pending,
+                false,
+                false,
+                true,
+                false,
+                50,
+                expected as u32,
+                expected,
+                12,
+                1,
+                1,
+                0,
+                started,
+                deadline,
+                &cfg,
+                &mut retries,
+                &mut lease,
+                None,
+                WireProtocol::OpenAiResponses,
+            )
+            .await;
+            assert!(matches!(action, UnifiedAttemptFailureAction::RetrySameSlot));
+            assert_eq!(retries, expected);
+        }
+
+        // Third consecutive overload terminates cleanly instead of looping forever.
+        let third = resolve_unified_pre_commit_failure_inner(
+            &pending,
+            false,
+            false,
+            true,
+            false,
+            50,
+            3,
+            3,
+            12,
+            1,
+            1,
+            0,
+            started,
+            deadline,
+            &cfg,
+            &mut retries,
+            &mut lease,
+            None,
+            WireProtocol::OpenAiResponses,
+        )
+        .await;
+        assert!(matches!(
+            third,
+            UnifiedAttemptFailureAction::ReturnImmediate(_)
         ));
     }
 }
