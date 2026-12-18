@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useState } from 'react'
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -51,7 +58,6 @@ import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
 import { planDeleteActiveVm } from '@/features/vm/active-vm'
-import { CreateVmDialog } from '@/features/vm/create-vm-dialog'
 import {
   DeleteActiveVmHint,
   NodeGoneDeleteOption,
@@ -104,6 +110,12 @@ import {
   type VmSortKey,
 } from '@/features/vm/vm-table'
 import { resetNotice } from './reset-start-copy'
+
+const CreateVmDialog = lazy(() =>
+  import('@/features/vm/create-vm-dialog').then((m) => ({
+    default: m.CreateVmDialog,
+  }))
+)
 
 const SORT_CHIPS = [
   ['slot', '编号顺序'],
@@ -268,6 +280,35 @@ function OpsZoneFilterStrip({
   )
 }
 
+export function VmListEmptyState({
+  hasSlots,
+  canCreate,
+  onClearFilters,
+  onCreate,
+}: {
+  hasSlots: boolean
+  canCreate: boolean
+  onClearFilters: () => void
+  onCreate: () => void
+}) {
+  if (hasSlots) {
+    return (
+      <EmptyState
+        reason='没有符合当前筛选的槽位。'
+        actionLabel='清除筛选'
+        onAction={onClearFilters}
+      />
+    )
+  }
+  return (
+    <EmptyState
+      reason='暂无槽位，创建一个开始使用。'
+      actionLabel={canCreate ? '创建' : undefined}
+      onAction={canCreate ? onCreate : undefined}
+    />
+  )
+}
+
 export function VmListPage() {
   const me = useQuery(meQueryOptions())
   const vmsQ = useQuery(vmsListQueryOptions(5000))
@@ -341,6 +382,8 @@ export function VmListPage() {
   const [forceDelete, setForceDelete] = useState(false)
   const nodeGone = useNodeGone(deleteTarget)
   const [createOpen, setCreateOpen] = useState(false)
+  const [createOpened, setCreateOpened] = useState(false)
+  if (createOpen && !createOpened) setCreateOpened(true)
   const [batchMode, setBatchMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
@@ -532,6 +575,16 @@ export function VmListPage() {
   const deleteBlocked = deletePlan.kind === 'blocked'
   const deleteSwitchId =
     deletePlan.kind === 'switch' ? deletePlan.replacement.id : undefined
+
+  const handleOpenReset = useCallback((vm: Vm) => {
+    setResetInput('')
+    setResetTarget(vm)
+  }, [])
+  const handleOpenDelete = useCallback((vm: Vm) => {
+    setDeleteInput('')
+    setForceDelete(false)
+    setDeleteTarget(vm)
+  }, [])
 
   const headerExtra = (
     <div className='flex flex-wrap items-center gap-1.5 sm:gap-2.5'>
@@ -871,23 +924,8 @@ export function VmListPage() {
         ) : null}
         <VmActionsProvider
           slots={slots}
-          onReset={
-            perms.admin
-              ? (vm) => {
-                  setResetInput('')
-                  setResetTarget(vm)
-                }
-              : undefined
-          }
-          onDelete={
-            perms.remove
-              ? (vm) => {
-                  setDeleteInput('')
-                  setForceDelete(false)
-                  setDeleteTarget(vm)
-                }
-              : undefined
-          }
+          onReset={perms.admin ? handleOpenReset : undefined}
+          onDelete={perms.remove ? handleOpenDelete : undefined}
         >
           {list.length ? (
             view === 'grid' ? (
@@ -919,10 +957,16 @@ export function VmListPage() {
               />
             )
           ) : (
-            <EmptyState
-              reason='没有符合当前筛选的槽位。'
-              actionLabel={canCreate ? '创建' : undefined}
-              onAction={canCreate ? () => setCreateOpen(true) : undefined}
+            <VmListEmptyState
+              hasSlots={slots.length > 0}
+              canCreate={canCreate}
+              onClearFilters={() => {
+                setQ('')
+                setFilter('all')
+                setKind('all')
+                setSupplierFilter('all')
+              }}
+              onCreate={() => setCreateOpen(true)}
             />
           )}
         </VmActionsProvider>
@@ -1103,7 +1147,11 @@ export function VmListPage() {
           })
         }}
       />
-      <CreateVmDialog open={createOpen} onOpenChange={setCreateOpen} />
+      {createOpened ? (
+        <Suspense fallback={null}>
+          <CreateVmDialog open={createOpen} onOpenChange={setCreateOpen} />
+        </Suspense>
+      ) : null}
     </>
   )
 

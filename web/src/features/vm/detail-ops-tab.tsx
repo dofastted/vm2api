@@ -1,10 +1,10 @@
 import { useState } from 'react'
 import type { Vm, VmKernelSnapshot, VmProxySnap } from '@/types/panel-vm'
-import { type CredType, credTypeLabel } from '@/lib/cred-type'
 import {
   isCodexVm,
   isHostRuntimeVm,
   isLegacyContainerCodexVm,
+  isRemoteVm,
 } from '@/lib/vm-kind'
 import {
   AlertDialog,
@@ -29,11 +29,6 @@ import {
 } from '@/components/ui/dialog'
 import { Separator } from '@/components/ui/separator'
 import { TabsContent } from '@/components/ui/tabs'
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from '@/components/ui/tooltip'
 import { ChoiceTiles } from '@/components/choice-tiles'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import { Field } from '@/features/vm/detail-section-primitives'
@@ -41,7 +36,6 @@ import { VmEngineEditor } from '@/features/vm/engine-editor'
 import { VmEnvironmentCard } from '@/features/vm/environment-card'
 import { NodeChip } from '@/features/vm/node-chip'
 import { VmPhysicalFeaturesCard } from '@/features/vm/physical-features-card'
-import { isRemoteVm, REMOTE_UNSUPPORTED_TEXT } from '@/features/vm/placement'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
 import { VmOwnerAdminCard } from '@/features/vm/vm-owner-admin-card'
 import { VmShellCard } from '@/features/vm/vm-shell-card'
@@ -113,10 +107,6 @@ type VmOpsTabProps = {
   vm: Vm
   kernel?: VmKernelSnapshot | null
   proxy: VmProxySnap
-  officialCc: boolean
-  credType: CredType
-  canRefresh: boolean
-  refreshBlocked: string
   savingTimezone: boolean
   onAction: (path: string, body?: unknown) => void
   /** 该路径的操作正在进行。 */
@@ -136,10 +126,6 @@ export function VmOpsTab(props: VmOpsTabProps) {
   const {
     vm,
     proxy,
-    officialCc,
-    credType,
-    canRefresh,
-    refreshBlocked,
     savingTimezone,
     onAction,
     busy,
@@ -326,70 +312,12 @@ export function VmOpsTab(props: VmOpsTabProps) {
           <Button
             size='sm'
             variant='outline'
-            loading={busy('/collect-identity')}
-            onClick={() => onAction('/collect-identity')}
+            loading={busy('/reconcile-fingerprint')}
+            onClick={() => onAction('/reconcile-fingerprint', {})}
           >
-            采集特征
+            对齐官方指纹
           </Button>
         )}
-        {gpt ? null : (
-          <>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span>
-                  <Button
-                    size='sm'
-                    variant='outline'
-                    disabled={!officialCc || remote}
-                    loading={busy('/official-cc-bootstrap')}
-                    onClick={() =>
-                      onAction('/official-cc-bootstrap', {
-                        force: true,
-                        manual: true,
-                      })
-                    }
-                  >
-                    执行官方初装
-                  </Button>
-                </span>
-              </TooltipTrigger>
-              {remote ? (
-                <TooltipContent>{REMOTE_UNSUPPORTED_TEXT}</TooltipContent>
-              ) : !officialCc ? (
-                <TooltipContent>
-                  官方初装只支持完整 OAuth 凭证，当前实例为{' '}
-                  {credTypeLabel(credType)}
-                </TooltipContent>
-              ) : null}
-            </Tooltip>
-            <Button
-              size='sm'
-              variant='outline'
-              loading={busy('/reconcile-fingerprint')}
-              onClick={() => onAction('/reconcile-fingerprint', {})}
-            >
-              对齐官方指纹
-            </Button>
-          </>
-        )}
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span>
-              <Button
-                size='sm'
-                variant='outline'
-                disabled={!canRefresh}
-                loading={busy('/oauth/refresh')}
-                onClick={() => onAction('/oauth/refresh', {})}
-              >
-                刷新凭证
-              </Button>
-            </span>
-          </TooltipTrigger>
-          {refreshBlocked ? (
-            <TooltipContent>{refreshBlocked}</TooltipContent>
-          ) : null}
-        </Tooltip>
       </div>
       {gpt ? null : (
         <>

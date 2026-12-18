@@ -10,6 +10,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { meQueryOptions } from '@/features/auth/queries'
 import {
   localProxyFitsNode,
   proxyIsLocal,
@@ -26,6 +27,7 @@ import { useLocalProxyLabelOpts } from '@/features/proxies/use-vps-ip'
 const AUTO_EXIT = '__auto__'
 
 export type CreateExit = {
+  visible: boolean
   value: string
   setValue: (id: string) => void
   options: VmProxySnap[]
@@ -37,22 +39,30 @@ export type CreateExit = {
 
 /**
  * 创建槽位时的出口。本地代理固定第一，按目标节点标成「节点名local代理」。
+ * `/api/panel/proxies` 仅管理员可读（后端 acl.rs 对 user 一律 403），非管理员跳过请求并由后端自动分配。
  */
 export function useCreateExit(nodeId: string): CreateExit {
-  const px = useQuery(proxiesQueryOptions())
+  const me = useQuery(meQueryOptions())
+  const isAdmin = me.data?.role === 'admin'
+  const px = useQuery({
+    ...proxiesQueryOptions(),
+    enabled: isAdmin,
+  })
   const [picked, setPicked] = useState(AUTO_EXIT)
-  const proxies = px.data?.proxies || []
-  const tot = (px.data?.totals || {}) as Record<string, unknown>
-  const cfg = (px.data?.config || {}) as Record<string, unknown>
+  const proxies = isAdmin ? px.data?.proxies || [] : []
+  const tot = (isAdmin ? px.data?.totals || {} : {}) as Record<string, unknown>
+  const cfg = (isAdmin ? px.data?.config || {} : {}) as Record<string, unknown>
   const poolLimit = readPositive(
     tot,
     'bind_limit',
     readPositive(cfg, 'bind_limit', 5)
   )
   const labelOpts = useLocalProxyLabelOpts(nodeId || null)
-  const open = sortedProxiesByAvailability(proxies, '', poolLimit).filter(
-    (p) => p.id && proxyBindable(p) && proxyRemaining(p, '', poolLimit) > 0
-  )
+  const open = isAdmin
+    ? sortedProxiesByAvailability(proxies, '', poolLimit).filter(
+        (p) => p.id && proxyBindable(p) && proxyRemaining(p, '', poolLimit) > 0
+      )
+    : []
   // 本地代理每台 VPS 一条：只列目标机器自己的那条。节点那条还没建时退回
   // 通用 px-local，网关会把它落到该节点上。
   const target = nodeId || null
@@ -64,8 +74,10 @@ export function useCreateExit(nodeId: string): CreateExit {
       ? [...open.filter((p) => p.id === 'px-local'), ...own]
       : own
   // 选中的出口被删 / 绑满后退回自动分配，不提交一个必然被拒的 id。
-  const value = options.some((p) => p.id === picked) ? picked : AUTO_EXIT
+  const value =
+    isAdmin && options.some((p) => p.id === picked) ? picked : AUTO_EXIT
   return {
+    visible: isAdmin,
     value,
     setValue: setPicked,
     options,

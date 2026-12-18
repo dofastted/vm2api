@@ -119,8 +119,6 @@ import {
 import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
 import { resetNotice } from './reset-start-copy'
 
-const EMPTY_DASH = { data: undefined }
-
 function postVm<T = unknown>(id: string, path: string, body?: unknown) {
   return api<T>(`/api/panel/vms/${encodeURIComponent(id)}${path}`, {
     method: 'POST',
@@ -239,7 +237,7 @@ export function VmDetailBody({
       locale,
     }
   }, [vm.timezone, vm.timezone_source, vm.locale])
-  const test = useVmTestChat(vm)
+  const test = useVmTestChat(vm, tab === 'test')
   const refreshAll = async () => {
     await Promise.all([
       qc.invalidateQueries({ queryKey: vmQueryOptions(id).queryKey }),
@@ -318,19 +316,6 @@ export function VmDetailBody({
     onSuccess: async () => {
       toast.success('已保存名称')
       await refreshAll()
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-  const saveId = useMutation({
-    mutationFn: (nextId: string) =>
-      api(`/api/panel/vms/${encodeURIComponent(id)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ id: nextId }),
-      }),
-    onSuccess: async (_saved, nextId) => {
-      toast.success(`编号已改为 ${nextId}`)
-      await refreshAll()
-      await navigate({ to: '/vm/$id', params: { id: nextId } })
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -573,9 +558,7 @@ export function VmDetailBody({
           vm={vm}
           canEdit={perms.admin}
           saving={saveName.isPending}
-          savingId={saveId.isPending}
           onSave={(name) => saveName.mutate(name)}
-          onSaveId={(nextId) => saveId.mutate(nextId)}
         />
         <Tabs value={tab} onValueChange={onTabChange} className='min-w-0'>
           <TabsList className='w-full justify-start sm:w-fit'>
@@ -601,7 +584,6 @@ export function VmDetailBody({
             lifecycle={data.credential_lifecycle ?? vm.credential_lifecycle}
             acc={acc}
             proxy={proxy}
-            dash={EMPTY_DASH}
             now={now}
             cost={cost}
             split={split}
@@ -615,7 +597,7 @@ export function VmDetailBody({
             id={id}
             vm={vm}
             acc={acc}
-            dash={EMPTY_DASH}
+            active={tab === 'account'}
             credType={credType}
             officialCc={officialCc}
             tierKey={tierKey}
@@ -718,10 +700,6 @@ export function VmDetailBody({
                 vm={vm}
                 kernel={kernel}
                 proxy={proxy}
-                officialCc={officialCc}
-                credType={credType}
-                canRefresh={canRefresh}
-                refreshBlocked={refreshBlocked}
                 savingTimezone={saveTimezone.isPending}
                 onAction={act}
                 busy={busy}

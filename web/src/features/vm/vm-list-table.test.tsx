@@ -2653,6 +2653,7 @@ describe('VM list secondary info columns', () => {
     )
     expect(nameFieldAuto).toContain('placeholder="默认 vm-c-01"')
     expect(nameFieldAuto).not.toContain('value="vm-c-01"')
+    expect(nameFieldAuto).not.toContain('保存编号')
 
     const nameFieldCustom = renderView(
       <VmNameField

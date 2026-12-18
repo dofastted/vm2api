@@ -13,7 +13,7 @@ function vm(over: Partial<Vm> = {}): Vm {
 }
 
 describe('filterVms fleet chips', () => {
-  it('sorts current and legacy spend keys by lifetime cost', () => {
+  it('sorts total spend key by lifetime cost', () => {
     const high = vm({
       id: 'high',
       window_7d_cost: 1,
@@ -24,12 +24,10 @@ describe('filterVms fleet chips', () => {
       window_7d_cost: 28,
       lifetime_usage: { cost: 30, tokens: 99 },
     })
-    for (const key of ['total', 'cost7'] as const) {
-      expect(sortVms([low, high], key, 'desc').map((row) => row.id)).toEqual([
-        'high',
-        'low',
-      ])
-    }
+    expect(sortVms([low, high], 'total', 'desc').map((row) => row.id)).toEqual([
+      'high',
+      'low',
+    ])
   })
 
   const pool = vm({ id: 'pool', schedule_state: 'on', schedulable: true })

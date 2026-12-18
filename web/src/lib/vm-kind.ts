@@ -459,3 +459,11 @@ export function catalogForVm<T extends { id: string; family?: string }>(
     isGptCatalogId(item.id, item.family) ? gpt : !gpt
   )
 }
+
+/** 远端槽位上被后端 409 `remote_unsupported` 拒绝的操作统一用这句说明。 */
+export const REMOTE_UNSUPPORTED_TEXT = '远端节点暂不支持'
+
+/** `node_id` 为空 / 缺省即本机。 */
+export function isRemoteVm(vm: Pick<Vm, 'node_id'> | null | undefined) {
+  return !!vm?.node_id
+}

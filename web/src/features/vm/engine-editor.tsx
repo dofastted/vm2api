@@ -12,7 +12,7 @@ import {
   startVmKernelSwitch,
   type VmKernelSwitchJob,
 } from '@/lib/api'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isRemoteVm, REMOTE_UNSUPPORTED_TEXT } from '@/lib/vm-kind'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/confirm-dialog'
@@ -32,7 +32,6 @@ import {
   inferenceEnginePatchValue,
   normalizeInferenceEngine,
 } from '@/features/vm/engine-contract'
-import { isRemoteVm, REMOTE_UNSUPPORTED_TEXT } from '@/features/vm/placement'
 import {
   cragHostStatusQueryOptions,
   vmCragLicenseQueryOptions,

@@ -119,8 +119,9 @@ export function HealthAxis({ range }: { range: VmHealthRange }) {
 function HealthCard({ vm }: { vm: Vm }) {
   const [range, setRange] = useState<VmHealthRange>('24h')
   const q = useQuery(vmHealthQueryOptions(vm.id, range, Boolean(vm.gemini)))
-  const slots = range === '7d' ? 84 : 48
-  const slotMin = q.data?.slot_min ?? (range === '7d' ? 120 : 30)
+  const displayRange = q.data?.range ?? range
+  const slots = displayRange === '7d' ? 84 : 48
+  const slotMin = q.data?.slot_min ?? (displayRange === '7d' ? 120 : 30)
   const s = healthSummary(q.data?.buckets ?? null, slots)
   const startMs = q.data ? Date.parse(q.data.start) : null
   return (
@@ -171,7 +172,7 @@ function HealthCard({ vm }: { vm: Vm }) {
               />
             ))}
           </div>
-          <HealthAxis range={range} />
+          <HealthAxis range={displayRange} />
           <div className='mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4'>
             <div>
               <span className={KV_LABEL}>成功率</span>
@@ -670,7 +671,7 @@ export function VmRowDetail({
       role='region'
       aria-label={`${vm.id} 明细`}
       className={cn(
-        'border-b py-3 pr-3 sm:pr-4',
+        'animate-vm-row-detail-in border-b py-3 pr-3 sm:pr-4',
         isOps
           ? 'border-border bg-[color:var(--ops-drawer-bg)] pl-3 sm:pl-4'
           : 'border-border/40 bg-muted/40 pl-3 sm:pl-12'
