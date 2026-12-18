@@ -89,9 +89,10 @@ pub(super) fn passive_quota_headers_write_under_dataplane_source() {
 }
 
 /// The official `/usage` probe admission bridge end to end: a persisted probe row whose
-/// official window reads rejected/100% (the wrap-kernel path never flows passive headers)
-/// must drive the engine's existing quota gate through a `DataPlane` telemetry batch, and
-/// a later recovery probe must reopen the node.
+/// official window reads rejected/100% (e.g. an idle slot, or a `wrap` 429 whose kernel error
+/// carries no passive `anthropic-ratelimit-unified-*` headers) must drive the engine's existing
+/// quota gate through a `DataPlane` telemetry batch, and a later recovery probe must reopen the
+/// node.
 pub(super) fn official_probe_admission_gates_and_recovers() {
     use vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission;
 

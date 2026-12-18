@@ -1,3 +1,4 @@
+use crate::anthropic_rate_limits::AnthropicResponseHeadersTap;
 use crate::api_direct::{ApiDirectClient, UpstreamTlsMode};
 use crate::codex_rate_limits::{CodexRateLimitTap, FrameQuotaCell};
 use crate::codex_uds::CodexUdsClient;
@@ -528,6 +529,66 @@ impl FailoverRunner {
         (tap, cell)
     }
 
+    /// Build the passive in-stream quota observer for one Claude dataplane attempt (#4590).
+    ///
+    /// `wrap` slots (`kin-kernel` + `cli-node`) carry the upstream `anthropic-ratelimit-unified-*`
+    /// headers only inside the SSE body (`event: response_headers`, after `message_stop`). Every
+    /// such frame feeds the same two sinks as dispatch-time response headers: the scheduler
+    /// (`DataPlane` telemetry) and the `accounts.extra` write-behind. The returned cell lets the
+    /// attempt's lease release treat the frame as its newest reading, as for Codex (#4496).
+    pub fn anthropic_response_headers_tap(
+        &self,
+        node_key: NodeKey,
+        vm_id: &str,
+        request_started_at_ms: u64,
+    ) -> (AnthropicResponseHeadersTap, FrameQuotaCell) {
+        let cell: FrameQuotaCell = Arc::default();
+        let engine = Arc::clone(&self.engine);
+        let hook = self.anthropic_quota_persist_hook.clone();
+        let account = self.anthropic_quota_account(node_key.as_str(), vm_id);
+        let vm_id = vm_id.to_owned();
+        let sink = Arc::clone(&cell);
+        let tap = AnthropicResponseHeadersTap::new(Box::new(move |headers: &HeaderMap| {
+            let now_ms = engine.now_ms();
+            let _ = apply_upstream_response_telemetry(
+                &engine,
+                node_key.clone(),
+                StatusCode::OK,
+                headers,
+                None,
+            );
+            if let Some(hook) = hook.as_ref()
+                && let Some(ev) = extract_anthropic_quota_persist_event(
+                    &vm_id,
+                    &account,
+                    StatusCode::OK,
+                    headers,
+                    now_ms,
+                    request_started_at_ms,
+                )
+            {
+                hook(ev);
+            }
+            if let Some(q) = to_scheduler_quota_headers_with_context(headers, None, now_ms) {
+                *sink.lock() = Some(q);
+            }
+        }));
+        (tap, cell)
+    }
+
+    /// The account a Claude node's passive quota samples belong to: the node's configured
+    /// `account_session_key` at dispatch time (the scheduler's passive sample key); nodes without
+    /// one fall back to the slot id like `resolveAccountSessionKey`.
+    fn anthropic_quota_account(&self, node_key: &str, vm_id: &str) -> String {
+        let snapshot = self.engine.config_snapshot();
+        snapshot
+            .get_node(node_key)
+            .and_then(|n| n.account_session_key.as_deref())
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or(vm_id)
+            .to_owned()
+    }
+
     /// Emit the passive `anthropic-ratelimit-unified-*` snapshot of an Anthropic upstream response
     /// to the non-blocking `accounts.extra` write-behind (#4016). The account is the node's
     /// configured `account_session_key` at dispatch time (the scheduler's passive sample key);
@@ -543,15 +604,10 @@ impl FailoverRunner {
         let Some(ref hook) = self.anthropic_quota_persist_hook else {
             return;
         };
-        let snapshot = self.engine.config_snapshot();
-        let account = snapshot
-            .get_node(node_key)
-            .and_then(|n| n.account_session_key.as_deref())
-            .filter(|a| !a.trim().is_empty())
-            .unwrap_or(vm_id);
+        let account = self.anthropic_quota_account(node_key, vm_id);
         if let Some(ev) = extract_anthropic_quota_persist_event(
             vm_id,
-            account,
+            &account,
             status,
             headers,
             self.engine.now_ms(),

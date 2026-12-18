@@ -30,9 +30,10 @@ use vm2_sched_helpers::dataplane::uds::{KernelClient, TransportError, token_head
 /// Push a hard official-quota admission fact into the scheduler engine as a `DataPlane`
 /// telemetry batch: the official `/usage` probe observed rejected/100% on 5h/7d while no newer
 /// traffic header sample exists. The existing quota gates (`anthropic_quota_gate`) then
-/// exclude the node until its reset timestamp. This closes the loop where a wrap slot's probe
-/// says 100% but the scheduler keeps dispatching because the kernel path never flows passive
-/// `anthropic-ratelimit-unified-*` headers back. Pure glue over
+/// exclude the node until its reset timestamp. This closes the loop where a slot's probe says
+/// 100% but no fresh passive `anthropic-ratelimit-unified-*` sample arrives: an idle slot, or a
+/// `wrap` 429 whose kernel error response carries none (successful `wrap` responses deliver
+/// them in-stream as `event: response_headers`, #4590). Pure glue over
 /// [`vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission`].
 pub fn push_official_quota_admission(
     engine: &SchedulerEngine,
