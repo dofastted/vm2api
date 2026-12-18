@@ -348,6 +348,10 @@ fn quota_telemetry_from_sample(
             .as_ref()
             .map(|c| c.balance.as_deref().map(CompactString::from)),
         quota_official_probe: Some(true),
+        quota_sampled_at_ms: sample
+            .updated_at_ms
+            .filter(|ms| *ms > 0)
+            .map(|ms| ms as u64),
         ..Default::default()
     })
 }
@@ -925,17 +929,11 @@ impl CodexCooldownRevalidator {
                         action = "cleared";
                         cleared_count += 1;
                         self.tracked.lock().remove(&cand.node_key);
-                        // The penalty is gone, but the scheduler keeps the stale reading that
-                        // closed the quota gate and nothing refreshes it for a slot without
-                        // traffic. Install the sample this probe just verified so the gate
-                        // reopens with it.
-                        if let Ok(sample) = &sample_res {
-                            push_fresh_quota_sample(
-                                &cp.engine,
-                                NodeKey::from(cand.node_key.as_str()),
-                                sample,
-                            );
-                        }
+                        // The penalty is gone; the reading that closed the quota gate was
+                        // already replaced when the probe persisted its sample
+                        // (`persist_quota_snapshot_and_runtime` → `push_persisted_quota_reading`,
+                        // ordered against newer traffic samples). Pushing it again here would
+                        // overwrite a traffic reading that arrived since.
                         cp.notify_topology_resync(
                             "quota_cooldown_revalidated",
                             &["scheduler_pools", "vms"],
@@ -1265,6 +1263,32 @@ mod tests {
                 .iter()
                 .all(Option::is_none),
             "a probe reading is not a traffic observation"
+        );
+    }
+
+    /// A refresh sampled before a traffic response that already moved the node to 100% (the
+    /// reset-credit detail request and the writes run in between) must not reopen the gate.
+    #[test]
+    fn a_refresh_sampled_before_a_newer_traffic_frame_keeps_the_traffic_reading() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        let sampled_at = now - 5_000;
+        // The in-stream `codex.rate_limits` frame lands after the wham response was read.
+        push_passive_reading(&engine, 100.0, 40.0, Some(now + 3_600_000), None);
+        // No spendable credits on the account: the windows alone decide the gate.
+        let (usage, _) = refreshed_usage(sampled_at, 30.0, 12.0);
+
+        push_persisted_quota_reading(&engine, "vm-test", &usage, None, sampled_at as i64);
+
+        let node = live_node(&engine);
+        assert_eq!(
+            node.quota_util_5h_pct, 100.0,
+            "older probe must not reopen the gate"
+        );
+        assert_eq!(node.quota_util_7d_pct, 40.0);
+        assert!(
+            node.restrict_reasons
+                .contains(&scheduler_proto::RestrictReason::QuotaGateReached)
         );
     }
 

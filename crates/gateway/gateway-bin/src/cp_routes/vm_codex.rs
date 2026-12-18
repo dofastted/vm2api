@@ -1272,6 +1272,9 @@ async fn query_openai_quota_upstream(
                 })?;
             let status = usage_resp.status().as_u16();
             let usage_payload: Value = usage_resp.json().await.unwrap_or(Value::Null);
+            // The reading's own time: the reset-credit detail request and the writes below
+            // run after it, and traffic seen meanwhile is newer than this reading.
+            let sampled_at_ms = CpRoutesState::now_ms();
             if status == 401 || status == 403 {
                 return Err(QuotaFail::new(
                     map_upstream_status(status),
@@ -1290,11 +1293,11 @@ async fn query_openai_quota_upstream(
                 Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
                 _ => None,
             };
-            Ok((usage_payload, detail_payload))
+            Ok((usage_payload, detail_payload, sampled_at_ms))
         }
     };
 
-    let (usage_payload, detail_payload) =
+    let (usage_payload, detail_payload, sampled_at_ms) =
         match fetch_pair(slot.access.clone(), slot.account_id.clone()).await {
             Ok(pair) => pair,
             Err(err) if err.code == "upstream_auth" && rotate && !slot.refresh.is_empty() => {
@@ -1335,7 +1338,7 @@ async fn query_openai_quota_upstream(
             Err(err) => return Err(err),
         };
 
-    let now_ms = CpRoutesState::now_ms();
+    let now_ms = sampled_at_ms;
     let rate_limit = usage_payload
         .get("rate_limit")
         .or_else(|| usage_payload.get("rateLimit"))
