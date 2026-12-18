@@ -1,10 +1,11 @@
+import { execFile } from 'node:child_process'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import zlib from 'node:zlib'
 
-const gzipAsync = promisify(zlib.gzip)
+const execFileAsync = promisify(execFile)
 const brotliCompressAsync = promisify(zlib.brotliCompress)
 
 const TARGET_EXTS = new Set(['.js', '.css', '.html', '.svg', '.json'])
@@ -35,6 +36,19 @@ async function writeSidecarIfSmaller(sidecarPath, compressed, rawLen) {
   return false
 }
 
+async function gzipFile9n(filePath, rawLen) {
+  const maxBuffer = Math.max(
+    4 * 1024 * 1024,
+    rawLen + Math.ceil(rawLen * 0.05) + 1024 * 1024
+  )
+  const { stdout } = await execFileAsync(
+    'gzip',
+    ['-9n', '-c', '--', filePath],
+    { encoding: 'buffer', maxBuffer }
+  )
+  return stdout
+}
+
 async function compressFile(filePath) {
   const raw = await fsp.readFile(filePath)
   if (raw.byteLength === 0) {
@@ -53,7 +67,7 @@ async function compressFile(filePath) {
         [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.byteLength,
       },
     }),
-    gzipAsync(raw, { level: 9 }),
+    gzipFile9n(filePath, raw.byteLength),
   ])
 
   const [br, gz] = await Promise.all([
