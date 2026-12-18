@@ -1,5 +1,10 @@
 use super::*;
-use gateway_ir::FlatResultCollector;
+use crate::wire::{ClientResponseRenderer, ClientStreamEncoder};
+use bytes::BytesMut;
+use gateway_ir::{
+    CanonicalStreamError, CollectedFlatResponse, FlatResultCollector, FlatStopReason,
+    FlatStreamEvent, FlatUsage,
+};
 use http::HeaderValue;
 
 #[test]
