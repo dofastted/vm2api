@@ -750,14 +750,13 @@ impl CodexKernelSupervisor {
         let owner = self.slot_owner(vm_id);
         let shared_paths = self.shared_paths();
         let ps_paths = self.per_slot_paths(vm_id);
-        let explicit_aliased =
-            runtime_socket.is_some_and(|p| sockets_alias(p, &shared_paths.sock_path));
-        let effective_per_slot_sock: &Path = match runtime_socket {
-            Some(p) if !explicit_aliased && p.exists() => p,
-            _ => &ps_paths.sock_path,
-        };
-        let aliased =
-            explicit_aliased || sockets_alias(effective_per_slot_sock, &shared_paths.sock_path);
+        // Never silently fall back from a configured explicit custom `kernel_socket` to a stale
+        // default per-slot socket when the explicit path does not exist: inference (`codex_uds.rs`)
+        // picks the live shared daemon in that case, never the stale default per-slot socket.
+        let effective_per_slot_sock: &Path = runtime_socket.unwrap_or(&ps_paths.sock_path);
+        let explicit_custom_override =
+            runtime_socket.is_some_and(|p| p != ps_paths.sock_path.as_path());
+        let aliased = sockets_alias(effective_per_slot_sock, &shared_paths.sock_path);
 
         if let Some(shared) = self.shared_account_health(vm_id).await {
             if shared.status != 404 {
@@ -790,7 +789,7 @@ impl CodexKernelSupervisor {
                     serving_mode: CodexKernelMode::Shared,
                     health: shared,
                     shared_account_missing: Some(missing),
-                    idle: owner.is_none(),
+                    idle: owner.is_none() && !explicit_custom_override,
                     tracked_owner: owner,
                     healthy: false,
                 };
@@ -808,7 +807,7 @@ impl CodexKernelSupervisor {
                     healthy: true,
                 };
             }
-            let idle = owner.is_none() && per_slot.is_not_listening();
+            let idle = owner.is_none() && !explicit_custom_override && per_slot.is_not_listening();
             return CodexKernelDiagnosis {
                 serving_mode: CodexKernelMode::Shared,
                 health: shared,
@@ -3307,6 +3306,53 @@ mod diagnose_kernel_tests {
         );
 
         custom_task.abort();
+        per_slot_task.abort();
+        shared_task.abort();
+    }
+
+    #[tokio::test]
+    async fn followup_p1_missing_explicit_custom_kernel_socket_does_not_fall_back_to_stale_default_socket()
+     {
+        let _gate = TEST_FORK_LISTENER_GATE.write().await;
+        let fx = Fixture::new();
+        let (_s, shared_task) = fx.shared((
+            404,
+            r#"{"error":{"code":"account_unknown","message":"unknown account vm-a","type":"kin_error"}}"#,
+        ));
+        let (per_slot_hits, per_slot_task) =
+            fx.per_slot((200, r#"{"ok":true,"abi":1,"vm_id":"vm-a","proxy_ok":true}"#));
+
+        // Explicit custom `kernel_socket` does NOT exist on disk. Inference (`codex_uds.rs`) routes
+        // to the live shared daemon (404), never to the stale default per-slot socket.
+        let missing_custom = fx.root.join("missing-custom.sock");
+        assert!(!missing_custom.exists());
+        let vm = json!({
+            "id": "vm-a",
+            "kernel_socket": missing_custom.to_string_lossy(),
+            "runtime": { "type": "host" }
+        });
+
+        let fact = crate::cp_wire::diagnose::codex_kernel_health_for_vm(&fx.sup, &vm).await;
+        assert_eq!(
+            fact["ok"], false,
+            "missing custom kernel_socket must not report healthy via stale default socket: {fact}"
+        );
+        assert_eq!(fact["mode"], "shared", "{fact}");
+        assert_ne!(fact["idle"], true, "{fact}");
+        assert_eq!(
+            per_slot_hits.load(Ordering::SeqCst),
+            0,
+            "stale default per-slot socket must not be probed when explicit custom socket is missing"
+        );
+        let check = crate::cp_wire::diagnose::kernel_check("codex", true, &fact, false);
+        assert_eq!(check["status"], "error", "{check}");
+        assert_eq!(check["code"], "codex_kernel_unhealthy", "{check}");
+        let (slotexec_ok, slotexec_st, slotexec_code) =
+            crate::cp_wire::slotexec::codex_kernel_slotexec_check(&fact);
+        assert!(!slotexec_ok, "slotexec must not mark ready");
+        assert_eq!(slotexec_st, "error");
+        assert_eq!(slotexec_code, Some("codex_kernel_unhealthy"));
+
         per_slot_task.abort();
         shared_task.abort();
     }
