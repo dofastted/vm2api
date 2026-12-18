@@ -107,12 +107,11 @@ describe('/overview route loader', () => {
     })
   }
 
-  function runOverviewLoader(queryClient: QueryClient, preload = false) {
+  function runOverviewLoader(queryClient: QueryClient) {
     const loader = OverviewRoute.options.loader as unknown as (arg: {
       context: { queryClient: QueryClient }
-      preload: boolean
-    }) => Promise<unknown>
-    return loader({ context: { queryClient }, preload })
+    }) => void | Promise<void>
+    return loader({ context: { queryClient } })
   }
 
   it('skips dashboard prefetch when session is absent or role lacks overview view', async () => {
