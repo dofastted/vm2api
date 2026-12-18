@@ -890,7 +890,10 @@ fn pick_window(w: Option<&Value>, now_ms: i64) -> Option<QuotaWindowTuple> {
     Some((used, after, win_mins, reset_at))
 }
 
-fn build_extra_and_usage(rate_limit: &Value, now_ms: i64) -> (Map<String, Value>, Value) {
+pub(crate) fn build_extra_and_usage(
+    rate_limit: &Value,
+    now_ms: i64,
+) -> (Map<String, Value>, Value) {
     let primary = pick_window(
         rate_limit
             .get("primary_window")
@@ -1161,6 +1164,9 @@ async fn persist_quota_snapshot_and_runtime(
     if let Ok(committed) = cp.vm2_store.codex_slot_runtime().upsert(&rec).await {
         committed.publish(cp.vm2_store.cache().as_ref());
     }
+    crate::codex_cooldown_revalidation::push_persisted_quota_reading(
+        &cp.engine, vm_id, usage, credits, now_ms,
+    );
     cp.notify_topology_resync("openai_quota_updated", &["codex_slot_runtime", "vms"]);
 }
 

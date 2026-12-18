@@ -549,6 +549,7 @@ async fn execute_images_authorized(
                 &parts.headers,
                 ActionAcquireSpec {
                     request_id: req_id.clone(),
+                    codex_body: None,
                     attempt_no: attempt_idx as u32,
                     model_family: ModelFamily::Gemini,
                     protocol: "openai.images",

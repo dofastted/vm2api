@@ -366,6 +366,7 @@ impl FailoverRunner {
             gap_config,
             origin_pool_id,
             effective_device_id,
+            machine_id,
             inbound_body_json_arc,
             caller_identity,
             effective_pre_session_id,
@@ -995,7 +996,7 @@ impl FailoverRunner {
                 machine_id: if attempt_no > 1 {
                     None
                 } else {
-                    effective_device_id.clone()
+                    machine_id.clone()
                 },
                 session_id: session_id.clone(),
                 legacy_session_id: effective_legacy_session_id.clone(),

@@ -1703,7 +1703,12 @@ async fn codex_uds_dispatch_responses_injects_client_environment_from_computer_p
 
     let mut envelope = sample_codex_envelope();
     envelope.account = None;
-    envelope.options = None;
+    envelope.options = Some(CodexKernelOptions {
+        client_features: Some(true),
+        installation_id: Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into()),
+        ..Default::default()
+    });
+    envelope.request_id = Some("request-ce-01".into());
 
     let resp = client
         .dispatch_responses(
@@ -1746,6 +1751,15 @@ async fn codex_uds_dispatch_responses_injects_client_environment_from_computer_p
     assert_eq!(reqs.len(), 3, "initial + 409 retry + explicit override");
 
     for req in &reqs[0..2] {
+        assert_eq!(req["request_id"], "request-ce-01");
+        assert_eq!(
+            req["body"]["client_metadata"]["x-codex-installation-id"],
+            install_id
+        );
+        let turn: serde_json::Value =
+            serde_json::from_str(req["headers"]["x-codex-turn-metadata"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(turn["installation_id"], install_id);
         assert_eq!(
             req["options"]["client_environment"],
             serde_json::json!({

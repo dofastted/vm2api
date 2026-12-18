@@ -1755,10 +1755,7 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
                     );
                     (
                         StatusCode::OK,
-                        [(
-                            header::CONTENT_TYPE,
-                            HeaderValue::from_static("text/event-stream"),
-                        )],
+                        [("content-type", "text/event-stream"), ("x-request-id", "provider-u1")],
                         Body::from(sse),
                     )
                 }
@@ -2082,11 +2079,13 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         Some(wired.dataplane.clone()),
     )
     .with_dataplane_platforms(DataplanePlatforms::all());
-    let app = build_gateway_router(state);
+    let app = build_gateway_router(state.clone());
 
     // A) `zstd`-compressed `POST /v1/responses` + NativeRedactor scrub + SseRedactionRestorer restore!
-    let raw_responses_json = r#"{"model":"gpt-5.4","stream":true,"instructions":"Follow repo rules","input":"Check SECRET_TOKEN_XYZ999 status"}"#;
+    // A short tool-free request would be an ephemeral probe and skip sticky writes.
+    let raw_responses_json = r#"{"model":"gpt-5.4","stream":true,"tools":[{"type":"function","name":"status"}],"instructions":"Follow repo rules","input":"Check SECRET_TOKEN_XYZ999 status"}"#;
     let zstd_compressed = zstd::stream::encode_all(raw_responses_json.as_bytes(), 1).unwrap();
+    let (_, mut scheduler_events) = engine.subscribe_events(None).unwrap();
     let z_resp = app
         .clone()
         .oneshot(
@@ -2095,6 +2094,11 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
                 .uri("/v1/responses")
                 .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
                 .header(header::CONTENT_ENCODING, "zstd")
+                .header("x-request-id", "gateway-u1")
+                .header("x-client-request-id", "client-u1")
+                .header("x-machine-id", "machine-u1")
+                .header("x-device-id", "device-u1")
+                .header("session_id", "session-u1")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(zstd_compressed))
                 .unwrap(),
@@ -2102,6 +2106,7 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         .await
         .unwrap();
     assert_eq!(z_resp.status(), StatusCode::OK);
+    assert_eq!(z_resp.headers()["x-request-id"], "gateway-u1");
     let z_sse = String::from_utf8(
         z_resp
             .into_body()
@@ -2127,12 +2132,39 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     {
         let caps = codex_captured.lock().unwrap();
         assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0]["request_id"], "gateway-u1");
+        assert_eq!(caps[0]["headers"]["x-client-request-id"], "client-u1");
         let raw_cap = caps[0].to_string();
         assert!(
             !raw_cap.contains("SECRET_TOKEN_XYZ999") && raw_cap.contains("[[KIN_REDACT_0001]]"),
             "upstream Codex kernel must only see redacted placeholder: {raw_cap}"
         );
     }
+
+    // An installation sent on one WS turn must not be inherited by the next turn.
+    let (ws_task, mut socket, _) = open_warmed_responses_ws(state, raw_key).await;
+    let installation = "11111111-2222-4333-8444-555555555555";
+    for metadata in [json!({"x-codex-installation-id": installation}), json!({})] {
+        let frame = json!({
+            "type": "response.create",
+            "response": { "model": "gpt-5.4", "input": "Check status", "client_metadata": metadata }
+        });
+        rfc6455_write_masked_text(&mut socket, &frame.to_string()).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event: Value =
+                    serde_json::from_str(&rfc6455_read_server_text(&mut socket).await).unwrap();
+                assert_ne!(event["type"], "error");
+                if event["type"] == "response.completed" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("WS response.completed");
+    }
+    assert_responses_ws_close_reply(socket).await;
+    ws_task.abort();
 
     // B) Cross-protocol `POST /v1/chat/completions` -> Claude `claude-sonnet-4-6`!
     let chat_resp = app
@@ -2505,6 +2537,50 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
 
     let _ = ModelFamily::Claude;
     wired.stop_background_jobs();
+    wired
+        .store
+        .logs
+        .drain(Duration::from_secs(5))
+        .await
+        .unwrap();
+    let turns = codex_captured.lock().unwrap().clone();
+    assert_eq!(turns.len(), 3);
+    assert_ne!(turns[1]["request_id"], turns[2]["request_id"]);
+    let client = pg.pool.get().await.unwrap();
+    for (turn, device) in turns
+        .iter()
+        .zip([Some("device-u1"), Some(installation), None])
+    {
+        let turn_id = turn["request_id"].as_str().unwrap();
+        let row = client
+            .query_one(
+                "SELECT u.id, u.inbound_device_id, a.hop_request_id, a.provider_request_id
+                 FROM usage_logs u JOIN request_attempts a USING (request_id)
+                 WHERE u.request_id = $1",
+                &[&turn_id],
+            )
+            .await
+            .unwrap();
+        assert!(!row.get::<_, &str>(0).is_empty());
+        assert_ne!(row.get::<_, &str>(0), turn_id);
+        assert_eq!(row.get::<_, Option<&str>>(1), device);
+        assert_eq!(row.get::<_, Option<&str>>(2), Some(turn_id));
+        assert_eq!(row.get::<_, Option<&str>>(3), Some("provider-u1"));
+    }
+    drop(client);
+    assert!(
+        std::iter::from_fn(|| scheduler_events.try_recv().ok())
+            .any(|event| event.request_id.as_deref() == Some("gateway-u1"))
+    );
+    assert!(
+        engine
+            .query_sticky(&scheduler_proto::StickyQuery {
+                machine_id: Some("machine-u1".into()),
+                ..Default::default()
+            })
+            .total
+            > 0
+    );
     codex_uds_task.abort();
     gemini_uds_task.abort();
     ant_task.abort();
@@ -7639,10 +7715,13 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         app.clone()
             .oneshot(
                 Request::post("/v1/alpha/search")
+                    .header("x-request-id", "search-retry")
+                    .header("x-codex-installation-id", "11111111-2222-4333-8444-555555555555")
+                    .header("x-codex-turn-metadata", r#"{"installation_id":"22222222-2222-4333-8444-555555555555","log_id":"private-log","turn_id":"first-turn"}"#)
                     .header("x-api-key", raw_all)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"model":"gpt-5.4","query":"Lookup SECRET_P2_999","prompt_cache_key":"drop-me","store":false}"#,
+                        r#"{"model":"gpt-5.4","query":"Lookup SECRET_P2_999","prompt_cache_key":"drop-me","store":false,"log_id":"private-log","machine_id":"private-machine"}"#,
                     ))
                     .unwrap(),
             )
@@ -7658,6 +7737,27 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         assert_eq!(cap.len(), 2, "expected failover cvm_fail -> cvm_ok");
         assert_eq!(cap[0].0, "cvm_fail:search");
         assert_eq!(cap[1].0, "cvm_ok:search");
+        for (_, envelope) in cap.iter() {
+            assert_eq!(envelope["request_id"], "search-retry");
+            let turn: Value = serde_json::from_str(
+                envelope["headers"]["x-codex-turn-metadata"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                turn["installation_id"],
+                "22222222-2222-4333-8444-555555555555"
+            );
+            assert!(turn.get("log_id").is_none());
+            assert!(envelope["body"].get("log_id").is_none());
+            assert!(envelope["body"].get("machine_id").is_none());
+            assert!(
+                !envelope
+                    .to_string()
+                    .contains("11111111-2222-4333-8444-555555555555")
+            );
+        }
         assert!(cap[1].1["body"].get("prompt_cache_key").is_none());
         assert!(cap[1].1["body"].get("store").is_none());
         assert!(
@@ -7898,6 +7998,17 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     let _ = wired.store.logs.flush_one_batch().await;
     let vias: Vec<String> = {
         let client = pg.pool.get().await.unwrap();
+        let search = client
+            .query_one(
+                "SELECT inbound_device_id FROM usage_logs WHERE request_id = 'search-retry'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            search.get::<_, Option<&str>>(0),
+            Some("11111111-2222-4333-8444-555555555555")
+        );
         let rows = client
             .query("SELECT via FROM usage_logs ORDER BY created_at ASC", &[])
             .await

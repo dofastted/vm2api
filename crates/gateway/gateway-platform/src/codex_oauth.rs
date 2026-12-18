@@ -695,10 +695,9 @@ impl CodexOAuthBuilder {
         obj.retain(|k, _| !is_codex_passthrough_stripped_key(k));
         if let Some(Value::Object(meta_obj)) = obj.get_mut("metadata") {
             meta_obj.retain(|k, _| {
-                !matches!(
-                    k.trim().to_ascii_lowercase().as_str(),
-                    "user_id" | "device_id" | "installation_id"
-                )
+                let lower = k.trim().to_ascii_lowercase();
+                !matches!(lower.as_str(), "user_id" | "installation_id")
+                    && !is_codex_local_identity_key(&lower)
             });
             if meta_obj.is_empty() {
                 obj.remove("metadata");
@@ -1734,7 +1733,6 @@ static CODEX_PASSTHROUGH_STRIPPED_KEYS: LazyLock<HashSet<&'static str>> = LazyLo
         "projectid",
         "user_id",
         "userid",
-        "device_id",
         "x-oai-is",
         "x-oai-is-update",
         "x-oai-attestation",
@@ -1783,7 +1781,6 @@ static CODEX_PASSTHROUGH_STRIPPED_KEYS: LazyLock<HashSet<&'static str>> = LazyLo
         "inbound_anthropic_betas",
         "inbound_builtin_task_kind",
         "inbound_compaction_trigger",
-        "request_id",
         "pool_id",
         "api_key_id",
         "owner_scope",
@@ -1827,10 +1824,55 @@ static CODEX_PASSTHROUGH_STRIPPED_KEYS: LazyLock<HashSet<&'static str>> = LazyLo
     ])
 });
 
+fn is_codex_local_identity_key(key: &str) -> bool {
+    matches!(
+        key,
+        "device_id"
+            | "deviceid"
+            | "machine_id"
+            | "machineid"
+            | "meachine_id"
+            | "meachineid"
+            | "log_id"
+            | "logid"
+            | "request_id"
+            | "requestid"
+    )
+}
+
+/// Account operations have no client identity overrides. Their account ref selects the installation.
+pub fn strip_codex_account_op_identity(body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let keep = |key: &String, _: &mut Value| {
+        let lower = key.trim().to_ascii_lowercase();
+        !is_codex_local_identity_key(&lower)
+            && !matches!(
+                lower.as_str(),
+                "x-codex-installation-id"
+                    | "installation_id"
+                    | "installationid"
+                    | "ws_request_header_x_codex_installation_id"
+                    | "x-codex-turn-metadata"
+                    | "turn_metadata"
+                    | "turnmetadata"
+                    | "user_id"
+            )
+    };
+    obj.retain(keep);
+    for name in ["metadata", "client_metadata"] {
+        if let Some(Value::Object(meta)) = obj.get_mut(name) {
+            meta.retain(keep);
+        }
+    }
+}
+
 fn is_codex_passthrough_stripped_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
     lower.starts_with("inbound_cc_")
         || lower.starts_with("inbound_claude_code_")
+        || is_codex_local_identity_key(&lower)
         || CODEX_PASSTHROUGH_STRIPPED_KEYS.contains(lower.as_str())
 }
 
@@ -2152,6 +2194,7 @@ pub fn rewrite_codex_turn_metadata_installation_id(raw: Option<&str>, device_id:
     if let Some(existing) = raw.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(mut val) = serde_json::from_str::<Value>(existing) {
             if let Some(obj) = val.as_object_mut() {
+                obj.retain(|key, _| !is_codex_local_identity_key(&key.to_ascii_lowercase()));
                 obj.insert(
                     "installation_id".to_owned(),
                     Value::String(device_id.to_owned()),
@@ -2188,6 +2231,7 @@ pub fn inject_codex_client_metadata(
             if let Ok(mut val) = serde_json::from_str::<Value>(raw.trim()) {
                 if let Some(obj) = val.as_object_mut() {
                     obj.remove("installation_id");
+                    obj.retain(|key, _| !is_codex_local_identity_key(&key.to_ascii_lowercase()));
                     if let Some(s) = serialize_ascii_json_string(&val) {
                         headers.insert("x-codex-turn-metadata".to_owned(), s);
                     }
@@ -2208,6 +2252,7 @@ pub fn inject_codex_client_metadata(
         _ => Map::new(),
     };
     let has_existing_install = meta.contains_key("x-codex-installation-id");
+    meta.retain(|key, _| !is_codex_local_identity_key(&key.to_ascii_lowercase()));
     if !guardian_sampler || has_existing_install {
         meta.insert(
             "x-codex-installation-id".to_owned(),
@@ -2228,6 +2273,7 @@ pub fn inject_codex_client_metadata(
                     *s = rewrite_codex_turn_metadata_installation_id(Some(s.as_str()), device_id);
                 }
                 Value::Object(obj) => {
+                    obj.retain(|key, _| !is_codex_local_identity_key(&key.to_ascii_lowercase()));
                     if obj.contains_key("installation_id") || !guardian_sampler {
                         obj.insert(
                             "installation_id".to_owned(),
@@ -2321,13 +2367,17 @@ pub fn assemble_codex_outbound_headers(
         .map(str::trim)
         .filter(|id| !id.is_empty());
 
+    // Match the kernel's independent gates for body/turn metadata and the standalone header.
+    let client_features = envelope.options.as_ref().and_then(|o| o.client_features);
     let turn_metadata = header_non_empty("x-codex-turn-metadata").map(|raw| {
-        if let Some(dev_id) = installation_id {
+        if let Some(dev_id) = installation_id.filter(|_| client_features != Some(false)) {
             rewrite_codex_turn_metadata_installation_id(Some(raw), dev_id)
         } else {
             raw.to_owned()
         }
     });
+    let installation_id =
+        installation_id.filter(|_| !is_codex_guardian_sampler_headers(&envelope.headers));
 
     let body_subagent = envelope.body.client_metadata_str("x-openai-subagent");
     let body_responses_lite = envelope
