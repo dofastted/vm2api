@@ -408,11 +408,36 @@ pub(crate) fn push_persisted_quota_reading(
     )
 }
 
-/// Restart: re-enter each Codex slot's persisted quota reading (vm.json `codex.usage` merged
-/// with its `codex_slot_runtime` row, the same merge the topology telemetry uses) into the
-/// scheduler. While the Rust dataplane owns Codex the control-plane telemetry omits dynamic
-/// quota, so without this seed every Codex node boots at 0% until live traffic or a new probe.
-/// `slots` yields `(vm record, runtime row)`; returns how many nodes accepted a reading.
+/// One persisted Codex reading: the built usage view, its credits and its sample time.
+struct PersistedReading {
+    usage: Value,
+    credits: Option<Value>,
+    sampled_at_ms: Option<i64>,
+}
+
+/// The reading an `extra` map (vm.json `codex.extra` or a runtime row's `extra`) describes,
+/// rebuilt with the shared usage view so both sources are judged the same way.
+fn persisted_reading(
+    extra: Option<&Value>,
+    credits: Option<&Value>,
+    now_ms: i64,
+) -> Option<PersistedReading> {
+    let extra = extra.filter(|e| e.as_object().is_some_and(|m| !m.is_empty()))?;
+    let usage = vm2_schedcfg::codex::build_codex_usage_view(Some(extra), now_ms as f64);
+    let sampled_at_ms = to_ms(usage.get("snapshot").and_then(|s| s.get("updated_at")));
+    Some(PersistedReading {
+        usage,
+        credits: credits.filter(|c| c.is_object()).cloned(),
+        sampled_at_ms,
+    })
+}
+
+/// Restart / promotion: re-enter each Codex slot's persisted quota reading into the scheduler.
+/// While the Rust dataplane owns Codex the control-plane telemetry omits dynamic quota, so
+/// without this seed every Codex node boots at 0% until live traffic or a new probe. vm.json
+/// (`codex.extra`, falling back to the built `codex.usage`) and the `codex_slot_runtime` row are
+/// both candidates and the newer sample wins: either write can fail after the other. `slots`
+/// yields `(vm record, runtime row)`; returns how many nodes accepted a reading.
 pub(crate) fn seed_scheduler_from_codex_slots(
     engine: &SchedulerEngine,
     slots: impl IntoIterator<Item = (Value, Option<Value>)>,
@@ -430,21 +455,44 @@ pub(crate) fn seed_scheduler_from_codex_slots(
         else {
             continue;
         };
-        let merged =
-            vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, runtime.as_ref(), now_ms as f64);
-        let codex = merged.get("codex");
-        let Some(usage) = codex.and_then(|c| c.get("usage")) else {
-            continue;
+        let codex = vm.get("codex");
+        let from_vm = persisted_reading(
+            codex.and_then(|c| c.get("extra")),
+            codex.and_then(|c| c.get("credits")),
+            now_ms,
+        )
+        .or_else(|| {
+            let usage = codex
+                .and_then(|c| c.get("usage"))
+                .filter(|u| u.is_object())?;
+            let snapshot = usage.get("snapshot").filter(|s| s.is_object())?;
+            persisted_reading(Some(snapshot), codex.and_then(|c| c.get("credits")), now_ms)
+        });
+        let from_runtime = runtime.as_ref().and_then(|rt| {
+            persisted_reading(rt.get("extra"), rt.get("credits"), now_ms).map(|mut r| {
+                r.sampled_at_ms = r
+                    .sampled_at_ms
+                    .or_else(|| to_ms(rt.get("usage_updated_at")));
+                r
+            })
+        });
+        let reading = match (from_vm, from_runtime) {
+            (Some(v), Some(r)) => {
+                if r.sampled_at_ms.unwrap_or(i64::MIN) > v.sampled_at_ms.unwrap_or(i64::MIN) {
+                    r
+                } else {
+                    v
+                }
+            }
+            (Some(one), None) | (None, Some(one)) => one,
+            (None, None) => continue,
         };
-        let fetched_at_ms = to_ms(usage.get("snapshot").and_then(|s| s.get("updated_at")))
-            .or_else(|| to_ms(usage.get("updated_at")))
-            .unwrap_or(now_ms);
         if push_persisted_quota_reading(
             engine,
             vm_id,
-            usage,
-            codex.and_then(|c| c.get("credits")),
-            fetched_at_ms,
+            &reading.usage,
+            reading.credits.as_ref(),
+            reading.sampled_at_ms.unwrap_or(now_ms),
         ) {
             seeded += 1;
         }
@@ -1524,6 +1572,58 @@ mod tests {
             (node.quota_util_5h_pct - 71.0).abs() < 0.01,
             "5h: {}",
             node.quota_util_5h_pct
+        );
+    }
+
+    /// vm.json carries a newer reading than the runtime row (the PG upsert failed after the
+    /// file write): the newer sample wins, not the row just because it has `usage_updated_at`.
+    #[test]
+    fn restart_seed_prefers_a_newer_vm_record_over_a_stale_runtime_row() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        let vm = persisted_codex_vm("vm-test", now - 60_000, 71.0, 33.0);
+        let older = persisted_codex_vm("vm-test", now - 600_000, 52.0, 27.0);
+        let runtime = json!({
+            "vm_id": "vm-test",
+            "extra": older["codex"]["extra"],
+            "usage_updated_at": iso(now - 600_000),
+        });
+
+        assert_eq!(
+            seed_scheduler_from_codex_slots(&engine, [(vm, Some(runtime))], now as i64),
+            1
+        );
+        let node = live_node(&engine);
+        assert!(
+            (node.quota_util_5h_pct - 71.0).abs() < 0.01,
+            "5h: {}",
+            node.quota_util_5h_pct
+        );
+    }
+
+    /// A slot without a runtime row whose vm.json only carries `codex.extra` (no built
+    /// `codex.usage` view, the shape older writers leave) is rebuilt from the extra.
+    #[test]
+    fn restart_seed_rebuilds_a_vm_record_that_only_has_the_extra() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        let mut vm = persisted_codex_vm("vm-test", now - 60_000, 58.0, 22.0);
+        vm["codex"].as_object_mut().unwrap().remove("usage");
+
+        assert_eq!(
+            seed_scheduler_from_codex_slots(&engine, [(vm, None)], now as i64),
+            1
+        );
+        let node = live_node(&engine);
+        assert!(
+            (node.quota_util_5h_pct - 58.0).abs() < 0.01,
+            "5h: {}",
+            node.quota_util_5h_pct
+        );
+        assert!(
+            (node.quota_util_7d_pct - 22.0).abs() < 0.01,
+            "7d: {}",
+            node.quota_util_7d_pct
         );
     }
 
