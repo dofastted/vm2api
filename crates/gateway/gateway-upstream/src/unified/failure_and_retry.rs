@@ -1840,10 +1840,12 @@ mod overload_retry_tests {
             auth_dead: false,
             auth_dead_reason: None,
         };
-        let mut cfg = FailoverConfig::default();
-        cfg.max_same_account_retries = 3;
-        cfg.same_account_retry_delay_ms = 1;
-        cfg.same_account_retry_max_hop_ms = 10_000;
+        let cfg = FailoverConfig {
+            max_same_account_retries: 3,
+            same_account_retry_delay_ms: 1,
+            same_account_retry_max_hop_ms: 10_000,
+            ..Default::default()
+        };
         let started = Instant::now();
         let deadline = started + Duration::from_secs(10);
         let mut retries = 0usize;
