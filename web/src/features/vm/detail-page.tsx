@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
 import {
   useMutation,
   useMutationState,
@@ -39,6 +39,7 @@ import { cacheHitPct } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import {
   Select,
   SelectContent,
@@ -192,6 +193,8 @@ export function VmDetailBody({
 
   const [bindId, setBindId] = useState('')
   const [confirmDel, setConfirmDel] = useState(false)
+  const [deleteInput, setDeleteInput] = useState('')
+  const deleteInputId = useId()
   const [forceDel, setForceDel] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
@@ -365,6 +368,9 @@ export function VmDetailBody({
       })
     },
     onSuccess: async (data) => {
+      setConfirmDel(false)
+      setDeleteInput('')
+      setForceDel(false)
       await completeVmDeletion(
         qc,
         data,
@@ -749,36 +755,83 @@ export function VmDetailBody({
         <ConfirmDialog
           open={confirmDel}
           onOpenChange={(open) => {
+            if (!open && remove.isPending) return
             setConfirmDel(open)
-            if (!open) setForceDel(false)
+            if (!open) {
+              setDeleteInput('')
+              setForceDel(false)
+            }
           }}
-          title={`删除 ${id}`}
+          title={confirmDel ? `删除 ${id}` : ''}
           desc={
-            <>
-              <p>删除槽位不可恢复。</p>
-              <DeleteActiveVmHint
-                target={vm}
-                vms={slotList}
-                force={forceDel && !!nodeGone}
-              />
-            </>
+            confirmDel ? (
+              <>
+                <p>删除槽位不可恢复。</p>
+                <DeleteActiveVmHint
+                  target={vm}
+                  vms={slotList}
+                  force={forceDel && !!nodeGone}
+                />
+              </>
+            ) : (
+              ''
+            )
           }
-          confirmText={deletePlan.kind === 'switch' ? '切换活跃并删除' : '删除'}
+          confirmText={
+            deletePlan.kind === 'switch' ? '切换活跃并删除' : '删除槽位'
+          }
           cancelBtnText='取消'
           destructive
-          disabled={deletePlan.kind === 'blocked'}
+          disabled={deletePlan.kind === 'blocked' || deleteInput.trim() !== id}
           isLoading={remove.isPending}
           handleConfirm={() => {
-            if (!remove.isPending && deletePlan.kind !== 'blocked') {
+            if (
+              !remove.isPending &&
+              deletePlan.kind !== 'blocked' &&
+              deleteInput.trim() === id
+            ) {
               remove.mutate(forceDel && !!nodeGone)
             }
           }}
         >
-          <NodeGoneDeleteOption
-            gone={nodeGone}
-            checked={forceDel}
-            onCheckedChange={setForceDel}
-          />
+          {confirmDel ? (
+            <>
+              <NodeGoneDeleteOption
+                gone={nodeGone}
+                checked={forceDel}
+                onCheckedChange={setForceDel}
+              />
+              <div className='space-y-1.5'>
+                <Label
+                  htmlFor={deleteInputId}
+                  className='text-xs text-muted-foreground'
+                >
+                  输入槽位 ID{' '}
+                  <code className='font-mono text-foreground'>{id}</code>{' '}
+                  确认删除
+                </Label>
+                <Input
+                  id={deleteInputId}
+                  autoComplete='off'
+                  spellCheck={false}
+                  placeholder={id}
+                  aria-label='确认 ID'
+                  value={deleteInput}
+                  onChange={(e) => setDeleteInput(e.target.value)}
+                  onKeyDown={(event) => {
+                    if (
+                      deleteInput.trim() === id &&
+                      !remove.isPending &&
+                      deletePlan.kind !== 'blocked' &&
+                      consumeSubmitEnter(event)
+                    ) {
+                      remove.mutate(forceDel && !!nodeGone)
+                    }
+                  }}
+                />
+              </div>
+            </>
+          ) : null}
         </ConfirmDialog>
         <ConfirmDialog
           open={confirmReset}

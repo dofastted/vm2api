@@ -383,22 +383,6 @@
   }
 }
 
-/* 日志流式：新行背景闪一下。不用 transform，避免和虚拟列表的 translateY 抢。 */
-@keyframes log-highlight-flash {
-  0% {
-    background-color: color-mix(in oklch, var(--primary) 15%, transparent);
-  }
-  50% {
-    background-color: color-mix(in oklch, var(--primary) 10%, transparent);
-  }
-  100% {
-    background-color: transparent;
-  }
-}
-.animate-log-highlight-flash {
-  animation: log-highlight-flash 800ms cubic-bezier(0.4, 0, 0.2, 1);
-}
-
 /* ── 欢迎页（公开落地页）────────────────────────────────────────
    落地页：中性黑白主色、1rem 圆角、蓝紫点缀。
    只在 .welcome-theme 作用域内覆盖 token，控制台本身的绿色主题不动；

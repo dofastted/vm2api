@@ -31,7 +31,6 @@ use http::StatusCode;
 use serde_json::{Value, json};
 use vm2_slot::identity::custom_spec::{
     ComputerSpecStore, Dropped, MAX_PAYLOAD_BYTES, SpecError, database_template,
-    parse_database_input, sanitize_database,
 };
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
@@ -219,19 +218,13 @@ async fn database_summary(State(state): State<PanelState>) -> Response {
     }
 }
 
-/// Dry run: parse, scan and rebuild; answers the report, stores nothing.
-async fn validate_database(body: Body) -> Response {
+/// Dry run: parse, scan and rebuild, then judge the database the import would leave in the
+/// requested `mode` (`append` by default); answers the report, stores nothing.
+async fn validate_database(State(state): State<PanelState>, body: Body) -> Response {
+    let st = try_resp!(store(&state));
     let body = try_resp!(body_json(body).await);
-    let mut envelope = body.clone();
-    if let Some(o) = envelope.as_object_mut() {
-        o.remove("content");
-    }
-    if let Err(e) = vm2_slot::identity::custom_spec::inspect(&envelope, "") {
-        return err(&e);
-    }
-    let content = body.get("content").cloned().unwrap_or(Value::Null);
-    match parse_database_input(&content) {
-        Ok(parsed) => ok(sanitize_database(&parsed).to_json()),
+    match st.preview_database(&body) {
+        Ok(report) => ok(report.to_json()),
         Err(e) => err(&e),
     }
 }
@@ -696,6 +689,77 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Codex round 3 P2: the dry run answers what the import would do against the stored
+    /// database in the requested `mode` (append by default), and still stores nothing.
+    #[tokio::test]
+    async fn validate_follows_the_stored_database_and_mode() {
+        const MAC_SAMPLE: &str = include_str!(
+            "../../../vm2-slot/tests/fixtures/computer-corpus/macos_machine_profiles.sample.json"
+        );
+        let root = scratch();
+        let st = state(&root);
+        let a = who("user", "u-a");
+        let mac: Value = serde_json::from_str(MAC_SAMPLE).unwrap();
+        let pick = |arch: &str| {
+            mac["profiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["arch"] == arch)
+                .cloned()
+                .unwrap()
+        };
+        let add_arm = json!({ "arch_weights": { "x64": 100, "arm64": 0 },
+            "profiles": [pick("arm64")] })
+        .to_string();
+        let validate = |mode: Option<&str>| {
+            let mut b = json!({ "content": add_arm });
+            if let Some(m) = mode {
+                b["mode"] = json!(m);
+            }
+            b
+        };
+        // Empty store: the arm64 template gets no weight.
+        let (s, body) = call(
+            &st,
+            a.clone(),
+            "POST",
+            "/api/panel/computer-databases/validate",
+            validate(None),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(body["data"]["valid"], false, "{body}");
+        assert!(!root.exists() || std::fs::read_dir(&root).unwrap().next().is_none());
+        // With x64 templates stored, appending is valid; replacing them is not.
+        let (s, _) = call(
+            &st,
+            a.clone(),
+            "POST",
+            "/api/panel/computer-databases",
+            json!({ "content": json!({ "profiles": [pick("x64")] }).to_string() }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        for (mode, valid) in [
+            (None, true),
+            (Some("append"), true),
+            (Some("replace"), false),
+        ] {
+            let (s, body) = call(
+                &st,
+                a.clone(),
+                "POST",
+                "/api/panel/computer-databases/validate",
+                validate(mode),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK);
+            assert_eq!(body["data"]["valid"], valid, "{mode:?}: {body}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

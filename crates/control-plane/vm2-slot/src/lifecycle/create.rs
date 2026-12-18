@@ -1303,9 +1303,13 @@ impl SlotLifecycle {
             .build_with_cluster(&id, idx, &live, self.deps.cluster.as_deref())
             .await?;
         // Roll back: no record (nor its PG row), no computer, no exit, no pinned spec copy, id
-        // free again. Every step up to the guest machine-id goes through it.
-        let rollback = async |mirrored: bool| {
-            let _ = std::fs::remove_file(self.deps.store.record_path(&id));
+        // free again. Every step up to the guest machine-id goes through it. `wrote`: this
+        // create got as far as writing the record (a create the queue refused never touches
+        // `vms/<id>.json`, which may belong to the job that owns the queue).
+        let rollback = async |wrote: bool, mirrored: bool| {
+            if wrote {
+                let _ = std::fs::remove_file(self.deps.store.record_path(&id));
+            }
             if mirrored && self.deps.mirror.delete(&id).await.is_err() {
                 self.mirror_failures
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1320,15 +1324,49 @@ impl SlotLifecycle {
             }
             self.deps.exit.release_create(&id);
         };
+        // The record is written on the slot's queue (Codex round 3 P1-4): the job is queued
+        // first and holds the queue while this future writes the record and the machine-id,
+        // then runs the steps after them. A queue that refuses the job (an exclusive job owns
+        // the id) refuses the create before anything is written; nothing is left to clean up.
+        let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<AfterWrite>();
+        let job = {
+            let this = self.clone();
+            let id2 = id.clone();
+            let exec = self.exec.clone();
+            tokio::spawn(async move {
+                let id3 = id2.clone();
+                exec.run(&id3, move || async move {
+                    let _ = in_tx.send(());
+                    // A dropped sender: the writes failed and were rolled back; the queue moves on.
+                    match go_rx.await {
+                        Ok(spec2) => Some(this.create_after_write(&id2, &spec2).await),
+                        Err(_) => None,
+                    }
+                })
+                .await
+            })
+        };
+        let slot_job_failed =
+            |e: &dyn std::fmt::Display| StepError::new(500, "slot_job_failed", &e.to_string());
+        if in_rx.await.is_err() {
+            rollback(false, false).await;
+            reservation.release();
+            return Err(match job.await {
+                Ok(Err(e)) => slot_job_failed(&e),
+                Ok(Ok(_)) => slot_job_failed(&"slot job ended before the create"),
+                Err(e) => slot_job_failed(&e),
+            });
+        }
         if let Err(e) = self.write(&id, &built.record).await {
-            rollback(false).await;
+            rollback(true, false).await;
             reservation.release();
             return Err(e);
         }
         if let Some(mid) = &built.machine_id {
             let p = crate::naming::guest_machine_id_path(&self.deps.project_root, &id);
             if let Err(e) = factory.write_machine_id(&p, mid) {
-                rollback(true).await;
+                rollback(true, true).await;
                 reservation.release();
                 return Err(StepError::new(
                     500,
@@ -1339,16 +1377,14 @@ impl SlotLifecycle {
         }
         reservation.release();
         drop(reservation);
-        let this = self.clone();
-        let id2 = id.clone();
-        let spec2 = merge_spec(&spec, &built);
-        let r = self
-            .exec
-            .run(&id, move || async move {
-                this.create_after_write(&id2, &spec2).await
-            })
-            .await;
-        r.unwrap_or_else(|e| Err(StepError::new(500, "slot_job_failed", &e.to_string())))
+        // `create_after_write` answers 200 with `start_error` when only the boot failed.
+        let _ = go_tx.send(merge_spec(&spec, &built));
+        match job.await {
+            Ok(Ok(Some(r))) => r,
+            Ok(Ok(None)) => Err(slot_job_failed(&"slot job ended before the create")),
+            Ok(Err(e)) => Err(slot_job_failed(&e)),
+            Err(e) => Err(slot_job_failed(&e)),
+        }
     }
 
     async fn create_after_write(&self, id: &str, spec: &AfterWrite) -> Result<Done, StepError> {
@@ -1789,6 +1825,9 @@ pub(crate) mod codex_lifecycle_tests {
         pub(crate) fail_seed: std::sync::atomic::AtomicBool,
         /// `start_ready` fails (a reset's boot after the rebuild).
         pub(crate) fail_start: std::sync::atomic::AtomicBool,
+        /// With `fail_start`: this record path becomes a directory, so writing the old record
+        /// back fails (no chmod: tests may run as root).
+        pub(crate) break_record_on_start: Mutex<Option<String>>,
     }
     impl StubRuntime {
         pub(crate) fn new() -> Self {
@@ -1796,6 +1835,7 @@ pub(crate) mod codex_lifecycle_tests {
                 ops: Mutex::new(Vec::new()),
                 fail_seed: std::sync::atomic::AtomicBool::new(false),
                 fail_start: std::sync::atomic::AtomicBool::new(false),
+                break_record_on_start: Mutex::new(None),
             }
         }
     }
@@ -1807,6 +1847,12 @@ pub(crate) mod codex_lifecycle_tests {
             rt.set("type", "host");
             rt.set("stopped", false);
             let fail = self.fail_start.load(std::sync::atomic::Ordering::SeqCst);
+            if fail {
+                if let Some(path) = self.break_record_on_start.lock().unwrap().as_deref() {
+                    let _ = std::fs::remove_file(path);
+                    std::fs::create_dir_all(path).unwrap();
+                }
+            }
             Box::pin(async move {
                 if fail {
                     return Boot {

@@ -1,4 +1,8 @@
-import { QueryClient, type InfiniteData } from '@tanstack/react-query'
+import {
+  QueryClient,
+  keepPreviousData,
+  type InfiniteData,
+} from '@tanstack/react-query'
 import type {
   ActiveSession,
   ActiveSessionsData,
@@ -51,8 +55,15 @@ const mockState = vi.hoisted(() => ({
   capturedRowHeight: null as number | null,
   infiniteResult: null as null | Record<string, unknown>,
   activeSessionsResult: {
-    data: undefined as ActiveSessionsData | undefined,
+    data: undefined,
     isLoading: false,
+    isError: false,
+    error: null,
+  } as {
+    data: ActiveSessionsData | undefined
+    isLoading: boolean
+    isError?: boolean
+    error?: Error | null
   },
   lastUseQueryOptions: null as null | Record<string, unknown>,
   capturedItemKeys: [] as Array<string | number>,
@@ -766,10 +777,49 @@ describe('polling guards, multi-page anti-amplification, and summary decoupling'
     expect(reset.pages[0].logs.map((r) => r.requestId)).toEqual(['req_new_1'])
   })
 
-  it('keeps summary statistics query decoupled from 5s list polling', () => {
+  it('keeps summary statistics query decoupled from 5s list polling and enables keepPreviousData', () => {
     const summaryOpts = usageLogsSummaryQueryOptions({ model: 'claude' })
     expect(summaryOpts.refetchInterval).toBe(false)
     expect(summaryOpts.refetchOnWindowFocus).toBe(false)
+    expect(summaryOpts.placeholderData).toBe(keepPreviousData)
+
+    const batchOpts = usageLogsBatchQueryOptions({
+      filters: { model: 'claude' },
+      pollMs: 5000,
+      shouldPoll: () => false,
+    })
+    expect(batchOpts.placeholderData).toBe(keepPreviousData)
+
+    mockState.infiniteResult = {
+      data: {
+        pages: [
+          {
+            logs: [makeLogRow({ id: 'log_prev', requestId: 'req_prev' })],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+      },
+      error: null,
+      isLoading: false,
+      isPlaceholderData: true,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{ model: 'claude' }}
+        autoRefreshEnabled
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(html).toContain('data-placeholder="true"')
+    expect(html).toContain('opacity-60')
+    expect(html).toContain('motion-reduce:transition-none')
+    expect(html).toContain('更新中...')
+    expect(html).not.toContain('animate-spin')
+    expect(html).toContain('data-logs-header=""')
   })
 })
 
@@ -924,50 +974,70 @@ describe('ActiveSessionsList auto-refresh control and in_progress rendering', ()
     expect(html).toContain('carol')
     expect(html).toContain('dave')
   })
+
+  it('renders error state instead of empty state when active sessions load fails without stale data', () => {
+    mockState.activeSessionsResult = {
+      data: undefined,
+      isLoading: false,
+      isError: true,
+      error: new Error('network down'),
+    }
+    const collapsedError = renderToStaticMarkup(
+      <ActiveSessionsList autoRefreshEnabled onSelectSession={() => {}} />
+    )
+    expect(collapsedError).toContain('活跃 Session 加载失败')
+    expect(collapsedError).not.toContain('0 个 Session')
+
+    const expandedError = renderToStaticMarkup(
+      <ActiveSessionsList
+        autoRefreshEnabled
+        defaultOpen
+        onSelectSession={() => {}}
+      />
+    )
+    expect(expandedError).toContain('活跃 Session 加载失败：network down')
+    expect(expandedError).not.toContain('暂无活跃 Session')
+
+    mockState.activeSessionsResult = {
+      data: {
+        minutes: 5,
+        total: 1,
+        oneOffTotal: 0,
+        sessions: [makeSession({ sessionId: 'sess-ok', userName: 'alice' })],
+      },
+      isLoading: false,
+      isError: true,
+      error: new Error('transient refresh error'),
+    }
+    const staleHtml = renderToStaticMarkup(
+      <ActiveSessionsList
+        autoRefreshEnabled
+        defaultOpen
+        onSelectSession={() => {}}
+      />
+    )
+    expect(staleHtml).toContain('alice')
+    expect(staleHtml).not.toContain('活跃 Session 加载失败')
+  })
 })
 
-describe('request log detail parallel fetch, log stats key, and batch-only reset refresh', () => {
-  it('fetches request-log item and attempts in parallel and tolerates attempts failure', async () => {
-    let resolveItem!: (value: unknown) => void
-    let resolveAttempts!: (value: unknown) => void
+describe('request log detail fetch, log stats key, and batch-only reset refresh', () => {
+  it('fetches request-log item only without unused /attempts request', async () => {
     const calls: string[] = []
     const apiSpy = vi.spyOn(apiModule, 'api').mockImplementation((path) => {
       calls.push(path)
-      if (path.endsWith('/attempts')) {
-        return new Promise((resolve) => {
-          resolveAttempts = resolve
-        })
-      }
-      return new Promise((resolve) => {
-        resolveItem = resolve
-      })
+      return Promise.resolve({ item: { id: 'req/1' } })
     })
     try {
       const opts = requestLogQueryOptions('req/1')
-      const pending = (opts.queryFn as () => Promise<unknown>)()
-      // Both requests must be dispatched before either settles.
-      expect(calls).toEqual([
-        '/api/panel/request-logs/req%2F1',
-        '/api/panel/request-logs/req%2F1/attempts',
-      ])
-      resolveItem({ item: { id: 'req/1' } })
-      resolveAttempts({ attempts: [{ attempt: 1 }] })
-      await expect(pending).resolves.toEqual({
-        item: { id: 'req/1' },
-        attempts: [{ attempt: 1 }],
-      })
+      const result = await (opts.queryFn as () => Promise<unknown>)()
+      expect(calls).toEqual(['/api/panel/request-logs/req%2F1'])
+      expect(result).toEqual({ item: { id: 'req/1' } })
 
-      apiSpy.mockImplementation((path) =>
-        path.endsWith('/attempts')
-          ? Promise.reject(new Error('attempts failed'))
-          : Promise.resolve({ item: { id: 'req_2' } })
-      )
+      apiSpy.mockRejectedValueOnce(new Error('not found'))
       await expect(
         (requestLogQueryOptions('req_2').queryFn as () => Promise<unknown>)()
-      ).resolves.toEqual({
-        item: { id: 'req_2' },
-        attempts: [],
-      })
+      ).rejects.toThrow('not found')
     } finally {
       apiSpy.mockRestore()
     }

@@ -36,10 +36,18 @@ const MAX_TAP_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// Cheap pre-filter: every accepted frame type and payload contains this substring.
 const RATE_LIMITS_NEEDLE: &[u8] = b"rate_limits";
 
-/// Latest frame-derived scheduler quota reading for the current attempt, shared between the tap
-/// and the attempt's [`crate::lease_guard::LeaseGuard`] so the release overlays it on top of the
-/// (possibly stale) response-header reading.
-pub type FrameQuotaCell = Arc<parking_lot::Mutex<Option<QuotaHeaders>>>;
+/// Latest frame-derived quota and retry-after observation for the current attempt, shared
+/// between the stream tap and the attempt's [`crate::lease_guard::LeaseGuard`]. Live quota
+/// telemetry is already pushed immediately by the tap; this cell carries failure-classification
+/// metadata (rejected windows, resets, `Retry-After`) for failure/switch attribution without
+/// replaying stale live telemetry over concurrent turns (#4496, #4590).
+#[derive(Clone, Debug, Default)]
+pub struct FrameQuotaObservation {
+    pub quota: Option<QuotaHeaders>,
+    pub retry_after_sec: Option<u64>,
+}
+
+pub type FrameQuotaCell = Arc<parking_lot::Mutex<Option<FrameQuotaObservation>>>;
 
 /// Callback receiving the merged reading of the turn as synthesized `x-codex-*` headers.
 pub type CodexRateLimitCallback = Box<dyn FnMut(&HeaderMap) + Send + Sync>;
@@ -372,6 +380,9 @@ impl CodexRateLimitTap {
 
 /// Overlay the frame-derived reading of a turn on the response-header reading: frame values win
 /// per window (they were observed later in the same turn), header values fill what frames lack.
+///
+/// Only rejected windows contribute to `resets_at_ms`; allowed 5h/7d window resets stay in
+/// `reset_5h_at_ms` / `reset_7d_at_ms` without becoming rate-limit cooldown targets (#4590).
 pub fn overlay_frame_quota(
     base: Option<QuotaHeaders>,
     frame: Option<&QuotaHeaders>,
@@ -379,14 +390,30 @@ pub fn overlay_frame_quota(
     let Some(f) = frame else {
         return base;
     };
+    let base_was_rejected = base
+        .as_ref()
+        .is_some_and(|b| b.rejected_5h || b.rejected_7d || b.rejected_fable_7d);
+    let non_window_base_reset = (!base_was_rejected)
+        .then(|| base.as_ref().and_then(|b| b.resets_at_ms))
+        .flatten();
     let mut out = base.unwrap_or_default();
     if f.quota_util_5h_pct.is_some() {
         out.quota_util_5h_pct = f.quota_util_5h_pct;
         out.rejected_5h = f.rejected_5h;
+    } else if f.rejected_5h {
+        out.rejected_5h = true;
     }
     if f.quota_util_7d_pct.is_some() {
         out.quota_util_7d_pct = f.quota_util_7d_pct;
         out.rejected_7d = f.rejected_7d;
+    } else if f.rejected_7d {
+        out.rejected_7d = true;
+    }
+    if f.quota_util_fable_7d_pct.is_some() {
+        out.quota_util_fable_7d_pct = f.quota_util_fable_7d_pct;
+        out.rejected_fable_7d = f.rejected_fable_7d;
+    } else if f.rejected_fable_7d {
+        out.rejected_fable_7d = true;
     }
     if f.reset_5h_at_ms.is_some() {
         out.reset_5h_at_ms = f.reset_5h_at_ms;
@@ -394,12 +421,70 @@ pub fn overlay_frame_quota(
     if f.reset_7d_at_ms.is_some() {
         out.reset_7d_at_ms = f.reset_7d_at_ms;
     }
-    let window_reset = match (out.reset_5h_at_ms, out.reset_7d_at_ms) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
+    if f.reset_fable_7d_at_ms.is_some() {
+        out.reset_fable_7d_at_ms = f.reset_fable_7d_at_ms;
+    }
+    let rejected_5h_reset = out.rejected_5h.then_some(out.reset_5h_at_ms).flatten();
+    let rejected_7d_reset = out.rejected_7d.then_some(out.reset_7d_at_ms).flatten();
+    let rejected_fable_reset = out
+        .rejected_fable_7d
+        .then_some(out.reset_fable_7d_at_ms)
+        .flatten();
+    let is_allowed_window_reset = |r: u64| {
+        let matches_rejected = rejected_5h_reset == Some(r)
+            || rejected_7d_reset == Some(r)
+            || rejected_fable_reset == Some(r);
+        let matches_allowed = (!out.rejected_5h && out.reset_5h_at_ms == Some(r))
+            || (!out.rejected_7d && out.reset_7d_at_ms == Some(r))
+            || (!out.rejected_fable_7d && out.reset_fable_7d_at_ms == Some(r));
+        matches_allowed && !matches_rejected
     };
-    out.resets_at_ms = window_reset.or(out.resets_at_ms);
+    let frame_reset = f.resets_at_ms.filter(|&r| !is_allowed_window_reset(r));
+    let base_reset = non_window_base_reset.filter(|&r| !is_allowed_window_reset(r));
+    out.resets_at_ms = if out.rejected_5h || out.rejected_7d {
+        match (rejected_5h_reset, rejected_7d_reset) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+        .or(frame_reset)
+        .or(base_reset)
+    } else if out.rejected_fable_7d {
+        rejected_fable_reset.or(frame_reset).or(base_reset)
+    } else {
+        frame_reset.or(base_reset)
+    };
     Some(out)
+}
+
+/// Strip live utilization/non-rejected-window telemetry from an overlaid `QuotaHeaders` when the
+/// tap has already ingested live quota in real time. Preserves only failure-classification
+/// metadata (`resets_at_ms`, `rejected_*`, and rejected windows' reset timestamps) with
+/// `skip_live_telemetry = true` so late failure/switch releases can never overwrite newer
+/// concurrent readings in scheduler state (#4590).
+pub fn failure_classification_quota(merged: QuotaHeaders) -> Option<QuotaHeaders> {
+    let q = QuotaHeaders {
+        quota_util_5h_pct: None,
+        quota_util_7d_pct: None,
+        resets_at_ms: merged.resets_at_ms,
+        rejected_5h: merged.rejected_5h,
+        rejected_7d: merged.rejected_7d,
+        rejected_fable_7d: merged.rejected_fable_7d,
+        quota_util_fable_7d_pct: None,
+        reset_5h_at_ms: merged
+            .rejected_5h
+            .then_some(merged.reset_5h_at_ms)
+            .flatten(),
+        reset_7d_at_ms: merged
+            .rejected_7d
+            .then_some(merged.reset_7d_at_ms)
+            .flatten(),
+        reset_fable_7d_at_ms: merged
+            .rejected_fable_7d
+            .then_some(merged.reset_fable_7d_at_ms)
+            .flatten(),
+        skip_live_telemetry: true,
+    };
+    (q.resets_at_ms.is_some() || q.rejected_5h || q.rejected_7d || q.rejected_fable_7d).then_some(q)
 }
 
 #[cfg(test)]
@@ -550,7 +635,11 @@ mod tests {
         assert!(q.rejected_7d && !q.rejected_5h);
         assert_eq!(q.reset_5h_at_ms, Some(1_800_000_000_000));
         assert_eq!(q.reset_7d_at_ms, Some(1_900_000_000_000));
-        assert_eq!(q.resets_at_ms, Some(1_800_000_000_000));
+        assert_eq!(
+            q.resets_at_ms,
+            Some(1_900_000_000_000),
+            "only the rejected 7d window's reset becomes resets_at_ms"
+        );
 
         let ev = extract_codex_runtime_persist_event("vm-1", StatusCode::OK, &headers, None, 5_000)
             .expect("persist event");
@@ -739,7 +828,10 @@ mod tests {
             "header fills what the frame lacks"
         );
         assert_eq!(merged.reset_5h_at_ms, Some(1_700_000_000_000));
-        assert_eq!(merged.resets_at_ms, Some(1_700_000_000_000));
+        assert_eq!(
+            merged.resets_at_ms, None,
+            "once 7d rejection is lifted and neither window is rejected, no window reset becomes resets_at_ms"
+        );
 
         assert!(overlay_frame_quota(None, None).is_none());
         let only_frame = overlay_frame_quota(None, frame.as_ref()).unwrap();
@@ -747,5 +839,123 @@ mod tests {
         assert_eq!(only_frame.quota_util_5h_pct, None);
         let untouched = overlay_frame_quota(base.clone(), None).unwrap();
         assert_eq!(untouched.quota_util_7d_pct, Some(100.0));
+    }
+
+    #[test]
+    fn overlay_preserves_rejected_without_utilization_and_7d_oi_and_ignores_allowed_resets() {
+        // 1. Allowed 5h/7d windows must NOT turn their normal future resets into `resets_at_ms`.
+        let mut allowed = HeaderMap::new();
+        for (k, v) in [
+            ("anthropic-ratelimit-unified-status", "allowed"),
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-5h-utilization", "0.25"),
+            ("anthropic-ratelimit-unified-5h-reset", "1900000000"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-utilization", "0.10"),
+            ("anthropic-ratelimit-unified-7d-reset", "1900500000"),
+        ] {
+            allowed.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+        let allowed_q = to_scheduler_quota_headers_with_context(&allowed, None, 1_899_990_000_000)
+            .expect("allowed headers still carry window telemetry");
+        assert_eq!(allowed_q.reset_5h_at_ms, Some(1_900_000_000_000));
+        assert_eq!(allowed_q.reset_7d_at_ms, Some(1_900_500_000_000));
+        assert_eq!(
+            allowed_q.resets_at_ms, None,
+            "allowed window resets must not become rate-limit cooldown targets"
+        );
+        let overlaid_allowed = overlay_frame_quota(None, Some(&allowed_q)).unwrap();
+        assert_eq!(overlaid_allowed.resets_at_ms, None);
+
+        // 2. Rejected without utilization must survive both header parsing and overlay.
+        let mut rejected_no_util = HeaderMap::new();
+        rejected_no_util.insert(
+            HeaderName::from_static("anthropic-ratelimit-unified-5h-status"),
+            HeaderValue::from_static("rejected"),
+        );
+        let q_no_util = to_scheduler_quota_headers_with_context(&rejected_no_util, None, 0)
+            .expect("rejected status without utilization must not be dropped");
+        assert!(q_no_util.rejected_5h);
+        assert_eq!(q_no_util.quota_util_5h_pct, None);
+        let merged_no_util = overlay_frame_quota(None, Some(&q_no_util)).unwrap();
+        assert!(merged_no_util.rejected_5h);
+
+        // 3. 7d_oi (Fable) fields and reset must survive overlay without being clobbered by allowed 5h reset.
+        let mut fable = HeaderMap::new();
+        for (k, v) in [
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-5h-utilization", "0.10"),
+            ("anthropic-ratelimit-unified-5h-reset", "1900010000"),
+            ("anthropic-ratelimit-unified-7d_oi-status", "rejected"),
+            ("anthropic-ratelimit-unified-7d_oi-utilization", "1.0"),
+            ("anthropic-ratelimit-unified-7d_oi-reset", "1900200000"),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "seven_day_overage_included",
+            ),
+        ] {
+            fable.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+        let fable_q = to_scheduler_quota_headers_with_context(&fable, None, 0).unwrap();
+        let overlaid_fable = overlay_frame_quota(None, Some(&fable_q)).unwrap();
+        assert!(overlaid_fable.rejected_fable_7d);
+        assert!(!overlaid_fable.rejected_5h);
+        assert_eq!(overlaid_fable.quota_util_fable_7d_pct, Some(100.0));
+        assert_eq!(overlaid_fable.reset_fable_7d_at_ms, Some(1_900_200_000_000));
+        assert_eq!(overlaid_fable.resets_at_ms, Some(1_900_200_000_000));
+
+        // 4. 7d_oi rejected without utilization must also survive overlay.
+        let mut fable_no_util = HeaderMap::new();
+        fable_no_util.insert(
+            HeaderName::from_static("anthropic-ratelimit-unified-7d_oi-status"),
+            HeaderValue::from_static("rejected"),
+        );
+        fable_no_util.insert(
+            HeaderName::from_static("anthropic-ratelimit-unified-7d_oi-reset"),
+            HeaderValue::from_static("1900300000"),
+        );
+        let fable_no_util_q =
+            to_scheduler_quota_headers_with_context(&fable_no_util, None, 0).unwrap();
+        let overlaid_fable_no_util = overlay_frame_quota(None, Some(&fable_no_util_q)).unwrap();
+        assert!(overlaid_fable_no_util.rejected_fable_7d);
+        assert_eq!(
+            overlaid_fable_no_util.reset_fable_7d_at_ms,
+            Some(1_900_300_000_000)
+        );
+        assert_eq!(overlaid_fable_no_util.resets_at_ms, Some(1_900_300_000_000));
+    }
+
+    /// Round 2 P1: when 5h is rejected WITHOUT its own reset while 7d is allowed WITH a 6-day
+    /// reset and `retry-after: 60` is present, `resets_at_ms` must stay `None` (NEVER fall back
+    /// to the allowed 7d 6-day reset) so `Retry-After` (60s) governs cooldown.
+    #[test]
+    fn rejected_5h_without_reset_never_falls_back_to_allowed_7d_reset() {
+        let mut mixed = HeaderMap::new();
+        for (k, v) in [
+            ("anthropic-ratelimit-unified-5h-status", "rejected"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-utilization", "0.20"),
+            ("anthropic-ratelimit-unified-7d-reset", "1900518400"),
+            ("retry-after", "60"),
+        ] {
+            mixed.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+        let q = to_scheduler_quota_headers_with_context(&mixed, None, 1_900_000_000_000)
+            .expect("rejected 5h must produce QuotaHeaders");
+        assert!(q.rejected_5h);
+        assert!(!q.rejected_7d);
+        assert_eq!(q.reset_5h_at_ms, None);
+        assert_eq!(q.reset_7d_at_ms, Some(1_900_518_400_000));
+        assert_eq!(
+            q.resets_at_ms, None,
+            "allowed 7d reset must never become resets_at_ms when 5h is rejected without its own reset"
+        );
+        let overlaid = overlay_frame_quota(None, Some(&q)).unwrap();
+        assert!(overlaid.rejected_5h);
+        assert!(!overlaid.rejected_7d);
+        assert_eq!(
+            overlaid.resets_at_ms, None,
+            "overlay must not fall back to allowed 7d reset when rejected 5h lacks a reset"
+        );
     }
 }

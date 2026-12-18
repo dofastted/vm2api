@@ -184,6 +184,12 @@ export function PoolStickyTab({
     () => baseline.allowCrossPrompt
   )
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false)
+  const [unbindTarget, setUnbindTarget] = useState<{
+    scope_kind: 'machine' | 'session'
+    model_family: string
+    identity_id: string
+    nodeLabel: string
+  } | null>(null)
   const [stickyKindFilter, setStickyKindFilter] = useState<
     'all' | 'machine' | 'session'
   >('all')
@@ -348,6 +354,7 @@ export function PoolStickyTab({
       }),
     onSuccess: async () => {
       toast.success('已解绑粘性记录')
+      setUnbindTarget(null)
       await qc.invalidateQueries({ queryKey: SCHEDULER_STICKY_KEY })
     },
     onError: (err: Error) => toast.error(err.message),
@@ -903,10 +910,13 @@ export function PoolStickyTab({
                       className='h-7 px-2 text-xs text-destructive hover:text-destructive'
                       disabled={unbindMut.isPending}
                       onClick={() =>
-                        unbindMut.mutate({
+                        setUnbindTarget({
                           scope_kind: item.scope_kind,
                           model_family: item.model_family,
                           identity_id: item.identity_id,
+                          nodeLabel:
+                            item.node_key ||
+                            `${item.node_type}:${item.node_id}`,
                         })
                       }
                     >
@@ -923,14 +933,51 @@ export function PoolStickyTab({
 
       <ConfirmDialog
         open={resetConfirmOpen}
-        onOpenChange={setResetConfirmOpen}
+        onOpenChange={(open) => {
+          if (!open && !resetMachineMut.isPending) setResetConfirmOpen(false)
+        }}
         title={`重置「${pool.name}」的设备粘性`}
         desc='将清除本池内全部 1 周周期的 machine_id 主节点绑定，后续新会话将按权重等级重新分配并重定锚。不影响在途请求。'
         confirmText='确认重置'
         cancelBtnText='取消'
         destructive
         isLoading={resetMachineMut.isPending}
-        handleConfirm={() => resetMachineMut.mutate()}
+        handleConfirm={() => {
+          if (!resetMachineMut.isPending) resetMachineMut.mutate()
+        }}
+      />
+      <ConfirmDialog
+        open={!!unbindTarget}
+        onOpenChange={(open) => {
+          if (!open && !unbindMut.isPending) setUnbindTarget(null)
+        }}
+        title={
+          unbindTarget
+            ? `解绑${unbindTarget.scope_kind === 'machine' ? '设备' : '会话'}粘性`
+            : ''
+        }
+        desc={
+          unbindTarget
+            ? `将解除 ${unbindTarget.model_family} 身份 ${unbindTarget.identity_id}${
+                unbindTarget.nodeLabel
+                  ? ` 与节点 ${unbindTarget.nodeLabel}`
+                  : ''
+              } 的粘性绑定；后续请求将按池权重重新分配节点（不影响在途请求）。`
+            : ''
+        }
+        confirmText='解绑粘性'
+        cancelBtnText='取消'
+        destructive
+        isLoading={unbindMut.isPending}
+        handleConfirm={() => {
+          if (unbindTarget && !unbindMut.isPending) {
+            unbindMut.mutate({
+              scope_kind: unbindTarget.scope_kind,
+              model_family: unbindTarget.model_family,
+              identity_id: unbindTarget.identity_id,
+            })
+          }
+        }}
       />
     </div>
   )

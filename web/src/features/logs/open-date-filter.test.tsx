@@ -2,8 +2,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ActiveFiltersDisplay } from './filters/active-filters-display'
+import { IdentityFilters } from './filters/identity-filters'
 import { TimeFilters } from './filters/time-filters'
 import { UsageLogsFilters } from './filters/usage-logs-filters'
+import { usageLogSessionSuggestionsQueryOptions } from './queries'
 
 const mobileState = vi.hoisted(() => ({ isMobile: false }))
 
@@ -110,5 +112,32 @@ describe('one-sided log date filters', () => {
     expect(mobileHtml).toContain('flex-wrap')
     expect(mobileHtml).toContain('sm:min-w-[200px]')
     expect(mobileHtml).toContain('max-w-[calc(100vw-2rem)]')
+  })
+
+  it('shows error state instead of empty label when session suggestions fail', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const query = client.getQueryCache().build(client, {
+      queryKey: usageLogSessionSuggestionsQueryOptions('').queryKey,
+    })
+    query.setState({
+      status: 'error',
+      error: new Error('suggestions down'),
+      fetchStatus: 'idle',
+    })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <IdentityFilters
+          isAdmin={false}
+          filters={{ sessionId: 'ab' }}
+          options={undefined}
+          optionsLoading={false}
+          onChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('Session 建议加载失败：suggestions down')
+    expect(html).not.toContain('未找到匹配的 Session ID')
   })
 })
