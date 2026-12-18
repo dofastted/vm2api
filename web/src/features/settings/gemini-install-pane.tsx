@@ -431,6 +431,40 @@ function releaseLabel(release: MaintenanceRelease) {
   return `CRAGGemini ${release.version} / CLI ${release.cli_version} · ${release.compatible ? '兼容' : '不兼容'}${release.installed ? ' · 已安装' : ''}`
 }
 
+export function GeminiTestPanelFallback() {
+  return (
+    <Card role='status' aria-busy='true' aria-label='正在加载推理测试面板'>
+      <CardHeader className='pb-2'>
+        <Skeleton className='h-5 w-44 animate-none' />
+      </CardHeader>
+      <CardContent className='space-y-3 pt-0'>
+        <Skeleton className='h-4 w-full max-w-lg animate-none' />
+        <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_13rem]'>
+          <div className='space-y-1.5'>
+            <Skeleton className='h-4 w-10 animate-none' />
+            <Skeleton className='h-9 w-full animate-none' />
+          </div>
+          <div className='space-y-1.5'>
+            <Skeleton className='h-4 w-16 animate-none' />
+            <Skeleton className='h-9 w-full animate-none' />
+          </div>
+        </div>
+        <div className='flex flex-wrap items-center gap-2'>
+          <Skeleton className='h-8 w-28 animate-none' />
+          <Skeleton className='h-4 w-52 animate-none' />
+        </div>
+        <div className='space-y-1.5'>
+          <Skeleton className='h-4 w-14 animate-none' />
+          <Skeleton className='h-24 w-full animate-none' />
+        </div>
+        <div className='flex justify-end gap-2'>
+          <Skeleton className='h-9 w-28 animate-none' />
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
 function InferenceValidation({
   maintenanceBusy,
   geminiBusy,
@@ -542,11 +576,7 @@ function InferenceValidation({
           </p>
           <fieldset disabled={disabled} className='min-w-0'>
             <legend className='sr-only'>推理测试</legend>
-            <Suspense
-              fallback={
-                <Skeleton className='h-32 w-full motion-reduce:animate-none' />
-              }
-            >
+            <Suspense fallback={<GeminiTestPanelFallback />}>
               <GeminiTestPanel
                 key={JSON.stringify([environment.id, environment.proxy_id])}
                 environment={environment}
@@ -838,10 +868,14 @@ export function GeminiInstallPane({
       <GeminiDefaultSearchCard onSaved={onDefaultGoogleSearchSaved} />
 
       {status.isPending ? (
-        <div role='status' className='space-y-2 rounded-md border p-4'>
+        <div
+          role='status'
+          aria-busy='true'
+          className='space-y-2 rounded-md border p-4'
+        >
           <span className='sr-only'>正在读取 Gemini 维护状态…</span>
-          <Skeleton className='h-4 w-1/3 motion-reduce:animate-none' />
-          <Skeleton className='h-4 w-2/3 motion-reduce:animate-none' />
+          <Skeleton className='h-4 w-1/3 animate-none' />
+          <Skeleton className='h-4 w-2/3 animate-none' />
         </div>
       ) : null}
       {status.isError ? (

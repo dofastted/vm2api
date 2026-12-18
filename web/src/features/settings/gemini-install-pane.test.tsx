@@ -8,6 +8,7 @@ import {
 } from '@/features/wrap/artifact-download'
 import {
   GeminiInstallPane,
+  GeminiTestPanelFallback,
   resolveGeminiDefaultGoogleSearch,
 } from './gemini-install-pane'
 import {
@@ -447,5 +448,14 @@ describe('CRAGGemini one-click download and system install UI', () => {
     } finally {
       client.clear()
     }
+  })
+
+  test('GeminiTestPanelFallback renders static form-section skeleton without pulse or spin animations', () => {
+    const html = renderToStaticMarkup(<GeminiTestPanelFallback />)
+    expect(html).toContain('role="status"')
+    expect(html).toContain('aria-busy="true"')
+    expect(html).toContain('data-slot="skeleton"')
+    expect(html).not.toContain('animate-pulse')
+    expect(html).not.toContain('animate-spin')
   })
 })
