@@ -632,7 +632,7 @@ debugfs_list_dir() {
   local dbg_bin=$1 img=$2 dir=$3 errfile out line err='' rc=0
   errfile=$(mktemp "${TMPDIR:-/tmp}/kin-dbg-ls.XXXXXX")
   out=$("$dbg_bin" -R "ls -p $dir" "$img" 2>"$errfile") || rc=$?
-  while IFS= read -r line; do
+  while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
       ''|"debugfs "[0-9]*")") ;;
       "$dir: File not found by ext2_lookup"|"$dir: File not found by ext2_lookup ") ;;

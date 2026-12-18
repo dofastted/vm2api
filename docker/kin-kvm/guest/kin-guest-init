@@ -535,12 +535,32 @@ configure_locale() {
   if [ -z "${KIN_LANG:-}" ]; then
     KIN_LANG='en_US.UTF-8'
   fi
-  if [ -f /usr/lib/locale/locale-archive ] || [ -d /usr/lib/locale/en_US.utf8 ]; then
+  LANG='C.UTF-8'
+  if locale_available "$KIN_LANG"; then
     LANG="$KIN_LANG"
-  else
-    LANG='C.UTF-8'
   fi
-  export LANG
+  # LC_ALL overrides LANG: an uncompiled value makes bash warn `setlocale: LC_ALL`.
+  LC_ALL="$LANG"
+  export LANG LC_ALL
+}
+
+# Whether glibc can load locale $1: C/POSIX always; otherwise it must be listed by
+# `locale -a` or compiled under /usr/lib/locale (a bare locale-archive proves nothing).
+locale_available() {
+  _want=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -d '_-')
+  case "$_want" in
+    c|posix|c.utf8) return 0 ;;
+    '') return 1 ;;
+  esac
+  if command -v locale >/dev/null 2>&1; then
+    locale -a 2>/dev/null | tr 'A-Z' 'a-z' | tr -d '_-' | grep -Fxq -- "$_want"
+    return
+  fi
+  for _d in /usr/lib/locale/*; do
+    [ -d "$_d" ] || continue
+    [ "$(basename "$_d" | tr 'A-Z' 'a-z' | tr -d '_-')" = "$_want" ] && return 0
+  done
+  return 1
 }
 
 start_sshd() {

@@ -1061,6 +1061,10 @@ case "$FAULT:$1:$2" in
     echo 'ls: EXT2 directory corrupted while reading directory /persona-bin' >&2
     exit 0 ;;
   'ls-exit:-R:ls -p /persona-bin') exit 3 ;;
+  'ls-nonl:-R:ls -p /persona-bin')
+    echo 'debugfs 1.47.0 (5-Feb-2023)' >&2
+    printf '%s' 'ls: EXT2 directory corrupted while reading directory /persona-bin' >&2
+    exit 0 ;;
 esac
 if [ "$1" = -w ] && [ "$2" = -f ]; then
   f="$3.fault"
@@ -1176,6 +1180,8 @@ exec "$REAL_DBG" "$@"
   // debugfs cannot read the directory (it still exits 0), or exits non-zero.
   blocked('ls-io', /debugfs ls \/persona-bin failed .*EXT2 directory corrupted/)
   blocked('ls-exit', /debugfs ls \/persona-bin failed .*exit=3/)
+  // The error is the last stderr line and has no trailing newline.
+  blocked('ls-nonl', /debugfs ls \/persona-bin failed .*EXT2 directory corrupted/)
 
   // Back to a clean run: the switch is on again with exactly the current tool.
   r = sync()
@@ -1190,4 +1196,37 @@ exec "$REAL_DBG" "$@"
   r = sync('', garbage)
   assert.notEqual(r.status, 0)
   assert.match(r.stderr, /debugfs ls \/persona-bin failed/)
+})
+
+unixTest('kin-guest-init configure_locale keeps only a compiled KIN_LANG and pins LC_ALL to it', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-guest-locale-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const src = fs.readFileSync(GUEST_INIT, 'utf8')
+  const fns = ['configure_locale', 'locale_available']
+    .map((name) => {
+      const match = src.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))
+      assert.ok(match, name)
+      return match[0]
+    })
+    .join('\n')
+  // A guest whose `locale -a` lists only C, C.utf8, POSIX and en_US.utf8.
+  const bin = path.join(tmp, 'bin')
+  fs.mkdirSync(bin)
+  fs.writeFileSync(path.join(bin, 'locale'), '#!/bin/sh\nprintf "C\\nC.utf8\\nPOSIX\\nen_US.utf8\\n"\n', {
+    mode: 0o755,
+  })
+  const run = (lang) =>
+    execFileSync(
+      '/bin/sh',
+      ['-eu', '-c', `${fns}\nKIN_LANG="$IN"\nconfigure_locale\nprintf '%s|%s' "$LANG" "$LC_ALL"`],
+      {
+        encoding: 'utf8',
+        env: { PATH: `${bin}:/usr/bin:/bin`, IN: lang },
+      },
+    )
+  assert.equal(run('en_US.UTF-8'), 'en_US.UTF-8|en_US.UTF-8')
+  assert.equal(run('ja_JP.UTF-8'), 'C.UTF-8|C.UTF-8')
+  assert.equal(run('zh_CN.UTF-8'), 'C.UTF-8|C.UTF-8')
+  assert.equal(run('C.UTF-8'), 'C.UTF-8|C.UTF-8')
+  assert.equal(run(''), 'en_US.UTF-8|en_US.UTF-8')
 })
