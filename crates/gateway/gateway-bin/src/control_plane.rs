@@ -21,7 +21,7 @@
 
 use crate::codex_cooldown_revalidation::CodexCooldownRevalidator;
 use crate::codex_supervisor::{CodexKernelSupervisor, spawn_startup_shared_reconcile};
-use crate::config::GatewayConfig;
+use crate::config::{DataplanePlatforms, GatewayConfig};
 use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::codex_cred_runtime::{GatewaySlotCredRuntime, GptPolicyCache};
 use crate::cp_routes::integration_v1::IntegrationRuntime;
@@ -255,6 +255,25 @@ async fn seed_scheduler_codex_quota(engine: &SchedulerEngine, store: &Vm2Store, 
     );
 }
 
+/// Blue-green promotion: re-enter the persisted quota readings the old leader left behind into
+/// this node's scheduler gate (#4016) for every platform the Rust dataplane owns. `book` must
+/// already be re-hydrated from PG. Readings this node sampled later itself are kept (the
+/// scheduler drops an official reading older than its passive sample).
+pub(crate) async fn reseed_scheduler_quota_on_promotion(
+    engine: &SchedulerEngine,
+    dataplane: DataplanePlatforms,
+    book: &AccountQuotaBook,
+    store: &Vm2Store,
+    vms_dir: &str,
+) {
+    if dataplane.anthropic {
+        seed_scheduler_quota(engine, book);
+    }
+    if dataplane.codex {
+        seed_scheduler_codex_quota(engine, store, vms_dir).await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ControlPlaneRuntime
 
@@ -275,7 +294,7 @@ pub struct ControlPlaneRuntime {
     /// #4016: re-hydrated from PG at promotion (a standby's rows date from its own boot).
     account_quota_book: Arc<AccountQuotaBook>,
     engine: Arc<SchedulerEngine>,
-    anthropic_dataplane: bool,
+    dataplane: DataplanePlatforms,
     lifecycle_flusher: LifecycleFlusher,
     cluster: Arc<ClusterManager>,
     credentials: Arc<HostCredentialsService>,
@@ -954,7 +973,7 @@ impl ControlPlaneRuntime {
             quota_flusher,
             account_quota_book,
             engine: Arc::clone(&engine),
-            anthropic_dataplane: cfg.dataplane_platforms.anthropic,
+            dataplane: cfg.dataplane_platforms,
             lifecycle_flusher,
             cluster,
             credentials,
@@ -1148,9 +1167,14 @@ impl ControlPlaneRuntime {
         // The old leader flushed its account rows during demote: pick them up so the first
         // passive snapshot does not queue this standby's boot-time copy back over PG (#4016).
         hydrate_account_book(&self.vm2_store, &self.account_quota_book).await;
-        if self.anthropic_dataplane {
-            seed_scheduler_quota(&self.engine, &self.account_quota_book);
-        }
+        reseed_scheduler_quota_on_promotion(
+            &self.engine,
+            self.dataplane,
+            &self.account_quota_book,
+            &self.vm2_store,
+            &self.vm_store.vms_dir(),
+        )
+        .await;
         self.monitors.schedule.reload();
         self.cluster.set_leader(true);
         if let Err(e) = self.cluster.promote_to_leader().await {

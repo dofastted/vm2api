@@ -1627,6 +1627,70 @@ mod tests {
         );
     }
 
+    /// Blue-green promotion: the old leader refreshed the slot after this standby booted and
+    /// wrote vm.json (#4016 parity with the Claude account book). Promotion re-enters the newer
+    /// reading instead of keeping the standby's boot-time copy. PG is unreachable here, so the
+    /// runtime row read fails and vm.json alone is the source.
+    #[tokio::test]
+    async fn promotion_reseeds_the_codex_reading_the_old_leader_persisted() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        let boot = persisted_codex_vm("vm-test", now - 600_000, 30.0, 10.0);
+        assert_eq!(
+            seed_scheduler_from_codex_slots(&engine, [(boot, None)], now as i64),
+            1
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "codex-promotion-reseed-{}-{now}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let newer = persisted_codex_vm("vm-test", now - 60_000, 88.0, 41.0);
+        std::fs::write(
+            dir.join("vm-test.json"),
+            serde_json::to_vec(&newer).unwrap(),
+        )
+        .unwrap();
+        let pool = gateway_store::build_pg_pool("postgres://127.0.0.1:1/nonexistent", 1)
+            .expect("lazy deadpool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            std::sync::Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let dataplane = crate::config::DataplanePlatforms {
+            codex: true,
+            ..crate::config::DataplanePlatforms::off()
+        };
+
+        crate::control_plane::reseed_scheduler_quota_on_promotion(
+            &engine,
+            dataplane,
+            &crate::cp_wire::p6r::AccountQuotaBook::new(None),
+            &store,
+            dir.to_str().unwrap(),
+        )
+        .await;
+        std::fs::remove_dir_all(&dir).ok();
+
+        let node = live_node(&engine);
+        assert!(
+            (node.quota_util_5h_pct - 88.0).abs() < 0.01,
+            "5h: {}",
+            node.quota_util_5h_pct
+        );
+        assert!(
+            (node.quota_util_7d_pct - 41.0).abs() < 0.01,
+            "7d: {}",
+            node.quota_util_7d_pct
+        );
+    }
+
     /// A persisted exhausted window whose reset passed while the gateway was down must not
     /// close the gate after the restart.
     #[test]
