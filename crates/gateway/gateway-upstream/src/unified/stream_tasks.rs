@@ -859,11 +859,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         &mut stream_error_code,
     );
     // Quality stats need the TTFT of *successful* streams (12-17 A2). The
-    // node's release is consumed further down, so capture first-byte here;
-    // `first_token_ms` stays None for error/truncated streams -> fall back to
-    // the end-of-stream elapsed time so the sample is never silently dropped.
-    let first_byte_ms_early = first_token_ms.map(|ms| ms.max(0) as u64);
-    let release_ttft_ms = || first_byte_ms_early.or(Some(started_at.elapsed().as_millis() as u64));
+    // node's release is consumed further down, so capture first-byte here.
+    // Only a measured first token is a TTFT sample: `started_at` is the request
+    // clock, so the end-of-stream elapsed time would charge queue wait, earlier
+    // attempts and the whole generation to the node.
+    let first_byte_ms_early = release_ttft_from_first_token(first_token_ms);
+    let release_ttft_ms = || first_byte_ms_early;
 
     if let Some(iters) = decoder.usage_iterations() {
         let owned = iters.to_vec();
@@ -1533,4 +1534,24 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         GeminiTurnLogAction::SkipLog => {}
     }
     inflight_guard.clear_now();
+}
+
+/// Only a measured first token is a TTFT sample for the quality stats. An unmeasured success
+/// (non-streaming attempt, or a stream whose first token was not observed) reports no TTFT
+/// rather than the request-clock elapsed time, which would charge queue wait, earlier failed
+/// attempts and the whole generation to the node's EWMA (#4495 follow-up).
+fn release_ttft_from_first_token(first_token_ms: Option<i64>) -> Option<u64> {
+    first_token_ms.map(|ms| ms.max(0) as u64)
+}
+
+#[cfg(test)]
+mod release_ttft_tests {
+    use super::release_ttft_from_first_token;
+
+    #[test]
+    fn only_a_measured_first_token_is_a_ttft_sample() {
+        assert_eq!(release_ttft_from_first_token(None), None);
+        assert_eq!(release_ttft_from_first_token(Some(1234)), Some(1234));
+        assert_eq!(release_ttft_from_first_token(Some(-5)), Some(0));
+    }
 }
