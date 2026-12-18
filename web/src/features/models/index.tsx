@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useBlocker } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -11,6 +11,7 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { EmptyState } from '@/components/empty-state'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
@@ -85,6 +86,17 @@ export function GoogleThirdPartyToggleCard({
   )
 }
 
+type PendingConfirm =
+  | { kind: 'expand'; id: string }
+  | { kind: 'platform'; next: ModelPlatform }
+  | {
+      kind: 'sync'
+      platform: 'anthropic' | 'openai' | 'google'
+      desc: string
+      requestId: number
+    }
+  | { kind: 'reset'; desc: string; requestId: number }
+
 export function ModelsPage() {
   const qc = useQueryClient()
   const [pageTab, setPageTab] = useState<'models' | 'pricing'>('models')
@@ -98,6 +110,12 @@ export function ModelsPage() {
   const [family, setFamily] = useState('all')
   const [beta, setBeta] = useState<BetaFilter>('all')
   const [expanded, setExpanded] = useState<string | null>(null)
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(
+    null
+  )
+  const confirmSeqRef = useRef(0)
+  const platformTabsRef = useRef<HTMLDivElement | null>(null)
+  const activePlatformTabRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
     if (!q.data) return
@@ -105,6 +123,13 @@ export function ModelsPage() {
     setDraft(pol)
     setSavedSnap(JSON.stringify(pol))
   }, [q.data])
+
+  useEffect(() => {
+    activePlatformTabRef.current =
+      platformTabsRef.current?.querySelector<HTMLElement>(
+        '[role="tab"][aria-selected="true"]'
+      ) ?? null
+  }, [catalogPlatform, pageTab, q.isLoading])
 
   const all = useMemo(() => listModelEntries(draft), [draft])
   const effectiveIds = useMemo(() => {
@@ -133,14 +158,10 @@ export function ModelsPage() {
 
   // beforeunload only covers tab close/reload — client-side route changes
   // (sidebar nav, browser back) go through the router and never fire it.
-  useBlocker({
-    shouldBlockFn: () => {
-      if (!dirty) return false
-      return !window.confirm(
-        '有未保存更改。离开模型页会丢弃这些改动，确认离开？'
-      )
-    },
+  const leaveBlocker = useBlocker({
+    shouldBlockFn: () => dirty,
     enableBeforeUnload: false,
+    withResolver: true,
   })
 
   const save = useMutation({
@@ -157,14 +178,26 @@ export function ModelsPage() {
     },
     onError: (error: Error) => toast.error(error.message),
   })
+  const clearConfirmIfMatch = (
+    requestId: number | undefined,
+    matches: (cur: PendingConfirm) => boolean
+  ) => {
+    if (requestId == null) return
+    setPendingConfirm((cur) => (cur && matches(cur) ? null : cur))
+  }
+
   const reset = useMutation({
-    mutationFn: () =>
+    mutationFn: (_requestId?: number) =>
       api('/api/panel/model-policy/reset', {
         method: 'POST',
         body: JSON.stringify({ platform: catalogPlatform }),
       }),
-    onSuccess: async () => {
+    onSuccess: async (_data, requestId) => {
       toast.success('已恢复默认')
+      clearConfirmIfMatch(
+        requestId,
+        (cur) => cur.kind === 'reset' && cur.requestId === requestId
+      )
       await qc.invalidateQueries({
         queryKey: modelPolicyQueryOptions(catalogPlatform).queryKey,
       })
@@ -172,13 +205,20 @@ export function ModelsPage() {
     onError: (error: Error) => toast.error(error.message),
   })
   const sync = useMutation({
-    mutationFn: () =>
+    mutationFn: (_requestId?: number) =>
       api<PolicyPayload>('/api/panel/model-policy/sync-worker', {
         method: 'POST',
         body: '{}',
       }),
-    onSuccess: async (data) => {
+    onSuccess: async (data, requestId) => {
       toast.success(`已同步 Worker 目录 (${data.synced || 0})`)
+      clearConfirmIfMatch(
+        requestId,
+        (cur) =>
+          cur.kind === 'sync' &&
+          cur.platform === 'anthropic' &&
+          cur.requestId === requestId
+      )
       await qc.invalidateQueries({
         queryKey: modelPolicyQueryOptions('anthropic').queryKey,
       })
@@ -186,13 +226,20 @@ export function ModelsPage() {
     onError: (error: Error) => toast.error(error.message),
   })
   const syncGpt = useMutation({
-    mutationFn: () =>
+    mutationFn: (_requestId?: number) =>
       api<PolicyPayload>('/api/panel/model-policy/sync-codex', {
         method: 'POST',
         body: '{}',
       }),
-    onSuccess: async (data) => {
+    onSuccess: async (data, requestId) => {
       toast.success(`已同步 GPT 目录 (${data.synced || 0})`)
+      clearConfirmIfMatch(
+        requestId,
+        (cur) =>
+          cur.kind === 'sync' &&
+          cur.platform === 'openai' &&
+          cur.requestId === requestId
+      )
       await qc.invalidateQueries({
         queryKey: modelPolicyQueryOptions('openai').queryKey,
       })
@@ -200,13 +247,20 @@ export function ModelsPage() {
     onError: (error: Error) => toast.error(error.message),
   })
   const syncGemini = useMutation({
-    mutationFn: () =>
+    mutationFn: (_requestId?: number) =>
       api<PolicyPayload>('/api/panel/model-policy/sync-gemini', {
         method: 'POST',
         body: '{}',
       }),
-    onSuccess: async (data) => {
+    onSuccess: async (data, requestId) => {
       toast.success(`已同步 Google Gemini 目录 (${data.synced || 0})`)
+      clearConfirmIfMatch(
+        requestId,
+        (cur) =>
+          cur.kind === 'sync' &&
+          cur.platform === 'google' &&
+          cur.requestId === requestId
+      )
       await Promise.all([
         qc.invalidateQueries({
           queryKey: modelPolicyQueryOptions('google').queryKey,
@@ -282,10 +336,8 @@ export function ModelsPage() {
 
   function requestExpand(id: string) {
     if (expanded && expanded !== id && dirty) {
-      const ok = window.confirm(
-        '有未保存更改。切换模型不会丢草稿，离开页面前请先保存。仍要切换？'
-      )
-      if (!ok) return
+      setPendingConfirm({ kind: 'expand', id })
+      return
     }
     setExpanded((cur) => (cur === id ? null : id))
   }
@@ -318,20 +370,40 @@ export function ModelsPage() {
     })
   }
 
-  function switchPlatform(next: ModelPlatform) {
-    if (next === catalogPlatform) return
-    if (
-      dirty &&
-      !window.confirm('有未保存更改。切换号池会丢弃这些改动，确认切换？')
-    ) {
-      return
-    }
+  function applyPlatformSwitch(next: ModelPlatform) {
+    const nextTab = platformTabsRef.current?.querySelector<HTMLElement>(
+      `[data-platform="${next}"]`
+    )
+    if (nextTab) activePlatformTabRef.current = nextTab
     setCatalogPlatform(next)
     setQtext('')
     setFamily('all')
     setBeta('all')
     setExpanded(null)
   }
+
+  function switchPlatform(next: ModelPlatform) {
+    if (next === catalogPlatform) return
+    if (dirty) {
+      activePlatformTabRef.current =
+        platformTabsRef.current?.querySelector<HTMLElement>(
+          '[role="tab"][aria-selected="true"]'
+        ) ?? activePlatformTabRef.current
+      setPendingConfirm({ kind: 'platform', next })
+      return
+    }
+    applyPlatformSwitch(next)
+  }
+
+  const syncPending =
+    pendingConfirm?.kind === 'sync' &&
+    (pendingConfirm.platform === 'anthropic'
+      ? sync.isPending
+      : pendingConfirm.platform === 'openai'
+        ? syncGpt.isPending
+        : syncGemini.isPending)
+  const confirmLoading =
+    syncPending || (pendingConfirm?.kind === 'reset' && reset.isPending)
 
   const claudePool = catalogPlatform === 'anthropic'
   const openaiPool = catalogPlatform === 'openai'
@@ -365,8 +437,16 @@ export function ModelsPage() {
                 className='cursor-pointer'
                 onClick={() => {
                   const ask = syncConfirmText(dirty, ' Worker ')
-                  if (ask && !window.confirm(ask)) return
-                  sync.mutate()
+                  if (ask) {
+                    setPendingConfirm({
+                      kind: 'sync',
+                      platform: 'anthropic',
+                      desc: ask,
+                      requestId: ++confirmSeqRef.current,
+                    })
+                    return
+                  }
+                  sync.mutate(undefined)
                 }}
                 disabled={sync.isPending}
               >
@@ -378,8 +458,16 @@ export function ModelsPage() {
                 className='cursor-pointer'
                 onClick={() => {
                   const ask = syncConfirmText(dirty, ' GPT ')
-                  if (ask && !window.confirm(ask)) return
-                  syncGpt.mutate()
+                  if (ask) {
+                    setPendingConfirm({
+                      kind: 'sync',
+                      platform: 'openai',
+                      desc: ask,
+                      requestId: ++confirmSeqRef.current,
+                    })
+                    return
+                  }
+                  syncGpt.mutate(undefined)
                 }}
                 disabled={syncGpt.isPending}
               >
@@ -391,8 +479,16 @@ export function ModelsPage() {
                 className='cursor-pointer'
                 onClick={() => {
                   const ask = syncConfirmText(dirty, ' Google ')
-                  if (ask && !window.confirm(ask)) return
-                  syncGemini.mutate()
+                  if (ask) {
+                    setPendingConfirm({
+                      kind: 'sync',
+                      platform: 'google',
+                      desc: ask,
+                      requestId: ++confirmSeqRef.current,
+                    })
+                    return
+                  }
+                  syncGemini.mutate(undefined)
                 }}
                 disabled={syncGemini.isPending}
               >
@@ -402,10 +498,13 @@ export function ModelsPage() {
             <Button
               variant='outline'
               className='cursor-pointer'
-              onClick={() => {
-                if (!window.confirm(resetConfirmText(dirty))) return
-                reset.mutate()
-              }}
+              onClick={() =>
+                setPendingConfirm({
+                  kind: 'reset',
+                  desc: resetConfirmText(dirty),
+                  requestId: ++confirmSeqRef.current,
+                })
+              }
               disabled={reset.isPending}
             >
               恢复默认
@@ -469,21 +568,24 @@ export function ModelsPage() {
                         }
                       }}
                     >
-                      <TabsList aria-label='模型平台'>
+                      <TabsList ref={platformTabsRef} aria-label='模型平台'>
                         <TabsTrigger
                           value='anthropic'
+                          data-platform='anthropic'
                           className='cursor-pointer px-4'
                         >
                           Anthropic
                         </TabsTrigger>
                         <TabsTrigger
                           value='openai'
+                          data-platform='openai'
                           className='cursor-pointer px-4'
                         >
                           OpenAI
                         </TabsTrigger>
                         <TabsTrigger
                           value='google'
+                          data-platform='google'
                           className='cursor-pointer px-4'
                         >
                           Google
@@ -698,6 +800,97 @@ export function ModelsPage() {
           <PricingTab />
         </TabsContent>
       </Tabs>
+      {(() => {
+        const leaveBlocked = leaveBlocker.status === 'blocked'
+        const activeConfirm = leaveBlocked
+          ? {
+              title: '放弃未保存更改？',
+              desc: '有未保存更改。离开模型页会丢弃这些改动，确认离开？',
+              confirmText: '离开页面',
+              cancelBtnText: '留在本页',
+              destructive: true,
+              isLoading: false,
+              returnFocusRef: undefined,
+              onCancel: () => leaveBlocker.reset(),
+              onConfirm: () => leaveBlocker.proceed(),
+            }
+          : pendingConfirm
+            ? {
+                title:
+                  pendingConfirm.kind === 'expand'
+                    ? '切换模型？'
+                    : pendingConfirm.kind === 'platform'
+                      ? '切换号池？'
+                      : pendingConfirm.kind === 'sync'
+                        ? '同步模型目录？'
+                        : '恢复官方默认模型矩阵？',
+                desc:
+                  pendingConfirm.kind === 'expand'
+                    ? '有未保存更改。切换模型不会丢草稿，离开页面前请先保存。仍要切换？'
+                    : pendingConfirm.kind === 'platform'
+                      ? '有未保存更改。切换号池会丢弃这些改动，确认切换？'
+                      : pendingConfirm.desc,
+                confirmText:
+                  pendingConfirm.kind === 'expand'
+                    ? '切换模型'
+                    : pendingConfirm.kind === 'platform'
+                      ? '切换号池'
+                      : pendingConfirm.kind === 'sync'
+                        ? '同步目录'
+                        : '恢复默认',
+                cancelBtnText: '取消',
+                destructive: pendingConfirm.kind !== 'expand',
+                isLoading: confirmLoading,
+                returnFocusRef:
+                  pendingConfirm.kind === 'platform'
+                    ? activePlatformTabRef
+                    : undefined,
+                onCancel: () => {
+                  if (!confirmLoading) setPendingConfirm(null)
+                },
+                onConfirm: () => {
+                  if (confirmLoading) return
+                  if (pendingConfirm.kind === 'expand') {
+                    const targetId = pendingConfirm.id
+                    setExpanded((cur) => (cur === targetId ? null : targetId))
+                    setPendingConfirm(null)
+                    return
+                  }
+                  if (pendingConfirm.kind === 'platform') {
+                    applyPlatformSwitch(pendingConfirm.next)
+                    setPendingConfirm(null)
+                    return
+                  }
+                  if (pendingConfirm.kind === 'sync') {
+                    const reqId = pendingConfirm.requestId
+                    if (pendingConfirm.platform === 'anthropic')
+                      sync.mutate(reqId)
+                    else if (pendingConfirm.platform === 'openai')
+                      syncGpt.mutate(reqId)
+                    else syncGemini.mutate(reqId)
+                    return
+                  }
+                  reset.mutate(pendingConfirm.requestId)
+                },
+              }
+            : null
+        return (
+          <ConfirmDialog
+            open={activeConfirm !== null}
+            onOpenChange={(open) => {
+              if (!open) activeConfirm?.onCancel()
+            }}
+            returnFocusRef={activeConfirm?.returnFocusRef}
+            title={activeConfirm?.title ?? ''}
+            desc={activeConfirm?.desc ?? ''}
+            confirmText={activeConfirm?.confirmText}
+            cancelBtnText={activeConfirm?.cancelBtnText ?? '取消'}
+            destructive={activeConfirm?.destructive}
+            isLoading={activeConfirm?.isLoading}
+            handleConfirm={() => activeConfirm?.onConfirm()}
+          />
+        )
+      })()}
     </PageHeader>
   )
 }
