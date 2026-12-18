@@ -1,5 +1,7 @@
 use super::SchedulerEngine;
+use crate::admission;
 use crate::node_state::TransientBanHold;
+use compact_str::CompactString;
 
 impl SchedulerEngine {
     /// Whether `node_key` is present in the current config snapshot. Telemetry for an
@@ -47,6 +49,29 @@ impl SchedulerEngine {
             .get(node_key)
             .map(|rt| rt.inner.lock().active_session_machines.len())
             .unwrap_or(0)
+    }
+
+    /// Effective cooldown for the released attempt, including shared quota buckets.
+    pub fn attempt_cooldown_until(
+        &self,
+        node_key: &str,
+        model: &str,
+        model_group: Option<&str>,
+        quota_group: Option<&str>,
+    ) -> Option<u64> {
+        let now = self.now_ms();
+        let rt = self.nodes.get(node_key)?;
+        let st = rt.inner.lock();
+        let model_until = admission::active_model_cooldown(
+            &st,
+            &CompactString::from(model),
+            model_group,
+            quota_group,
+            now,
+        )
+        .map_or(0, |cd| cd.until_ms);
+        let until = st.node_cooldown_until_ms.max(model_until);
+        (until > now).then_some(until)
     }
 
     /// Helper for tests to inspect whether a node is currently in cooldown or sunk.

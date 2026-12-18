@@ -14,14 +14,28 @@ pub struct Evidence {
     pub appeal_url: Option<String>,
 }
 
+pub fn is_auth_rejection(code: &str) -> bool {
+    matches!(
+        code,
+        "auth_dead"
+            | "reauth_required"
+            | "gemini_account_reauth_required"
+            | "gemini_auth_failed"
+            | "crag_license_denied"
+            | "license_invalid"
+    )
+}
+
 fn eligibility(code: &str) -> Option<ReasonCode> {
     match code {
         "VALIDATION_REQUIRED"
         | "verification_required"
         | "gemini_account_verification_required" => Some(VerifyAccount),
-        "UNSUPPORTED_REGION" | "location_unsupported" | "gemini_location_unsupported" => {
-            Some(LocationUnsupported)
-        }
+        "UNSUPPORTED_REGION"
+        | "LOCATION_NOT_SUPPORTED"
+        | "USER_LOCATION_UNSUPPORTED"
+        | "location_unsupported"
+        | "gemini_location_unsupported" => Some(LocationUnsupported),
         "UNSUPPORTED_CLIENT" | "client_unsupported" | "gemini_client_unsupported" => {
             Some(ClientUnsupported)
         }
@@ -32,7 +46,7 @@ fn eligibility(code: &str) -> Option<ReasonCode> {
         | "suspended"
         | "gemini_account_suspended"
         | "gemini_account_tos_disabled" => Some(AccountBanned),
-        "reauth_required" | "gemini_account_reauth_required" => Some(Reauth),
+        code if is_auth_rejection(code) => Some(Reauth),
         "ban_suspected" => Some(BanSuspected),
         _ => None,
     }
@@ -80,6 +94,7 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         .into_iter()
         .flatten()
         .find_map(eligibility),
+        (Source::Inference, Some(401), _) => Some(Reauth),
         (_, Some(401), _) => Some(AuthRejected),
         _ => None,
     };

@@ -114,6 +114,17 @@ pub async fn hydrate_scheduler_state_from_store(
     Ok((s_cnt, p_cnt, d_cnt))
 }
 
+fn batch_items(drained: &scheduler_proto::DrainResponse) -> usize {
+    drained.sticky_upserts.len()
+        + drained.sticky_deletes.len()
+        + drained.penalty_upserts.len()
+        + drained.penalty_deletes.len()
+        + drained.sticky_reset_watermarks.len()
+        + drained.daily_session_creations.len()
+        + drained.credential_health_upserts.len()
+        + drained.credential_health_deletes.len()
+}
+
 /// Drain pending `DirtyDeltaRing` batches from `SchedulerEngine` and persist them durably
 /// into `scheduler_sticky_bindings`, `scheduler_node_penalties`, and
 /// `settings['scheduler_sticky_reset_watermarks']` before ACKing each batch.
@@ -144,12 +155,7 @@ pub async fn drain_and_persist_scheduler_state(
             Err(_) => break,
         };
 
-        let batch_items = drained.sticky_upserts.len()
-            + drained.sticky_deletes.len()
-            + drained.penalty_upserts.len()
-            + drained.penalty_deletes.len()
-            + drained.sticky_reset_watermarks.len()
-            + drained.daily_session_creations.len();
+        let batch_items = batch_items(&drained);
         if batch_items == 0 {
             break;
         }
@@ -172,6 +178,8 @@ pub async fn drain_and_persist_scheduler_state(
                         sticky_deletes = drained.sticky_deletes.len(),
                         penalty_upserts = drained.penalty_upserts.len(),
                         penalty_deletes = drained.penalty_deletes.len(),
+                        health_upserts = drained.credential_health_upserts.len(),
+                        health_deletes = drained.credential_health_deletes.len(),
                         reset_watermarks = drained.sticky_reset_watermarks.len(),
                         remaining = drained.remaining,
                         "persisted DirtyDeltaRing batch to DB"
@@ -1141,6 +1149,25 @@ impl Drop for HandoverCoordinator {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gemini_health_only_batches_are_not_empty() {
+        let mut batch = scheduler_proto::DrainResponse::default();
+        let key = serde_json::json!({
+            "node_key":"gemini_env:g1", "node_type":"gemini_env", "node_id":"g1",
+            "axis":"credential", "scope_kind":"account", "scope_id":"",
+            "channel":"gemini_host", "code":"reauth", "source":"inference", "observed_at_ms":1
+        });
+        batch
+            .credential_health_upserts
+            .push(serde_json::from_value(key.clone()).unwrap());
+        assert_eq!(super::batch_items(&batch), 1);
+        batch.credential_health_upserts.clear();
+        batch
+            .credential_health_deletes
+            .push(serde_json::from_value(key).unwrap());
+        assert_eq!(super::batch_items(&batch), 1);
+    }
+
     use super::*;
     use std::future::Future;
     use std::task::{Context, Poll, Waker};

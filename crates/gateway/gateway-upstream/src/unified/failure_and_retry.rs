@@ -20,6 +20,8 @@ pub(super) const MAX_ERROR_SNIPPET_BYTES: usize = 64 * 1024;
 /// 503 immediately.
 ///
 /// Returns `Some((error_class, hard_exclude_node))`:
+/// - `gemini_environment_conflict`: the scheduler briefly excludes this stale environment
+///   and unbinds the failed session without revoking the credential.
 /// - `gemini_operation_busy` / `gemini_turn_state_unavailable` / `gemini_admission_unavailable`:
 ///   `ErrorClass::KernelBusy` (zero node health penalty; excludes this node for the remainder of
 ///   the request and switches to another eligible account).
@@ -49,7 +51,8 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
     }
     match code {
         "gemini_maintenance_draining" => Some((ErrorClass::KernelBusy, false)),
-        "gemini_operation_busy"
+        "gemini_environment_conflict"
+        | "gemini_operation_busy"
         | "gemini_turn_state_unavailable"
         | "gemini_admission_unavailable" => Some((ErrorClass::KernelBusy, true)),
         "gemini_submission_uncertain"
@@ -121,7 +124,7 @@ pub(super) fn is_codex_account_model_unsupported(
 pub(super) struct PendingAttemptFailure {
     pub(super) canonical: CanonicalStreamError,
     pub(super) error_class: ErrorClass,
-    pub(super) scheduler_signature: Option<&'static str>,
+    pub(super) scheduler_signature: Option<CompactString>,
     pub(super) retry_after_sec: Option<u64>,
     pub(super) quota_headers: Option<QuotaHeaders>,
     pub(super) cooldown_scope: Option<CompactString>,
@@ -197,9 +200,7 @@ impl PendingAttemptFailure {
             }
         };
         let is_verify = crate::quota_headers::is_identity_verification_required(&combined);
-        let is_loc = combined.contains("location_unsupported")
-            || combined.contains("unsupported location")
-            || combined.contains("unsupported_region");
+        let is_loc = crate::quota_headers::is_google_location_restriction(&combined);
         let auth_dead = is_verify
             || is_loc
             || (matches!(
@@ -244,12 +245,23 @@ impl PendingAttemptFailure {
     pub(super) fn from_gemini_canonical(
         mut canonical: CanonicalStreamError,
         quota_headers: Option<QuotaHeaders>,
+        error_json: Option<&str>,
     ) -> Self {
-        let class = classify_gemini_canonical_error(
-            canonical.status,
-            canonical.code.as_str(),
-            canonical.message.as_str(),
-        );
+        // PERMISSION_DENIED can carry the only account evidence in details[].reason.
+        // Classify the frame like HTTP without copying its JSON into the wire message.
+        let class = match (canonical.status, error_json) {
+            (403, Some(raw)) => crate::quota_headers::classify_gemini_upstream_response(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Some(raw),
+                0,
+            ),
+            _ => classify_gemini_canonical_error(
+                canonical.status,
+                canonical.code.as_str(),
+                canonical.message.as_str(),
+            ),
+        };
         if class.error_class == ErrorClass::ContextTooLong {
             canonical.is_context_length_exceeded = true;
         }
@@ -276,7 +288,9 @@ impl PendingAttemptFailure {
         Self {
             canonical,
             error_class: class.error_class,
-            scheduler_signature: None,
+            // Preserve the original wire code for diagnostics. The scheduler
+            // consumes the same normalized signature as the HTTP path.
+            scheduler_signature: Some(class.reason),
             retry_after_sec: class.retry_after_sec,
             quota_headers,
             cooldown_scope: None,
@@ -342,7 +356,8 @@ impl PendingAttemptFailure {
             && self.canonical.code == "timeout_error"
             && self.canonical.message == "request timed out: first_output"
         {
-            self.scheduler_signature = Some(scheduler_core::health::FIRST_BYTE_TIMEOUT_SIGNATURE);
+            self.scheduler_signature =
+                Some(scheduler_core::health::FIRST_BYTE_TIMEOUT_SIGNATURE.into());
         }
         self
     }
@@ -355,7 +370,7 @@ impl PendingAttemptFailure {
         if is_codex_account_model_unsupported(channel, &self.canonical) {
             self.canonical.retryable = true;
             self.scheduler_signature =
-                Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
+                Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE.into());
         }
         self
     }
@@ -366,6 +381,7 @@ impl PendingAttemptFailure {
             error_class: self.error_class,
             error_signature: Some(
                 self.scheduler_signature
+                    .as_deref()
                     .unwrap_or(self.canonical.code.as_str())
                     .to_owned(),
             ),
@@ -480,8 +496,30 @@ pub(super) fn selection_notes(
     (!notes.is_empty()).then(|| Value::Array(notes).to_string())
 }
 
+/// Keep the scheduler identity through streaming. Logged slot IDs and public
+/// model aliases may differ from the keys used for cooldowns.
+#[derive(Clone, Debug)]
+pub(super) struct AttemptCooldownScope {
+    pub(super) node_key: NodeKey,
+    pub(super) model: CompactString,
+    pub(super) model_group: Option<CompactString>,
+    pub(super) quota_group: Option<CompactString>,
+}
+
+impl AttemptCooldownScope {
+    pub(super) fn lookup(&self, engine: &SchedulerEngine) -> Option<u64> {
+        engine.attempt_cooldown_until(
+            &self.node_key,
+            &self.model,
+            self.model_group.as_deref(),
+            self.quota_group.as_deref(),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct AttemptDiagnostics {
+    pub(super) cooldown_scope: Option<AttemptCooldownScope>,
     pub(super) cc_echo_headers: CcEchoHeaders,
     pub(super) selection_reason: String,
     pub(super) selection_notes_json: Option<String>,
@@ -880,6 +918,7 @@ fn merge_observed_sse_event_json(
 }
 
 pub(super) struct UnifiedAttemptLogCtx<'a> {
+    pub(super) cooldown_until: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
     pub(super) log_sink: &'a Arc<dyn LogSink>,
     pub(super) log_enabled: bool,
     pub(super) request_id: &'a str,
@@ -904,6 +943,7 @@ pub(super) fn emit_unified_pre_commit_attempt(
     hop_ms: u64,
     pending: &PendingAttemptFailure,
     action: &UnifiedAttemptFailureAction,
+    switch_guard: Option<&mut LeaseGuard>,
 ) {
     if !ctx.log_enabled && ctx.overload.is_none() {
         return;
@@ -923,7 +963,7 @@ pub(super) fn emit_unified_pre_commit_attempt(
         .as_deref()
         .or(ctx.upstream_type.as_deref())
         .unwrap_or(pending.canonical.code.as_str());
-    let row = RequestAttemptRow {
+    let mut row = RequestAttemptRow {
         request_id: ctx.request_id.to_owned(),
         attempt_no: attempt_no.max(1),
         vm_id: Some(ctx.vm_id.to_owned()),
@@ -950,6 +990,25 @@ pub(super) fn emit_unified_pre_commit_attempt(
         )),
         ..ctx.diagnostics.row()
     };
+    if let Some(guard) = switch_guard {
+        let lookup = Arc::clone(&ctx.cooldown_until);
+        let sink = Arc::clone(ctx.log_sink);
+        let logging = ctx.log_enabled;
+        let overload = ctx.overload.clone();
+        let body = ctx.upstream_body.clone();
+        guard.after_attribution = Some(Box::new(move || {
+            row.cooldown_until = lookup().and_then(|ms| i64::try_from(ms).ok());
+            codex_overload::enqueue_attempt(
+                sink.as_ref(),
+                row,
+                logging,
+                overload.as_ref(),
+                body.as_deref(),
+            );
+        }));
+        return;
+    }
+    row.cooldown_until = (ctx.cooldown_until)().and_then(|ms| i64::try_from(ms).ok());
     codex_overload::enqueue_attempt(
         ctx.log_sink.as_ref(),
         row,
@@ -984,7 +1043,7 @@ pub(super) async fn resolve_unified_pre_commit_failure(
 ) -> UnifiedAttemptFailureAction {
     // How many distinct nodes already answered this request with the Codex account-level
     // "model not supported" wording. Counted here so every call site shares one ledger.
-    let is_account_model_unsupported = pending.scheduler_signature
+    let is_account_model_unsupported = pending.scheduler_signature.as_deref()
         == Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
     let prior_account_model_unsupported_nodes = if is_account_model_unsupported {
         *account_model_unsupported_nodes
@@ -1017,7 +1076,20 @@ pub(super) async fn resolve_unified_pre_commit_failure(
     )
     .await;
     if let Some(log_ctx) = attempt_log {
-        emit_unified_pre_commit_attempt(log_ctx, total_hops as i32, hop_ms, pending, &action);
+        let switch_guard = match action {
+            UnifiedAttemptFailureAction::SwitchToNextNode => {
+                active_lease.as_mut().map(|(guard, _)| guard)
+            }
+            _ => None,
+        };
+        emit_unified_pre_commit_attempt(
+            log_ctx,
+            total_hops as i32,
+            hop_ms,
+            pending,
+            &action,
+            switch_guard,
+        );
     }
     action
 }
@@ -1234,7 +1306,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     inbound_proto: WireProtocol,
 ) -> UnifiedAttemptFailureAction {
     let now = Instant::now();
-    let account_model_unsupported = pending.scheduler_signature
+    let account_model_unsupported = pending.scheduler_signature.as_deref()
         == Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
     // Break `keep_session_home` lock immediately on account-side failures (429 / QuotaExhausted /
     // AuthError / PermanentBan) and `model_not_found`, while retaining home wait/retry on

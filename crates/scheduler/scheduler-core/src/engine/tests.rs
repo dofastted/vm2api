@@ -51,6 +51,31 @@ fn minimal_acquire_req(pool_id: &str, model: &str) -> AcquireRequest {
     }
 }
 
+#[test]
+fn gemini_generic_403_keeps_dataplane_latch_open() {
+    for (status, code, locked) in [
+        (403, "upstream_403", false),
+        (403, "upstream_403_empty", false),
+        (403, "gemini_auth_failed", true),
+        (403, "crag_license_denied", true),
+        (401, "unauthenticated", true),
+    ] {
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        let node_key = NodeKey::from("gemini_env:observe");
+        let node = engine.get_or_ensure_node_state(&node_key);
+        engine.observe_health(scheduler_proto::HealthObserveRequest {
+            node_key,
+            source: "inference".into(),
+            http_status: Some(status),
+            error_code: Some(code.into()),
+            ..Default::default()
+        });
+        let state = node.inner.lock();
+        assert_eq!(state.dataplane_locked_unschedulable, locked, "{code}");
+        assert_eq!(state.schedulable, !locked, "{code}");
+    }
+}
+
 #[tokio::test]
 async fn hydrate_topology_from_db_enables_acquire_and_yields_to_control_plane_bootstrap() {
     let engine = SchedulerEngine::new(EngineOptions::default());

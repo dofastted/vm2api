@@ -126,7 +126,7 @@ impl GeminiPanel {
             .slot_sync
             .sync_slot_and_lifecycle(&completed, &Value::Object(opts));
         self.deps.catalog_sync.sync_discovered_models(&completed);
-        self.deps.scheduler.clear_restriction(id).await;
+        self.deps.scheduler.credential_replaced(id).await;
         self.deps.scheduler.invalidate_catalog_cache();
         self.deps
             .scheduler

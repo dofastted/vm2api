@@ -733,7 +733,7 @@ struct CodexCancelDrainCtx<'a> {
     saw_error_event: &'a mut bool,
     saw_refusal: &'a mut bool,
     observed_stop_reason: &'a mut Option<String>,
-    stream_error_code: &'a mut Option<CompactString>,
+    stream_error: &'a mut Option<gateway_ir::CanonicalStreamError>,
     first_token_ms: &'a mut Option<i64>,
     started_at: Instant,
     id_map: &'a AttemptIdMap,
@@ -891,7 +891,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                     ctx.started_at,
                     ctx.first_token_ms,
                     ctx.observed_stop_reason,
-                    ctx.stream_error_code,
+                    ctx.stream_error,
                 );
                 let out_bytes = encode_stream_events(
                     raw_evs,
@@ -947,7 +947,7 @@ async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_down
                             ctx.started_at,
                             ctx.first_token_ms,
                             ctx.observed_stop_reason,
-                            ctx.stream_error_code,
+                            ctx.stream_error,
                         );
                         let out_bytes = encode_stream_events(
                             tail_evs,
@@ -1140,7 +1140,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let mut collector = record_prev.then(FlatResultCollector::new);
     let mut truncated = false;
     let mut saw_error_event = false;
-    let mut stream_error_code = None;
+    let mut stream_error = None;
     let mut transport_error = None;
     let mut saw_refusal = false;
     let mut first_token_ms: Option<i64> = None;
@@ -1151,7 +1151,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         started_at,
         &mut first_token_ms,
         &mut observed_stop_reason,
-        &mut stream_error_code,
+        &mut stream_error,
     );
     // Quality stats need the TTFT of *successful* streams (12-17 A2). The
     // node's release is consumed further down, so capture first-byte here.
@@ -1225,7 +1225,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         saw_error_event: &mut saw_error_event,
                         saw_refusal: &mut saw_refusal,
                         observed_stop_reason: &mut observed_stop_reason,
-                        stream_error_code: &mut stream_error_code,
+                        stream_error: &mut stream_error,
                         first_token_ms: &mut first_token_ms,
                         started_at,
                         id_map: &id_map,
@@ -1339,7 +1339,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             saw_error_event: &mut saw_error_event,
                             saw_refusal: &mut saw_refusal,
                             observed_stop_reason: &mut observed_stop_reason,
-                            stream_error_code: &mut stream_error_code,
+                            stream_error: &mut stream_error,
                             first_token_ms: &mut first_token_ms,
                             started_at,
                             id_map: &id_map,
@@ -1440,7 +1440,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         started_at,
                         &mut first_token_ms,
                         &mut observed_stop_reason,
-                        &mut stream_error_code,
+                        &mut stream_error,
                     );
                     let out_bytes = encode_stream_events(
                         raw_evs,
@@ -1494,7 +1494,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                                         saw_error_event: &mut saw_error_event,
                                         saw_refusal: &mut saw_refusal,
                                         observed_stop_reason: &mut observed_stop_reason,
-                                        stream_error_code: &mut stream_error_code,
+                                        stream_error: &mut stream_error,
                                         first_token_ms: &mut first_token_ms,
                                         started_at,
                                         id_map: &id_map,
@@ -1660,7 +1660,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             started_at,
             &mut first_token_ms,
             &mut observed_stop_reason,
-            &mut stream_error_code,
+            &mut stream_error,
         );
         if flush_stream_tail(
             &tx,
@@ -1790,16 +1790,35 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         }
     }
 
+    let stream_error_code = stream_error.as_ref().map(|error| error.code.clone());
     if truncated || saw_error_event {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
-        let mut report = decoded_stream_failure(
-            is_codex_responses_stream(target_channel, &ctx_clone.endpoint_kind, &ctx_clone.headers),
-            transport_error,
-            stream_error_code.as_deref(),
-        );
-        report.quota_headers = quota_hdrs;
-        report.exit_id = exit_id;
-        let _ = lease_guard.release_failure(ReleaseOutcome::Error, report, None);
+        // A late 401/403 still carries account or proxy evidence, even though
+        // downstream output has committed and the turn cannot be replayed.
+        let failure = if let Some(error) = stream_error.filter(|error| {
+            target_channel == TargetChannel::GeminiCrag && matches!(error.status, 401 | 403)
+        }) {
+            super::PendingAttemptFailure::from_gemini_canonical(
+                error,
+                quota_hdrs,
+                decoder.gemini_last_error_json(),
+            )
+            .to_failure_report(exit_id)
+        } else {
+            let mut report = decoded_stream_failure(
+                is_codex_responses_stream(
+                    target_channel,
+                    &ctx_clone.endpoint_kind,
+                    &ctx_clone.headers,
+                ),
+                transport_error,
+                stream_error_code.as_deref(),
+            );
+            report.quota_headers = quota_hdrs;
+            report.exit_id = exit_id;
+            report
+        };
+        let _ = lease_guard.release_failure(ReleaseOutcome::Error, failure, None);
     } else {
         if let (Some(sk), Some(mid)) = (
             resume_session_key_clone.as_deref(),

@@ -10,7 +10,7 @@ use compact_str::CompactString;
 use scheduler_proto::{
     AcquireRequest, AcquireResponse, BackendNodeConfig, CommitRequest, CommitResponse,
     CredentialHealthMode, DecisionExplain, FailureReport, HeartbeatRequest, HeartbeatResponse,
-    NodeKey, PoolConfig, ReleaseOutcome, ReleaseRequest, ReleaseResponse, ScheduleError,
+    NodeKey, NodeType, PoolConfig, ReleaseOutcome, ReleaseRequest, ReleaseResponse, ScheduleError,
     SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, SelectedNodeInfo,
     SessionOverflowPolicy,
 };
@@ -659,6 +659,10 @@ impl SchedulerEngine {
                     {
                         if let Some(rt) = self.nodes.get(&lease.node_key) {
                             let mut st = rt.inner.lock();
+                            if lease.node_type == NodeType::GeminiEnv && out.accepted > 0 {
+                                st.recover_gemini_inference_lock();
+                                st.sync_fast(&rt.fast);
+                            }
                             if st.node_cooldown_reason.as_deref() == Some("ban_suspected") {
                                 st.node_cooldown_until_ms = 0;
                                 st.node_cooldown_reason = None;

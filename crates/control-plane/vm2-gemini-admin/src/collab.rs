@@ -221,6 +221,10 @@ pub trait SchedulerView: Send + Sync {
     fn invalidate_catalog_cache(&self) {}
     /// `geminiScheduler?.clearRestriction?.(id)`.
     async fn clear_restriction(&self, _env_id: &str) {}
+    /// A completed authorization or in-place import replaces the old credential.
+    async fn credential_replaced(&self, env_id: &str) {
+        self.clear_restriction(env_id).await;
+    }
     /// `schedulerRuntime?.unrestNode?.(formatNodeKey('gemini_env', id), { clearBan })`.
     async fn unrest_env(&self, _env_id: &str, _clear_ban: bool) {}
     /// `triggerSchedulerSync(reason)` (`syncSchedulerConfig` / `syncConfigNow`).

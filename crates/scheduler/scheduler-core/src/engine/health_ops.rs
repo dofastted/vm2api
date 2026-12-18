@@ -403,7 +403,13 @@ impl SchedulerEngine {
                             Some(lease.request_id.clone()),
                             Some("needs_user_action".to_owned()),
                         );
-                        return FailureVerdict::Recorded;
+                        // Gemini inference rejections also need the legacy timed auth
+                        // penalty for consumers that only hydrate node penalties.
+                        if lease.node_type != NodeType::GeminiEnv
+                            || action != credential_health::UserAction::Reauth
+                        {
+                            return FailureVerdict::Recorded;
+                        }
                     }
                     _ => {}
                 }

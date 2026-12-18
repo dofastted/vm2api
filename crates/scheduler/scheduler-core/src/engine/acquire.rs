@@ -372,8 +372,20 @@ impl SchedulerEngine {
     /// `/internal/v1/schedule/switch` bounded by an explicit caller deadline.
     pub async fn switch_with_deadline(
         &self,
+        req: SwitchRequest,
+        explicit_deadline: Option<tokio::time::Instant>,
+    ) -> Result<AcquireResponse, ScheduleError> {
+        self.switch_with_observer(req, explicit_deadline, || {})
+            .await
+    }
+
+    /// Snapshot attempt diagnostics after attribution, before the next lease may wait
+    /// for the very cooldown that the failed attempt created.
+    pub async fn switch_with_observer(
+        &self,
         mut req: SwitchRequest,
         explicit_deadline: Option<tokio::time::Instant>,
+        after_attribution: impl FnOnce(),
     ) -> Result<AcquireResponse, ScheduleError> {
         let t_total = Instant::now();
         let now = self.now_ms();
@@ -397,6 +409,7 @@ impl SchedulerEngine {
             return Err(ScheduleError::PoisonAbort { reason });
         }
 
+        after_attribution();
         // Now schedule any new cooldown wakeup & trigger O(1) handoff for the freed node.
         self.schedule_node_wakeup_if_needed(&old_lease.node_key, now);
         self.try_handoff_for_node(&old_lease.node_key);
@@ -2166,6 +2179,7 @@ impl SchedulerEngine {
             // Pass 2: All pools in the chain scanned non-blockingly with 0 free slots ->
             // enter joint dual-mode (`SeatWaitable` + `RecoveryWaitable`) queue wait!
             if !waitable_pools.is_empty() {
+                let queue_started = Instant::now();
                 let (queue_kind, won) = self
                     .wait_joint_pool_queues(
                         &waitable_pools,
@@ -2176,6 +2190,7 @@ impl SchedulerEngine {
                     )
                     .await?;
                 explain.queue_kind = Some(queue_kind);
+                explain.pool_queue_wait_ms = Some(queue_started.elapsed().as_millis() as u64);
                 if let Some((won_idx, slot)) = won {
                     if req_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                         self.rollback_reserved_slot(&slot);

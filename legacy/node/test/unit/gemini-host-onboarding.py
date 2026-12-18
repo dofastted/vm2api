@@ -14,6 +14,7 @@ import json
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
@@ -657,6 +658,88 @@ def expect_conflict(call):
     raise AssertionError("gated operation was accepted")
 
 
+def test_admission_during_environment_save():
+    cleared, reading = threading.Event(), threading.Event()
+
+    class InterleavedEnvironment(dict):
+        def clear(self):
+            super().clear()
+            cleared.set()
+            assert reading.wait(2)
+            # Give an unprotected reader time to observe the transient empty dict.
+            time.sleep(0.05)
+
+    with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
+        host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
+        env = InterleavedEnvironment(host.environments[ENV_ID])
+        host.environments[ENV_ID] = env
+        body = {"id": ENV_ID}
+        assert host.request("infer-admit", body)["allowed"]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            saving = pool.submit(host.save_environment, env, dict(env, concurrency=2))
+            assert cleared.wait(2)
+            reading.set()
+            assert host.request("infer-admit", body)["allowed"]
+            saving.result(timeout=2)
+        assert host.request("infer-admit", body)["allowed"]
+
+
+def test_admission_during_slow_cleanup():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
+        host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_cleanup():
+            entered.set()
+            release.wait(2)
+
+        with patch.object(host, "_cleanup_locked", side_effect=slow_cleanup):
+            worker = threading.Thread(target=host.cleanup)
+            worker.start()
+            try:
+                assert entered.wait(1)
+                started = time.monotonic()
+                assert host.request("infer-admit", {"id": ENV_ID})["allowed"]
+                assert time.monotonic() - started < 0.5, "admission waited on cleanup I/O"
+                host._maintenance_draining = True
+                try:
+                    host.request("infer-admit", {"id": ENV_ID})
+                except host_mod.Failure as error:
+                    assert error.code == "gemini_maintenance_draining"
+                else:
+                    raise AssertionError("draining host admitted inference")
+            finally:
+                release.set()
+                worker.join(3)
+
+        host._maintenance_draining = False
+        entered.clear()
+        release.clear()
+
+        def block_payload(**kwargs):
+            slow_cleanup()
+            raise host_mod.Failure(409, "gemini_operation_busy")
+
+        with patch.object(host, "ensure_payload", side_effect=block_payload):
+            worker = threading.Thread(target=expect_conflict, args=(lambda: host.request("usage-probe", step_body("init")),))
+            worker.start()
+            try:
+                assert entered.wait(1)
+                started = time.monotonic()
+                assert host.request("infer-admit", {"id": ENV_ID})["allowed"]
+                assert time.monotonic() - started < 0.5, "admission waited on probe preparation"
+            finally:
+                release.set()
+                worker.join(3)
+
+        def during_disable(operation, body):
+            assert expect_conflict(lambda: host.request("infer-admit", body)) == "gemini_operation_busy"
+
+        with patch.object(host, "_locked_request", side_effect=during_disable):
+            host.request("disable", {"id": ENV_ID})
+        assert host.request("infer-admit", {"id": ENV_ID})["allowed"]
+
+
 def test_live_gate_contract_and_attempt_exclusion():
     with (
         tempfile.TemporaryDirectory() as tmp,
@@ -784,6 +867,8 @@ def test_smoke_deadline_includes_session_start_and_headers():
 
 
 if __name__ == "__main__":
+    test_admission_during_environment_save()
+    test_admission_during_slow_cleanup()
     test_live_gate_contract_and_attempt_exclusion()
     test_secret_vectors_at_rest_and_on_wire()
     test_smoke_deadline_includes_session_start_and_headers()
