@@ -1,4 +1,4 @@
-import { queryOptions } from '@tanstack/react-query'
+import { keepPreviousData, queryOptions } from '@tanstack/react-query'
 import type {
   OfficialCcBootstrapPayload,
   TestModelsPayload,
@@ -398,6 +398,7 @@ export function vmHealthQueryOptions(
           ? `/api/panel/gemini/environments/${encodeURIComponent(id)}/health?range=${range}`
           : `/api/panel/vms/${encodeURIComponent(id)}/health?range=${range}`
       ),
+    placeholderData: keepPreviousData,
     staleTime: 30_000,
   })
 }

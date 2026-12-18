@@ -151,6 +151,24 @@ export function AllowedModelsCard({
               {allowedListOf(vm)?.join(' · ')}
             </p>
           )
+        ) : policy.isError ? (
+          <div
+            role='alert'
+            className='flex flex-wrap items-center gap-2 text-xs text-destructive'
+          >
+            <span>
+              模型矩阵加载失败：{policy.error.message || '请稍后重试'}
+            </span>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              disabled={policy.isFetching}
+              onClick={() => void policy.refetch()}
+            >
+              {policy.isFetching ? '重试中…' : '重试'}
+            </Button>
+          </div>
         ) : policy.isLoading ? (
           <p className='text-xs text-muted-foreground'>矩阵加载中…</p>
         ) : items.length ? (
