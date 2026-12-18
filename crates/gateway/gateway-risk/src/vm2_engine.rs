@@ -780,6 +780,7 @@ pub struct Vm2RiskEngine {
     gate: Arc<Gate>,
     client: Arc<JevClient>,
     user_jev_docs: Arc<DashMap<String, Vec<u16>>>,
+    chunk_index: std::sync::OnceLock<Arc<ArcSwap<crate::minhash::ChunkGuardIndex>>>,
     builtins: Arc<JevBuiltins>,
     distill_raw: Option<JsValue>,
     distill_factory: Arc<DistillRules>,
@@ -882,6 +883,7 @@ impl Vm2RiskEngine {
             gate,
             client,
             user_jev_docs,
+            chunk_index: std::sync::OnceLock::new(),
             builtins,
             distill_raw,
             distill_factory,
@@ -1337,9 +1339,52 @@ impl Vm2RiskEngine {
             ) {
                 return Some(vm2_gate::evaluate::decision_from_block(stored));
             }
+            if let Some(chunk_idx_arc) = self.chunk_index.get() {
+                let slices = crate::auto_backfill::extract_refusal_learning_slices(
+                    body_ctx.and_then(|c| c.inbound_json),
+                    body_ctx.and_then(|c| c.normalized_flat),
+                    fallback_tail_text,
+                );
+                let refs: Vec<&str> = slices.iter().map(|s| s.text.as_str()).collect();
+                if let Some(matched) = chunk_idx_arc.load().match_slices(&refs, now_ms) {
+                    let err = vm2_risk::copy::make_error(
+                        "policy_blocked",
+                        "refusal_guard",
+                        Some("当前提示词包含曾被拒答的攻击片段，请修改后再试。"),
+                        None,
+                        None,
+                        400,
+                        Some(request_id),
+                    );
+                    return Some(vm2_gate::evaluate::decision_from_block(
+                        vm2_risk::gate::GateBlock {
+                            shape: vm2_risk::gate::BlockShape::Stored,
+                            kind: "chunk".into(),
+                            via: "refusal-guard".into(),
+                            final_state: "refusal_guard".into(),
+                            error_message: Some(err.message()),
+                            error: Some(err),
+                            intercept: vm2_risk::copy::gate_verdict(
+                                false,
+                                "refusal",
+                                matched.match_kind,
+                                "",
+                            ),
+                            device_id: device_id.clone(),
+                            fingerprint: Some(matched.fingerprint),
+                            reason: Some("refusal_chunk".into()),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
         }
 
         None
+    }
+
+    pub fn set_chunk_index(&self, chunk_index: Arc<ArcSwap<crate::minhash::ChunkGuardIndex>>) {
+        let _ = self.chunk_index.set(chunk_index);
     }
 
     /// Tier-1 `refusal_guard` block check returning `(http_status, code, message)`.

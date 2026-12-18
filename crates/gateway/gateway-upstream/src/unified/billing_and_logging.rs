@@ -1422,6 +1422,26 @@ impl FailoverRunner {
         if is_auto_mode_classifier {
             return;
         }
+        if !self.pre_dispatch().has_vm2_engine() {
+            // Without `vm2_engine`, `remember_upstream_refusal_body` only performs synchronous
+            // T+0 auto-backfill ingestion (`ArcSwap` + bounded `try_send(256)`), so execute
+            // inline without spawning an extra `inflight_token`-retaining task.
+            let _ = self
+                .pre_dispatch()
+                .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
+                    inbound_json: &inbound_json,
+                    headers: &headers,
+                    request_id: request_id.as_str(),
+                    http_status,
+                    error_code: error_code.as_deref(),
+                    error_message: error_message.as_str(),
+                    stop_reason,
+                    device_trusted,
+                    is_auto_mode_classifier,
+                })
+                .await;
+            return;
+        }
         let pre_dispatch = Arc::clone(self.pre_dispatch());
         let mut task = tokio::spawn(async move {
             let _inflight = inflight_token;

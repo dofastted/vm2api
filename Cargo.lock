@@ -1254,6 +1254,7 @@ name = "gateway-risk"
 version = "0.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
+ "aho-corasick",
  "arc-swap",
  "async-trait",
  "base64 0.22.1",

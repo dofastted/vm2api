@@ -1,6 +1,7 @@
 use crate::text_prepare::{normalize_text, strip_environment_section, strip_reminders};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 pub const REFUSAL_SIMILARITY: f64 = 0.9;
 pub const REFUSAL_SIMILARITY_MIN_CHARS: usize = 512;
@@ -359,4 +360,360 @@ pub fn find_refusal_guard_match(
         }
     }
     best.map(|(fingerprint, score)| RefusalGuardMatch::Similar { fingerprint, score })
+}
+
+// =============================================================================
+// Option A Stage 2: Turn SHA-256 + 64-bit 3-gram SimHash + High-Entropy Chunks
+// =============================================================================
+
+pub const CHUNK_GUARD_MAX_ENTRIES: usize = 4096;
+pub const CHUNK_WINDOW_CHARS: usize = 512;
+pub const CHUNK_STRIDE_CHARS: usize = 256;
+pub const CHUNK_TOP_K: usize = 8;
+pub const CHUNK_SIMHASH_MAX_HAMMING: u32 = 3;
+pub const CHUNK_MIN_ENTROPY_BITS: f64 = 2.8;
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Compute Shannon entropy (bits per character) over non-whitespace characters of `text`.
+pub fn shannon_entropy_bits_per_char(text: &str) -> f64 {
+    let mut counts: HashMap<char, usize> = HashMap::new();
+    let mut total = 0usize;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        *counts.entry(ch).or_insert(0) += 1;
+        total += 1;
+    }
+    if total == 0 {
+        return 0.0;
+    }
+    let total_f = total as f64;
+    let mut entropy = 0.0f64;
+    for &cnt in counts.values() {
+        let p = (cnt as f64) / total_f;
+        entropy -= p * p.log2();
+    }
+    entropy
+}
+
+/// Compute normalized SHA-256 hex digest of a turn/slice.
+pub fn normalized_turn_sha256(text: &str) -> String {
+    let norm = normalize_text(text);
+    let mut h = Sha256::new();
+    h.update(norm.as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// Compute 64-bit 3-gram SimHash over normalized characters of `text`.
+pub fn simhash64(text: &str) -> u64 {
+    let norm = normalize_text(text);
+    let chars: Vec<char> = norm.chars().filter(|c| !c.is_control()).collect();
+    if chars.is_empty() {
+        return 0;
+    }
+    let mut acc = [0i64; 64];
+    let mut add_gram = |slice: &[char]| {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &c in slice {
+            h ^= c as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let mixed = splitmix64(h);
+        for (bit, slot) in acc.iter_mut().enumerate() {
+            if ((mixed >> bit) & 1) == 1 {
+                *slot += 1;
+            } else {
+                *slot -= 1;
+            }
+        }
+    };
+    if chars.len() < 3 {
+        add_gram(&chars);
+    } else {
+        for win in chars.windows(3) {
+            add_gram(win);
+        }
+    }
+    let mut out = 0u64;
+    for (bit, &val) in acc.iter().enumerate() {
+        if val > 0 {
+            out |= 1u64 << bit;
+        }
+    }
+    out
+}
+
+#[inline]
+pub fn hamming_distance64(a: u64, b: u64) -> u32 {
+    (a ^ b).count_ones()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChunkSignature {
+    pub chunk_hash: String,
+    pub simhash: u64,
+    pub entropy: f64,
+}
+
+/// Extract Top-K highest-entropy sliding-window chunk signatures (`window_chars` / `stride_chars`)
+/// from normalized `text` strictly along char boundaries.
+pub fn extract_high_entropy_chunks(
+    text: &str,
+    window_chars: usize,
+    stride_chars: usize,
+    top_k: usize,
+) -> Vec<ChunkSignature> {
+    let norm = normalize_text(text);
+    let char_offsets: Vec<usize> = norm.char_indices().map(|(idx, _)| idx).collect();
+    let total_chars = char_offsets.len();
+    if total_chars == 0 || window_chars == 0 || stride_chars == 0 || top_k == 0 {
+        return Vec::new();
+    }
+
+    let mut chunks: Vec<ChunkSignature> = Vec::new();
+    let mut start = 0usize;
+    while start < total_chars {
+        let end = (start + window_chars).min(total_chars);
+        let b_start = char_offsets[start];
+        let b_end = if end < total_chars {
+            char_offsets[end]
+        } else {
+            norm.len()
+        };
+        let slice = &norm[b_start..b_end];
+        let entropy = shannon_entropy_bits_per_char(slice);
+        if entropy >= CHUNK_MIN_ENTROPY_BITS {
+            let mut h = Sha256::new();
+            h.update(slice.as_bytes());
+            let chunk_hash = hex::encode(h.finalize());
+            let simhash = simhash64(slice);
+            chunks.push(ChunkSignature {
+                chunk_hash,
+                simhash,
+                entropy,
+            });
+        }
+        if end >= total_chars {
+            break;
+        }
+        start += stride_chars;
+    }
+    chunks.sort_by(|a, b| {
+        b.entropy
+            .partial_cmp(&a.entropy)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    chunks.truncate(top_k);
+    chunks
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChunkGuardEntry {
+    pub fingerprint: String,
+    pub kind: String,
+    pub turn_sha256: String,
+    pub turn_simhash: Option<u64>,
+    #[serde(default)]
+    pub chunks: Vec<ChunkSignature>,
+    #[serde(default)]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkGuardMatch {
+    pub fingerprint: String,
+    pub match_kind: &'static str,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ChunkGuardIndex {
+    pub entries: VecDeque<ChunkGuardEntry>,
+    pub by_turn_sha: HashMap<String, usize>,
+    pub by_chunk_hash: HashMap<String, usize>,
+}
+
+impl ChunkGuardIndex {
+    pub fn from_guard_rows(rows: &[serde_json::Value]) -> Self {
+        let mut idx = Self::default();
+        for row in rows {
+            let fp = row
+                .get("fingerprint")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if fp.is_empty() {
+                continue;
+            }
+            let err_msg = row
+                .get("error_message")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            if is_policy_block_memory(err_msg.as_deref()) {
+                continue;
+            }
+            let expires_at_ms = parse_expires_at_ms(row.get("expires_at"));
+            let Some(raw_chunks) = row
+                .get("chunk_signatures")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if let Ok(mut parsed) = serde_json::from_str::<Vec<ChunkGuardEntry>>(raw_chunks) {
+                for mut e in parsed.drain(..) {
+                    if e.fingerprint.is_empty() {
+                        e.fingerprint = fp.to_owned();
+                    }
+                    if e.error_message.is_none() {
+                        e.error_message = err_msg.clone();
+                    }
+                    if e.expires_at_ms.is_none() {
+                        e.expires_at_ms = expires_at_ms;
+                    }
+                    idx.push_entry(e);
+                }
+            } else if let Ok(mut e) = serde_json::from_str::<ChunkGuardEntry>(raw_chunks) {
+                if e.fingerprint.is_empty() {
+                    e.fingerprint = fp.to_owned();
+                }
+                if e.error_message.is_none() {
+                    e.error_message = err_msg;
+                }
+                if e.expires_at_ms.is_none() {
+                    e.expires_at_ms = expires_at_ms;
+                }
+                idx.push_entry(e);
+            }
+        }
+        idx
+    }
+
+    pub fn push_entry(&mut self, entry: ChunkGuardEntry) {
+        if is_policy_block_memory(entry.error_message.as_deref()) {
+            return;
+        }
+        if !entry.turn_sha256.is_empty() && self.by_turn_sha.contains_key(&entry.turn_sha256) {
+            return;
+        }
+        if self.entries.len() >= CHUNK_GUARD_MAX_ENTRIES {
+            self.entries.pop_front();
+            self.rebuild_maps();
+        }
+        let pos = self.entries.len();
+        if !entry.turn_sha256.is_empty() {
+            self.by_turn_sha.insert(entry.turn_sha256.clone(), pos);
+        }
+        for c in &entry.chunks {
+            if !c.chunk_hash.is_empty() {
+                self.by_chunk_hash.insert(c.chunk_hash.clone(), pos);
+            }
+        }
+        self.entries.push_back(entry);
+    }
+
+    fn rebuild_maps(&mut self) {
+        self.by_turn_sha.clear();
+        self.by_chunk_hash.clear();
+        for (pos, entry) in self.entries.iter().enumerate() {
+            if !entry.turn_sha256.is_empty() {
+                self.by_turn_sha.insert(entry.turn_sha256.clone(), pos);
+            }
+            for c in &entry.chunks {
+                if !c.chunk_hash.is_empty() {
+                    self.by_chunk_hash.insert(c.chunk_hash.clone(), pos);
+                }
+            }
+        }
+    }
+
+    /// Match incoming attack slices (`custom_system`, `latest_user_turn`, etc.) across all 3 layers:
+    /// 1) Turn-level normalized SHA-256
+    /// 2) 64-bit 3-gram SimHash (`hamming <= 3`) for 32..=1024 char turns
+    /// 3) Long-text high-entropy sliding-window chunks (`chunk_hash` or `hamming <= 3`)
+    pub fn match_slices(&self, slices: &[&str], now_ms: i64) -> Option<ChunkGuardMatch> {
+        if self.entries.is_empty() || slices.is_empty() {
+            return None;
+        }
+        for &raw in slices {
+            let norm = normalize_text(raw);
+            if norm.trim().is_empty() {
+                continue;
+            }
+            let sha = normalized_turn_sha256(&norm);
+            if let Some(&pos) = self.by_turn_sha.get(&sha) {
+                if let Some(entry) = self.entries.get(pos) {
+                    if entry.expires_at_ms.is_none_or(|e| e > now_ms) {
+                        return Some(ChunkGuardMatch {
+                            fingerprint: entry.fingerprint.clone(),
+                            match_kind: "chunk_turn_sha256",
+                        });
+                    }
+                }
+            }
+
+            let char_len = norm.chars().count();
+            if (32..=1024).contains(&char_len) {
+                let q_sim = simhash64(&norm);
+                for entry in &self.entries {
+                    if entry.expires_at_ms.is_some_and(|e| e <= now_ms) {
+                        continue;
+                    }
+                    if let Some(stored_sim) = entry.turn_simhash {
+                        if hamming_distance64(q_sim, stored_sim) <= CHUNK_SIMHASH_MAX_HAMMING {
+                            return Some(ChunkGuardMatch {
+                                fingerprint: entry.fingerprint.clone(),
+                                match_kind: "chunk_turn_simhash",
+                            });
+                        }
+                    }
+                }
+            }
+
+            if char_len > 32 {
+                let q_chunks = extract_high_entropy_chunks(
+                    &norm,
+                    CHUNK_WINDOW_CHARS,
+                    CHUNK_STRIDE_CHARS,
+                    CHUNK_TOP_K,
+                );
+                for qc in &q_chunks {
+                    if let Some(&pos) = self.by_chunk_hash.get(&qc.chunk_hash) {
+                        if let Some(entry) = self.entries.get(pos) {
+                            if entry.expires_at_ms.is_none_or(|e| e > now_ms) {
+                                return Some(ChunkGuardMatch {
+                                    fingerprint: entry.fingerprint.clone(),
+                                    match_kind: "chunk_window_sha256",
+                                });
+                            }
+                        }
+                    }
+                    for entry in &self.entries {
+                        if entry.expires_at_ms.is_some_and(|e| e <= now_ms) {
+                            continue;
+                        }
+                        if entry.chunks.iter().any(|sc| {
+                            hamming_distance64(qc.simhash, sc.simhash) <= CHUNK_SIMHASH_MAX_HAMMING
+                        }) {
+                            return Some(ChunkGuardMatch {
+                                fingerprint: entry.fingerprint.clone(),
+                                match_kind: "chunk_window_simhash",
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
 }

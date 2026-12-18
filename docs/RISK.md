@@ -72,3 +72,12 @@
 - 「上游 HTTP 400」独立于入站拦截，并显示原上游错误、入站设备／机器与会话。新字段不猜测历史 HTTP 状态；一次请求经过重试仍只显示一条记录。
 - 「状态 → 降级放行」按实际发起上游请求的降级目标计数，不把未能调度的判决当作已出站。
 - Claude Code `2.1.321` 的 `outbound-summary.json` 可核对模型、工具、系统块结构与缓存标记，但没有系统块全文或入站身份。不要用摘要判定某句话来自官方，或将其当成网关最终出站请求。
+
+## 风控控制台重构 UI 标准
+
+面板「风险审计」（`/risk`）按运维 **Operate** 模式设计，遵循 `web/src/styles/theme.css` 语义色阶（`--status-ok` / `--status-caution` / `--status-warn` / `--status-bad` / `--status-none`、`--select-*`、`--hairline`、`--text-tertiary`），保持克制、高扫视效率与零装饰性冗余：
+
+1. **心智与执行顺序合一**：取消旧版 `4 × 3` 嵌套 Tab 迷宫，顶层收敛为平级三视图——**`聚合观察日志`**（`logs`）| **`封禁与自动规则`**（`bans`）| **`极简策略配置`**（`policy`）。策略页采用单列自上而下的实际网关执行顺序：**Tier 1（Refuse Guide & 自动回填）→ Tier 2（前置硬规则 6 类）→ Tier 3（JEV 语义审核 & 降级路由）**。URL 查询参数 `?view=status|preflight|jev|copy|distill|hard-regex|refusal` 保持向后兼容并无缝映射至新三视图。
+2. **渐进式披露（80/20 原则）**：每个阶段首屏仅保留高频核心控制（Tier 1 开关、自动回填开关与四档阶梯预设；Tier 2 单总开关与 6 类 2×3 紧凑开关；Tier 3 JEV 核心接口、简短提示词、前 8,000 tokens 范围提示与降级路由目标）；自定义正则与蒸馏模板/题目指纹、账号范围、禁用工具与上游拒答短语、封禁会话返回文案与商用 400、题库与前置预筛及 JEV Key 健康/用量明细全部折叠进 `Collapsible` 高级配置区。
+3. **聚合优先于刷屏**：观察日志默认调用 `GET /api/panel/risk/aggregated-logs`，按 `(stage, category, normalized_reason, 设备/会话)` 聚合展示 `×N` 卡片（区分 `tier1_refusal`、`tier2_hard`、`tier2_auto`、`tier3_jev`、`upstream_400_refusal`、`upstream_400_exempt`），防止重复重试与已封禁设备刷屏淹没新漏放或自动回填信号；支持在「聚合卡片」与「逐条明细」间一键切换，并支持按来源胶囊与关键字筛选。
+4. **行内闭环处置**：在观察日志与封禁工作台行内直接展示 `Device` / `Session` 实时封禁状态胶囊（未封禁 / 冷却中含剩余时长 / 永久封禁），无需跳页即可原地执行一键封禁档位（`10 分钟` / `30 分钟` / `1 天` / `永久`）、一键解封、查看原请求详情弹窗，以及对 `tier2_auto` 命中自动规则一键停用或切换 `Active / Shadow / Disabled` 状态。

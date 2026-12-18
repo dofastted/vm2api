@@ -49,6 +49,7 @@ pub fn default_risk_policy() -> Object {
         .bool("commercial_400_notice_enabled", false)
         .str("commercial_400_preset", DEFAULT_COMMERCIAL_400_PRESET)
         .bool("hard_rules_enabled", true)
+        .bool("auto_backfill_enabled", true)
         .done()
     else {
         unreachable!("object literal")
@@ -344,6 +345,11 @@ pub fn validate_risk_policy(policy: &Value) -> Vec<String> {
             problems.push("hard_rules_enabled 必须是布尔".into());
         }
     }
+    if let Some(v) = p.get("auto_backfill_enabled") {
+        if !matches!(v, Value::Bool(_)) {
+            problems.push("auto_backfill_enabled 必须是布尔".into());
+        }
+    }
     if let Some(v) = p.get("hard_rules") {
         match v {
             Value::Object(hr) => {
@@ -445,6 +451,13 @@ pub fn apply_refusal_guard_patch(body: &Value) -> Result<Vec<(&'static str, Valu
                 Some(Value::Bool(false))
             )),
         );
+        out.set(
+            "auto_backfill_enabled",
+            Value::Bool(!matches!(
+                r.get("auto_backfill_enabled"),
+                Some(Value::Bool(false))
+            )),
+        );
         writes.push((RISK_AUDIT_SETTING, Value::Object(out)));
     }
     Ok(writes)
@@ -477,6 +490,10 @@ mod tests {
             pol.risk_audit.get("hard_rules_enabled"),
             Some(&Value::Bool(true))
         );
+        assert_eq!(
+            pol.risk_audit.get("auto_backfill_enabled"),
+            Some(&Value::Bool(true))
+        );
     }
 
     #[test]
@@ -484,6 +501,7 @@ mod tests {
         let mut policy = default_risk_policy();
         policy.set("downgrade_pool", vs("pool_jev_safe"));
         policy.set("hard_rules_enabled", Value::Bool(false));
+        policy.set("auto_backfill_enabled", Value::Bool(false));
         policy.set(
             "hard_rules",
             Obj::new()
@@ -514,6 +532,10 @@ mod tests {
             .map(|(_, v)| v.clone())
             .expect("risk_audit write");
         assert_eq!(stored.get("hard_rules_enabled"), Some(&Value::Bool(false)));
+        assert_eq!(
+            stored.get("auto_backfill_enabled"),
+            Some(&Value::Bool(false))
+        );
         assert_eq!(stored.get("downgrade_pool"), Some(&vs("pool_jev_safe")));
         let loaded = refusal_guard_policy(None, &|k| {
             writes
@@ -526,13 +548,18 @@ mod tests {
             loaded.risk_audit.get("hard_rules_enabled"),
             Some(&Value::Bool(false))
         );
+        assert_eq!(
+            loaded.risk_audit.get("auto_backfill_enabled"),
+            Some(&Value::Bool(false))
+        );
         assert!(loaded.risk_audit.get("hard_rules").is_some());
 
-        // Reject invalid hard_rules_enabled and invalid pool id
+        // Reject invalid hard_rules_enabled, auto_backfill_enabled, and invalid pool id
         let mut bad = default_risk_policy();
         bad.set("hard_rules_enabled", vs("yes"));
+        bad.set("auto_backfill_enabled", vs("no"));
         bad.set("downgrade_pool", vs("-bad pool"));
         let errs = validate_risk_policy(&Value::Object(bad));
-        assert!(errs.len() >= 2, "{errs:?}");
+        assert!(errs.len() >= 3, "{errs:?}");
     }
 }

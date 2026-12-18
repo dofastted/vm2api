@@ -82,6 +82,10 @@ export function RiskFeed({
           typeof row.errorDetails?.upstream_400_action === 'string'
             ? row.errorDetails.upstream_400_action
             : ''
+        const autoRuleId =
+          typeof row.errorDetails?.auto_rule_id === 'string'
+            ? row.errorDetails.auto_rule_id
+            : ''
         const clientSession = clientSessionLabel(row)
         const showIdentity =
           hasUpstream4xx || !!row.inboundDeviceId || !!clientSession
@@ -126,13 +130,18 @@ export function RiskFeed({
                     title={
                       u400Action
                         ? formatUpstream400ActionLabel(
-                          u400Action,
-                          row.errorDetails
-                        )
+                            u400Action,
+                            row.errorDetails
+                          )
                         : undefined
                     }
                   >
                     {upstream400CategoryLabel(u400Category)}
+                  </span>
+                ) : null}
+                {autoRuleId ? (
+                  <span className='w-fit rounded-md bg-select-surface px-1.5 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap text-select-fg'>
+                    自动规则 {autoRuleId}
                   </span>
                 ) : null}
               </span>

@@ -1,6 +1,10 @@
+use crate::auto_backfill::{
+    AutoBackfillEngine, RefusalLearnEvent, extract_refusal_learning_slices, principal_hash_hex,
+};
 use crate::error::RiskError;
 use crate::minhash::{
     REFUSAL_SIMILARITY, RefusalGuardIndex, RefusalGuardMatch, find_refusal_guard_match,
+    normalized_turn_sha256, prompt_fingerprint, refusal_user_text,
 };
 use crate::rules::{
     CompiledRegexCache, DistillRulesConfig, detect_blocked_client, detect_blocked_risk_tool,
@@ -23,6 +27,7 @@ use compact_str::CompactString;
 use gateway_store::{ApiKeyAuthRecord, BanRecord, RiskDataStore, RiskPrincipal, ViolationEvent};
 use scheduler_proto::PoolId;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 mod gemini_fingerprint;
@@ -1140,6 +1145,8 @@ pub struct UnifiedPreDispatchGate {
     store: Arc<dyn RiskDataStore>,
     classifier: Arc<dyn JevClassifier>,
     vm2_engine: Option<Arc<Vm2RiskEngine>>,
+    auto_backfill: Arc<AutoBackfillEngine>,
+    backfill_snapshot_ts: AtomicU64,
     traffic_guard: TrafficGuard,
     regex_cache: CompiledRegexCache,
     ban_cache: RwLock<BanCache>,
@@ -1157,10 +1164,14 @@ impl UnifiedPreDispatchGate {
         store: Arc<dyn RiskDataStore>,
         classifier: Arc<dyn JevClassifier>,
     ) -> Self {
+        let initial_ts = store.refusal_policy_snapshot().loaded_at_ms;
+        let auto_backfill = AutoBackfillEngine::start(Arc::clone(&store), None);
         Self {
             store,
             classifier,
             vm2_engine: None,
+            auto_backfill,
+            backfill_snapshot_ts: AtomicU64::new(initial_ts),
             traffic_guard: TrafficGuard::new(),
             regex_cache: CompiledRegexCache::new(),
             ban_cache: RwLock::new(BanCache::default()),
@@ -1174,10 +1185,108 @@ impl UnifiedPreDispatchGate {
         &self.traffic_guard
     }
 
+    pub fn auto_backfill(&self) -> &Arc<AutoBackfillEngine> {
+        &self.auto_backfill
+    }
+
     /// Attach the fused `vm2-admission` + `vm2-review` + `vm2-gate` + `vm2-risk` runtime.
     pub fn with_vm2_engine(mut self, engine: Arc<Vm2RiskEngine>) -> Self {
+        engine.set_chunk_index(self.auto_backfill.chunk_index_arc());
         self.vm2_engine = Some(engine);
         self
+    }
+
+    fn maybe_refresh_auto_backfill(&self, loaded_at_ms: u64) {
+        let prev = self.backfill_snapshot_ts.load(Ordering::Acquire);
+        if loaded_at_ms != prev
+            && self
+                .backfill_snapshot_ts
+                .compare_exchange(prev, loaded_at_ms, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.auto_backfill.refresh_from_snapshot();
+            self.clear_ban_cache();
+        }
+    }
+
+    fn maybe_submit_auto_backfill(&self, input: &UpstreamRefusalRememberInput<'_>) {
+        if input.is_auto_mode_classifier {
+            return;
+        }
+        let snapshot = self.store.refusal_policy_snapshot();
+        let auto_backfill_enabled = snapshot
+            .settings
+            .get("risk_audit_policy")
+            .and_then(|v| v.get("auto_backfill_enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if !auto_backfill_enabled {
+            return;
+        }
+
+        let is_policy_refusal = classify_upstream_400_error(
+            input.http_status,
+            input.error_code,
+            input.error_message,
+            input.stop_reason,
+        )
+        .is_some_and(|v| v.is_policy_refusal)
+            || (input.http_status == 200
+                && input
+                    .stop_reason
+                    .is_some_and(|sr| sr.to_ascii_lowercase().starts_with("refusal")));
+        if !is_policy_refusal {
+            return;
+        }
+
+        let slices =
+            extract_refusal_learning_slices(Some(input.inbound_json), None, input.error_message);
+        if slices.is_empty() {
+            return;
+        }
+        let model = input
+            .inbound_json
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let fingerprint = refusal_user_text(input.inbound_json)
+            .map(|u| prompt_fingerprint(model, &u))
+            .unwrap_or_else(|| {
+                let first = slices.first().map(|s| s.text.as_str()).unwrap_or("");
+                normalized_turn_sha256(first)
+            });
+
+        let p_seed = input
+            .headers
+            .get("x-api-key")
+            .or_else(|| input.headers.get("authorization"))
+            .or_else(|| input.headers.get("x-kin-machine-id"))
+            .or_else(|| input.headers.get("user-agent"))
+            .map(String::as_str)
+            .unwrap_or(input.request_id);
+        let principal_hash = principal_hash_hex(p_seed);
+
+        let err_msg = if input.error_message.trim().is_empty() {
+            input.stop_reason.unwrap_or("upstream:refusal").to_owned()
+        } else {
+            input.error_message.to_owned()
+        };
+
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        self.auto_backfill.submit_learn_event(RefusalLearnEvent {
+            request_id: input.request_id.to_owned(),
+            principal_hash,
+            model: model.to_owned(),
+            protocol: String::new(),
+            http_status: input.http_status,
+            error_code: input.error_code.map(str::to_owned),
+            error_message: err_msg,
+            stop_reason: input.stop_reason.map(str::to_owned),
+            fingerprint,
+            slices,
+            jev_config: snapshot.jev_config.clone(),
+            occurred_at_ms: now_ms,
+        });
     }
 
     pub fn clear_ban_cache(&self) {
@@ -2590,7 +2699,9 @@ fn collect_system_value_texts(val: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-fn extract_custom_system_texts_from_json(inbound_json: &serde_json::Value) -> Vec<String> {
+pub(crate) fn extract_custom_system_texts_from_json(
+    inbound_json: &serde_json::Value,
+) -> Vec<String> {
     let mut out = Vec::new();
     let Some(root) = inbound_json.as_object() else {
         return out;
@@ -2735,6 +2846,7 @@ impl UnifiedPreDispatchGate {
             _ => UPSTREAM_REFUSAL_GUARD_MESSAGE,
         };
         let snapshot = self.store.refusal_policy_snapshot();
+        self.maybe_refresh_auto_backfill(snapshot.loaded_at_ms);
         let now_ms = Utc::now().timestamp_millis();
         let now_u64 = now_ms.max(0) as u64;
         let risk_audit = snapshot.settings.get("risk_audit_policy");
@@ -2997,6 +3109,26 @@ impl UnifiedPreDispatchGate {
             }
         }
 
+        // Tier 1.2c: Option A multi-granularity chunk guard (Turn SHA-256 / 64-bit SimHash /
+        // Top-8 high-entropy sliding-window chunks)
+        if refusal_enabled && !input.is_auto_mode_classifier {
+            if let Some(chunk_match) = self.auto_backfill.match_tier1_chunks(
+                body_ctx.and_then(|c| c.inbound_json),
+                body_ctx.and_then(|c| c.normalized_flat),
+                &input.messages_tail_text,
+                now_ms,
+            ) {
+                return Ok(PreDispatchDecision::Block {
+                    http_status: 400,
+                    code: CompactString::const_new("refusal_guard"),
+                    message: format!(
+                        "{refusal_guard_message} 当前提示词命中拒答攻击片段索引（{}）。",
+                        chunk_match.match_kind
+                    ),
+                });
+            }
+        }
+
         // Tier 1.3: Exact-resend upstream 400 guard (`vm2-risk::replay400`)
         if let (Some(vm2), Some(ctx)) = (self.vm2_engine.as_ref(), body_ctx) {
             let upstream_400_on =
@@ -3216,6 +3348,21 @@ impl UnifiedPreDispatchGate {
                     code: rej.code,
                     message: rej.message,
                 });
+            }
+
+            // ⑦ Option A Stage 4 auto-synthesized Tier-2 dynamic rules (`O(N)` Aho-Corasick)
+            if !outside && !bypass_api_key {
+                let p_hash = principal_hash_hex(&gateway_store::canonical_principal_id(&principal));
+                if let Some(hit) =
+                    self.auto_backfill
+                        .evaluate_tier2_dynamic_rules(&tier2_text, &p_hash, now_u64)
+                {
+                    return Ok(PreDispatchDecision::Block {
+                        http_status: hit.http_status,
+                        code: hit.code,
+                        message: hit.message,
+                    });
+                }
             }
         }
 
@@ -3605,6 +3752,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         if input.is_auto_mode_classifier {
             return Ok(None);
         }
+        self.maybe_submit_auto_backfill(input);
         let Some(vm2) = self.vm2_engine.as_ref() else {
             return Ok(None);
         };

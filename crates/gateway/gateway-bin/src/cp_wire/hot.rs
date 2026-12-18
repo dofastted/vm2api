@@ -807,6 +807,8 @@ pub fn gate_settings_path(path: &str) -> bool {
     [
         "/api/panel/jev-intercept",
         "/api/panel/refusal-guards",
+        "/api/panel/refusal-device-blocks",
+        "/api/panel/refusal-session-blocks",
         "/api/panel/distill",
         "/api/panel/onboarding",
         "/api/panel/risk",
@@ -959,5 +961,279 @@ mod usage_probe_hook_tests {
             !monitor.running(),
             "the leader job owns the periodic pass; the routing hook must not start a timer"
         );
+    }
+}
+
+#[cfg(test)]
+mod phase3_risk_pg_tests {
+    use super::*;
+    use axum::body::Body;
+    use http::{Method as HttpMethod, Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+    use vm2_panel::p5::{NoModelLister, NoScopeVms, P5Deps};
+    use vm2_panel::store::{PgSessions, PgSettings, PgUsers};
+    use vm2_panel::{Env as PanelEnv, PanelConfig, PanelStateBuilder};
+
+    fn test_pg_url() -> Option<String> {
+        ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+    }
+
+    async fn call_panel(
+        app: &axum::Router,
+        method: HttpMethod,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", "Bearer sk-test-admin");
+        let req_body = match body {
+            Some(v) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(serde_json::to_vec(&v).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let resp = app
+            .clone()
+            .oneshot(builder.body(req_body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, val)
+    }
+
+    #[tokio::test]
+    async fn pg_panel_refusal_guards_and_dynamic_rules_roundtrip() {
+        let Some(base_url) = test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!(
+            "risk_p3_{}_{}",
+            std::process::id(),
+            crate::cp_routes::CpRoutesState::now_ms() % 1_000_000
+        );
+        let admin = gateway_store::build_pg_pool(&base_url, 2).expect("admin pool");
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        let store_cfg = gateway_store::StoreConfig {
+            database_url: Some(url.clone()),
+            ..Default::default()
+        };
+        let opts = vm2_store::migrations::MigrateOptions {
+            source: vm2_store::migrations::MigrationSource::Embedded,
+            lock_scope: vm2_store::migrations::LockScope::Schema,
+            ..Default::default()
+        };
+        vm2_store::migrations::apply_migrations(&store_cfg, &opts)
+            .await
+            .expect("migrate test schema");
+
+        let pool = gateway_store::build_pg_pool(&url, 4).expect("schema pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let builtins = Arc::new(vm2_review::jev::builtins::JevBuiltins::fallback_graceful());
+        let risk_store = gateway_store::vm2_risk_repo::Vm2RiskStore::new(
+            gateway_store::StoreDatabase::Postgres(pool.clone()),
+            Arc::new(gateway_store::GatewayCache::new(
+                gateway_store::GatewayCacheConfig::default(),
+            )),
+        );
+        let risk = Arc::new(vm2_risk::writer::RiskWriter::start(
+            risk_store,
+            Arc::new(vm2_risk::index::RiskIndex::new()),
+        ));
+        let p5 = Arc::new(P5Deps {
+            store: store.clone(),
+            risk,
+            jev_builtins: Arc::clone(&builtins),
+            jev: None,
+            jev_models: Arc::new(NoModelLister),
+            scope_vms: Arc::new(NoScopeVms),
+            refusal_env_flag: None,
+            config_root: std::env::temp_dir(),
+            backup: None,
+            routing: None,
+            notify: None,
+            distill_factory: None,
+            evidence: None,
+        });
+
+        let env = PanelEnv::from_pairs([
+            ("KIN_ADMIN_USER", "admin"),
+            ("KIN_ADMIN_PASSWORD", "testpass"),
+            ("KIN_API_KEY", "sk-test-admin"),
+        ]);
+        let state = PanelStateBuilder::new(
+            PanelConfig::from_env(env),
+            Arc::new(PgSettings::new(pool.clone())),
+            Arc::new(PgUsers::new(pool.clone())),
+            Arc::new(PgSessions::new(pool.clone())),
+        )
+        .p5(p5)
+        .build();
+        let app = vm2_panel::app::panel_app(state);
+
+        // Insert a seeded risk_dynamic_rules row (distinct_principals is INTEGER / INT4)
+        let pg = pool.get().await.expect("schema conn");
+        pg.execute(
+            "INSERT INTO risk_dynamic_rules (
+                rule_id, category, source_kind, status, phrases_json,
+                confidence, distinct_principals, hit_count, shadow_hit_count,
+                created_at, updated_at
+             ) VALUES ('dyn_seed_1', 'malicious', 'cluster_3a', 'shadow', '[\"seed attack phrase\"]', 0.91, 3, 2, 5, '2026-12-18T10:00:00.000Z', '2026-12-18T10:00:00.000Z')",
+            &[],
+        )
+        .await
+        .expect("seed dynamic rule");
+
+        // 1. GET /api/panel/refusal-guards reads dynamic_rules without INT4/INT8 panic
+        let (st, guards_body) =
+            call_panel(&app, HttpMethod::GET, "/api/panel/refusal-guards", None).await;
+        assert_eq!(st, StatusCode::OK, "guards_body={guards_body}");
+        assert_eq!(guards_body["data"]["dynamic_rules_count"], 1);
+        assert_eq!(
+            guards_body["data"]["dynamic_rules"][0]["distinct_principals"],
+            3
+        );
+        assert_eq!(
+            guards_body["data"]["risk_audit"]["auto_backfill_enabled"],
+            true
+        );
+
+        // 2. POST /api/panel/risk/dynamic-rules (create -> set_status -> delete -> clear)
+        let (st, created) = call_panel(
+            &app,
+            HttpMethod::POST,
+            "/api/panel/risk/dynamic-rules",
+            Some(json!({
+                "op": "create",
+                "category": "distill",
+                "phrases": ["synthetic distill signature"],
+                "status": "active"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "created={created}");
+        assert_eq!(created["data"]["dynamic_rules_count"], 2);
+
+        let (st, updated) = call_panel(
+            &app,
+            HttpMethod::POST,
+            "/api/panel/risk/dynamic-rules",
+            Some(json!({
+                "op": "set_status",
+                "rule_id": "dyn_seed_1",
+                "status": "active"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "updated={updated}");
+        assert!(
+            updated["data"]["dynamic_rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["rule_id"] == "dyn_seed_1" && r["status"] == "active")
+        );
+
+        let (st, deleted) = call_panel(
+            &app,
+            HttpMethod::POST,
+            "/api/panel/risk/dynamic-rules",
+            Some(json!({ "op": "delete", "rule_id": "dyn_seed_1" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "deleted={deleted}");
+        assert_eq!(deleted["data"]["dynamic_rules_count"], 1);
+
+        let (st, cleared) = call_panel(
+            &app,
+            HttpMethod::POST,
+            "/api/panel/risk/dynamic-rules",
+            Some(json!({ "op": "clear", "confirm": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "cleared={cleared}");
+        assert_eq!(cleared["data"]["dynamic_rules_count"], 0);
+
+        // 3. POST /api/panel/refusal-device-blocks & POST /api/panel/refusal-session-blocks
+        let (st, dev_ban) = call_panel(
+            &app,
+            HttpMethod::POST,
+            "/api/panel/refusal-device-blocks",
+            Some(json!({ "device_id": "dev_p3_1", "duration_minutes": 15, "reason": "test ban" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "dev_ban={dev_ban}");
+        assert_eq!(dev_ban["data"]["device_count"], 1);
+
+        let (st, sess_ban) = call_panel(
+            &app,
+            HttpMethod::POST,
+            "/api/panel/refusal-session-blocks",
+            Some(json!({ "session_id": "sess_p3_1", "duration_minutes": 0, "reason": "perm ban" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "sess_ban={sess_ban}");
+        assert_eq!(sess_ban["data"]["session_count"], 1);
+
+        // 4. GET /api/panel/risk/aggregated-logs
+        pg.execute(
+            "INSERT INTO usage_logs (
+                id, request_id, created_at, model, status, via, final_state,
+                error_code, error_message, inbound_device_id, session_id
+             ) VALUES ('u_p3_1', 'req_p3_1', '2026-12-18T10:05:00.000Z', 'claude-sonnet-4-6', 400, 'hard-regex', 'policy_blocked', 'policy_blocked', '请求被协议拦截: 提示词注入', 'dev_p3_1', 'sess_p3_1')",
+            &[],
+        )
+        .await
+        .expect("seed usage log");
+
+        let (st, logs) = call_panel(
+            &app,
+            HttpMethod::GET,
+            "/api/panel/risk/aggregated-logs?since=2026-12-18T00:00:00.000Z&source=tier2",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "logs={logs}");
+        assert_eq!(logs["data"]["total_events"], 1);
+        assert_eq!(logs["data"]["clusters"][0]["device_id"], "dev_p3_1");
+        assert_eq!(logs["data"]["clusters"][0]["device_ban"]["active"], true);
+        assert_eq!(logs["data"]["clusters"][0]["session_ban"]["active"], true);
+
+        drop(pg);
+        pool.close();
+        let _ = admin
+            .get()
+            .await
+            .expect("admin conn drop")
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
     }
 }

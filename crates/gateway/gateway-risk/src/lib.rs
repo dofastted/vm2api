@@ -1,3 +1,5 @@
+pub mod auto_backfill;
+pub mod canary_corpus;
 pub mod crag_license;
 pub mod error;
 pub mod jev_protocol;
@@ -8,6 +10,8 @@ pub mod text_prepare;
 pub mod traffic_guard;
 pub mod vm2_engine;
 
+pub use auto_backfill::*;
+pub use canary_corpus::*;
 pub use crag_license::*;
 pub use error::*;
 pub use jev_protocol::*;

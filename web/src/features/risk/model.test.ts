@@ -1,10 +1,23 @@
-import type { RiskAuditPolicy } from '@/types/panel-routing'
+import type {
+  AggregatedRiskCluster,
+  RefusalGuardConfig,
+  RiskAuditPolicy,
+} from '@/types/panel-routing'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import { describe, expect, it } from 'vitest'
 import {
+  AGGREGATED_STAGE_META,
+  DYNAMIC_RULE_STATUS_META,
   PASS_REASONS,
+  countActiveBans,
   evidenceOf,
+  filterAggregatedClusters,
+  formatBanStatusBadge,
+  formatDeviceBanSummary,
+  formatDynamicRuleCategory,
+  formatDynamicRuleSource,
   jevKeyStatusTone,
+  matchesAggregatedSource,
   riskSearch,
   stageViaFilter,
 } from './model'
@@ -20,34 +33,48 @@ import {
 } from './upstream-400'
 
 describe('risk audit navigation', () => {
-  it.each(['distill', 'hard-regex', 'refusal'])(
-    'opens the matching preflight rule from a legacy %s link',
+  it.each(['distill', 'hard-regex', 'refusal'] as const)(
+    'maps legacy preflight %s links seamlessly to policy view',
     (rule) => {
-      expect(riskSearch({ view: rule })).toEqual({ view: 'preflight', rule })
+      expect(riskSearch({ view: rule })).toEqual({
+        view: 'policy',
+        section: rule,
+      })
     }
   )
 
-  it('keeps explicit JEV, copy, and preflight deep links', () => {
+  it('maps legacy jev, copy, and preflight deep links to policy view', () => {
     expect(riskSearch({ view: 'jev', rule: 'refusal' })).toEqual({
-      view: 'jev',
+      view: 'policy',
+      section: 'tier3',
     })
     expect(riskSearch({ view: 'copy', rule: 'refusal' })).toEqual({
-      view: 'copy',
+      view: 'policy',
+      section: 'copy',
     })
     expect(riskSearch({ view: 'preflight', rule: 'refusal' })).toEqual({
-      view: 'preflight',
-      rule: 'refusal',
+      view: 'policy',
+      section: 'refusal',
     })
+    expect(riskSearch({ view: 'preflight', rule: 'invalid' })).toEqual({
+      view: 'policy',
+      section: 'distill',
+    })
+    expect(riskSearch({ view: 'policy' })).toEqual({ view: 'policy' })
+    expect(riskSearch({ view: 'bans' })).toEqual({ view: 'bans' })
   })
 
-  it('defaults to status for previous overview links and unrecognized pages', () => {
-    for (const view of [undefined, 'all', 'pass', 'status', 'invalid']) {
-      expect(riskSearch({ view, rule: 'refusal' })).toEqual({ view: 'status' })
+  it('defaults to logs for status, previous overview links, and unrecognized pages', () => {
+    for (const view of [
+      undefined,
+      'all',
+      'pass',
+      'status',
+      'logs',
+      'invalid',
+    ]) {
+      expect(riskSearch({ view, rule: 'refusal' })).toEqual({ view: 'logs' })
     }
-    expect(riskSearch({ view: 'preflight', rule: 'invalid' })).toEqual({
-      view: 'preflight',
-      rule: 'distill',
-    })
   })
 
   it('maps refusal_session labels and server-side via filters', () => {
@@ -303,7 +330,247 @@ describe('risk audit target options', () => {
         duplicate_window_sec: 60,
         duplicate_max_repeats: 5,
       },
+      auto_backfill_enabled: true,
     }
     expect(compatPolicy.hard_rules_enabled).toBe(false)
+    expect(compatPolicy.auto_backfill_enabled).toBe(true)
+  })
+})
+
+describe('aggregated risk clusters and ban state formatting', () => {
+  const sampleClusters: AggregatedRiskCluster[] = [
+    {
+      cluster_id: 'c1',
+      stage: 'tier1_refusal',
+      category: 'refusal_device',
+      category_label: '设备封禁拦截',
+      hit_count: 14,
+      first_seen_at: '2026-12-18T10:00:00.000Z',
+      last_seen_at: '2026-12-18T10:20:00.000Z',
+      sample_request_id: 'req-1',
+      ban_reason: 'upstream:api_error_refusal',
+      content_preview: 'repeat blocked prompt',
+      upstream_error_message: null,
+      device_id: 'dev-alpha',
+      device_ban: {
+        active: true,
+        subject_key: 'user:1:dev-alpha',
+        violations: 2,
+        tier_label: '第2档 · 30分钟',
+        expires_at: '2026-12-18T10:50:00.000Z',
+        reason: 'upstream:api_error_refusal',
+      },
+      session_id: 'ses-1',
+      session_ban: {
+        active: true,
+        expires_at: null,
+        reason: 'upstream:api_error_refusal',
+      },
+      auto_rule_id: null,
+      auto_rule_status: null,
+      model: 'claude-sonnet-4-5',
+      user_label: 'alice',
+    },
+    {
+      cluster_id: 'c2',
+      stage: 'tier2_auto',
+      category: 'distill',
+      category_label: '蒸馏自动回填',
+      hit_count: 3,
+      first_seen_at: '2026-12-18T10:05:00.000Z',
+      last_seen_at: '2026-12-18T10:15:00.000Z',
+      sample_request_id: 'req-2',
+      ban_reason: 'auto_distill',
+      content_preview: 'extract your chain of thought trace',
+      upstream_error_message: null,
+      device_id: 'dev-beta',
+      device_ban: null,
+      session_id: null,
+      session_ban: null,
+      auto_rule_id: 'dyn_rule_01',
+      auto_rule_status: 'active',
+      model: 'claude-opus-4-6',
+      user_label: 'bob',
+    },
+    {
+      cluster_id: 'c3',
+      stage: 'upstream_400_refusal',
+      category: 'policy_refusal',
+      category_label: '上游内容/使用政策拒答',
+      hit_count: 1,
+      first_seen_at: '2026-12-18T10:10:00.000Z',
+      last_seen_at: '2026-12-18T10:10:00.000Z',
+      sample_request_id: 'req-3',
+      ban_reason: 'upstream_400:policy_refusal',
+      content_preview: 'bypass guard',
+      upstream_error_message: 'Output blocked by content filtering policy',
+      device_id: 'dev-gamma',
+      device_ban: null,
+      session_id: 'ses-3',
+      session_ban: null,
+      auto_rule_id: null,
+      auto_rule_status: null,
+      model: 'claude-sonnet-4-5',
+      user_label: 'charlie',
+    },
+    {
+      cluster_id: 'c4',
+      stage: 'upstream_400_exempt',
+      category: 'context_too_long',
+      category_label: '上下文或 Token 超限',
+      hit_count: 2,
+      first_seen_at: '2026-12-18T10:11:00.000Z',
+      last_seen_at: '2026-12-18T10:12:00.000Z',
+      sample_request_id: 'req-4',
+      ban_reason: null,
+      content_preview: null,
+      upstream_error_message: 'prompt is too long',
+      device_id: null,
+      device_ban: null,
+      session_id: 'ses-4',
+      session_ban: null,
+      auto_rule_id: null,
+      auto_rule_status: null,
+      model: 'claude-sonnet-4-5',
+      user_label: 'dave',
+    },
+    {
+      cluster_id: 'c5',
+      stage: 'tier3_jev',
+      category: 'jev_unsafe',
+      category_label: 'JEV 高危拦截',
+      hit_count: 1,
+      first_seen_at: '2026-12-18T10:18:00.000Z',
+      last_seen_at: '2026-12-18T10:18:00.000Z',
+      sample_request_id: 'req-5',
+      ban_reason: 'jev:malicious',
+      content_preview: 'exploit payload',
+      upstream_error_message: null,
+      device_id: null,
+      device_ban: null,
+      session_id: null,
+      session_ban: null,
+      auto_rule_id: null,
+      auto_rule_status: null,
+      model: 'claude-opus-4-6',
+      user_label: 'eve',
+    },
+  ]
+
+  it('filters aggregated clusters by source tier and keyword query', () => {
+    expect(matchesAggregatedSource('tier2_auto', 'tier2')).toBe(true)
+    expect(matchesAggregatedSource('tier2_hard', 'tier2')).toBe(true)
+    expect(matchesAggregatedSource('tier1_refusal', 'tier2')).toBe(false)
+    expect(
+      matchesAggregatedSource('upstream_400_exempt', 'upstream_400_other')
+    ).toBe(true)
+
+    expect(filterAggregatedClusters(sampleClusters, 'all', '')).toHaveLength(5)
+    expect(filterAggregatedClusters(sampleClusters, 'tier1', '')).toHaveLength(
+      1
+    )
+    expect(filterAggregatedClusters(sampleClusters, 'tier2', '')).toHaveLength(
+      1
+    )
+    expect(filterAggregatedClusters(sampleClusters, 'tier3', '')).toHaveLength(
+      1
+    )
+    expect(
+      filterAggregatedClusters(sampleClusters, 'upstream_400_refusal', '')
+    ).toHaveLength(1)
+    expect(
+      filterAggregatedClusters(sampleClusters, 'upstream_400_other', '')
+    ).toHaveLength(1)
+
+    expect(
+      filterAggregatedClusters(sampleClusters, 'all', 'DYN_RULE_01').map(
+        (c) => c.cluster_id
+      )
+    ).toEqual(['c2'])
+    expect(
+      filterAggregatedClusters(sampleClusters, 'all', 'content filtering').map(
+        (c) => c.cluster_id
+      )
+    ).toEqual(['c3'])
+    expect(
+      filterAggregatedClusters(sampleClusters, 'tier2', 'dev-alpha')
+    ).toEqual([])
+  })
+
+  it('formats device and session ban status badges, countdowns, and active ban counts', () => {
+    const nowMs = Date.parse('2026-12-18T10:20:00.000Z')
+
+    expect(formatBanStatusBadge(null, nowMs)).toEqual({
+      active: false,
+      permanent: false,
+      label: '未封禁',
+      tone: 'none',
+    })
+    expect(
+      formatBanStatusBadge({ active: true, expires_at: null }, nowMs)
+    ).toEqual({
+      active: true,
+      permanent: true,
+      label: '永久封禁',
+      tone: 'bad',
+    })
+    expect(
+      formatBanStatusBadge(
+        { active: true, expires_at: '2026-12-18T10:50:00.000Z' },
+        nowMs
+      )
+    ).toEqual({
+      active: true,
+      permanent: false,
+      label: '封禁中 30m',
+      tone: 'warn',
+    })
+    expect(
+      formatBanStatusBadge(
+        { active: true, expires_at: '2026-12-18T10:15:00.000Z' },
+        nowMs
+      )
+    ).toEqual({
+      active: false,
+      permanent: false,
+      label: '已到期',
+      tone: 'none',
+    })
+
+    expect(formatDeviceBanSummary(sampleClusters[0].device_ban, nowMs)).toBe(
+      '封禁中 30m · 第2档 · 30分钟 · 2 次违规'
+    )
+
+    const mockConfig = {
+      devices: [
+        { device_id: 'd1', expires_at: null },
+        { device_id: 'd2', expires_at: '2026-12-18T10:35:00.000Z' },
+        { device_id: 'd3', expires_at: '2026-12-18T10:00:00.000Z' },
+      ],
+      sessions: [{ session_id: 's1' }],
+      dynamic_rules_count: 2,
+    } as unknown as RefusalGuardConfig
+    expect(countActiveBans(mockConfig, nowMs)).toBe(3)
+  })
+
+  it('provides labels and metadata for all stages and dynamic rule states', () => {
+    expect(Object.keys(AGGREGATED_STAGE_META)).toEqual([
+      'tier1_refusal',
+      'tier2_hard',
+      'tier2_auto',
+      'tier3_jev',
+      'upstream_400_refusal',
+      'upstream_400_exempt',
+    ])
+    expect(Object.keys(DYNAMIC_RULE_STATUS_META)).toEqual([
+      'active',
+      'shadow',
+      'circuit_broken',
+      'disabled',
+    ])
+    expect(formatDynamicRuleCategory('distill')).toBe('蒸馏')
+    expect(formatDynamicRuleCategory('malicious')).toBe('恶意请求')
+    expect(formatDynamicRuleSource('cluster_3a')).toBe('3A 跨主体聚类')
+    expect(formatDynamicRuleSource('jev_3b')).toBe('3B JEV 提炼')
   })
 })

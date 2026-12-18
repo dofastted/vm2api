@@ -2641,7 +2641,7 @@ impl FailoverRunner {
                             &err_text,
                             None,
                         ) {
-                            if verdict.is_policy_refusal && self.pre_dispatch().has_vm2_engine() {
+                            if verdict.is_policy_refusal {
                                 let allow_device_ban = verdict.reason
                                     != "upstream:reasoning_extraction"
                                     || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");

@@ -77,12 +77,14 @@ export function RiskPolicyForm({
   section,
   value,
   pending,
+  hideHardRulesSection = false,
   onSave,
   onDirtyChange,
 }: {
   section: 'preflight' | 'jev'
   value: RiskAuditPolicy
   pending: boolean
+  hideHardRulesSection?: boolean
   onSave: (value: RiskAuditPolicy) => void
   onDirtyChange: (dirty: boolean) => void
 }) {
@@ -429,32 +431,34 @@ export function RiskPolicyForm({
                   </p>
                 )}
               </Group>
-              <Group title='系统提示词与前置硬规则'>
-                <ToggleList>
-                  <ToggleItem
-                    label='启用前置硬规则总开关'
-                    desc='单开关控制全部 6 类前置硬规则（蒸馏、NSFW、恶意请求、RPM 限流、并发限流、重复请求拦截）；关闭后跳过第 2 档硬规则，第 1 档 Refuse Guide 封禁仍生效。'
-                  >
-                    <Switch
-                      checked={draft.hard_rules_enabled !== false}
-                      onCheckedChange={(checked) =>
-                        change('hard_rules_enabled', checked)
-                      }
-                    />
-                  </ToggleItem>
-                  <ToggleItem
-                    label='拦截改写或绕过'
-                    desc='命中后仅拒绝本次请求并返回 400，不封设备也不封会话。关闭后这类请求继续走后续关卡。'
-                  >
-                    <Switch
-                      checked={draft.block_system_prompt_rewrite !== false}
-                      onCheckedChange={(checked) =>
-                        change('block_system_prompt_rewrite', checked)
-                      }
-                    />
-                  </ToggleItem>
-                </ToggleList>
-              </Group>
+              {!hideHardRulesSection ? (
+                <Group title='系统提示词与前置硬规则'>
+                  <ToggleList>
+                    <ToggleItem
+                      label='启用前置硬规则总开关'
+                      desc='单开关控制全部 6 类前置硬规则（蒸馏、NSFW、恶意请求、RPM 限流、并发限流、重复请求拦截）；关闭后跳过第 2 档硬规则，第 1 档 Refuse Guide 封禁仍生效。'
+                    >
+                      <Switch
+                        checked={draft.hard_rules_enabled !== false}
+                        onCheckedChange={(checked) =>
+                          change('hard_rules_enabled', checked)
+                        }
+                      />
+                    </ToggleItem>
+                    <ToggleItem
+                      label='拦截改写或绕过'
+                      desc='命中后仅拒绝本次请求并返回 400，不封设备也不封会话。关闭后这类请求继续走后续关卡。'
+                    >
+                      <Switch
+                        checked={draft.block_system_prompt_rewrite !== false}
+                        onCheckedChange={(checked) =>
+                          change('block_system_prompt_rewrite', checked)
+                        }
+                      />
+                    </ToggleItem>
+                  </ToggleList>
+                </Group>
+              ) : null}
 
               <details
                 className='rounded-md border px-3 py-2.5'
