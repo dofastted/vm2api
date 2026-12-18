@@ -22,6 +22,8 @@ import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
+import { CardGridSkeleton, SectionSkeleton } from '@/components/page-skeletons'
+import { QueryGate } from '@/components/query-gate'
 import { StatusMark } from '@/components/status-mark'
 import { meQueryOptions } from '@/features/auth/queries'
 import { geminiInventoryOptions } from '@/features/import/gemini-environments'
@@ -1667,7 +1669,30 @@ export function CragSubscriptionPage() {
     getSelectedProduct,
     getSelectedProduct
   )
-  if (!me.data || me.isError) return null
+  if (!me.data || me.isError) {
+    return (
+      <PageHeader
+        title={VIEW_TITLES['crag-subscription']}
+        description='查看订阅套餐和本人历史订单。付款、交付与激活状态分别确认。'
+      >
+        <QueryGate
+          loading={!me.data && !me.isError}
+          error={
+            me.isError ? (me.error ?? new Error('获取用户信息失败')) : null
+          }
+          onRetry={() => void me.refetch?.()}
+          skeleton={
+            <div aria-busy='true' className='space-y-4'>
+              <CardGridSkeleton cards={3} />
+              <SectionSkeleton rows={4} />
+            </div>
+          }
+        >
+          {null}
+        </QueryGate>
+      </PageHeader>
+    )
+  }
   const productSwitcher = (
     <div
       role='tablist'
@@ -1750,9 +1775,9 @@ export function CragSubscriptionPage() {
 
 export function CragDevicePurchasePage() {
   return (
-    <main className='mx-auto max-w-7xl px-4 py-6 sm:px-6'>
+    <div className='mx-auto max-w-7xl px-4 py-6 sm:px-6'>
       <ShopOrders device owner='' isAdmin={false} overview={null} />
-    </main>
+    </div>
   )
 }
 

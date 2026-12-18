@@ -1,10 +1,13 @@
+import { useEffect, useState } from 'react'
 import { Minus, Plus, RotateCcw, type LucideIcon } from 'lucide-react'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Slider } from '@/components/ui/slider'
+import { settleInt, typingInt } from './int-input'
 
 /** 设置页分组卡：图标 + 标题 + 一句话说明，内容区自由排布。 */
 export function PaneSection({
@@ -260,6 +263,17 @@ export function StepperSetting({
   onChange: (value: number) => void
 }) {
   const clamp = (n: number) => Math.min(max, Math.max(min, n))
+  const [text, setText] = useState(() => String(value))
+  useEffect(() => {
+    setText(String(value))
+  }, [value])
+
+  const commit = () => {
+    const settled = settleInt(text, min, max, clamp(value))
+    setText(String(settled))
+    if (settled !== value) onChange(settled)
+  }
+
   return (
     <div className='flex flex-wrap items-center justify-between gap-x-4 gap-y-2'>
       <div className='min-w-40 flex-1 space-y-0.5'>
@@ -275,7 +289,10 @@ export function StepperSetting({
             size='sm'
             variant='ghost'
             className='h-7 cursor-pointer gap-1 px-1.5 text-[11px] text-muted-foreground'
-            onClick={() => onChange(fallback)}
+            onClick={() => {
+              setText(String(fallback))
+              onChange(fallback)
+            }}
             title={`恢复默认 ${fallback}`}
           >
             <RotateCcw className='size-3' aria-hidden />
@@ -290,7 +307,11 @@ export function StepperSetting({
             className='size-8 cursor-pointer rounded-r-none'
             disabled={value <= min}
             aria-label={`${label}减少`}
-            onClick={() => onChange(clamp(value - step))}
+            onClick={() => {
+              const next = clamp(value - step)
+              setText(String(next))
+              onChange(next)
+            }}
           >
             <Minus className='size-3.5' />
           </Button>
@@ -301,10 +322,24 @@ export function StepperSetting({
             min={min}
             max={max}
             step={step}
-            value={value}
+            value={text}
             onChange={(event) => {
-              const n = Number(event.target.value)
-              if (Number.isFinite(n)) onChange(clamp(n))
+              const raw = event.target.value
+              setText(raw)
+              if (!raw.trim()) return
+              const parsed = typingInt(raw)
+              if (
+                parsed !== null &&
+                parsed >= min &&
+                parsed <= max &&
+                String(parsed) === raw.trim()
+              ) {
+                onChange(parsed)
+              }
+            }}
+            onBlur={commit}
+            onKeyDown={(event) => {
+              if (consumeSubmitEnter(event)) commit()
             }}
             className='h-8 w-14 rounded-none border-0 border-x px-1 text-center tabular-nums shadow-none focus-visible:ring-0'
           />
@@ -315,7 +350,11 @@ export function StepperSetting({
             className='size-8 cursor-pointer rounded-l-none'
             disabled={value >= max}
             aria-label={`${label}增加`}
-            onClick={() => onChange(clamp(value + step))}
+            onClick={() => {
+              const next = clamp(value + step)
+              setText(String(next))
+              onChange(next)
+            }}
           >
             <Plus className='size-3.5' />
           </Button>

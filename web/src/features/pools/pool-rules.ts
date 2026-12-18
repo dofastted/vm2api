@@ -1293,3 +1293,16 @@ export function candidateMatchesProviderScope(
   }
   return true
 }
+
+/** 仅在池 ID 切换或当前页签无未保存草稿时，才允许后台轮询刷新覆盖本地编辑态。 */
+export function shouldResetPoolDraft({
+  dirty,
+  syncedPoolId,
+  nextPoolId,
+}: {
+  dirty: boolean
+  syncedPoolId: string
+  nextPoolId: string
+}): boolean {
+  return !(dirty && syncedPoolId === nextPoolId)
+}

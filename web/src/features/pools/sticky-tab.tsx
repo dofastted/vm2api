@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   IntraTierStrategy,
@@ -60,6 +60,7 @@ import {
   SESSION_QUEUE_TIMEOUT_MIN_MS,
   SESSION_TTL_MAX_SECONDS,
   SESSION_TTL_MIN_SECONDS,
+  shouldResetPoolDraft,
   validateFallbackPool,
 } from './pool-rules'
 import {
@@ -97,9 +98,11 @@ const OVERFLOW_OPTIONS: Array<{
 export function PoolStickyTab({
   pool,
   allPools,
+  onDirtyChange,
 }: {
   pool: SchedulerPool
   allPools: SchedulerPool[]
+  onDirtyChange?: (dirty: boolean) => void
 }) {
   const qc = useQueryClient()
   const [machineEnabled, setMachineEnabled] = useState(
@@ -140,7 +143,40 @@ export function PoolStickyTab({
     'all' | 'machine' | 'session'
   >('all')
 
+  const dirty =
+    machineEnabled !== pool.machine_sticky_enabled ||
+    machineTtl !== pool.machine_ttl_seconds ||
+    sessionEnabled !== pool.session_sticky_enabled ||
+    sessionTtl !== pool.session_ttl_seconds ||
+    overflowPolicy !== pool.session_overflow_policy ||
+    (overflowPolicy === 'spill_immediately' ? 0 : busyWaitMs) !==
+      pool.session_busy_wait_ms ||
+    sessionQueueMax !== pool.session_queue_max ||
+    sessionQueueTimeoutMs !== pool.session_queue_timeout_ms ||
+    queueWaitMs !== pool.queue_wait_ms ||
+    queueMax !== pool.queue_max ||
+    strategy !== pool.intra_tier_strategy ||
+    (idleFirstWindowInput.trim() === ''
+      ? null
+      : Math.min(
+          86400,
+          Math.max(0, Math.trunc(Number(idleFirstWindowInput) || 0))
+        )) !== (pool.unbound_idle_first_window_seconds ?? null) ||
+    (fallbackPoolId || null) !== (pool.fallback_pool_id || null) ||
+    allowCrossPrompt !== pool.allow_cross_prompt_fallback
+
+  const syncedPoolId = useRef(pool.id)
   useEffect(() => {
+    if (
+      !shouldResetPoolDraft({
+        dirty,
+        syncedPoolId: syncedPoolId.current,
+        nextPoolId: pool.id,
+      })
+    ) {
+      return
+    }
+    syncedPoolId.current = pool.id
     setMachineEnabled(pool.machine_sticky_enabled)
     setMachineTtl(pool.machine_ttl_seconds)
     setSessionEnabled(pool.session_sticky_enabled)
@@ -159,7 +195,15 @@ export function PoolStickyTab({
     )
     setFallbackPoolId(pool.fallback_pool_id || '')
     setAllowCrossPrompt(pool.allow_cross_prompt_fallback)
-  }, [pool])
+  }, [pool, dirty])
+
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty, onDirtyChange])
+
+  useEffect(() => {
+    return () => onDirtyChange?.(false)
+  }, [onDirtyChange])
 
   const stickyQ = useQuery({
     ...schedulerStickyQueryOptions({
@@ -254,28 +298,6 @@ export function PoolStickyTab({
     },
     onError: (err: Error) => toast.error(err.message),
   })
-
-  const dirty =
-    machineEnabled !== pool.machine_sticky_enabled ||
-    machineTtl !== pool.machine_ttl_seconds ||
-    sessionEnabled !== pool.session_sticky_enabled ||
-    sessionTtl !== pool.session_ttl_seconds ||
-    overflowPolicy !== pool.session_overflow_policy ||
-    (overflowPolicy === 'spill_immediately' ? 0 : busyWaitMs) !==
-      pool.session_busy_wait_ms ||
-    sessionQueueMax !== pool.session_queue_max ||
-    sessionQueueTimeoutMs !== pool.session_queue_timeout_ms ||
-    queueWaitMs !== pool.queue_wait_ms ||
-    queueMax !== pool.queue_max ||
-    strategy !== pool.intra_tier_strategy ||
-    (idleFirstWindowInput.trim() === ''
-      ? null
-      : Math.min(
-          86400,
-          Math.max(0, Math.trunc(Number(idleFirstWindowInput) || 0))
-        )) !== (pool.unbound_idle_first_window_seconds ?? null) ||
-    (fallbackPoolId || null) !== (pool.fallback_pool_id || null) ||
-    allowCrossPrompt !== pool.allow_cross_prompt_fallback
 
   return (
     <div className='space-y-5'>

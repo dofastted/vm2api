@@ -1,6 +1,7 @@
 import { ApiError } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 
 export function errorMessage(error: unknown): string {
@@ -13,6 +14,7 @@ export function QueryGate({
   loading,
   error,
   skeleton,
+  onRetry,
   children,
 }: {
   loading: boolean
@@ -23,6 +25,7 @@ export function QueryGate({
    * 各页应传入 `components/page-skeletons.tsx` 里的原语组合。
    */
   skeleton?: React.ReactNode
+  onRetry?: () => void
   children: React.ReactNode
 }) {
   if (loading) {
@@ -39,7 +42,14 @@ export function QueryGate({
     return (
       <Alert variant='destructive'>
         <AlertTitle>加载失败</AlertTitle>
-        <AlertDescription>{errorMessage(error)}</AlertDescription>
+        <AlertDescription className='space-y-2'>
+          <p>{errorMessage(error)}</p>
+          {onRetry ? (
+            <Button type='button' variant='outline' size='sm' onClick={onRetry}>
+              重试
+            </Button>
+          ) : null}
+        </AlertDescription>
       </Alert>
     )
   }

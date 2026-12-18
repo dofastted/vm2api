@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type {
   ClientSystemPolicy,
@@ -45,6 +45,7 @@ import {
   normalizePoolPromptPreset,
   normalizePromptMaskMode,
   PROVIDER_SCOPE_LABELS,
+  shouldResetPoolDraft,
   SYSTEM_PROMPT_MAX_BYTES,
   SYSTEM_PROMPT_PRESET_LABELS,
   utf8ByteLength,
@@ -103,7 +104,13 @@ const MODE_CARDS: Array<{
   },
 ]
 
-export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
+export function PoolPromptTab({
+  pool,
+  onDirtyChange,
+}: {
+  pool: SchedulerPool
+  onDirtyChange?: (dirty: boolean) => void
+}) {
   const qc = useQueryClient()
   const locked = isPromptLockedProvider(pool.provider_scope)
 
@@ -123,7 +130,34 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
   )
   const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
 
+  const allowedModelsDirty =
+    allowedModels.join('\0') !==
+    normalizePoolAllowedModelsList(pool.allowed_models).join('\0')
+
+  const dirty = locked
+    ? allowedModelsDirty
+    : allowedModelsDirty ||
+      mode !== pool.system_prompt_mode ||
+      preset !== normalizePoolPromptPreset(pool.system_prompt_preset) ||
+      promptMaskMode !== normalizePromptMaskMode(pool.prompt_mask_mode) ||
+      (mode === 'override' || mode === 'append'
+        ? text !== (pool.system_prompt_text || '')
+        : false) ||
+      (mode === 'override' &&
+        clientPolicy !== (pool.client_system_policy || 'prepend_pool'))
+
+  const syncedPoolId = useRef(pool.id)
   useEffect(() => {
+    if (
+      !shouldResetPoolDraft({
+        dirty,
+        syncedPoolId: syncedPoolId.current,
+        nextPoolId: pool.id,
+      })
+    ) {
+      return
+    }
+    syncedPoolId.current = pool.id
     setMode(locked ? 'passthrough' : pool.system_prompt_mode)
     setPreset(normalizePoolPromptPreset(pool.system_prompt_preset))
     setText(locked ? '' : pool.system_prompt_text || '')
@@ -132,7 +166,15 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
       locked ? 'off' : normalizePromptMaskMode(pool.prompt_mask_mode)
     )
     setAllowedModels(normalizePoolAllowedModelsList(pool.allowed_models))
-  }, [pool, locked])
+  }, [pool, locked, dirty])
+
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty, onDirtyChange])
+
+  useEffect(() => {
+    return () => onDirtyChange?.(false)
+  }, [onDirtyChange])
 
   const bytes = utf8ByteLength(text)
   const bytePct = Math.min(
@@ -184,10 +226,6 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
     return { anthropicMembers: anth, nonAnthropicMembers: other }
   }, [pool.members])
 
-  const allowedModelsDirty =
-    allowedModels.join('\0') !==
-    normalizePoolAllowedModelsList(pool.allowed_models).join('\0')
-
   // OpenAI / Google 分组池强锁 passthrough，但仍允许配置池级模型策略
   if (locked) {
     return (
@@ -231,16 +269,6 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
       </div>
     )
   }
-
-  const dirty =
-    allowedModelsDirty ||
-    mode !== pool.system_prompt_mode ||
-    preset !== pool.system_prompt_preset ||
-    promptMaskMode !== normalizePromptMaskMode(pool.prompt_mask_mode) ||
-    (mode === 'override' || mode === 'append'
-      ? text !== (pool.system_prompt_text || '')
-      : false) ||
-    (mode === 'override' && clientPolicy !== pool.client_system_policy)
 
   return (
     <div className='space-y-5'>
