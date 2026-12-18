@@ -1,3 +1,4 @@
+use super::gemini::wrap_gemini_function_response_object;
 use super::*;
 use gateway_ir::{
     CacheControlMark, FlatItem, FlatResultCollector, FlatToolDef, NormalizedFlatRequest,
