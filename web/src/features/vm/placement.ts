@@ -1,14 +1,7 @@
 import type { PreflightCheck, PreflightCheckId } from '@/types/panel-cluster'
-import type { Vm } from '@/types/panel-vm'
 import { isApiError } from '@/lib/api'
 
-/** 远端槽位上被后端 409 `remote_unsupported` 拒绝的操作统一用这句说明。 */
-export const REMOTE_UNSUPPORTED_TEXT = '远端节点暂不支持'
-
-/** `node_id` 为空 / 缺省即本机。 */
-export function isRemoteVm(vm: Pick<Vm, 'node_id'> | null | undefined) {
-  return !!vm?.node_id
-}
+export { isRemoteVm, REMOTE_UNSUPPORTED_TEXT } from '@/lib/vm-kind'
 
 export const PREFLIGHT_CHECK_LABEL: Record<PreflightCheckId, string> = {
   ssh: 'SSH',

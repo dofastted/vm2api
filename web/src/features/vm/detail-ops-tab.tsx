@@ -4,6 +4,7 @@ import {
   isCodexVm,
   isHostRuntimeVm,
   isLegacyContainerCodexVm,
+  isRemoteVm,
 } from '@/lib/vm-kind'
 import {
   AlertDialog,
@@ -35,7 +36,6 @@ import { VmEngineEditor } from '@/features/vm/engine-editor'
 import { VmEnvironmentCard } from '@/features/vm/environment-card'
 import { NodeChip } from '@/features/vm/node-chip'
 import { VmPhysicalFeaturesCard } from '@/features/vm/physical-features-card'
-import { isRemoteVm } from '@/features/vm/placement'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
 import { VmOwnerAdminCard } from '@/features/vm/vm-owner-admin-card'
 import { VmShellCard } from '@/features/vm/vm-shell-card'
