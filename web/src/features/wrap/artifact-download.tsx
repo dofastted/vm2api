@@ -17,7 +17,7 @@ import { api, isApiError } from '@/lib/api'
 import { apiBase, sessionToken } from '@/lib/session'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import {
   compareGeminiVersions,
   GEMINI_INSTALL_COMMAND,

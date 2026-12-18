@@ -1,10 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import {
-  keepPreviousData,
-  queryOptions,
-  useQuery,
-  useQueryClient,
-} from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
   AutoStopSummary,
@@ -97,6 +92,7 @@ import {
   ensureGeminiOAuthImport,
   fetchGeminiCredentialJson,
   geminiBatchProxyIds,
+  geminiInventoryOptions,
   geminiProxyHasSeat,
   geminiProxyOptionLabel,
   geminiProxyOptions,
@@ -1373,37 +1369,7 @@ function GeminiTerminal({
   )
 }
 
-const TRANSIENT_GEMINI_INVENTORY_ERRORS = new Set([
-  'gemini_host_timeout',
-  'gemini_host_socket_refused',
-  'gemini_host_socket_missing',
-])
-
-export function geminiInventoryOptions() {
-  return queryOptions({
-    queryKey: QUERY_KEY,
-    queryFn: ({ signal }) => api<GeminiInventory>(ROOT, { signal }),
-    placeholderData: keepPreviousData,
-    retry: false,
-    refetchInterval: (query) => {
-      const inventory = query.state.data
-      if (query.state.status === 'error') return 5000
-      if (!inventory?.available) {
-        return inventory?.host_error &&
-          TRANSIENT_GEMINI_INVENTORY_ERRORS.has(inventory.host_error)
-          ? 5000
-          : false
-      }
-      return inventory.environments.some(
-        (environment) =>
-          environment.auth_state === 'authorizing' ||
-          environment.last_inference?.state === 'running'
-      )
-        ? 1500
-        : 5000
-    },
-  })
-}
+export { geminiInventoryOptions }
 
 function GeminiDetails({
   environment,
@@ -2477,7 +2443,8 @@ export function GeminiEnvironments({
     Boolean(createdId) &&
     (loginEnvId === createdId ||
       environment?.auth_state !== 'authorized' ||
-      (environment.onboarding != null && environment.onboarding.status !== 'completed'))
+      (environment.onboarding != null &&
+        environment.onboarding.status !== 'completed'))
   const importCompleted =
     isImport &&
     (Boolean(batchImportSummary) || (Boolean(createdId) && !isOAuthInProgress))
@@ -2494,11 +2461,17 @@ export function GeminiEnvironments({
   // Keep the login terminal mounted until the authorized environment is in the
   // cache, so the import summary replaces it without flashing the start form.
   const handleLoggedIn = (updated?: GeminiEnvironment | null) => {
-    if (updated?.onboarding?.status !== 'completed' || updated.id !== loginEnvId) return
+    if (
+      updated?.onboarding?.status !== 'completed' ||
+      updated.id !== loginEnvId
+    )
+      return
     const synced = updated
       ? syncGeminiEnvironment(client, updated)
       : client.invalidateQueries({ queryKey: QUERY_KEY })
-    void synced.finally(() => setLoginEnvId((id) => id === updated.id ? null : id))
+    void synced.finally(() =>
+      setLoginEnvId((id) => (id === updated.id ? null : id))
+    )
   }
 
   const detailAccount =
@@ -2889,7 +2862,8 @@ export function GeminiEnvironments({
             ) : null}
             {environment &&
             environment.auth_method !== 'api_key' &&
-            (loginEnvId === environment.id || environment.auth_state !== 'authorized') ? (
+            (loginEnvId === environment.id ||
+              environment.auth_state !== 'authorized') ? (
               <div className='space-y-2 border-t pt-3'>
                 {loginEnvId === environment.id ? (
                   <GeminiLogin

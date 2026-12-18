@@ -1,4 +1,12 @@
-import { useEffect, useId, useRef, useState, type MouseEvent } from 'react'
+import {
+  Suspense,
+  lazy,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type MouseEvent,
+} from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Check, Copy, Globe, RefreshCw } from 'lucide-react'
@@ -30,9 +38,10 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
-import { useGeminiBusy } from '@/features/import/gemini-operations'
-import { GeminiTestPanel } from '@/features/import/gemini-test-panel'
+import {
+  geminiInventoryOptions,
+  useGeminiBusy,
+} from '@/features/import/gemini-operations'
 import {
   ArtifactDownload,
   useArtifactAccess,
@@ -412,6 +421,12 @@ function MaintenanceActivity({ snapshot }: { snapshot: MaintenanceSnapshot }) {
   )
 }
 
+const GeminiTestPanel = lazy(() =>
+  import('@/features/import/gemini-test-panel').then((m) => ({
+    default: m.GeminiTestPanel,
+  }))
+)
+
 function releaseLabel(release: MaintenanceRelease) {
   return `CRAGGemini ${release.version} / CLI ${release.cli_version} · ${release.compatible ? '兼容' : '不兼容'}${release.installed ? ' · 已安装' : ''}`
 }
@@ -527,10 +542,16 @@ function InferenceValidation({
           </p>
           <fieldset disabled={disabled} className='min-w-0'>
             <legend className='sr-only'>推理测试</legend>
-            <GeminiTestPanel
-              key={JSON.stringify([environment.id, environment.proxy_id])}
-              environment={environment}
-            />
+            <Suspense
+              fallback={
+                <Skeleton className='h-32 w-full motion-reduce:animate-none' />
+              }
+            >
+              <GeminiTestPanel
+                key={JSON.stringify([environment.id, environment.proxy_id])}
+                environment={environment}
+              />
+            </Suspense>
           </fieldset>
         </>
       ) : null}
