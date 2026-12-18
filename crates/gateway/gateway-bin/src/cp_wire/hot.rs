@@ -929,7 +929,7 @@ mod usage_probe_hook_tests {
 
     #[async_trait]
     impl UsageMonitorHost for NoSlots {
-        fn list_vms(&self) -> Vec<Value> {
+        async fn list_vms(&self) -> Vec<Value> {
             Vec::new()
         }
         fn account_for_vm(&self, _: &Value) -> Option<Value> {
