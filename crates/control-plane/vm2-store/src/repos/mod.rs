@@ -17,6 +17,7 @@ pub mod groups;
 pub mod jev_usage;
 pub mod notify_audit;
 pub mod panel_sessions;
+pub mod plugins;
 pub mod policy_device_cooldowns;
 pub mod proxies;
 pub mod redeem_codes;

@@ -42,6 +42,7 @@ use crate::cp_wire::panel::{
 };
 use crate::cp_wire::panel_facts::spawn_event_forwarder;
 use crate::cp_wire::panelwb::GatewayPriceEngine;
+use crate::cp_wire::plugins::{GatewayOpenAiDegradedWorld, GatewayPlugins, LatePlugins};
 use crate::cp_wire::retention::{Retention, RetentionConfig};
 use crate::cp_wire::slots::{ResyncCallback, SlotAssembleInputs, SlotPlane, slot_env};
 use crate::cp_wire::telemetry::{LiveSources, WorkerHealthCache};
@@ -766,6 +767,7 @@ impl ControlPlaneRuntime {
         let event_bridge =
             spawn_event_forwarder(&tokio_handle, Arc::clone(&engine), Arc::clone(&sched_hub));
         let late_monitors = Arc::new(LateMonitors::default());
+        let late_plugins = Arc::new(LatePlugins::default());
         let gate_rebuild = Arc::new(GateRebuild::new(
             Arc::new(GatewayMutationObserver {
                 trigger: Arc::clone(&trigger),
@@ -821,6 +823,7 @@ impl ControlPlaneRuntime {
             billing,
             shop_auth,
             monitors: Arc::clone(&late_monitors),
+            plugins: Arc::clone(&late_plugins),
             panel_state_slot,
             cp_routes_state: Arc::clone(&cp_routes_state),
             sched_events: Arc::clone(&sched_hub),
@@ -874,7 +877,7 @@ impl ControlPlaneRuntime {
             plane: Arc::clone(&slot_plane),
             host: Arc::clone(&host_plane),
             routing: Arc::clone(&routing),
-            on_resync,
+            on_resync: Arc::clone(&on_resync),
             reloads: Arc::new(AtomicU64::new(0)),
             hot: Some(Arc::new(RestoreHot {
                 routing: Arc::clone(&routing),
@@ -888,6 +891,26 @@ impl ControlPlaneRuntime {
         if let Some(ref svc) = panel_parts.state.slots {
             let _ = slots_cache_slot.set(Arc::clone(&svc.list_cache));
         }
+
+        let plugin_world = Arc::new(GatewayOpenAiDegradedWorld {
+            slots: Arc::clone(&slot_plane),
+            monitors_shared: monitors.shared.clone(),
+            patch_runtime: panel_parts
+                .state
+                .slots
+                .as_ref()
+                .and_then(|s| s.patch_runtime.clone()),
+            cp_routes: Arc::clone(&cp_routes_state),
+            store: vm2_store.clone(),
+            on_resync: Arc::clone(&on_resync),
+            list_cache: panel_parts
+                .state
+                .slots
+                .as_ref()
+                .map(|s| Arc::clone(&s.list_cache)),
+        });
+        let gateway_plugins = Arc::new(GatewayPlugins::new(plugin_world));
+        late_plugins.attach(Arc::clone(&gateway_plugins));
 
         let panel_state = panel_parts.state;
         quota_feed.attach(Arc::new(crate::cp_wire::quota_feed::PanelQuotaSink {
@@ -971,6 +994,9 @@ impl ControlPlaneRuntime {
                 }
             }),
         );
+
+        // Built-in panel plugins (`plugin-openai-degraded`).
+        crate::cp_wire::plugins::register_jobs(&jobs, Arc::clone(&gateway_plugins));
 
         let all_job_names = jobs.names();
         jobs.start();

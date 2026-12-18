@@ -58,6 +58,8 @@ pub struct ListInputs {
     /// Sanitized `data/computers/<id>/computer-profile.json` of Codex slots
     /// (`readSanitizedCodexComputerProfile`) by vm id.
     pub codex_computer_profiles: HashMap<String, Value>,
+    /// Persisted `openai-degraded` plugin state per OpenAI/Codex slot id (`plugin_slot_states`).
+    pub openai_degradation: HashMap<String, Value>,
     /// `clusterManager.list()`.
     pub cluster_nodes: Vec<Value>,
     /// `supplierTagStore.mapFor('vm')`.
@@ -2519,6 +2521,18 @@ pub fn enrich_vm_with(
             .cloned()
             .unwrap_or(Value::Null),
     )
+    .set(
+        "openai_degradation",
+        if is_codex {
+            v.get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| i.openai_degradation.get(id))
+                .cloned()
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    )
     .set("runtime", or_null(&[v.get("runtime")]))
     .set(
         "ip",
@@ -2759,5 +2773,33 @@ mod codex_computer_profile_tests {
         assert_eq!(out["inflight"], json!(4));
         assert_eq!(out["seats_max"], Value::Null);
         assert_eq!(out["seat_sessions"], Value::Null);
+    }
+
+    #[test]
+    fn codex_slot_carries_openai_degradation_and_claude_slot_stays_null() {
+        let mut i = ListInputs::default();
+        let deg = json!({
+            "status": "degraded",
+            "consecutive_degraded": 2,
+            "last_probe_at": "2026-12-18T12:00:00Z",
+            "last_probe_detail": "400/AUDIO_REJECT (120ms)"
+        });
+        i.openai_degradation.insert("vm-c1".into(), deg.clone());
+        i.openai_degradation.insert("vm-a1".into(), deg.clone());
+        let codex = json!({ "id": "vm-c1", "platform": "openai", "codex": {} });
+        assert_eq!(
+            enrich_vm(&codex, &i, "admin", 0.0)["openai_degradation"],
+            deg
+        );
+        let unprobed = json!({ "id": "vm-c9", "platform": "openai", "codex": {} });
+        assert_eq!(
+            enrich_vm(&unprobed, &i, "admin", 0.0)["openai_degradation"],
+            Value::Null
+        );
+        let claude = json!({ "id": "vm-a1", "platform": "anthropic" });
+        assert_eq!(
+            enrich_vm(&claude, &i, "admin", 0.0)["openai_degradation"],
+            Value::Null
+        );
     }
 }

@@ -83,6 +83,10 @@ pub struct ChatInputs<'a> {
     pub codex_catalog_version: Option<Result<&'a str, &'a str>>,
     /// Require terminal `status: completed` / `response.completed` on `/v1/responses` (preheat).
     pub require_codex_terminal: bool,
+    /// Optional extra content blocks appended to the Codex Responses user message (e.g. `input_audio`).
+    pub extra_input_content: Option<&'a [Value]>,
+    /// Skip `gpt_model_policy` enabled-list check for internal probe models (still requires `is_gpt`).
+    pub skip_model_policy_check: bool,
 }
 
 fn str_or_empty(v: Option<&Value>) -> String {
@@ -1422,7 +1426,9 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
             }
             FastAliasResolution::Normal | FastAliasResolution::Actual => {}
         }
-        if !is_gpt(&model) || !is_gpt_model_enabled(i.gpt_policy, &model) {
+        if !is_gpt(&model)
+            || (!i.skip_model_policy_check && !is_gpt_model_enabled(i.gpt_policy, &model))
+        {
             log_line(&mut log, now(), "error", format!("模型不可用: {model}"));
             return json!({
                 "ok": false,
@@ -1575,12 +1581,16 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
                 }
             }
         };
+        let mut content_blocks = vec![json!({ "type": "input_text", "text": prompt })];
+        if let Some(extra) = i.extra_input_content {
+            content_blocks.extend(extra.iter().cloned());
+        }
         let mut body = json!({
             "model": model,
             "input": [{
                 "type": "message",
                 "role": "user",
-                "content": [{ "type": "input_text", "text": prompt }],
+                "content": content_blocks,
             }],
             "stream": true,
             "store": false,
@@ -2058,6 +2068,8 @@ mod tests {
                 codex_has_credential: Some(false),
                 codex_catalog_version: None,
                 require_codex_terminal: false,
+                extra_input_content: None,
+                skip_model_policy_check: false,
             },
             &transport,
         )
@@ -2108,6 +2120,8 @@ mod tests {
                 codex_has_credential: Some(true),
                 codex_catalog_version: Some(Ok("0.181.2")),
                 require_codex_terminal: true,
+                extra_input_content: None,
+                skip_model_policy_check: false,
             },
             &transport,
         )
@@ -2196,6 +2210,8 @@ mod tests {
                 codex_has_credential: Some(true),
                 codex_catalog_version: None,
                 require_codex_terminal: true,
+                extra_input_content: None,
+                skip_model_policy_check: false,
             },
             &transport,
         )
@@ -2229,6 +2245,8 @@ mod tests {
                 codex_has_credential: Some(true),
                 codex_catalog_version: None,
                 require_codex_terminal: false,
+                extra_input_content: None,
+                skip_model_policy_check: false,
             },
             &transport,
         )
@@ -2266,6 +2284,8 @@ mod tests {
                 codex_has_credential: Some(true),
                 codex_catalog_version: None,
                 require_codex_terminal: true,
+                extra_input_content: None,
+                skip_model_policy_check: false,
             },
             &no_term,
         )
@@ -2327,6 +2347,8 @@ mod tests {
                 codex_has_credential: None,
                 codex_catalog_version: None,
                 require_codex_terminal: false,
+                extra_input_content: None,
+                skip_model_policy_check: false,
             },
             &transport_401,
         )
@@ -2354,6 +2376,8 @@ mod tests {
                 codex_has_credential: None,
                 codex_catalog_version: None,
                 require_codex_terminal: false,
+                extra_input_content: None,
+                skip_model_policy_check: false,
             },
             &transport_401,
         )
@@ -2382,6 +2406,8 @@ mod tests {
                 codex_has_credential: None,
                 codex_catalog_version: None,
                 require_codex_terminal: false,
+                extra_input_content: None,
+                skip_model_policy_check: false,
             },
             &transport_401,
         )

@@ -208,6 +208,19 @@ export type VmCodexCredits = {
   fetched_at?: string | number | null
 }
 
+/** Built-in `openai-degraded` plugin state for an OpenAI/Codex slot (`plugin_slot_states`). */
+export type OpenAiDegradationState = {
+  status: 'unknown' | 'normal' | 'degraded'
+  consecutive_degraded: number
+  last_probe_at?: string | null
+  last_probe_result?: 'normal' | 'degraded' | 'error' | null
+  last_probe_detail?: string | null
+  last_error?: string | null
+  last_error_at?: string | null
+  last_model?: string | null
+  last_action?: string | null
+}
+
 export type CragLicenseStatus = {
   status:
     | 'unlicensed'
@@ -818,6 +831,8 @@ export type Vm = {
     fetched_at?: string
   } | null
   codex_credits?: VmCodexCredits | null
+  /** OpenAI/Codex model degradation state reported by the `openai-degraded` plugin. */
+  openai_degradation?: OpenAiDegradationState | null
   /** 限额重置按钮。setup-token 标签但 scope 含 user:profile 时也为 true。 */
   can_claude_reset?: boolean
   claude_reset_credits?: {

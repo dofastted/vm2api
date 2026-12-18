@@ -105,6 +105,7 @@ import {
   GeminiFamilyMiniStrip,
 } from '@/features/vm/gemini-account-quota'
 import { HealthScopePills } from '@/features/vm/health-status-badges'
+import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import {
   SchedulableSwitch,
   vmSchedulableProps,
@@ -734,6 +735,7 @@ function SchedCell({ vm }: { vm: Vm }) {
         canRecover={Boolean(perms.power || perms.admin)}
         canUnban={Boolean(perms.admin)}
       />
+      <OpenAiDegradationBadge vm={vm} compact />
       {vm.auto_stop?.state === 'pending' ||
       vm.auto_stop?.state === 'completed' ? (
         <AutoStopBadge

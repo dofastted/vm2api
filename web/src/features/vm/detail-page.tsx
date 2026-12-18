@@ -91,6 +91,7 @@ import { VmDetailSkeleton } from '@/features/vm/detail-skeleton'
 import { VmTestTab } from '@/features/vm/detail-test-tab'
 import { bootOutcome, vmTodayCounts } from '@/features/vm/detail-today'
 import { NodeChip } from '@/features/vm/node-chip'
+import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import { probeOutcome, type ProbeCheck } from '@/features/vm/probe-status'
 import {
   vmQueryOptions,
@@ -492,6 +493,7 @@ export function VmDetailBody({
           <NodeChip nodeId={vm.node_id} className='text-[11px]' />
           <NodePoolBadges pools={vm.pools} maxVisible={4} />
           <StatusMark tone={accountStatus(vm)} variant='pill' />
+          {isCodexVm(vm) ? <OpenAiDegradationBadge vm={vm} /> : null}
           {claudeTier(vm).key !== 'none' ? (
             <StatusMark tone={claudeTier(vm)} variant='pill' />
           ) : null}
