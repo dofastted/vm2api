@@ -157,7 +157,7 @@ export function RawDataTab({
   if (detail.isLoading) {
     return <p className='text-sm text-muted-foreground'>加载原始数据…</p>
   }
-  if (detail.isError) {
+  if (detail.isError && !list.length) {
     return (
       <div className='space-y-2 rounded-lg border border-destructive/40 bg-destructive/5 p-6 text-sm text-destructive'>
         <p>
@@ -203,6 +203,18 @@ export function RawDataTab({
       : text
   return (
     <div className='space-y-3'>
+      {detail.isError ? (
+        <div
+          role='alert'
+          className='rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive'
+        >
+          原始数据刷新失败
+          {detail.error instanceof Error && detail.error.message
+            ? `：${detail.error.message}`
+            : ''}
+          ，当前显示缓存内容
+        </div>
+      ) : null}
       <div className='flex flex-wrap items-center gap-2 text-xs'>
         {item?.upstream_status != null && item.upstream_status !== '' ? (
           <Badge variant='outline' className='font-mono'>
