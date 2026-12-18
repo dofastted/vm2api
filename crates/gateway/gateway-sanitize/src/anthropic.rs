@@ -1743,6 +1743,90 @@ fn detect_caller_cwd(draft: &AttemptDraft) -> Option<String> {
     gateway_ir::extract_caller_cwd_from_draft(draft)
 }
 
+/// Official CC `# Memory` line: `You have a persistent file-based memory at `<dir>``.
+static RE_CC_MEMORY_DIR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"persistent,? file-based memory(?: system)? at `([^`\r\n]{1,512})`").unwrap()
+});
+
+/// The client's own CC memory directory (no trailing separator), as its `# Memory` section
+/// states it, read before the CRAG builder drops the caller's system prompt.
+fn detect_client_memory_dir(draft: &AttemptDraft) -> Option<String> {
+    draft.directives().iter().find_map(|dir| {
+        let raw = RE_CC_MEMORY_DIR.captures(&dir.text)?.get(1)?.as_str();
+        let dir = trim_trailing_sep(raw);
+        let fwd = dir.replace('\\', "/");
+        (fwd.contains("/.claude/projects/") && fwd.ends_with("/memory"))
+            .then(|| gateway_ir::validate_caller_cwd(dir))
+            .flatten()
+    })
+}
+
+/// `<prefix><user>` when `path` lies under a user home of `target_os` (`/home/<user>`,
+/// `/Users/<user>`, `C:/Users/<user>`; forward slashes).
+fn user_home_of(path: &str, target_os: gateway_ir::CwdOsFamily) -> Option<String> {
+    let fwd = path.replace('\\', "/");
+    let (prefix, rest) = match target_os {
+        gateway_ir::CwdOsFamily::Win32 => {
+            let b = fwd.as_bytes();
+            if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+                return None;
+            }
+            let rest = fwd[2..].strip_prefix('/')?;
+            let rest = rest
+                .get(..6)
+                .filter(|p| p.eq_ignore_ascii_case("Users/"))
+                .map(|_| &rest[6..])?;
+            (format!("{}Users/", &fwd[..3]), rest)
+        }
+        gateway_ir::CwdOsFamily::Darwin => ("/Users/".to_owned(), fwd.strip_prefix("/Users/")?),
+        gateway_ir::CwdOsFamily::Linux => ("/home/".to_owned(), fwd.strip_prefix("/home/")?),
+    };
+    let user = rest.split('/').next().filter(|u| !u.is_empty())?;
+    Some(format!("{prefix}{user}"))
+}
+
+/// `<home>/.claude/projects/<slug>/memory` as CC (and CRAG `resolveVirtualProjectMemoryPathJs`)
+/// names it: the slug replaces every non-alphanumeric character of `project` with `-`.
+fn cc_memory_dir_for(project: &str, home: &str, target_os: gateway_ir::CwdOsFamily) -> String {
+    let slug: String = trim_trailing_sep(project)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    match target_os {
+        gateway_ir::CwdOsFamily::Win32 => {
+            format!(
+                r"{}\.claude\projects\{slug}\memory",
+                home.replace('/', "\\")
+            )
+        }
+        _ => format!("{home}/.claude/projects/{slug}/memory"),
+    }
+}
+
+/// The `# Memory` directory CRAG writes for the `cwd` it receives (crag#124): the home comes
+/// from `cwd` when it lies under one, else from the slot work root. `None` when the slot home
+/// is unknown.
+fn crag_memory_dir(
+    cwd: &str,
+    target_os: gateway_ir::CwdOsFamily,
+    slot_work_root: Option<&str>,
+) -> Option<String> {
+    let cwd = trim_trailing_sep(cwd);
+    let home = user_home_of(cwd, target_os)
+        .or_else(|| slot_work_root.and_then(|r| user_home_of(r, target_os)))?;
+    Some(cc_memory_dir_for(cwd, &home, target_os))
+}
+
+/// The `# Memory` directory CRAG kernels before crag#124 (6.0.33 / 6.0.34) write whatever the
+/// cwd: derived from the slot home itself (`/home/<slot_user>/.claude/projects/-home-<slot_user>/memory`).
+fn crag_home_memory_dir(
+    target_os: gateway_ir::CwdOsFamily,
+    slot_work_root: Option<&str>,
+) -> Option<String> {
+    let home = user_home_of(slot_work_root?, target_os)?;
+    Some(cc_memory_dir_for(&home, &home, target_os))
+}
+
 #[inline]
 fn contains_ascii_ignore_case(haystack: &str, needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() {
@@ -3053,9 +3137,17 @@ impl AnthropicPreSanitizer {
             .or_else(|| explicit_vcwd.and_then(gateway_ir::detect_cwd_os_family))
             .unwrap_or(gateway_ir::CwdOsFamily::Linux);
 
-        // CRAG forwards tool calls to the client. Project paths in both the prompt and tool
-        // history must refer to that same client, even when the VM runs a different OS.
-        let use_slot_paths = ctx.channel != TargetChannel::CcNativeCrag;
+        // CRAG keeps a same-OS caller `pwd` verbatim (#4327) and ignores the deprecated explicit
+        // `virtual_cwd`. A cross-OS `pwd` is still virtualized to the slot OS: CRAG would align it
+        // to its machine profile itself (`alignCallerCwdToMachineProfileJs`), and only a rewrite
+        // done here is recorded in `draft.id_map` and restored on the way back (#4560).
+        let is_crag = ctx.channel == TargetChannel::CcNativeCrag;
+        let use_slot_paths = !is_crag;
+        let client_memory_dir = if is_crag {
+            detect_client_memory_dir(draft)
+        } else {
+            None
+        };
         if let Some(trimmed_vcwd) = explicit_vcwd.filter(|_| use_slot_paths) {
             let rewrote = self.apply_virtual_cwd_rewrite(
                 draft,
@@ -3074,7 +3166,7 @@ impl AnthropicPreSanitizer {
             } else {
                 outbound_cwd = None;
             }
-        } else if use_slot_paths && !ctx.is_exempt_api_direct() {
+        } else if !ctx.is_exempt_api_direct() {
             if let Some(ref caller_cwd) = detected_cwd {
                 if !is_protected_system_root(caller_cwd) {
                     if let Some(auto_vcwd) = gateway_ir::derive_cross_os_virtual_cwd(
@@ -3094,6 +3186,38 @@ impl AnthropicPreSanitizer {
                         }
                     }
                 }
+            }
+        }
+        // CRAG writes its own `# Memory` directory (`system[3]`) from the cwd it receives and the
+        // slot home (crag#124), or from the slot home alone (6.0.33 / 6.0.34). Map those back to
+        // the client's memory directory when they differ (cross-OS, a same-OS cwd outside the
+        // user's home such as `/srv/app`, or an older kernel).
+        if let Some(client_mem) = client_memory_dir {
+            let work_root = ctx.effective_work_root.as_deref();
+            let mut slot_mems: Vec<String> = Vec::with_capacity(2);
+            for mem in [
+                outbound_cwd
+                    .as_deref()
+                    .and_then(|cwd| crag_memory_dir(cwd, target_os, work_root)),
+                crag_home_memory_dir(target_os, work_root),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if mem != client_mem && !slot_mems.contains(&mem) {
+                    slot_mems.push(mem);
+                }
+            }
+            let mut slot_mems = slot_mems.into_iter();
+            if let Some(primary) = slot_mems.next() {
+                draft
+                    .id_map
+                    .record_path_mapping(client_mem.clone(), primary);
+            }
+            for alias in slot_mems {
+                draft
+                    .id_map
+                    .record_reverse_path_alias(alias, client_mem.clone());
             }
         }
         draft.outbound_caller_cwd = outbound_cwd;

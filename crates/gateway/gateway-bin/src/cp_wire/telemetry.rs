@@ -302,6 +302,7 @@ fn apply_probe_answer(engine: &SchedulerEngine, update: Value) {
             return;
         }
     };
+    merge_live_runtime_capabilities(engine, &mut health);
     let send = |source, node| {
         engine.update_telemetry(TelemetryBatchRequest {
             source,
@@ -330,6 +331,45 @@ fn apply_probe_answer(engine: &SchedulerEngine, update: Value) {
     }
 }
 
+/// The engine replaces `runtime_capabilities` wholesale, and the topology push owns the full set
+/// (OS flags, record booleans, health). A probe only adds what the kernel advertises now and the
+/// node does not know yet, so it is merged into the node's current map (an explicit `false` from
+/// the record stays); it is dropped when it adds nothing.
+fn merge_live_runtime_capabilities(engine: &SchedulerEngine, health: &mut NodeTelemetryUpdate) {
+    let Some(live) = health.runtime_capabilities.take() else {
+        return;
+    };
+    let snap = engine.config_snapshot();
+    let mut merged = snap
+        .get_node_rt(health.node_key.as_str())
+        .map(|rt| rt.inner.lock().runtime_capabilities.clone())
+        .unwrap_or_default();
+    let mut added = false;
+    for (cap, on) in live {
+        if on && !merged.contains_key(&cap) {
+            merged.insert(cap, true);
+            added = true;
+        }
+    }
+    if added {
+        health.runtime_capabilities = Some(merged);
+    }
+}
+
+/// The capabilities a kernel `/internal/health` answer advertises (`capabilities: [...]`).
+fn health_runtime_capabilities(kept: &Value) -> Option<Map<String, Value>> {
+    let caps: Map<String, Value> = kept
+        .get("capabilities")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| (c.to_owned(), Value::Bool(true)))
+        .collect();
+    (!caps.is_empty()).then_some(caps)
+}
+
 impl PoolHealth {
     fn ttl(&self) -> f64 {
         let r = (self.routing)();
@@ -355,14 +395,18 @@ fn health_probe_update(key: &str, dp: DataPath, kept: &Value) -> Value {
     }
     let ok =
         kept.get("ok") == Some(&Value::Bool(true)) || vm2_schedcfg::gate::kernel_busy(Some(kept));
-    serde_json::json!({
+    let mut update = serde_json::json!({
         "node_key": key,
         "schedulable": ok,
         "unschedulable_reason": if ok { Value::Null } else { Value::from("worker_unhealthy") },
         "kernel_busy": vm2_schedcfg::gate::kernel_admission_busy(Some(kept)),
         "kernel_ready_slots": vm2_schedcfg::gate::extract_kernel_ready_slots(Some(kept)),
         "runtime_max_concurrency": vm2_schedcfg::gate::extract_kernel_max_concurrency(Some(kept)),
-    })
+    });
+    if let Some(caps) = health_runtime_capabilities(kept) {
+        update["runtime_capabilities"] = Value::Object(caps);
+    }
+    update
 }
 
 impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
@@ -667,6 +711,104 @@ mod health_probe_update_tests {
         assert_eq!(live.nodes[0].kernel_ready_slots, Some(0));
         assert!(!live.nodes[0].kernel_busy);
         assert!(live.nodes[0].schedulable);
+    }
+
+    fn crag_engine() -> SchedulerEngine {
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        engine.set_dataplane_owned_node_types(&[scheduler_proto::NodeType::ClaudeVm]);
+        engine.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: "ep1".into(),
+            config_snapshot: serde_json::from_value(json!({
+                "config_version": 1,
+                "nodes": [{"node_key": "claude_vm:vm1", "node_type": "claude_vm",
+                           "node_id": "vm1", "provider": "anthropic"}]
+            }))
+            .unwrap(),
+            ..Default::default()
+        });
+        engine
+    }
+
+    fn live_caps(engine: &SchedulerEngine) -> std::collections::BTreeMap<String, bool> {
+        engine
+            .config_snapshot()
+            .get_node_rt("claude_vm:vm1")
+            .unwrap()
+            .inner
+            .lock()
+            .runtime_capabilities
+            .clone()
+    }
+
+    /// dofastted/vm2api#4560: CRAG 6.0.33 / 6.0.34 ship a `manifest.json` without `caller_cwd*`,
+    /// while their `/internal/health` already advertises `caller_cwd_env_passthrough_v1`. The
+    /// probe answer must reach the scheduler's live capabilities right away, merged with (never
+    /// replacing) the topology-owned ones.
+    #[test]
+    fn health_probe_capabilities_reach_live_runtime_capabilities_without_dropping_topology_caps() {
+        let engine = crag_engine();
+        engine.update_telemetry(TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![
+                serde_json::from_value(json!({
+                    "node_key": "claude_vm:vm1",
+                    "runtime_capabilities": {
+                        "os_custom_erofs": true, "prompt_spec_v1": true, "request_model": false
+                    }
+                }))
+                .unwrap(),
+            ],
+        });
+        let vm = gateway_store::VmRuntimeRecord {
+            vm_id: "vm1".into(),
+            node_key: "claude_vm:vm1".into(),
+            dataplane: "crag".into(),
+            ..Default::default()
+        };
+        assert!(!vm.accepts_caller_cwd_with_runtime(&live_caps(&engine)));
+        assert!(!vm.supports_request_cache_ttl_none_with_runtime(&live_caps(&engine)));
+
+        let kept = json!({
+            "ok": true, "healthy": true, "ready": true, "ready_slots": 3,
+            "capabilities": [
+                "caller_cwd", "caller_cwd_env_passthrough_v1", "request_cache_ttl_none", "request_model", ""
+            ]
+        });
+        let u = health_probe_update("claude_vm:vm1", DataPath::Direct, &kept);
+        apply_probe_answer(&engine, u.clone());
+
+        let caps = live_caps(&engine);
+        assert!(vm.accepts_caller_cwd_with_runtime(&caps));
+        assert!(vm.supports_request_cache_ttl_none_with_runtime(&caps));
+        assert_eq!(caps.get("os_custom_erofs"), Some(&true));
+        assert_eq!(caps.get("prompt_spec_v1"), Some(&true));
+        // An explicit record override (`false`) is not flipped back by the probe.
+        assert_eq!(caps.get("request_model"), Some(&false));
+        assert_eq!(
+            u["runtime_capabilities"],
+            json!({
+                "caller_cwd": true, "caller_cwd_env_passthrough_v1": true,
+                "request_cache_ttl_none": true, "request_model": true
+            })
+        );
+
+        // A later answer without `capabilities` (or advertising nothing new) keeps the set.
+        apply_probe_answer(
+            &engine,
+            health_probe_update(
+                "claude_vm:vm1",
+                DataPath::Direct,
+                &json!({"ok": true, "ready_slots": 2}),
+            ),
+        );
+        assert_eq!(live_caps(&engine), caps);
+
+        // Non-CRAG slots never accept `caller_cwd`, whatever the kernel advertises.
+        let wrap = gateway_store::VmRuntimeRecord {
+            dataplane: "wrap".into(),
+            ..vm
+        };
+        assert!(!wrap.accepts_caller_cwd_with_runtime(&caps));
     }
 
     #[test]

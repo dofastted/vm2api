@@ -2142,7 +2142,8 @@ fn anthropic_sanitizer_resolves_outbound_caller_cwd_for_virtualized_raw_and_abse
         req
     };
 
-    // CRAG preserves the caller's working directory across OS families.
+    // CRAG keeps a same-OS caller `pwd` verbatim (#4327) and virtualizes a cross-OS one to the
+    // Linux slot with a reverse mapping (#4560), so tool calls come back with client paths.
     let mut draft_same_os = AttemptDraft::from_shared(Arc::new(make_req(
         Some("# Environment\nPrimary working directory: /home/alice/my-repo/\nPlatform: linux"),
         "Check /home/alice/my-repo/src/main.rs",
@@ -2170,20 +2171,20 @@ fn anthropic_sanitizer_resolves_outbound_caller_cwd_for_virtualized_raw_and_abse
         .sanitize(&mut draft_cross_os, &ctx_kvm)
         .unwrap();
     assert!(draft_cross_os.caller_cwd_resolved);
-    assert!(!draft_cross_os.caller_cwd_virtualized);
+    assert!(draft_cross_os.caller_cwd_virtualized);
     assert_eq!(
         draft_cross_os.detected_caller_cwd.as_deref(),
         Some("/Users/alice/my-repo")
     );
     assert_eq!(
         draft_cross_os.outbound_caller_cwd.as_deref(),
-        Some("/Users/alice/my-repo")
+        Some("/home/user/work/my-repo")
     );
     assert_eq!(
         draft_cross_os
             .id_map
             .restore_virtual_paths_in_text("Opened /home/user/work/my-repo/src/main.rs"),
-        "Opened /home/user/work/my-repo/src/main.rs"
+        "Opened /Users/alice/my-repo/src/main.rs"
     );
 
     // 2. Virtualized slot (`virtual_cwd == Some(...)`) rewrites paths + records reverse map
@@ -2800,5 +2801,196 @@ fn strip_foreign_responses_thread_and_client_metadata_while_preserving_anthropic
     assert_eq!(
         direct_draft.passthrough().extra_fields.get("thread"),
         Some(&json!({"id": "thr_direct_1", "source": "custom"}))
+    );
+}
+
+/// dofastted/vm2api#4560 + crag#124: `CcNativeCrag` path mapping across OS families.
+/// - same-OS `pwd` stays verbatim (#4327), no project path rewrite;
+/// - cross-OS `pwd` is virtualized to the Linux slot, tool-call history goes out with slot paths
+///   and the model's slot paths (project + `# Memory` directory) come back as client paths;
+/// - the `# Memory` directory CRAG derives for a same-OS cwd outside `/home` (`/srv/app`) and the
+///   slot-home one older kernels (6.0.33 / 6.0.34) emit both restore to the client's directory.
+#[test]
+fn crag_cross_os_paths_and_memory_dir_reverse_map_while_same_os_stays_verbatim() {
+    let make_req = |cwd: &str, platform: &str, memory_dir: &str, tool_path: &str| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: ReminderWrapper::Plain,
+            text: format!(
+                "# Environment\n - Primary working directory: {cwd}\n - Platform: {platform}"
+            ),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.directives.push(SystemDirective::custom_leading(format!(
+            "# Memory\n\nYou have a persistent file-based memory at `{memory_dir}`. Write to it directly."
+        )));
+        req.items
+            .push(FlatItem::user_text(0, format!("Open {tool_path}")));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "toolu_01AbCdEfGhIjKlMnOpQrStUv".to_owned(),
+                name: "Read".to_owned(),
+                args_json: serde_json::to_string(&json!({ "file_path": tool_path })).unwrap(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.after_parse();
+        AttemptDraft::from_shared(Arc::new(req))
+    };
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-kvm");
+    ctx.slot_os_family = Some(CompactString::const_new("linux"));
+    ctx.effective_work_root = Some("/home/kvmdev/work".to_owned());
+    let tool_args = |draft: &AttemptDraft| match &draft.items()[1].block {
+        FlatBlock::ToolCall { args_json, .. } => args_json.clone(),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // 1. Same-OS Linux caller under its home (#4327): verbatim, crag#124 memory dir equals the
+    //    client's; only a 6.0.33 / 6.0.34 slot-home memory dir needs restoring.
+    let mut same = make_req(
+        "/home/alice/my-repo",
+        "linux",
+        "/home/alice/.claude/projects/-home-alice-my-repo/memory/",
+        "/home/alice/my-repo/src/main.rs",
+    );
+    AnthropicPreSanitizer.sanitize(&mut same, &ctx).unwrap();
+    assert!(!same.caller_cwd_virtualized);
+    assert_eq!(
+        same.outbound_caller_cwd.as_deref(),
+        Some("/home/alice/my-repo")
+    );
+    assert!(tool_args(&same).contains("/home/alice/my-repo/src/main.rs"));
+    assert_eq!(
+        same.id_map
+            .restore_virtual_paths_in_text("/home/alice/my-repo/src/main.rs"),
+        "/home/alice/my-repo/src/main.rs"
+    );
+    assert_eq!(
+        same.id_map.restore_virtual_paths_in_text(
+            "/home/kvmdev/.claude/projects/-home-kvmdev/memory/MEMORY.md"
+        ),
+        "/home/alice/.claude/projects/-home-alice-my-repo/memory/MEMORY.md"
+    );
+
+    // 2. Same-OS Linux caller outside `/home` (`/srv/app`): the cwd stays verbatim, but crag#124
+    //    puts the memory dir under the slot home; it must come back as the client's.
+    let mut srv = make_req(
+        "/srv/app",
+        "linux",
+        "/root/.claude/projects/-srv-app/memory/",
+        "/srv/app/main.py",
+    );
+    AnthropicPreSanitizer.sanitize(&mut srv, &ctx).unwrap();
+    assert!(!srv.caller_cwd_virtualized);
+    assert_eq!(srv.outbound_caller_cwd.as_deref(), Some("/srv/app"));
+    assert!(tool_args(&srv).contains("/srv/app/main.py"));
+    assert_eq!(
+        srv.id_map.restore_virtual_paths_in_text(
+            "Saved /home/kvmdev/.claude/projects/-srv-app/memory/MEMORY.md"
+        ),
+        "Saved /root/.claude/projects/-srv-app/memory/MEMORY.md"
+    );
+    assert_eq!(
+        srv.id_map.restore_virtual_paths_in_json(
+            r#"{"file_path":"/home/kvmdev/.claude/projects/-home-kvmdev/memory/user.md"}"#
+        ),
+        r#"{"file_path":"/root/.claude/projects/-srv-app/memory/user.md"}"#
+    );
+    assert_eq!(
+        srv.id_map.restore_virtual_paths_in_text("/srv/app/main.py"),
+        "/srv/app/main.py"
+    );
+
+    // 3. Cross-OS macOS caller: virtualized to `/home/kvmdev/work/my-repo`; the outgoing tool
+    //    history carries slot paths, and every slot path the model writes restores.
+    let mut mac = make_req(
+        "/Users/alice/my-repo",
+        "darwin",
+        "/Users/alice/.claude/projects/-Users-alice-my-repo/memory/",
+        "/Users/alice/my-repo/src/main.rs",
+    );
+    AnthropicPreSanitizer.sanitize(&mut mac, &ctx).unwrap();
+    assert!(mac.caller_cwd_virtualized);
+    assert_eq!(
+        mac.outbound_caller_cwd.as_deref(),
+        Some("/home/kvmdev/work/my-repo")
+    );
+    let args = tool_args(&mac);
+    assert!(
+        args.contains("/home/kvmdev/work/my-repo/src/main.rs"),
+        "{args}"
+    );
+    assert!(!args.contains("/Users/alice"), "{args}");
+    assert_eq!(
+        mac.id_map.restore_virtual_paths_in_json(
+            r#"{"file_path":"/home/kvmdev/work/my-repo/src/lib.rs"}"#
+        ),
+        r#"{"file_path":"/Users/alice/my-repo/src/lib.rs"}"#
+    );
+    for slot_mem in [
+        "/home/kvmdev/.claude/projects/-home-kvmdev-work-my-repo/memory/MEMORY.md",
+        "/home/kvmdev/.claude/projects/-home-kvmdev/memory/MEMORY.md",
+    ] {
+        assert_eq!(
+            mac.id_map.restore_virtual_paths_in_text(slot_mem),
+            "/Users/alice/.claude/projects/-Users-alice-my-repo/memory/MEMORY.md",
+            "{slot_mem}"
+        );
+    }
+
+    // 4. Cross-OS Windows caller: same, restoring native backslashes.
+    let mut win = make_req(
+        r"C:\Users\bob\win-repo",
+        "win32",
+        r"C:\Users\bob\.claude\projects\C--Users-bob-win-repo\memory\",
+        r"C:\Users\bob\win-repo\src\lib.rs",
+    );
+    AnthropicPreSanitizer.sanitize(&mut win, &ctx).unwrap();
+    assert_eq!(
+        win.outbound_caller_cwd.as_deref(),
+        Some("/home/kvmdev/work/win-repo")
+    );
+    assert_eq!(
+        win.id_map.restore_virtual_paths_in_text(
+            "/home/kvmdev/.claude/projects/-home-kvmdev-work-win-repo/memory/MEMORY.md"
+        ),
+        r"C:\Users\bob\.claude\projects\C--Users-bob-win-repo\memory\MEMORY.md"
+    );
+    assert_eq!(
+        win.id_map
+            .restore_virtual_paths_in_text("/home/kvmdev/work/win-repo/src/main.rs"),
+        r"C:\Users\bob\win-repo\src\main.rs"
+    );
+
+    // 5. Non-CRAG channels keep their own rules (no memory-dir mapping is added).
+    let mut shm_ctx = ctx.clone();
+    shm_ctx.channel = TargetChannel::CcNativeShm;
+    let mut shm = make_req(
+        "/srv/app",
+        "linux",
+        "/root/.claude/projects/-srv-app/memory/",
+        "/srv/app/main.py",
+    );
+    AnthropicPreSanitizer.sanitize(&mut shm, &shm_ctx).unwrap();
+    assert_eq!(
+        shm.id_map.restore_virtual_paths_in_text(
+            "/home/kvmdev/.claude/projects/-srv-app/memory/MEMORY.md"
+        ),
+        "/home/kvmdev/.claude/projects/-srv-app/memory/MEMORY.md"
     );
 }

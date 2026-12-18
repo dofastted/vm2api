@@ -1638,6 +1638,21 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         }))
         .unwrap(),
     );
+    let cc_linux_pwd_body = Bytes::from(
+        serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "max_tokens": 256,
+            "system": [
+                {
+                    "type": "text",
+                    "text": "# Environment\nYou have been invoked in the following environment:\n - Primary working directory: /home/alice/my-repo/\n - Platform: linux"
+                }
+            ],
+            "messages": [{"role": "user", "content": "Inspect /home/alice/my-repo/Cargo.toml"}],
+        }))
+        .unwrap(),
+    );
     let cc_no_pwd_body = Bytes::from(
         serde_json::to_vec(&json!({
             "model": "claude-sonnet-4-6",
@@ -1683,7 +1698,7 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             ],
             vcwd: None,
             body: &cc_pwd_body,
-            exp_caller_cwd: Some("/Users/alice/my-repo"),
+            exp_caller_cwd: Some("/home/user/work/my-repo"),
         },
         CwdCase {
             label: "crag-legacy-cap-cross-os-caller-pwd",
@@ -1691,7 +1706,19 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             caps: &["headless_claude_bridge_v1", "prompt_spec_v1", "caller_cwd"],
             vcwd: None,
             body: &cc_pwd_body,
-            exp_caller_cwd: Some("/Users/alice/my-repo"),
+            exp_caller_cwd: Some("/home/user/work/my-repo"),
+        },
+        CwdCase {
+            label: "crag-same-os-caller-pwd-verbatim",
+            dataplane: "crag",
+            caps: &[
+                "headless_claude_bridge_v1",
+                "prompt_spec_v1",
+                "caller_cwd_env_passthrough_v1",
+            ],
+            vcwd: None,
+            body: &cc_linux_pwd_body,
+            exp_caller_cwd: Some("/home/alice/my-repo"),
         },
         CwdCase {
             label: "crag-no-pwd-omits-caller-cwd",
@@ -1715,7 +1742,7 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             ],
             vcwd: Some("/workspace/slot-1"),
             body: &cc_pwd_body,
-            exp_caller_cwd: Some("/Users/alice/my-repo"),
+            exp_caller_cwd: Some("/home/user/work/my-repo"),
         },
         CwdCase {
             label: "crag-virtualized-without-pwd-no-fabrication",
@@ -1812,7 +1839,13 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             exp_caller_cwd,
             "{label}: envelope.caller_cwd mismatch"
         );
-        assert!(env.get("virtual_cwd").is_none(), "{label}");
+        // Every case here targets `CcNativeCrag` (`crag` and `wrap` alike): a cross-OS `pwd` is
+        // always rewritten in the prompt; the envelope carries it only when the kernel accepts it.
+        assert_eq!(
+            env.get("virtual_cwd").and_then(Value::as_str),
+            exp_caller_cwd.filter(|c| c.starts_with("/home/user/work/")),
+            "{label}: envelope.virtual_cwd mismatch"
+        );
         let env_spec = &env["prompt_spec"]["sections"]["environment"];
         assert_eq!(env_spec["enabled"], true, "{label}");
         assert!(env_spec.get("slot_defaults").is_none(), "{label}");
@@ -1830,7 +1863,14 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         assert!(!messages.contains("# Environment"));
         assert!(!messages.contains("Platform: darwin"));
         if body == &cc_pwd_body {
-            assert!(messages.contains("/Users/alice/my-repo/Cargo.toml"));
+            // The caller's macOS path reaches the Linux slot only as its Linux alias.
+            assert!(
+                messages.contains("/home/user/work/my-repo/Cargo.toml"),
+                "{label}: {messages}"
+            );
+            assert!(!messages.contains("/Users/alice"), "{label}: {messages}");
+        } else if body == &cc_linux_pwd_body {
+            assert!(messages.contains("/home/alice/my-repo/Cargo.toml"));
         }
     }
 
@@ -2162,13 +2202,15 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         "event: content_block_start\n",
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
         "event: content_block_delta\n",
-        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checked C:\\\\Users\\\\bob\\\\win-repo\\\\src\\\\lib.rs\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checked /home/kvmdev/work/win-repo/src/lib.rs, memory /home/kvmdev/.claude/projects/-home-kvmdev-work-win-repo/memory/MEMORY.md and /home/kvmdev/.claude/projects/-home-kvmdev/memory/MEMORY.md\"}}\n\n",
         "event: content_block_stop\n",
         "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
         "event: content_block_start\n",
         "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01s3\",\"name\":\"Read\",\"input\":{}}}\n\n",
         "event: content_block_delta\n",
-        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"C:\\\\\\\\Users\\\\\\\\bob\\\\\\\\win-repo\\\\\\\\src\\\\\\\\lib.rs\\\"}\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/home/kvmdev/work/win-\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"repo/src/lib.rs\\\"}\"}}\n\n",
         "event: content_block_stop\n",
         "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
         "event: message_delta\n",
@@ -2324,7 +2366,9 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         ..Default::default()
     };
 
-    // 1. Windows paths survive the Linux KVM slot and the tool call round trip.
+    // 1. dofastted/vm2api#4560: a Windows `pwd` reaches the Linux KVM slot virtualized
+    //    (`/home/kvmdev/work/win-repo`), and the response (text, split tool-call JSON, the
+    //    slot `# Memory` directory of crag#124 and of 6.0.33 / 6.0.34) comes back as client paths.
     let mut leak_hdrs = HeaderMap::new();
     leak_hdrs.insert(
         "x-claude-code-auxiliary-type",
@@ -2341,7 +2385,8 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             "stream": false,
             "max_tokens": 512,
             "system": [
-                { "type": "text", "text": "# Environment\n - Primary working directory: C:\\Users\\bob\\win-repo\n - Platform: win32\n - Timezone: Europe/Berlin\n - Language: de-DE" }
+                { "type": "text", "text": "# Environment\n - Primary working directory: C:\\Users\\bob\\win-repo\n - Platform: win32\n - Timezone: Europe/Berlin\n - Language: de-DE" },
+                { "type": "text", "text": "# Memory\n\nYou have a persistent file-based memory at `C:\\Users\\bob\\.claude\\projects\\C--Users-bob-win-repo\\memory\\`." }
             ],
             "tools": [{ "name": "Read", "input_schema": { "type": "object" } }],
             "messages": [{ "role": "user", "content": r"Read C:\Users\bob\win-repo\src\lib.rs" }]
@@ -2370,7 +2415,7 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
     let resp_json: Value = serde_json::from_slice(&resp_win.body).unwrap();
     assert_eq!(
         resp_json["content"][0]["text"],
-        r"Checked C:\Users\bob\win-repo\src\lib.rs"
+        r"Checked C:\Users\bob\win-repo\src\lib.rs, memory C:\Users\bob\.claude\projects\C--Users-bob-win-repo\memory\MEMORY.md and C:\Users\bob\.claude\projects\C--Users-bob-win-repo\memory\MEMORY.md"
     );
     assert_eq!(
         resp_json["content"][1]["input"]["file_path"],
@@ -2380,17 +2425,22 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         let log = captured_uds.lock().unwrap();
         let env: Value = serde_json::from_slice(&log[0].1).unwrap();
         let raw_env_str = String::from_utf8_lossy(&log[0].1);
-        assert!(!raw_env_str.contains("/home/kvmdev/work"));
+        assert!(!raw_env_str.contains(r"C:\\Users\\bob"));
         assert!(!raw_env_str.contains("Europe/Berlin"));
         assert!(!raw_env_str.contains("de-DE"));
         let env_sec = &env["prompt_spec"]["sections"]["environment"];
         assert_eq!(env_sec["enabled"], true);
         assert_eq!(env_sec["timezone_value"], "Asia/Tokyo");
         assert_eq!(env_sec["locale_value"], "ja-JP");
-        assert_eq!(env_sec["cwd"], r"C:\Users\bob\win-repo");
+        assert_eq!(env_sec["cwd"], "/home/kvmdev/work/win-repo");
         assert!(env_sec.get("slot_defaults").is_none());
-        assert_eq!(env["caller_cwd"], r"C:\Users\bob\win-repo");
-        assert!(env.get("virtual_cwd").is_none());
+        assert_eq!(env["caller_cwd"], "/home/kvmdev/work/win-repo");
+        assert_eq!(env["virtual_cwd"], "/home/kvmdev/work/win-repo");
+        assert!(
+            env["body"]["messages"]
+                .to_string()
+                .contains("/home/kvmdev/work/win-repo/src/lib.rs")
+        );
         assert!(
             !env["body"]["messages"]
                 .to_string()
@@ -2510,7 +2560,7 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
             headers: HeaderMap::new(),
             raw_body: ct_local,
-            api_key,
+            api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
             enabled_platforms: EnabledTargetPlatforms::all(),
@@ -2580,6 +2630,107 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         vm_supports_request_cache_ttl_none(&engine, &vm),
         "live runtime_capabilities must enable request_cache_ttl_none"
     );
+
+    // 7. dofastted/vm2api#4560: same-OS Linux caller on a CRAG 6.0.33 / 6.0.34 slot whose
+    //    record lacks `caller_cwd*` (stale `manifest.json`) but whose live `/internal/health`
+    //    advertises it: `caller_cwd` is kept verbatim (#4327), and the slot-home `# Memory`
+    //    directory those kernels write reaches the client (stream and non-stream) as the
+    //    client's own directory, even though nothing else is rewritten.
+    let mut vm_linux = vm.clone();
+    vm_linux.persona_preset = Some("official_full".to_owned());
+    vm_linux.kernel_capabilities = vec![
+        CompactString::const_new("headless_claude_bridge_v1"),
+        CompactString::const_new("prompt_spec_v1"),
+    ];
+    fleet.vms.lock().unwrap()[0] = vm_linux.clone();
+    assert!(!vm_accepts_caller_cwd(&engine, &vm_linux));
+    engine.update_telemetry_from(
+        scheduler_proto::TelemetrySource::ControlPlane,
+        scheduler_proto::TelemetryBatchRequest {
+            source: scheduler_proto::TelemetrySource::ControlPlane,
+            nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm-s3"),
+                runtime_capabilities: Some(
+                    [("caller_cwd_env_passthrough_v1".to_owned(), true)]
+                        .into_iter()
+                        .collect(),
+                ),
+                ..Default::default()
+            }],
+        },
+    );
+    assert!(vm_accepts_caller_cwd(&engine, &vm_linux));
+    for (label, stream) in [("linux-json", false), ("linux-sse", true)] {
+        let linux_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": stream,
+                "max_tokens": 512,
+                "system": [
+                    { "type": "text", "text": "# Environment\n - Primary working directory: /home/alice/win-repo\n - Platform: linux" },
+                    { "type": "text", "text": "# Memory\n\nYou have a persistent file-based memory at `/home/alice/.claude/projects/-home-alice-win-repo/memory/`." }
+                ],
+                "tools": [{ "name": "Read", "input_schema": { "type": "object" } }],
+                "messages": [{ "role": "user", "content": "Read /home/alice/win-repo/src/lib.rs" }]
+            }))
+            .unwrap(),
+        );
+        let before = captured_uds.lock().unwrap().len();
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::from(format!("req-s3-{label}")),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: HeaderMap::new(),
+                raw_body: linux_body,
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let client_text = match out {
+            UnifiedExecutionOutcome::Immediate(r) => {
+                assert_eq!(r.status, StatusCode::OK, "{label}");
+                String::from_utf8_lossy(&r.body).into_owned()
+            }
+            UnifiedExecutionOutcome::Stream(mut r) => {
+                assert_eq!(r.status, StatusCode::OK, "{label}");
+                let mut raw = Vec::new();
+                while let Some(chunk) = r.body_rx.recv().await {
+                    raw.extend_from_slice(&chunk);
+                }
+                String::from_utf8_lossy(&raw).into_owned()
+            }
+            UnifiedExecutionOutcome::FallbackToNode => panic!("{label}: unexpected fallback"),
+        };
+        assert!(
+            client_text
+                .contains("/home/alice/.claude/projects/-home-alice-win-repo/memory/MEMORY.md"),
+            "{label}: {client_text}"
+        );
+        assert!(
+            !client_text.contains("/home/kvmdev/.claude/projects/-home-kvmdev/memory"),
+            "{label}: slot-home memory dir leaked: {client_text}"
+        );
+        let log = captured_uds.lock().unwrap();
+        let env: Value = serde_json::from_slice(&log[before].1).unwrap();
+        assert_eq!(env["caller_cwd"], "/home/alice/win-repo", "{label}");
+        assert!(env.get("virtual_cwd").is_none(), "{label}");
+        assert_eq!(
+            env["prompt_spec"]["sections"]["environment"]["cwd"], "/home/alice/win-repo",
+            "{label}"
+        );
+        assert!(
+            env["body"]["messages"]
+                .to_string()
+                .contains("/home/alice/win-repo/src/lib.rs"),
+            "{label}"
+        );
+    }
+    fleet.vms.lock().unwrap()[0] = vm.clone();
 
     uds_handle.abort();
 }
