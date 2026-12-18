@@ -202,7 +202,7 @@ export function NotifyAuditTable({
 
         {/* Detail Drawer */}
         {selected && (
-          <div className='animate-settings-pane-in rounded-lg border bg-muted/25 p-3.5 text-xs'>
+          <div className='rounded-lg border bg-muted/25 p-3.5 text-xs'>
             <div className='mb-2 flex items-center justify-between gap-2'>
               <div className='font-medium text-foreground'>
                 审计详情 · {selected.title || selected.event_type}
