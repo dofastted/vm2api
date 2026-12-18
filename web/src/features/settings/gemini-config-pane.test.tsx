@@ -1,10 +1,13 @@
+import type { ReactNode } from 'react'
 import type {
   useMutation,
+  UseMutationOptions,
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as apiModule from '@/lib/api'
 import * as switchModule from '@/components/ui/switch'
 import {
   GEMINI_DEFAULTS,
@@ -19,6 +22,7 @@ import {
   DEFAULT_GOOGLE_AI_PLAN_CONFIG,
   formatTransportLabel,
   GoogleAiPlanAccountCard,
+  GoogleAiPlanConfigSection,
   normalizeGoogleAiPlanStatus,
   resolveOAuthPollOutcome,
 } from './google-ai-plan-section'
@@ -30,6 +34,27 @@ const slotFixture = vi.hoisted(() => ({
   unknown: false,
   inventoryQueryFn: null as
     ((ctx: { signal: AbortSignal }) => Promise<unknown>) | null,
+  googleAiPlanStatus: null as null | Record<string, unknown>,
+  hookHarness: null as null | { values: unknown[]; cursor: number },
+  confirmDialogs: [] as Array<{
+    open: boolean
+    title: ReactNode
+    desc: ReactNode
+    isLoading?: boolean
+    disabled?: boolean
+    onOpenChange: (open: boolean) => void
+    handleConfirm?: () => void
+  }>,
+  buttonClicks: [] as Array<{
+    label: string
+    onClick?: () => void
+    disabled?: boolean
+  }>,
+  mutations: [] as Array<{
+    options: UseMutationOptions<unknown, Error, unknown, unknown>
+    mutateSpy: ReturnType<typeof vi.fn>
+  }>,
+  pendingMutationIndex: null as number | null,
 }))
 const configFixture = vi.hoisted(() => ({
   telemetry_enabled: true,
@@ -42,6 +67,111 @@ type ReactQuery = {
   useMutation: typeof useMutation
   useQuery: typeof useQuery
 }
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      const harness = slotFixture.hookHarness
+      if (!harness) return actual.useState(initial as never)
+      const idx = harness.cursor++
+      if (idx >= harness.values.length) {
+        harness.values[idx] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        harness.values[idx],
+        (next: unknown) => {
+          harness.values[idx] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(harness.values[idx])
+              : next
+        },
+      ]
+    },
+    useEffect: (
+      effect: () => void | (() => void),
+      deps?: readonly unknown[]
+    ) => {
+      if (slotFixture.hookHarness) return
+      return actual.useEffect(effect, deps)
+    },
+  }
+})
+
+vi.mock('@/components/confirm-dialog', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/confirm-dialog')>()
+  return {
+    ConfirmDialog: (props: (typeof slotFixture.confirmDialogs)[number]) => {
+      slotFixture.confirmDialogs.push(props)
+      return actual.ConfirmDialog(props as never)
+    },
+  }
+})
+
+vi.mock('@/components/ui/alert-dialog', () => ({
+  AlertDialog: ({
+    open,
+    children,
+  }: {
+    open?: boolean
+    children?: ReactNode
+  }) => (open ? <div data-slot='alert-dialog'>{children}</div> : null),
+  AlertDialogContent: ({ children }: { children?: ReactNode }) => (
+    <div data-slot='alert-dialog-content'>{children}</div>
+  ),
+  AlertDialogHeader: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogFooter: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogTitle: ({ children }: { children?: ReactNode }) => (
+    <h2>{children}</h2>
+  ),
+  AlertDialogDescription: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogCancel: ({
+    children,
+    disabled,
+  }: {
+    children?: ReactNode
+    disabled?: boolean
+  }) => (
+    <button type='button' disabled={disabled}>
+      {children}
+    </button>
+  ),
+}))
+
+vi.mock('@/components/ui/button', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/button')>()
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number')
+      return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && 'props' in node) {
+      return textOf(
+        (node as { props?: { children?: unknown } }).props?.children
+      )
+    }
+    return ''
+  }
+  return {
+    ...actual,
+    Button: (props: React.ComponentProps<typeof actual.Button>) => {
+      slotFixture.buttonClicks.push({
+        label: textOf(props.children).trim(),
+        onClick: props.onClick as (() => void) | undefined,
+        disabled: props.disabled,
+      })
+      return actual.Button(props)
+    },
+  }
+})
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({
@@ -62,12 +192,38 @@ vi.mock('@tanstack/react-router', () => ({
 vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...((await importOriginal()) as ReactQuery),
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
-  useMutation: () => ({ isPending: false, mutate: vi.fn() }),
+  useMutation: (
+    options?: UseMutationOptions<unknown, Error, unknown, unknown>
+  ) => {
+    const idx = slotFixture.mutations.length
+    const mutateSpy = vi.fn((vars: unknown) => {
+      if (options?.mutationFn) {
+        return options.mutationFn(vars, {} as never)
+      }
+      return undefined
+    })
+    if (options) {
+      slotFixture.mutations.push({ options, mutateSpy })
+    }
+    return {
+      isPending: slotFixture.pendingMutationIndex === idx,
+      mutate: mutateSpy,
+    }
+  },
   useQuery: (options?: {
     queryKey?: readonly unknown[]
     queryFn?: (ctx: { signal: AbortSignal }) => Promise<unknown>
   }) => {
     const key = Array.isArray(options?.queryKey) ? options.queryKey : []
+    if (key.includes('google-ai-plan') && slotFixture.googleAiPlanStatus) {
+      return {
+        data: slotFixture.googleAiPlanStatus,
+        dataUpdatedAt: 1,
+        isFetching: false,
+        isError: false,
+        refetch: vi.fn(),
+      }
+    }
     if (key.includes('gemini-environments')) {
       slotFixture.inventoryQueryFn = options?.queryFn ?? null
       return {
@@ -666,6 +822,116 @@ describe('GeminiConfigPane native side-request controls', () => {
         })
       )
       value = next
+    }
+  })
+
+  it('requires ConfirmDialog before deleting a standalone Google AI Plan account and disables confirm while isLoading', async () => {
+    const apiSpy = vi
+      .spyOn(apiModule, 'api')
+      .mockResolvedValue({ ok: true } as never)
+    slotFixture.googleAiPlanStatus = {
+      ok: true,
+      runtime: 'rust',
+      config: DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+      endpoints: {
+        base: '/v1/google-ai-plan',
+        anthropic_messages: '/v1/google-ai-plan/v1/messages',
+        openai_chat: '/v1/google-ai-plan/v1/chat/completions',
+        openai_responses: '/v1/google-ai-plan/v1/responses',
+        gemini_v1beta:
+          '/v1/google-ai-plan/v1beta/models/{model}:streamGenerateContent',
+        interactions:
+          '/v1/google-ai-plan/v1beta/interactions:createPerUserQuota',
+        interactions_root: '/v1beta/interactions:createPerUserQuota',
+        models: '/v1/google-ai-plan/v1/models',
+      },
+      ready_account_count: 1,
+      accounts: {
+        'gap-standalone-1': {
+          credential: {
+            bound: true,
+            ready: true,
+            email: 'ultra@example.com',
+            reauth_required: false,
+            has_dpop_key: true,
+          },
+          transport_mode: 'google_ai_plan',
+          effective_transport: 'google_ai_plan',
+          standalone: true,
+        },
+      },
+      standalone_environments: [
+        {
+          id: 'gap-standalone-1',
+          name: 'Ultra-01',
+          proxy_configured: false,
+          schedulable: true,
+          schedule_level: 0,
+          weight: 10,
+          standalone: true,
+          transport_mode: 'google_ai_plan',
+          effective_transport: 'google_ai_plan',
+          credential: {
+            bound: true,
+            ready: true,
+            email: 'ultra@example.com',
+            reauth_required: false,
+            has_dpop_key: true,
+          },
+        },
+      ],
+    }
+    slotFixture.hookHarness = { values: [], cursor: 0 }
+
+    const renderSection = () => {
+      slotFixture.hookHarness!.cursor = 0
+      slotFixture.confirmDialogs.length = 0
+      slotFixture.buttonClicks.length = 0
+      slotFixture.mutations.length = 0
+      return renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+    }
+
+    try {
+      renderSection()
+      const deleteTrigger = slotFixture.buttonClicks.find(
+        (b) => b.label === '删除账号'
+      )
+      expect(deleteTrigger).toBeDefined()
+      deleteTrigger?.onClick?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      const openHtml = renderSection()
+      const dialog =
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
+      expect(dialog?.open).toBe(true)
+      expect(dialog?.title).toBe('删除独立账号 gap-standalone-1')
+      expect(String(dialog?.desc)).toContain('Ultra-01')
+      expect(openHtml).toContain('删除独立账号 gap-standalone-1')
+
+      dialog?.handleConfirm?.()
+      expect(apiSpy).toHaveBeenCalledWith(
+        '/api/panel/gemini/google-ai-plan/environments/gap-standalone-1',
+        { method: 'DELETE' }
+      )
+
+      // During isLoading (2nd useMutation in GoogleAiPlanConfigSectionBody = index 1), confirm button is disabled
+      slotFixture.pendingMutationIndex = 1
+      apiSpy.mockClear()
+      renderSection()
+      const pendingDialog =
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
+      expect(pendingDialog?.isLoading).toBe(true)
+      const confirmBtn = slotFixture.buttonClicks.find(
+        (b) => b.label === '删除账号' && b.disabled
+      )
+      expect(confirmBtn?.disabled).toBe(true)
+      pendingDialog?.handleConfirm?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+    } finally {
+      slotFixture.googleAiPlanStatus = null
+      slotFixture.hookHarness = null
+      slotFixture.pendingMutationIndex = null
+      apiSpy.mockRestore()
     }
   })
 })

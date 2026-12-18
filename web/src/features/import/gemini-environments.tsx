@@ -53,6 +53,7 @@ import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   type LoginTerminalHandle,
   WsTerminal,
@@ -2410,7 +2411,10 @@ export function GeminiEnvironments({
         await api(`${resource}/crag-license/release`, { method: 'POST' })
       if (action.type === 'sync_subscription')
         await api(`${ROOT}/crag-subscription/sync`, { method: 'POST' })
-      if (action.type === 'delete') await api(resource, { method: 'DELETE' })
+      if (action.type === 'delete') {
+        await api(resource, { method: 'DELETE' })
+        toast.success('已删除 Gemini 环境')
+      }
       setDeleteId(null)
     },
     onSettled: () => client.invalidateQueries({ queryKey: QUERY_KEY }),
@@ -2447,6 +2451,15 @@ export function GeminiEnvironments({
         ) : null}
       </div>
     )
+  const deletingEnvironment = Boolean(
+    deleteId &&
+    operation.isPending &&
+    operation.variables?.type === 'delete' &&
+    operation.variables?.id === deleteId
+  )
+  const deleteTarget = deleteId
+    ? (inventory.data.environments.find((item) => item.id === deleteId) ?? null)
+    : null
   const awaitingRedemption =
     inventory.data.payload_state === 'awaiting_redemption'
   const isCragSubscription = inventory.data.payload_mode === 'crag_subscription'
@@ -2477,7 +2490,8 @@ export function GeminiEnvironments({
     Boolean(createdId) &&
     (loginEnvId === createdId ||
       environment?.auth_state !== 'authorized' ||
-      (environment.onboarding != null && environment.onboarding.status !== 'completed'))
+      (environment.onboarding != null &&
+        environment.onboarding.status !== 'completed'))
   const importCompleted =
     isImport &&
     (Boolean(batchImportSummary) || (Boolean(createdId) && !isOAuthInProgress))
@@ -2494,11 +2508,17 @@ export function GeminiEnvironments({
   // Keep the login terminal mounted until the authorized environment is in the
   // cache, so the import summary replaces it without flashing the start form.
   const handleLoggedIn = (updated?: GeminiEnvironment | null) => {
-    if (updated?.onboarding?.status !== 'completed' || updated.id !== loginEnvId) return
+    if (
+      updated?.onboarding?.status !== 'completed' ||
+      updated.id !== loginEnvId
+    )
+      return
     const synced = updated
       ? syncGeminiEnvironment(client, updated)
       : client.invalidateQueries({ queryKey: QUERY_KEY })
-    void synced.finally(() => setLoginEnvId((id) => id === updated.id ? null : id))
+    void synced.finally(() =>
+      setLoginEnvId((id) => (id === updated.id ? null : id))
+    )
   }
 
   const detailAccount =
@@ -2698,29 +2718,15 @@ export function GeminiEnvironments({
           >
             停用
           </Button>
-          {deleteId === environment.id ? (
-            <Button
-              type='button'
-              size='sm'
-              variant='destructive'
-              disabled={busy}
-              onClick={() =>
-                operation.mutate({ type: 'delete', id: environment.id })
-              }
-            >
-              确认删除
-            </Button>
-          ) : (
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              disabled={busy}
-              onClick={() => setDeleteId(environment.id)}
-            >
-              删除
-            </Button>
-          )}
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            disabled={busy}
+            onClick={() => setDeleteId(environment.id)}
+          >
+            删除
+          </Button>
         </div>
         {environment.auth_method !== 'api_key' && reauthOpen ? (
           <GeminiReauthPanel
@@ -2889,7 +2895,8 @@ export function GeminiEnvironments({
             ) : null}
             {environment &&
             environment.auth_method !== 'api_key' &&
-            (loginEnvId === environment.id || environment.auth_state !== 'authorized') ? (
+            (loginEnvId === environment.id ||
+              environment.auth_state !== 'authorized') ? (
               <div className='space-y-2 border-t pt-3'>
                 {loginEnvId === environment.id ? (
                   <GeminiLogin
@@ -3269,6 +3276,36 @@ export function GeminiEnvironments({
           {detailAccount}
         </GeminiDetails>
       ) : null}
+      <ConfirmDialog
+        open={Boolean(deleteId)}
+        onOpenChange={(open) => {
+          if (!open && !deletingEnvironment) {
+            setDeleteId(null)
+            if (operation.isError && operation.variables?.type === 'delete') {
+              operation.reset()
+            }
+          }
+        }}
+        title={`删除 Gemini 环境 ${deleteTarget?.name || deleteId || ''}`}
+        desc={
+          deleteTarget
+            ? `删除环境「${deleteTarget.name}」(${deleteTarget.id}) 将移除该账号及其本地 OAuth 凭证、代理座位与调度绑定，操作不可撤销。`
+            : '删除后该环境及其本地凭证将被永久移除，操作不可撤销。'
+        }
+        confirmText='删除'
+        cancelBtnText='取消'
+        destructive
+        isLoading={deletingEnvironment}
+        handleConfirm={() => {
+          if (deleteId && !deletingEnvironment) {
+            operation.mutate({ type: 'delete', id: deleteId })
+          }
+        }}
+      >
+        {operation.isError && operation.variables?.type === 'delete' ? (
+          <GeminiOperationError error={operation.error} />
+        ) : null}
+      </ConfirmDialog>
     </section>
   )
 }

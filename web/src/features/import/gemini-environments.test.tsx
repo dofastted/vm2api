@@ -1,6 +1,13 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { ReactNode } from 'react'
+import {
+  QueryClient,
+  QueryClientProvider,
+  type UseMutationOptions,
+  type useMutation as UseMutationFn,
+} from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
+import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
 import { patchGeminiConfig } from '@/features/settings/queries'
@@ -39,9 +46,159 @@ import {
 } from './gemini-operations'
 import { GeminiProxyPanel } from './gemini-proxy-panel'
 
+const geminiHarness = vi.hoisted(() => ({
+  hooks: null as null | { values: unknown[]; cursor: number },
+  confirmDialogs: [] as Array<{
+    open: boolean
+    title: ReactNode
+    desc: ReactNode
+    isLoading?: boolean
+    disabled?: boolean
+    onOpenChange: (open: boolean) => void
+    handleConfirm?: () => void
+  }>,
+  buttonClicks: [] as Array<{
+    label: string
+    onClick?: () => void
+    disabled?: boolean
+  }>,
+  deletePending: false,
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      if (!geminiHarness.hooks) return actual.useState(initial as never)
+      const idx = geminiHarness.hooks.cursor++
+      if (idx >= geminiHarness.hooks.values.length) {
+        geminiHarness.hooks.values[idx] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        geminiHarness.hooks.values[idx],
+        (next: unknown) => {
+          geminiHarness.hooks!.values[idx] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(
+                  geminiHarness.hooks!.values[idx]
+                )
+              : next
+        },
+      ]
+    },
+    useEffect: (
+      effect: () => void | (() => void),
+      deps?: readonly unknown[]
+    ) => {
+      if (geminiHarness.hooks) return
+      return actual.useEffect(effect, deps)
+    },
+  }
+})
+
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: string }) => <a>{children}</a>,
 }))
+
+vi.mock('@tanstack/react-query', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tanstack/react-query')>()
+  return {
+    ...actual,
+    useMutation: ((
+      options: UseMutationOptions<unknown, Error, unknown, unknown>,
+      qc?: QueryClient
+    ) => {
+      const result = (actual.useMutation as typeof UseMutationFn)(options, qc)
+      if (!geminiHarness.hooks) return result
+      const mutateSpy = vi.fn((vars: unknown) =>
+        options.mutationFn ? options.mutationFn(vars, {} as never) : undefined
+      )
+      return {
+        ...result,
+        isPending: geminiHarness.deletePending,
+        variables: geminiHarness.deletePending
+          ? { type: 'delete', id: 'gemini-one' }
+          : undefined,
+        mutate: mutateSpy,
+      }
+    }) as typeof UseMutationFn,
+  }
+})
+
+vi.mock('@/components/confirm-dialog', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/confirm-dialog')>()
+  return {
+    ConfirmDialog: (props: (typeof geminiHarness.confirmDialogs)[number]) => {
+      geminiHarness.confirmDialogs.push(props)
+      return actual.ConfirmDialog(props as never)
+    },
+  }
+})
+
+vi.mock('@/components/ui/alert-dialog', () => ({
+  AlertDialog: ({
+    open,
+    children,
+  }: {
+    open?: boolean
+    children?: ReactNode
+  }) => (open ? <div data-slot='alert-dialog'>{children}</div> : null),
+  AlertDialogContent: ({ children }: { children?: ReactNode }) => (
+    <div data-slot='alert-dialog-content'>{children}</div>
+  ),
+  AlertDialogHeader: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogFooter: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogTitle: ({ children }: { children?: ReactNode }) => (
+    <h2>{children}</h2>
+  ),
+  AlertDialogDescription: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogCancel: ({
+    children,
+    disabled,
+  }: {
+    children?: ReactNode
+    disabled?: boolean
+  }) => (
+    <button type='button' disabled={disabled}>
+      {children}
+    </button>
+  ),
+}))
+
+vi.mock('@/components/ui/button', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/button')>()
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number')
+      return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && 'props' in node) {
+      return textOf(
+        (node as { props?: { children?: unknown } }).props?.children
+      )
+    }
+    return ''
+  }
+  return {
+    ...actual,
+    Button: (props: React.ComponentProps<typeof actual.Button>) => {
+      geminiHarness.buttonClicks.push({
+        label: textOf(props.children).trim(),
+        onClick: props.onClick as (() => void) | undefined,
+        disabled: props.disabled,
+      })
+      return actual.Button(props)
+    },
+  }
+})
 
 function showGemini(
   available: boolean,
@@ -1614,5 +1771,105 @@ test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exa
     })
   } finally {
     vi.unstubAllGlobals()
+  }
+})
+
+test('GeminiEnvironments delete action uses ConfirmDialog with cancel and isLoading lock', () => {
+  const apiSpy = vi
+    .spyOn(apiModule, 'api')
+    .mockResolvedValue({ ok: true } as never)
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  client.setQueryData(['panel', 'me'], { role: 'admin' })
+  client.setQueryData(['panel', 'gemini-environments'], {
+    available: true,
+    payload_state: 'installed',
+    release_activated: true,
+    environments: [
+      {
+        id: 'gemini-one',
+        name: '宿主环境',
+        proxy_id: 'px-one',
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        runtime_ready: true,
+        billing_ready: true,
+        kernel_version: '0.3.0-rc.1',
+        models: [],
+        account: {
+          email: 'gem@example.test',
+          state: 'ok',
+          quotas: [],
+          credits: [],
+        },
+      },
+    ],
+  })
+  geminiHarness.hooks = { values: [], cursor: 0 }
+
+  const renderVmView = () => {
+    geminiHarness.hooks!.cursor = 0
+    geminiHarness.confirmDialogs.length = 0
+    geminiHarness.buttonClicks.length = 0
+    return renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <GeminiEnvironments environmentId='gemini-one' />
+      </QueryClientProvider>
+    )
+  }
+
+  try {
+    renderVmView()
+    const deleteBtn = geminiHarness.buttonClicks.find((b) => b.label === '删除')
+    expect(deleteBtn).toBeDefined()
+    deleteBtn?.onClick?.()
+    expect(apiSpy).not.toHaveBeenCalled()
+
+    const openHtml = renderVmView()
+    const dialog =
+      geminiHarness.confirmDialogs[geminiHarness.confirmDialogs.length - 1]
+    expect(dialog?.open).toBe(true)
+    expect(dialog?.title).toBe('删除 Gemini 环境 宿主环境')
+    expect(openHtml).toContain('取消')
+
+    // Cancel / Esc closes without calling DELETE
+    dialog?.onOpenChange(false)
+    renderVmView()
+    expect(
+      geminiHarness.confirmDialogs[geminiHarness.confirmDialogs.length - 1]
+        ?.open
+    ).toBe(false)
+    expect(apiSpy).not.toHaveBeenCalled()
+
+    // Reopen and confirm calls DELETE
+    geminiHarness.buttonClicks.find((b) => b.label === '删除')?.onClick?.()
+    renderVmView()
+    geminiHarness.confirmDialogs[
+      geminiHarness.confirmDialogs.length - 1
+    ]?.handleConfirm?.()
+    expect(apiSpy).toHaveBeenCalledWith(
+      '/api/panel/gemini/environments/gemini-one',
+      { method: 'DELETE' }
+    )
+
+    // During isLoading, confirm button is disabled and ignores re-entry
+    geminiHarness.deletePending = true
+    apiSpy.mockClear()
+    renderVmView()
+    const pendingDialog =
+      geminiHarness.confirmDialogs[geminiHarness.confirmDialogs.length - 1]
+    expect(pendingDialog?.isLoading).toBe(true)
+    const confirmBtn = geminiHarness.buttonClicks.find(
+      (b) => b.label === '删除' && b.disabled
+    )
+    expect(confirmBtn?.disabled).toBe(true)
+    pendingDialog?.handleConfirm?.()
+    expect(apiSpy).not.toHaveBeenCalled()
+  } finally {
+    geminiHarness.hooks = null
+    geminiHarness.deletePending = false
+    apiSpy.mockRestore()
+    client.clear()
   }
 })

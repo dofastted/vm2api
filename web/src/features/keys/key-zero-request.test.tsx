@@ -1,10 +1,172 @@
 import { type ReactNode } from 'react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  QueryClient,
+  QueryClientProvider,
+  type UseMutationOptions,
+  type useMutation as UseMutationFn,
+} from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import * as apiModule from '@/lib/api'
 import { shanghaiDay } from '../vm/vm-stats-model'
+import { KeysPage } from './index'
 import { KeyStatsDialog } from './key-stats-dialog'
 import { keyStatsQueryOptions } from './queries'
+
+const keysHarness = vi.hoisted(() => ({
+  hooks: null as null | { values: unknown[]; cursor: number },
+  confirmDialogs: [] as Array<{
+    open: boolean
+    title: ReactNode
+    desc: ReactNode
+    isLoading?: boolean
+    disabled?: boolean
+    onOpenChange: (open: boolean) => void
+    handleConfirm?: () => void
+  }>,
+  buttonClicks: [] as Array<{
+    label: string
+    onClick?: () => void
+    disabled?: boolean
+  }>,
+  mutations: [] as Array<{
+    options: UseMutationOptions<unknown, Error, unknown, unknown>
+    mutateSpy: ReturnType<typeof vi.fn>
+  }>,
+  pendingMutationIndex: null as number | null,
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      if (!keysHarness.hooks) return actual.useState(initial as never)
+      const idx = keysHarness.hooks.cursor++
+      if (idx >= keysHarness.hooks.values.length) {
+        keysHarness.hooks.values[idx] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        keysHarness.hooks.values[idx],
+        (next: unknown) => {
+          keysHarness.hooks!.values[idx] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(
+                  keysHarness.hooks!.values[idx]
+                )
+              : next
+        },
+      ]
+    },
+    useEffect: (
+      effect: () => void | (() => void),
+      deps?: readonly unknown[]
+    ) => {
+      if (keysHarness.hooks) return
+      return actual.useEffect(effect, deps)
+    },
+  }
+})
+
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
+}))
+
+vi.mock('@tanstack/react-query', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tanstack/react-query')>()
+  return {
+    ...actual,
+    useMutation: ((
+      options: UseMutationOptions<unknown, Error, unknown, unknown>,
+      qc?: QueryClient
+    ) => {
+      const idx = keysHarness.mutations.length
+      const result = (actual.useMutation as typeof UseMutationFn)(options, qc)
+      const mutateSpy = vi.fn((vars: unknown) =>
+        options.mutationFn ? options.mutationFn(vars, {} as never) : undefined
+      )
+      keysHarness.mutations.push({ options, mutateSpy })
+      if (keysHarness.pendingMutationIndex === idx) {
+        return { ...result, isPending: true, mutate: mutateSpy }
+      }
+      return keysHarness.hooks ? { ...result, mutate: mutateSpy } : result
+    }) as typeof UseMutationFn,
+  }
+})
+
+vi.mock('@/components/confirm-dialog', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/confirm-dialog')>()
+  return {
+    ConfirmDialog: (props: (typeof keysHarness.confirmDialogs)[number]) => {
+      keysHarness.confirmDialogs.push(props)
+      return actual.ConfirmDialog(props as never)
+    },
+  }
+})
+
+vi.mock('@/components/ui/alert-dialog', () => ({
+  AlertDialog: ({
+    open,
+    children,
+  }: {
+    open?: boolean
+    children?: ReactNode
+  }) => (open ? <div data-slot='alert-dialog'>{children}</div> : null),
+  AlertDialogContent: ({ children }: { children?: ReactNode }) => (
+    <div data-slot='alert-dialog-content'>{children}</div>
+  ),
+  AlertDialogHeader: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogFooter: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogTitle: ({ children }: { children?: ReactNode }) => (
+    <h2>{children}</h2>
+  ),
+  AlertDialogDescription: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogCancel: ({
+    children,
+    disabled,
+  }: {
+    children?: ReactNode
+    disabled?: boolean
+  }) => (
+    <button type='button' disabled={disabled}>
+      {children}
+    </button>
+  ),
+}))
+
+vi.mock('@/components/ui/button', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/button')>()
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number')
+      return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && 'props' in node) {
+      return textOf(
+        (node as { props?: { children?: unknown } }).props?.children
+      )
+    }
+    return ''
+  }
+  return {
+    ...actual,
+    Button: (props: React.ComponentProps<typeof actual.Button>) => {
+      keysHarness.buttonClicks.push({
+        label: textOf(props.children).trim(),
+        onClick: props.onClick as (() => void) | undefined,
+        disabled: props.disabled,
+      })
+      return actual.Button(props)
+    },
+  }
+})
 
 vi.mock('@/components/ui/dialog', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/ui/dialog')>()),
@@ -56,5 +218,87 @@ describe('key zero request wording', () => {
     expect(await render(0, 0)).toContain('此期间无请求')
     expect(await render(3, 0)).toContain('全部成功')
     expect(await render(3, 1)).toContain('含 1 次失败')
+  })
+})
+
+describe('keys destructive confirmations', () => {
+  it('requires ConfirmDialog before resetting key quota and disables confirm while isLoading', () => {
+    const apiSpy = vi
+      .spyOn(apiModule, 'api')
+      .mockResolvedValue({ ok: true } as never)
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'api-keys'], {
+      keys: [
+        {
+          id: 'key-1',
+          name: 'Prod Key',
+          status: 'active',
+          category: 'all',
+          requests: 12,
+        },
+      ],
+    })
+    client.setQueryData(['panel', 'vms'], { items: [] })
+    client.setQueryData(['panel', 'scheduler-pools'], [])
+    keysHarness.hooks = { values: [], cursor: 0 }
+
+    const renderPage = () => {
+      keysHarness.hooks!.cursor = 0
+      keysHarness.confirmDialogs.length = 0
+      keysHarness.buttonClicks.length = 0
+      keysHarness.mutations.length = 0
+      return renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <KeysPage />
+        </QueryClientProvider>
+      )
+    }
+
+    try {
+      renderPage()
+      const resetTrigger = keysHarness.buttonClicks.find(
+        (b) => b.label === '清零'
+      )
+      expect(resetTrigger).toBeDefined()
+      resetTrigger?.onClick?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      const openHtml = renderPage()
+      const resetDialog = keysHarness.confirmDialogs.find(
+        (d) => d.title === '清零密钥配额'
+      )
+      expect(resetDialog?.open).toBe(true)
+      expect(String(resetDialog?.desc)).toContain('Prod Key')
+      expect(openHtml).toContain('清零密钥配额')
+
+      resetDialog?.handleConfirm?.()
+      expect(apiSpy).toHaveBeenCalledWith(
+        '/api/panel/api-keys/key-1/reset-quota',
+        { method: 'POST' }
+      )
+
+      // 4th useMutation in KeysPage (create=0, edit=1, toggle=2, resetQuota=3)
+      keysHarness.pendingMutationIndex = 3
+      apiSpy.mockClear()
+      renderPage()
+      const pendingDialog = keysHarness.confirmDialogs.find(
+        (d) => d.title === '清零密钥配额'
+      )
+      expect(pendingDialog?.isLoading).toBe(true)
+      const confirmBtn = keysHarness.buttonClicks.find(
+        (b) => b.label === '清零' && b.disabled
+      )
+      expect(confirmBtn?.disabled).toBe(true)
+      pendingDialog?.handleConfirm?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+    } finally {
+      keysHarness.hooks = null
+      keysHarness.pendingMutationIndex = null
+      apiSpy.mockRestore()
+      client.clear()
+    }
   })
 })

@@ -1,5 +1,10 @@
-import { createElement } from 'react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { createElement, type ReactNode } from 'react'
+import {
+  QueryClient,
+  QueryClientProvider,
+  type UseMutationOptions,
+  type useMutation as UseMutationFn,
+} from '@tanstack/react-query'
 import type {
   SchedulerExplainResponse,
   SchedulerPool,
@@ -7,7 +12,10 @@ import type {
 import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import * as apiModule from '@/lib/api'
 import { StickyPane } from '@/features/settings/sticky-pane'
+import * as poolsApiModule from './api'
+import { PoolKeysTab } from './keys-tab'
 import {
   analyzeMemberConflicts,
   buildPoolPayload,
@@ -35,11 +43,164 @@ import {
   validatePoolPromptPolicy,
 } from './pool-rules'
 import { PoolPromptTab } from './prompt-tab'
+import { PoolStickyTab } from './sticky-tab'
+
+const poolsHarness = vi.hoisted(() => ({
+  hooks: null as null | { values: unknown[]; cursor: number },
+  confirmDialogs: [] as Array<{
+    open: boolean
+    title: ReactNode
+    desc: ReactNode
+    isLoading?: boolean
+    disabled?: boolean
+    onOpenChange: (open: boolean) => void
+    handleConfirm?: () => void
+  }>,
+  buttonClicks: [] as Array<{
+    label: string
+    onClick?: () => void
+    disabled?: boolean
+  }>,
+  pendingMutationIndex: null as number | null,
+  mutationCount: 0,
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      if (!poolsHarness.hooks) return actual.useState(initial as never)
+      const idx = poolsHarness.hooks.cursor++
+      if (idx >= poolsHarness.hooks.values.length) {
+        poolsHarness.hooks.values[idx] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        poolsHarness.hooks.values[idx],
+        (next: unknown) => {
+          poolsHarness.hooks!.values[idx] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(
+                  poolsHarness.hooks!.values[idx]
+                )
+              : next
+        },
+      ]
+    },
+    useEffect: (
+      effect: () => void | (() => void),
+      deps?: readonly unknown[]
+    ) => {
+      if (poolsHarness.hooks) return
+      return actual.useEffect(effect, deps)
+    },
+  }
+})
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: unknown }) =>
     createElement('a', null, children as never),
 }))
+
+vi.mock('@tanstack/react-query', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tanstack/react-query')>()
+  return {
+    ...actual,
+    useMutation: ((
+      options: UseMutationOptions<unknown, Error, unknown, unknown>,
+      qc?: QueryClient
+    ) => {
+      const idx = poolsHarness.mutationCount++
+      const result = (actual.useMutation as typeof UseMutationFn)(options, qc)
+      if (!poolsHarness.hooks) return result
+      const mutateSpy = vi.fn((vars: unknown) =>
+        options.mutationFn ? options.mutationFn(vars, {} as never) : undefined
+      )
+      return {
+        ...result,
+        isPending: poolsHarness.pendingMutationIndex === idx,
+        mutate: mutateSpy,
+      }
+    }) as typeof UseMutationFn,
+  }
+})
+
+vi.mock('@/components/confirm-dialog', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/confirm-dialog')>()
+  return {
+    ConfirmDialog: (props: (typeof poolsHarness.confirmDialogs)[number]) => {
+      poolsHarness.confirmDialogs.push(props)
+      return actual.ConfirmDialog(props as never)
+    },
+  }
+})
+
+vi.mock('@/components/ui/alert-dialog', () => ({
+  AlertDialog: ({
+    open,
+    children,
+  }: {
+    open?: boolean
+    children?: ReactNode
+  }) =>
+    open
+      ? createElement('div', { 'data-slot': 'alert-dialog' }, children)
+      : null,
+  AlertDialogTrigger: ({ children }: { children?: ReactNode }) =>
+    createElement('span', null, children),
+  AlertDialogContent: ({ children }: { children?: ReactNode }) =>
+    createElement('div', { 'data-slot': 'alert-dialog-content' }, children),
+  AlertDialogHeader: ({ children }: { children?: ReactNode }) =>
+    createElement('div', null, children),
+  AlertDialogFooter: ({ children }: { children?: ReactNode }) =>
+    createElement('div', null, children),
+  AlertDialogTitle: ({ children }: { children?: ReactNode }) =>
+    createElement('h2', null, children),
+  AlertDialogDescription: ({ children }: { children?: ReactNode }) =>
+    createElement('div', null, children),
+  AlertDialogCancel: ({
+    children,
+    disabled,
+  }: {
+    children?: ReactNode
+    disabled?: boolean
+  }) => createElement('button', { type: 'button', disabled }, children),
+  AlertDialogAction: ({
+    children,
+    disabled,
+  }: {
+    children?: ReactNode
+    disabled?: boolean
+  }) => createElement('button', { type: 'button', disabled }, children),
+}))
+
+vi.mock('@/components/ui/button', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/button')>()
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number')
+      return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && 'props' in node) {
+      return textOf(
+        (node as { props?: { children?: unknown } }).props?.children
+      )
+    }
+    return ''
+  }
+  return {
+    ...actual,
+    Button: (props: React.ComponentProps<typeof actual.Button>) => {
+      poolsHarness.buttonClicks.push({
+        label: textOf(props.children).trim(),
+        onClick: props.onClick as (() => void) | undefined,
+        disabled: props.disabled,
+      })
+      return actual.Button(props)
+    },
+  }
+})
 
 function makePool(overrides: Partial<SchedulerPool> = {}): SchedulerPool {
   return {
@@ -780,5 +941,183 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
     expect(html).toContain(
       '回包提示词遮蔽与注入 Token 扣除（prompt_mask_mode）'
     )
+  })
+
+  it('requires ConfirmDialog before unbinding pool API keys (explaining strict_pool 403) and disables confirm while isLoading', () => {
+    const apiSpy = vi
+      .spyOn(apiModule, 'api')
+      .mockResolvedValue({ ok: true } as never)
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    qc.setQueryData(['panel', 'api-keys'], {
+      keys: [
+        {
+          id: 'key-strict-1',
+          name: 'Strict Client',
+          status: 'active',
+          default_pool_id: 'pool_aaaaaaaa',
+          allowed_pool_ids: ['pool_aaaaaaaa'],
+          pool_binding_mode: 'strict_pool',
+        },
+      ],
+    })
+    const pool = makePool({
+      bound_keys: [
+        {
+          api_key_id: 'key-strict-1',
+          name: 'Strict Client',
+          key_prefix: 'sk-vm-1234',
+          status: 'active',
+          is_default: true,
+          pool_binding_mode: 'strict_pool',
+          max_concurrency: 0,
+          rpm: 0,
+        },
+      ],
+    })
+    poolsHarness.hooks = { values: [], cursor: 0 }
+
+    const renderKeysTab = () => {
+      poolsHarness.hooks!.cursor = 0
+      poolsHarness.confirmDialogs.length = 0
+      poolsHarness.buttonClicks.length = 0
+      poolsHarness.mutationCount = 0
+      return renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolKeysTab, { pool })
+        )
+      )
+    }
+
+    try {
+      renderKeysTab()
+      const unbindTrigger = poolsHarness.buttonClicks.find(
+        (b) => b.label === '解绑'
+      )
+      expect(unbindTrigger).toBeDefined()
+      unbindTrigger?.onClick?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      const openHtml = renderKeysTab()
+      const dialog =
+        poolsHarness.confirmDialogs[poolsHarness.confirmDialogs.length - 1]
+      expect(dialog?.open).toBe(true)
+      expect(String(dialog?.desc)).toContain('strict_pool')
+      expect(String(dialog?.desc)).toContain('403')
+      expect(openHtml).toContain('解绑密钥「Strict Client」')
+
+      dialog?.handleConfirm?.()
+      expect(apiSpy).toHaveBeenCalledWith(
+        '/api/panel/api-keys/key-strict-1',
+        expect.objectContaining({ method: 'PATCH' })
+      )
+
+      // 2nd useMutation in PoolKeysTab (bindMut=0, unbindMut=1)
+      poolsHarness.pendingMutationIndex = 1
+      apiSpy.mockClear()
+      renderKeysTab()
+      const pendingDialog =
+        poolsHarness.confirmDialogs[poolsHarness.confirmDialogs.length - 1]
+      expect(pendingDialog?.isLoading).toBe(true)
+      const confirmBtn = poolsHarness.buttonClicks.find(
+        (b) => b.label === '解绑' && b.disabled
+      )
+      expect(confirmBtn?.disabled).toBe(true)
+      pendingDialog?.handleConfirm?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+    } finally {
+      poolsHarness.hooks = null
+      poolsHarness.pendingMutationIndex = null
+      apiSpy.mockRestore()
+      qc.clear()
+    }
+  })
+
+  it('requires ConfirmDialog before unbinding pool sticky records and disables confirm while isLoading', () => {
+    const deleteStickySpy = vi
+      .spyOn(poolsApiModule, 'deleteSchedulerSticky')
+      .mockResolvedValue({ ok: true } as never)
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const pool = makePool()
+    qc.setQueryData(
+      ['panel', 'scheduler-sticky', { pool_id: pool.id }],
+      [
+        {
+          scope_kind: 'session',
+          model_family: 'claude',
+          identity_id: 'sess-xyz',
+          node_type: 'vm',
+          node_id: 'vm-01',
+          node_key: 'vm:vm-01',
+          hits: 3,
+          expires_at_ms: Date.now() + 60_000,
+        },
+      ]
+    )
+    poolsHarness.hooks = { values: [], cursor: 0 }
+
+    const renderStickyTab = () => {
+      poolsHarness.hooks!.cursor = 0
+      poolsHarness.confirmDialogs.length = 0
+      poolsHarness.buttonClicks.length = 0
+      poolsHarness.mutationCount = 0
+      return renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolStickyTab, { pool, allPools: [pool] })
+        )
+      )
+    }
+
+    try {
+      renderStickyTab()
+      const unbindTrigger = poolsHarness.buttonClicks.find(
+        (b) => b.label === '解绑'
+      )
+      expect(unbindTrigger).toBeDefined()
+      unbindTrigger?.onClick?.()
+      expect(deleteStickySpy).not.toHaveBeenCalled()
+
+      renderStickyTab()
+      const dialog = poolsHarness.confirmDialogs.find(
+        (d) => d.title === '解绑会话粘性'
+      )
+      expect(dialog?.open).toBe(true)
+      expect(String(dialog?.desc)).toContain('sess-xyz')
+
+      dialog?.handleConfirm?.()
+      expect(deleteStickySpy).toHaveBeenCalledWith({
+        pool_id: pool.id,
+        scope_kind: 'session',
+        model_family: 'claude',
+        identity_id: 'sess-xyz',
+      })
+
+      // 3rd useMutation in PoolStickyTab (saveMut=0, resetMachineMut=1, unbindMut=2)
+      poolsHarness.pendingMutationIndex = 2
+      deleteStickySpy.mockClear()
+      renderStickyTab()
+      const pendingDialog = poolsHarness.confirmDialogs.find(
+        (d) => d.title === '解绑会话粘性'
+      )
+      expect(pendingDialog?.isLoading).toBe(true)
+      const confirmBtn = poolsHarness.buttonClicks.find(
+        (b) => b.label === '解绑' && b.disabled
+      )
+      expect(confirmBtn?.disabled).toBe(true)
+      pendingDialog?.handleConfirm?.()
+      expect(deleteStickySpy).not.toHaveBeenCalled()
+    } finally {
+      poolsHarness.hooks = null
+      poolsHarness.pendingMutationIndex = null
+      deleteStickySpy.mockRestore()
+      qc.clear()
+    }
   })
 })

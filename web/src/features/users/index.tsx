@@ -130,6 +130,29 @@ export function UsersPage({
   const refresh = () =>
     qc.invalidateQueries({ queryKey: usersQueryOptions().queryKey })
 
+  const resetTwoFa = useMutation({
+    mutationFn: (id: string) => resetUserTwoFactorRequest(id),
+    onSuccess: async () => {
+      toast.success('两步验证已重置')
+      setTwoFaReset(null)
+      await refresh()
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+
+  const deleteUser = useMutation({
+    mutationFn: (id: string) =>
+      api(`/api/panel/users/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+    onSuccess: async () => {
+      toast.success('已删除')
+      setDel(null)
+      await refresh()
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+
   return (
     <PageHeader
       title={VIEW_TITLES.users}
@@ -305,42 +328,36 @@ export function UsersPage({
       />
       <ConfirmDialog
         open={!!twoFaReset}
-        onOpenChange={() => setTwoFaReset(null)}
+        onOpenChange={(open) => {
+          if (!open && !resetTwoFa.isPending) setTwoFaReset(null)
+        }}
         title={`重置 ${twoFaReset?.username} 的两步验证`}
         desc='清掉该账号的验证器密钥和全部恢复码，下次登录只要密码；该账号的现有会话会被登出。用于用户同时丢失手机和恢复码的情况。'
         confirmText='重置'
         cancelBtnText='取消'
         destructive
+        isLoading={resetTwoFa.isPending}
         handleConfirm={() => {
-          if (!twoFaReset) return
-          resetUserTwoFactorRequest(twoFaReset.id)
-            .then(() => {
-              toast.success('两步验证已重置')
-              setTwoFaReset(null)
-              return refresh()
-            })
-            .catch((e: Error) => toast.error(e.message))
+          if (twoFaReset && !resetTwoFa.isPending) {
+            resetTwoFa.mutate(twoFaReset.id)
+          }
         }}
       />
       <ConfirmDialog
         open={!!del}
-        onOpenChange={() => setDel(null)}
+        onOpenChange={(open) => {
+          if (!open && !deleteUser.isPending) setDel(null)
+        }}
         title={`删除 ${del?.username}`}
         desc='删除后该用户所有会话立即失效。不能删除最后一个管理员，也不能删除自己。'
         confirmText='删除'
         cancelBtnText='取消'
         destructive
+        isLoading={deleteUser.isPending}
         handleConfirm={() => {
-          if (!del) return
-          api(`/api/panel/users/${encodeURIComponent(del.id)}`, {
-            method: 'DELETE',
-          })
-            .then(() => {
-              toast.success('已删除')
-              setDel(null)
-              return refresh()
-            })
-            .catch((e: Error) => toast.error(e.message))
+          if (del && !deleteUser.isPending) {
+            deleteUser.mutate(del.id)
+          }
         }}
       />
     </PageHeader>

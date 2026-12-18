@@ -1,12 +1,187 @@
+import type { ReactNode } from 'react'
+import {
+  QueryClient,
+  QueryClientProvider,
+  type UseMutationOptions,
+  type useMutation as UseMutationFn,
+} from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { GoogleThirdPartyToggleCard } from './index'
+import * as apiModule from '@/lib/api'
+import { GoogleThirdPartyToggleCard, ModelsPage } from './index'
 import { ModelRow } from './model-row'
 import {
   geminiDefaultEffort,
   hydratePolicy,
   preferredGeminiDefaultEffort,
 } from './policy'
+
+const modelsHarness = vi.hoisted(() => ({
+  hooks: null as null | { values: unknown[]; cursor: number },
+  confirmDialogs: [] as Array<{
+    open: boolean
+    title: ReactNode
+    desc: ReactNode
+    isLoading?: boolean
+    disabled?: boolean
+    onOpenChange: (open: boolean) => void
+    handleConfirm?: () => void
+  }>,
+  buttonClicks: [] as Array<{
+    label: string
+    onClick?: () => void
+    disabled?: boolean
+  }>,
+  mutations: [] as Array<{
+    options: UseMutationOptions<unknown, Error, unknown, unknown>
+    mutateSpy: ReturnType<typeof vi.fn>
+  }>,
+  pendingMutationIndex: null as number | null,
+  blockerStatus: 'idle' as 'idle' | 'blocked',
+  proceedSpy: vi.fn(),
+  resetSpy: vi.fn(),
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      if (!modelsHarness.hooks) return actual.useState(initial as never)
+      const idx = modelsHarness.hooks.cursor++
+      if (idx >= modelsHarness.hooks.values.length) {
+        modelsHarness.hooks.values[idx] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        modelsHarness.hooks.values[idx],
+        (next: unknown) => {
+          modelsHarness.hooks!.values[idx] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(
+                  modelsHarness.hooks!.values[idx]
+                )
+              : next
+        },
+      ]
+    },
+    useEffect: (
+      effect: () => void | (() => void),
+      deps?: readonly unknown[]
+    ) => {
+      if (modelsHarness.hooks) return
+      return actual.useEffect(effect, deps)
+    },
+  }
+})
+
+vi.mock('@tanstack/react-router', () => ({
+  useBlocker: () =>
+    modelsHarness.blockerStatus === 'blocked'
+      ? {
+          status: 'blocked',
+          proceed: modelsHarness.proceedSpy,
+          reset: modelsHarness.resetSpy,
+        }
+      : { status: 'idle' },
+}))
+
+vi.mock('@tanstack/react-query', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tanstack/react-query')>()
+  return {
+    ...actual,
+    useMutation: ((
+      options: UseMutationOptions<unknown, Error, unknown, unknown>,
+      qc?: QueryClient
+    ) => {
+      const idx = modelsHarness.mutations.length
+      const result = (actual.useMutation as typeof UseMutationFn)(options, qc)
+      const mutateSpy = vi.fn((vars: unknown) =>
+        options.mutationFn ? options.mutationFn(vars, {} as never) : undefined
+      )
+      modelsHarness.mutations.push({ options, mutateSpy })
+      if (!modelsHarness.hooks) return result
+      return {
+        ...result,
+        isPending: modelsHarness.pendingMutationIndex === idx,
+        mutate: mutateSpy,
+      }
+    }) as typeof UseMutationFn,
+  }
+})
+
+vi.mock('@/components/confirm-dialog', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/confirm-dialog')>()
+  return {
+    ConfirmDialog: (props: (typeof modelsHarness.confirmDialogs)[number]) => {
+      modelsHarness.confirmDialogs.push(props)
+      return actual.ConfirmDialog(props as never)
+    },
+  }
+})
+
+vi.mock('@/components/ui/alert-dialog', () => ({
+  AlertDialog: ({
+    open,
+    children,
+  }: {
+    open?: boolean
+    children?: ReactNode
+  }) => (open ? <div data-slot='alert-dialog'>{children}</div> : null),
+  AlertDialogContent: ({ children }: { children?: ReactNode }) => (
+    <div data-slot='alert-dialog-content'>{children}</div>
+  ),
+  AlertDialogHeader: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogFooter: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogTitle: ({ children }: { children?: ReactNode }) => (
+    <h2>{children}</h2>
+  ),
+  AlertDialogDescription: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogCancel: ({
+    children,
+    disabled,
+  }: {
+    children?: ReactNode
+    disabled?: boolean
+  }) => (
+    <button type='button' disabled={disabled}>
+      {children}
+    </button>
+  ),
+}))
+
+vi.mock('@/components/ui/button', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/button')>()
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number')
+      return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && 'props' in node) {
+      return textOf(
+        (node as { props?: { children?: unknown } }).props?.children
+      )
+    }
+    return ''
+  }
+  return {
+    ...actual,
+    Button: (props: React.ComponentProps<typeof actual.Button>) => {
+      modelsHarness.buttonClicks.push({
+        label: textOf(props.children).trim(),
+        onClick: props.onClick as (() => void) | undefined,
+        disabled: props.disabled,
+      })
+      return actual.Button(props)
+    },
+  }
+})
 
 vi.mock('@/components/ui/dialog', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/ui/dialog')>()
@@ -264,5 +439,94 @@ describe('Google Gemini model row', () => {
       hydratePolicy({ allow_third_party_models: true, models: {} })
         .allow_third_party_models
     ).toBe(true)
+  })
+
+  it('replaces window.confirm on ModelsPage with ConfirmDialog and locks confirm while isLoading', () => {
+    vi.stubGlobal('location', { origin: 'http://localhost' })
+    const apiSpy = vi
+      .spyOn(apiModule, 'api')
+      .mockResolvedValue({ ok: true } as never)
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'model-policy', 'anthropic'], {
+      policy: { models: {} },
+      effective: [],
+      image_tools: [],
+    })
+    client.setQueryData(['panel', 'pricing'], { policy: {} })
+    modelsHarness.hooks = { values: [], cursor: 0 }
+    modelsHarness.blockerStatus = 'idle'
+    modelsHarness.proceedSpy.mockReset()
+    modelsHarness.resetSpy.mockReset()
+
+    const renderPage = () => {
+      modelsHarness.hooks!.cursor = 0
+      modelsHarness.confirmDialogs.length = 0
+      modelsHarness.buttonClicks.length = 0
+      modelsHarness.mutations.length = 0
+      return renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ModelsPage />
+        </QueryClientProvider>
+      )
+    }
+
+    try {
+      renderPage()
+      const resetTrigger = modelsHarness.buttonClicks.find(
+        (b) => b.label === '恢复默认'
+      )
+      expect(resetTrigger).toBeDefined()
+      resetTrigger?.onClick?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      renderPage()
+      const resetDialog = modelsHarness.confirmDialogs.find(
+        (d) => d.title === '恢复官方默认模型矩阵？'
+      )
+      expect(resetDialog?.open).toBe(true)
+      resetDialog?.handleConfirm?.()
+      expect(apiSpy).toHaveBeenCalledWith('/api/panel/model-policy/reset', {
+        method: 'POST',
+        body: JSON.stringify({ platform: 'anthropic' }),
+      })
+
+      // ModelsPage mutations: save=0, reset=1
+      modelsHarness.pendingMutationIndex = 1
+      apiSpy.mockClear()
+      renderPage()
+      const pendingReset = modelsHarness.confirmDialogs.find(
+        (d) => d.title === '恢复官方默认模型矩阵？'
+      )
+      expect(pendingReset?.isLoading).toBe(true)
+      expect(
+        modelsHarness.buttonClicks.find(
+          (b) => b.label === '恢复默认' && b.disabled
+        )?.disabled
+      ).toBe(true)
+      pendingReset?.handleConfirm?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      // Route leave blocker opens ConfirmDialog and invokes proceed / reset
+      modelsHarness.pendingMutationIndex = null
+      modelsHarness.blockerStatus = 'blocked'
+      renderPage()
+      const leaveDialog = modelsHarness.confirmDialogs.find(
+        (d) => d.title === '放弃未保存更改？'
+      )
+      expect(leaveDialog?.open).toBe(true)
+      leaveDialog?.onOpenChange(false)
+      expect(modelsHarness.resetSpy).toHaveBeenCalledTimes(1)
+      leaveDialog?.handleConfirm?.()
+      expect(modelsHarness.proceedSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      modelsHarness.hooks = null
+      modelsHarness.pendingMutationIndex = null
+      modelsHarness.blockerStatus = 'idle'
+      apiSpy.mockRestore()
+      vi.unstubAllGlobals()
+      client.clear()
+    }
   })
 })

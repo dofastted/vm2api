@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { StatusMark } from '@/components/status-mark'
 import {
@@ -82,9 +83,10 @@ export function RiskAuditPage() {
     setDetail({ row, tab: row.logMode === 'debug' ? 'raw' : 'summary' })
   }, [])
 
-  useBlocker({
+  const leaveBlocker = useBlocker({
     enableBeforeUnload:
       scopeDirty || ruleDirty || modelDirty || routingDirty || copyDirty,
+    withResolver: true,
     shouldBlockFn: ({ next }) => {
       const target =
         next.routeId === '/_authenticated/risk' ? riskSearch(next.search) : null
@@ -94,11 +96,7 @@ export function RiskAuditPage() {
         (leavesPage &&
           (scopeDirty || modelDirty || routingDirty || copyDirty)) ||
         (leavesRule && ruleDirty)
-      if (
-        discardsDraft &&
-        !window.confirm('有未保存的修改。离开会丢弃这些修改，确认离开？')
-      )
-        return true
+      if (discardsDraft) return true
       if (leavesPage) {
         setScopeDirty(false)
         setModelDirty(false)
@@ -180,6 +178,36 @@ export function RiskAuditPage() {
         </TabsContent>
       </Tabs>
       <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
+      <ConfirmDialog
+        open={leaveBlocker.status === 'blocked'}
+        onOpenChange={(open) => {
+          if (!open && leaveBlocker.status === 'blocked') {
+            leaveBlocker.reset()
+          }
+        }}
+        title='放弃未保存的修改？'
+        desc='有未保存的修改。离开会丢弃这些修改，确认离开？'
+        confirmText='确认离开'
+        cancelBtnText='继续编辑'
+        destructive
+        handleConfirm={() => {
+          if (leaveBlocker.status !== 'blocked') return
+          const target =
+            leaveBlocker.next.routeId === '/_authenticated/risk'
+              ? riskSearch(leaveBlocker.next.search)
+              : null
+          const leavesPage = !target || target.view !== view
+          const leavesRule = leavesPage || (target?.rule ?? 'distill') !== rule
+          if (leavesPage) {
+            setScopeDirty(false)
+            setModelDirty(false)
+            setRoutingDirty(false)
+            setCopyDirty(false)
+          }
+          if (leavesRule) setRuleDirty(false)
+          leaveBlocker.proceed()
+        }}
+      />
     </PageHeader>
   )
 }

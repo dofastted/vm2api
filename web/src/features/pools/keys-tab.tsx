@@ -33,6 +33,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
 import { keyStatusTone, maskApiKeyItem } from '@/features/keys/key-format'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
@@ -54,6 +55,9 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
   const [selectedKeyId, setSelectedKeyId] = useState('')
   const [asDefault, setAsDefault] = useState(true)
   const [bindingMode, setBindingMode] = useState<PoolBindingMode>('strict_pool')
+  const [unbindTarget, setUnbindTarget] = useState<
+    (typeof boundKeys)[number] | null
+  >(null)
 
   const boundKeys = useMemo(() => {
     const byId = new Map<
@@ -169,6 +173,7 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
     },
     onSuccess: async () => {
       toast.success('已解绑密钥')
+      setUnbindTarget(null)
       await invalidateAll()
     },
     onError: (err: Error) => toast.error(err.message),
@@ -268,7 +273,7 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
                       variant='ghost'
                       className='h-7 gap-1 px-2 text-xs text-destructive hover:text-destructive'
                       disabled={unbindMut.isPending}
-                      onClick={() => unbindMut.mutate(row.id)}
+                      onClick={() => setUnbindTarget(row)}
                     >
                       <Unlink className='size-3.5' />
                       解绑
@@ -352,6 +357,28 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        open={!!unbindTarget}
+        onOpenChange={(open) => {
+          if (!open && !unbindMut.isPending) setUnbindTarget(null)
+        }}
+        title={`解绑密钥「${unbindTarget?.name || unbindTarget?.id || ''}」`}
+        desc={`解绑后密钥「${unbindTarget?.name || unbindTarget?.id || ''}」将不再允许访问分组池「${pool.name}」。${
+          unbindTarget?.bindingMode === 'strict_pool'
+            ? '该密钥当前为 strict_pool 严格绑定模式，解绑后若无其他可用绑定池（或请求仍指定本池），后续请求将被拒绝并返回 403。'
+            : '若该密钥启用 strict_pool 模式，解绑后无可用绑定池时后续请求将被拒绝并返回 403。'
+        }`}
+        confirmText='解绑'
+        cancelBtnText='取消'
+        destructive
+        isLoading={unbindMut.isPending}
+        handleConfirm={() => {
+          if (unbindTarget && !unbindMut.isPending) {
+            unbindMut.mutate(unbindTarget.id)
+          }
+        }}
+      />
     </div>
   )
 }

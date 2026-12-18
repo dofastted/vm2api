@@ -24,6 +24,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { SettingRow } from '@/components/setting-row'
 import { ChipGroup, PaneSection } from './scheduler-controls'
 
@@ -931,6 +932,7 @@ function GoogleAiPlanConfigSectionBody() {
   const [newEnvName, setNewEnvName] = useState('')
   const [newEnvProxyUrl, setNewEnvProxyUrl] = useState('')
   const [creatingEnv, setCreatingEnv] = useState(false)
+  const [deleteTargetId, setDeleteTargetId] = useState('')
 
   useEffect(() => {
     const nextStatus = normalizeGoogleAiPlanStatus(statusQuery.data)
@@ -1026,20 +1028,23 @@ function GoogleAiPlanConfigSectionBody() {
     }
   }
 
-  const handleDeleteStandalone = async (id: string) => {
-    try {
-      await api(
+  const deleteStandaloneMutation = useMutation({
+    mutationFn: (id: string) =>
+      api(
         `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(id)}`,
         { method: 'DELETE' }
-      )
+      ),
+    onSuccess: (_data, id) => {
       toast.success(`已删除独立账号 ${id}`)
+      setDeleteTargetId('')
       void queryClient.invalidateQueries({
         queryKey: GOOGLE_AI_PLAN_STATUS_KEY,
       })
-    } catch (err) {
+    },
+    onError: (err) => {
       toast.error(errorMessage(err, '删除独立账号失败'))
-    }
-  }
+    },
+  })
 
   const endpoints = status?.endpoints ?? {
     base: '/v1/google-ai-plan',
@@ -1054,6 +1059,9 @@ function GoogleAiPlanConfigSectionBody() {
   }
 
   const standaloneEnvs = status?.standalone_environments ?? []
+  const deleteTargetEnv = standaloneEnvs.find(
+    (env) => env.id === deleteTargetId
+  )
 
   return (
     <div id='gemini-google-ai-plan'>
@@ -1374,7 +1382,7 @@ function GoogleAiPlanConfigSectionBody() {
                     envId={env.id}
                     standalone
                     title={`${env.name} (${env.id})`}
-                    onDeleteStandalone={handleDeleteStandalone}
+                    onDeleteStandalone={setDeleteTargetId}
                   />
                 ))}
               </div>
@@ -1382,6 +1390,29 @@ function GoogleAiPlanConfigSectionBody() {
           </div>
         </div>
       </PaneSection>
+      <ConfirmDialog
+        open={!!deleteTargetId}
+        onOpenChange={(open) => {
+          if (!open && !deleteStandaloneMutation.isPending) {
+            setDeleteTargetId('')
+          }
+        }}
+        title={`删除独立账号 ${deleteTargetId}`}
+        desc={
+          deleteTargetEnv
+            ? `删除独立账号「${deleteTargetEnv.name}」(${deleteTargetId}) 后，其本地 OAuth 凭证、DPoP 密钥与转发绑定将被永久移除且无法恢复，进行中的 /v1/google-ai-plan 请求将失效。`
+            : `删除独立账号 ${deleteTargetId} 后，其本地 OAuth 凭证、DPoP 密钥与转发绑定将被永久移除且无法恢复，进行中的 /v1/google-ai-plan 请求将失效。`
+        }
+        confirmText='删除账号'
+        cancelBtnText='取消'
+        destructive
+        isLoading={deleteStandaloneMutation.isPending}
+        handleConfirm={() => {
+          if (deleteTargetId && !deleteStandaloneMutation.isPending) {
+            deleteStandaloneMutation.mutate(deleteTargetId)
+          }
+        }}
+      />
     </div>
   )
 }
