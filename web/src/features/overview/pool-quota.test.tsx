@@ -21,4 +21,10 @@ describe('overview pool quota', () => {
     expect(html).toContain('title="paid · 未探测 · 全周期总消耗 $33.50"')
     expect(html).toContain('title="zero · 已用 0%"')
   })
+
+  it('uses Fable empty wording only for Fable and credential wording for 5h/7d', () => {
+    const html = renderToStaticMarkup(<PoolQuota vms={[]} />)
+    expect(html.match(/无 Fable 窗口数据/g)).toHaveLength(1)
+    expect(html.match(/暂无有效凭证/g)).toHaveLength(2)
+  })
 })

@@ -140,7 +140,7 @@ function WindowCell({
         </>
       ) : (
         <div className='mt-0.5 text-[11px] text-muted-foreground'>
-          无 Fable 窗口数据
+          {win.key === 'fable' ? '无 Fable 窗口数据' : '暂无有效凭证'}
         </div>
       )}
     </div>
