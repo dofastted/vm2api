@@ -10,6 +10,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LS_TOKEN } from '@/lib/session'
 import { OverviewPage } from './index'
+import { OverviewSkeleton } from './overview-skeleton'
 
 const overviewState = vi.hoisted(() => ({
   current: null as null | Record<string, unknown>,
@@ -73,6 +74,14 @@ describe('overview cache wording', () => {
   it('keeps a dash when no cache rate can be calculated', () => {
     const html = renderOverview({ tokens_in: 0, tokens_out: 0 })
     expect(html).toContain('请求 · 缓存命中率 —')
+  })
+
+  it('renders static overview skeleton without pulse animation and matches responsive grids', () => {
+    const html = renderToStaticMarkup(<OverviewSkeleton />)
+    expect(html).not.toContain('animate-pulse')
+    expect(html).toContain('sm:grid-cols-3')
+    expect(html).toContain('grid-cols-2 gap-3 lg:grid-cols-4')
+    expect(html).toContain('grid-cols-2 gap-px bg-border/60 xl:grid-cols-5')
   })
 })
 
