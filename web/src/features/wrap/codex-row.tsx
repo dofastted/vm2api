@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
+import { RefreshCw, RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
@@ -85,15 +86,18 @@ export function CodexKernelRow({ parentBusy }: { parentBusy: boolean }) {
           <Button
             size='sm'
             variant='outline'
+            loading={versions.isFetching}
             disabled={disabled}
             onClick={() => void versions.refetch()}
           >
-            {versions.isFetching ? '检查中…' : '检查更新'}
+            <RefreshCw aria-hidden='true' />
+            检查更新
           </Button>
-          {versions.data?.releases.map((release) => (
+          {versions.data?.releases.map((release, idx) => (
             <Button
               key={release.sha256}
               size='sm'
+              variant={idx === 0 ? 'default' : 'outline'}
               disabled={disabled}
               onClick={() => setChoice({ expected: active, release })}
             >
@@ -107,6 +111,7 @@ export function CodexKernelRow({ parentBusy }: { parentBusy: boolean }) {
               disabled={disabled}
               onClick={() => setChoice({ expected: active })}
             >
+              <RotateCcw aria-hidden='true' />
               回退到 {label(data.previous ?? data.bundle!)}
             </Button>
           )}

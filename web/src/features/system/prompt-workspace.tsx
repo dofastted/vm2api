@@ -153,6 +153,7 @@ export function SystemPromptWorkspace({
     <div className='space-y-5'>
       <SlidingTabs
         variant='cards'
+        idPrefix='system-mode'
         ariaLabel='Anthropic 提示词模式'
         items={modeTabs}
         value={viewing}
@@ -160,7 +161,12 @@ export function SystemPromptWorkspace({
         className='grid-cols-2 xl:grid-cols-4'
       />
 
-      <div className='grid items-start gap-5 xl:grid-cols-[minmax(0,25.5rem)_minmax(0,1fr)]'>
+      <div
+        role='tabpanel'
+        id={`system-mode-panel-${viewing}`}
+        aria-labelledby={`system-mode-tab-${viewing}`}
+        className='grid items-start gap-5 xl:grid-cols-[minmax(0,25.5rem)_minmax(0,1fr)]'
+      >
         <aside aria-label='注入控制' className='min-w-0 space-y-4'>
           <div className='overflow-hidden rounded-2xl border border-border/75 bg-card'>
             <div className='flex flex-wrap items-center gap-2 border-b border-border/60 px-5 py-4'>

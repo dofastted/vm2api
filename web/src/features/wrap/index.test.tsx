@@ -1021,4 +1021,15 @@ describe('one-click kernel update to latest release', () => {
       '1 个 cli-node 槽位已一键更新到最新版本并重启'
     )
   })
+
+  it('uses destructive-outline for dangerous entry actions and wraps header row in rowgroup', () => {
+    const html = render({}, [cragVm])
+    const bulkBtn = state.buttons.find((entry) =>
+      Array.isArray(entry.children)
+        ? entry.children.join('').includes('全部重装并重启')
+        : String(entry.children || '').includes('全部重装并重启')
+    )
+    expect(bulkBtn?.variant).toBe('destructive-outline')
+    expect(html).toContain('role="rowgroup"')
+  })
 })

@@ -1853,4 +1853,49 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it('wires roving keyboard navigation on CragGeminiPanel radiogroups and destructive-outline rule delete', () => {
+    const onChange = vi.fn()
+    const tree = CragGeminiPanel({
+      compat: {
+        craggemini_persona_preset: 'official_full',
+        craggemini_inbound_system_mode: 'keyword_replace',
+        craggemini_system_placement: 'system_prompt_append',
+        craggemini_system_prompt_rules: [
+          {
+            id: 'r1',
+            enabled: true,
+            pattern: 'foo',
+            match_type: 'literal',
+            action: 'remove',
+            replacement: '',
+            case_sensitive: false,
+          },
+        ],
+      },
+      onChange,
+    })
+    const els = elements(tree)
+    const appendRadio = els.find(
+      (el) =>
+        el.props['data-testid'] ===
+        'google-system-placement-system_prompt_append'
+    )
+    expect(appendRadio?.props.tabIndex).toBe(0)
+    const preventDefault = vi.fn()
+    ;(appendRadio!.props.onKeyDown as (e: unknown) => void)({
+      key: 'ArrowRight',
+      preventDefault,
+      currentTarget: { parentElement: null },
+    })
+    expect(preventDefault).toHaveBeenCalled()
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({ craggemini_system_placement: 'contents' })
+    )
+
+    const delBtn = els.find(
+      (el) => el.props['aria-label'] === '删除第 1 条规则'
+    )
+    expect(delBtn?.props.variant).toBe('destructive-outline')
+  })
 })

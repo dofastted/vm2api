@@ -522,4 +522,23 @@ describe('AutoStopBadge countdown, completed marker, and API endpoints', () => {
     )
     expect(panelHtml).not.toContain('当前状态：')
   })
+
+  it('exposes semantic Tabs, accessible table caption/headers, search landmark, and native row detail buttons', () => {
+    queryState.summary = SAMPLE_SUMMARY
+    queryState.lifecycles = [SAMPLE_BANNED_RECORD]
+
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <LifecyclesPage />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('role="tabpanel"')
+    expect(html).toContain(
+      '<caption class="sr-only">账号生命周期台账列表</caption>'
+    )
+    expect(html).toContain('<th scope="col"')
+    expect(html).toContain('<search')
+    expect(html).toContain('aria-label="查看 banned@example.com 生命周期详情"')
+    expect(html).not.toContain('<tr class="cursor-pointer')
+  })
 })

@@ -14,7 +14,7 @@ import {
 } from '@/components/ui/collapsible'
 import { Textarea } from '@/components/ui/textarea'
 import { SaveBar } from '@/features/settings/save-bar'
-import { Group } from './blocks'
+import { COARSE_TARGET_CLASS, Group } from './blocks'
 import { type AccountScope, scopeConfigured, scopeMatches } from './model'
 import { jevInterceptQueryOptions } from './queries'
 
@@ -72,7 +72,8 @@ function Chip({
       aria-pressed={active}
       onClick={onToggle}
       className={cn(
-        'flex cursor-pointer items-baseline gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition-colors duration-150',
+        'flex min-h-6 cursor-pointer items-baseline gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+        COARSE_TARGET_CLASS,
         active
           ? 'border-select-border bg-select-surface text-foreground'
           : 'border-border bg-card text-muted-foreground hover:border-select-border/60 hover:text-foreground'
@@ -135,7 +136,9 @@ export function AccountScopeSettings({
     )
   }
   if (!draft || !current) {
-    return <div className='h-12 animate-pulse rounded-xl bg-muted/40' />
+    return (
+      <div className='h-12 animate-pulse rounded-xl bg-muted/40 motion-reduce:animate-none' />
+    )
   }
 
   const inventory = q.data?.account_scope

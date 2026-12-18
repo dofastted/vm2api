@@ -1,3 +1,4 @@
+import { Children, Fragment, cloneElement, isValidElement, useId } from 'react'
 import { ChevronDown } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import {
@@ -6,6 +7,31 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
 import { Label } from '@/components/ui/label'
+
+export const COARSE_TARGET_CLASS =
+  'relative pointer-coarse:after:content-[""] pointer-coarse:after:absolute pointer-coarse:after:left-1/2 pointer-coarse:after:top-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+
+export function nextRadioIndex(
+  count: number,
+  current: number,
+  key: string
+): number | null {
+  if (count <= 0) return null
+  switch (key) {
+    case 'ArrowRight':
+    case 'ArrowDown':
+      return (current + 1) % count
+    case 'ArrowLeft':
+    case 'ArrowUp':
+      return (current - 1 + count) % count
+    case 'Home':
+      return 0
+    case 'End':
+      return count - 1
+    default:
+      return null
+  }
+}
 
 export function Group({
   title,
@@ -121,24 +147,65 @@ export function ToggleList({ children }: { children: React.ReactNode }) {
   )
 }
 
+const LABELABLE_TAGS = new Set(['input', 'select', 'textarea', 'button'])
+
 export function ToggleItem({
   label,
   desc,
+  htmlFor,
   children,
 }: {
   label: string
   desc?: string
+  htmlFor?: string
   children: React.ReactNode
 }) {
+  const autoId = useId()
+  const descId = desc ? `${autoId}-desc` : undefined
+  const onlyChild =
+    Children.count(children) === 1 &&
+    isValidElement<{
+      id?: string
+      role?: string
+      'aria-describedby'?: string
+    }>(children)
+      ? children
+      : null
+  const canLabel =
+    onlyChild !== null &&
+    onlyChild.type !== Fragment &&
+    (typeof onlyChild.type !== 'string' ||
+      LABELABLE_TAGS.has(onlyChild.type) ||
+      Boolean(onlyChild.props.role))
+  const resolvedId =
+    htmlFor ?? onlyChild?.props.id ?? (canLabel ? autoId : undefined)
+  const control =
+    canLabel && onlyChild
+      ? cloneElement(onlyChild, {
+          id: resolvedId,
+          ...(descId && !onlyChild.props['aria-describedby']
+            ? { 'aria-describedby': descId }
+            : {}),
+        })
+      : children
+
   return (
-    <div className='flex items-center justify-between gap-4 px-4 py-3'>
-      <div className='min-w-0'>
-        <p className='text-sm'>{label}</p>
+    <div className='flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3'>
+      <div className='min-w-32 flex-1'>
+        {resolvedId ? (
+          <Label htmlFor={resolvedId} className='font-normal'>
+            {label}
+          </Label>
+        ) : (
+          <p className='text-sm'>{label}</p>
+        )}
         {desc ? (
-          <p className='text-xs leading-5 text-muted-foreground'>{desc}</p>
+          <p id={descId} className='text-xs leading-5 text-muted-foreground'>
+            {desc}
+          </p>
         ) : null}
       </div>
-      {children}
+      {control}
     </div>
   )
 }

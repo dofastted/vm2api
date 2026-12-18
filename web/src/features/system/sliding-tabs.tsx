@@ -22,6 +22,7 @@ export function SlidingTabs<T extends string>({
   value,
   onChange,
   ariaLabel,
+  idPrefix,
   variant = 'segmented',
   className,
 }: {
@@ -29,6 +30,7 @@ export function SlidingTabs<T extends string>({
   value: T
   onChange: (value: T) => void
   ariaLabel: string
+  idPrefix?: string
   variant?: 'segmented' | 'cards'
   className?: string
 }) {
@@ -132,9 +134,13 @@ export function SlidingTabs<T extends string>({
               ref={(el) => {
                 itemRefs.current[item.value] = el
               }}
+              id={idPrefix ? `${idPrefix}-tab-${item.value}` : undefined}
               type='button'
               role='tab'
               aria-selected={selected}
+              aria-controls={
+                idPrefix ? `${idPrefix}-panel-${item.value}` : undefined
+              }
               tabIndex={selected ? 0 : -1}
               onClick={() => onChange(item.value)}
               onKeyDown={(e) => handleKeyDown(e, index)}
@@ -189,9 +195,13 @@ export function SlidingTabs<T extends string>({
             ref={(el) => {
               itemRefs.current[item.value] = el
             }}
+            id={idPrefix ? `${idPrefix}-tab-${item.value}` : undefined}
             type='button'
             role='tab'
             aria-selected={selected}
+            aria-controls={
+              idPrefix ? `${idPrefix}-panel-${item.value}` : undefined
+            }
             tabIndex={selected ? 0 : -1}
             onClick={() => onChange(item.value)}
             onKeyDown={(e) => handleKeyDown(e, index)}

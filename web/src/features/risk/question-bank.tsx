@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { PolicyQuestion } from '@/types/panel-routing'
-import { Plus, X } from 'lucide-react'
+import { Pencil, Plus, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
@@ -134,23 +134,28 @@ export function QuestionBank({
                     onCheckedChange={(on) => patch(row.id, { enabled: on })}
                   />
                   <Button
+                    type='button'
                     size='sm'
                     variant='ghost'
                     className='cursor-pointer'
                     onClick={() => setEditing(isEditing ? null : row.id)}
                   >
+                    <Pencil aria-hidden='true' />
                     {isEditing ? '收起' : '编辑'}
                   </Button>
                   <Button
+                    type='button'
                     size='sm'
-                    variant='ghost'
-                    className='cursor-pointer text-destructive'
+                    variant='destructive-outline'
+                    className='cursor-pointer'
+                    aria-label={`删除题目 ${row.label}`}
                     onClick={() => {
                       onChange(rows.filter((item) => item.id !== row.id))
                       if (isEditing) setEditing(null)
                     }}
                   >
-                    删除
+                    <Trash2 aria-hidden='true' />
+                    删除题目
                   </Button>
                 </div>
               </div>

@@ -21,6 +21,11 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
+import {
   GEMINI_WAF_QUICK_PRESETS,
   createEmptyGeminiWafCustomRule,
   geminiWafConfigProblem,
@@ -39,6 +44,7 @@ import {
   type GeminiWafSanitizerConfig,
   type GeminiWafTextDataUrlMode,
 } from './google-prompt'
+import { handleRovingKeyDown } from './prompt-presentation'
 import { previewGeminiWafSanitizer } from './queries'
 
 type BooleanWafKey =
@@ -430,7 +436,7 @@ export function GoogleWafConfigControls({
               aria-label='安全测试声明清理'
               className='grid grid-cols-2 gap-1 rounded-lg border border-border/70 bg-muted/35 p-0.5 sm:grid-cols-4'
             >
-              {CTF_POLICY_OPTIONS.map((option) => {
+              {CTF_POLICY_OPTIONS.map((option, index) => {
                 const selected = config.strip_ctf_policy === option.value
                 return (
                   <button
@@ -438,10 +444,20 @@ export function GoogleWafConfigControls({
                     type='button'
                     role='radio'
                     aria-checked={selected}
+                    tabIndex={selected ? 0 : -1}
                     disabled={!config.enabled}
                     data-testid={`google-waf-ctf-${option.value}`}
                     onClick={() =>
                       onChange({ ...config, strip_ctf_policy: option.value })
+                    }
+                    onKeyDown={(e) =>
+                      handleRovingKeyDown(
+                        e,
+                        index,
+                        CTF_POLICY_OPTIONS.map((o) => o.value),
+                        (strip_ctf_policy) =>
+                          onChange({ ...config, strip_ctf_policy })
+                      )
                     }
                     className={cn(
                       'rounded-md px-2 py-1 text-[11px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed',
@@ -493,7 +509,7 @@ export function GoogleWafConfigControls({
               aria-label='超长内嵌编码文本处理'
               className='grid grid-cols-3 gap-1 rounded-lg border border-border/70 bg-muted/35 p-0.5'
             >
-              {TEXT_DATA_URL_OPTIONS.map((option) => {
+              {TEXT_DATA_URL_OPTIONS.map((option, index) => {
                 const selected = config.text_data_url_mode === option.value
                 return (
                   <button
@@ -501,10 +517,20 @@ export function GoogleWafConfigControls({
                     type='button'
                     role='radio'
                     aria-checked={selected}
+                    tabIndex={selected ? 0 : -1}
                     disabled={!config.enabled}
                     data-testid={`google-waf-data-url-${option.value}`}
                     onClick={() =>
                       onChange({ ...config, text_data_url_mode: option.value })
+                    }
+                    onKeyDown={(e) =>
+                      handleRovingKeyDown(
+                        e,
+                        index,
+                        TEXT_DATA_URL_OPTIONS.map((o) => o.value),
+                        (text_data_url_mode) =>
+                          onChange({ ...config, text_data_url_mode })
+                      )
                     }
                     className={cn(
                       'rounded-md px-2 py-1 text-[11px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed',
@@ -675,17 +701,24 @@ export function GoogleWafConfigControls({
                       })}
                     </div>
 
-                    <Button
-                      type='button'
-                      variant='outline'
-                      size='icon'
-                      data-testid={`google-waf-rule-delete-${index}`}
-                      aria-label={`删除第 ${index + 1} 条 WAF 规则`}
-                      className='size-7 text-destructive hover:text-destructive'
-                      onClick={() => removeCustomRule(index)}
-                    >
-                      <Trash2 className='size-3.5' aria-hidden />
-                    </Button>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          type='button'
+                          variant='destructive-outline'
+                          size='icon'
+                          data-testid={`google-waf-rule-delete-${index}`}
+                          aria-label={`删除第 ${index + 1} 条 WAF 规则`}
+                          className='size-7'
+                          onClick={() => removeCustomRule(index)}
+                        >
+                          <Trash2 className='size-3.5' aria-hidden />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        删除第 {index + 1} 条 WAF 规则
+                      </TooltipContent>
+                    </Tooltip>
                   </div>
 
                   <div className='grid gap-2.5 md:grid-cols-2'>
@@ -702,6 +735,9 @@ export function GoogleWafConfigControls({
                         value={rule.pattern}
                         aria-label={`第 ${index + 1} 条 WAF 规则匹配模式`}
                         aria-invalid={problem ? true : undefined}
+                        aria-describedby={
+                          problem ? `google-waf-rule-error-${index}` : undefined
+                        }
                         placeholder='例如：x-custom-billing-header: *'
                         onChange={(e) =>
                           updateCustomRule(index, { pattern: e.target.value })
@@ -735,6 +771,8 @@ export function GoogleWafConfigControls({
 
                   {problem ? (
                     <p
+                      id={`google-waf-rule-error-${index}`}
+                      role='alert'
                       data-testid={`google-waf-rule-error-${index}`}
                       className='text-[11px] text-destructive'
                     >
@@ -877,67 +915,118 @@ export function GoogleWafCatalogSection({
               </div>
 
               <div className='flex flex-wrap items-center gap-1.5'>
-                <div
-                  role='tablist'
-                  aria-label='按轨道筛选内置规则'
-                  className='inline-flex flex-wrap rounded-lg border border-border/70 bg-muted/35 p-0.5 text-[11px]'
-                >
-                  <button
-                    type='button'
-                    role='tab'
-                    aria-selected={trackFilter === 'all'}
-                    onClick={() => setTrackFilter('all')}
-                    className={cn(
-                      'rounded-md px-2.5 py-1 font-medium transition-colors',
-                      trackFilter === 'all'
-                        ? 'bg-card text-foreground shadow-xs'
-                        : 'text-muted-foreground hover:text-foreground'
-                    )}
-                  >
-                    全部（{ruleGroups.length}）
-                  </button>
-                  {tracks.map((track) => {
-                    const count = ruleGroups.filter(
-                      (group) => group.track === track.id
-                    ).length
-                    return (
+                {(() => {
+                  const tabIds = [
+                    'all',
+                    ...tracks.map((track) => track.id),
+                    ...(hasOtherGroups ? ['other'] : []),
+                  ]
+                  return (
+                    <div
+                      role='tablist'
+                      aria-label='按轨道筛选内置规则'
+                      className='inline-flex flex-wrap rounded-lg border border-border/70 bg-muted/35 p-0.5 text-[11px]'
+                    >
                       <button
-                        key={track.id}
+                        id='google-waf-tab-all'
                         type='button'
                         role='tab'
-                        aria-selected={trackFilter === track.id}
-                        onClick={() => setTrackFilter(track.id)}
+                        aria-selected={trackFilter === 'all'}
+                        aria-controls='google-waf-tabpanel'
+                        tabIndex={trackFilter === 'all' ? 0 : -1}
+                        onClick={() => setTrackFilter('all')}
+                        onKeyDown={(e) =>
+                          handleRovingKeyDown(
+                            e,
+                            0,
+                            tabIds,
+                            setTrackFilter,
+                            '[role="tab"]'
+                          )
+                        }
                         className={cn(
-                          'rounded-md px-2.5 py-1 font-medium transition-colors',
-                          trackFilter === track.id
+                          'rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                          trackFilter === 'all'
                             ? 'bg-card text-foreground shadow-xs'
                             : 'text-muted-foreground hover:text-foreground'
                         )}
                       >
-                        {sanitizeGoogleUiText(track.name)}（{count}）
+                        全部（{ruleGroups.length}）
                       </button>
-                    )
-                  })}
-                  {hasOtherGroups ? (
-                    <button
-                      type='button'
-                      role='tab'
-                      aria-selected={trackFilter === 'other'}
-                      onClick={() => setTrackFilter('other')}
-                      className={cn(
-                        'rounded-md px-2.5 py-1 font-medium transition-colors',
-                        trackFilter === 'other'
-                          ? 'bg-card text-foreground shadow-xs'
-                          : 'text-muted-foreground hover:text-foreground'
-                      )}
-                    >
-                      载荷与不变量
-                    </button>
-                  ) : null}
-                </div>
+                      {tracks.map((track, trackIdx) => {
+                        const count = ruleGroups.filter(
+                          (group) => group.track === track.id
+                        ).length
+                        const selected = trackFilter === track.id
+                        return (
+                          <button
+                            key={track.id}
+                            id={`google-waf-tab-${track.id}`}
+                            type='button'
+                            role='tab'
+                            aria-selected={selected}
+                            aria-controls='google-waf-tabpanel'
+                            tabIndex={selected ? 0 : -1}
+                            onClick={() => setTrackFilter(track.id)}
+                            onKeyDown={(e) =>
+                              handleRovingKeyDown(
+                                e,
+                                trackIdx + 1,
+                                tabIds,
+                                setTrackFilter,
+                                '[role="tab"]'
+                              )
+                            }
+                            className={cn(
+                              'rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                              selected
+                                ? 'bg-card text-foreground shadow-xs'
+                                : 'text-muted-foreground hover:text-foreground'
+                            )}
+                          >
+                            {sanitizeGoogleUiText(track.name)}（{count}）
+                          </button>
+                        )
+                      })}
+                      {hasOtherGroups ? (
+                        <button
+                          id='google-waf-tab-other'
+                          type='button'
+                          role='tab'
+                          aria-selected={trackFilter === 'other'}
+                          aria-controls='google-waf-tabpanel'
+                          tabIndex={trackFilter === 'other' ? 0 : -1}
+                          onClick={() => setTrackFilter('other')}
+                          onKeyDown={(e) =>
+                            handleRovingKeyDown(
+                              e,
+                              tabIds.length - 1,
+                              tabIds,
+                              setTrackFilter,
+                              '[role="tab"]'
+                            )
+                          }
+                          className={cn(
+                            'rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                            trackFilter === 'other'
+                              ? 'bg-card text-foreground shadow-xs'
+                              : 'text-muted-foreground hover:text-foreground'
+                          )}
+                        >
+                          载荷与不变量
+                        </button>
+                      ) : null}
+                    </div>
+                  )
+                })()}
               </div>
 
-              <div className='divide-y divide-border/60 overflow-hidden rounded-xl border border-border/70 bg-card'>
+              <div
+                role='tabpanel'
+                id='google-waf-tabpanel'
+                aria-labelledby={`google-waf-tab-${trackFilter}`}
+                className='divide-y divide-border/60 overflow-hidden rounded-xl border border-border/70 bg-card'
+              >
                 {filteredGroups.map((group) => {
                   const status = ruleGroupLiveStatus(group, config)
                   const safeGroupId = group.id
@@ -1377,7 +1466,7 @@ export function GoogleWafPreviewDrawer({
               aria-label='预览通道'
               className='inline-flex rounded-lg border border-border/70 bg-muted/35 p-0.5 text-[11px]'
             >
-              {PREVIEW_CHANNEL_OPTIONS.map((opt) => {
+              {PREVIEW_CHANNEL_OPTIONS.map((opt, index) => {
                 const selected = channel === opt.value
                 return (
                   <button
@@ -1385,10 +1474,19 @@ export function GoogleWafPreviewDrawer({
                     type='button'
                     role='radio'
                     aria-checked={selected}
+                    tabIndex={selected ? 0 : -1}
                     data-testid={`google-waf-preview-channel-${opt.testIdSuffix}`}
                     onClick={() => setChannel(opt.value)}
+                    onKeyDown={(e) =>
+                      handleRovingKeyDown(
+                        e,
+                        index,
+                        PREVIEW_CHANNEL_OPTIONS.map((o) => o.value),
+                        setChannel
+                      )
+                    }
                     className={cn(
-                      'rounded-md px-2.5 py-1 font-medium transition-colors',
+                      'rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                       selected
                         ? 'bg-card text-foreground shadow-xs'
                         : 'text-muted-foreground hover:text-foreground'
@@ -1405,7 +1503,7 @@ export function GoogleWafPreviewDrawer({
               aria-label='净化档位'
               className='inline-flex rounded-lg border border-border/70 bg-muted/35 p-0.5 text-[11px]'
             >
-              {PREVIEW_MODE_OPTIONS.map((opt) => {
+              {PREVIEW_MODE_OPTIONS.map((opt, index) => {
                 const selected = normalizationMode === opt.value
                 return (
                   <button
@@ -1413,10 +1511,19 @@ export function GoogleWafPreviewDrawer({
                     type='button'
                     role='radio'
                     aria-checked={selected}
+                    tabIndex={selected ? 0 : -1}
                     data-testid={`google-waf-preview-mode-${opt.value}`}
                     onClick={() => setNormalizationMode(opt.value)}
+                    onKeyDown={(e) =>
+                      handleRovingKeyDown(
+                        e,
+                        index,
+                        PREVIEW_MODE_OPTIONS.map((o) => o.value),
+                        setNormalizationMode
+                      )
+                    }
                     className={cn(
-                      'rounded-md px-2 py-1 font-medium transition-colors',
+                      'rounded-md px-2 py-1 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                       selected
                         ? 'bg-card text-foreground shadow-xs'
                         : 'text-muted-foreground hover:text-foreground'

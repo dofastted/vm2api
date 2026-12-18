@@ -7,11 +7,24 @@ import type {
 import { Check, Copy } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import { Switch } from '@/components/ui/switch'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { StatusMark } from '@/components/status-mark'
 import { SaveBar } from '@/features/settings/save-bar'
-import { Group, Panel, ToggleItem, ToggleList } from './blocks'
+import {
+  COARSE_TARGET_CLASS,
+  Group,
+  Panel,
+  ToggleItem,
+  ToggleList,
+  nextRadioIndex,
+} from './blocks'
 import { refusalGuardsQueryOptions } from './queries'
 import {
   formatDurationMinutes,
@@ -103,32 +116,40 @@ function formatScenarioLabel(
 function CopyTextButton({ text, label }: { text: string; label: string }) {
   const [copied, setCopied] = useState(false)
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(text)
+    if (await copyText(text)) {
       setCopied(true)
       toast.success(`已复制「${label}」文案`)
       window.setTimeout(() => setCopied(false), 1500)
-    } catch {
+    } else {
       toast.error('复制失败')
     }
   }
   return (
-    <button
-      type='button'
-      aria-label={`复制${label}文案`}
-      title={`复制${label}文案`}
-      onClick={handleCopy}
-      className='inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
-    >
-      {copied ? (
-        <Check
-          className='size-3.5 text-[var(--status-ok)]'
-          aria-hidden='true'
-        />
-      ) : (
-        <Copy className='size-3' aria-hidden='true' />
-      )}
-    </button>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type='button'
+          aria-label={`复制${label}文案`}
+          onClick={() => void handleCopy()}
+          className={cn(
+            'inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+            COARSE_TARGET_CLASS
+          )}
+        >
+          {copied ? (
+            <Check
+              className='size-3.5 text-[var(--status-ok)]'
+              aria-hidden='true'
+            />
+          ) : (
+            <Copy className='size-3' aria-hidden='true' />
+          )}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent>
+        {copied ? `已复制${label}文案` : `复制${label}文案`}
+      </TooltipContent>
+    </Tooltip>
   )
 }
 
@@ -264,7 +285,7 @@ export function SessionBlockCopySettings({
                 aria-label='商用 400 文案组选择'
                 className='grid gap-3 sm:grid-cols-2 xl:grid-cols-3'
               >
-                {presets.map((preset) => {
+                {presets.map((preset, index) => {
                   const active = preset.id === draft.preset
                   return (
                     <button
@@ -272,8 +293,24 @@ export function SessionBlockCopySettings({
                       type='button'
                       role='radio'
                       aria-checked={active}
+                      tabIndex={active ? 0 : -1}
                       disabled={save.isPending}
                       onClick={() => setDraft({ ...draft, preset: preset.id })}
+                      onKeyDown={(e) => {
+                        const next = nextRadioIndex(
+                          presets.length,
+                          index,
+                          e.key
+                        )
+                        if (next === null) return
+                        e.preventDefault()
+                        setDraft({ ...draft, preset: presets[next].id })
+                        const radios =
+                          e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(
+                            '[role="radio"]'
+                          )
+                        radios?.[next]?.focus()
+                      }}
                       className={cn(
                         'flex min-w-0 cursor-pointer flex-col gap-1.5 rounded-xl border px-3.5 py-3 text-left transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60',
                         active

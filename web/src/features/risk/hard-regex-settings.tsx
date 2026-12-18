@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { JevInterceptConfig, PolicyRule } from '@/types/panel-routing'
+import { Plus, RotateCcw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -159,7 +160,11 @@ export function HardRegexSettings({
       </p>
     )
   }
-  if (!draft) return <div className='h-40 animate-pulse bg-muted/40' />
+  if (!draft) {
+    return (
+      <div className='h-40 animate-pulse bg-muted/40 motion-reduce:animate-none' />
+    )
+  }
 
   const setRule = (index: number, next: Partial<PolicyRule>) =>
     setDraft({
@@ -301,7 +306,8 @@ export function HardRegexSettings({
                 })
               }
             >
-              加一条
+              <Plus aria-hidden='true' />
+              添加规则
             </Button>
             <Button
               type='button'
@@ -312,6 +318,7 @@ export function HardRegexSettings({
                 setDraft({ ...draft, rules: q.data?.builtin_rules || [] })
               }
             >
+              <RotateCcw aria-hidden='true' />
               恢复内置
             </Button>
           </div>
@@ -326,7 +333,7 @@ export function HardRegexSettings({
               key={index}
               data-rule={index}
               className={cn(
-                'flex items-center gap-2 px-3 py-2 transition-colors duration-500',
+                'flex flex-wrap items-center gap-2 px-3 py-2 transition-colors duration-500 sm:flex-nowrap',
                 index === focusIndex && 'bg-[var(--status-caution-bg)]',
                 rule.enabled === false && 'text-muted-foreground'
               )}
@@ -334,10 +341,10 @@ export function HardRegexSettings({
               <Switch
                 checked={rule.enabled !== false}
                 onCheckedChange={(enabled) => setRule(index, { enabled })}
-                aria-label='启用这条规则'
+                aria-label={`启用第 ${index + 1} 条规则`}
               />
               <select
-                aria-label='类别'
+                aria-label={`第 ${index + 1} 条规则类别`}
                 className='h-8 shrink-0 rounded-md border bg-background px-2 text-xs'
                 value={rule.category || 'custom'}
                 onChange={(e) => setRule(index, { category: e.target.value })}
@@ -349,16 +356,17 @@ export function HardRegexSettings({
                 ))}
               </select>
               <Input
-                aria-label='正则'
-                className='h-8 font-mono text-xs'
+                aria-label={`第 ${index + 1} 条规则正则`}
+                className='h-8 min-w-40 flex-1 font-mono text-xs'
                 value={rule.source}
                 onChange={(e) => setRule(index, { source: e.target.value })}
               />
               <Button
                 type='button'
                 size='sm'
-                variant='ghost'
+                variant='destructive-outline'
                 className='shrink-0 cursor-pointer'
+                aria-label={`删除第 ${index + 1} 条规则`}
                 onClick={() =>
                   setDraft({
                     ...draft,
@@ -366,7 +374,8 @@ export function HardRegexSettings({
                   })
                 }
               >
-                删除
+                <Trash2 aria-hidden='true' />
+                删除规则
               </Button>
             </li>
           ))}

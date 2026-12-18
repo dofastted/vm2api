@@ -37,6 +37,8 @@ export function DistillSettings({
   const [needlesText, setNeedlesText] = useState('')
   const [patternsText, setPatternsText] = useState('')
   const [fpText, setFpText] = useState('')
+  const [minTokensText, setMinTokensText] = useState<string | null>(null)
+  const [statusText, setStatusText] = useState<string | null>(null)
 
   const load = (data: DistillRules) => {
     setDraft({
@@ -52,6 +54,8 @@ export function DistillSettings({
     setNeedlesText(data.needles.join('\n'))
     setPatternsText((data.patterns || []).join('\n'))
     setFpText(data.fingerprints.join('\n---\n'))
+    setMinTokensText(null)
+    setStatusText(null)
   }
   useEffect(() => {
     if (q.data) load(q.data)
@@ -94,7 +98,11 @@ export function DistillSettings({
       </p>
     )
   }
-  if (!draft) return <div className='h-40 animate-pulse bg-muted/40' />
+  if (!draft) {
+    return (
+      <div className='h-40 animate-pulse bg-muted/40 motion-reduce:animate-none' />
+    )
+  }
 
   const patch = (next: Partial<DistillRules>) => setDraft({ ...draft, ...next })
   const patchError = (next: Partial<DistillRules['error']>) =>
@@ -149,18 +157,33 @@ export function DistillSettings({
               className='w-24 text-right tabular-nums'
               type='number'
               min={1}
-              value={draft.structure.min_max_tokens}
+              value={minTokensText ?? String(draft.structure.min_max_tokens)}
               onChange={(e) => {
-                const value = Number(e.target.value)
-                if (!Number.isFinite(value) || value <= 0) return
-                patchStructure({ min_max_tokens: Math.floor(value) })
+                const raw = e.target.value
+                setMinTokensText(raw)
+                if (!raw.trim()) return
+                const value = Number(raw)
+                if (Number.isFinite(value) && value >= 1) {
+                  patchStructure({ min_max_tokens: Math.floor(value) })
+                }
+              }}
+              onBlur={() => {
+                const value = Number(minTokensText ?? '')
+                if (
+                  minTokensText !== null &&
+                  Number.isFinite(value) &&
+                  value >= 1
+                ) {
+                  patchStructure({ min_max_tokens: Math.floor(value) })
+                }
+                setMinTokensText(null)
               }}
             />
           </ToggleItem>
           <ToggleItem label='赛题结构正则' desc='空着就不看结构赛题'>
             <Input
               aria-label='赛题结构正则'
-              className='w-72 font-mono text-xs'
+              className='w-full font-mono text-xs sm:w-72'
               value={draft.structure.contest_pattern}
               onChange={(e) =>
                 patchStructure({ contest_pattern: e.target.value })
@@ -249,11 +272,27 @@ export function DistillSettings({
               type='number'
               min={400}
               max={599}
-              value={draft.error.status}
+              value={statusText ?? String(draft.error.status)}
               onChange={(e) => {
-                const value = Number(e.target.value)
-                if (!Number.isFinite(value)) return
-                patchError({ status: Math.floor(value) })
+                const raw = e.target.value
+                setStatusText(raw)
+                if (!raw.trim()) return
+                const value = Number(raw)
+                if (Number.isFinite(value)) {
+                  patchError({ status: Math.floor(value) })
+                }
+              }}
+              onBlur={() => {
+                const raw = (statusText ?? '').trim()
+                if (raw) {
+                  const value = Number(raw)
+                  if (Number.isFinite(value)) {
+                    patchError({
+                      status: Math.min(599, Math.max(400, Math.floor(value))),
+                    })
+                  }
+                }
+                setStatusText(null)
               }}
             />
           </div>

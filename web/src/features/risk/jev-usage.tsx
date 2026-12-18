@@ -1,4 +1,5 @@
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
+import { RefreshCw } from 'lucide-react'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Fold } from './blocks'
@@ -117,9 +118,10 @@ export function JevUsagePanel({
           <Button
             size='sm'
             variant='outline'
-            disabled={query.isFetching}
+            loading={query.isFetching}
             onClick={() => void client.resetQueries({ queryKey: QUERY_KEY })}
           >
+            <RefreshCw aria-hidden='true' />
             刷新用量
           </Button>
         </div>
@@ -144,16 +146,34 @@ export function JevUsagePanel({
                 TypeSafe
                 暂不提供余额接口）；未返回费用的请求不计入估算，状态仅反映最近请求。
               </p>
-              <div className='overflow-x-auto'>
+              <div
+                tabIndex={0}
+                role='region'
+                aria-label='当前 Key 估算费用表'
+                className='overflow-x-auto focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+              >
                 <table className='w-full min-w-[680px] text-left text-xs'>
+                  <caption className='sr-only'>当前 Key 已消耗估算费用</caption>
                   <thead>
                     <tr className='border-b'>
-                      <th className='p-2'>Key / 脱敏标识</th>
-                      <th className='p-2'>已消耗估算 · USD</th>
-                      <th className='p-2'>请求状态</th>
-                      <th className='p-2'>调用 / 成功</th>
-                      <th className='p-2'>费用未知</th>
-                      <th className='p-2'>最近请求 · 北京</th>
+                      <th scope='col' className='p-2'>
+                        Key / 脱敏标识
+                      </th>
+                      <th scope='col' className='p-2'>
+                        已消耗估算 · USD
+                      </th>
+                      <th scope='col' className='p-2'>
+                        请求状态
+                      </th>
+                      <th scope='col' className='p-2'>
+                        调用 / 成功
+                      </th>
+                      <th scope='col' className='p-2'>
+                        费用未知
+                      </th>
+                      <th scope='col' className='p-2'>
+                        最近请求 · 北京
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -248,16 +268,34 @@ export function JevUsagePanel({
                 次记录存储异常，统计可能不完整。
               </p>
             )}
-            <div className='max-h-96 overflow-auto'>
+            <div
+              tabIndex={0}
+              role='region'
+              aria-label='JEV 实际调用明细表'
+              className='max-h-96 overflow-auto focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+            >
               <table className='w-full min-w-[680px] text-left text-xs'>
+                <caption className='sr-only'>JEV 实际调用明细</caption>
                 <thead>
                   <tr className='border-b'>
-                    <th className='p-2'>时间 · 北京</th>
-                    <th className='p-2'>Key 脱敏标识</th>
-                    <th className='p-2'>模型</th>
-                    <th className='p-2'>结果</th>
-                    <th className='p-2'>输入 / 输出</th>
-                    <th className='p-2'>估算 USD</th>
+                    <th scope='col' className='p-2'>
+                      时间 · 北京
+                    </th>
+                    <th scope='col' className='p-2'>
+                      Key 脱敏标识
+                    </th>
+                    <th scope='col' className='p-2'>
+                      模型
+                    </th>
+                    <th scope='col' className='p-2'>
+                      结果
+                    </th>
+                    <th scope='col' className='p-2'>
+                      输入 / 输出
+                    </th>
+                    <th scope='col' className='p-2'>
+                      估算 USD
+                    </th>
                   </tr>
                 </thead>
                 <tbody>

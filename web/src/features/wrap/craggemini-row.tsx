@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { isApiError } from '@/lib/api'
+import { copyText } from '@/lib/clipboard'
 import { GEMINI_MAINTENANCE_SECTION_ID } from '@/lib/gemini-recovery'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
@@ -413,12 +414,11 @@ export function CragGeminiKernelRow({
   }
 
   async function copyBootstrapCommand() {
-    try {
-      await navigator.clipboard.writeText(GEMINI_INSTALL_COMMAND)
+    if (await copyText(GEMINI_INSTALL_COMMAND)) {
       setCopiedBootstrap(true)
       toast.success('已复制宿主机初始化命令')
       setTimeout(() => setCopiedBootstrap(false), 2000)
-    } catch {
+    } else {
       toast.error('无法访问剪贴板，请手动复制命令')
     }
   }
@@ -504,7 +504,10 @@ export function CragGeminiKernelRow({
               </span>
             ) : (
               <span className='inline-flex items-center gap-1.5 text-muted-foreground'>
-                <Loader2 aria-hidden='true' className='size-4 animate-spin' />
+                <Loader2
+                  aria-hidden='true'
+                  className='size-4 animate-spin motion-reduce:animate-none'
+                />
                 正在读取宿主状态…
               </span>
             )
@@ -519,7 +522,10 @@ export function CragGeminiKernelRow({
                 {payloadReady ? (
                   <CheckCircle2 aria-hidden='true' className='size-4' />
                 ) : payload.state === 'unverified' ? (
-                  <Loader2 aria-hidden='true' className='size-4 animate-spin' />
+                  <Loader2
+                    aria-hidden='true'
+                    className='size-4 animate-spin motion-reduce:animate-none'
+                  />
                 ) : (
                   <TriangleAlert aria-hidden='true' className='size-4' />
                 )}
@@ -940,6 +946,7 @@ export function CragGeminiKernelRow({
           }
           confirmText={confirm.confirmText}
           cancelBtnText='取消'
+          isLoading={submit.isPending || running}
           disabled={!canEdit || busy}
           destructive
           className='motion-reduce:animate-none [&_button]:min-h-11'

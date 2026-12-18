@@ -890,7 +890,7 @@ export function WrapSamplePage() {
                 </p>
               </div>
               <Button
-                variant='destructive'
+                variant='destructive-outline'
                 className='h-11'
                 disabled={!canEdit || busy || !eligible.length}
                 loading={installing && (job?.total || 0) > 1}
@@ -934,7 +934,7 @@ export function WrapSamplePage() {
                   </span>
                   {installing && job.activeIds.length > 0 && !job.cancelled ? (
                     <Button
-                      variant='outline'
+                      variant='destructive-outline'
                       size='sm'
                       onClick={() => void forceCancel()}
                     >
@@ -974,15 +974,17 @@ export function WrapSamplePage() {
                 aria-colcount={4}
                 className='overflow-hidden rounded-xl border bg-card'
               >
-                <div
-                  role='row'
-                  className='hidden grid-cols-[minmax(160px,1fr)_minmax(180px,230px)_minmax(160px,1fr)_120px] gap-4 border-b bg-muted/40 px-5 py-3 text-sm text-muted-foreground xl:grid'
-                >
-                  <div role='columnheader'>虚拟机</div>
-                  <div role='columnheader'>安装内核</div>
-                  <div role='columnheader'>授权</div>
-                  <div role='columnheader' className='text-right'>
-                    操作
+                <div role='rowgroup' className='sr-only xl:not-sr-only'>
+                  <div
+                    role='row'
+                    className='grid-cols-[minmax(160px,1fr)_minmax(180px,230px)_minmax(160px,1fr)_120px] gap-4 border-b bg-muted/40 px-5 py-3 text-sm text-muted-foreground xl:grid'
+                  >
+                    <div role='columnheader'>虚拟机</div>
+                    <div role='columnheader'>安装内核</div>
+                    <div role='columnheader'>授权</div>
+                    <div role='columnheader' className='text-right'>
+                      操作
+                    </div>
                   </div>
                 </div>
                 <div role='rowgroup' className='divide-y'>
@@ -1306,6 +1308,7 @@ export function WrapSamplePage() {
                 : '重装并重启'
         }
         cancelBtnText='取消'
+        isLoading={installing}
         disabled={!canEdit || busy}
         destructive
         className='motion-reduce:animate-none [&_button]:min-h-11'

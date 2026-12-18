@@ -1,13 +1,20 @@
 import { useEffect, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { DOCS_URL, REPO_URL } from '@/config/repo'
-import { ArrowRight } from 'lucide-react'
+import { ArrowRight, ExternalLink, Menu } from 'lucide-react'
 import { IconGithub } from '@/assets/brand-icons'
 import { Logo } from '@/assets/logo'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { ThemeSwitch } from '@/components/theme-switch'
-import { scrollToSection } from './scroll'
+import { scrollToSection, scrollToTop } from './scroll'
 
 const NAV_LINK =
   'rounded-lg px-3 py-1.5 text-[13px] font-medium text-muted-foreground transition-colors duration-200 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
@@ -54,7 +61,8 @@ export function WelcomeTopBar({
         >
           <button
             type='button'
-            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+            aria-label='回到页面顶部'
+            onClick={scrollToTop}
             className='group flex shrink-0 items-center gap-2.5 rounded-lg focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
           >
             <span className='grid size-7 place-items-center rounded-lg bg-foreground text-background transition-transform duration-300 group-hover:scale-105'>
@@ -82,14 +90,49 @@ export function WelcomeTopBar({
                 className={NAV_LINK}
               >
                 文档
+                <span className='sr-only'>（新窗口打开）</span>
               </a>
               <div className='mx-2 h-4 w-px bg-border' />
             </div>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type='button'
+                  variant='ghost'
+                  size='icon'
+                  aria-label='打开导航菜单'
+                  className='md:hidden'
+                >
+                  <Menu aria-hidden='true' className='size-4' />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align='end' className='w-44 md:hidden'>
+                {sections.map((s) => (
+                  <DropdownMenuItem
+                    key={s.id}
+                    onSelect={() => scrollToSection(s.id)}
+                  >
+                    {s.label}
+                  </DropdownMenuItem>
+                ))}
+                <DropdownMenuSeparator />
+                <DropdownMenuItem asChild>
+                  <a href={DOCS_URL} target='_blank' rel='noreferrer'>
+                    文档
+                    <ExternalLink
+                      aria-hidden='true'
+                      className='ms-auto size-3.5'
+                    />
+                    <span className='sr-only'>（新窗口打开）</span>
+                  </a>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
             <a
               href={REPO_URL}
               target='_blank'
               rel='noreferrer'
-              aria-label='GitHub'
+              aria-label='GitHub（新窗口打开）'
               className='inline-flex size-9 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
             >
               <IconGithub aria-hidden className='size-4' />

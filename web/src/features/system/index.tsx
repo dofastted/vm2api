@@ -73,10 +73,21 @@ export function SystemPromptPage() {
   const [personaProblems, setPersonaProblems] = useState<string[]>([])
   const [discardKey, setDiscardKey] = useState(0)
   const [brand, setBrand] = useState<SystemPromptBrand>('anthropic')
+  const syncedRef = useState(() => ({ json: '' }))[0]
 
   useEffect(() => {
-    if (routing.data) setDraft(routing.data)
-  }, [routing.data])
+    if (!routing.data) return
+    const nextJson = JSON.stringify(routing.data)
+    setDraft((prev) => {
+      const prevJson = JSON.stringify(prev)
+      if (Object.keys(prev).length === 0 || prevJson === syncedRef.json) {
+        syncedRef.json = nextJson
+        return routing.data
+      }
+      syncedRef.json = nextJson
+      return prev
+    })
+  }, [routing.data, syncedRef])
 
   const save = useMutation({
     mutationFn: () => {
@@ -224,6 +235,7 @@ export function SystemPromptPage() {
       extra={
         <SlidingTabs
           variant='segmented'
+          idPrefix='system-brand'
           ariaLabel='服务商'
           items={BRAND_TABS}
           value={brand}
@@ -259,6 +271,9 @@ export function SystemPromptPage() {
           skeleton={<SettingsSkeleton />}
         >
           <div
+            role='tabpanel'
+            id='system-brand-panel-anthropic'
+            aria-labelledby='system-brand-tab-anthropic'
             hidden={brand !== 'anthropic'}
             className={
               brand === 'anthropic'
@@ -286,6 +301,9 @@ export function SystemPromptPage() {
             />
           </div>
           <div
+            role='tabpanel'
+            id='system-brand-panel-google'
+            aria-labelledby='system-brand-tab-google'
             hidden={brand !== 'google'}
             className={brand === 'google' ? 'animate-prompt-pane-in' : 'hidden'}
           >

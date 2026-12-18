@@ -1354,4 +1354,44 @@ describe('Anthropic brand & open-source model sanitizer UI', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it('wires ARIA tabpanel linkage and roving Arrow key navigation on Anthropic brand sanitizer controls', () => {
+    const qc = createSeededClient()
+    const pageHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPromptPage />
+      </QueryClientProvider>
+    )
+    expect(pageHtml).toContain('id="system-brand-tab-anthropic"')
+    expect(pageHtml).toContain('aria-controls="system-brand-panel-anthropic"')
+    expect(pageHtml).toContain('role="tabpanel"')
+    expect(pageHtml).toContain('aria-labelledby="system-brand-tab-anthropic"')
+
+    const onChange = vi.fn()
+    const tree = AnthropicBrandConfigControls({
+      config: DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      catalog: SAMPLE_ANTHROPIC_BRAND_CATALOG,
+      onChange,
+    })
+    const els = collectElements(tree)
+    const claudeBtn = els.find(
+      (el) => el.props['data-testid'] === 'anthropic-brand-mode-claude'
+    )
+    const blankBtn = els.find(
+      (el) => el.props['data-testid'] === 'anthropic-brand-mode-blank'
+    )
+    expect(claudeBtn?.props.tabIndex).toBe(0)
+    expect(blankBtn?.props.tabIndex).toBe(-1)
+    const preventDefault = vi.fn()
+    ;(claudeBtn!.props.onKeyDown as (e: unknown) => void)({
+      key: 'ArrowRight',
+      preventDefault,
+      currentTarget: { parentElement: null },
+    })
+    expect(preventDefault).toHaveBeenCalled()
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
+      replacement_mode: 'blank',
+    })
+  })
 })

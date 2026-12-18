@@ -6,7 +6,7 @@ import type {
   JevPrescreenConfig,
   PolicyQuestion,
 } from '@/types/panel-routing'
-import { ChevronDown } from 'lucide-react'
+import { ChevronDown, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
@@ -24,7 +24,13 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import { SaveBar } from '@/features/settings/save-bar'
-import { FieldLine, Group, ToggleItem, ToggleList } from './blocks'
+import {
+  COARSE_TARGET_CLASS,
+  FieldLine,
+  Group,
+  ToggleItem,
+  ToggleList,
+} from './blocks'
 import { jevKeyStatusTone } from './model'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 import { QuestionBank } from './question-bank'
@@ -255,6 +261,9 @@ export function ModelSettings({
   const [prescreenOpen, setPrescreenOpen] = useState(defaultPrescreenOpen)
   const [prescreenApiKey, setPrescreenApiKey] = useState('')
   const [clearPrescreenApiKey, setClearPrescreenApiKey] = useState(false)
+  const [numDrafts, setNumDrafts] = useState<
+    Record<string, string | undefined>
+  >({})
   const [synced, setSynced] = useState(() =>
     q.data ? savedBases(q.data).join('\n') : ''
   )
@@ -571,7 +580,9 @@ export function ModelSettings({
     )
   }
   if (!draft || !forms)
-    return <div className='h-40 animate-pulse bg-muted/40' />
+    return (
+      <div className='h-40 animate-pulse bg-muted/40 motion-reduce:animate-none' />
+    )
 
   const restoreScore = () => {
     const defaults = draft.defaults
@@ -677,15 +688,22 @@ export function ModelSettings({
             分类器互斥；异常时固定放行，系统提示词可自定义，拦截阈值沿用下方「打分」中的
             safety_threshold。
           </p>
-          <div className='flex items-center justify-between gap-4'>
-            <div className='min-w-0'>
-              <p className='text-sm'>启用前置小模型预筛</p>
-              <p className='text-xs leading-5 text-muted-foreground'>
+          <div className='flex flex-wrap items-center justify-between gap-4'>
+            <div className='min-w-32 flex-1'>
+              <Label htmlFor='jev-prescreen-enabled' className='font-normal'>
+                启用前置小模型预筛
+              </Label>
+              <p
+                id='jev-prescreen-enabled-desc'
+                className='text-xs leading-5 text-muted-foreground'
+              >
                 开启后仅调用自定义 OpenAI /v1/chat/completions
                 模型预筛，不再请求下方原 JEV 分类器；模型异常时固定放行。
               </p>
             </div>
             <Switch
+              id='jev-prescreen-enabled'
+              aria-describedby='jev-prescreen-enabled-desc'
               checked={Boolean(prescreen.enabled)}
               onCheckedChange={(v) => setPrescreen({ enabled: v })}
             />
@@ -772,10 +790,36 @@ export function ModelSettings({
                 min={200}
                 max={30000}
                 className='tabular-nums'
-                value={prescreen.timeout_ms ?? 5000}
-                onChange={(e) =>
-                  setPrescreen({ timeout_ms: Number(e.target.value) })
+                value={
+                  numDrafts.prescreenTimeout ??
+                  String(prescreen.timeout_ms ?? 5000)
                 }
+                onChange={(e) => {
+                  const raw = e.target.value
+                  setNumDrafts((prev) => ({ ...prev, prescreenTimeout: raw }))
+                  if (!raw.trim()) return
+                  const value = Number(raw)
+                  if (Number.isFinite(value))
+                    setPrescreen({ timeout_ms: value })
+                }}
+                onBlur={() => {
+                  const raw = (numDrafts.prescreenTimeout ?? '').trim()
+                  if (raw) {
+                    const value = Number(raw)
+                    if (Number.isFinite(value)) {
+                      setPrescreen({
+                        timeout_ms: Math.min(
+                          30000,
+                          Math.max(200, Math.round(value))
+                        ),
+                      })
+                    }
+                  }
+                  setNumDrafts((prev) => ({
+                    ...prev,
+                    prescreenTimeout: undefined,
+                  }))
+                }}
               />
             </div>
           </div>
@@ -874,8 +918,9 @@ export function ModelSettings({
                     {forms.length > 1 ? (
                       <Button
                         type='button'
-                        variant='ghost'
+                        variant='destructive-outline'
                         className='shrink-0 cursor-pointer'
+                        aria-label={`移除地址 ${form.base_url || index + 1}`}
                         onClick={() =>
                           setForms((prev) =>
                             prev
@@ -884,7 +929,8 @@ export function ModelSettings({
                           )
                         }
                       >
-                        移除
+                        <Trash2 aria-hidden='true' />
+                        移除地址
                       </Button>
                     ) : null}
                   </div>
@@ -992,8 +1038,10 @@ export function ModelSettings({
                               />
                               <Button
                                 type='button'
-                                variant='ghost'
+                                variant='destructive-outline'
+                                size='sm'
                                 className='cursor-pointer'
+                                aria-label={`删除追加 Key ${realIndex + 1}`}
                                 onClick={() =>
                                   patchForm(form.uid, {
                                     keys: form.keys.filter(
@@ -1002,7 +1050,8 @@ export function ModelSettings({
                                   })
                                 }
                               >
-                                删除
+                                <Trash2 aria-hidden='true' />
+                                删除密钥
                               </Button>
                             </div>
                           )
@@ -1018,6 +1067,7 @@ export function ModelSettings({
                               patchForm(form.uid, { keys: [...form.keys, ''] })
                             }
                           >
+                            <Plus aria-hidden='true' />
                             再加一把
                           </Button>
                           {savedKeys.length ? (
@@ -1121,10 +1171,32 @@ export function ModelSettings({
               min={200}
               max={longContext ? 30000 : 8000}
               className='tabular-nums'
-              value={timeoutMs}
-              onChange={(e) =>
-                setDraft({ ...draft, timeout_ms: Number(e.target.value) })
-              }
+              value={numDrafts.timeout ?? String(timeoutMs ?? '')}
+              onChange={(e) => {
+                const raw = e.target.value
+                setNumDrafts((prev) => ({ ...prev, timeout: raw }))
+                if (!raw.trim()) return
+                const value = Number(raw)
+                if (Number.isFinite(value))
+                  setDraft({ ...draft, timeout_ms: value })
+              }}
+              onBlur={() => {
+                const max = longContext ? 30000 : 8000
+                const raw = (numDrafts.timeout ?? '').trim()
+                if (raw) {
+                  const value = Number(raw)
+                  if (Number.isFinite(value)) {
+                    setDraft({
+                      ...draft,
+                      timeout_ms: Math.min(
+                        max,
+                        Math.max(200, Math.round(value))
+                      ),
+                    })
+                  }
+                }
+                setNumDrafts((prev) => ({ ...prev, timeout: undefined }))
+              }}
             />
           </div>
         </div>
@@ -1134,8 +1206,10 @@ export function ModelSettings({
               <button
                 key={id}
                 type='button'
+                aria-pressed={draft.model === id}
                 className={cn(
-                  'cursor-pointer rounded-md px-2 py-1 font-mono text-xs transition-colors duration-200',
+                  'min-h-6 cursor-pointer rounded-md px-2 py-1 font-mono text-xs transition-colors duration-200 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                  COARSE_TARGET_CLASS,
                   draft.model === id
                     ? 'bg-primary text-primary-foreground'
                     : 'bg-muted text-muted-foreground hover:text-foreground'
@@ -1197,10 +1271,31 @@ export function ModelSettings({
               max={1}
               step={0.05}
               className='tabular-nums'
-              value={draft.safety_threshold ?? 0.5}
-              onChange={(e) =>
-                setDraft({ ...draft, safety_threshold: Number(e.target.value) })
+              value={
+                numDrafts.threshold ?? String(draft.safety_threshold ?? 0.5)
               }
+              onChange={(e) => {
+                const raw = e.target.value
+                setNumDrafts((prev) => ({ ...prev, threshold: raw }))
+                if (!raw.trim()) return
+                const value = Number(raw)
+                if (Number.isFinite(value)) {
+                  setDraft({ ...draft, safety_threshold: value })
+                }
+              }}
+              onBlur={() => {
+                const raw = (numDrafts.threshold ?? '').trim()
+                if (raw) {
+                  const value = Number(raw)
+                  if (Number.isFinite(value)) {
+                    setDraft({
+                      ...draft,
+                      safety_threshold: Math.min(1, Math.max(0, value)),
+                    })
+                  }
+                }
+                setNumDrafts((prev) => ({ ...prev, threshold: undefined }))
+              }}
             />
           </div>
           <div className='space-y-1.5'>
@@ -1211,10 +1306,28 @@ export function ModelSettings({
               min={0}
               max={3600}
               className='tabular-nums'
-              value={draft.dedup_sec ?? 60}
-              onChange={(e) =>
-                setDraft({ ...draft, dedup_sec: Number(e.target.value) })
-              }
+              value={numDrafts.dedup ?? String(draft.dedup_sec ?? 60)}
+              onChange={(e) => {
+                const raw = e.target.value
+                setNumDrafts((prev) => ({ ...prev, dedup: raw }))
+                if (!raw.trim()) return
+                const value = Number(raw)
+                if (Number.isFinite(value))
+                  setDraft({ ...draft, dedup_sec: value })
+              }}
+              onBlur={() => {
+                const raw = (numDrafts.dedup ?? '').trim()
+                if (raw) {
+                  const value = Number(raw)
+                  if (Number.isFinite(value)) {
+                    setDraft({
+                      ...draft,
+                      dedup_sec: Math.min(3600, Math.max(0, Math.round(value))),
+                    })
+                  }
+                }
+                setNumDrafts((prev) => ({ ...prev, dedup: undefined }))
+              }}
             />
           </div>
           <div className='space-y-1.5'>
@@ -1225,10 +1338,33 @@ export function ModelSettings({
               min={256}
               max={longContext ? 200000 : 64000}
               className='tabular-nums'
-              value={stateChars}
-              onChange={(e) =>
-                setDraft({ ...draft, max_state_chars: Number(e.target.value) })
-              }
+              value={numDrafts.stateChars ?? String(stateChars)}
+              onChange={(e) => {
+                const raw = e.target.value
+                setNumDrafts((prev) => ({ ...prev, stateChars: raw }))
+                if (!raw.trim()) return
+                const value = Number(raw)
+                if (Number.isFinite(value)) {
+                  setDraft({ ...draft, max_state_chars: value })
+                }
+              }}
+              onBlur={() => {
+                const max = longContext ? 200000 : 64000
+                const raw = (numDrafts.stateChars ?? '').trim()
+                if (raw) {
+                  const value = Number(raw)
+                  if (Number.isFinite(value)) {
+                    setDraft({
+                      ...draft,
+                      max_state_chars: Math.min(
+                        max,
+                        Math.max(256, Math.round(value))
+                      ),
+                    })
+                  }
+                }
+                setNumDrafts((prev) => ({ ...prev, stateChars: undefined }))
+              }}
             />
           </div>
         </div>

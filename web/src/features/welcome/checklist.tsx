@@ -261,6 +261,7 @@ export function WelcomeChecklist({
                       size='sm'
                       variant='outline'
                       className='h-8 rounded-lg text-xs'
+                      loading={action.isPending && action.variables === 'reset'}
                       disabled={action.isPending}
                       onClick={() => run('reset')}
                     >
@@ -272,6 +273,9 @@ export function WelcomeChecklist({
                     <Button
                       size='sm'
                       className='h-8 rounded-lg text-xs'
+                      loading={
+                        action.isPending && action.variables === 'complete'
+                      }
                       disabled={action.isPending}
                       onClick={() => run('complete')}
                     >
@@ -281,6 +285,9 @@ export function WelcomeChecklist({
                       size='sm'
                       variant='outline'
                       className='h-8 rounded-lg text-xs'
+                      loading={
+                        action.isPending && action.variables === 'dismiss'
+                      }
                       disabled={action.isPending}
                       onClick={() => run('dismiss')}
                     >

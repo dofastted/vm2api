@@ -13,6 +13,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { copyText } from '@/lib/clipboard'
 import { estimateTokens } from '@/lib/persona-template'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
@@ -21,6 +22,11 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import {
   CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT,
   CRAGGEMINI_RULE_MAX_COUNT,
@@ -53,6 +59,7 @@ import {
   type GeminiWafSanitizerConfig,
 } from './google-prompt'
 import { GoogleWafSanitizerPanel } from './google-waf-panel'
+import { handleRovingKeyDown } from './prompt-presentation'
 import { RawJsonDisclosure } from './raw-json-panel'
 import { SlidingTabs } from './sliding-tabs'
 
@@ -264,9 +271,14 @@ function GooglePromptPreview({
             aria-label='复制 Google 提示词预览'
             disabled={!plain}
             onClick={() => {
-              void navigator.clipboard.writeText(plain)
-              setCopied(true)
-              toast.success('已复制')
+              void copyText(plain).then((ok) => {
+                if (ok) {
+                  setCopied(true)
+                  toast.success('已复制')
+                } else {
+                  toast.error('复制失败，请手动复制')
+                }
+              })
             }}
           >
             {copied ? (
@@ -586,6 +598,7 @@ export function CragGeminiPanel({
     <div className='space-y-5'>
       <SlidingTabs
         variant='cards'
+        idPrefix='google-mode'
         ariaLabel='Google 系统提示词模式'
         items={modeTabs}
         value={active}
@@ -595,7 +608,12 @@ export function CragGeminiPanel({
         className='grid-cols-1 sm:grid-cols-2'
       />
 
-      <div className='grid items-start gap-5 xl:grid-cols-[minmax(0,25.5rem)_minmax(0,1fr)]'>
+      <div
+        role='tabpanel'
+        id={`google-mode-panel-${active}`}
+        aria-labelledby={`google-mode-tab-${active}`}
+        className='grid items-start gap-5 xl:grid-cols-[minmax(0,25.5rem)_minmax(0,1fr)]'
+      >
         <aside aria-label='Google 提示词配置' className='min-w-0'>
           <div className='overflow-hidden rounded-2xl border border-border/75 bg-card'>
             <div className='flex items-center justify-between gap-2 border-b border-border/60 px-5 py-4'>
@@ -707,7 +725,11 @@ export function CragGeminiPanel({
                     value={customAgentProfileDraft}
                     placeholder={CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT}
                     aria-invalid={customAgentProfileProblem ? true : undefined}
-                    aria-describedby='google-custom-agent-profile-hint'
+                    aria-describedby={
+                      customAgentProfileProblem
+                        ? 'google-custom-agent-profile-problem google-custom-agent-profile-hint'
+                        : 'google-custom-agent-profile-hint'
+                    }
                     onChange={(e) =>
                       onChange({
                         ...compat,
@@ -721,6 +743,8 @@ export function CragGeminiPanel({
                   />
                   {customAgentProfileProblem ? (
                     <p
+                      id='google-custom-agent-profile-problem'
+                      role='alert'
                       data-testid='google-custom-agent-profile-problem'
                       className='text-danger-5 text-[11px] leading-4'
                     >
@@ -769,7 +793,7 @@ export function CragGeminiPanel({
                     aria-label='调用方系统提示词处理'
                     className='space-y-2'
                   >
-                    {INBOUND_MODE_OPTIONS.map((option) => {
+                    {INBOUND_MODE_OPTIONS.map((option, index) => {
                       const selected = inboundMode === option.value
                       return (
                         <button
@@ -777,6 +801,7 @@ export function CragGeminiPanel({
                           type='button'
                           role='radio'
                           aria-checked={selected}
+                          tabIndex={selected ? 0 : -1}
                           data-testid={`google-inbound-mode-${option.value}`}
                           onClick={() =>
                             onChange({
@@ -784,8 +809,20 @@ export function CragGeminiPanel({
                               craggemini_inbound_system_mode: option.value,
                             })
                           }
+                          onKeyDown={(e) =>
+                            handleRovingKeyDown(
+                              e,
+                              index,
+                              INBOUND_MODE_OPTIONS.map((o) => o.value),
+                              (value) =>
+                                onChange({
+                                  ...compat,
+                                  craggemini_inbound_system_mode: value,
+                                })
+                            )
+                          }
                           className={cn(
-                            'w-full rounded-xl border px-3.5 py-2.5 text-left transition-colors',
+                            'w-full rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                             selected
                               ? 'border-primary/60 bg-primary/5 text-foreground'
                               : 'border-border/70 bg-card text-muted-foreground hover:border-border hover:text-foreground'
@@ -882,41 +919,64 @@ export function CragGeminiPanel({
                                     </label>
                                   </div>
                                   <div className='flex items-center gap-1'>
-                                    <Button
-                                      type='button'
-                                      variant='outline'
-                                      size='icon'
-                                      aria-label={`上移第 ${index + 1} 条规则`}
-                                      disabled={index === 0}
-                                      className='size-6'
-                                      onClick={() => moveRule(index, -1)}
-                                    >
-                                      <ArrowUp className='size-3' aria-hidden />
-                                    </Button>
-                                    <Button
-                                      type='button'
-                                      variant='outline'
-                                      size='icon'
-                                      aria-label={`下移第 ${index + 1} 条规则`}
-                                      disabled={index === rules.length - 1}
-                                      className='size-6'
-                                      onClick={() => moveRule(index, 1)}
-                                    >
-                                      <ArrowDown
-                                        className='size-3'
-                                        aria-hidden
-                                      />
-                                    </Button>
-                                    <Button
-                                      type='button'
-                                      variant='outline'
-                                      size='icon'
-                                      aria-label={`删除第 ${index + 1} 条规则`}
-                                      className='size-6 text-destructive hover:text-destructive'
-                                      onClick={() => removeRule(index)}
-                                    >
-                                      <Trash2 className='size-3' aria-hidden />
-                                    </Button>
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <Button
+                                          type='button'
+                                          variant='outline'
+                                          size='icon'
+                                          aria-label={`上移第 ${index + 1} 条规则`}
+                                          disabled={index === 0}
+                                          className='size-6'
+                                          onClick={() => moveRule(index, -1)}
+                                        >
+                                          <ArrowUp
+                                            className='size-3'
+                                            aria-hidden
+                                          />
+                                        </Button>
+                                      </TooltipTrigger>
+                                      <TooltipContent>上移</TooltipContent>
+                                    </Tooltip>
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <Button
+                                          type='button'
+                                          variant='outline'
+                                          size='icon'
+                                          aria-label={`下移第 ${index + 1} 条规则`}
+                                          disabled={index === rules.length - 1}
+                                          className='size-6'
+                                          onClick={() => moveRule(index, 1)}
+                                        >
+                                          <ArrowDown
+                                            className='size-3'
+                                            aria-hidden
+                                          />
+                                        </Button>
+                                      </TooltipTrigger>
+                                      <TooltipContent>下移</TooltipContent>
+                                    </Tooltip>
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <Button
+                                          type='button'
+                                          variant='destructive-outline'
+                                          size='icon'
+                                          aria-label={`删除第 ${index + 1} 条规则`}
+                                          className='size-6'
+                                          onClick={() => removeRule(index)}
+                                        >
+                                          <Trash2
+                                            className='size-3'
+                                            aria-hidden
+                                          />
+                                        </Button>
+                                      </TooltipTrigger>
+                                      <TooltipContent>
+                                        删除第 {index + 1} 条规则
+                                      </TooltipContent>
+                                    </Tooltip>
                                   </div>
                                 </div>
 
@@ -924,6 +984,11 @@ export function CragGeminiPanel({
                                   value={rule.pattern}
                                   aria-label={`第 ${index + 1} 条规则匹配内容`}
                                   aria-invalid={problem ? true : undefined}
+                                  aria-describedby={
+                                    problem
+                                      ? `google-rule-problem-${index}`
+                                      : undefined
+                                  }
                                   placeholder={
                                     rule.match_type === 'regex'
                                       ? '输入正则表达式，例如 Claude\\s+Code'
@@ -945,13 +1010,16 @@ export function CragGeminiPanel({
                                   >
                                     <button
                                       type='button'
+                                      aria-pressed={
+                                        rule.match_type === 'literal'
+                                      }
                                       onClick={() =>
                                         updateRule(index, {
                                           match_type: 'literal',
                                         })
                                       }
                                       className={cn(
-                                        'rounded-md px-2 py-0.5 font-medium transition-colors',
+                                        'rounded-md px-2 py-0.5 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                                         rule.match_type === 'literal'
                                           ? 'bg-card text-foreground shadow-xs'
                                           : 'text-muted-foreground hover:text-foreground'
@@ -961,13 +1029,14 @@ export function CragGeminiPanel({
                                     </button>
                                     <button
                                       type='button'
+                                      aria-pressed={rule.match_type === 'regex'}
                                       onClick={() =>
                                         updateRule(index, {
                                           match_type: 'regex',
                                         })
                                       }
                                       className={cn(
-                                        'rounded-md px-2 py-0.5 font-medium transition-colors',
+                                        'rounded-md px-2 py-0.5 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                                         rule.match_type === 'regex'
                                           ? 'bg-card text-foreground shadow-xs'
                                           : 'text-muted-foreground hover:text-foreground'
@@ -984,6 +1053,7 @@ export function CragGeminiPanel({
                                   >
                                     <button
                                       type='button'
+                                      aria-pressed={rule.action === 'remove'}
                                       onClick={() =>
                                         updateRule(index, {
                                           action: 'remove',
@@ -991,7 +1061,7 @@ export function CragGeminiPanel({
                                         })
                                       }
                                       className={cn(
-                                        'rounded-md px-2 py-0.5 font-medium transition-colors',
+                                        'rounded-md px-2 py-0.5 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                                         rule.action === 'remove'
                                           ? 'bg-card text-foreground shadow-xs'
                                           : 'text-muted-foreground hover:text-foreground'
@@ -1001,11 +1071,12 @@ export function CragGeminiPanel({
                                     </button>
                                     <button
                                       type='button'
+                                      aria-pressed={rule.action === 'replace'}
                                       onClick={() =>
                                         updateRule(index, { action: 'replace' })
                                       }
                                       className={cn(
-                                        'rounded-md px-2 py-0.5 font-medium transition-colors',
+                                        'rounded-md px-2 py-0.5 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                                         rule.action === 'replace'
                                           ? 'bg-card text-foreground shadow-xs'
                                           : 'text-muted-foreground hover:text-foreground'
@@ -1044,7 +1115,11 @@ export function CragGeminiPanel({
                                 ) : null}
 
                                 {problem ? (
-                                  <p className='text-[11px] text-destructive'>
+                                  <p
+                                    id={`google-rule-problem-${index}`}
+                                    role='alert'
+                                    className='text-[11px] text-destructive'
+                                  >
                                     {problem}
                                   </p>
                                 ) : null}
@@ -1101,7 +1176,7 @@ export function CragGeminiPanel({
                     aria-disabled={placementOverridden || undefined}
                     className='space-y-2'
                   >
-                    {SYSTEM_PLACEMENT_OPTIONS.map((option) => {
+                    {SYSTEM_PLACEMENT_OPTIONS.map((option, index) => {
                       const selected = placement === option.value
                       return (
                         <button
@@ -1109,6 +1184,7 @@ export function CragGeminiPanel({
                           type='button'
                           role='radio'
                           aria-checked={selected}
+                          tabIndex={selected ? 0 : -1}
                           aria-disabled={placementOverridden || undefined}
                           disabled={placementOverridden}
                           data-testid={`google-system-placement-${option.value}`}
@@ -1119,8 +1195,21 @@ export function CragGeminiPanel({
                               craggemini_system_placement: option.value,
                             })
                           }}
+                          onKeyDown={(e) => {
+                            if (placementOverridden) return
+                            handleRovingKeyDown(
+                              e,
+                              index,
+                              SYSTEM_PLACEMENT_OPTIONS.map((o) => o.value),
+                              (value) =>
+                                onChange({
+                                  ...compat,
+                                  craggemini_system_placement: value,
+                                })
+                            )
+                          }}
                           className={cn(
-                            'w-full rounded-xl border px-3.5 py-2.5 text-left transition-colors',
+                            'w-full rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                             placementOverridden &&
                               'cursor-not-allowed opacity-60',
                             selected
@@ -1170,7 +1259,11 @@ export function CragGeminiPanel({
                         value={systemPromptTagDraft}
                         placeholder={CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT}
                         aria-invalid={systemPromptTagProblem ? true : undefined}
-                        aria-describedby='google-system-prompt-tag-hint'
+                        aria-describedby={
+                          systemPromptTagProblem
+                            ? 'google-system-prompt-tag-problem google-system-prompt-tag-hint'
+                            : 'google-system-prompt-tag-hint'
+                        }
                         onChange={(e) =>
                           onChange({
                             ...compat,
@@ -1184,6 +1277,8 @@ export function CragGeminiPanel({
                       />
                       {systemPromptTagProblem ? (
                         <p
+                          id='google-system-prompt-tag-problem'
+                          role='alert'
                           data-testid='google-system-prompt-tag-problem'
                           className='text-danger-5 text-[11px] leading-4'
                         >

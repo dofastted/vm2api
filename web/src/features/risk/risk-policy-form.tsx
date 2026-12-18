@@ -25,6 +25,11 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import { modelsQueryOptions } from '@/features/models/queries'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
@@ -524,7 +529,8 @@ export function RiskPolicyForm({
             type='submit'
             size='sm'
             className='cursor-pointer'
-            disabled={pending || !dirty || !valid}
+            loading={pending}
+            disabled={!dirty || !valid}
           >
             {pending ? '保存中…' : '保存审核策略'}
           </Button>
@@ -775,15 +781,20 @@ function RemoveButton({
   onClick: () => void
 }) {
   return (
-    <Button
-      type='button'
-      size='icon'
-      variant='ghost'
-      className='cursor-pointer'
-      aria-label={label}
-      onClick={onClick}
-    >
-      <X aria-hidden='true' />
-    </Button>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type='button'
+          size='icon'
+          variant='ghost'
+          className='cursor-pointer'
+          aria-label={label}
+          onClick={onClick}
+        >
+          <X aria-hidden='true' />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
   )
 }

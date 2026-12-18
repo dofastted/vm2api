@@ -16,17 +16,32 @@ import {
   Search,
   ShieldBan,
   ShieldOff,
+  Trash2,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { copyText } from '@/lib/clipboard'
 import { fmtExpiresAt } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { EmptyNotice, Group, ToggleItem, ToggleList } from './blocks'
+import {
+  COARSE_TARGET_CLASS,
+  EmptyNotice,
+  Group,
+  ToggleItem,
+  ToggleList,
+  nextRadioIndex,
+} from './blocks'
 import { refusalGuardsQueryOptions } from './queries'
 import { RiskPolicyForm } from './risk-policy-form'
 import { formatBanReasonLabel, formatDurationMinutes } from './upstream-400'
@@ -34,32 +49,40 @@ import { formatBanReasonLabel, formatDurationMinutes } from './upstream-400'
 function CopyIdButton({ value, label }: { value: string; label: string }) {
   const [copied, setCopied] = useState(false)
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(value)
+    if (await copyText(value)) {
       setCopied(true)
       toast.success(`已复制${label}`)
       window.setTimeout(() => setCopied(false), 1500)
-    } catch {
+    } else {
       toast.error('复制失败')
     }
   }
   return (
-    <button
-      type='button'
-      aria-label={`复制${label}`}
-      title={`复制${label}`}
-      onClick={handleCopy}
-      className='inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
-    >
-      {copied ? (
-        <Check
-          className='size-3.5 text-[var(--status-ok)]'
-          aria-hidden='true'
-        />
-      ) : (
-        <Copy className='size-3' aria-hidden='true' />
-      )}
-    </button>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type='button'
+          aria-label={`复制${label}`}
+          onClick={() => void handleCopy()}
+          className={cn(
+            'inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+            COARSE_TARGET_CLASS
+          )}
+        >
+          {copied ? (
+            <Check
+              className='size-3.5 text-[var(--status-ok)]'
+              aria-hidden='true'
+            />
+          ) : (
+            <Copy className='size-3' aria-hidden='true' />
+          )}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent>
+        {copied ? `已复制${label}` : `复制${label}`}
+      </TooltipContent>
+    </Tooltip>
   )
 }
 
@@ -173,19 +196,38 @@ export function RefusalSettings({
                 aria-label='相似度'
                 className='flex rounded-lg bg-muted p-0.5'
               >
-                {SIMILARITY_CHOICES.map((choice) => (
+                {SIMILARITY_CHOICES.map((choice, index) => (
                   <button
                     key={choice}
                     type='button'
                     role='radio'
                     aria-checked={similarity === choice}
+                    tabIndex={similarity === choice ? 0 : -1}
                     disabled={
                       save.isPending ||
                       !data.enabled ||
                       data.similarity_enabled === false
                     }
                     onClick={() => save.mutate({ similarity: choice })}
-                    className='cursor-pointer rounded-md px-2 py-1 text-xs text-muted-foreground tabular-nums transition-colors duration-200 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 aria-checked:bg-background aria-checked:text-foreground aria-checked:shadow-sm'
+                    onKeyDown={(e) => {
+                      const next = nextRadioIndex(
+                        SIMILARITY_CHOICES.length,
+                        index,
+                        e.key
+                      )
+                      if (next === null) return
+                      e.preventDefault()
+                      save.mutate({ similarity: SIMILARITY_CHOICES[next] })
+                      const radios =
+                        e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(
+                          '[role="radio"]'
+                        )
+                      radios?.[next]?.focus()
+                    }}
+                    className={cn(
+                      'min-h-6 cursor-pointer rounded-md px-2 py-1 text-xs text-muted-foreground tabular-nums transition-colors duration-200 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 aria-checked:bg-background aria-checked:text-foreground aria-checked:shadow-sm',
+                      COARSE_TARGET_CLASS
+                    )}
                   >
                     {choice}%
                   </button>
@@ -438,41 +480,35 @@ export function RefusalRecords({
   ]
 
   return (
-    <div className='space-y-4 p-4'>
+    <Tabs
+      value={tab}
+      onValueChange={(next) =>
+        setTab(next as 'devices' | 'sessions' | 'fingerprints')
+      }
+      className='space-y-4 p-4'
+    >
       <div className='flex flex-wrap items-center justify-between gap-3'>
-        <div
-          role='tablist'
+        <TabsList
           aria-label='封禁与拒答分类'
-          className='flex flex-wrap items-center gap-1 rounded-lg border bg-muted/40 p-1'
+          className='h-auto flex-wrap justify-start gap-1 rounded-lg border bg-muted/40 p-1'
         >
-          {recordTabs.map(({ id, label, count, icon: Icon }) => {
-            const active = tab === id
-            return (
-              <button
-                key={id}
-                type='button'
-                role='tab'
-                aria-selected={active}
-                onClick={() => setTab(id)}
-                className={cn(
-                  'inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
-                  active
-                    ? 'border-select-border bg-select-surface font-medium text-foreground'
-                    : 'border-transparent text-muted-foreground hover:bg-background/70 hover:text-foreground'
-                )}
-              >
-                <Icon className='size-3.5 shrink-0' aria-hidden='true' />
-                <span>{label}</span>
-                <span className='py-0.2 rounded bg-muted px-1.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
-                  {count}
-                </span>
-              </button>
-            )
-          })}
-        </div>
+          {recordTabs.map(({ id, label, count, icon: Icon }) => (
+            <TabsTrigger
+              key={id}
+              value={id}
+              className='flex-none gap-1.5 border border-transparent px-2.5 py-1.5 text-xs data-[state=active]:border-select-border data-[state=active]:bg-select-surface data-[state=active]:shadow-none dark:data-[state=active]:border-select-border dark:data-[state=active]:bg-select-surface'
+            >
+              <Icon className='size-3.5 shrink-0' aria-hidden='true' />
+              <span>{label}</span>
+              <span className='py-0.2 rounded bg-muted px-1.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
+                {count}
+              </span>
+            </TabsTrigger>
+          ))}
+        </TabsList>
 
         <div className='flex flex-wrap items-center gap-2'>
-          <div className='relative w-56 sm:w-64'>
+          <search className='relative w-56 sm:w-64'>
             <Search
               aria-hidden='true'
               className='pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground'
@@ -482,19 +518,27 @@ export function RefusalRecords({
               onChange={(e) => setQuery(e.target.value)}
               placeholder='搜索设备、会话、原因或正文…'
               aria-label='搜索封禁与拒答记录'
-              className='h-8 pr-7 pl-8 text-xs'
+              className='h-8 pr-8 pl-8 text-xs'
             />
             {query ? (
-              <button
-                type='button'
-                aria-label='清空搜索'
-                onClick={() => setQuery('')}
-                className='absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer rounded p-0.5 text-muted-foreground hover:text-foreground'
-              >
-                <X className='size-3.5' aria-hidden='true' />
-              </button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type='button'
+                    aria-label='清空搜索'
+                    onClick={() => setQuery('')}
+                    className={cn(
+                      'absolute top-1/2 right-1.5 inline-flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                      COARSE_TARGET_CLASS
+                    )}
+                  >
+                    <X className='size-3.5' aria-hidden='true' />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>清空搜索</TooltipContent>
+              </Tooltip>
             ) : null}
-          </div>
+          </search>
           {tab === 'devices' ? (
             <>
               <button
@@ -515,42 +559,45 @@ export function RefusalRecords({
               </button>
               <Button
                 size='sm'
-                variant='outline'
+                variant='destructive-outline'
                 className='h-8 cursor-pointer text-xs'
                 disabled={!deviceCount || clearDevices.isPending}
                 onClick={() => setClearDevicesOpen(true)}
               >
-                全部解除
+                <ShieldOff aria-hidden='true' />
+                解除全部封禁
               </Button>
             </>
           ) : null}
           {tab === 'sessions' ? (
             <Button
               size='sm'
-              variant='outline'
+              variant='destructive-outline'
               className='h-8 cursor-pointer text-xs'
               disabled={!sessionCount || clearSessions.isPending}
               onClick={() => setClearSessionsOpen(true)}
             >
-              全部解除
+              <ShieldOff aria-hidden='true' />
+              解除全部会话
             </Button>
           ) : null}
           {tab === 'fingerprints' ? (
             <Button
               size='sm'
-              variant='outline'
+              variant='destructive-outline'
               className='h-8 cursor-pointer text-xs'
               disabled={!data.count || clear.isPending}
               onClick={() => setClearOpen(true)}
             >
-              清空指纹
+              <Trash2 aria-hidden='true' />
+              清空全部指纹
             </Button>
           ) : null}
         </div>
       </div>
 
-      {tab === 'devices' ? (
-        filteredDevices.length ? (
+      <TabsContent value='devices' className='mt-0'>
+        {filteredDevices.length ? (
           <ul className='max-h-96 divide-y divide-[var(--hairline)] overflow-y-auto rounded-xl border'>
             {filteredDevices.map((item) => {
               const expired =
@@ -624,11 +671,13 @@ export function RefusalRecords({
                     ) : null}
                     <Button
                       size='sm'
-                      variant='ghost'
-                      className='h-7 cursor-pointer px-2.5 text-xs text-destructive hover:text-destructive'
+                      variant='destructive-outline'
+                      className='h-7 cursor-pointer px-2.5 text-xs'
+                      aria-label={`解除 ${displayId} 封禁`}
                       onClick={() => setUnblockId(item.device_id)}
                     >
-                      解除
+                      <ShieldOff aria-hidden='true' />
+                      解除封禁
                     </Button>
                   </div>
                 </li>
@@ -646,11 +695,11 @@ export function RefusalRecords({
               }
             />
           </div>
-        )
-      ) : null}
+        )}
+      </TabsContent>
 
-      {tab === 'sessions' ? (
-        filteredSessions.length ? (
+      <TabsContent value='sessions' className='mt-0'>
+        {filteredSessions.length ? (
           <ul className='max-h-96 divide-y divide-[var(--hairline)] overflow-y-auto rounded-xl border'>
             {filteredSessions.map((item) => (
               <li
@@ -695,11 +744,13 @@ export function RefusalRecords({
                   ) : null}
                   <Button
                     size='sm'
-                    variant='ghost'
-                    className='h-7 cursor-pointer px-2.5 text-xs text-destructive hover:text-destructive'
+                    variant='destructive-outline'
+                    className='h-7 cursor-pointer px-2.5 text-xs'
+                    aria-label={`解除会话 ${item.session_id} 封禁`}
                     onClick={() => setUnblockSessionId(item.session_id)}
                   >
-                    解除
+                    <ShieldOff aria-hidden='true' />
+                    解除封禁
                   </Button>
                 </div>
               </li>
@@ -716,11 +767,11 @@ export function RefusalRecords({
               }
             />
           </div>
-        )
-      ) : null}
+        )}
+      </TabsContent>
 
-      {tab === 'fingerprints' ? (
-        filteredItems.length ? (
+      <TabsContent value='fingerprints' className='mt-0'>
+        {filteredItems.length ? (
           <ul className='max-h-96 divide-y divide-[var(--hairline)] overflow-y-auto rounded-xl border'>
             {filteredItems.map((item) => (
               <li
@@ -749,11 +800,13 @@ export function RefusalRecords({
                 </div>
                 <Button
                   size='sm'
-                  variant='ghost'
-                  className='h-7 shrink-0 cursor-pointer px-2.5 text-xs text-destructive hover:text-destructive'
+                  variant='destructive-outline'
+                  className='h-7 shrink-0 cursor-pointer px-2.5 text-xs'
+                  aria-label={`删除指纹 ${shortFp(item.fingerprint)}`}
                   onClick={() => setDeleteFp(item.fingerprint)}
                 >
-                  删除
+                  <Trash2 aria-hidden='true' />
+                  删除指纹
                 </Button>
               </li>
             ))}
@@ -767,14 +820,14 @@ export function RefusalRecords({
               }
             />
           </div>
-        )
-      ) : null}
+        )}
+      </TabsContent>
       <ConfirmDialog
         open={clearOpen}
         onOpenChange={setClearOpen}
         title='清空拒答缓存'
         desc='清空后同样请求会再次转发到上游。已封禁的设备与会话不会一起解除。'
-        confirmText='清空'
+        confirmText='清空全部指纹'
         cancelBtnText='取消'
         destructive
         isLoading={clear.isPending}
@@ -785,7 +838,7 @@ export function RefusalRecords({
         onOpenChange={setClearDevicesOpen}
         title='解除全部设备与会话封禁'
         desc='将同时清空全部设备与根会话封禁，解除后对应设备和会话可以再次请求。拒答指纹仍在，相同或近似正文仍会被拦。'
-        confirmText='全部解除'
+        confirmText='解除全部封禁'
         cancelBtnText='取消'
         destructive
         isLoading={clearDevices.isPending}
@@ -798,7 +851,7 @@ export function RefusalRecords({
         }}
         title='删除这条指纹'
         desc={`删除后「${deleting?.preview || shortFp(deleteFp || '')}」会再次打上游。`}
-        confirmText='删除'
+        confirmText='删除指纹'
         cancelBtnText='取消'
         destructive
         isLoading={remove.isPending}
@@ -817,7 +870,7 @@ export function RefusalRecords({
             : '解除这个设备封禁'
         }
         desc={`解除后 ${unblocking?.identity_value || unblockId || ''} 的新请求不再因此封禁记录被拦。`}
-        confirmText='解除'
+        confirmText='解除封禁'
         cancelBtnText='取消'
         destructive
         isLoading={unblock.isPending}
@@ -836,7 +889,7 @@ export function RefusalRecords({
         }}
         title='解除这个根会话封禁'
         desc={`解除后会话 ${unblockSessionId || ''}（及其子 Agent）可再次转发。`}
-        confirmText='解除'
+        confirmText='解除封禁'
         cancelBtnText='取消'
         destructive
         isLoading={unblockSession.isPending}
@@ -849,12 +902,12 @@ export function RefusalRecords({
         onOpenChange={setClearSessionsOpen}
         title='解除全部根会话封禁'
         desc='解除后所有被永久封锁的会话可以再次转发。'
-        confirmText='全部解除'
+        confirmText='解除全部会话'
         cancelBtnText='取消'
         destructive
         isLoading={clearSessions.isPending}
         handleConfirm={() => clearSessions.mutate()}
       />
-    </div>
+    </Tabs>
   )
 }
