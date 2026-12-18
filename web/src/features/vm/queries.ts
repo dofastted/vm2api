@@ -359,7 +359,10 @@ export function officialCcBootstrapQueryOptions(id: string, enabled = true) {
       ),
     enabled,
     refetchInterval: (query) =>
-      query.state.data?.status?.status === 'running' ? 2500 : false,
+      query.state.status !== 'error' &&
+      query.state.data?.status?.status === 'running'
+        ? 2500
+        : false,
   })
 }
 

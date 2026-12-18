@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { OfficialCcStatus } from '@/types/panel-vm'
 import type { StatusTone } from '@/types/status'
@@ -166,7 +166,10 @@ export function OfficialCcCard({
   blockedReason?: string
 }) {
   const qc = useQueryClient()
-  const queryOptions = officialCcBootstrapQueryOptions(vmId, enabled)
+  const [tracking, setTracking] = useState(false)
+  const [awaitingStart, setAwaitingStart] = useState(false)
+  const queryEnabled = enabled || awaitingStart || tracking
+  const queryOptions = officialCcBootstrapQueryOptions(vmId, queryEnabled)
   const key = queryOptions.queryKey
   const q = useQuery(queryOptions)
 
@@ -175,12 +178,37 @@ export function OfficialCcCard({
 
   // The poll stopping is the only signal a background job finished — say so.
   const seen = useRef<string>('')
+  const mountedRef = useRef(true)
   useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    seen.current = ''
+    setTracking(false)
+    setAwaitingStart(false)
+  }, [vmId])
+
+  useEffect(() => {
+    if (awaitingStart) return
     const st = cc?.status
-    if (!st || st === 'running') {
-      if (st === 'running') seen.current = 'running'
+    if (q.isError) {
+      if (tracking) setTracking(false)
       return
     }
+    if (!st || st === 'running') {
+      if (st === 'running') {
+        seen.current = 'running'
+        if (!tracking) setTracking(true)
+      } else if (tracking && !q.isFetching) {
+        setTracking(false)
+      }
+      return
+    }
+    if (tracking) setTracking(false)
     if (seen.current !== 'running') return
     seen.current = st
     if (st === 'ok') {
@@ -193,9 +221,12 @@ export function OfficialCcCard({
       const hint = officialCcErrorHint(cc?.error)
       toast.error((cc?.error || '官方初装失败') + (hint ? `。${hint}` : ''))
     }
-    qc.invalidateQueries({ queryKey: vmQueryOptions(vmId).queryKey })
+    qc.invalidateQueries({
+      queryKey: vmQueryOptions(vmId).queryKey,
+      exact: true,
+    })
     qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey })
-  }, [cc, qc, vmId])
+  }, [awaitingStart, cc, q.isError, q.isFetching, qc, tracking, vmId])
 
   const run = useMutation({
     mutationFn: () =>
@@ -203,8 +234,13 @@ export function OfficialCcCard({
         method: 'POST',
         body: JSON.stringify({ force: true, manual: true }),
       }),
+    onMutate: () => {
+      setAwaitingStart(true)
+    },
     onSuccess: (r) => {
       const d = (r as { scheduled?: boolean; reason?: string }) || {}
+      const shouldTrack =
+        d.scheduled !== false || d.reason === 'already_running'
       if (d.scheduled === false && d.reason === 'already_initialized') {
         toast.success('当前实例已初装过，未再跑官方 CLI')
       } else if (d.scheduled === false && d.reason === 'disabled') {
@@ -220,9 +256,45 @@ export function OfficialCcCard({
       } else {
         toast.success('已排入官方初装，正在跟踪进度')
       }
-      qc.invalidateQueries({ queryKey: key })
+      if (!shouldTrack) {
+        setAwaitingStart(false)
+        void qc.invalidateQueries({ queryKey: key })
+        return
+      }
+      setTracking(true)
+      void qc
+        .fetchQuery({
+          ...officialCcBootstrapQueryOptions(vmId, true),
+          staleTime: 0,
+        })
+        .then(
+          (fresh) => {
+            if (!mountedRef.current) return
+            const nextStatus = fresh?.status?.status
+            if (
+              nextStatus === 'running' ||
+              nextStatus === 'ok' ||
+              nextStatus === 'error'
+            ) {
+              // 若后台在首次 GET 返回前已完成，仍保留 running 标记以触发一次终态提示与详情刷新。
+              seen.current = 'running'
+            } else {
+              setTracking(false)
+            }
+          },
+          () => {
+            if (!mountedRef.current) return
+            setTracking(false)
+          }
+        )
+        .finally(() => {
+          if (mountedRef.current) setAwaitingStart(false)
+        })
     },
-    onError: (e: Error) => toast.error(e.message || '官方初装失败'),
+    onError: (e: Error) => {
+      setAwaitingStart(false)
+      toast.error(e.message || '官方初装失败')
+    },
   })
 
   const tone = toneOf(cc?.status)

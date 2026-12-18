@@ -1,7 +1,7 @@
-import { type ReactNode } from 'react'
+import { type ReactElement, type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useCreateExit } from './create-exit-field'
 import { VmDetailBody, VmDetailPage } from './detail-page'
 import { VmListEmptyState, VmListPage } from './list-page'
@@ -366,5 +366,445 @@ describe('VM today sort wording and query convergence', () => {
     expect(filteredEmpty).toContain('没有符合当前筛选的槽位。')
     expect(filteredEmpty).toContain('>清除筛选<')
     expect(filteredEmpty).not.toContain('>创建<')
+  })
+})
+
+describe('OfficialCcCard cross-tab progress tracking', () => {
+  afterEach(() => {
+    vi.resetModules()
+    vi.doUnmock('react')
+    vi.doUnmock('@tanstack/react-query')
+    vi.doUnmock('sonner')
+    vi.doUnmock('@/lib/api')
+  })
+
+  async function setupStatefulOfficialCcCard() {
+    vi.resetModules()
+    const states: unknown[] = []
+    const refs: Array<{ current: unknown }> = []
+    const memos: Array<{ value: unknown; deps?: readonly unknown[] }> = []
+    const effects: Array<{
+      deps?: readonly unknown[]
+      cleanup?: (() => void) | void
+      fn: () => void | (() => void)
+    }> = []
+    const stores: Array<{
+      sub?: unknown
+      unsub?: (() => void) | void
+    }> = []
+    let cursor = { s: 0, r: 0, m: 0, e: 0, u: 0 }
+    let rerenderRequested = false
+    const sameDeps = (prev?: readonly unknown[], next?: readonly unknown[]) =>
+      !!prev &&
+      !!next &&
+      prev.length === next.length &&
+      prev.every((v, i) => Object.is(v, next[i]))
+
+    const actualReact = await vi.importActual<typeof import('react')>('react')
+    const seenQueryOpts: Array<{
+      queryKey?: readonly unknown[]
+      enabled?: boolean
+      subscribed?: boolean
+      refetchInterval?: unknown
+    }> = []
+    let hookImpls: {
+      useRef: <T>(v: T) => { current: T }
+      useEffect: (
+        fn: () => void | (() => void),
+        deps?: readonly unknown[]
+      ) => void
+      useSyncExternalStore: <T>(
+        sub: (cb: () => void) => () => void,
+        snap: () => T
+      ) => T
+    } = null!
+    const reactHooks = {
+      ...actualReact,
+      useState: (initial: unknown) => {
+        const idx = cursor.s++
+        if (idx >= states.length) {
+          states[idx] =
+            typeof initial === 'function'
+              ? (initial as () => unknown)()
+              : initial
+        }
+        const setter = (next: unknown) => {
+          const prev = states[idx]
+          const resolved =
+            typeof next === 'function'
+              ? (next as (p: unknown) => unknown)(prev)
+              : next
+          if (!Object.is(prev, resolved)) {
+            states[idx] = resolved
+            rerenderRequested = true
+          }
+        }
+        return [states[idx], setter] as const
+      },
+      useRef: <T,>(initial: T) => {
+        const idx = cursor.r++
+        if (idx >= refs.length) refs[idx] = { current: initial }
+        return refs[idx] as { current: T }
+      },
+      useMemo: (factory: () => unknown, deps?: readonly unknown[]) => {
+        const idx = cursor.m++
+        const prev = memos[idx]
+        if (prev && sameDeps(prev.deps, deps)) return prev.value
+        const value = factory()
+        memos[idx] = { value, deps }
+        return value
+      },
+      useCallback: (fn: unknown, deps?: readonly unknown[]) => {
+        const idx = cursor.m++
+        const prev = memos[idx]
+        if (prev && sameDeps(prev.deps, deps)) return prev.value
+        memos[idx] = { value: fn, deps }
+        return fn
+      },
+      useEffect: (fn: () => void | (() => void), deps?: readonly unknown[]) => {
+        const idx = cursor.e++
+        const prev = effects[idx]
+        if (!prev || !sameDeps(prev.deps, deps)) {
+          effects[idx] = { ...prev, deps, fn }
+        }
+      },
+      useSyncExternalStore: <T,>(
+        subscribe: (cb: () => void) => () => void,
+        getSnapshot: () => T
+      ) => {
+        const idx = cursor.u++
+        const slot = (stores[idx] ??= {})
+        if (slot.sub !== subscribe) {
+          slot.unsub?.()
+          slot.sub = subscribe
+          slot.unsub = subscribe(() => {
+            rerenderRequested = true
+          })
+        }
+        return getSnapshot()
+      },
+    }
+    hookImpls = reactHooks
+    vi.doMock('react', () => reactHooks)
+
+    const apiMock = vi.fn()
+    vi.doMock('@/lib/api', () => ({ api: apiMock, isApiError: () => false }))
+    const toastMock = {
+      success: vi.fn(),
+      error: vi.fn(),
+      info: vi.fn(),
+      warning: vi.fn(),
+    }
+    vi.doMock('sonner', () => ({ toast: toastMock }))
+
+    const actualRQ = await vi.importActual<
+      typeof import('@tanstack/react-query')
+    >('@tanstack/react-query')
+    const client = new actualRQ.QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    vi.doMock('@tanstack/react-query', () => ({
+      ...actualRQ,
+      useQueryClient: () => client,
+      useQuery: ((opts: {
+        queryKey?: readonly unknown[]
+        enabled?: boolean
+        subscribed?: boolean
+        refetchInterval?: unknown
+      }) => {
+        seenQueryOpts.push(opts)
+        const defaulted = client.defaultQueryOptions(opts as never)
+        const observerRef = hookImpls.useRef<InstanceType<
+          typeof actualRQ.QueryObserver
+        > | null>(null)
+        if (!observerRef.current) {
+          observerRef.current = new actualRQ.QueryObserver(client, defaulted)
+        }
+        const observer = observerRef.current
+        const subscribe = reactHooks.useCallback(
+          (cb: () => void) =>
+            opts.subscribed === false ? () => {} : observer.subscribe(cb),
+          [observer, opts.subscribed === false]
+        ) as (cb: () => void) => () => void
+        hookImpls.useEffect(() => {
+          observer.setOptions(defaulted)
+        })
+        const result = hookImpls.useSyncExternalStore(subscribe, () =>
+          observer.getOptimisticResult(defaulted)
+        )
+        return result
+      }) as typeof actualRQ.useQuery,
+      useMutation: ((opts: Record<string, unknown>) => {
+        const observerRef = hookImpls.useRef<InstanceType<
+          typeof actualRQ.MutationObserver
+        > | null>(null)
+        if (!observerRef.current) {
+          observerRef.current = new actualRQ.MutationObserver(
+            client,
+            opts as never
+          )
+        }
+        const observer = observerRef.current
+        observer.setOptions(opts as never)
+        const subscribe = reactHooks.useCallback(
+          (cb: () => void) => observer.subscribe(cb),
+          [observer]
+        ) as (cb: () => void) => () => void
+        const result = hookImpls.useSyncExternalStore(subscribe, () =>
+          observer.getCurrentResult()
+        )
+        return {
+          ...result,
+          mutate: (vars: unknown) => {
+            void observer.mutate(vars as never).catch(() => {})
+          },
+        }
+      }) as unknown as typeof actualRQ.useMutation,
+    }))
+
+    const { OfficialCcCard } = await import('./official-cc-card')
+
+    let lastProps = { vmId: 'vm-01', enabled: false }
+    let lastTree: ReactElement | null = null
+    const ranEffects = new WeakSet<object>()
+
+    const renderOnce = (props: { vmId: string; enabled: boolean }) => {
+      lastProps = props
+      cursor = { s: 0, r: 0, m: 0, e: 0, u: 0 }
+      rerenderRequested = false
+      lastTree = OfficialCcCard(props) as ReactElement
+      for (const eff of effects) {
+        if (!ranEffects.has(eff)) {
+          ranEffects.add(eff)
+          eff.cleanup?.()
+          eff.cleanup = eff.fn()
+        }
+      }
+      return lastTree
+    }
+
+    const flush = async (props = lastProps) => {
+      let guard = 0
+      do {
+        renderOnce(props)
+        await Promise.resolve()
+        await Promise.resolve()
+      } while (rerenderRequested && guard++ < 15)
+    }
+
+    const findButtons = (
+      node: ReactNode,
+      pred: (el: ReactElement<Record<string, unknown>>) => boolean
+    ): Array<ReactElement<Record<string, unknown>>> => {
+      if (!node || typeof node !== 'object') return []
+      if (Array.isArray(node)) return node.flatMap((c) => findButtons(c, pred))
+      const el = node as ReactElement<Record<string, unknown>>
+      const out = pred(el) ? [el] : []
+      return [...out, ...findButtons(el.props?.children as ReactNode, pred)]
+    }
+
+    const latestBootstrapQueryOpts = () =>
+      [...seenQueryOpts]
+        .reverse()
+        .find(
+          (q) =>
+            JSON.stringify(q.queryKey) ===
+            JSON.stringify(['panel', 'vm', 'vm-01', 'official-cc'])
+        )
+
+    const unmount = () => {
+      for (const slot of stores) slot.unsub?.()
+      for (const eff of effects) eff.cleanup?.()
+    }
+
+    return {
+      client,
+      apiMock,
+      toastMock,
+      flush,
+      findButtons,
+      latestBootstrapQueryOpts,
+      getTree: () => lastTree,
+      unmount,
+    }
+  }
+
+  it('keeps zero requests when account tab is unvisited, and tracks running job across tabs to ok/error then stops polling', async () => {
+    const h = await setupStatefulOfficialCcCard()
+    try {
+      h.apiMock.mockImplementation(async () => ({
+        status: { status: 'running', step: 'hello' },
+      }))
+
+      // 1. 未访问账号页签（enabled=false）：零请求
+      await h.flush({ vmId: 'vm-01', enabled: false })
+      expect(h.apiMock).not.toHaveBeenCalled()
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+
+      // 2. 切入账号页签（enabled=true），观测到 running
+      await h.flush({ vmId: 'vm-01', enabled: true })
+      await new Promise((r) => setTimeout(r, 0))
+      await h.flush({ vmId: 'vm-01', enabled: true })
+      expect(h.apiMock).toHaveBeenCalledTimes(1)
+      const q = h.client
+        .getQueryCache()
+        .find({ queryKey: ['panel', 'vm', 'vm-01', 'official-cc'] })
+      expect(q).toBeDefined()
+      const intervalFn = h.latestBootstrapQueryOpts()?.refetchInterval as (
+        query: unknown
+      ) => number | false
+      expect(intervalFn(q)).toBe(2500)
+
+      // 3. 切回概览页签（enabled=false）：因为已观测到 running，仍保持 enabled=true 跟踪
+      await h.flush({ vmId: 'vm-01', enabled: false })
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
+      expect(intervalFn(q)).toBe(2500)
+
+      // 4. 下一次轮询返回终态 ok（模拟定时器触发 refetch）：发完成提示、失效详情/概览、停止轮询并关闭查询
+      h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
+      h.client.setQueryData(['panel', 'dashboard'], { ok: true })
+      h.apiMock.mockImplementation(async () => ({
+        status: {
+          status: 'ok',
+          subscription_type: 'max',
+          telemetry_official: true,
+        },
+      }))
+      await q?.fetch()
+      await h.flush({ vmId: 'vm-01', enabled: false })
+
+      expect(h.toastMock.success).toHaveBeenCalledWith(
+        '官方初装完成 · max · 遥测已对齐'
+      )
+      expect(
+        h.client.getQueryState(['panel', 'vm', 'vm-01'])?.isInvalidated
+      ).toBe(true)
+      expect(
+        h.client.getQueryState(['panel', 'dashboard'])?.isInvalidated
+      ).toBe(true)
+      expect(intervalFn(q)).toBe(false)
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('tracks cross-tab running job to error terminal state and stops polling', async () => {
+    const h = await setupStatefulOfficialCcCard()
+    try {
+      h.apiMock.mockResolvedValueOnce({
+        status: { status: 'running', step: 'login' },
+      })
+      await h.flush({ vmId: 'vm-01', enabled: true })
+      await new Promise((r) => setTimeout(r, 0))
+      await h.flush({ vmId: 'vm-01', enabled: true })
+
+      await h.flush({ vmId: 'vm-01', enabled: false })
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
+
+      h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
+      h.client.setQueryData(['panel', 'dashboard'], { ok: true })
+      h.apiMock.mockResolvedValueOnce({
+        status: { status: 'error', error: 'timed out' },
+      })
+      const q = h.client
+        .getQueryCache()
+        .find({ queryKey: ['panel', 'vm', 'vm-01', 'official-cc'] })
+      await q?.fetch()
+      await h.flush({ vmId: 'vm-01', enabled: false })
+
+      expect(h.toastMock.error).toHaveBeenCalledWith(
+        'timed out。首次对话超时，可在本页重新执行一次官方初装。'
+      )
+      expect(
+        h.client.getQueryState(['panel', 'vm', 'vm-01'])?.isInvalidated
+      ).toBe(true)
+      expect(
+        h.client.getQueryState(['panel', 'dashboard'])?.isInvalidated
+      ).toBe(true)
+      const intervalFn = h.latestBootstrapQueryOpts()?.refetchInterval as (
+        query: unknown
+      ) => number | false
+      expect(intervalFn(q)).toBe(false)
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('continues tracking if user switches tab before POST returns and finishes at ok', async () => {
+    const h = await setupStatefulOfficialCcCard()
+    try {
+      let resolvePost: (v: unknown) => void = () => {}
+      const postPromise = new Promise((res) => {
+        resolvePost = res
+      })
+      h.apiMock.mockImplementation(
+        async (path: string, init?: { method?: string }) => {
+          if (init?.method === 'POST') return postPromise
+          if (path.endsWith('/official-cc-bootstrap')) {
+            return { status: { status: 'ok', subscription_type: 'pro' } }
+          }
+          return {}
+        }
+      )
+
+      // 1. 打开账号页签，旧状态为 ok
+      await h.flush({ vmId: 'vm-01', enabled: true })
+      await new Promise((r) => setTimeout(r, 0))
+      await h.flush({ vmId: 'vm-01', enabled: true })
+      expect(h.toastMock.success).not.toHaveBeenCalled()
+
+      // 2. 点击「重新执行官方初装」，POST 尚未返回时就切走页签（enabled=false）
+      const buttons = h.findButtons(
+        h.getTree(),
+        (el) => typeof el.props?.onClick === 'function'
+      )
+      const runBtn = buttons[0]
+      expect(runBtn).toBeDefined()
+      ;(runBtn.props.onClick as () => void)()
+      await h.flush({ vmId: 'vm-01', enabled: false })
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
+
+      // 3. POST 返回已排队，随后 GET 读到 running，再下一轮 GET 读到 ok
+      h.apiMock.mockImplementation(async (path: string) => {
+        if (path.endsWith('/official-cc-bootstrap')) {
+          return { status: { status: 'running', step: 'hello' } }
+        }
+        return {}
+      })
+      resolvePost({ scheduled: true })
+      await new Promise((r) => setTimeout(r, 0))
+      await h.flush({ vmId: 'vm-01', enabled: false })
+      expect(h.toastMock.success).toHaveBeenCalledWith(
+        '已排入官方初装，正在跟踪进度'
+      )
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
+
+      // 4. 终态 ok 后提示并停止轮询
+      h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
+      h.apiMock.mockImplementation(async (path: string) => {
+        if (path.endsWith('/official-cc-bootstrap')) {
+          return { status: { status: 'ok', subscription_type: 'max' } }
+        }
+        return {}
+      })
+      const q = h.client
+        .getQueryCache()
+        .find({ queryKey: ['panel', 'vm', 'vm-01', 'official-cc'] })
+      await q?.fetch()
+      const callsBeforeFinishFlush = h.apiMock.mock.calls.length
+      await h.flush({ vmId: 'vm-01', enabled: false })
+
+      expect(h.toastMock.success).toHaveBeenCalledWith('官方初装完成 · max')
+      expect(h.apiMock).toHaveBeenCalledTimes(callsBeforeFinishFlush)
+      const intervalFn = h.latestBootstrapQueryOpts()?.refetchInterval as (
+        query: unknown
+      ) => number | false
+      expect(intervalFn(q)).toBe(false)
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+    } finally {
+      h.unmount()
+    }
   })
 })
