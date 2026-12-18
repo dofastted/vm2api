@@ -3163,7 +3163,6 @@ pub struct GeminiUpstreamEventDecoder {
     emitted_message_start: bool,
     next_block_index: u32,
     active_thinking_idx: Option<u32>,
-    last_thinking_idx: Option<u32>,
     active_text_idx: Option<u32>,
     tool_call_seq: u32,
     saw_tool_call: bool,
@@ -3611,7 +3610,6 @@ impl GeminiUpstreamEventDecoder {
                 None => {
                     let i = self.alloc_block_index();
                     self.active_thinking_idx = Some(i);
-                    self.last_thinking_idx = Some(i);
                     out.push(FlatStreamEvent::ThinkingStart {
                         index: i,
                         item_id: None,
@@ -4271,7 +4269,6 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
                                 None => {
                                     let i = self.alloc_block_index();
                                     self.active_thinking_idx = Some(i);
-                                    self.last_thinking_idx = Some(i);
                                     out.push(FlatStreamEvent::ThinkingStart {
                                         index: i,
                                         item_id: None,
