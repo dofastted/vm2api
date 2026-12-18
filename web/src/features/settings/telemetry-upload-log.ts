@@ -25,7 +25,9 @@ function isIsoDatetime(value: unknown): value is string {
   const m = ISO_DATETIME_RE.exec(value)
   if (!m) return false
   const [year, month, day, hour, minute, second] = m.slice(1).map(Number)
-  const d = new Date(Date.UTC(year, month - 1, day, hour, minute, second))
+  const d = new Date(0)
+  d.setUTCFullYear(year, month - 1, day)
+  d.setUTCHours(hour, minute, second, 0)
   return (
     d.getUTCFullYear() === year &&
     d.getUTCMonth() === month - 1 &&

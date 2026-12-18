@@ -371,11 +371,24 @@ describe('native policy acknowledgment', () => {
       { at: '2026-12-05T19:10:00+08:00', ok: true, events: 1, error: null },
       { at: '2026-12-05T19:10:00', ok: true, events: 1, error: null },
       { at: '2026-02-30T00:00:00Z', ok: true, events: 1, error: null },
+      { at: '0001-02-29T10:00:00Z', ok: true, events: 1, error: null },
+      { at: '1900-02-29T10:00:00Z', ok: true, events: 1, error: null },
       { at: '2026-12-05T19:10:00Z', ok: true, events: 1001, error: null },
       { at: '2026-12-05T19:10:00Z', ok: true, events: 1.5, error: null },
       { at: '2026-12-05T19:10:00Z', ok: false, events: 0, error: 'BAD_ERR' },
     ]) {
       expect(parseUploadLine(JSON.stringify(bad))).toBeNull()
+    }
+    for (const validAt of [
+      '0099-12-05T19:10:00Z',
+      '0000-02-29T10:00:00Z',
+      '2000-02-29T10:00:00Z',
+    ]) {
+      const lowYearParsed = parseUploadLine(
+        JSON.stringify({ at: validAt, ok: true, events: 1, error: null })
+      )
+      expect(lowYearParsed).not.toBeNull()
+      expect(lowYearParsed?.at).toBe(Date.parse(validAt))
     }
     expect(
       parseUploadLine(
