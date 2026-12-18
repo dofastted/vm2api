@@ -44,6 +44,11 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { EmptyState } from '@/components/empty-state'
 import { PageHeader } from '@/components/page-header'
@@ -281,20 +286,18 @@ export function PoolsListPage() {
             variant='outline'
             size='sm'
             onClick={() => void refresh()}
-            disabled={poolsQ.isFetching}
+            loading={poolsQ.isFetching}
           >
-            <RefreshCw
-              className={cn('size-3.5', poolsQ.isFetching && 'animate-spin')}
-            />
+            <RefreshCw className='size-3.5' aria-hidden='true' />
             刷新
           </Button>
           <Button
-            variant='outline'
+            variant='destructive-outline'
             size='sm'
             onClick={() => setResetConfirmOpen(true)}
             disabled={resetPresetsMut.isPending}
           >
-            <RotateCcw className='size-3.5' />
+            <RotateCcw className='size-3.5' aria-hidden='true' />
             恢复默认提示词池
           </Button>
           <Button size='sm' onClick={() => setCreateOpen(true)}>
@@ -378,16 +381,18 @@ export function PoolsListPage() {
         >
           {(['anthropic', 'openai', 'google'] as const).map((key) => {
             const stat = overview.byMainPool[key]
+            const active = providerFilter === key
             return (
               <button
                 key={key}
                 type='button'
+                aria-pressed={active}
                 onClick={() =>
                   setProviderFilter(providerFilter === key ? 'all' : key)
                 }
                 className={cn(
-                  'inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 tabular-nums transition-colors',
-                  providerFilter === key
+                  'relative inline-flex min-h-6 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 tabular-nums transition-colors pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
+                  active
                     ? 'border-primary bg-primary/5 text-foreground'
                     : 'bg-card hover:border-primary/40'
                 )}
@@ -441,18 +446,20 @@ export function PoolsListPage() {
           </div>
 
           <div className='flex flex-wrap items-center gap-2'>
-            <div className='relative min-w-[200px] flex-1 sm:max-w-xs'>
+            <search className='relative min-w-[200px] flex-1 sm:max-w-xs'>
               <Search
                 className='pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground'
-                aria-hidden
+                aria-hidden='true'
               />
               <Input
+                type='search'
+                aria-label='搜索分组池'
                 value={queryText}
                 onChange={(e) => setQueryText(e.target.value)}
                 placeholder='搜索名称 / Slug / 套餐标签…'
                 className='h-8 pl-8 text-xs'
               />
-            </div>
+            </search>
 
             <Select value={planFilter} onValueChange={setPlanFilter}>
               <SelectTrigger className='h-8 w-36 text-xs' aria-label='套餐标签'>
@@ -541,6 +548,7 @@ export function PoolsListPage() {
                   setQueryText('')
                 }}
               >
+                <RotateCcw className='size-3.5' aria-hidden='true' />
                 重置筛选
               </Button>
             ) : null}
@@ -584,12 +592,22 @@ export function PoolsListPage() {
                             {pool.name}
                           </Link>
                           {pool.exclusive_members ? (
-                            <span title='成员独占池'>
-                              <Lock
-                                className='size-3.5 shrink-0 text-muted-foreground'
-                                aria-label='成员独占池'
-                              />
-                            </span>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <span
+                                  tabIndex={0}
+                                  role='img'
+                                  aria-label='成员独占池'
+                                  className='inline-flex items-center rounded-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+                                >
+                                  <Lock
+                                    className='size-3.5 shrink-0 text-muted-foreground'
+                                    aria-hidden='true'
+                                  />
+                                </span>
+                              </TooltipTrigger>
+                              <TooltipContent>成员独占池</TooltipContent>
+                            </Tooltip>
                           ) : null}
                         </CardTitle>
                         <CardDescription className='mt-0.5 truncate font-mono text-[11px]'>
@@ -655,6 +673,12 @@ export function PoolsListPage() {
                       </div>
                       <Progress
                         value={metrics.concurrencyPct}
+                        aria-label='并发水位'
+                        aria-valuetext={
+                          metrics.maxConcurrency > 0
+                            ? `${metrics.inflight} / ${metrics.maxConcurrency}（${metrics.concurrencyPct}%）`
+                            : `${metrics.inflight} / —`
+                        }
                         className='h-1.5'
                       />
                     </div>
@@ -718,13 +742,15 @@ export function PoolsListPage() {
                           调度策略 · 溢出
                         </div>
                         <div className='mt-0.5 truncate font-mono text-[11px] tabular-nums'>
-                          {pool.intra_tier_strategy === 'fill'
-                            ? '填充'
-                            : pool.intra_tier_strategy === 'cache_first'
-                              ? '缓存优先'
-                              : pool.intra_tier_strategy === 'ordered'
-                                ? '顺序'
-                                : '平衡'}{' '}
+                          {pool.intra_tier_strategy === 'inherit'
+                            ? '跟随全局'
+                            : pool.intra_tier_strategy === 'fill'
+                              ? '填充'
+                              : pool.intra_tier_strategy === 'cache_first'
+                                ? '缓存优先'
+                                : pool.intra_tier_strategy === 'ordered'
+                                  ? '顺序'
+                                  : '平衡'}{' '}
                           · {fmtRatePct(metrics.spillRate)}{' '}
                           {pool.session_overflow_policy === 'spill_immediately'
                             ? '满了就换'
@@ -753,24 +779,26 @@ export function PoolsListPage() {
                   </CardContent>
 
                   <CardFooter className='mt-auto flex items-center justify-between gap-2 border-t px-4 pt-3'>
-                    <div className='flex items-center gap-1'>
+                    <div className='flex items-center gap-1.5'>
                       <Button
                         size='sm'
                         variant='ghost'
                         className='h-7 px-2 text-xs'
+                        aria-label={`编辑分组池 ${pool.name}`}
                         onClick={() => setEditing(pool)}
                       >
-                        <Pencil className='size-3.5' />
+                        <Pencil className='size-3.5' aria-hidden='true' />
                         编辑
                       </Button>
                       <Button
                         size='sm'
-                        variant='ghost'
-                        className='h-7 px-2 text-xs text-destructive hover:text-destructive'
+                        variant='destructive-outline'
+                        className='h-7 px-2 text-xs'
+                        aria-label={`删除分组池 ${pool.name}`}
                         onClick={() => setDeleting(pool)}
                       >
-                        <Trash2 className='size-3.5' />
-                        删除
+                        <Trash2 className='size-3.5' aria-hidden='true' />
+                        删除分组池
                       </Button>
                     </div>
                     <Button
@@ -779,9 +807,13 @@ export function PoolsListPage() {
                       variant='outline'
                       className='h-7 text-xs'
                     >
-                      <Link to='/pools/$poolId' params={{ poolId: pool.id }}>
+                      <Link
+                        to='/pools/$poolId'
+                        params={{ poolId: pool.id }}
+                        aria-label={`进入详情：${pool.name}`}
+                      >
                         进入详情
-                        <ArrowRight className='size-3.5' />
+                        <ArrowRight className='size-3.5' aria-hidden='true' />
                       </Link>
                     </Button>
                   </CardFooter>
@@ -844,7 +876,7 @@ export function PoolsListPage() {
             ) : null}
           </div>
         }
-        confirmText={hasActiveKeysOnDelete ? '仍尝试删除' : '确认删除'}
+        confirmText={hasActiveKeysOnDelete ? '仍尝试删除' : '删除分组池'}
         cancelBtnText='取消'
         destructive
         isLoading={deleteMut.isPending}
@@ -858,8 +890,9 @@ export function PoolsListPage() {
         onOpenChange={setResetConfirmOpen}
         title='恢复默认提示词池'
         desc='将按默认模板恢复官方最简提示词池、完整官方提示词池与零注入池；已有成员、模型白名单、遮蔽开关与密钥绑定均保留。'
-        confirmText='确认恢复'
+        confirmText='恢复默认提示词池'
         cancelBtnText='取消'
+        destructive
         isLoading={resetPresetsMut.isPending}
         handleConfirm={() => resetPresetsMut.mutate()}
       />

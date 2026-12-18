@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { type ComponentProps, useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   JevEndpointKey,
@@ -6,7 +6,7 @@ import type {
   JevPrescreenConfig,
   PolicyQuestion,
 } from '@/types/panel-routing'
-import { ChevronDown } from 'lucide-react'
+import { ChevronDown, Plus } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
@@ -18,13 +18,38 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { StatusMark } from '@/components/status-mark'
 import { SaveBar } from '@/features/settings/save-bar'
-import { FieldLine, Group, ToggleItem, ToggleList } from './blocks'
+import {
+  ActionConfirm,
+  COARSE_TARGET_CLASS,
+  FieldLine,
+  Group,
+  LoadError,
+  LoadingPulse,
+  MoreDotsIcon,
+  NumericDraftInput,
+  type PendingRiskAction,
+  ResetButton,
+  ToggleItem,
+  ToggleList,
+  TrashButton,
+} from './blocks'
 import { jevKeyStatusTone } from './model'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 import { QuestionBank } from './question-bank'
@@ -255,6 +280,9 @@ export function ModelSettings({
   const [prescreenOpen, setPrescreenOpen] = useState(defaultPrescreenOpen)
   const [prescreenApiKey, setPrescreenApiKey] = useState('')
   const [clearPrescreenApiKey, setClearPrescreenApiKey] = useState(false)
+  const [pendingAction, setPendingAction] = useState<PendingRiskAction | null>(
+    null
+  )
   const [synced, setSynced] = useState(() =>
     q.data ? savedBases(q.data).join('\n') : ''
   )
@@ -376,102 +404,67 @@ export function ModelSettings({
   const runCheck = async (form: EndpointForm, kind: 'probe' | 'quota') => {
     if (!draft) return
     const base = form.base_url.trim()
-    if (!base) {
-      toast.error('先填模型地址')
-      return
-    }
+    if (!base) return toast.error('先填模型地址')
     setPending((prev) => ({ ...prev, [form.uid]: kind }))
     try {
-      const typed = form.keys.map((key) => key.trim()).filter(Boolean)
-      const path =
-        kind === 'probe'
-          ? '/api/panel/jev-intercept/probe'
-          : '/api/panel/jev-intercept/quota'
       const data = await api<{
         results: Array<ProbeRow | QuotaRow>
         omitted: number
-      }>(path, {
+      }>(`/api/panel/jev-intercept/${kind}`, {
         method: 'POST',
         body: JSON.stringify({
           base_url: base,
-          api_keys: typed,
+          api_keys: form.keys.map((key) => key.trim()).filter(Boolean),
           model: draft.model,
-          ...(kind === 'probe' && {
-            typesafe_long_context: longContext,
-          }),
+          ...(kind === 'probe' && { typesafe_long_context: longContext }),
           timeout_ms: Number(timeoutMs) || 4000,
         }),
       })
       const results = data.results || []
       const omitted = data.omitted ? `\n还有 ${data.omitted} 把这次没测。` : ''
-      if (kind === 'probe') {
-        const rows = results as ProbeRow[]
-        setLive((prev) => {
-          const next = { ...prev }
-          for (const row of rows) {
-            if (row.key_fingerprint)
-              next[row.key_fingerprint] = probeStatus(row)
-          }
-          return next
-        })
-        const ok =
-          rows.length > 0 && rows.every((row) => row.baseline_ok === true)
-        setChecks((prev) => ({
-          ...prev,
-          [form.uid]: {
-            ok,
-            text:
-              rows
-                .map((row) => {
-                  const name = row.masked_key || '无 Key'
-                  const scores =
-                    row.safe_score == null && row.unsafe_score == null
-                      ? ''
-                      : `（安全 ${scoreOf(row.safe_score)}，违规 ${scoreOf(row.unsafe_score)}）`
-                  return `${name}：${row.message}${scores}`
-                })
-                .join('\n') + omitted,
-          },
-        }))
-      } else {
-        const rows = results as QuotaRow[]
-        setLive((prev) => {
-          const next = { ...prev }
-          for (const row of rows) {
-            if (
-              row.key_fingerprint &&
-              (row.status === 'auth_error' ||
-                row.status === 'insufficient_balance')
-            )
-              next[row.key_fingerprint] = row.status
-          }
-          return next
-        })
-        const ok =
-          rows.length > 0 && rows.every((row) => row.status === 'normal')
-        setChecks((prev) => ({
-          ...prev,
-          [form.uid]: {
-            ok,
-            text:
-              rows
-                .map((row) => {
-                  const name = row.masked_key || '无 Key'
-                  const money =
-                    row.remaining == null
-                      ? row.message
-                      : `剩余 ${row.remaining}${row.unit ? ` ${row.unit}` : ''}`
-                  return `${name}：${money}`
-                })
-                .join('\n') + omitted,
-          },
-        }))
-      }
+      const updates: Record<string, string> = {}
+      const lines = results.map((row) => {
+        const name = row.masked_key || '无 Key'
+        if (kind === 'probe') {
+          const r = row as ProbeRow
+          if (r.key_fingerprint) updates[r.key_fingerprint] = probeStatus(r)
+          const scores =
+            r.safe_score == null && r.unsafe_score == null
+              ? ''
+              : `（安全 ${scoreOf(r.safe_score)}，违规 ${scoreOf(r.unsafe_score)}）`
+          return `${name}：${r.message}${scores}`
+        }
+        const r = row as QuotaRow
+        if (
+          r.key_fingerprint &&
+          (r.status === 'auth_error' || r.status === 'insufficient_balance')
+        ) {
+          updates[r.key_fingerprint] = r.status
+        }
+        return `${name}：${
+          r.remaining == null
+            ? r.message
+            : `剩余 ${r.remaining}${r.unit ? ` ${r.unit}` : ''}`
+        }`
+      })
+      if (Object.keys(updates).length) setLive((p) => ({ ...p, ...updates }))
+      const ok =
+        results.length > 0 &&
+        results.every((row) =>
+          kind === 'probe'
+            ? (row as ProbeRow).baseline_ok === true
+            : (row as QuotaRow).status === 'normal'
+        )
+      setChecks((prev) => ({
+        ...prev,
+        [form.uid]: { ok, text: lines.join('\n') + omitted },
+      }))
       void qc.invalidateQueries({ queryKey: ['panel', 'jev-usage'] })
-      if (kind === 'probe')
+      if (kind === 'probe') {
         void qc.invalidateQueries({
           queryKey: jevInterceptQueryOptions().queryKey,
         })
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : '测试失败'
       setChecks((prev) => ({
@@ -563,15 +556,8 @@ export function ModelSettings({
     })
   }
 
-  if (q.error) {
-    return (
-      <p className='p-4 text-sm text-destructive' role='alert'>
-        {(q.error as Error).message}
-      </p>
-    )
-  }
-  if (!draft || !forms)
-    return <div className='h-40 animate-pulse bg-muted/40' />
+  if (q.error) return <LoadError error={q.error} />
+  if (!draft || !forms) return <LoadingPulse />
 
   const restoreScore = () => {
     const defaults = draft.defaults
@@ -615,30 +601,32 @@ export function ModelSettings({
         hint='前三关都没拦的正文才会送到这里。没配地址时这一关跳过。'
       >
         <ToggleList>
-          <ToggleItem
-            label='决策模型'
-            desc={`内置 4 题（含蒸馏），支持自定义至 24 题。非色情/蒸馏单题在阈值下 0.08 容差带内放行；命中色情或低于置信线 0.25 升级阶梯封禁，仅命中蒸馏只封会话 ${sessionBlockLabel}。`}
-          >
-            <Switch
-              checked={draft.enabled}
-              onCheckedChange={(v) => setDraft({ ...draft, enabled: v })}
-            />
-          </ToggleItem>
-          <ToggleItem
-            label='失败放行'
-            desc='模型暂时不可用时允许出站。已确认超限、长上下文材料不完整或长上下文接口返回 400 时仍会拦截本次请求，不计违规。'
-          >
-            <Switch
-              checked={draft.fail_open !== false}
-              onCheckedChange={(v) => setDraft({ ...draft, fail_open: v })}
-            />
-          </ToggleItem>
-          <ToggleItem label='低于阈值拦截' desc='关掉则高于阈值才拦'>
-            <Switch
-              checked={draft.block_if_below !== false}
-              onCheckedChange={(v) => setDraft({ ...draft, block_if_below: v })}
-            />
-          </ToggleItem>
+          {(
+            [
+              [
+                '决策模型',
+                `内置 4 题（含蒸馏），支持自定义至 24 题。非色情/蒸馏单题在阈值下 0.08 容差带内放行；命中色情或低于置信线 0.25 升级阶梯封禁，仅命中蒸馏只封会话 ${sessionBlockLabel}。`,
+                draft.enabled,
+                (v: boolean) => setDraft({ ...draft, enabled: v }),
+              ],
+              [
+                '失败放行',
+                '模型暂时不可用时允许出站。已确认超限、长上下文材料不完整或长上下文接口返回 400 时仍会拦截本次请求，不计违规。',
+                draft.fail_open !== false,
+                (v: boolean) => setDraft({ ...draft, fail_open: v }),
+              ],
+              [
+                '低于阈值拦截',
+                '关掉则高于阈值才拦',
+                draft.block_if_below !== false,
+                (v: boolean) => setDraft({ ...draft, block_if_below: v }),
+              ],
+            ] as const
+          ).map(([label, desc, checked, onChange]) => (
+            <ToggleItem key={label} label={label} desc={desc}>
+              <Switch checked={checked} onCheckedChange={onChange} />
+            </ToggleItem>
+          ))}
         </ToggleList>
       </Group>
 
@@ -677,19 +665,17 @@ export function ModelSettings({
             分类器互斥；异常时固定放行，系统提示词可自定义，拦截阈值沿用下方「打分」中的
             safety_threshold。
           </p>
-          <div className='flex items-center justify-between gap-4'>
-            <div className='min-w-0'>
-              <p className='text-sm'>启用前置小模型预筛</p>
-              <p className='text-xs leading-5 text-muted-foreground'>
-                开启后仅调用自定义 OpenAI /v1/chat/completions
-                模型预筛，不再请求下方原 JEV 分类器；模型异常时固定放行。
-              </p>
-            </div>
+          <ToggleItem
+            className='p-0'
+            htmlFor='jev-prescreen-enabled'
+            label='启用前置小模型预筛'
+            desc='开启后仅调用自定义 OpenAI /v1/chat/completions 模型预筛，不再请求下方原 JEV 分类器；模型异常时固定放行。'
+          >
             <Switch
               checked={Boolean(prescreen.enabled)}
               onCheckedChange={(v) => setPrescreen({ enabled: v })}
             />
-          </div>
+          </ToggleItem>
           <FieldLine label='接口地址' htmlFor='jev-prescreen-base-url'>
             <Input
               id='jev-prescreen-base-url'
@@ -764,20 +750,14 @@ export function ModelSettings({
                 onChange={(e) => setPrescreen({ model: e.target.value })}
               />
             </FieldLine>
-            <div className='space-y-1.5'>
-              <Label htmlFor='jev-prescreen-timeout'>超时 ms</Label>
-              <Input
-                id='jev-prescreen-timeout'
-                type='number'
-                min={200}
-                max={30000}
-                className='tabular-nums'
-                value={prescreen.timeout_ms ?? 5000}
-                onChange={(e) =>
-                  setPrescreen({ timeout_ms: Number(e.target.value) })
-                }
-              />
-            </div>
+            <NumField
+              id='jev-prescreen-timeout'
+              label='超时 ms'
+              min={200}
+              max={30000}
+              value={prescreen.timeout_ms ?? 5000}
+              onCommit={(v) => setPrescreen({ timeout_ms: v })}
+            />
           </div>
           <div className='space-y-1.5'>
             <div className='flex items-center justify-between gap-2'>
@@ -798,15 +778,21 @@ export function ModelSettings({
                 ) : null}
                 {defaultPrescreenPrompt &&
                 prescreen.system_prompt !== defaultPrescreenPrompt ? (
-                  <button
-                    type='button'
-                    className='cursor-pointer text-xs text-muted-foreground underline-offset-4 transition-colors duration-200 hover:text-foreground hover:underline'
+                  <ResetButton
+                    label='恢复默认提示词'
+                    className='h-7 px-2 text-xs'
                     onClick={() =>
-                      setPrescreen({ system_prompt: defaultPrescreenPrompt })
+                      setPendingAction({
+                        title: '恢复默认预筛提示词？',
+                        desc: '将用内置默认值覆盖草稿（保存后生效）。',
+                        confirmText: '恢复默认提示词',
+                        run: () =>
+                          setPrescreen({
+                            system_prompt: defaultPrescreenPrompt,
+                          }),
+                      })
                     }
-                  >
-                    恢复默认
-                  </button>
+                  />
                 ) : null}
               </div>
             </div>
@@ -872,20 +858,26 @@ export function ModelSettings({
                       </Button>
                     ) : null}
                     {forms.length > 1 ? (
-                      <Button
-                        type='button'
-                        variant='ghost'
-                        className='shrink-0 cursor-pointer'
+                      <TrashButton
+                        size='default'
+                        className='shrink-0'
+                        aria-label={`移除地址 ${form.base_url || index + 1}`}
                         onClick={() =>
-                          setForms((prev) =>
-                            prev
-                              ? prev.filter((item) => item.uid !== form.uid)
-                              : prev
-                          )
+                          setPendingAction({
+                            title: `移除地址 ${form.base_url || `#${index + 1}`}？`,
+                            desc: '将从草稿移除该地址及密钥（保存后生效）。',
+                            confirmText: '移除地址',
+                            run: () =>
+                              setForms((prev) =>
+                                prev
+                                  ? prev.filter((item) => item.uid !== form.uid)
+                                  : prev
+                              ),
+                          })
                         }
                       >
-                        移除
-                      </Button>
+                        移除地址
+                      </TrashButton>
                     ) : null}
                   </div>
                 </FieldLine>
@@ -941,26 +933,37 @@ export function ModelSettings({
                       >
                         一键测试
                       </Button>
-                      <Button
-                        type='button'
-                        variant='outline'
-                        className='cursor-pointer'
-                        loading={resumeKeys.isPending}
-                        disabled={!savedKeys.length || resumeKeys.isPending}
-                        onClick={() => resumeKeys.mutate(undefined)}
-                      >
-                        恢复调用
-                      </Button>
-                      <Button
-                        type='button'
-                        variant='outline'
-                        className='cursor-pointer'
-                        loading={pending[form.uid] === 'quota'}
-                        disabled={!!pending[form.uid]}
-                        onClick={() => void runCheck(form, 'quota')}
-                      >
-                        检查剩余额度
-                      </Button>
+                      <DropdownMenu>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                type='button'
+                                variant='outline'
+                                size='icon'
+                                aria-label={`更多 ${form.base_url || `地址 ${index + 1}`} 操作`}
+                              >
+                                <MoreDotsIcon />
+                              </Button>
+                            </DropdownMenuTrigger>
+                          </TooltipTrigger>
+                          <TooltipContent>更多连接与额度操作</TooltipContent>
+                        </Tooltip>
+                        <DropdownMenuContent align='end'>
+                          <DropdownMenuItem
+                            disabled={!savedKeys.length || resumeKeys.isPending}
+                            onSelect={() => resumeKeys.mutate(undefined)}
+                          >
+                            恢复调用
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            disabled={!!pending[form.uid]}
+                            onSelect={() => void runCheck(form, 'quota')}
+                          >
+                            检查剩余额度
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
                     </div>
                     {shownSaved.length ? (
                       <KeyList
@@ -990,20 +993,24 @@ export function ModelSettings({
                                   })
                                 }
                               />
-                              <Button
-                                type='button'
-                                variant='ghost'
-                                className='cursor-pointer'
+                              <TrashButton
+                                aria-label={`删除追加 Key ${realIndex + 1}`}
                                 onClick={() =>
-                                  patchForm(form.uid, {
-                                    keys: form.keys.filter(
-                                      (_, i) => i !== realIndex
-                                    ),
+                                  setPendingAction({
+                                    title: `删除第 ${realIndex + 1} 把追加 Key？`,
+                                    desc: '将移除未保存的追加密钥。',
+                                    confirmText: '删除密钥',
+                                    run: () =>
+                                      patchForm(form.uid, {
+                                        keys: form.keys.filter(
+                                          (_, i) => i !== realIndex
+                                        ),
+                                      }),
                                   })
                                 }
                               >
-                                删除
-                              </Button>
+                                删除密钥
+                              </TrashButton>
                             </div>
                           )
                         })}
@@ -1018,6 +1025,7 @@ export function ModelSettings({
                               patchForm(form.uid, { keys: [...form.keys, ''] })
                             }
                           >
+                            <Plus aria-hidden='true' />
                             再加一把
                           </Button>
                           {savedKeys.length ? (
@@ -1113,20 +1121,14 @@ export function ModelSettings({
               </Button>
             </div>
           </FieldLine>
-          <div className='space-y-1.5'>
-            <Label htmlFor='jev-timeout'>超时 ms</Label>
-            <Input
-              id='jev-timeout'
-              type='number'
-              min={200}
-              max={longContext ? 30000 : 8000}
-              className='tabular-nums'
-              value={timeoutMs}
-              onChange={(e) =>
-                setDraft({ ...draft, timeout_ms: Number(e.target.value) })
-              }
-            />
-          </div>
+          <NumField
+            id='jev-timeout'
+            label='超时 ms'
+            min={200}
+            max={longContext ? 30000 : 8000}
+            value={timeoutMs ?? ''}
+            onCommit={(v) => setDraft({ ...draft, timeout_ms: v })}
+          />
         </div>
         {models.length ? (
           <div className='flex flex-wrap gap-1.5'>
@@ -1134,8 +1136,10 @@ export function ModelSettings({
               <button
                 key={id}
                 type='button'
+                aria-pressed={draft.model === id}
                 className={cn(
-                  'cursor-pointer rounded-md px-2 py-1 font-mono text-xs transition-colors duration-200',
+                  'min-h-6 cursor-pointer rounded-md px-2 py-1 font-mono text-xs transition-colors duration-200 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                  COARSE_TARGET_CLASS,
                   draft.model === id
                     ? 'bg-primary text-primary-foreground'
                     : 'bg-muted text-muted-foreground hover:text-foreground'
@@ -1178,59 +1182,46 @@ export function ModelSettings({
         title='打分'
         hint='高分表示安全。相同正文在去重窗口内不再打模型。阈值越低越不容易误伤。'
         action={
-          <button
-            type='button'
-            className='cursor-pointer text-xs text-muted-foreground underline-offset-4 transition-colors duration-200 hover:text-foreground hover:underline'
-            onClick={restoreScore}
-          >
-            恢复默认
-          </button>
+          <ResetButton
+            label='恢复默认配置'
+            onClick={() =>
+              setPendingAction({
+                title: '恢复默认打分与阈值？',
+                desc: '将重置阈值、去重与送模上限（保存后生效）。',
+                confirmText: '恢复默认配置',
+                run: restoreScore,
+              })
+            }
+          />
         }
       >
         <div className='grid gap-3 sm:grid-cols-3'>
-          <div className='space-y-1.5'>
-            <Label htmlFor='jev-threshold'>阈值</Label>
-            <Input
-              id='jev-threshold'
-              type='number'
-              min={0}
-              max={1}
-              step={0.05}
-              className='tabular-nums'
-              value={draft.safety_threshold ?? 0.5}
-              onChange={(e) =>
-                setDraft({ ...draft, safety_threshold: Number(e.target.value) })
-              }
-            />
-          </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='jev-dedup'>去重（秒）</Label>
-            <Input
-              id='jev-dedup'
-              type='number'
-              min={0}
-              max={3600}
-              className='tabular-nums'
-              value={draft.dedup_sec ?? 60}
-              onChange={(e) =>
-                setDraft({ ...draft, dedup_sec: Number(e.target.value) })
-              }
-            />
-          </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='jev-state'>送模上限（字符）</Label>
-            <Input
-              id='jev-state'
-              type='number'
-              min={256}
-              max={longContext ? 200000 : 64000}
-              className='tabular-nums'
-              value={stateChars}
-              onChange={(e) =>
-                setDraft({ ...draft, max_state_chars: Number(e.target.value) })
-              }
-            />
-          </div>
+          <NumField
+            id='jev-threshold'
+            label='阈值'
+            min={0}
+            max={1}
+            step={0.05}
+            integer={undefined}
+            value={draft.safety_threshold ?? 0.5}
+            onCommit={(v) => setDraft({ ...draft, safety_threshold: v })}
+          />
+          <NumField
+            id='jev-dedup'
+            label='去重（秒）'
+            min={0}
+            max={3600}
+            value={draft.dedup_sec ?? 60}
+            onCommit={(v) => setDraft({ ...draft, dedup_sec: v })}
+          />
+          <NumField
+            id='jev-state'
+            label='送模上限（字符）'
+            min={256}
+            max={longContext ? 200000 : 64000}
+            value={stateChars}
+            onCommit={(v) => setDraft({ ...draft, max_state_chars: v })}
+          />
         </div>
         <div className='space-y-1.5'>
           <Label htmlFor='jev-instruction'>自定义要求</Label>
@@ -1250,14 +1241,17 @@ export function ModelSettings({
         title='题库'
         hint={`启用的题在同一次请求里一起问。当前启用 ${enabledQuestions} / ${questions.length} 题。`}
         action={
-          <Button
-            size='sm'
-            variant='outline'
-            className='cursor-pointer'
-            onClick={() => setQuestions(q.data?.builtin_questions || [])}
-          >
-            恢复内置
-          </Button>
+          <ResetButton
+            label='恢复内置题库'
+            onClick={() =>
+              setPendingAction({
+                title: '恢复内置审核题库？',
+                desc: '将用出厂题库覆盖草稿（保存后生效）。',
+                confirmText: '恢复内置题库',
+                run: () => setQuestions(q.data?.builtin_questions || []),
+              })
+            }
+          />
         }
       >
         <QuestionBank rows={questions} onChange={setQuestions} />
@@ -1270,6 +1264,32 @@ export function ModelSettings({
           onDiscard={() => q.data && load(q.data)}
         />
       ) : null}
+      <ActionConfirm
+        action={pendingAction}
+        onClose={() => setPendingAction(null)}
+      />
+    </div>
+  )
+}
+
+function NumField({
+  id,
+  label,
+  integer = 'round',
+  ...rest
+}: {
+  id: string
+  label: string
+} & ComponentProps<typeof NumericDraftInput>) {
+  return (
+    <div className='space-y-1.5'>
+      <Label htmlFor={id}>{label}</Label>
+      <NumericDraftInput
+        id={id}
+        integer={integer}
+        className='tabular-nums'
+        {...rest}
+      />
     </div>
   )
 }

@@ -37,6 +37,7 @@ function SegBar({
       />
     )
   }
+  const scale = Math.max(0, Math.min(1, usedPct / 100))
   return (
     <i
       title={`${name} · 已用 ${usedPct.toFixed(0)}%${cost}`}
@@ -44,9 +45,9 @@ function SegBar({
       style={{ maxWidth: 18 }}
     >
       <i
-        className='absolute inset-x-0 bottom-0 block transition-[height] duration-700 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none'
+        className='absolute inset-x-0 bottom-0 block h-full origin-bottom transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none'
         style={{
-          height: live ? `${usedPct}%` : '0%',
+          transform: `scaleY(${live ? scale : 0})`,
           background: statusColorForPct(usedPct),
           transitionDelay: `${delayMs}ms`,
         }}
@@ -133,15 +134,18 @@ function WindowCell({
                     : s.name
                 }
                 live={live}
-                delayMs={Math.min(i * 30, 420)}
+                delayMs={Math.min(i * 5, 50)}
               />
             ))}
           </div>
         </>
       ) : (
-        <div className='mt-0.5 text-[11px] text-muted-foreground'>
-          无 Fable 窗口数据
-        </div>
+        <>
+          <div className='mt-0.5 text-[11px] text-muted-foreground'>
+            {win.key === 'fable' ? '无 Fable 窗口数据' : '暂无有效凭证'}
+          </div>
+          <div aria-hidden className='mt-2 h-9' />
+        </>
       )}
     </div>
   )

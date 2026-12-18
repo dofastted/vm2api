@@ -22,6 +22,26 @@ use super::{
     summarize_schedule_error, with_no_retry_header, write_error_as,
 };
 
+#[derive(Clone, Debug)]
+pub(super) enum BoundedRefusalRecordOutcome {
+    /// Risk persistence completed before the pre-commit deadline and recorded a ban.
+    Recorded(gateway_store::BanRecord),
+    /// Risk persistence completed before the pre-commit deadline and definitively did not block.
+    NotBlocked,
+    /// Risk persistence timed out, skipped waiting due to deadline, or errored; the background
+    /// write may still persist a session/device ban.
+    Unknown,
+}
+
+impl BoundedRefusalRecordOutcome {
+    pub(super) fn ban(&self) -> Option<&gateway_store::BanRecord> {
+        match self {
+            Self::Recorded(ban) => Some(ban),
+            Self::NotBlocked | Self::Unknown => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct ExtraBillingUsage {
     pub(super) web_search_requests: u32,
@@ -1355,9 +1375,9 @@ impl FailoverRunner {
         is_auto_mode_classifier: bool,
         deadline: Instant,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    ) -> Option<gateway_store::BanRecord> {
+    ) -> BoundedRefusalRecordOutcome {
         if is_auto_mode_classifier {
-            return None;
+            return BoundedRefusalRecordOutcome::NotBlocked;
         }
         let pre_dispatch = Arc::clone(self.pre_dispatch());
         let req_id_log = request_id.clone();
@@ -1373,8 +1393,6 @@ impl FailoverRunner {
                     stop_reason,
                 )
                 .await
-                .ok()
-                .flatten()
         });
         const MAX_PRE_RESPONSE_RISK_WAIT_MS: u64 = 500;
         let risk_wait_until = std::cmp::min(
@@ -1385,14 +1403,33 @@ impl FailoverRunner {
             match tokio::time::timeout_at(risk_wait_until, &mut risk_task).await {
                 // Recorded in time: surface the ban record so 400 client copy keeps the
                 // authoritative scope/expiry (`refusal_guard`, #9ac3d1f9d).
-                Ok(joined) => joined.ok().flatten(),
+                Ok(Ok(Ok(Some(ban)))) => BoundedRefusalRecordOutcome::Recorded(ban),
+                Ok(Ok(Ok(None))) => BoundedRefusalRecordOutcome::NotBlocked,
+                Ok(Ok(Err(err))) => {
+                    tracing::warn!(
+                        request_id = %req_id_log,
+                        status = http_status,
+                        error = %err,
+                        "failed recording upstream refusal to risk store; ban outcome unknown"
+                    );
+                    BoundedRefusalRecordOutcome::Unknown
+                }
+                Ok(Err(join_err)) => {
+                    tracing::warn!(
+                        request_id = %req_id_log,
+                        status = http_status,
+                        error = %join_err,
+                        "upstream refusal risk task failed to join; ban outcome unknown"
+                    );
+                    BoundedRefusalRecordOutcome::Unknown
+                }
                 Err(_) => {
                     tracing::warn!(
                         request_id = %req_id_log,
                         status = http_status,
                         "timed out recording upstream refusal to risk store within pre-commit deadline; continuing in background"
                     );
-                    None
+                    BoundedRefusalRecordOutcome::Unknown
                 }
             }
         } else {
@@ -1401,7 +1438,7 @@ impl FailoverRunner {
                 status = http_status,
                 "pre-commit deadline already reached before upstream refusal risk record; continuing in background"
             );
-            None
+            BoundedRefusalRecordOutcome::Unknown
         }
     }
 

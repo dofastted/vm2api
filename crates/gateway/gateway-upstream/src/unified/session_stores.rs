@@ -406,6 +406,27 @@ impl PreviousResponseStore {
         None
     }
 
+    /// Returns any `image_generation`/`image_gen` tool `model` values cached on a non-expired
+    /// previous Responses turn so continuation turns that omit `tools` still honor
+    /// `gpt_model_policy.image_tools`.
+    pub fn lookup_image_tool_models(&self, response_id: &str) -> Vec<String> {
+        let trimmed = response_id.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        if let Some(entry) = guard.map.get(trimmed) {
+            if now.duration_since(entry.stored_at) <= PREV_RESPONSE_TTL {
+                return gateway_ir::collect_image_generation_tool_models_from_flat(&entry.tools);
+            }
+        }
+        guard.remove_id(trimmed);
+        Vec::new()
+    }
+
     pub fn lookup(&self, response_id: &str) -> Option<(Vec<SystemDirective>, Vec<FlatItem>)> {
         let Ok(mut guard) = self.inner.lock() else {
             return None;

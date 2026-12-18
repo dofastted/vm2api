@@ -195,6 +195,12 @@ pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) 
         .filter(|v| crate::js::truthy(Some(v)))
         .cloned()
         .unwrap_or(Value::Null);
+    // The slot's own ChatGPT account, for the node's `account_session_key`: the merged runtime
+    // row overrides it when it carries one, and a row without it (a passive frame created the
+    // row) must not leave the node keyless.
+    if !org.is_null() {
+        m.insert("codex".into(), json!({ "chatgpt_account_id": org.clone() }));
+    }
     m.insert("codex_kernel".into(), Value::Bool(true));
     m.insert("email".into(), email);
     m.insert("account_uuid".into(), Value::Null);
@@ -364,15 +370,15 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         }
     }
 
+    let vcfg = pools::VirtualCfg::from_routing(routing);
     let mut pools: Vec<Value> = input
         .db_pools
         .iter()
-        .map(|p| pools::map_db_pool(p, pool_routing))
+        .map(|p| pools::map_db_pool(p, pool_routing, &vcfg))
         .collect();
     let trusted = pools::trusted_downgrade_ids(&pools, routing, input.risk_audit_policy.as_ref());
     let has_claude_nodes = !claude_members.is_empty();
     let has_codex_nodes = !codex_members.is_empty();
-    let vcfg = pools::VirtualCfg::from_routing(routing);
     for vp in vcfg.virtual_pools(claude_members, codex_members, gemini_members, api_members) {
         let id = vp.get("id").cloned();
         if !pools.iter().any(|p| p.get("id") == id.as_ref()) {

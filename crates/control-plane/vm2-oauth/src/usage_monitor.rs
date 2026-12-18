@@ -126,8 +126,10 @@ pub fn is_usage_probe_target(vm: &Value, ipv6_enabled: bool) -> bool {
         js::get(vm.get("claude"), "refresh_error"),
         vm.get("refresh_error"),
     ]));
+    // `refresh_token_reused` is Rust-only: the data plane's per-slot refresh records it on the
+    // Codex runtime row as a dead grant (`is_grant_dead_oauth_error`); Node never writes it.
     let grant = GRANT.get_or_init(|| {
-        Regex::new(r"(?i)invalid_grant|refresh token not found|oauth_revoked|token_revoked|invalidated oauth token")
+        Regex::new(r"(?i)invalid_grant|refresh token not found|oauth_revoked|token_revoked|invalidated oauth token|refresh_token_reused")
             .expect("static regex")
     });
     if grant.is_match(&grant_err) {

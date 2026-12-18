@@ -14,7 +14,7 @@ import type { CommitResult } from '@/features/vm/credential-panel'
 import type { OpenaiQuotaPayload } from '@/features/vm/openai-credits'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 
-type CodexImportMode = 'oauth' | 'access_token' | 'refresh_token' | 'json'
+type CodexImportMode = 'oauth' | 'json'
 
 const MODES: { id: CodexImportMode; label: string }[] = [
   { id: 'oauth', label: 'OAuth' },
@@ -333,38 +333,28 @@ export function CodexCredentialPanel({
       ) : (
         <div className='space-y-2'>
           <div className='flex flex-wrap items-center justify-between gap-2'>
-            <Label htmlFor='codex-import-text'>
-              {mode === 'access_token'
-                ? 'Access Token'
-                : mode === 'refresh_token'
-                  ? 'Refresh Token'
-                  : '账号文件'}
-            </Label>
-            {mode === 'json' ? (
-              <>
-                <input
-                  ref={fileRef}
-                  type='file'
-                  accept='application/json,.json'
-                  className='hidden'
-                  onChange={(event) => {
-                    const file = event.target.files?.[0]
-                    event.target.value = ''
-                    void onPickFile(file)
-                  }}
-                />
-                <Button
-                  type='button'
-                  size='sm'
-                  variant='outline'
-                  disabled={busy}
-                  onClick={() => fileRef.current?.click()}
-                >
-                  <Upload className='size-3.5' aria-hidden='true' />
-                  上传文件
-                </Button>
-              </>
-            ) : null}
+            <Label htmlFor='codex-import-text'>账号文件</Label>
+            <input
+              ref={fileRef}
+              type='file'
+              accept='application/json,.json'
+              className='hidden'
+              onChange={(event) => {
+                const file = event.target.files?.[0]
+                event.target.value = ''
+                void onPickFile(file)
+              }}
+            />
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              disabled={busy}
+              onClick={() => fileRef.current?.click()}
+            >
+              <Upload className='size-3.5' aria-hidden='true' />
+              上传文件
+            </Button>
           </div>
           {pickedFile ? (
             <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2'>

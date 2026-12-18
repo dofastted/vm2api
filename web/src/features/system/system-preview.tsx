@@ -223,6 +223,7 @@ function PreviewLayerCard({
                   className='prompt-accordion'
                   data-open={expanded ? 'true' : 'false'}
                   aria-hidden={!expanded}
+                  inert={!expanded || undefined}
                 >
                   <div className='prompt-accordion-inner'>
                     <pre className='font-mono text-xs leading-6 break-words whitespace-pre-wrap text-foreground/90'>
@@ -444,9 +445,16 @@ export function SystemPreview({
             aria-label='复制 system prompt'
             disabled={!plain}
             onClick={() => {
-              void navigator.clipboard.writeText(plain)
-              setCopied(true)
-              toast.success('已复制')
+              void import('@/lib/clipboard')
+                .then(({ copyText }) => copyText(plain))
+                .then((ok) => {
+                  if (ok) {
+                    setCopied(true)
+                    toast.success('已复制')
+                  } else {
+                    toast.error('复制失败，请手动复制')
+                  }
+                })
             }}
           >
             {copied ? (

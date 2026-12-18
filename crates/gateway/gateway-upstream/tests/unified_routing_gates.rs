@@ -4113,3 +4113,241 @@ mod pre_first_frame_failure_exits {
         }
     }
 }
+
+#[tokio::test]
+async fn codex_responses_blocks_disabled_image_generation_tool_model_and_inherited_tools() {
+    struct PolicyAuthStore {
+        gpt_policy: Value,
+    }
+
+    #[async_trait]
+    impl AuthStore for PolicyAuthStore {
+        async fn authenticate_api_key(
+            &self,
+            _raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            Ok(None)
+        }
+
+        async fn acquire_concurrency(
+            &self,
+            api_key_id: &str,
+            _max_concurrency: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            Ok(ConcurrencyPermit::new(api_key_id, "slot-1", None))
+        }
+
+        async fn record_billing_delta(&self, _delta: BillingDelta) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        async fn read_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
+            if key == "gpt_model_policy" {
+                return Ok(Some(self.gpt_policy.clone()));
+            }
+            Ok(None)
+        }
+    }
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-img-tool-gate"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot::default(),
+        ..Default::default()
+    });
+    let auth_store: Arc<dyn AuthStore> = Arc::new(PolicyAuthStore {
+        gpt_policy: json!({
+            "image_tools": {
+                "gpt-image-2.6-flare": { "enabled": true },
+                "gpt-image-2": { "enabled": false },
+            }
+        }),
+    });
+    let fleet_trait: Arc<dyn FleetSnapshotStore> = Arc::new(LiveRoutingFleetStore::new(json!({
+        "codex": { "enabled": true }
+    })));
+    let crag = Arc::new(CragUdsClient::new(
+        PathBuf::from("/nonexistent"),
+        Arc::clone(&fleet_trait),
+        Arc::new(AllowAllLicense),
+    ));
+    let runner = FailoverRunner::new(
+        engine,
+        auth_store,
+        fleet_trait,
+        Arc::new(NoopLogSink),
+        Arc::new(NoopPreDispatchGate),
+        crag,
+        Arc::new(ApiDirectClient::default()),
+    );
+
+    let key = managed_all_key();
+
+    // 1. Explicit `image_generation` tool referencing disabled `gpt-image-2` is rejected with 400.
+    let out_direct = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_img_tool_disabled_1"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({
+                    "model": "gpt-5.4",
+                    "input": "draw a tree",
+                    "tools": [{ "type": "image_generation", "model": "gpt-image-2" }]
+                })
+                .to_string(),
+            ),
+            api_key: key.clone(),
+            client_ip: Some(CompactString::const_new("127.0.0.1")),
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(resp_direct) = out_direct else {
+        panic!("expected Immediate 400 for disabled image_generation model");
+    };
+    assert_eq!(resp_direct.status, StatusCode::BAD_REQUEST);
+    let body_direct: Value = serde_json::from_slice(&resp_direct.body).unwrap();
+    assert_eq!(body_direct["error"]["code"], "model_disabled");
+    assert_eq!(body_direct["error"]["type"], "invalid_request_error");
+    assert!(
+        body_direct["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("gpt-image-2")
+    );
+
+    // 2. Snapshot alias inside `image_gen` tool is also rejected.
+    let out_snap = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_img_tool_disabled_2"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({
+                    "model": "gpt-5.4",
+                    "input": "draw a tree",
+                    "tools": [{ "type": "image_gen", "model": "gpt-image-2-2026-04-21" }]
+                })
+                .to_string(),
+            ),
+            api_key: key.clone(),
+            client_ip: Some(CompactString::const_new("127.0.0.1")),
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(resp_snap) = out_snap else {
+        panic!("expected Immediate 400 for disabled image_gen snapshot model");
+    };
+    assert_eq!(resp_snap.status, StatusCode::BAD_REQUEST);
+    let body_snap: Value = serde_json::from_slice(&resp_snap.body).unwrap();
+    assert_eq!(body_snap["error"]["code"], "model_disabled");
+
+    // 3. Continuation turn omitting `tools` inherits cached `image_generation` tool and is rejected.
+    runner.previous_responses().record_turn(
+        "resp_prev_img2",
+        Vec::new(),
+        Vec::new(),
+        vec![gateway_ir::FlatToolDef {
+            name: "image_generation".to_owned(),
+            description: None,
+            input_schema: Value::Null,
+            strict: None,
+            defer_loading: false,
+            eager_input_streaming: None,
+            cache_ttl: None,
+            cache_scope: None,
+            custom_tool: false,
+            namespace: None,
+            namespace_raw_name: None,
+            namespace_description: None,
+            server_tool_type: Some(CompactString::const_new("image_generation")),
+            raw_server_spec: Some(json!({
+                "type": "image_generation",
+                "model": "gpt-image-2"
+            })),
+        }],
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        None,
+    );
+    let out_inherited = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req_img_tool_inherited"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                json!({
+                    "model": "gpt-5.4",
+                    "previous_response_id": "resp_prev_img2",
+                    "input": "make it taller"
+                })
+                .to_string(),
+            ),
+            api_key: key.clone(),
+            client_ip: Some(CompactString::const_new("127.0.0.1")),
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(resp_inherited) = out_inherited else {
+        panic!("expected Immediate 400 for inherited disabled image_generation model");
+    };
+    assert_eq!(resp_inherited.status, StatusCode::BAD_REQUEST);
+    let body_inherited: Value = serde_json::from_slice(&resp_inherited.body).unwrap();
+    assert_eq!(body_inherited["error"]["code"], "model_disabled");
+
+    // 4. Explicit `"tools": []` overrides inherited tools, and enabled `gpt-image-2.6-flare`
+    // passes the image-tool gate (proceeding to scheduler, where empty pool yields Schedule error).
+    for (req_id, payload) in [
+        (
+            "req_img_tool_override_empty",
+            json!({
+                "model": "gpt-5.4",
+                "previous_response_id": "resp_prev_img2",
+                "input": "just answer in text",
+                "tools": []
+            }),
+        ),
+        (
+            "req_img_tool_enabled_flare",
+            json!({
+                "model": "gpt-5.4",
+                "input": "draw a tree",
+                "tools": [{ "type": "image_generation", "model": "gpt-image-2.6-flare" }]
+            }),
+        ),
+    ] {
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new(req_id),
+                endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+                method: "POST".to_owned(),
+                path: "/v1/responses".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from(payload.to_string()),
+                api_key: key.clone(),
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await;
+        assert!(
+            matches!(out, Err(gateway_upstream::GatewayError::Schedule(_))),
+            "{req_id}: expected Schedule error past image tool gate, got {out:?}"
+        );
+    }
+}

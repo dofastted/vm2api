@@ -152,6 +152,7 @@ pub(crate) async fn agent_session_never_blindly_replays_post_send_or_post_2xx_er
             virtual_cwd: None,
             slot_os_family: None,
             slot_work_root: None,
+            slot_guest_home: None,
             slot_timezone: None,
             slot_locale: None,
             persona_preset: None,
@@ -1021,6 +1022,7 @@ pub(crate) async fn agent_session_crag_license_variants_billing_artifacts_and_ma
             virtual_cwd: None,
             slot_os_family: None,
             slot_work_root: None,
+            slot_guest_home: None,
             slot_timezone: None,
             slot_locale: None,
             persona_preset: None,
@@ -2720,6 +2722,281 @@ pub(crate) async fn image_model_bridge_chat_and_responses_json_sse_and_quota_hea
     assert_eq!(ops.len(), 2);
     assert_eq!(ops[0].0, "images_generate");
     assert_eq!(ops[1].0, "images_edit");
+
+    codex_task.abort();
+}
+
+#[cfg(unix)]
+pub(crate) async fn gpt_image_model_policy_blocks_disabled_models_across_images_and_bridge() {
+    use async_trait::async_trait;
+    use axum::routing::post;
+    use gateway_bin::DataplanePlatforms;
+    use gateway_store::{
+        ApiKeyAuthRecord, AuthStore, AuthStoreConfig, BillingDelta, ConcurrencyPermit,
+        GatewayAuthStore, StoreError,
+    };
+    use hyper_util::rt::TokioIo;
+    use std::sync::Mutex;
+
+    struct PolicyOverlayAuth {
+        inner: Arc<dyn AuthStore>,
+        gpt_policy: Value,
+    }
+
+    #[async_trait]
+    impl AuthStore for PolicyOverlayAuth {
+        async fn authenticate_api_key(
+            &self,
+            raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            self.inner.authenticate_api_key(raw_key).await
+        }
+
+        async fn acquire_concurrency(
+            &self,
+            api_key_id: &str,
+            max_concurrency: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            self.inner
+                .acquire_concurrency(api_key_id, max_concurrency)
+                .await
+        }
+
+        async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
+            self.inner.record_billing_delta(delta).await
+        }
+
+        async fn read_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
+            if key == "gpt_model_policy" {
+                return Ok(Some(self.gpt_policy.clone()));
+            }
+            Ok(None)
+        }
+    }
+
+    let tmp = TempDir::new("gpt-img-policy-gate");
+    let data_dir = tmp.path.join("data");
+    let run_dir = data_dir.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let routing_path = tmp.path.join("routing.json");
+    fs::write(&routing_path, r#"{"codex":{"enabled":true}}"#).unwrap();
+
+    let codex_sock = run_dir.join("codex-kernel.sock");
+    let recorded_ops: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let ops_srv = Arc::clone(&recorded_ops);
+    let codex_listener = tokio::net::UnixListener::bind(&codex_sock).unwrap();
+    let codex_task = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/internal/v1/accounts/{acct}/ops/{op}",
+            post(
+                move |axum::extract::Path((_acct, op)): axum::extract::Path<(String, String)>,
+                      body: Bytes| {
+                    let ops = Arc::clone(&ops_srv);
+                    async move {
+                        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        ops.lock().unwrap().push((op, v));
+                        let resp_body = json!({
+                            "created": 1_700_000_000,
+                            "output_format": "png",
+                            "size": "1024x1024",
+                            "data": [{ "b64_json": "iVBORw0KGgo=" }],
+                            "usage": { "input_tokens": 10, "output_tokens": 80, "total_tokens": 90 }
+                        });
+                        (
+                            StatusCode::OK,
+                            [(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/json"),
+                            )],
+                            Body::from(resp_body.to_string()),
+                        )
+                    }
+                },
+            ),
+        );
+        while let Ok((stream, _)) = codex_listener.accept().await {
+            let svc = app.clone();
+            tokio::spawn(async move {
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(
+                    TokioIo::new(stream),
+                    hyper_util::service::TowerToHyperService::new(svc),
+                )
+                .await;
+            });
+        }
+    });
+
+    let cfg = GatewayConfig {
+        project_root: tmp.path.clone(),
+        data_dir,
+        routing_file: routing_path,
+        database_url: Some("postgresql://test@127.0.0.1:1/test?sslmode=disable".to_owned()),
+        pg_connect_timeout_ms: 500,
+        manage_node: false,
+        ..Default::default()
+    };
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-gpt-img-policy"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("codex_vm:cvm1"),
+                node_type: NodeType::CodexVm,
+                node_id: CompactString::const_new("cvm1"),
+                provider: Provider::Openai,
+                protocol: None,
+                owner_id: None,
+                plan_tier: Some(CompactString::const_new("plus")),
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 9,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_codex__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("codex_vm:cvm1"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cvm1"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut wired = WiredGatewayRuntime::open(&cfg, engine).await.unwrap();
+    wired.stop_background_jobs();
+    let raw_key = uuid::Uuid::new_v4().to_string();
+    let inner_auth = GatewayAuthStore::new(
+        wired.store.db.clone(),
+        Arc::clone(&wired.store.cache),
+        AuthStoreConfig {
+            master_api_key: Some(raw_key.clone()),
+            ..Default::default()
+        },
+    );
+    let mut dp = wired.dataplane.clone();
+    dp.auth_store = Arc::new(PolicyOverlayAuth {
+        inner: inner_auth,
+        gpt_policy: json!({
+            "image_tools": {
+                "gpt-image-2.6-flare": { "enabled": true },
+                "gpt-image-2": { "enabled": false },
+            }
+        }),
+    });
+    let state = GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        DataplaneMode::All,
+        "127.0.0.1:1",
+        Some(dp),
+    )
+    .with_dataplane_platforms(DataplanePlatforms::all());
+    let app = build_gateway_router(state);
+
+    // 1-5: Disabled `gpt-image-2` and its snapshot must return 400 `model_disabled` across
+    // `/v1/images/generations`, `/v1/images/edits`, `/v1/chat/completions`, and `/v1/responses`.
+    let blocked_cases = [
+        (
+            "/v1/images/generations",
+            r#"{"model":"gpt-image-2","prompt":"draw a cat"}"#,
+        ),
+        (
+            "/v1/images/generations",
+            r#"{"model":"gpt-image-2-2026-04-21","prompt":"draw a cat"}"#,
+        ),
+        (
+            "/v1/images/edits",
+            r#"{"model":"gpt-image-2","prompt":"make it blue","image":"data:image/png;base64,AAA"}"#,
+        ),
+        (
+            "/v1/chat/completions",
+            r#"{"model":"gpt-image-2","messages":[{"role":"user","content":"draw a cat"}]}"#,
+        ),
+        (
+            "/v1/responses",
+            r#"{"model":"gpt-image-2-2026-04-21","input":"draw a cat"}"#,
+        ),
+    ];
+    for (uri, payload) in blocked_cases {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "uri={uri} payload={payload}"
+        );
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"]["code"], "model_disabled", "body={body}");
+        assert_eq!(
+            body["error"]["type"], "invalid_request_error",
+            "body={body}"
+        );
+    }
+    assert!(
+        recorded_ops.lock().unwrap().is_empty(),
+        "disabled image models must never reach the Codex kernel"
+    );
+
+    // 6: Enabled `gpt-image-2.6-flare` still succeeds.
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/generations")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"gpt-image-2.6-flare","prompt":"draw a cat"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(recorded_ops.lock().unwrap().len(), 1);
 
     codex_task.abort();
 }

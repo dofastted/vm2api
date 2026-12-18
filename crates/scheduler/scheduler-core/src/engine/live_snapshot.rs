@@ -312,7 +312,6 @@ impl SchedulerEngine {
                 &self.swrr_states,
                 None,
                 &empty_occ,
-                false,
                 None,
             );
 

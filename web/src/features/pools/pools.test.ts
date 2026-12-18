@@ -26,7 +26,9 @@ import {
   formatExcludedReason,
   formatExplainSummary,
   formatTtlLabel,
+  INTRA_TIER_STRATEGY_LABELS,
   isPromptLockedProvider,
+  normalizeIntraTierStrategy,
   normalizePoolPromptPreset,
   normalizeProviderScope,
   POOL_LOCKED_DEFAULTS,
@@ -247,10 +249,12 @@ describe('v4 locked defaults & provider prompt lock', () => {
     expect(POOL_LOCKED_DEFAULTS.machine_ttl_seconds).toBe(604800)
     expect(POOL_LOCKED_DEFAULTS.session_ttl_seconds).toBe(86400)
     expect(POOL_LOCKED_DEFAULTS.session_queue_max).toBe(16)
+    expect(POOL_LOCKED_DEFAULTS.intra_tier_strategy).toBe('inherit')
     expect(POOL_LOCKED_DEFAULTS.session_queue_timeout_ms).toBe(60000)
     expect(POOL_LOCKED_DEFAULTS.system_prompt_mode).toBe('inherit_global')
 
     const draft = createDefaultPoolDraft()
+    expect(draft.intra_tier_strategy).toBe('inherit')
     expect(draft.exclusive_members).toBe(false)
     expect(draft.session_overflow_policy).toBe('spill_immediately')
     expect(draft.session_busy_wait_ms).toBe(0)
@@ -266,6 +270,13 @@ describe('v4 locked defaults & provider prompt lock', () => {
     expect(defaultSystemPromptModeForProvider('mixed')).toBe('inherit_global')
     expect(defaultSystemPromptModeForProvider('api')).toBe('inherit_global')
     expect(defaultSystemPromptModeForProvider('openai')).toBe('passthrough')
+    expect(
+      buildPoolPayload({
+        ...draft,
+        name: 'Inherit Pool',
+        slug: 'inherit-pool',
+      }).intra_tier_strategy
+    ).toBe('inherit')
     expect(
       buildPoolPayload({
         ...draft,
@@ -1165,6 +1176,85 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
       poolsHarness.pendingPredicate = null
       deleteStickySpy.mockRestore()
       qc.clear()
+    }
+  })
+
+  it('normalizes pool intra_tier_strategy inherit/explicit values, preserves existing stored strategies, and shows idle window for inherit/cache_first', () => {
+    expect(normalizeIntraTierStrategy(undefined)).toBe('inherit')
+    expect(normalizeIntraTierStrategy(null)).toBe('inherit')
+    expect(normalizeIntraTierStrategy('')).toBe('inherit')
+    expect(normalizeIntraTierStrategy('inherit')).toBe('inherit')
+    expect(normalizeIntraTierStrategy(' INHERIT ')).toBe('inherit')
+    expect(normalizeIntraTierStrategy('balanced')).toBe('balanced')
+    expect(normalizeIntraTierStrategy('round_robin')).toBe('balanced')
+    expect(normalizeIntraTierStrategy('least_inflight_swrr')).toBe(
+      'least_inflight_swrr'
+    )
+    expect(normalizeIntraTierStrategy('fill')).toBe('fill')
+    expect(normalizeIntraTierStrategy('cache_first')).toBe('cache_first')
+    expect(normalizeIntraTierStrategy('cache-first')).toBe('cache_first')
+    expect(normalizeIntraTierStrategy('ordered')).toBe('ordered')
+
+    expect(
+      poolToDraft(makePool({ intra_tier_strategy: 'least_inflight_swrr' }))
+        .intra_tier_strategy
+    ).toBe('least_inflight_swrr')
+    expect(
+      poolToDraft(makePool({ intra_tier_strategy: 'fill' })).intra_tier_strategy
+    ).toBe('fill')
+    expect(
+      poolToDraft(makePool({ intra_tier_strategy: 'inherit' }))
+        .intra_tier_strategy
+    ).toBe('inherit')
+
+    expect(INTRA_TIER_STRATEGY_LABELS.inherit).toBe(
+      '跟随全局（inherit · 沿用全局或对应平台默认策略）'
+    )
+
+    const qc = new QueryClient()
+    const inheritHtml = renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(PoolStickyTab, {
+          pool: makePool({ intra_tier_strategy: 'inherit' }),
+          allPools: [],
+        })
+      )
+    )
+    expect(inheritHtml).toContain('id="pool-intra-strategy"')
+    expect(inheritHtml).toContain('id="pool-idle-first-window"')
+    expect(inheritHtml).toContain('仅在生效策略为 cache_first 时生效')
+
+    const cacheFirstHtml = renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(PoolStickyTab, {
+          pool: makePool({ intra_tier_strategy: 'cache_first' }),
+          allPools: [],
+        })
+      )
+    )
+    expect(cacheFirstHtml).toContain('id="pool-idle-first-window"')
+
+    for (const nonCacheStrat of [
+      'balanced',
+      'fill',
+      'ordered',
+      'least_inflight_swrr',
+    ] as const) {
+      const nonCacheHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolStickyTab, {
+            pool: makePool({ intra_tier_strategy: nonCacheStrat }),
+            allPools: [],
+          })
+        )
+      )
+      expect(nonCacheHtml).not.toContain('id="pool-idle-first-window"')
     }
   })
 })

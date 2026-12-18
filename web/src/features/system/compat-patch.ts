@@ -195,3 +195,89 @@ export function systemPromptSaveBody(
   }
   return body
 }
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+function jsonEq(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+/**
+ * 将服务端最新 `routing.data` 合并到本地 `draft`：
+ * - 保存成功后传 `submittedDraft`：凡自点击保存起未再被用户修改的字段，直接采用服务端规范化结果
+ *   （例如 `<audit_tag>` 规范化为 `audit_tag`），消除保存后仍显示未保存的假脏状态；
+ * - 后台刷新（`submittedDraft == null`）：仅同步未改动（与旧服务端一致）的字段，保留用户未保存草稿。
+ */
+function mergeObjectKeys(
+  prevObj: Record<string, unknown>,
+  baseObj: Record<string, unknown> | undefined,
+  nextObj: Record<string, unknown> | undefined,
+  onSpecial?: (key: string) => unknown
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  const keys = new Set([...Object.keys(nextObj ?? {}), ...Object.keys(prevObj)])
+  for (const k of keys) {
+    const special = onSpecial?.(k)
+    if (special !== undefined) {
+      out[k] = special
+      continue
+    }
+    if (jsonEq(prevObj[k], baseObj?.[k])) {
+      if (nextObj && Object.prototype.hasOwnProperty.call(nextObj, k)) {
+        out[k] = nextObj[k]
+      }
+    } else {
+      out[k] = prevObj[k]
+    }
+  }
+  return out
+}
+
+export function mergeRoutingDraftFromServer({
+  prevDraft,
+  prevServer,
+  nextServer,
+  submittedDraft,
+}: {
+  prevDraft: Record<string, unknown>
+  prevServer?: Record<string, unknown>
+  nextServer: Record<string, unknown>
+  submittedDraft?: Record<string, unknown> | null
+}): Record<string, unknown> {
+  if (Object.keys(prevDraft).length === 0) return nextServer
+  const baseline = submittedDraft ?? prevServer
+  if (!baseline || jsonEq(prevDraft, baseline)) return nextServer
+
+  return mergeObjectKeys(prevDraft, baseline, nextServer, (key) => {
+    if (key !== 'compatibility') return undefined
+    const prevCompat = asRecord(prevDraft.compatibility)
+    const nextCompat = asRecord(nextServer.compatibility)
+    if (!prevCompat) return nextCompat
+    return mergeObjectKeys(
+      prevCompat,
+      asRecord(baseline.compatibility),
+      nextCompat
+    )
+  })
+}
+
+export function buildStableRuleKeys(
+  rules: ReadonlyArray<{ id?: string | null }>,
+  fallbackPrefix: string
+): string[] {
+  const seen = new Map<string, number>()
+  return rules.map((rule) => {
+    const base = rule.id?.trim() || fallbackPrefix
+    const count = (seen.get(base) ?? 0) + 1
+    seen.set(base, count)
+    return count === 1 ? base : `${base}::${count}`
+  })
+}
+
+export function isReplacementRuleProblem(problem: string | null): boolean {
+  return Boolean(problem && problem.includes('替换内容超过'))
+}

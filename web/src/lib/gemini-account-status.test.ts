@@ -386,6 +386,13 @@ describe('Gemini account presentation', () => {
         'gemini-4-hydrogen-high',
       ])
     ).toBe('gemini-4-hydrogen')
+    expect(
+      defaultGeminiTestModel([
+        'gemini-3.8-flash-medium',
+        'gemini-helium-high',
+        'gemini-4-hydrogen-high',
+      ])
+    ).toBe('gemini-helium')
     expect(defaultGeminiTestModel(['gemini-3-flash', 'gemini-2.5-pro'])).toBe(
       'gemini-3-flash'
     )

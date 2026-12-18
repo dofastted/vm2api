@@ -125,6 +125,14 @@ pub struct GoogleAiPlanModelSpec {
 
 pub const GOOGLE_AI_PLAN_MODELS: &[GoogleAiPlanModelSpec] = &[
     GoogleAiPlanModelSpec {
+        id: "gemini-helium",
+        display_name: "Gemini Helium",
+        context_window: 1_048_576,
+        max_tokens: 65_536,
+        thinking_levels: &["minimal", "low", "medium", "high", "xhigh"],
+        input_modalities: &["text", "image"],
+    },
+    GoogleAiPlanModelSpec {
         id: "gemini-4-hydrogen",
         display_name: "Gemini 4 Hydrogen",
         context_window: 1_048_576,
@@ -173,6 +181,11 @@ pub fn resolve_google_ai_plan_model(
         .or_else(|| trimmed.strip_prefix("google-ai-plan/"))
         .unwrap_or(trimmed);
     let lower = without_prefix.to_ascii_lowercase();
+    let lower = lower
+        .strip_prefix("gemini-4-helium")
+        .filter(|rest| rest.is_empty() || rest.starts_with('-'))
+        .map(|rest| format!("gemini-helium{rest}"))
+        .unwrap_or(lower);
 
     // Direct match first.
     if let Some(spec) = GOOGLE_AI_PLAN_MODELS.iter().find(|m| m.id == lower) {
@@ -966,7 +979,7 @@ impl PlatformBuilder for GoogleInteractionsBuilder {
             .unwrap_or_else(|| draft.effective_model());
         let (spec, implied_effort) = resolve_google_ai_plan_model(raw_model).ok_or_else(|| {
             BuildError::InvalidDraft(format!(
-                "{raw_model} is not available on the Google AI Ultra plan. Supported models: gemini-4-hydrogen, gemini-4-neon, gemini-4-carbon, gemini-3.5-flash-lite"
+                "{raw_model} is not available on the Google AI Ultra plan. Supported models: gemini-helium, gemini-4-hydrogen, gemini-4-neon, gemini-4-carbon, gemini-3.5-flash-lite"
             ))
         })?;
 
@@ -2484,6 +2497,37 @@ mod tests {
         );
 
         assert!(resolve_google_ai_plan_model("gemini-2.5-pro").is_none());
+
+        for (raw, expected_eff) in [
+            ("gemini-helium", None),
+            ("gemini-Helium", None),
+            ("gemini-4-helium", None),
+            ("gemini-4-Helium", None),
+            ("models/gemini-4-Helium", None),
+            ("google-ai-plan/gemini-4-helium-high", Some("high")),
+            ("gemini-4-Helium-thinking-xhigh", Some("xhigh")),
+            ("gemini-helium-minimal", Some("minimal")),
+        ] {
+            let (helium, eff) = resolve_google_ai_plan_model(raw).expect(raw);
+            assert_eq!(helium.id, "gemini-helium");
+            assert_eq!(eff, expected_eff);
+            assert_eq!(
+                clamp_google_ai_plan_thinking_level(helium, Some("off")),
+                "minimal"
+            );
+            assert_eq!(
+                clamp_google_ai_plan_thinking_level(helium, Some("minimal")),
+                "minimal"
+            );
+            assert_eq!(
+                clamp_google_ai_plan_thinking_level(helium, Some("xhigh")),
+                "xhigh"
+            );
+            assert_eq!(
+                clamp_google_ai_plan_thinking_level(helium, Some("max")),
+                "xhigh"
+            );
+        }
     }
 
     #[test]

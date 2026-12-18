@@ -67,6 +67,7 @@ import {
   VmLifetimeMetric,
 } from '@/features/vm/detail-section-primitives'
 import { NodeChip } from '@/features/vm/node-chip'
+import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
 import {
@@ -129,6 +130,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         <PlatformChip vm={vm} />
         <ActiveVmBadge vm={vm} />
         <StatusMark tone={accountStatus(vm)} variant='pill' />
+        {codex ? <OpenAiDegradationBadge vm={vm} /> : null}
         {tier.key !== 'none' ? <StatusMark tone={tier} variant='pill' /> : null}
         {poolStatus(vm).key !== accountStatus(vm).key ? (
           <StatusMark tone={poolStatus(vm)} variant='pill' />
@@ -287,6 +289,18 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
                 {vm.has_refresh ? '已绑定' : '-'}
               </span>
             </Field>
+            {codex ? (
+              <Field label='模型降级' compact>
+                <span className='flex flex-wrap items-center gap-1.5 text-xs'>
+                  <OpenAiDegradationBadge vm={vm} compact showUnknown />
+                  {vm.openai_degradation?.last_probe_detail ? (
+                    <span className='font-mono text-[11px] text-muted-foreground'>
+                      {vm.openai_degradation.last_probe_detail}
+                    </span>
+                  ) : null}
+                </span>
+              </Field>
+            ) : null}
           </div>
           <CredentialLifecycleStrip
             lifecycle={vm.credential_lifecycle}

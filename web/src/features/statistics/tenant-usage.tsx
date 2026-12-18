@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import type { StatisticsData, StatsRange } from '@/types/panel-statistics'
+import type { StatsRange } from '@/types/panel-statistics'
 import type { UsageLogsOverview } from '@/types/panel-usage-logs'
 import {
   formatCurrency,
@@ -11,6 +11,7 @@ import { cn } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
 import { BentoCard } from './bento'
 import { statisticsQueryOptions, usageOverviewQueryOptions } from './queries'
+import { COARSE_TAP, cacheHitClass, formatTtft } from './stats-format'
 
 type HistoryRange = Exclude<StatsRange, 'today'>
 
@@ -36,97 +37,39 @@ type UsageSnapshot = {
   avgTtftMs: number | null
 }
 
-function hitClass(pct: number) {
-  if (pct >= 85) return 'text-green-600 dark:text-green-400'
-  if (pct >= 60) return 'text-yellow-600 dark:text-yellow-400'
-  return 'text-orange-600 dark:text-orange-400'
-}
-
-function ttft(ms: number | null) {
-  return ms && ms > 0 ? `${Math.round(ms).toLocaleString()} ms` : '-'
-}
-
-function parameterRows(snapshot: UsageSnapshot) {
-  const hit = snapshot.cacheHitRate * 100
+function parameterRows(get: (key: keyof UsageSnapshot) => number | null) {
+  const num = (k: keyof UsageSnapshot) => get(k) ?? 0
+  const hit = num('cacheHitRate') * 100
   return [
-    { label: '请求', value: snapshot.requests.toLocaleString() },
-    { label: '失败', value: snapshot.errors.toLocaleString() },
-    { label: '费用', value: formatCurrency(snapshot.cost) },
-    { label: '总 Token', value: formatTokenAmount(snapshot.tokens) },
-    { label: '输入', value: formatTokenAmount(snapshot.inputTokens) },
-    { label: '输出', value: formatTokenAmount(snapshot.outputTokens) },
-    {
-      label: '缓存写入',
-      value: formatTokenAmount(snapshot.cacheCreationTokens),
-    },
-    {
-      label: '缓存写入 5m',
-      value: formatTokenAmount(snapshot.cacheCreation5mTokens),
-    },
-    {
-      label: '缓存写入 1h',
-      value: formatTokenAmount(snapshot.cacheCreation1hTokens),
-    },
-    { label: '缓存读取', value: formatTokenAmount(snapshot.cacheReadTokens) },
-    {
-      label: '缓存命中率',
-      value: `${hit.toFixed(1)}%`,
-      className: hitClass(hit),
-    },
-    { label: '平均响应', value: formatDuration(snapshot.avgDurationMs) },
-    { label: '平均 TTFT', value: ttft(snapshot.avgTtftMs) },
-  ]
+    ['请求', num('requests').toLocaleString()],
+    ['失败', num('errors').toLocaleString()],
+    ['费用', formatCurrency(num('cost'))],
+    ['总 Token', formatTokenAmount(num('tokens'))],
+    ['输入', formatTokenAmount(num('inputTokens'))],
+    ['输出', formatTokenAmount(num('outputTokens'))],
+    ['缓存写入', formatTokenAmount(num('cacheCreationTokens'))],
+    ['缓存写入 5m', formatTokenAmount(num('cacheCreation5mTokens'))],
+    ['缓存写入 1h', formatTokenAmount(num('cacheCreation1hTokens'))],
+    ['缓存读取', formatTokenAmount(num('cacheReadTokens'))],
+    ['缓存命中率', `${hit.toFixed(1)}%`, cacheHitClass(hit)],
+    ['平均响应', formatDuration(get('avgDurationMs'))],
+    ['平均 TTFT', formatTtft(get('avgTtftMs'))],
+  ] as const
 }
 
-function fromOverview(overview: UsageLogsOverview): UsageSnapshot {
-  return {
-    requests: overview.todayRequests,
-    errors: overview.todayErrors,
-    cost: overview.todayCost,
-    tokens: overview.todayTokens,
-    inputTokens: overview.todayInputTokens,
-    outputTokens: overview.todayOutputTokens,
-    cacheCreationTokens: overview.todayCacheCreationTokens,
-    cacheCreation5mTokens: overview.todayCacheCreation5mTokens,
-    cacheCreation1hTokens: overview.todayCacheCreation1hTokens,
-    cacheReadTokens: overview.todayCacheReadTokens,
-    cacheHitRate: overview.todayCacheHitRate,
-    avgDurationMs: overview.todayAvgDurationMs,
-    avgTtftMs: overview.todayAvgTtftMs,
-  }
-}
-
-function fromTotals(totals: StatisticsData['totals']): UsageSnapshot {
-  return {
-    requests: totals.requests,
-    errors: totals.errors,
-    cost: totals.cost,
-    tokens: totals.tokens,
-    inputTokens: totals.inputTokens,
-    outputTokens: totals.outputTokens,
-    cacheCreationTokens: totals.cacheCreationTokens,
-    cacheCreation5mTokens: totals.cacheCreation5mTokens,
-    cacheCreation1hTokens: totals.cacheCreation1hTokens,
-    cacheReadTokens: totals.cacheReadTokens,
-    cacheHitRate: totals.cacheHitRate,
-    avgDurationMs: totals.avgDurationMs,
-    avgTtftMs: totals.avgTtftMs,
-  }
-}
-
-function ParameterGrid({ snapshot }: { snapshot: UsageSnapshot }) {
+function ParameterGrid({ rows }: { rows: ReturnType<typeof parameterRows> }) {
   return (
     <dl className='grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3'>
-      {parameterRows(snapshot).map((row) => (
-        <div key={row.label} className='min-w-0'>
-          <dt className='text-xs text-muted-foreground'>{row.label}</dt>
+      {rows.map(([label, value, className]) => (
+        <div key={label} className='min-w-0'>
+          <dt className='text-xs text-muted-foreground'>{label}</dt>
           <dd
             className={cn(
               'truncate font-mono text-sm font-medium tabular-nums',
-              row.className
+              className
             )}
           >
-            {row.value}
+            {value}
           </dd>
         </div>
       ))}
@@ -136,10 +79,8 @@ function ParameterGrid({ snapshot }: { snapshot: UsageSnapshot }) {
 
 function LoadingGrid() {
   return (
-    <div className='grid grid-cols-2 gap-3 sm:grid-cols-3'>
-      {Array.from({ length: 6 }, (_, i) => (
-        <Skeleton key={i} className='h-10' />
-      ))}
+    <div role='status' aria-busy='true' aria-label='加载用量'>
+      <Skeleton aria-hidden='true' className='h-28 w-full' />
     </div>
   )
 }
@@ -149,19 +90,28 @@ export function TenantUsage({ tz }: { tz: string }) {
   const [history, setHistory] = useState<HistoryRange>('7days')
   const overview = useQuery(usageOverviewQueryOptions(tz))
   const past = useQuery(statisticsQueryOptions(history, 'model', tz))
-  const today = overview.data ? fromOverview(overview.data) : null
+  const today = overview.data
+    ? parameterRows(
+        (k) =>
+          overview.data[
+            `today${k[0].toUpperCase()}${k.slice(1)}` as keyof UsageLogsOverview
+          ] as number | null
+      )
+    : null
   const historySnapshot =
-    past.data && !past.isPlaceholderData ? fromTotals(past.data.totals) : null
+    past.data && !past.isPlaceholderData
+      ? parameterRows((k) => past.data.totals[k])
+      : null
 
   return (
     <div className='grid gap-6 lg:grid-cols-2'>
       <BentoCard>
         <div className='mb-3'>
-          <h3 className='text-sm font-semibold'>今日用量</h3>
+          <h2 className='text-sm font-semibold'>今日用量</h2>
           <p className='text-xs text-muted-foreground'>按浏览器时区的自然日</p>
         </div>
         {today ? (
-          <ParameterGrid snapshot={today} />
+          <ParameterGrid rows={today} />
         ) : overview.isError ? (
           <p className='text-sm text-muted-foreground'>今日用量加载失败</p>
         ) : (
@@ -171,12 +121,16 @@ export function TenantUsage({ tz }: { tz: string }) {
       <BentoCard>
         <div className='mb-3 flex flex-wrap items-start justify-between gap-2'>
           <div>
-            <h3 className='text-sm font-semibold'>区间用量</h3>
+            <h2 className='text-sm font-semibold'>区间用量</h2>
             <p className='text-xs text-muted-foreground'>
               同一组参数，按所选窗口合计
             </p>
           </div>
-          <div className='inline-flex rounded-md border bg-muted/30 p-0.5'>
+          <div
+            role='group'
+            aria-label='时间范围'
+            className='inline-flex rounded-md border bg-muted/30 p-0.5'
+          >
             {HISTORY_RANGES.map((item) => (
               <button
                 key={item.id}
@@ -184,7 +138,8 @@ export function TenantUsage({ tz }: { tz: string }) {
                 aria-pressed={history === item.id}
                 onClick={() => setHistory(item.id)}
                 className={cn(
-                  'cursor-pointer rounded px-2 py-1 text-xs font-medium',
+                  COARSE_TAP,
+                  'min-h-6 cursor-pointer rounded px-2 py-1 text-xs font-medium',
                   history === item.id
                     ? 'bg-primary/10 text-primary'
                     : 'text-muted-foreground hover:text-foreground'
@@ -196,7 +151,7 @@ export function TenantUsage({ tz }: { tz: string }) {
           </div>
         </div>
         {historySnapshot ? (
-          <ParameterGrid snapshot={historySnapshot} />
+          <ParameterGrid rows={historySnapshot} />
         ) : past.isError ? (
           <p className='text-sm text-muted-foreground'>区间用量加载失败</p>
         ) : (

@@ -28,7 +28,8 @@ mod warmup;
 
 pub use native_response::{
     NativeAnthropicMessageResult, assemble_native_anthropic_message_from_sse,
-    finalize_native_anthropic_json,
+    assemble_native_anthropic_message_from_sse_with_id_map, finalize_native_anthropic_json,
+    finalize_native_anthropic_json_with_id_map,
 };
 pub use response_render::{AnthropicResponseRenderer, AnthropicStreamEncoder};
 pub use warmup::{

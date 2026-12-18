@@ -1,0 +1,133 @@
+export type OpenAiDegradationStatus = 'unknown' | 'normal' | 'degraded'
+
+export type OpenAiDegradedConfig = {
+  interval_sec: number
+  model: string
+  degraded_threshold: number
+  max_busy_retries: number
+  auto_promote_enabled: boolean
+  auto_promote_level: number
+  auto_switch_proxy: boolean
+  timeout_ms: number
+  concurrency: number
+}
+
+export type PluginStats = {
+  total_slots: number
+  running_slots: number
+  normal: number
+  degraded: number
+  unknown: number
+  with_error: number
+}
+
+export type PluginLastRunSummary = {
+  method?: string
+  model?: string
+  total?: number
+  normal?: number
+  degraded?: number
+  error?: number
+  switched_count?: number
+  switched?: Array<{
+    vm_id?: string
+    from?: string
+    to?: string
+    to_host?: string
+    detail?: string
+  }>
+}
+
+export type PluginSummary = {
+  id: string
+  name: string
+  description: string
+  version: string
+  category: string
+  builtin: boolean
+  enabled: boolean
+  running: boolean
+  config: OpenAiDegradedConfig
+  default_config: OpenAiDegradedConfig
+  last_run_at: string | null
+  last_run_summary: PluginLastRunSummary | null
+  updated_at: string | null
+  stats: PluginStats
+}
+
+export type PluginListResponse = {
+  plugins: PluginSummary[]
+}
+
+export type PluginSwitchRecord = {
+  at: string
+  from: string
+  to: string
+  to_host?: string
+  to_label?: string | null
+}
+
+export type PluginSlotState = {
+  vm_id: string
+  vm_name: string
+  email: string | null
+  vm_status: string
+  schedulable: boolean
+  proxy_id: string | null
+  proxy_host: string | null
+  proxy_port: number | null
+  proxy_label: string | null
+  schedule_level: number | null
+  plan_type: string | null
+  status: OpenAiDegradationStatus
+  consecutive_degraded: number
+  last_probe_at: string | null
+  last_probe_result: 'normal' | 'degraded' | 'error' | null
+  last_probe_detail: string | null
+  last_error: string | null
+  last_error_at: string | null
+  last_model: string | null
+  last_action: string | null
+  tried_proxies: string[]
+  switches: PluginSwitchRecord[]
+  updated_at: string | null
+}
+
+export type PluginRunRecord = {
+  id: string
+  plugin_id: string
+  trigger_kind: 'scheduled' | 'manual' | 'single' | string
+  vm_id: string | null
+  started_at: string
+  finished_at: string
+  total: number
+  normal_count: number
+  degraded_count: number
+  error_count: number
+  switched_count: number
+  summary: PluginLastRunSummary
+}
+
+export type PluginDetail = PluginSummary & {
+  slots: PluginSlotState[]
+  runs: PluginRunRecord[]
+}
+
+export type PluginRunSlotResult = {
+  vm_id: string
+  vm_name: string
+  email: string | null
+  result: 'normal' | 'degraded' | 'error'
+  status: OpenAiDegradationStatus
+  detail: string
+  consecutive_degraded: number
+  threshold: number
+  action: string
+  last_error: string | null
+}
+
+export type PluginRunResponse = {
+  plugin_id: string
+  run: PluginRunRecord
+  results: PluginRunSlotResult[]
+}

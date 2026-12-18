@@ -72,7 +72,7 @@ use crate::pricing::{
     UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush_for_request,
 };
 use crate::quota_headers::{
-    apply_upstream_response_telemetry, classify_gemini_canonical_error,
+    apply_upstream_response_telemetry, classify_gemini_canonical_error_with_raw,
     classify_gemini_upstream_response, classify_upstream_http_response, is_codex_token_expired_401,
     parse_retry_after_sec, should_failover_header_or_body, to_scheduler_quota_headers,
     to_scheduler_quota_headers_with_context,
@@ -117,9 +117,9 @@ use gateway_proto::health_probe::{
 };
 use gateway_proto::sse::{SseEventData, Utf8SseFrameDecoder, parse_sse_frame_event};
 use gateway_proto::wire::anthropic::{
-    assemble_native_anthropic_message_from_sse, detect_warmup_intercept,
-    finalize_native_anthropic_json, format_warmup_sse, mark_advisor_encrypted_content_invalid,
-    render_anthropic_count_tokens, warmup_mock_message,
+    assemble_native_anthropic_message_from_sse_with_id_map, detect_warmup_intercept,
+    finalize_native_anthropic_json_with_id_map, format_warmup_sse,
+    mark_advisor_encrypted_content_invalid, render_anthropic_count_tokens, warmup_mock_message,
 };
 use gateway_proto::wire::error_localize::{is_context_length_exceeded_message, write_error_as};
 use gateway_proto::wire::gemini::{parse_gemini_endpoint_path, render_gemini_count_tokens};
@@ -181,10 +181,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use billing_and_logging::{
-    DispatchedAttemptMeta, ExtraBillingUsage, PreCommitRawSseCancelCtx, UnifiedUsageLogMeta,
-    canonical_logged_usage_account_id, canonical_logged_vm_id, committed_stream_log_outcome,
-    extract_image_tool_model_from_inbound, observe_stream_events_for_log,
-    record_usage_and_billing_standalone, target_channel_auth_method, target_channel_via,
+    BoundedRefusalRecordOutcome, DispatchedAttemptMeta, ExtraBillingUsage,
+    PreCommitRawSseCancelCtx, UnifiedUsageLogMeta, canonical_logged_usage_account_id,
+    canonical_logged_vm_id, committed_stream_log_outcome, extract_image_tool_model_from_inbound,
+    observe_stream_events_for_log, record_usage_and_billing_standalone, target_channel_auth_method,
+    target_channel_via,
 };
 #[cfg(test)]
 pub(crate) use failure_and_retry::CLIENT_POOL_RATE_LIMITED_MESSAGE;
@@ -387,7 +388,10 @@ impl FailoverRunner {
             gemini_owner_scope_str,
             gemini_ban_model,
             gemini_ban_session_id,
-        } = match self.run_pre_dispatch_ingress(&ctx, inbound_proto, started_at, cancel_state)? {
+        } = match self
+            .run_pre_dispatch_ingress(&ctx, inbound_proto, started_at, cancel_state)
+            .await?
+        {
             pre_dispatch::PreDispatchIngressOutcome::ShortCircuit(outcome) => return Ok(outcome),
             pre_dispatch::PreDispatchIngressOutcome::Continue(state) => *state,
         };
@@ -2656,6 +2660,11 @@ impl FailoverRunner {
                             effective_device_id.clone(),
                             ctx.client_ip.clone(),
                         );
+                        let has_risk_session_id = risk_principal
+                            .session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty());
                         self.pre_dispatch().remember_upstream_400_replay(
                             Some(ctx.api_key.id.as_str()),
                             inbound_proto.as_str(),
@@ -2689,7 +2698,7 @@ impl FailoverRunner {
                             if verdict.is_policy_refusal && self.pre_dispatch().has_vm2_engine() {
                                 let allow_device_ban = verdict.reason
                                     != "upstream:reasoning_extraction"
-                                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+                                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
                                 self.remember_vm2_upstream_refusal_bounded(
                                     inbound_body_json.clone(),
                                     flatten_headers_lowercase(&ctx.headers),
@@ -2706,12 +2715,33 @@ impl FailoverRunner {
                                 .await;
                             }
                             if verdict.block_session {
+                                let (expires_at_ms, session_blocked, device_blocked) =
+                                    match &recorded_ban {
+                                        BoundedRefusalRecordOutcome::Recorded(ban) => (
+                                            ban.expires_at_ms,
+                                            ban.scope == "session",
+                                            ban.scope == "device",
+                                        ),
+                                        BoundedRefusalRecordOutcome::NotBlocked => {
+                                            (None, false, false)
+                                        }
+                                        BoundedRefusalRecordOutcome::Unknown => (
+                                            None,
+                                            has_risk_session_id
+                                                && self
+                                                    .pre_dispatch()
+                                                    .upstream_400_session_block_enabled(
+                                                        verdict.is_policy_refusal,
+                                                    ),
+                                            false,
+                                        ),
+                                    };
                                 let client_msg =
                                     self.pre_dispatch().resolve_upstream_400_client_message(
                                         &verdict.reason,
-                                        recorded_ban.as_ref().and_then(|b| b.expires_at_ms),
-                                        recorded_ban.as_ref().is_some_and(|b| b.scope == "session"),
-                                        recorded_ban.as_ref().is_some_and(|b| b.scope == "device"),
+                                        expires_at_ms,
+                                        session_blocked,
+                                        device_blocked,
                                     );
                                 canonical.code = CompactString::const_new("refusal_guard");
                                 canonical.message = gateway_risk::refusal_copy_for_protocol(
@@ -2963,8 +2993,7 @@ impl FailoverRunner {
                         )
                         && client_output_limiter.is_none()
                         && !draft.id_map.has_redactions()
-                        && !draft.id_map.has_tool_param_rewrites()
-                        && !draft.id_map.has_text_path_rewrites();
+                        && !draft.id_map.has_tool_param_rewrites();
 
                     if native_anthropic_nonstream_eligible {
                         let tool_name_restore = draft.id_map.tool_name_restore_map();
@@ -2985,6 +3014,10 @@ impl FailoverRunner {
                                 effective_tool_id_seed: effective_tool_id_seed.as_deref(),
                                 tool_id_restore: &tool_id_restore,
                                 tool_name_restore: &tool_name_restore,
+                                text_path_restore: draft
+                                    .id_map
+                                    .has_text_path_rewrites()
+                                    .then_some(&draft.id_map),
                             },
                         )
                         .await;
@@ -3392,6 +3425,7 @@ impl FailoverRunner {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
                                     .with_sse_timeout_signature(target_channel, upstream_is_sse)
                                     .with_codex_account_model_unsupported(target_channel)
+                                    .with_gemini_raw_action_url(decoder.gemini_last_error_json())
                                     .with_frame_observation(
                                         active_lease
                                             .as_ref()
@@ -4264,6 +4298,7 @@ impl FailoverRunner {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
                                     .with_sse_timeout_signature(target_channel, upstream_is_sse)
                                     .with_codex_account_model_unsupported(target_channel)
+                                    .with_gemini_raw_action_url(decoder.gemini_last_error_json())
                                     .with_frame_observation(
                                         active_lease
                                             .as_ref()

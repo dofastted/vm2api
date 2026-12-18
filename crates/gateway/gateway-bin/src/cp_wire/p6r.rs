@@ -20,8 +20,9 @@ use scheduler_core::SchedulerEngine;
 use scheduler_core::node_state::QuotaSample;
 use scheduler_proto::{NodeKey, UnrestRequest};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use vm2_hostports::credentials::HostCredentialsService;
@@ -1608,6 +1609,141 @@ impl vm2_slot::slot_code::SlotIdentityRepo for PgSlotRegistry {
 
 static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 
+/// What one retry of a pending registry release did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryStep {
+    /// The row is inactive now; the release is settled.
+    Done,
+    /// The slot was activated again (or a newer release took over): nothing to give back.
+    Cancelled,
+    /// PG still fails; try again later.
+    Again,
+}
+
+/// Registry rows a rolled-back create could not give back (`mark_inactive` failed, e.g. PG
+/// down): slot id → generation of the release. Every step runs under [`REGISTRY_LOCK`].
+struct PendingSlotReleases {
+    next: AtomicU64,
+    pending: Mutex<BTreeMap<String, u64>>,
+}
+
+static PENDING_SLOT_RELEASES: PendingSlotReleases = PendingSlotReleases::new();
+
+impl PendingSlotReleases {
+    const fn new() -> Self {
+        Self {
+            next: AtomicU64::new(0),
+            pending: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Give the row back with `mark`. On failure the release is queued under a new
+    /// generation, returned for the retry task. The caller holds [`REGISTRY_LOCK`].
+    fn release<E: std::fmt::Display>(
+        &self,
+        slot_id: &str,
+        mark: impl FnOnce(&str) -> Result<(), E>,
+    ) -> Option<u64> {
+        match mark(slot_id) {
+            Ok(()) => {
+                self.pending.lock().remove(slot_id);
+                None
+            }
+            Err(err) => {
+                eprintln!("[p6r] release_slot mark_inactive failed for {slot_id}: {err}");
+                let generation = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+                self.pending.lock().insert(slot_id.to_owned(), generation);
+                Some(generation)
+            }
+        }
+    }
+
+    /// The slot is active again (`ensure_slot_code`, under [`REGISTRY_LOCK`]): no pending
+    /// release may touch it.
+    fn cancel(&self, slot_id: &str) {
+        self.pending.lock().remove(slot_id);
+    }
+
+    #[cfg(test)]
+    fn is_pending(&self, slot_id: &str) -> bool {
+        self.pending.lock().contains_key(slot_id)
+    }
+
+    /// One retry of release `generation`, under [`REGISTRY_LOCK`] like every activation:
+    /// cancelled when the slot was activated again (or released anew) since.
+    fn retry_step<E: std::fmt::Display>(
+        &self,
+        slot_id: &str,
+        generation: u64,
+        mark: impl FnOnce(&str) -> Result<(), E>,
+    ) -> RetryStep {
+        if self.pending.lock().get(slot_id) != Some(&generation) {
+            return RetryStep::Cancelled;
+        }
+        match mark(slot_id) {
+            Ok(()) => {
+                self.pending.lock().remove(slot_id);
+                RetryStep::Done
+            }
+            Err(err) => {
+                eprintln!("[p6r] release_slot mark_inactive retry failed for {slot_id}: {err}");
+                RetryStep::Again
+            }
+        }
+    }
+}
+
+/// Run `step` (on the blocking pool: it takes [`REGISTRY_LOCK`]) with exponential backoff
+/// (1 s doubling to 60 s) until it is done or cancelled.
+async fn retry_with_backoff(step: Arc<dyn Fn() -> RetryStep + Send + Sync>) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let s = step.clone();
+        match tokio::task::spawn_blocking(move || s()).await {
+            Ok(RetryStep::Again) => {}
+            Ok(RetryStep::Done | RetryStep::Cancelled) => return,
+            Err(err) => {
+                eprintln!("[p6r] release_slot retry task failed: {err}");
+                return;
+            }
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+/// `mark_inactive` on the registry row, publishing the cache on success.
+fn mark_slot_inactive(store: &vm2_store::Store, slot_id: &str) -> Result<(), String> {
+    let (st, id) = (store.clone(), slot_id.to_owned());
+    block(async move {
+        let c = st.slot_identities().mark_inactive(&id, None).await?;
+        c.publish(st.cache().as_ref());
+        Ok::<(), vm2_store::StoreError>(())
+    })
+    .ok_or_else(|| "no multi-thread tokio runtime".to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// A rolled-back create gives its registry row back; a PG failure is retried in the
+/// background until the row is inactive or the slot is activated again.
+fn release_slot_row(store: &vm2_store::Store, slot_id: &str) {
+    let _g = REGISTRY_LOCK.lock();
+    let Some(generation) =
+        PENDING_SLOT_RELEASES.release(slot_id, |id| mark_slot_inactive(store, id))
+    else {
+        return;
+    };
+    let Ok(h) = tokio::runtime::Handle::try_current() else {
+        eprintln!("[p6r] release_slot retry for {slot_id} not scheduled: no tokio runtime");
+        return;
+    };
+    let (store, slot_id) = (store.clone(), slot_id.to_owned());
+    h.spawn(retry_with_backoff(Arc::new(move || {
+        let _g = REGISTRY_LOCK.lock();
+        PENDING_SLOT_RELEASES.retry_step(&slot_id, generation, |id| mark_slot_inactive(&store, id))
+    })));
+}
+
 fn ensure_slot_code(
     store: &vm2_store::Store,
     vm_id: &str,
@@ -1617,6 +1753,9 @@ fn ensure_slot_code(
     created_at: Option<&str>,
 ) -> Option<vm2_slot::slot_code::SlotIdentity> {
     let _g = REGISTRY_LOCK.lock();
+    // The id is (re)activated: a pending release of an earlier rolled-back create must never
+    // mark this row inactive (round 5 P2).
+    PENDING_SLOT_RELEASES.cancel(&vm2_slot::slot_code::canonical_slot_id(vm_id, provider));
     let mut repo = PgSlotRegistry {
         store: store.clone(),
     };
@@ -2083,6 +2222,7 @@ impl P6Runtime {
         };
         let store_e = i.store.clone();
         let store_sync = i.store.clone();
+        let store_release = i.store.clone();
         let proxies_c = i.slots.proxies.clone();
         let create_host = Arc::new(vm2_hostports::create_env::HostCreateEnv {
             kvm: host.kvm_probe.clone(),
@@ -2110,6 +2250,14 @@ impl P6Runtime {
                     });
                 },
             )),
+            // A rolled-back create gives its registry row back (inactive, code kept for a
+            // retry under the same id). Synchronous like `ensure_slot`, before the id is free
+            // again, so it can never land on the row a retry has just activated. A PG failure
+            // is logged and retried; a later activation of the id cancels that retry.
+            release_slot: Some(Arc::new(move |id: &str, provider: &str| {
+                let slot_id = vm2_slot::slot_code::canonical_slot_id(id, provider);
+                release_slot_row(&store_release, &slot_id);
+            })),
             proxy_row: Arc::new({
                 let svc = proxies_c.clone();
                 move |proxy_id: &str| {
@@ -5102,6 +5250,98 @@ mod usage_window_tests {
             !captured.contains("vm-pkg-ok"),
             "successful delete must not emit warning, got: {captured}"
         );
+    }
+}
+
+#[cfg(test)]
+mod slot_release_tests {
+    use super::{PendingSlotReleases, RetryStep, retry_with_backoff};
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn pg_down(_: &str) -> Result<(), String> {
+        Err("pg connection refused".into())
+    }
+
+    /// Round 5 P2 ①: a failed `mark_inactive` queues the release; once PG is back the retry
+    /// gives the row back and the queue is empty.
+    #[test]
+    fn a_failed_release_is_retried_until_pg_is_back() {
+        let q = PendingSlotReleases::new();
+        let generation = q.release("vm-01", pg_down).expect("queued");
+        assert!(q.is_pending("vm-01"));
+        assert_eq!(q.retry_step("vm-01", generation, pg_down), RetryStep::Again);
+        assert!(q.is_pending("vm-01"));
+        let marked = Cell::new(0);
+        let step = q.retry_step("vm-01", generation, |id| {
+            assert_eq!(id, "vm-01");
+            marked.set(marked.get() + 1);
+            Ok::<(), String>(())
+        });
+        assert_eq!((step, marked.get()), (RetryStep::Done, 1));
+        assert!(!q.is_pending("vm-01"));
+        // A release PG takes at once queues nothing.
+        assert_eq!(q.release("vm-02", |_| Ok::<(), String>(())), None);
+        assert!(!q.is_pending("vm-02"));
+    }
+
+    /// Round 5 P2 ②: the slot is activated again before the retry runs: the old release is
+    /// cancelled and never marks the new live row inactive, not even after a newer release of
+    /// the same id is queued.
+    #[test]
+    fn a_reactivated_slot_cancels_the_pending_release() {
+        let q = PendingSlotReleases::new();
+        let old = q.release("gemini:vm-01", pg_down).expect("queued");
+        q.cancel("gemini:vm-01");
+        assert!(!q.is_pending("gemini:vm-01"));
+        let marked = Cell::new(false);
+        let mark = |_: &str| {
+            marked.set(true);
+            Ok::<(), String>(())
+        };
+        assert_eq!(
+            q.retry_step("gemini:vm-01", old, mark),
+            RetryStep::Cancelled
+        );
+        assert!(!marked.get());
+        // The new row is rolled back too and that release fails as well: only its own
+        // generation may give it back.
+        let new = q.release("gemini:vm-01", pg_down).expect("queued");
+        assert_ne!(new, old);
+        assert_eq!(
+            q.retry_step("gemini:vm-01", old, mark),
+            RetryStep::Cancelled
+        );
+        assert!(!marked.get());
+        assert!(q.is_pending("gemini:vm-01"));
+        assert_eq!(q.retry_step("gemini:vm-01", new, mark), RetryStep::Done);
+        assert!(marked.get());
+        assert!(!q.is_pending("gemini:vm-01"));
+    }
+
+    /// The retry task backs off and stops once the step is done or cancelled.
+    #[tokio::test(start_paused = true)]
+    async fn the_retry_task_runs_until_settled() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        retry_with_backoff(Arc::new(move || {
+            if c.fetch_add(1, Ordering::SeqCst) < 2 {
+                RetryStep::Again
+            } else {
+                RetryStep::Done
+            }
+        }))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        retry_with_backoff(Arc::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            RetryStep::Cancelled
+        }))
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
 

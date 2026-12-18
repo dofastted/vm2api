@@ -127,11 +127,42 @@ export function resetCodexKernelClientCachesForTests() {
   kernelHealthCache.clear()
 }
 
+function sameSocketPath(a, b) {
+  const pa = String(a || '').trim()
+  const pb = String(b || '').trim()
+  if (!pa || !pb) return false
+  if (path.resolve(pa) === path.resolve(pb)) return true
+  try {
+    if (fs.realpathSync(pa) === fs.realpathSync(pb)) return true
+  } catch {}
+  try {
+    const sa = fs.statSync(pa)
+    const sb = fs.statSync(pb)
+    if (sa.dev === sb.dev && sa.ino === sb.ino) return true
+  } catch {}
+  return false
+}
+
+export function isSharedCodexSocketPath(candidate, sharedSocketPath = null) {
+  const sock = String(candidate || '').trim()
+  if (!sock) return false
+  if (path.basename(path.resolve(sock)) === 'codex-shared-kernel.sock') return true
+  try {
+    if (path.basename(fs.realpathSync(sock)) === 'codex-shared-kernel.sock') return true
+  } catch {}
+  return sharedSocketPath ? sameSocketPath(sock, sharedSocketPath) : false
+}
+
 export function codexKernelPaths(exec = {}) {
   const shared = exec?.codexShared && typeof exec.codexShared === 'object' ? exec.codexShared : null
   const isShared = exec?.mode === 'shared' || shared != null
   if (isShared) {
-    const socketPath = shared?.socketPath || exec?.socketPath || exec?.vm?.runtime?.codex_kernel_socket || null
+    const socketPath =
+      shared?.socketPath ||
+      exec?.socketPath ||
+      exec?.vm?.kernel_socket ||
+      exec?.vm?.runtime?.codex_kernel_socket ||
+      null
     const tokenPath = shared?.tokenPath || exec?.tokenPath || exec?.vm?.runtime?.worker_token_file || null
     const runDir = socketPath ? path.dirname(socketPath) : null
     return {
@@ -155,9 +186,18 @@ export function codexKernelPaths(exec = {}) {
   }
   const base = workerPaths(exec)
   const runDir = base.runDir
+  const defaultPerSlotSocket = runDir ? path.join(runDir, 'codex-kernel.sock') : null
+  const configuredSocket = exec.vm?.kernel_socket || exec.vm?.runtime?.codex_kernel_socket || null
+  const inferredSharedSocket =
+    exec?.sharedSocketPath ||
+    (runDir ? path.join(path.dirname(path.dirname(runDir)), 'run', 'codex-shared-kernel.sock') : null)
+  const socketPath =
+    configuredSocket && !isSharedCodexSocketPath(configuredSocket, inferredSharedSocket)
+      ? configuredSocket
+      : defaultPerSlotSocket
   return {
     runDir,
-    socketPath: exec.vm?.runtime?.codex_kernel_socket || (runDir ? path.join(runDir, 'codex-kernel.sock') : null),
+    socketPath,
     tokenPath: base.tokenPath,
     configPath: runDir ? path.join(runDir, 'codex-kernel.json') : null,
     credentialPath: runDir ? path.join(path.dirname(runDir), 'codex-credentials.json') : null,
@@ -533,6 +573,8 @@ function codexUdsRequest(
     maxResponseBytes = ADMIN_MAX_RESPONSE_BYTES,
     signal,
     parseMode = 'json',
+    allowEmpty = true,
+    requireExplicitOk = false,
   } = {},
 ) {
   const resolved = resolveTarget(target)
@@ -603,39 +645,64 @@ function codexUdsRequest(
           const parsed =
             parseMode === 'json' || contentType.toLowerCase().includes('json') ? parseJsonSafe(rawText) : null
           const is2xx = status >= 200 && status < 300
+          const parsedObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+          const errObj = parsedObj?.error && typeof parsedObj.error === 'object' ? parsedObj.error : null
+          const extractedCode =
+            (typeof errObj?.code === 'string' && errObj.code.trim()) ||
+            (typeof parsedObj?.code === 'string' && parsedObj.code.trim()) ||
+            (typeof parsedObj?.error === 'string' && parsedObj.error.trim()) ||
+            null
+          const extractedMessage =
+            (typeof errObj?.message === 'string' && errObj.message) ||
+            (typeof parsedObj?.message === 'string' && parsedObj.message) ||
+            (typeof parsedObj?.error === 'string' && parsedObj.error) ||
+            null
           if (parseMode === 'json') {
-            if (is2xx && parsed && typeof parsed === 'object') {
+            if (is2xx && parsedObj) {
+              if (requireExplicitOk && (status !== 200 || parsedObj.ok !== true)) {
+                done({
+                  ...parsedObj,
+                  ok: false,
+                  status,
+                  code: extractedCode || (status !== 200 ? `http_${status}` : 'unhealthy'),
+                  ...(extractedMessage ? { error: extractedMessage } : {}),
+                  headers: res.headers,
+                  ...(upstreamSent ? { upstreamSent } : {}),
+                })
+                return
+              }
+              done({
+                ok: true,
+                headers: res.headers,
+                ...(upstreamSent ? { upstreamSent } : {}),
+                ...parsedObj,
+                status,
+              })
+              return
+            }
+            if (is2xx && rawBuf.length === 0 && allowEmpty && !requireExplicitOk) {
               done({
                 ok: true,
                 status,
                 headers: res.headers,
                 ...(upstreamSent ? { upstreamSent } : {}),
-                ...parsed,
               })
               return
             }
-            if (is2xx && rawBuf.length === 0) {
-              done({
-                ok: true,
-                status,
-                headers: res.headers,
-                ...(upstreamSent ? { upstreamSent } : {}),
-              })
-              return
-            }
-            const errObj = parsed?.error && typeof parsed.error === 'object' ? parsed.error : null
             done({
               ok: false,
               status,
-              code: errObj?.code || (is2xx ? 'invalid_json' : `http_${status}`),
-              error: errObj?.message || (is2xx ? 'invalid JSON response from codex kernel' : rawText.slice(0, 300)),
+              code: extractedCode || (is2xx ? 'invalid_json' : `http_${status}`),
+              error:
+                extractedMessage || (is2xx ? 'invalid JSON response from codex kernel' : rawText.slice(0, 300)),
               upstreamSent: upstreamSent || 'unknown',
               headers: res.headers,
               body: parsed ?? rawText,
             })
             return
           }
-          const errObj = !is2xx && parsed?.error && typeof parsed.error === 'object' ? parsed.error : null
+          const rawErrCode = !is2xx ? extractedCode : null
+          const rawErrMessage = !is2xx ? extractedMessage : null
           done({
             ok: is2xx,
             status,
@@ -644,8 +711,8 @@ function codexUdsRequest(
             body: parsed ?? rawText,
             rawBody: rawBuf,
             ...(upstreamSent ? { upstreamSent } : {}),
-            ...(errObj?.code ? { code: errObj.code } : {}),
-            ...(errObj?.message ? { error: errObj.message } : {}),
+            ...(rawErrCode ? { code: rawErrCode } : {}),
+            ...(rawErrMessage ? { error: rawErrMessage } : {}),
           })
         })
         res.on('error', (error) => {
@@ -863,6 +930,8 @@ export async function healthCodexKernel(target, { timeoutMs = 3000, signal } = {
     maxResponseBytes: 1024 * 1024,
     signal,
     parseMode: 'json',
+    allowEmpty: false,
+    requireExplicitOk: true,
   })
   if (res.ok) recordSocketCapabilities(target, res)
   return { ...res, source: 'codex-kernel' }
@@ -899,6 +968,7 @@ export async function getSharedCodexAccountHealth(target, ref, { timeoutMs = 500
     timeoutMs,
     signal,
     parseMode: 'json',
+    allowEmpty: false,
   })
 }
 

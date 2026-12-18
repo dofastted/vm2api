@@ -145,6 +145,10 @@ pub trait CreateEnv: Send + Sync {
     }
     /// `slotRegistry.syncSlotMetadata({ rawId, provider, displayName })`.
     fn sync_slot_display_name(&self, _id: &str, _provider: &str, _display_name: &str) {}
+    /// Give back the registry row [`Self::ensure_slot_for_provider`] activated for a create
+    /// that was rolled back (`slotRegistry.markSlotInactive(id, provider)`): the code stays
+    /// with the id, and a retry under the same id reactivates it.
+    fn release_slot(&self, _id: &str, _provider: &str) {}
     /// `ensureVmSlotMachineProfile(vm, { timezoneHint })` for a new Claude slot that chose a
     /// computer system: its profile is drawn at create time, so the first kernel.json already
     /// carries it. Hosts without the identity half leave the record as it is.
@@ -1185,6 +1189,100 @@ impl BodyFactory<'_> {
         if !built.host_codex {
             self.env.discard_computer(id, !built.fresh_slot_dir);
         }
+        // Every create activated the id's registry row (`ensure_slot_for_provider`).
+        self.env
+            .release_slot(id, SlotLifecycle::provider_of(&built.record));
+    }
+}
+
+/// Rolls a create back once its record is built, until it is handed to the slot's queue job:
+/// on an error ([`Self::run`]) and when the create future is dropped at any await (`Drop`). No
+/// record, no PG row, no computer, no pinned copy, no exit, no active registry row is left, and
+/// the id is free again afterwards.
+struct CreateUndo<'a> {
+    lc: std::sync::Arc<SlotLifecycle>,
+    factory: &'a dyn RecordFactory,
+    built: &'a BuiltRecord,
+    reservation: Reservation<'a>,
+    /// `vms/<id>.json` may exist (this create holds the slot's queue, so it is its own).
+    wrote: bool,
+    /// The PG row may exist.
+    mirrored: bool,
+    armed: bool,
+}
+
+impl CreateUndo<'_> {
+    /// Everything but the PG row (synchronous, so `Drop` can run it).
+    fn undo_local(&self) {
+        let id = self.reservation.id.as_str();
+        if self.wrote {
+            let _ = std::fs::remove_file(self.lc.deps.store.record_path(id));
+        }
+        self.factory.discard(id, self.built);
+        if self.built.record.contains_key("computer_spec_snapshot") {
+            ComputerSpecStore::new(crate::identity::custom_spec::computer_specs_root(
+                &self.lc.deps.project_root,
+                &self.lc.deps.env,
+            ))
+            .unpin_slot(id);
+        }
+        self.lc.deps.exit.release_create(id);
+    }
+
+    /// The rollback of a step that failed.
+    async fn run(mut self) {
+        if self.mirrored {
+            if self
+                .lc
+                .deps
+                .mirror
+                .delete(&self.reservation.id)
+                .await
+                .is_err()
+            {
+                self.lc
+                    .mirror_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.mirrored = false;
+        }
+        self.undo_local();
+        self.armed = false;
+        self.reservation.release();
+    }
+
+    /// The record and the machine-id are written: the queue job owns the slot from here.
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.reservation.release();
+    }
+}
+
+impl Drop for CreateUndo<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.undo_local();
+        if !self.mirrored {
+            return;
+        }
+        // The PG delete is async: it runs on the runtime, and the id stays reserved until it
+        // is done, so a retry under the same id cannot have its fresh row deleted.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let lc = self.lc.clone();
+            let id = self.reservation.id.clone();
+            self.reservation.held = false;
+            rt.spawn(async move {
+                if lc.deps.mirror.delete(&id).await.is_err() {
+                    lc.mirror_failures
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Ok(mut s) = lc.reserved.lock() {
+                    s.remove(&id);
+                }
+            });
+        }
     }
 }
 
@@ -1298,36 +1396,13 @@ impl SlotLifecycle {
             id: id.clone(),
             held: true,
         };
-        let live = self.live_records();
-        let built = factory
-            .build_with_cluster(&id, idx, &live, self.deps.cluster.as_deref())
-            .await?;
-        // Roll back: no record (nor its PG row), no computer, no exit, no pinned spec copy, id
-        // free again. Every step up to the guest machine-id goes through it. `wrote`: this
-        // create got as far as writing the record (a create the queue refused never touches
-        // `vms/<id>.json`, which may belong to the job that owns the queue).
-        let rollback = async |wrote: bool, mirrored: bool| {
-            if wrote {
-                let _ = std::fs::remove_file(self.deps.store.record_path(&id));
-            }
-            if mirrored && self.deps.mirror.delete(&id).await.is_err() {
-                self.mirror_failures
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            factory.discard(&id, &built);
-            if built.record.contains_key("computer_spec_snapshot") {
-                ComputerSpecStore::new(crate::identity::custom_spec::computer_specs_root(
-                    &self.deps.project_root,
-                    &self.deps.env,
-                ))
-                .unpin_slot(&id);
-            }
-            self.deps.exit.release_create(&id);
-        };
-        // The record is written on the slot's queue (Codex round 3 P1-4): the job is queued
-        // first and holds the queue while this future writes the record and the machine-id,
-        // then runs the steps after them. A queue that refuses the job (an exclusive job owns
-        // the id) refuses the create before anything is written; nothing is left to clean up.
+        // The whole create runs on the slot's queue (Codex round 3 P1-4, round 4 P2-1): the
+        // job is queued first and holds the queue while this future builds the record (the
+        // computer, the pinned spec copy, the slot-code registry row), writes it and the
+        // machine-id, then runs the steps after them. A queue that refuses the job (an
+        // exclusive job owns the id), or a caller that goes away while it waits, refuses the
+        // create before anything is built: nothing is left to clean up. `build_with_cluster`
+        // never submits to this slot's queue itself (no deadlock).
         let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
         let (go_tx, go_rx) = tokio::sync::oneshot::channel::<AfterWrite>();
         let job = {
@@ -1350,7 +1425,6 @@ impl SlotLifecycle {
         let slot_job_failed =
             |e: &dyn std::fmt::Display| StepError::new(500, "slot_job_failed", &e.to_string());
         if in_rx.await.is_err() {
-            rollback(false, false).await;
             reservation.release();
             return Err(match job.await {
                 Ok(Err(e)) => slot_job_failed(&e),
@@ -1358,16 +1432,38 @@ impl SlotLifecycle {
                 Err(e) => slot_job_failed(&e),
             });
         }
+        // A build that fails (or is cancelled) undoes its own steps (`PinGuard`,
+        // `ComputerGuard`); dropping `go_tx` lets the queued job end.
+        let live = self.live_records();
+        let built = factory
+            .build_with_cluster(&id, idx, &live, self.deps.cluster.as_deref())
+            .await?;
+        // From here every failure, and the caller dropping this future at any await, rolls the
+        // create back (round 4 P2-1): no record (nor its PG row), no computer, no exit, no
+        // pinned spec copy, no active registry row; the id is free again. Disarmed only when
+        // the record and the machine-id are written, right before the hand-over.
+        let mut undo = CreateUndo {
+            lc: self.clone(),
+            factory,
+            built: &built,
+            reservation,
+            wrote: false,
+            mirrored: false,
+            armed: true,
+        };
+        // `write` stores the record, then mirrors it: either may be done when it is cancelled.
+        undo.wrote = true;
+        undo.mirrored = true;
         if let Err(e) = self.write(&id, &built.record).await {
-            rollback(true, false).await;
-            reservation.release();
+            // The record write failed before the mirror was reached.
+            undo.mirrored = false;
+            undo.run().await;
             return Err(e);
         }
         if let Some(mid) = &built.machine_id {
             let p = crate::naming::guest_machine_id_path(&self.deps.project_root, &id);
             if let Err(e) = factory.write_machine_id(&p, mid) {
-                rollback(true, true).await;
-                reservation.release();
+                undo.run().await;
                 return Err(StepError::new(
                     500,
                     "machine_id_write_failed",
@@ -1375,8 +1471,7 @@ impl SlotLifecycle {
                 ));
             }
         }
-        reservation.release();
-        drop(reservation);
+        undo.disarm();
         // `create_after_write` answers 200 with `start_error` when only the boot failed.
         let _ = go_tx.send(merge_spec(&spec, &built));
         match job.await {
@@ -3141,5 +3236,240 @@ pub(crate) mod codex_lifecycle_tests {
         store.clear_database(Some("u-a"), "all", now).unwrap();
         assert!(root.join("slots/vm-a-07/pc-corpus.json").exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn restart_clears_stopped_schedule_off_preserves_manual_off_and_enforces_credentials() {
+        use crate::schedule_state::{apply_schedule_off, apply_unschedulable};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-restart-sched-{}",
+            super::super::power::uuid_v4()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let (lc, _rt, _sched) = make_lifecycle(&tmp);
+        let now = 1_700_000_000_000_i64;
+
+        let seed_slot = |id: &str, status: &str, has_cred: bool| {
+            let mut rec = JsObject::new();
+            rec.set("id", id);
+            rec.set("platform", "openai");
+            rec.set("runtime_type", "host");
+            rec.set("status", status);
+            rec.set("schedulable", true);
+            rec.set("schedule_manual", false);
+            rec.set("schedule_disabled_reason", JsValue::Null);
+            let mut codex = JsObject::new();
+            codex.set("has_access", has_cred);
+            rec.set("codex", codex);
+            let mut runtime = JsObject::new();
+            runtime.set("stopped", status == "stopped");
+            rec.set("runtime", runtime);
+            rec
+        };
+
+        // Case A: running + schedulable slot restarted via restart_route stays running & schedulable.
+        let id_a = "vm-restart-a";
+        lc.deps
+            .store
+            .write(id_a, &seed_slot(id_a, "running", true))
+            .unwrap();
+        let res_a = lc
+            .execute(
+                id_a,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case A");
+        let vm_a = res_a.vm.expect("vm_a");
+        assert_eq!(
+            vm_a.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_a.get("schedulable"), Some(&JsValue::Bool(true)));
+        assert_ne!(vm_a.get("schedule_off"), Some(&JsValue::Bool(true)));
+        assert!(vm_a.get("schedule_off_reason").is_none());
+        assert_eq!(vm_a.get("schedule_manual"), Some(&JsValue::Bool(false)));
+        assert_eq!(vm_a.get("schedule_disabled_reason"), Some(&JsValue::Null));
+
+        // Case B1: slot manually turned off with explicit reason (`manual`) preserves manual off across restart.
+        let id_b1 = "vm-restart-b-manual";
+        let mut rec_b1 = seed_slot(id_b1, "running", true);
+        apply_schedule_off(&mut rec_b1, true, Some("manual"), now, true);
+        lc.deps.store.write(id_b1, &rec_b1).unwrap();
+        let res_b1 = lc
+            .execute(
+                id_b1,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case B1");
+        let vm_b1 = res_b1.vm.expect("vm_b1");
+        assert_eq!(
+            vm_b1.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_b1.get("schedulable"), Some(&JsValue::Bool(false)));
+        assert_eq!(vm_b1.get("schedule_off"), Some(&JsValue::Bool(true)));
+        assert_eq!(
+            vm_b1.get("schedule_off_reason").and_then(JsValue::as_str),
+            Some("manual")
+        );
+        assert_eq!(
+            vm_b1
+                .get("schedule_disabled_reason")
+                .and_then(JsValue::as_str),
+            Some("manual")
+        );
+
+        // Case B2: slot manually turned off via default panel toggle (no reason -> `disabled`) preserves off across restart.
+        let id_b2 = "vm-restart-b-disabled";
+        let mut rec_b2 = seed_slot(id_b2, "running", true);
+        apply_schedule_off(&mut rec_b2, true, None, now, true);
+        lc.deps.store.write(id_b2, &rec_b2).unwrap();
+        let res_b2 = lc
+            .execute(
+                id_b2,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case B2");
+        let vm_b2 = res_b2.vm.expect("vm_b2");
+        assert_eq!(
+            vm_b2.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_b2.get("schedulable"), Some(&JsValue::Bool(false)));
+        assert_eq!(vm_b2.get("schedule_off"), Some(&JsValue::Bool(true)));
+        assert!(vm_b2.get("schedule_off_reason").is_none());
+        assert_eq!(
+            vm_b2
+                .get("schedule_disabled_reason")
+                .and_then(JsValue::as_str),
+            Some("disabled")
+        );
+
+        // Case C1: stopped slot (`schedule_off_reason = "stopped"`) becomes schedulable on both Start and Restart.
+        let id_c1_start = "vm-restart-c1-start";
+        let mut rec_c1_start = seed_slot(id_c1_start, "stopped", true);
+        apply_schedule_off(&mut rec_c1_start, true, Some("stopped"), now, true);
+        lc.deps.store.write(id_c1_start, &rec_c1_start).unwrap();
+        let vm_c1_start = lc
+            .execute(
+                id_c1_start,
+                SlotCmd::Start {
+                    by: StartBy::Start,
+                    bind_subscription: false,
+                    actor: "admin".into(),
+                },
+            )
+            .await
+            .expect("start Case C1")
+            .vm
+            .expect("vm_c1_start");
+        assert_eq!(
+            vm_c1_start.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_c1_start.get("schedulable"), Some(&JsValue::Bool(true)));
+        assert!(vm_c1_start.get("schedule_off").is_none());
+        assert_eq!(
+            vm_c1_start.get("schedule_disabled_reason"),
+            Some(&JsValue::Null)
+        );
+
+        let id_c1_restart = "vm-restart-c1-restart";
+        let mut rec_c1_restart = seed_slot(id_c1_restart, "stopped", true);
+        apply_schedule_off(&mut rec_c1_restart, true, Some("stopped"), now, true);
+        lc.deps.store.write(id_c1_restart, &rec_c1_restart).unwrap();
+        let vm_c1_restart = lc
+            .execute(
+                id_c1_restart,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case C1")
+            .vm
+            .expect("vm_c1_restart");
+        assert_eq!(
+            vm_c1_restart.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_c1_restart.get("schedulable"), Some(&JsValue::Bool(true)));
+        assert!(vm_c1_restart.get("schedule_off").is_none());
+        assert_eq!(
+            vm_c1_restart.get("schedule_disabled_reason"),
+            Some(&JsValue::Null)
+        );
+
+        // Case C2: stopped slot without credentials stays unschedulable (`no_credential`) after restart.
+        let id_c2 = "vm-restart-c2-nocred";
+        let mut rec_c2 = seed_slot(id_c2, "stopped", false);
+        apply_schedule_off(&mut rec_c2, true, Some("stopped"), now, true);
+        lc.deps.store.write(id_c2, &rec_c2).unwrap();
+        let vm_c2 = lc
+            .execute(
+                id_c2,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case C2")
+            .vm
+            .expect("vm_c2");
+        assert_eq!(
+            vm_c2.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_c2.get("schedulable"), Some(&JsValue::Bool(false)));
+        assert!(vm_c2.get("schedule_off").is_none());
+        assert_eq!(
+            vm_c2
+                .get("unschedulable")
+                .and_then(|u| u.get("reason"))
+                .and_then(JsValue::as_str),
+            Some("no_credential")
+        );
+        assert_eq!(
+            vm_c2
+                .get("schedule_disabled_reason")
+                .and_then(JsValue::as_str),
+            Some("no_credential")
+        );
+
+        // Case C3: slot with `unschedulable.reason = "runtime_start_failed"` and credentials recovers cleanly on restart.
+        let id_c3 = "vm-restart-c3-start-failed";
+        let mut rec_c3 = seed_slot(id_c3, "stopped", true);
+        apply_unschedulable(&mut rec_c3, "runtime_start_failed", None, now).unwrap();
+        lc.deps.store.write(id_c3, &rec_c3).unwrap();
+        let vm_c3 = lc
+            .execute(
+                id_c3,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case C3")
+            .vm
+            .expect("vm_c3");
+        assert_eq!(
+            vm_c3.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_c3.get("schedulable"), Some(&JsValue::Bool(true)));
+        assert!(vm_c3.get("unschedulable").is_none());
+        assert_eq!(vm_c3.get("schedule_disabled_reason"), Some(&JsValue::Null));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

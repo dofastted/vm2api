@@ -1,4 +1,8 @@
-import type { ElementType, InputHTMLAttributes } from 'react'
+import type {
+  ButtonHTMLAttributes,
+  ElementType,
+  InputHTMLAttributes,
+} from 'react'
 import type {
   useMutation,
   useQuery,
@@ -30,6 +34,7 @@ const settingsTestState = vi.hoisted(() => ({
   refCursor: 0,
   effects: [] as Array<() => void | (() => void)>,
   inputs: [] as Array<InputHTMLAttributes<HTMLInputElement>>,
+  buttons: [] as Array<ButtonHTMLAttributes<HTMLButtonElement>>,
   savedBodies: [] as Array<Record<string, unknown>>,
 }))
 
@@ -82,6 +87,11 @@ function captureSettingsInputs<Rest extends unknown[], Result>(
     if (settingsTestState.enabled && type === 'input') {
       settingsTestState.inputs.push(
         props as InputHTMLAttributes<HTMLInputElement>
+      )
+    }
+    if (settingsTestState.enabled && type === 'button') {
+      settingsTestState.buttons.push(
+        props as ButtonHTMLAttributes<HTMLButtonElement>
       )
     }
     return jsx(type, props, ...rest)
@@ -296,6 +306,7 @@ describe('SettingsPage Cmd/Ctrl+S stepper settlement', () => {
     settingsTestState.values = []
     settingsTestState.refs = []
     settingsTestState.savedBodies = []
+    settingsTestState.buttons = []
     queryMockState.data = { logging: { mode: 'normal', retain_days: 7 } }
   })
 
@@ -321,6 +332,7 @@ describe('SettingsPage Cmd/Ctrl+S stepper settlement', () => {
       settingsTestState.refCursor = 0
       settingsTestState.effects = []
       settingsTestState.inputs = []
+      settingsTestState.buttons = []
       const html = renderToStaticMarkup(<SettingsPage />)
       const cleanups: Array<() => void> = []
       for (const eff of settingsTestState.effects) {
@@ -368,5 +380,75 @@ describe('SettingsPage Cmd/Ctrl+S stepper settlement', () => {
     })
 
     for (const c of cleanups) c()
+  })
+
+  it('passes pendingCards.gemini to GeminiConfigPane and shows 待保存 when gemini strategy draft is dirty', async () => {
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      location: { origin: 'http://localhost' },
+    })
+
+    settingsTestState.enabled = true
+    settingsTestState.tab = 'gemini-config'
+    queryMockState.data = {
+      pool: { strategy: 'balanced' },
+      gemini: { pool: { strategy: null, accounts_per_daemon: 50 } },
+    }
+
+    const renderPage = () => {
+      settingsTestState.cursor = 0
+      settingsTestState.refCursor = 0
+      settingsTestState.effects = []
+      settingsTestState.inputs = []
+      settingsTestState.buttons = []
+      const html = renderToStaticMarkup(<SettingsPage />)
+      const cleanups: Array<() => void> = []
+      for (const eff of settingsTestState.effects) {
+        const cleanup = eff()
+        if (typeof cleanup === 'function') cleanups.push(cleanup)
+      }
+      return { html, cleanups }
+    }
+
+    const strategySectionSlice = (html: string) => {
+      const start = html.indexOf('调度策略与粘性会话')
+      const end = html.indexOf('aria-label="Gemini 调度策略"', start)
+      return html.slice(start, end)
+    }
+
+    await vi.waitFor(() => {
+      const { html, cleanups: warmCleanups } = renderPage()
+      for (const c of warmCleanups) c()
+      expect(html).not.toContain('data-slot="skeleton"')
+    })
+    const clean = renderPage()
+    expect(clean.html).toContain('调度策略与粘性会话')
+    expect(strategySectionSlice(clean.html)).not.toContain('待保存')
+
+    const cacheFirstBtn = settingsTestState.buttons.find(
+      (btn) =>
+        btn.role === 'radio' &&
+        renderToStaticMarkup(<>{btn.children}</>).includes('缓存优先')
+    )
+    expect(cacheFirstBtn).toBeDefined()
+    cacheFirstBtn?.onClick?.({} as never)
+
+    const dirty = renderPage()
+    expect(strategySectionSlice(dirty.html)).toContain('待保存')
+
+    const inheritBtn = settingsTestState.buttons.find(
+      (btn) =>
+        btn.role === 'radio' &&
+        renderToStaticMarkup(<>{btn.children}</>).includes('跟随全局')
+    )
+    expect(inheritBtn).toBeDefined()
+    inheritBtn?.onClick?.({} as never)
+
+    const reverted = renderPage()
+    expect(strategySectionSlice(reverted.html)).not.toContain('待保存')
+    for (const c of clean.cleanups) c()
+    for (const c of dirty.cleanups) c()
+    for (const c of reverted.cleanups) c()
   })
 })

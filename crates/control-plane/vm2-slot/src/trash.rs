@@ -773,22 +773,35 @@ impl SlotTrash {
         rec_src: &str,
         slot_id: &str,
     ) -> Result<bool, TrashError> {
+        let damaged = || TrashError::Damaged(name.to_string());
+        // Nothing of an entry is followed through a symlink (Codex round 4 P2-2): `record.json`
+        // must be a regular file, `slot/` and `computer-spec/` real directories, when present.
+        // A dangling `record.json` link is damage, never "no record".
+        let present = |path: &str, want_file: bool| match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(damaged()),
+            Ok(m) if m.file_type().is_symlink() => Err(damaged()),
+            Ok(m) if (want_file && m.is_file()) || (!want_file && m.is_dir()) => Ok(true),
+            Ok(_) => Err(damaged()),
+        };
+        let pin_src = jspath::join(&[entry_dir, PIN_SUBDIR]);
+        let has_record = present(rec_src, true)?;
+        present(&jspath::join(&[entry_dir, SLOT_SUBDIR]), false)?;
+        let has_copy = present(&pin_src, false)?;
         // A `record.json` that is there but cannot be read as a record is damage: the restore
         // is refused and the entry kept, never restored as a record without a pin (Codex
-        // round 3 P2). Only a missing one is "no record".
-        let record = match fs::read_to_string(rec_src) {
-            Ok(t) => match jsjson::parse(&t) {
-                Ok(v @ JsValue::Object(_)) => Some(v),
-                _ => return Err(TrashError::Damaged(name.to_string())),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return Err(TrashError::Damaged(name.to_string())),
+        // round 3 P2).
+        let record = if has_record {
+            match fs::read_to_string(rec_src).map(|t| jsjson::parse(&t)) {
+                Ok(Ok(v @ JsValue::Object(_))) => Some(v),
+                _ => return Err(damaged()),
+            }
+        } else {
+            None
         };
         let Some(store) = self.spec_store() else {
             return Ok(false);
         };
-        let pin_src = jspath::join(&[entry_dir, PIN_SUBDIR]);
-        let has_copy = fs::symlink_metadata(&pin_src).is_ok();
         let snap = record.and_then(|v| v.get("computer_spec_snapshot").cloned());
         let file = snap
             .as_ref()
@@ -799,7 +812,7 @@ impl SlotTrash {
             return Ok(false);
         };
         if !has_copy {
-            return Err(TrashError::Damaged(name.to_string()));
+            return Err(damaged());
         }
         let sha = snap
             .as_ref()

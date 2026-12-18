@@ -971,6 +971,9 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         rpm: false,
         sessions: false,
       },
+      gemini: {
+        strategy: false,
+      },
     })
 
     // Editing only codex.quota.max_sessions must ONLY flip openai.sessions
@@ -995,6 +998,9 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         concurrency: false,
         rpm: false,
         sessions: true,
+      },
+      gemini: {
+        strategy: false,
       },
     })
 
@@ -1032,6 +1038,9 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         concurrency: false,
         rpm: false,
         sessions: false,
+      },
+      gemini: {
+        strategy: false,
       },
     })
 
@@ -1451,6 +1460,63 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
           .pool as Record<string, unknown>
       ).strategy
     ).toBe('balanced')
+
+    // Clearing Gemini strategy back to inherit emits explicit null, flips gemini.strategy pending, and marks Gemini tab dirty
+    const geminiOverrideServer = {
+      ...server,
+      gemini: { pool: { strategy: 'cache_first', accounts_per_daemon: 50 } },
+    }
+    const geminiResetDraft = {
+      ...geminiOverrideServer,
+      gemini: { pool: { strategy: null, accounts_per_daemon: 50 } },
+    }
+    expect(
+      computePendingCards(geminiResetDraft, geminiOverrideServer).gemini
+        .strategy
+    ).toBe(true)
+    expect(
+      dirtySettingsTabLabels(geminiResetDraft, geminiOverrideServer)
+    ).toContain('Gemini')
+    const { body: geminiResetBody } = buildRoutingSavePayload(
+      geminiResetDraft,
+      geminiOverrideServer
+    )
+    expect(
+      (
+        (geminiResetBody.gemini as Record<string, unknown>).pool as Record<
+          string,
+          unknown
+        >
+      ).strategy
+    ).toBeNull()
+
+    // Inheriting on both draft (null / '' / 'inherit') and server (null / omitted) keeps gemini.strategy clean
+    const geminiBothInherit = computePendingCards(
+      { ...server, gemini: { pool: { strategy: 'inherit' } } },
+      { ...server, gemini: { pool: { strategy: null } } }
+    )
+    expect(geminiBothInherit.gemini.strategy).toBe(false)
+
+    // Setting explicit override from null server marks gemini.strategy dirty and preserves value
+    const geminiSetDraft = {
+      ...server,
+      gemini: { pool: { strategy: 'fill', accounts_per_daemon: 50 } },
+    }
+    const geminiNullServer = {
+      ...server,
+      gemini: { pool: { strategy: null, accounts_per_daemon: 50 } },
+    }
+    expect(
+      computePendingCards(geminiSetDraft, geminiNullServer).gemini.strategy
+    ).toBe(true)
+    expect(
+      (
+        (
+          buildRoutingSavePayload(geminiSetDraft, geminiNullServer).body
+            .gemini as Record<string, unknown>
+        ).pool as Record<string, unknown>
+      ).strategy
+    ).toBe('fill')
 
     const openaiHtml = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>

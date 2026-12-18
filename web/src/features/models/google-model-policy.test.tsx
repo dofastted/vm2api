@@ -418,6 +418,74 @@ describe('Google Gemini model row', () => {
     expect(html).toContain('medium（有 medium 档取 medium，否则取最低可用档）')
     expect(html).toContain('内置')
     expect(html).toContain('&gt;200k')
+
+    // Gemini Helium renders all 5 thinking tiers, gemini-4-helium alias, default medium, and flat pricing
+    const heliumHtml = renderToStaticMarkup(
+      <ModelRow
+        model={{
+          id: 'gemini-helium',
+          display_name: 'Gemini Helium',
+          family: 'gemini',
+          enabled: true,
+          aliases: ['gemini-4-helium'],
+          capabilities: {
+            context_window: 1_000_000,
+            supports_1m: true,
+            supports_thinking: true,
+            supports_effort: true,
+            supported_efforts: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+            min_effort: 'minimal',
+            thinking: {
+              supported: true,
+              types: {
+                adaptive: { supported: true },
+                enabled: { supported: true },
+              },
+            },
+            effort: {
+              supported: true,
+              minimal: { supported: true },
+              low: { supported: true },
+              medium: { supported: true },
+              high: { supported: true },
+              xhigh: { supported: true },
+              max: { supported: true },
+            },
+          },
+          params: {
+            max_tokens_default: 16384,
+            max_tokens_cap: 65536,
+            default_effort: 'medium',
+          },
+        }}
+        live
+        pol={{ defaults: {} }}
+        pricing={{
+          id: 'gemini-helium',
+          source: 'builtin',
+          effective: {
+            input: 1.5,
+            output: 7.5,
+            cache_read: 0.075,
+            cache_5m: 1.5,
+            cache_1h: 1.5,
+            tiers: [],
+          },
+        }}
+        open
+        platform='google'
+        onToggleOpen={() => {}}
+        onToggleEnabled={() => {}}
+        onModel={() => {}}
+        onParam={() => {}}
+        onPass1m={() => {}}
+      />
+    )
+    expect(heliumHtml).toContain('Gemini Helium')
+    expect(heliumHtml).toContain('gemini-4-helium')
+    expect(heliumHtml).toContain('minimal / low / medium / high / xhigh')
+    expect(heliumHtml).toContain('medium（默认）')
+    expect(heliumHtml).not.toContain('&gt;200k')
   })
 
   it('displays 关闭 when default_effort is off and disables effort selector when effort is unsupported', () => {

@@ -39,7 +39,7 @@ import {
   type GeminiConfig,
   type GeminiDaemonStatus,
 } from './queries'
-import { normalizePoolStrategy } from './routing-draft'
+import { normalizeOptionalPoolStrategy } from './routing-draft'
 import {
   ChipGroup,
   PaneSection,
@@ -49,6 +49,7 @@ import {
 
 type Block = Record<string, unknown>
 type Strategy = PoolStrategy
+type GeminiStrategyChoice = 'inherit' | Strategy
 type GeminiProtocolMode = 'native' | 'convert' | 'reject'
 export type GeminiPerformanceTier = 'low' | 'medium' | 'high'
 
@@ -152,7 +153,7 @@ export function toggleUsageProbeAccountId(
 export const GEMINI_DEFAULTS = {
   attach_native_side_requests: true,
   pool: {
-    strategy: 'balanced' as Strategy,
+    strategy: null as Strategy | null,
     accounts_per_daemon: 50,
     daemon_fault_isolation: true,
     max_concurrency_per_account: 10,
@@ -190,10 +191,15 @@ export const GEMINI_DEFAULTS = {
 }
 
 const STRATEGIES: {
-  id: Strategy
+  id: GeminiStrategyChoice
   title: string
   desc: string
 }[] = [
+  {
+    id: 'inherit',
+    title: '跟随全局',
+    desc: '未单独覆盖时沿用「账号池」配置的默认策略。',
+  },
   {
     id: 'balanced',
     title: '平衡',
@@ -472,10 +478,12 @@ export function GeminiConfigPane({
   value,
   onChange,
   saving = false,
+  pendingCards,
 }: {
   value: Block
   onChange: (next: Block) => void
   saving?: boolean
+  pendingCards?: Partial<Record<'strategy', boolean>>
 }) {
   const qc = useQueryClient()
   const daemonQuery = useQuery(geminiDaemonStatusQueryOptions())
@@ -541,7 +549,8 @@ export function GeminiConfigPane({
   const failover = asBlock(root.failover)
   const shm = asBlock(root.shm)
 
-  const strategy: Strategy = normalizePoolStrategy(pool.strategy)
+  const strategyChoice: GeminiStrategyChoice =
+    normalizeOptionalPoolStrategy(pool.strategy) ?? 'inherit'
   const accountsPerDaemon = numOf(
     pool,
     'accounts_per_daemon',
@@ -668,6 +677,9 @@ export function GeminiConfigPane({
       nextPool.min_warm_slots = nextPool.max_concurrency_per_account
     }
     update({ pool: nextPool })
+  }
+  const setGeminiStrategy = (next: GeminiStrategyChoice) => {
+    updatePool({ strategy: next === 'inherit' ? null : next })
   }
   const updateSticky = (patch: Block) =>
     update({ sticky: { ...sticky, ...patch } })
@@ -861,14 +873,19 @@ export function GeminiConfigPane({
         icon={Sparkles}
         title='调度策略与粘性会话'
         desc='控制 Google / Antigravity 账号池的选号策略、会话粘性绑定与限流后行为；保存后热更新至在线 CRAGGemini 分片与网关调度器。'
+        aside={
+          pendingCards?.strategy ? (
+            <Badge variant='secondary'>待保存</Badge>
+          ) : null
+        }
       >
         <div
           role='radiogroup'
           aria-label='Gemini 调度策略'
-          className='grid gap-3 sm:grid-cols-3'
+          className='grid gap-3 sm:grid-cols-2 xl:grid-cols-4'
         >
           {STRATEGIES.map((item) => {
-            const selected = item.id === strategy
+            const selected = item.id === strategyChoice
             return (
               <button
                 key={item.id}
@@ -876,7 +893,7 @@ export function GeminiConfigPane({
                 role='radio'
                 aria-checked={selected}
                 disabled={saving}
-                onClick={() => updatePool({ strategy: item.id })}
+                onClick={() => setGeminiStrategy(item.id)}
                 className={cn(
                   'flex cursor-pointer flex-col gap-1.5 rounded-lg border p-3 text-left transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
                   selected

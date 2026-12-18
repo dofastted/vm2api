@@ -390,7 +390,12 @@ export function writeCodexKernelConfig(
   if (!projectRoot || !vm?.id) return null
   const { proxy, required } = resolveSlotProxy(vm, { proxyUrl, proxyRequired })
   const runDir = path.join(projectRoot, 'vms', vm.id, 'run')
-  const socketPath = path.join(runDir, 'codex-kernel.sock')
+  const { socketPath: resolvedSocketPath } = codexKernelPaths({
+    vmId: vm.id,
+    homeDir: path.join(projectRoot, 'vms', vm.id, 'cli-home'),
+    vm,
+  })
+  const socketPath = resolvedSocketPath || path.join(runDir, 'codex-kernel.sock')
   const configPath = path.join(runDir, 'codex-kernel.json')
   const tokenPath = path.join(runDir, 'internal.token')
   const credentialPath = path.join(projectRoot, 'vms', vm.id, 'codex-credentials.json')
@@ -435,6 +440,9 @@ export function writeCodexKernelConfig(
       return { runDir, socketPath, configPath, credentialPath, tokenPath, installationId: deviceId }
     }
     fs.mkdirSync(runDir, { recursive: true, mode: 0o700 })
+    if (path.dirname(socketPath) !== runDir) {
+      fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 })
+    }
     if (cached.secret !== secret) {
       fs.writeFileSync(tokenPath, `${secret}\n`, { mode: 0o600 })
     }
@@ -449,6 +457,9 @@ export function writeCodexKernelConfig(
   }
 
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 })
+  if (path.dirname(socketPath) !== runDir) {
+    fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 })
+  }
   let secret = explicitToken
   if (!secret) {
     try {
@@ -1960,15 +1971,24 @@ export async function recycleStaleCodexKernels({
   return { recycled, deferred, failed }
 }
 
+/**
+ * Which live kernel this process tracks for the VM: `'per-slot'` (a spawned ABI 1 child that has
+ * not exited, e.g. after a shared → per-slot fallback), `'shared'` (an account this process
+ * registered on a shared daemon it still runs), or `null`. Read-only.
+ */
+export function codexKernelOwner(vmId) {
+  if (!childHasExited(starts.get(vmId))) return 'per-slot'
+  const entry = sharedAccountState.get(String(vmId || '').trim())
+  if (!entry) return null
+  for (const state of sharedDaemons.values()) {
+    if (state.paths?.socketPath === entry.socketPath && !childHasExited(state.child)) return 'shared'
+  }
+  return null
+}
+
 /** A child this process spawned for the VM (or shared daemon owning it) that has not exited. */
 export function codexKernelTracked(vmId) {
-  if (!childHasExited(starts.get(vmId))) return true
-  const entry = sharedAccountState.get(String(vmId || '').trim())
-  if (!entry) return false
-  for (const state of sharedDaemons.values()) {
-    if (state.paths?.socketPath === entry.socketPath && !childHasExited(state.child)) return true
-  }
-  return false
+  return codexKernelOwner(vmId) !== null
 }
 
 export function stopAllCodexKernels() {

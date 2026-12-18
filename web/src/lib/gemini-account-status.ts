@@ -858,6 +858,8 @@ export function defaultGeminiTestModel(models: readonly string[]): string {
   return (
     foldedPool.find((id) => id === 'gemini-4-neon') ??
     foldedPool.find((id) => id.startsWith('gemini-4-neon')) ??
+    foldedPool.find((id) => id === 'gemini-helium') ??
+    foldedPool.find((id) => id.startsWith('gemini-helium')) ??
     foldedPool.find((id) => id.startsWith('gemini-4-')) ??
     foldedPool.find((id) => id === 'gemini-3.8-flash') ??
     foldedPool.find((id) => id.startsWith('gemini-3.8-flash')) ??
@@ -997,23 +999,224 @@ export function safeGeminiDetail(value: string): string {
   )
 }
 
-function passiveGoogleAction(value: string) {
-  const [path, query, ...extra] = value.trim().split('?')
+const URL_SECRET_RE =
+  /bearer\s+\S+|(?:ya29\.|1\/\/|4\/0|AIza|eyJ[\w-]+\.)[^\s"'<>]*|postgres(?:ql)?:\/\/[^\s"'<>]+|[a-z][a-z\d+.-]*:\/\/[^\s/"'<>]*@[^\s"'<>]*/i
+
+const FORBIDDEN_ACTION_QUERY_KEYS = new Set([
+  'code',
+  'access_token',
+  'refresh_token',
+  'id_token',
+  'client_secret',
+  'password',
+  'token',
+  'oauth_token',
+  'redirect_uri',
+  'redirect',
+  'redirect_url',
+  'return_to',
+  'next',
+  'dest',
+  'destination',
+  'url',
+  'target',
+  'callback',
+  'post_logout_redirect_uri',
+])
+
+const ALLOWED_ACTION_ORIGINS = new Set([
+  'https://accounts.google.com',
+  'https://support.google.com',
+  'https://forms.gle',
+])
+
+const UNICODE_ESCAPE_RE = /\\u[0-9a-fA-F]{4}/
+const ACTION_PATH_RE = /^\/[A-Za-z0-9._~/-]+$/
+const CONTINUE_PATH_RE = /^\/[A-Za-z0-9._~/-]*$/
+const RAW_QUERY_KEY_RE = /^[A-Za-z0-9._~+%-]+$/
+const RAW_QUERY_VAL_RE = /^[A-Za-z0-9._~:/?@!$'()*+,;=%-]+$/
+const DECODED_QUERY_KEY_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/
+
+function hasControlChar(s: string): boolean {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+function percentDecodeOnceStrict(s: string): string | null {
+  try {
+    const decoded = decodeURIComponent(s)
+    if (hasControlChar(decoded)) return null
+    return decoded
+  } catch {
+    return null
+  }
+}
+
+function hasUrlSecretOrBadEncoding(value: string): boolean {
+  let cur = value
+  for (let i = 0; i < 3; i += 1) {
+    if (URL_SECRET_RE.test(cur)) return true
+    const nxt = percentDecodeOnceStrict(cur)
+    if (nxt === null) return true
+    if (nxt === cur) break
+    cur = nxt
+  }
+  return URL_SECRET_RE.test(cur)
+}
+
+function hasExplicitAuthorityPortOrCred(rawHttpsUrl: string): boolean {
+  if (!rawHttpsUrl.startsWith('https://')) return true
+  const rest = rawHttpsUrl.slice('https://'.length)
+  const match = rest.search(/[/?#]/)
+  const auth = match === -1 ? rest : rest.slice(0, match)
+  return !auth || auth.includes('@') || auth.includes(':')
+}
+
+function validateActionPath(path: string, allowEmpty: boolean): boolean {
+  if (!path) return allowEmpty
+  const re = allowEmpty ? CONTINUE_PATH_RE : ACTION_PATH_RE
   return (
-    !extra.length &&
-    /^https:\/\/(?:accounts\.google\.com|support\.google\.com|forms\.gle)\/[a-zA-Z\d._~/-]+$/.test(
-      path
-    ) &&
-    safeGeminiDetail(value) === value &&
-    (query === undefined ||
-      query
-        .split('&')
-        .every((item) =>
-          /^(?:(?:plt|sarp|scc|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+|authuser|continue=https:\/\/developers\.google\.com\/gemini-code-assist\/auth\/[A-Za-z0-9._~/-]+)$/.test(
-            item
-          )
-        ))
+    re.test(path) &&
+    !path.includes('//') &&
+    !path.includes('\\') &&
+    !path.split('/').includes('..')
   )
+}
+
+function isGoogleContinueHost(host: string): boolean {
+  const h = host.toLowerCase()
+  return h === 'google.com' || h.endsWith('.google.com') || h.endsWith('.google')
+}
+
+function validateGoogleActionQuery(query: string, depth: number): boolean {
+  if (!query) return true
+  for (const segment of query.split('&')) {
+    const eq = segment.indexOf('=')
+    if (eq === -1) {
+      if (segment.toLowerCase() === 'authuser') continue
+      return false
+    }
+    if (eq === 0) return false
+    const rawKey = segment.slice(0, eq)
+    const rawVal = segment.slice(eq + 1)
+    if (!rawVal) {
+      if (rawKey.toLowerCase() === 'authuser') continue
+      return false
+    }
+    if (!RAW_QUERY_KEY_RE.test(rawKey) || !RAW_QUERY_VAL_RE.test(rawVal)) {
+      return false
+    }
+    let decodedKey = rawKey
+    for (let i = 0; i < 3; i += 1) {
+      const nxt = percentDecodeOnceStrict(decodedKey)
+      if (nxt === null) return false
+      if (nxt === decodedKey) break
+      decodedKey = nxt
+    }
+    if (!DECODED_QUERY_KEY_RE.test(decodedKey)) return false
+    const lowerKey = decodedKey.toLowerCase()
+    if (FORBIDDEN_ACTION_QUERY_KEYS.has(lowerKey)) return false
+    if (lowerKey === 'continue' || lowerKey === 'followup') {
+      if (depth >= 2) return false
+      const target = percentDecodeOnceStrict(rawVal)
+      if (
+        !target ||
+        target.includes('#') ||
+        /\s/.test(target) ||
+        hasControlChar(target) ||
+        UNICODE_ESCAPE_RE.test(target) ||
+        !target.startsWith('https://') ||
+        hasExplicitAuthorityPortOrCred(target)
+      ) {
+        return false
+      }
+      let sub: URL
+      try {
+        sub = new URL(target)
+      } catch {
+        return false
+      }
+      if (
+        sub.protocol !== 'https:' ||
+        sub.username ||
+        sub.password ||
+        sub.port ||
+        sub.hash ||
+        !isGoogleContinueHost(sub.hostname) ||
+        !validateActionPath(sub.pathname, true) ||
+        hasUrlSecretOrBadEncoding(target)
+      ) {
+        return false
+      }
+      const qIdx = target.indexOf('?')
+      const rawSubQuery = qIdx === -1 ? '' : target.slice(qIdx + 1)
+      if (!validateGoogleActionQuery(rawSubQuery, depth + 1)) return false
+    } else {
+      const rounds = [rawVal]
+      let cur = rawVal
+      for (let i = 0; i < 3; i += 1) {
+        const nxt = percentDecodeOnceStrict(cur)
+        if (nxt === null) return false
+        rounds.push(nxt)
+        if (nxt === cur) break
+        cur = nxt
+      }
+      for (const item of rounds) {
+        const lower = item.toLowerCase()
+        if (
+          lower.includes('http://') ||
+          lower.includes('https://') ||
+          lower.includes('//') ||
+          lower.includes('javascript:') ||
+          lower.includes('data:') ||
+          URL_SECRET_RE.test(item)
+        ) {
+          return false
+        }
+      }
+    }
+  }
+  return true
+}
+
+function passiveGoogleAction(value: string) {
+  const s = value.trim()
+  if (
+    !s ||
+    s.length > 2048 ||
+    s.includes('#') ||
+    /\s/.test(s) ||
+    hasControlChar(s) ||
+    UNICODE_ESCAPE_RE.test(s) ||
+    !s.startsWith('https://') ||
+    hasExplicitAuthorityPortOrCred(s)
+  ) {
+    return false
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(s)
+  } catch {
+    return false
+  }
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.username ||
+    parsed.password ||
+    parsed.port ||
+    parsed.hash ||
+    !ALLOWED_ACTION_ORIGINS.has(parsed.origin) ||
+    !validateActionPath(parsed.pathname, false) ||
+    hasUrlSecretOrBadEncoding(s)
+  ) {
+    return false
+  }
+  const qIdx = s.indexOf('?')
+  const rawQuery = qIdx === -1 ? '' : s.slice(qIdx + 1)
+  return validateGoogleActionQuery(rawQuery, 0)
 }
 
 export function safeGoogleValidationUrl(value?: string | null): string | null {

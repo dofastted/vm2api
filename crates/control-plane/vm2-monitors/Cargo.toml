@@ -15,18 +15,22 @@ publish.workspace = true
 # - vm2-panel: serde JS helpers, tier policy (`resolve_inherit`), time zones, slot summaries.
 # - vm2-slot: slot records (JsObject), naming, kinds.
 [dependencies]
+base64.workspace = true
 gateway-proto.workspace = true
 http.workspace = true
 parking_lot.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing.workspace = true
+uuid.workspace = true
 vm2-core.workspace = true
 vm2-sched-helpers.workspace = true
 vm2-oauth.workspace = true
 vm2-panel.workspace = true
 vm2-slot.workspace = true
 vm2-slotjobs.workspace = true
+vm2-store.workspace = true
 
 [lints]
 workspace = true

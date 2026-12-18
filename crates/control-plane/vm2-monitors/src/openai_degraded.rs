@@ -1,0 +1,1755 @@
+//! Built-in `openai-degraded` plugin monitor & auto proxy-rotator.
+//!
+//! Method (minimal-audio probe on `gpt-6.3-astra`, `reasoning.effort = "low"`, `stream = true`):
+//! - Sends a minimal valid 0.1s 16kHz 16-bit mono silent WAV via the Codex Responses slot test
+//!   interface (`{"type": "input_audio", "audio_url": "data:audio/wav;base64,..."}` plus
+//!   `{"type": "input_text", "text": "Reply OK"}`), pinned to each target OpenAI/Codex slot with a
+//!   fresh unique `x-session-id` (`audio-probe-<vm_id>-<uuid>`) so any upstream 400 refusal guard
+//!   stays isolated to that throwaway session.
+//! - HTTP 200 with `response.completed` => `normal`: reset `consecutive_degraded` to 0; if
+//!   `auto_promote_enabled` (default true), set `schedule_level = auto_promote_level` (default 10).
+//! - HTTP 400 or SSE error / `response.failed` => `degraded`: increment `consecutive_degraded`;
+//!   when `consecutive_degraded >= degraded_threshold` (default 3) and `auto_switch_proxy` (default
+//!   true), switch the slot to another healthy non-local proxy (preferring untried / least-loaded),
+//!   reset `consecutive_degraded` to 0, set `schedule_level = null` (auto), and refresh OpenAI
+//!   quota.
+//! - Transient errors (429/502/503/504, `node_busy`, timeout, incomplete SSE) => retry with
+//!   backoff (default `max_busy_retries = 2`); never increment `consecutive_degraded` and never
+//!   overwrite last known `normal`/`degraded` status with error (store error detail separately).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::Semaphore;
+use vm2_slotjobs::world::BoxFut;
+use vm2_store::repos::plugins::{PluginRecord, PluginRunRecord, PluginSlotStateRecord};
+
+pub const PLUGIN_ID: &str = "openai-degraded";
+pub const PLUGIN_NAME: &str = "OpenAI 降级检测";
+pub const PLUGIN_VERSION: &str = "1.0.0";
+pub const PLUGIN_CATEGORY: &str = "monitor";
+pub const PLUGIN_DESCRIPTION: &str = "定时对 OpenAI/Codex 槽位发送最小静音 WAV 音频探针，检测模型降级并在连续降级达阈值时自动切换健康代理并恢复自动调度。";
+
+pub const DEFAULT_INTERVAL_SEC: u64 = 3600;
+pub const MIN_INTERVAL_SEC: u64 = 60;
+pub const MAX_INTERVAL_SEC: u64 = 86_400;
+pub const DEFAULT_MODEL: &str = "gpt-6.3-astra";
+pub const DEFAULT_DEGRADED_THRESHOLD: u32 = 3;
+pub const DEFAULT_MAX_BUSY_RETRIES: u32 = 2;
+pub const DEFAULT_AUTO_PROMOTE_ENABLED: bool = true;
+pub const DEFAULT_AUTO_PROMOTE_LEVEL: u8 = 10;
+pub const DEFAULT_AUTO_SWITCH_PROXY: bool = true;
+pub const DEFAULT_TIMEOUT_MS: u64 = 45_000;
+pub const DEFAULT_CONCURRENCY: usize = 11;
+pub const PROBE_PROMPT: &str = "Reply OK";
+pub const PROBE_REASONING_EFFORT: &str = "low";
+
+const MAX_TRIED_PROXIES: usize = 30;
+const MAX_SWITCH_HISTORY: usize = 20;
+
+/// Build a valid 0.1s 16kHz 16-bit mono silent WAV (3244 bytes total, identical to Python `wave`).
+pub fn build_minimal_wav_bytes() -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 16_000;
+    const NUM_CHANNELS: u16 = 1;
+    const BITS_PER_SAMPLE: u16 = 16;
+    const NUM_SAMPLES: u32 = 1_600; // 0.1s @ 16kHz
+    const BLOCK_ALIGN: u16 = NUM_CHANNELS * (BITS_PER_SAMPLE / 8);
+    const BYTE_RATE: u32 = SAMPLE_RATE * BLOCK_ALIGN as u32;
+    const DATA_SIZE: u32 = NUM_SAMPLES * BLOCK_ALIGN as u32; // 3200 bytes
+    const RIFF_CHUNK_SIZE: u32 = 36 + DATA_SIZE;
+
+    let mut out = Vec::with_capacity(44 + DATA_SIZE as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&RIFF_CHUNK_SIZE.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&NUM_CHANNELS.to_le_bytes());
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&BYTE_RATE.to_le_bytes());
+    out.extend_from_slice(&BLOCK_ALIGN.to_le_bytes());
+    out.extend_from_slice(&BITS_PER_SAMPLE.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&DATA_SIZE.to_le_bytes());
+    out.resize(44 + DATA_SIZE as usize, 0u8);
+    out
+}
+
+/// Cached canonical `data:audio/wav;base64,...` URL for the minimal 0.1s silent WAV probe.
+pub fn wav_data_url() -> &'static str {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| {
+        let wav = build_minimal_wav_bytes();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(wav);
+        format!("data:audio/wav;base64,{b64}")
+    })
+}
+
+/// Canonical Codex Responses audio block for the degradation probe.
+pub fn audio_probe_content_block() -> Value {
+    json!({
+        "type": "input_audio",
+        "audio_url": wav_data_url(),
+    })
+}
+
+/// Configuration for the `openai-degraded` plugin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenAiDegradedConfig {
+    pub interval_sec: u64,
+    pub model: String,
+    pub degraded_threshold: u32,
+    pub max_busy_retries: u32,
+    pub auto_promote_enabled: bool,
+    pub auto_promote_level: u8,
+    pub auto_switch_proxy: bool,
+    pub timeout_ms: u64,
+    pub concurrency: usize,
+}
+
+impl Default for OpenAiDegradedConfig {
+    fn default() -> Self {
+        Self {
+            interval_sec: DEFAULT_INTERVAL_SEC,
+            model: DEFAULT_MODEL.to_owned(),
+            degraded_threshold: DEFAULT_DEGRADED_THRESHOLD,
+            max_busy_retries: DEFAULT_MAX_BUSY_RETRIES,
+            auto_promote_enabled: DEFAULT_AUTO_PROMOTE_ENABLED,
+            auto_promote_level: DEFAULT_AUTO_PROMOTE_LEVEL,
+            auto_switch_proxy: DEFAULT_AUTO_SWITCH_PROXY,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            concurrency: DEFAULT_CONCURRENCY,
+        }
+    }
+}
+
+impl OpenAiDegradedConfig {
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| json!({}))
+    }
+
+    /// Parse stored config JSON leniently, filling missing/invalid fields with defaults.
+    pub fn from_stored(raw: Option<&Value>) -> Self {
+        let mut cfg = Self::default();
+        let Some(obj) = raw.and_then(Value::as_object) else {
+            return cfg;
+        };
+        if let Some(v) = obj.get("interval_sec").and_then(Value::as_u64) {
+            cfg.interval_sec = v.clamp(MIN_INTERVAL_SEC, MAX_INTERVAL_SEC);
+        }
+        if let Some(m) = obj
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cfg.model = m.to_owned();
+        }
+        if let Some(v) = obj.get("degraded_threshold").and_then(Value::as_u64) {
+            cfg.degraded_threshold = (v as u32).clamp(1, 20);
+        }
+        if let Some(v) = obj.get("max_busy_retries").and_then(Value::as_u64) {
+            cfg.max_busy_retries = (v as u32).clamp(0, 10);
+        }
+        if let Some(v) = obj.get("auto_promote_enabled").and_then(Value::as_bool) {
+            cfg.auto_promote_enabled = v;
+        }
+        if let Some(v) = obj.get("auto_promote_level").and_then(Value::as_u64) {
+            cfg.auto_promote_level = (v as u8).clamp(1, 10);
+        }
+        if let Some(v) = obj.get("auto_switch_proxy").and_then(Value::as_bool) {
+            cfg.auto_switch_proxy = v;
+        }
+        if let Some(v) = obj.get("timeout_ms").and_then(Value::as_u64) {
+            cfg.timeout_ms = v.clamp(10_000, 180_000);
+        }
+        if let Some(v) = obj.get("concurrency").and_then(Value::as_u64) {
+            cfg.concurrency = (v as usize).clamp(1, 32);
+        }
+        cfg
+    }
+
+    /// Strictly validate an incoming config patch over `base`.
+    pub fn apply_patch(base: &Self, patch: &Value) -> Result<Self, String> {
+        let Some(obj) = patch.as_object() else {
+            return Err("config must be a JSON object".into());
+        };
+        let mut next = base.clone();
+        if let Some(v) = obj.get("interval_sec") {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "interval_sec must be an integer".to_owned())?;
+            if !(MIN_INTERVAL_SEC..=MAX_INTERVAL_SEC).contains(&n) {
+                return Err(format!(
+                    "interval_sec must be between {MIN_INTERVAL_SEC} and {MAX_INTERVAL_SEC}"
+                ));
+            }
+            next.interval_sec = n;
+        }
+        if let Some(v) = obj.get("model") {
+            let m = v
+                .as_str()
+                .map(str::trim)
+                .ok_or_else(|| "model must be a string".to_owned())?;
+            if m.is_empty() || m.len() > 200 || !m.to_ascii_lowercase().starts_with("gpt") {
+                return Err("model must be a valid GPT model id (e.g. gpt-6.3-astra)".into());
+            }
+            next.model = m.to_owned();
+        }
+        if let Some(v) = obj.get("degraded_threshold") {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "degraded_threshold must be an integer".to_owned())?;
+            if !(1..=20).contains(&n) {
+                return Err("degraded_threshold must be between 1 and 20".into());
+            }
+            next.degraded_threshold = n as u32;
+        }
+        if let Some(v) = obj.get("max_busy_retries") {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "max_busy_retries must be an integer".to_owned())?;
+            if n > 10 {
+                return Err("max_busy_retries must be between 0 and 10".into());
+            }
+            next.max_busy_retries = n as u32;
+        }
+        if let Some(v) = obj.get("auto_promote_enabled") {
+            next.auto_promote_enabled = v
+                .as_bool()
+                .ok_or_else(|| "auto_promote_enabled must be a boolean".to_owned())?;
+        }
+        if let Some(v) = obj.get("auto_promote_level") {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "auto_promote_level must be an integer".to_owned())?;
+            if !(1..=10).contains(&n) {
+                return Err("auto_promote_level must be between 1 and 10".into());
+            }
+            next.auto_promote_level = n as u8;
+        }
+        if let Some(v) = obj.get("auto_switch_proxy") {
+            next.auto_switch_proxy = v
+                .as_bool()
+                .ok_or_else(|| "auto_switch_proxy must be a boolean".to_owned())?;
+        }
+        if let Some(v) = obj.get("timeout_ms") {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "timeout_ms must be an integer".to_owned())?;
+            if !(10_000..=180_000).contains(&n) {
+                return Err("timeout_ms must be between 10000 and 180000".into());
+            }
+            next.timeout_ms = n;
+        }
+        if let Some(v) = obj.get("concurrency") {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "concurrency must be an integer".to_owned())?;
+            if !(1..=32).contains(&n) {
+                return Err("concurrency must be between 1 and 32".into());
+            }
+            next.concurrency = n as usize;
+        }
+        Ok(next)
+    }
+}
+
+/// Snapshot of an OpenAI/Codex slot read by the plugin monitor.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OpenAiSlotInfo {
+    pub id: String,
+    pub name: String,
+    pub email: Option<String>,
+    pub status: String,
+    pub schedulable: bool,
+    pub proxy_id: Option<String>,
+    pub proxy_host: Option<String>,
+    pub proxy_port: Option<u16>,
+    pub proxy_label: Option<String>,
+    pub schedule_level: Option<u8>,
+    pub plan_type: Option<String>,
+}
+
+/// Healthy non-local proxy candidate eligible for automatic rotation.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProxyCandidate {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+    pub label: Option<String>,
+    pub geo_country_code: Option<String>,
+    pub running_vms: u32,
+    pub bound_count: u32,
+    pub bind_limit: u32,
+}
+
+/// Retry backoff delays (production: 10s busy / 5s transport; tests override to 0ms).
+#[derive(Clone, Copy, Debug)]
+pub struct RetryDelays {
+    pub busy: Duration,
+    pub transport: Duration,
+}
+
+impl Default for RetryDelays {
+    fn default() -> Self {
+        Self {
+            busy: Duration::from_secs(10),
+            transport: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Classified result of a single audio probe attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    Normal {
+        detail: String,
+    },
+    Degraded {
+        detail: String,
+    },
+    TransientError {
+        error: String,
+        retryable: bool,
+        is_busy: bool,
+    },
+}
+
+fn char_prefix(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// Classify a `run_vm_test_chat` output JSON (with `require_codex_terminal: true`) into
+/// `Normal` / `Degraded` / `TransientError`.
+pub fn classify_probe_outcome(res: &Value) -> ProbeOutcome {
+    let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let status = res.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
+    let ms = res.get("duration_ms").and_then(Value::as_i64).unwrap_or(0);
+
+    if ok && (200..300).contains(&status) {
+        return ProbeOutcome::Normal {
+            detail: format!("200/OK ({ms}ms)"),
+        };
+    }
+
+    let err_obj = res.get("error");
+    let err_type = err_obj
+        .and_then(|e| e.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let err_code = err_obj
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let err_msg = err_obj
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let upstream_msg = err_obj
+        .and_then(|e| e.get("upstream_message"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lower_blob = format!("{err_code} {err_msg} {upstream_msg}").to_ascii_lowercase();
+
+    if status == 400 {
+        return ProbeOutcome::Degraded {
+            detail: format!("400/AUDIO_REJECT ({ms}ms)"),
+        };
+    }
+
+    if (200..300).contains(&status) {
+        // `require_codex_terminal: true` sets `type = "terminal_error"` when SSE ended without
+        // `response.completed` (incomplete stream), which is a transient failure, not degradation.
+        if err_type == "terminal_error"
+            || matches!(
+                err_code,
+                "no_terminal_event" | "response_incomplete" | "response_not_completed"
+            )
+        {
+            return ProbeOutcome::TransientError {
+                error: format!("incomplete SSE ({ms}ms)"),
+                retryable: false,
+                is_busy: false,
+            };
+        }
+        // SSE `response.failed` or `{"type":"error"}` event on 200 stream => degraded.
+        return ProbeOutcome::Degraded {
+            detail: format!("200/SSE_FAIL ({ms}ms)"),
+        };
+    }
+
+    let is_busy_err = lower_blob.contains("node_busy")
+        || lower_blob.contains("slot_busy")
+        || lower_blob.contains("node_cooldown");
+    if matches!(status, 429 | 502 | 503 | 504) || is_busy_err {
+        let label = if is_busy_err {
+            format!("BUSY({status})")
+        } else {
+            format!("HTTP_{status}")
+        };
+        return ProbeOutcome::TransientError {
+            error: label,
+            retryable: true,
+            is_busy: true,
+        };
+    }
+
+    if status == 0 {
+        // Transport / timeout errors are retryable; deterministic preflight rejections are not.
+        let retryable = matches!(err_code, "aborted" | "fetch_error");
+        let label = if !err_msg.is_empty() {
+            if !err_code.is_empty() && !retryable {
+                format!("{err_code}: {}", char_prefix(err_msg, 80))
+            } else {
+                char_prefix(err_msg, 80)
+            }
+        } else if !err_code.is_empty() {
+            err_code.to_owned()
+        } else {
+            "unknown error".to_owned()
+        };
+        return ProbeOutcome::TransientError {
+            error: label,
+            retryable,
+            is_busy: false,
+        };
+    }
+
+    ProbeOutcome::TransientError {
+        error: format!("HTTP_{status}: {}", char_prefix(err_msg, 80)),
+        retryable: false,
+        is_busy: false,
+    }
+}
+
+/// Select the next healthy non-local proxy matching `run_hourly.py::pick_next_proxy`:
+/// - Exclude the current proxy and proxies that are already at `bind_limit`.
+/// - Prefer untried proxies (`tried_rank == 0`), then least-recently-tried (`tried_rank`),
+///   then fewest `running_vms`, then `host` ascending.
+pub fn pick_next_proxy<'a>(
+    current_proxy_id: Option<&str>,
+    proxies: &'a [ProxyCandidate],
+    tried_proxies: &[String],
+) -> Option<&'a ProxyCandidate> {
+    let cur = current_proxy_id.unwrap_or("");
+    let mut candidates: Vec<&ProxyCandidate> = proxies
+        .iter()
+        .filter(|p| {
+            p.id != cur
+                && !p.host.is_empty()
+                && !p.host.eq_ignore_ascii_case("local")
+                && (p.bind_limit == 0 || p.bound_count < p.bind_limit)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| {
+        let rank_of = |pid: &str| -> usize {
+            match tried_proxies.iter().rposition(|x| x == pid) {
+                Some(idx) => idx + 1,
+                None => 0,
+            }
+        };
+        (rank_of(&a.id), a.running_vms, a.host.as_str()).cmp(&(
+            rank_of(&b.id),
+            b.running_vms,
+            b.host.as_str(),
+        ))
+    });
+    candidates.first().copied()
+}
+
+/// External world port for [`OpenAiDegradedMonitor`].
+pub trait OpenAiDegradedWorld: Send + Sync {
+    fn list_openai_slots(&self) -> BoxFut<'_, Vec<OpenAiSlotInfo>>;
+    fn list_healthy_proxies(&self) -> BoxFut<'_, Vec<ProxyCandidate>>;
+    fn probe_slot_audio<'a>(
+        &'a self,
+        vm_id: &'a str,
+        model: &'a str,
+        session_id: &'a str,
+        timeout_ms: u64,
+    ) -> BoxFut<'a, Value>;
+    fn set_schedule_level<'a>(
+        &'a self,
+        vm_id: &'a str,
+        level: Option<u8>,
+    ) -> BoxFut<'a, Result<(), String>>;
+    fn switch_proxy<'a>(
+        &'a self,
+        vm_id: &'a str,
+        old_proxy_id: Option<&'a str>,
+        new_proxy_id: &'a str,
+    ) -> BoxFut<'a, Result<(), String>>;
+    fn refresh_openai_quota<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, Result<(), String>>;
+    fn load_plugin(&self) -> BoxFut<'_, Result<Option<PluginRecord>, String>>;
+    fn save_plugin<'a>(&'a self, rec: &'a PluginRecord) -> BoxFut<'a, Result<(), String>>;
+    fn update_last_run<'a>(
+        &'a self,
+        default_enabled: bool,
+        default_config: &'a Value,
+        last_run_at: &'a str,
+        summary: &'a Value,
+    ) -> BoxFut<'a, Result<(), String>>;
+    fn load_slot_states(
+        &self,
+    ) -> BoxFut<'_, Result<HashMap<String, PluginSlotStateRecord>, String>>;
+    fn save_slot_state<'a>(
+        &'a self,
+        rec: &'a PluginSlotStateRecord,
+    ) -> BoxFut<'a, Result<(), String>>;
+    fn insert_run<'a>(
+        &'a self,
+        rec: &'a PluginRunRecord,
+    ) -> BoxFut<'a, Result<PluginRunRecord, String>>;
+    fn list_runs(&self, limit: i64) -> BoxFut<'_, Result<Vec<PluginRunRecord>, String>>;
+    fn on_state_changed(&self) {}
+}
+
+#[derive(Clone, Debug)]
+pub struct PluginRunError {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl PluginRunError {
+    pub fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: 400,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn not_found(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: 404,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: 409,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: 500,
+            code: "plugin_error",
+            message: message.into(),
+        }
+    }
+}
+
+/// Result of a completed batch or single-slot probe run.
+#[derive(Clone, Debug, Serialize)]
+pub struct OpenAiDegradedRunResult {
+    pub run: PluginRunRecord,
+    pub results: Vec<Value>,
+}
+
+/// Core runner for the `openai-degraded` built-in plugin.
+pub struct OpenAiDegradedMonitor {
+    world: Arc<dyn OpenAiDegradedWorld>,
+    now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    delays: RetryDelays,
+    running: AtomicBool,
+    run_lock: tokio::sync::Mutex<()>,
+}
+
+impl OpenAiDegradedMonitor {
+    pub fn new(
+        world: Arc<dyn OpenAiDegradedWorld>,
+        now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Self {
+        Self::with_delays(world, now, RetryDelays::default())
+    }
+
+    pub fn with_delays(
+        world: Arc<dyn OpenAiDegradedWorld>,
+        now: Arc<dyn Fn() -> i64 + Send + Sync>,
+        delays: RetryDelays,
+    ) -> Self {
+        Self {
+            world,
+            now,
+            delays,
+            running: AtomicBool::new(false),
+            run_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    fn now_ms(&self) -> i64 {
+        (self.now)()
+    }
+
+    fn now_iso(&self) -> String {
+        vm2_slot::util::iso_from_ms(self.now_ms())
+    }
+
+    async fn load_effective_record(
+        &self,
+    ) -> Result<(bool, OpenAiDegradedConfig, Option<PluginRecord>), String> {
+        let rec = self.world.load_plugin().await?;
+        let enabled = rec.as_ref().is_some_and(|r| r.enabled);
+        let cfg = OpenAiDegradedConfig::from_stored(rec.as_ref().map(|r| &r.config));
+        Ok((enabled, cfg, rec))
+    }
+
+    /// Summary card for `GET /api/panel/plugins`.
+    pub async fn summary(&self) -> Result<Value, PluginRunError> {
+        let (enabled, cfg, rec) = self
+            .load_effective_record()
+            .await
+            .map_err(PluginRunError::internal)?;
+        let slots = self.world.list_openai_slots().await;
+        let states = self
+            .world
+            .load_slot_states()
+            .await
+            .map_err(PluginRunError::internal)?;
+        let mut normal = 0usize;
+        let mut degraded = 0usize;
+        let mut unknown = 0usize;
+        let mut with_error = 0usize;
+        for s in &slots {
+            match states.get(&s.id) {
+                Some(st) => {
+                    match st.status.as_str() {
+                        "normal" => normal += 1,
+                        "degraded" => degraded += 1,
+                        _ => unknown += 1,
+                    }
+                    if st.last_error.is_some() {
+                        with_error += 1;
+                    }
+                }
+                None => unknown += 1,
+            }
+        }
+        Ok(json!({
+            "id": PLUGIN_ID,
+            "name": PLUGIN_NAME,
+            "description": PLUGIN_DESCRIPTION,
+            "version": PLUGIN_VERSION,
+            "category": PLUGIN_CATEGORY,
+            "builtin": true,
+            "enabled": enabled,
+            "running": self.is_running(),
+            "config": cfg.to_json(),
+            "default_config": OpenAiDegradedConfig::default().to_json(),
+            "last_run_at": rec.as_ref().and_then(|r| r.last_run_at.clone()),
+            "last_run_summary": rec.as_ref().and_then(|r| r.last_run_summary.clone()),
+            "updated_at": rec.as_ref().map(|r| r.updated_at.clone()),
+            "stats": {
+                "total_slots": slots.len(),
+                "running_slots": slots.iter().filter(|s| s.status == "running").count(),
+                "normal": normal,
+                "degraded": degraded,
+                "unknown": unknown,
+                "with_error": with_error,
+            }
+        }))
+    }
+
+    /// Full detail view for `GET /api/panel/plugins/openai-degraded`.
+    pub async fn detail(&self, runs_limit: i64) -> Result<Value, PluginRunError> {
+        let mut base = self.summary().await?;
+        let slots = self.world.list_openai_slots().await;
+        let states = self
+            .world
+            .load_slot_states()
+            .await
+            .map_err(PluginRunError::internal)?;
+        let runs = self
+            .world
+            .list_runs(runs_limit)
+            .await
+            .map_err(PluginRunError::internal)?;
+
+        let slot_views: Vec<Value> = slots
+            .into_iter()
+            .map(|slot| {
+                let st = states.get(&slot.id);
+                json!({
+                    "vm_id": slot.id,
+                    "vm_name": slot.name,
+                    "email": slot.email,
+                    "vm_status": slot.status,
+                    "schedulable": slot.schedulable,
+                    "proxy_id": slot.proxy_id,
+                    "proxy_host": slot.proxy_host,
+                    "proxy_port": slot.proxy_port,
+                    "proxy_label": slot.proxy_label,
+                    "schedule_level": slot.schedule_level,
+                    "plan_type": slot.plan_type,
+                    "status": st.map_or("unknown", |r| r.status.as_str()),
+                    "consecutive_degraded": st.map_or(0, |r| r.consecutive_degraded),
+                    "last_probe_at": st.and_then(|r| r.last_probe_at.clone()),
+                    "last_probe_result": st.and_then(|r| r.last_probe_result.clone()),
+                    "last_probe_detail": st.and_then(|r| r.last_probe_detail.clone()),
+                    "last_error": st.and_then(|r| r.last_error.clone()),
+                    "last_error_at": st.and_then(|r| r.last_error_at.clone()),
+                    "last_model": st.and_then(|r| r.last_model.clone()),
+                    "last_action": st.and_then(|r| r.last_action.clone()),
+                    "tried_proxies": st.map(|r| r.tried_proxies.clone()).unwrap_or_default(),
+                    "switches": st.map(|r| r.switches.clone()).unwrap_or_default(),
+                    "updated_at": st.map(|r| r.updated_at.clone()),
+                })
+            })
+            .collect();
+
+        if let Some(obj) = base.as_object_mut() {
+            obj.insert("slots".into(), json!(slot_views));
+            obj.insert("runs".into(), json!(runs));
+        }
+        Ok(base)
+    }
+
+    /// Update enabled flag and/or config fields (`PUT /api/panel/plugins/openai-degraded`).
+    pub async fn update(&self, body: &Value) -> Result<Value, PluginRunError> {
+        let Some(obj) = body.as_object() else {
+            return Err(PluginRunError::bad_request(
+                "invalid_body",
+                "request body must be a JSON object",
+            ));
+        };
+        let (cur_enabled, cur_cfg, cur_rec) = self
+            .load_effective_record()
+            .await
+            .map_err(PluginRunError::internal)?;
+
+        let enabled = match obj.get("enabled") {
+            None => cur_enabled,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(PluginRunError::bad_request(
+                    "invalid_config",
+                    "enabled must be a boolean",
+                ));
+            }
+        };
+
+        let next_cfg = match obj.get("config") {
+            None | Some(Value::Null) => cur_cfg,
+            Some(patch) => OpenAiDegradedConfig::apply_patch(&cur_cfg, patch)
+                .map_err(|msg| PluginRunError::bad_request("invalid_config", msg))?,
+        };
+
+        let rec = PluginRecord {
+            id: PLUGIN_ID.to_owned(),
+            enabled,
+            config: next_cfg.to_json(),
+            last_run_at: cur_rec.as_ref().and_then(|r| r.last_run_at.clone()),
+            last_run_summary: cur_rec.as_ref().and_then(|r| r.last_run_summary.clone()),
+            updated_at: self.now_iso(),
+        };
+        self.world
+            .save_plugin(&rec)
+            .await
+            .map_err(PluginRunError::internal)?;
+        self.world.on_state_changed();
+        self.detail(50).await
+    }
+
+    /// Scheduled leader tick: runs only if enabled and `interval_sec` elapsed since `last_run_at`.
+    pub async fn maybe_run_scheduled(&self) -> Option<OpenAiDegradedRunResult> {
+        let Ok((enabled, cfg, rec)) = self.load_effective_record().await else {
+            return None;
+        };
+        if !enabled {
+            return None;
+        }
+        if let Some(last_at) = rec.as_ref().and_then(|r| r.last_run_at.as_deref()) {
+            if let Some(last_ms) = crate::js::date_parse(last_at).filter(|v| v.is_finite()) {
+                let interval_ms = (cfg.interval_sec as i64).saturating_mul(1000);
+                if self.now_ms().saturating_sub(last_ms as i64) < interval_ms {
+                    return None;
+                }
+            }
+        }
+        match self.run_internal("scheduled", None).await {
+            Ok(res) => Some(res),
+            Err(e) if e.code == "plugin_busy" => None,
+            Err(e) => {
+                tracing::warn!(
+                    code = e.code,
+                    error = %e.message,
+                    "[plugin:openai-degraded] scheduled run failed"
+                );
+                None
+            }
+        }
+    }
+
+    /// Manual trigger (`POST /api/panel/plugins/openai-degraded/run`).
+    pub async fn run_now(
+        &self,
+        vm_id: Option<&str>,
+    ) -> Result<OpenAiDegradedRunResult, PluginRunError> {
+        let target = vm_id.map(str::trim).filter(|s| !s.is_empty());
+        let trigger = if target.is_some() { "single" } else { "manual" };
+        self.run_internal(trigger, target).await
+    }
+
+    async fn probe_with_retries(&self, vm_id: &str, cfg: &OpenAiDegradedConfig) -> ProbeOutcome {
+        let max_attempts = cfg.max_busy_retries.saturating_add(1);
+        let mut last_outcome = ProbeOutcome::TransientError {
+            error: "unknown".to_owned(),
+            retryable: false,
+            is_busy: false,
+        };
+        for attempt in 0..max_attempts {
+            let sid = format!("audio-probe-{vm_id}-{}", uuid::Uuid::new_v4());
+            let raw = self
+                .world
+                .probe_slot_audio(vm_id, &cfg.model, &sid, cfg.timeout_ms)
+                .await;
+            let outcome = classify_probe_outcome(&raw);
+            match &outcome {
+                ProbeOutcome::Normal { .. } | ProbeOutcome::Degraded { .. } => return outcome,
+                ProbeOutcome::TransientError {
+                    retryable, is_busy, ..
+                } => {
+                    last_outcome = outcome.clone();
+                    if *retryable && attempt + 1 < max_attempts {
+                        let delay = if *is_busy {
+                            self.delays.busy
+                        } else {
+                            self.delays.transport
+                        };
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
+                    }
+                    return last_outcome;
+                }
+            }
+        }
+        last_outcome
+    }
+
+    async fn run_internal(
+        &self,
+        trigger_kind: &str,
+        single_vm_id: Option<&str>,
+    ) -> Result<OpenAiDegradedRunResult, PluginRunError> {
+        let Ok(_guard) = self.run_lock.try_lock() else {
+            return Err(PluginRunError::conflict(
+                "plugin_busy",
+                "openai-degraded 正在执行探测，请稍后重试",
+            ));
+        };
+        struct RunFlag<'a>(&'a AtomicBool);
+        impl Drop for RunFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.running.store(true, Ordering::Release);
+        let _flag = RunFlag(&self.running);
+
+        let (enabled, cfg, _) = self
+            .load_effective_record()
+            .await
+            .map_err(PluginRunError::internal)?;
+
+        let all_slots = self.world.list_openai_slots().await;
+        let targets: Vec<OpenAiSlotInfo> = match single_vm_id {
+            Some(vid) => {
+                let found = all_slots.into_iter().find(|s| s.id == vid).ok_or_else(|| {
+                    PluginRunError::not_found(
+                        "vm_not_found",
+                        format!("未找到 OpenAI/Codex 槽位: {vid}"),
+                    )
+                })?;
+                vec![found]
+            }
+            None => all_slots
+                .into_iter()
+                .filter(|s| s.status == "running")
+                .collect(),
+        };
+
+        let started_at = self.now_iso();
+        let mut states = self
+            .world
+            .load_slot_states()
+            .await
+            .map_err(PluginRunError::internal)?;
+
+        // Probe target slots concurrently up to `cfg.concurrency`.
+        let sem = Arc::new(Semaphore::new(cfg.concurrency.max(1)));
+        let mut probe_futs = Vec::with_capacity(targets.len());
+        for slot in &targets {
+            let sem_c = Arc::clone(&sem);
+            let vid = slot.id.clone();
+            let cfg_c = cfg.clone();
+            probe_futs.push(async move {
+                let _permit = sem_c.acquire_owned().await;
+                let outcome = self.probe_with_retries(&vid, &cfg_c).await;
+                (vid, outcome)
+            });
+        }
+        let mut outcomes: HashMap<String, ProbeOutcome> = HashMap::with_capacity(targets.len());
+        for (vid, outcome) in futures_join_all(probe_futs).await {
+            outcomes.insert(vid, outcome);
+        }
+
+        // Load healthy non-local proxies once for sequential rotation decisions.
+        let mut proxies = self.world.list_healthy_proxies().await;
+        let ts = self.now_iso();
+
+        let mut normal_count: i32 = 0;
+        let mut degraded_count: i32 = 0;
+        let mut error_count: i32 = 0;
+        let mut switched: Vec<Value> = Vec::new();
+        let mut slot_results: Vec<Value> = Vec::with_capacity(targets.len());
+
+        for slot in &targets {
+            let mut st_rec = states
+                .remove(&slot.id)
+                .unwrap_or_else(|| PluginSlotStateRecord {
+                    plugin_id: PLUGIN_ID.to_owned(),
+                    vm_id: slot.id.clone(),
+                    status: "unknown".to_owned(),
+                    ..Default::default()
+                });
+            st_rec.plugin_id = PLUGIN_ID.to_owned();
+            st_rec.vm_id = slot.id.clone();
+
+            let cur_px = slot.proxy_id.as_deref().unwrap_or("").trim().to_owned();
+            if !cur_px.is_empty()
+                && st_rec.tried_proxies.last().map(String::as_str) != Some(cur_px.as_str())
+            {
+                st_rec.tried_proxies.push(cur_px.clone());
+                if st_rec.tried_proxies.len() > MAX_TRIED_PROXIES {
+                    let drop_n = st_rec.tried_proxies.len() - MAX_TRIED_PROXIES;
+                    st_rec.tried_proxies.drain(..drop_n);
+                }
+            }
+
+            let outcome = outcomes
+                .remove(&slot.id)
+                .unwrap_or(ProbeOutcome::TransientError {
+                    error: "no_result".to_owned(),
+                    retryable: false,
+                    is_busy: false,
+                });
+
+            let (result_label, detail_str, action_str) = match outcome {
+                ProbeOutcome::Normal { detail } => {
+                    normal_count += 1;
+                    st_rec.status = "normal".to_owned();
+                    st_rec.consecutive_degraded = 0;
+                    st_rec.last_probe_result = Some("normal".to_owned());
+                    st_rec.last_probe_detail = Some(detail.clone());
+                    st_rec.last_error = None;
+                    st_rec.last_error_at = None;
+                    let action = if cfg.auto_promote_enabled {
+                        match self
+                            .world
+                            .set_schedule_level(&slot.id, Some(cfg.auto_promote_level))
+                            .await
+                        {
+                            Ok(()) => format!("LEVEL={}", cfg.auto_promote_level),
+                            Err(e) => format!("LEVEL_ERR({})", char_prefix(&e, 60)),
+                        }
+                    } else {
+                        "-".to_owned()
+                    };
+                    ("normal", detail, action)
+                }
+                ProbeOutcome::Degraded { detail } => {
+                    degraded_count += 1;
+                    st_rec.status = "degraded".to_owned();
+                    st_rec.consecutive_degraded = st_rec.consecutive_degraded.saturating_add(1);
+                    st_rec.last_probe_result = Some("degraded".to_owned());
+                    st_rec.last_probe_detail = Some(detail.clone());
+                    st_rec.last_error = None;
+                    st_rec.last_error_at = None;
+                    let mut action = "-".to_owned();
+                    if st_rec.consecutive_degraded as u32 >= cfg.degraded_threshold
+                        && cfg.auto_switch_proxy
+                    {
+                        if let Some(nxt_id) = pick_next_proxy(
+                            slot.proxy_id.as_deref(),
+                            &proxies,
+                            &st_rec.tried_proxies,
+                        )
+                        .map(|p| p.id.clone())
+                        {
+                            let nxt_snap = proxies
+                                .iter()
+                                .find(|p| p.id == nxt_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            match self
+                                .world
+                                .switch_proxy(
+                                    &slot.id,
+                                    (!cur_px.is_empty()).then_some(cur_px.as_str()),
+                                    &nxt_snap.id,
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    st_rec.consecutive_degraded = 0;
+                                    st_rec.tried_proxies.push(nxt_snap.id.clone());
+                                    if st_rec.tried_proxies.len() > MAX_TRIED_PROXIES {
+                                        let drop_n = st_rec.tried_proxies.len() - MAX_TRIED_PROXIES;
+                                        st_rec.tried_proxies.drain(..drop_n);
+                                    }
+                                    let to_host = format!("{}:{}", nxt_snap.host, nxt_snap.port);
+                                    st_rec.switches.push(json!({
+                                        "at": ts,
+                                        "from": cur_px,
+                                        "to": nxt_snap.id,
+                                        "to_host": to_host,
+                                        "to_label": nxt_snap.label,
+                                    }));
+                                    if st_rec.switches.len() > MAX_SWITCH_HISTORY {
+                                        let drop_n = st_rec.switches.len() - MAX_SWITCH_HISTORY;
+                                        st_rec.switches.drain(..drop_n);
+                                    }
+                                    let _ = self.world.set_schedule_level(&slot.id, None).await;
+                                    let _ = self.world.refresh_openai_quota(&slot.id).await;
+                                    let tag = nxt_snap
+                                        .label
+                                        .as_deref()
+                                        .filter(|s| !s.is_empty())
+                                        .map(|l| format!("/{l}"))
+                                        .unwrap_or_default();
+                                    let swap_msg =
+                                        format!("{cur_px} -> {} ({to_host}{tag})", nxt_snap.id);
+                                    action = format!("SWAPPED ({swap_msg}); LEVEL=auto");
+                                    switched.push(json!({
+                                        "vm_id": slot.id,
+                                        "from": cur_px,
+                                        "to": nxt_snap.id,
+                                        "to_host": to_host,
+                                        "detail": swap_msg,
+                                    }));
+                                    if let Some(p) =
+                                        proxies.iter_mut().find(|p| p.id == nxt_snap.id)
+                                    {
+                                        p.running_vms = p.running_vms.saturating_add(1);
+                                        p.bound_count = p.bound_count.saturating_add(1);
+                                    }
+                                }
+                                Err(e) => {
+                                    action = format!("SWAP_ERR: {}", char_prefix(&e, 120));
+                                }
+                            }
+                        } else {
+                            action = "NO_ALT_PROXY".to_owned();
+                        }
+                    }
+                    ("degraded", detail, action)
+                }
+                ProbeOutcome::TransientError { error, .. } => {
+                    error_count += 1;
+                    // Do NOT overwrite `st_rec.status` and do NOT increment `consecutive_degraded`.
+                    st_rec.last_probe_result = Some("error".to_owned());
+                    st_rec.last_error = Some(error.clone());
+                    st_rec.last_error_at = Some(ts.clone());
+                    (
+                        "error",
+                        error,
+                        "TRANSIENT_ERR (streak unchanged)".to_owned(),
+                    )
+                }
+            };
+
+            st_rec.last_probe_at = Some(ts.clone());
+            st_rec.last_model = Some(cfg.model.clone());
+            st_rec.last_action = Some(action_str.clone());
+            st_rec.updated_at = ts.clone();
+
+            if let Err(e) = self.world.save_slot_state(&st_rec).await {
+                tracing::warn!(
+                    vm_id = %slot.id,
+                    error = %e,
+                    "[plugin:openai-degraded] failed to persist slot state"
+                );
+            }
+
+            slot_results.push(json!({
+                "vm_id": slot.id,
+                "vm_name": slot.name,
+                "email": slot.email,
+                "result": result_label,
+                "status": st_rec.status,
+                "detail": detail_str,
+                "consecutive_degraded": st_rec.consecutive_degraded,
+                "threshold": cfg.degraded_threshold,
+                "action": action_str,
+                "last_error": st_rec.last_error,
+            }));
+        }
+
+        let finished_at = self.now_iso();
+        let summary = json!({
+            "method": "audio_probe",
+            "model": cfg.model,
+            "total": targets.len(),
+            "normal": normal_count,
+            "degraded": degraded_count,
+            "error": error_count,
+            "switched_count": switched.len(),
+            "switched": switched,
+        });
+        let run_rec = PluginRunRecord {
+            id: format!("prun_{}", uuid::Uuid::new_v4().simple()),
+            plugin_id: PLUGIN_ID.to_owned(),
+            trigger_kind: trigger_kind.to_owned(),
+            vm_id: single_vm_id.map(str::to_owned),
+            started_at,
+            finished_at: finished_at.clone(),
+            total: targets.len() as i32,
+            normal_count,
+            degraded_count,
+            error_count,
+            switched_count: switched.len() as i32,
+            summary: summary.clone(),
+        };
+
+        let saved_run = self.world.insert_run(&run_rec).await.unwrap_or(run_rec);
+
+        // Update plugin's last_run_at for batch runs (scheduled or manual all); single-slot probes
+        // leave the hourly schedule timer untouched unless no batch run has occurred yet.
+        if single_vm_id.is_none() {
+            let _ = self
+                .world
+                .update_last_run(enabled, &cfg.to_json(), &finished_at, &summary)
+                .await;
+        }
+        self.world.on_state_changed();
+
+        Ok(OpenAiDegradedRunResult {
+            run: saved_run,
+            results: slot_results,
+        })
+    }
+}
+
+/// Minimal `join_all` helper without extra crate dependencies.
+async fn futures_join_all<F, T>(futs: Vec<F>) -> Vec<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    struct JoinAll<Fut: std::future::Future> {
+        elems: Vec<Option<std::pin::Pin<Box<Fut>>>>,
+        out: Vec<Option<Fut::Output>>,
+    }
+    impl<Fut: std::future::Future> std::future::Future for JoinAll<Fut> {
+        type Output = Vec<Fut::Output>;
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            // SAFETY: `elems` holds `Pin<Box<Fut>>`, so moving `JoinAll` never moves the futures.
+            let this = unsafe { self.get_unchecked_mut() };
+            let mut all_done = true;
+            for (slot, res_slot) in this.elems.iter_mut().zip(this.out.iter_mut()) {
+                if let Some(fut) = slot.as_mut() {
+                    match fut.as_mut().poll(cx) {
+                        std::task::Poll::Ready(val) => {
+                            *res_slot = Some(val);
+                            *slot = None;
+                        }
+                        std::task::Poll::Pending => {
+                            all_done = false;
+                        }
+                    }
+                }
+            }
+            if all_done {
+                let results = this
+                    .out
+                    .iter_mut()
+                    .map(|o| o.take().expect("completed future output"))
+                    .collect();
+                std::task::Poll::Ready(results)
+            } else {
+                std::task::Poll::Pending
+            }
+        }
+    }
+    let len = futs.len();
+    let elems = futs.into_iter().map(|f| Some(Box::pin(f))).collect();
+    let mut out = Vec::with_capacity(len);
+    out.resize_with(len, || None);
+    JoinAll { elems, out }.await
+}
+
+/// Compact projection of a [`PluginSlotStateRecord`] for VM list / detail API responses.
+pub fn vm_degradation_view(rec: &PluginSlotStateRecord) -> Value {
+    json!({
+        "status": rec.status,
+        "consecutive_degraded": rec.consecutive_degraded,
+        "last_probe_at": rec.last_probe_at,
+        "last_probe_result": rec.last_probe_result,
+        "last_probe_detail": rec.last_probe_detail,
+        "last_error": rec.last_error,
+        "last_error_at": rec.last_error_at,
+        "last_model": rec.last_model,
+        "last_action": rec.last_action,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn minimal_wav_matches_16khz_mono_16bit_silent_pcm_spec() {
+        let wav = build_minimal_wav_bytes();
+        assert_eq!(wav.len(), 3244);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 3236);
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1); // PCM
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1); // mono
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000); // 16kHz
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16); // 16-bit
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 3200);
+        assert!(wav[44..].iter().all(|&b| b == 0));
+
+        let url = wav_data_url();
+        assert!(url.starts_with("data:audio/wav;base64,UklGR"));
+        let blk = audio_probe_content_block();
+        assert_eq!(blk["type"], "input_audio");
+        assert_eq!(blk["audio_url"], url);
+    }
+
+    #[test]
+    fn config_defaults_and_validation_match_script() {
+        let def = OpenAiDegradedConfig::default();
+        assert_eq!(def.interval_sec, 3600);
+        assert_eq!(def.model, "gpt-6.3-astra");
+        assert_eq!(def.degraded_threshold, 3);
+        assert_eq!(def.max_busy_retries, 2);
+        assert!(def.auto_promote_enabled);
+        assert_eq!(def.auto_promote_level, 10);
+        assert!(def.auto_switch_proxy);
+
+        let patched = OpenAiDegradedConfig::apply_patch(
+            &def,
+            &json!({ "interval_sec": 1800, "degraded_threshold": 4, "auto_switch_proxy": false }),
+        )
+        .unwrap();
+        assert_eq!(patched.interval_sec, 1800);
+        assert_eq!(patched.degraded_threshold, 4);
+        assert!(!patched.auto_switch_proxy);
+
+        assert!(OpenAiDegradedConfig::apply_patch(&def, &json!({ "interval_sec": 10 })).is_err());
+        assert!(
+            OpenAiDegradedConfig::apply_patch(&def, &json!({ "model": "claude-opus" })).is_err()
+        );
+        assert!(
+            OpenAiDegradedConfig::apply_patch(&def, &json!({ "degraded_threshold": 0 })).is_err()
+        );
+        assert!(
+            OpenAiDegradedConfig::apply_patch(&def, &json!({ "auto_promote_level": 11 })).is_err()
+        );
+    }
+
+    #[test]
+    fn probe_outcome_classification_covers_normal_degraded_and_transient() {
+        assert_eq!(
+            classify_probe_outcome(&json!({ "ok": true, "status": 200, "duration_ms": 321 })),
+            ProbeOutcome::Normal {
+                detail: "200/OK (321ms)".into()
+            }
+        );
+        assert_eq!(
+            classify_probe_outcome(&json!({
+                "ok": false,
+                "status": 400,
+                "duration_ms": 110,
+                "error": { "type": "upstream_error", "message": "audio unsupported" }
+            })),
+            ProbeOutcome::Degraded {
+                detail: "400/AUDIO_REJECT (110ms)".into()
+            }
+        );
+        assert_eq!(
+            classify_probe_outcome(&json!({
+                "ok": false,
+                "status": 200,
+                "duration_ms": 210,
+                "error": { "type": "upstream_error", "code": "upstream_error", "message": "response.failed" }
+            })),
+            ProbeOutcome::Degraded {
+                detail: "200/SSE_FAIL (210ms)".into()
+            }
+        );
+        assert_eq!(
+            classify_probe_outcome(&json!({
+                "ok": false,
+                "status": 200,
+                "duration_ms": 220,
+                "error": { "type": "terminal_error", "code": "no_terminal_event", "message": "ended" }
+            })),
+            ProbeOutcome::TransientError {
+                error: "incomplete SSE (220ms)".into(),
+                retryable: false,
+                is_busy: false,
+            }
+        );
+        assert_eq!(
+            classify_probe_outcome(&json!({
+                "ok": false,
+                "status": 503,
+                "duration_ms": 40,
+                "error": { "code": "node_busy", "message": "pinned node vm-03 is busy" }
+            })),
+            ProbeOutcome::TransientError {
+                error: "BUSY(503)".into(),
+                retryable: true,
+                is_busy: true,
+            }
+        );
+        assert_eq!(
+            classify_probe_outcome(&json!({
+                "ok": false,
+                "status": 0,
+                "duration_ms": 45_000,
+                "error": { "code": "aborted", "message": "loopback /v1/responses timed out" }
+            })),
+            ProbeOutcome::TransientError {
+                error: "loopback /v1/responses timed out".into(),
+                retryable: true,
+                is_busy: false,
+            }
+        );
+    }
+
+    #[test]
+    fn pick_next_proxy_prefers_untried_then_least_recently_tried_and_least_loaded() {
+        let proxies = vec![
+            ProxyCandidate {
+                id: "px-1".into(),
+                host: "1.1.1.1".into(),
+                port: 1080,
+                running_vms: 0,
+                bound_count: 1,
+                bind_limit: 5,
+                ..Default::default()
+            },
+            ProxyCandidate {
+                id: "px-2".into(),
+                host: "2.2.2.2".into(),
+                port: 1080,
+                running_vms: 2,
+                bound_count: 2,
+                bind_limit: 5,
+                ..Default::default()
+            },
+            ProxyCandidate {
+                id: "px-3".into(),
+                host: "3.3.3.3".into(),
+                port: 1080,
+                running_vms: 1,
+                bound_count: 1,
+                bind_limit: 5,
+                ..Default::default()
+            },
+            ProxyCandidate {
+                id: "px-full".into(),
+                host: "0.0.0.1".into(),
+                port: 1080,
+                running_vms: 0,
+                bound_count: 5,
+                bind_limit: 5,
+                ..Default::default()
+            },
+        ];
+        // px-1 is current, px-full is at bind_limit, px-3 has fewer running_vms than px-2.
+        let picked = pick_next_proxy(Some("px-1"), &proxies, &["px-1".into()]).unwrap();
+        assert_eq!(picked.id, "px-3");
+
+        // Once px-3 is tried, untried px-2 wins even though px-2 has more running_vms.
+        let picked2 =
+            pick_next_proxy(Some("px-1"), &proxies, &["px-1".into(), "px-3".into()]).unwrap();
+        assert_eq!(picked2.id, "px-2");
+
+        // When all are tried, oldest-tried (px-3 at index 1 vs px-2 at index 2) wins.
+        let picked3 = pick_next_proxy(
+            Some("px-1"),
+            &proxies,
+            &["px-1".into(), "px-3".into(), "px-2".into()],
+        )
+        .unwrap();
+        assert_eq!(picked3.id, "px-3");
+    }
+
+    #[derive(Default)]
+    struct FakeWorldState {
+        slots: Vec<OpenAiSlotInfo>,
+        proxies: Vec<ProxyCandidate>,
+        plugin: Option<PluginRecord>,
+        slot_states: HashMap<String, PluginSlotStateRecord>,
+        runs: Vec<PluginRunRecord>,
+        probe_replies: HashMap<String, VecDeque<Value>>,
+        seen_sessions: Vec<(String, String)>,
+        level_calls: Vec<(String, Option<u8>)>,
+        switch_calls: Vec<(String, Option<String>, String)>,
+        quota_refresh_calls: Vec<String>,
+        changes: usize,
+    }
+
+    struct FakeWorld {
+        st: Mutex<FakeWorldState>,
+    }
+
+    impl FakeWorld {
+        fn new(st: FakeWorldState) -> Arc<Self> {
+            Arc::new(Self { st: Mutex::new(st) })
+        }
+    }
+
+    impl OpenAiDegradedWorld for FakeWorld {
+        fn list_openai_slots(&self) -> BoxFut<'_, Vec<OpenAiSlotInfo>> {
+            let v = self.st.lock().slots.clone();
+            Box::pin(async move { v })
+        }
+
+        fn list_healthy_proxies(&self) -> BoxFut<'_, Vec<ProxyCandidate>> {
+            let v = self.st.lock().proxies.clone();
+            Box::pin(async move { v })
+        }
+
+        fn probe_slot_audio<'a>(
+            &'a self,
+            vm_id: &'a str,
+            _model: &'a str,
+            session_id: &'a str,
+            _timeout_ms: u64,
+        ) -> BoxFut<'a, Value> {
+            let mut st = self.st.lock();
+            st.seen_sessions
+                .push((vm_id.to_owned(), session_id.to_owned()));
+            let reply = st
+                .probe_replies
+                .get_mut(vm_id)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or_else(|| json!({ "ok": true, "status": 200, "duration_ms": 50 }));
+            Box::pin(async move { reply })
+        }
+
+        fn set_schedule_level<'a>(
+            &'a self,
+            vm_id: &'a str,
+            level: Option<u8>,
+        ) -> BoxFut<'a, Result<(), String>> {
+            let mut st = self.st.lock();
+            st.level_calls.push((vm_id.to_owned(), level));
+            if let Some(s) = st.slots.iter_mut().find(|s| s.id == vm_id) {
+                s.schedule_level = level;
+            }
+            Box::pin(async { Ok(()) })
+        }
+
+        fn switch_proxy<'a>(
+            &'a self,
+            vm_id: &'a str,
+            old_proxy_id: Option<&'a str>,
+            new_proxy_id: &'a str,
+        ) -> BoxFut<'a, Result<(), String>> {
+            let mut st = self.st.lock();
+            st.switch_calls.push((
+                vm_id.to_owned(),
+                old_proxy_id.map(str::to_owned),
+                new_proxy_id.to_owned(),
+            ));
+            if let Some(s) = st.slots.iter_mut().find(|s| s.id == vm_id) {
+                s.proxy_id = Some(new_proxy_id.to_owned());
+            }
+            Box::pin(async { Ok(()) })
+        }
+
+        fn refresh_openai_quota<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, Result<(), String>> {
+            self.st.lock().quota_refresh_calls.push(vm_id.to_owned());
+            Box::pin(async { Ok(()) })
+        }
+
+        fn load_plugin(&self) -> BoxFut<'_, Result<Option<PluginRecord>, String>> {
+            let r = self.st.lock().plugin.clone();
+            Box::pin(async move { Ok(r) })
+        }
+
+        fn save_plugin<'a>(&'a self, rec: &'a PluginRecord) -> BoxFut<'a, Result<(), String>> {
+            self.st.lock().plugin = Some(rec.clone());
+            Box::pin(async { Ok(()) })
+        }
+
+        fn update_last_run<'a>(
+            &'a self,
+            default_enabled: bool,
+            default_config: &'a Value,
+            last_run_at: &'a str,
+            summary: &'a Value,
+        ) -> BoxFut<'a, Result<(), String>> {
+            let mut st = self.st.lock();
+            let entry = st.plugin.get_or_insert_with(|| PluginRecord {
+                id: PLUGIN_ID.to_owned(),
+                enabled: default_enabled,
+                config: default_config.clone(),
+                ..Default::default()
+            });
+            entry.last_run_at = Some(last_run_at.to_owned());
+            entry.last_run_summary = Some(summary.clone());
+            Box::pin(async { Ok(()) })
+        }
+
+        fn load_slot_states(
+            &self,
+        ) -> BoxFut<'_, Result<HashMap<String, PluginSlotStateRecord>, String>> {
+            let m = self.st.lock().slot_states.clone();
+            Box::pin(async move { Ok(m) })
+        }
+
+        fn save_slot_state<'a>(
+            &'a self,
+            rec: &'a PluginSlotStateRecord,
+        ) -> BoxFut<'a, Result<(), String>> {
+            self.st
+                .lock()
+                .slot_states
+                .insert(rec.vm_id.clone(), rec.clone());
+            Box::pin(async { Ok(()) })
+        }
+
+        fn insert_run<'a>(
+            &'a self,
+            rec: &'a PluginRunRecord,
+        ) -> BoxFut<'a, Result<PluginRunRecord, String>> {
+            let r = rec.clone();
+            self.st.lock().runs.insert(0, r.clone());
+            Box::pin(async move { Ok(r) })
+        }
+
+        fn list_runs(&self, limit: i64) -> BoxFut<'_, Result<Vec<PluginRunRecord>, String>> {
+            let v: Vec<_> = self
+                .st
+                .lock()
+                .runs
+                .iter()
+                .take(limit.max(1) as usize)
+                .cloned()
+                .collect();
+            Box::pin(async move { Ok(v) })
+        }
+
+        fn on_state_changed(&self) {
+            self.st.lock().changes += 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn normal_promotes_level_transient_preserves_status_and_three_degraded_rotates_proxy() {
+        let mut replies = HashMap::new();
+        replies.insert(
+            "vm-03".to_owned(),
+            VecDeque::from(vec![
+                // Run 1: normal -> LEVEL=10
+                json!({ "ok": true, "status": 200, "duration_ms": 100 }),
+                // Run 2: 3 consecutive 503 node_busy (exhausts 2 retries) -> transient error, status stays normal!
+                json!({ "ok": false, "status": 503, "duration_ms": 10, "error": { "code": "node_busy", "message": "busy" } }),
+                json!({ "ok": false, "status": 503, "duration_ms": 10, "error": { "code": "node_busy", "message": "busy" } }),
+                json!({ "ok": false, "status": 503, "duration_ms": 10, "error": { "code": "node_busy", "message": "busy" } }),
+                // Run 3: degraded #1 (400)
+                json!({ "ok": false, "status": 400, "duration_ms": 90, "error": { "message": "audio unsupported" } }),
+                // Run 4: degraded #2 (200 SSE fail)
+                json!({ "ok": false, "status": 200, "duration_ms": 80, "error": { "type": "upstream_error", "message": "response.failed" } }),
+                // Run 5: degraded #3 -> rotates proxy, resets streak to 0, sets level=auto, refreshes quota
+                json!({ "ok": false, "status": 400, "duration_ms": 95, "error": { "message": "audio unsupported" } }),
+            ]),
+        );
+
+        let world = FakeWorld::new(FakeWorldState {
+            slots: vec![OpenAiSlotInfo {
+                id: "vm-03".into(),
+                name: "codex-03".into(),
+                email: Some("c3@example.com".into()),
+                status: "running".into(),
+                schedulable: true,
+                proxy_id: Some("px-old".into()),
+                proxy_host: Some("10.0.0.1".into()),
+                proxy_port: Some(1080),
+                ..Default::default()
+            }],
+            proxies: vec![
+                ProxyCandidate {
+                    id: "px-old".into(),
+                    host: "10.0.0.1".into(),
+                    port: 1080,
+                    running_vms: 1,
+                    bound_count: 1,
+                    bind_limit: 5,
+                    ..Default::default()
+                },
+                ProxyCandidate {
+                    id: "px-new".into(),
+                    host: "10.0.0.2".into(),
+                    port: 1080,
+                    label: Some("us-east".into()),
+                    running_vms: 0,
+                    bound_count: 0,
+                    bind_limit: 5,
+                    ..Default::default()
+                },
+            ],
+            probe_replies: replies,
+            ..Default::default()
+        });
+
+        let clock_ms = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+        let c = Arc::clone(&clock_ms);
+        let mon = OpenAiDegradedMonitor::with_delays(
+            world.clone(),
+            Arc::new(move || c.load(Ordering::SeqCst)),
+            RetryDelays {
+                busy: Duration::ZERO,
+                transport: Duration::ZERO,
+            },
+        );
+
+        // Run 1: Normal -> status=normal, streak=0, schedule_level=10
+        let r1 = mon.run_now(None).await.unwrap();
+        assert_eq!(r1.run.normal_count, 1);
+        {
+            let st = world.st.lock();
+            let s = st.slot_states.get("vm-03").unwrap();
+            assert_eq!(s.status, "normal");
+            assert_eq!(s.consecutive_degraded, 0);
+            assert_eq!(s.last_action.as_deref(), Some("LEVEL=10"));
+            assert_eq!(st.level_calls, vec![("vm-03".into(), Some(10))]);
+            assert!(st.seen_sessions[0].1.starts_with("audio-probe-vm-03-"));
+        }
+
+        // Run 2: Transient 503 busy (retries 2x -> 3 total attempts) -> status STAYS normal, error stored separately
+        let r2 = mon.run_now(None).await.unwrap();
+        assert_eq!(r2.run.error_count, 1);
+        {
+            let st = world.st.lock();
+            let s = st.slot_states.get("vm-03").unwrap();
+            assert_eq!(
+                s.status, "normal",
+                "transient error must not overwrite normal status"
+            );
+            assert_eq!(s.consecutive_degraded, 0);
+            assert_eq!(s.last_probe_result.as_deref(), Some("error"));
+            assert_eq!(s.last_error.as_deref(), Some("BUSY(503)"));
+            assert_eq!(st.seen_sessions.len(), 4); // 1 from run1 + 3 attempts in run2
+            // Every retry used a fresh unique session id
+            let unique_sids: std::collections::HashSet<_> = st
+                .seen_sessions
+                .iter()
+                .map(|(_, sid)| sid.as_str())
+                .collect();
+            assert_eq!(unique_sids.len(), 4);
+        }
+
+        // Run 3 & 4: Degraded streak 1 and 2 (below threshold 3 -> no proxy switch yet)
+        let _ = mon.run_now(None).await.unwrap();
+        assert_eq!(world.st.lock().slot_states["vm-03"].consecutive_degraded, 1);
+        assert_eq!(world.st.lock().slot_states["vm-03"].status, "degraded");
+        assert!(world.st.lock().switch_calls.is_empty());
+
+        let _ = mon.run_now(None).await.unwrap();
+        assert_eq!(world.st.lock().slot_states["vm-03"].consecutive_degraded, 2);
+        assert!(world.st.lock().switch_calls.is_empty());
+
+        // Run 5: Degraded #3 -> auto switch proxy px-old -> px-new, reset streak=0, schedule_level=None, refresh quota
+        let r5 = mon.run_now(None).await.unwrap();
+        assert_eq!(r5.run.degraded_count, 1);
+        assert_eq!(r5.run.switched_count, 1);
+        {
+            let st = world.st.lock();
+            let s = st.slot_states.get("vm-03").unwrap();
+            assert_eq!(s.status, "degraded");
+            assert_eq!(s.consecutive_degraded, 0);
+            assert!(
+                s.last_action
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("SWAPPED (px-old -> px-new")
+            );
+            assert_eq!(
+                st.switch_calls,
+                vec![("vm-03".into(), Some("px-old".into()), "px-new".into())]
+            );
+            assert_eq!(st.level_calls.last(), Some(&("vm-03".into(), None)));
+            assert_eq!(st.quota_refresh_calls, vec!["vm-03".to_owned()]);
+            assert_eq!(s.switches.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_run_respects_enabled_and_interval_sec() {
+        let world = FakeWorld::new(FakeWorldState {
+            slots: vec![OpenAiSlotInfo {
+                id: "vm-04".into(),
+                name: "codex-04".into(),
+                status: "running".into(),
+                schedulable: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let clock_ms = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
+        let c = Arc::clone(&clock_ms);
+        let mon = OpenAiDegradedMonitor::with_delays(
+            world.clone(),
+            Arc::new(move || c.load(Ordering::SeqCst)),
+            RetryDelays {
+                busy: Duration::ZERO,
+                transport: Duration::ZERO,
+            },
+        );
+
+        // Disabled by default -> skipped.
+        assert!(mon.maybe_run_scheduled().await.is_none());
+
+        // Enable with 3600s interval -> first scheduled tick runs immediately.
+        let _ = mon
+            .update(&json!({ "enabled": true, "config": { "interval_sec": 3600 } }))
+            .await
+            .unwrap();
+        assert!(mon.maybe_run_scheduled().await.is_some());
+
+        // 1800s later -> not due yet.
+        clock_ms.fetch_add(1_800_000, Ordering::SeqCst);
+        assert!(mon.maybe_run_scheduled().await.is_none());
+
+        // 3600s later -> runs again.
+        clock_ms.fetch_add(1_800_000, Ordering::SeqCst);
+        assert!(mon.maybe_run_scheduled().await.is_some());
+    }
+}

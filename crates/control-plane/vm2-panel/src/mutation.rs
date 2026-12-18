@@ -376,6 +376,9 @@ pub fn mutation_plan(method: &str, pathname: &str) -> Result<Option<MutationPlan
     {
         p.tables = vec!["settings"];
         p.namespaces = vec!["panel"];
+    } else if pathname == "/api/panel/plugins" || starts("/api/panel/plugins/") {
+        p.tables = vec!["plugins", "plugin_slot_states", "plugin_runs"];
+        p.namespaces = vec!["panel"];
     }
     Ok(Some(p))
 }

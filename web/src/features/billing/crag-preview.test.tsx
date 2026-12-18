@@ -402,13 +402,13 @@ describe('draft canvas shared presentation', () => {
       <PreviewCanvas draft={draft} selected='hidden' onPick={vi.fn()} />
     )
     expect(buyer).not.toContain('下架套餐')
-    expect(buyer).toContain('disabled=""')
+    expect(buyer).toMatch(/<input[^>]*type="radio"[^>]*disabled=""/)
     const editor = renderToStaticMarkup(
       <PreviewCanvas draft={draft} selected='hidden' edit onPick={vi.fn()} />
     )
     expect(editor).toContain('已售罄')
     expect(editor).toContain('下架套餐编辑区')
-    expect(editor).not.toContain('disabled=""')
+    expect(editor).not.toMatch(/<input[^>]*type="radio"[^>]*disabled/)
     expect(editor).toContain('仅预览，不可购买')
   })
 
@@ -631,5 +631,27 @@ describe('draft canvas shared presentation', () => {
     expect(editHtml).toContain('编辑使用权名称')
     expect(editHtml).toContain('编辑使用权说明')
     expect(editHtml).toContain('aria-label="编辑使用权价格"')
+    expect(editHtml).toContain('aria-controls="preview-panel-crag-v2"')
+    expect(editHtml).toContain('aria-controls="preview-panel-craggemini"')
+    expect(editHtml).toContain('id="preview-panel-crag-v2"')
+    expect(editHtml).toContain('id="preview-panel-craggemini"')
+    expect(editHtml).toContain('absolute inset-0 cursor-pointer select-none')
+  })
+
+  it('keeps overlay radio label out of the 3-column plan card flow', () => {
+    const html = renderToStaticMarkup(
+      <PreviewCanvas
+        draft={{ plans: [plan] }}
+        selected='draft-1'
+        edit
+        onPick={vi.fn()}
+      />
+    )
+    expect(html).toContain(
+      'for="preview-plan-draft-1" class="absolute inset-0 cursor-pointer select-none"'
+    )
+    expect(html).toContain('aria-controls="preview-panel-crag-v2"')
+    expect(html).toContain('id="preview-panel-craggemini"')
+    expect(html).toContain('pointer-coarse:after:min-h-11')
   })
 })

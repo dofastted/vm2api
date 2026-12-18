@@ -204,6 +204,12 @@ async fn image_model_bridge_chat_and_responses_json_sse_and_quota_headers_withou
     e2e_gateway::agent_sessions_and_images::image_model_bridge_chat_and_responses_json_sse_and_quota_headers_without_postgres().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn gpt_image_model_policy_blocks_disabled_models_across_images_and_bridge() {
+    e2e_gateway::agent_sessions_and_images::gpt_image_model_policy_blocks_disabled_models_across_images_and_bridge().await;
+}
+
 #[tokio::test]
 async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bills() {
     e2e_gateway::ws_and_realtime::ws_responses_cancel_forwards_upstream_terminal_usage_and_bills()

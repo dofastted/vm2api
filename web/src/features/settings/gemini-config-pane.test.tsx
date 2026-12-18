@@ -31,6 +31,7 @@ import {
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
 import { updatePanelRouting } from './queries'
 import { buildRoutingSavePayload } from './routing-draft'
+import * as schedulerControls from './scheduler-controls'
 
 const slotFixture = vi.hoisted(() => ({
   unknown: false,
@@ -488,6 +489,7 @@ describe('settings Gemini entry & scheduling config pane', () => {
     expect(html).toContain('入口与协议准入')
     expect(html).toContain('官方 Gemini 请求体透传')
     expect(html).toContain('调度策略与粘性会话')
+    expect(html).toContain('>跟随全局<')
     expect(html).toContain('>平衡<')
     expect(html).toContain('>填充<')
     expect(html).toContain('>缓存优先<')
@@ -527,6 +529,7 @@ describe('settings Gemini entry & scheduling config pane', () => {
   })
 
   it('defaults the Gemini first-byte timeout and the Google AI Plan header timeout to 180s', () => {
+    expect(GEMINI_DEFAULTS.pool.strategy).toBeNull()
     expect(GEMINI_DEFAULTS.pool.first_byte_timeout_ms).toBe(180_000)
     expect(DEFAULT_GOOGLE_AI_PLAN_CONFIG.header_timeout_ms).toBe(180_000)
     expect(
@@ -1420,5 +1423,108 @@ describe('GoogleAiPlanConfigSection loading, error, and single-observer guard', 
       slotFixture.googleAiPlanState.dataUpdatedAt = 1
       apiSpy.mockRestore()
     }
+  })
+})
+
+describe('GeminiConfigPane scheduling strategy inherit (null) support', () => {
+  it('defaults to 跟随全局 (inherit) when strategy is null/empty/omitted, highlights explicit overrides, and emits null on 跟随全局 click', async () => {
+    const selectedTitleFor = (strategy: unknown, pending = false) => {
+      const html = renderToStaticMarkup(
+        <GeminiConfigPane
+          value={{
+            enabled: true,
+            pool: strategy === undefined ? {} : { strategy },
+          }}
+          pendingCards={pending ? { strategy: true } : undefined}
+          onChange={vi.fn()}
+        />
+      )
+      const groupStart = html.indexOf('aria-label="Gemini 调度策略"')
+      const groupEnd = html.indexOf('aria-label="单 CRAGGemini', groupStart)
+      const groupSlice = html.slice(
+        groupStart,
+        groupEnd > groupStart ? groupEnd : undefined
+      )
+      const selected = [
+        ...groupSlice.matchAll(
+          /role="radio" aria-checked="true"[\s\S]*?<span class="text-sm font-semibold">([^<]+)<\/span>/g
+        ),
+      ].map((m) => m[1])
+      return { selected, html }
+    }
+
+    for (const inheritVal of [undefined, null, '', 'inherit']) {
+      expect(selectedTitleFor(inheritVal).selected).toEqual(['跟随全局'])
+    }
+    expect(selectedTitleFor('balanced').selected).toEqual(['平衡'])
+    expect(selectedTitleFor('round_robin').selected).toEqual(['平衡'])
+    expect(selectedTitleFor('fill').selected).toEqual(['填充'])
+    expect(selectedTitleFor('cache_first').selected).toEqual(['缓存优先'])
+
+    const pendingRes = selectedTitleFor('cache_first', true)
+    expect(pendingRes.html).toContain('待保存')
+
+    const { isValidElement } = await import('react')
+    const sectionSpy = vi.spyOn(schedulerControls, 'PaneSection')
+    const onChange = vi.fn()
+    renderToStaticMarkup(
+      <GeminiConfigPane
+        value={{
+          enabled: true,
+          pool: { strategy: 'cache_first', accounts_per_daemon: 50 },
+        }}
+        onChange={onChange}
+      />
+    )
+    const strategySection = sectionSpy.mock.calls.find(
+      ([props]) => props.title === '调度策略与粘性会话'
+    )?.[0]
+    expect(strategySection).toBeDefined()
+
+    const findRadioByTitle = (
+      node: React.ReactNode,
+      title: string
+    ): (() => void) | undefined => {
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findRadioByTitle(item, title)
+          if (hit) return hit
+        }
+        return undefined
+      }
+      if (
+        isValidElement<{
+          role?: string
+          onClick?: () => void
+          children?: React.ReactNode
+        }>(node)
+      ) {
+        if (
+          node.props.role === 'radio' &&
+          renderToStaticMarkup(<>{node.props.children}</>).includes(title)
+        ) {
+          return node.props.onClick
+        }
+        return findRadioByTitle(node.props.children, title)
+      }
+      return undefined
+    }
+
+    const clickInherit = findRadioByTitle(strategySection?.children, '跟随全局')
+    const clickFill = findRadioByTitle(strategySection?.children, '填充')
+    expect(clickInherit).toBeTypeOf('function')
+    expect(clickFill).toBeTypeOf('function')
+
+    clickInherit?.()
+    expect(onChange).toHaveBeenLastCalledWith({
+      enabled: true,
+      pool: { strategy: null, accounts_per_daemon: 50 },
+    })
+
+    clickFill?.()
+    expect(onChange).toHaveBeenLastCalledWith({
+      enabled: true,
+      pool: { strategy: 'fill', accounts_per_daemon: 50 },
+    })
   })
 })

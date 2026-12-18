@@ -25,7 +25,10 @@ import {
   vpsCreatorOptions,
 } from '@/features/cluster/creator-filter'
 import { JoinVpsDialog } from '@/features/cluster/join-dialog'
-import { MachineDetail } from '@/features/cluster/machine-detail'
+import {
+  ClusterPlusIcon,
+  MachineDetail,
+} from '@/features/cluster/machine-detail'
 import { MachineTable } from '@/features/cluster/machine-table'
 import { MigrateSlotDialog } from '@/features/cluster/migrate-slot-dialog'
 import {
@@ -177,6 +180,7 @@ export function ClusterPage() {
       api(`/api/panel/cluster/nodes/${id}`, { method: 'DELETE' }),
     onSuccess: (_data, id) => {
       toast.success('已移除节点')
+      setDropTarget(null)
       if (panel?.id === id) setPanel(null)
       qc.invalidateQueries({ queryKey: CLUSTER_NODES_KEY })
     },
@@ -214,23 +218,13 @@ export function ClusterPage() {
       title={VIEW_TITLES.cluster}
       extra={
         canManage ? (
-          <Button onClick={() => setJoinOpen(true)}>接入 VPS</Button>
+          <Button onClick={() => setJoinOpen(true)}>
+            <ClusterPlusIcon className='size-4' />
+            接入 VPS
+          </Button>
         ) : undefined
       }
     >
-      <span
-        className='hidden'
-        aria-hidden
-        dangerouslySetInnerHTML={{
-          __html: `<!--
-THESIS: Cluster is the machines that run slots. Every machine, control host included, is one row on the same scale.
-FIRST VIEWPORT: Machine table (link, load, memory, disk, slots, room left, today) then the selected machine's slots.
-LINK: state first (down / fell back to SSH), latency only when really slow; slot traffic rides the direct link.
-ROOM: by slot memory quota, not current use — KVM guests fill what they were given.
-ANTI-PATTERN: Local board vs remote table, lifetime spend per host, one-sample latency alarms, remove beside manage on every row.
--->`,
-        }}
-      />
       <QueryGate
         loading={dash.isLoading && !dash.data}
         error={null}
@@ -419,13 +413,13 @@ ANTI-PATTERN: Local board vs remote table, lifetime spend per host, one-sample l
             ? `${dropTarget.name} · ${dropTarget.address}。断开 SSH、删除本地凭证与 Docker 桥；远端容器保持运行。`
             : ''
         }
-        confirmText='移除'
+        confirmText='移除节点'
         cancelBtnText='取消'
         destructive
+        isLoading={remove.isPending}
         handleConfirm={() => {
           if (!dropTarget) return
           remove.mutate(dropTarget.id)
-          setDropTarget(null)
         }}
       />
     </PageHeader>

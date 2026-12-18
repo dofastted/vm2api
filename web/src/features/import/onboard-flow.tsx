@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
-import { Check } from 'lucide-react'
+import { Check, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { credTypeOf } from '@/lib/cred-type'
@@ -213,7 +213,7 @@ function Stepper({
           </>
         )
         const cls = cn(
-          'flex min-w-0 items-start gap-2.5 rounded-md text-left',
+          'relative flex min-h-6 min-w-0 items-start gap-2.5 rounded-md text-left pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
           layout === 'rail' && 'w-full py-2',
           canGo && 'hover:[&>span:last-child>span:first-child]:text-foreground'
         )
@@ -283,7 +283,7 @@ function Step({
         >
           {done && !cur ? <Check className='size-3' strokeWidth={3} /> : n}
         </span>
-        <h3
+        <h2
           id={`onboard-step-${n}`}
           className={cn(
             'text-base',
@@ -293,7 +293,7 @@ function Step({
           )}
         >
           {title}
-        </h3>
+        </h2>
       </div>
       {lead ? (
         <p className='mb-4 ml-[30px] max-w-[60ch] text-xs leading-relaxed text-muted-foreground'>
@@ -330,10 +330,11 @@ function SlotReceipt({ vm, onChange }: { vm: Vm; onChange?: () => void }) {
         <Button
           size='sm'
           variant='ghost'
-          className='ms-auto h-7 px-2 text-xs'
+          className='ms-auto px-2 text-xs'
           onClick={onChange}
         >
-          换一台
+          <RefreshCw className='size-3.5' aria-hidden='true' />
+          更换槽位
         </Button>
       ) : null}
     </div>
@@ -832,9 +833,9 @@ export function OnboardFlow() {
         />
         {sheetRows ? (
           <div className='space-y-3 border-t pt-5'>
-            <h4 className='text-xs font-medium text-muted-foreground'>
+            <h2 className='text-xs font-medium text-muted-foreground'>
               {current ? '这台槽' : '将要创建'}
-            </h4>
+            </h2>
             <SpecSheet rows={sheetRows} />
           </div>
         ) : null}

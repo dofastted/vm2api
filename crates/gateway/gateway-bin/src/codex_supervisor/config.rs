@@ -294,13 +294,16 @@ fn telemetry_runtime_for_vm(vm: &Value) -> Option<Value> {
 }
 
 /// The error code of a `kin-codex-kernel` answer: `{"error":{"code":...}}` (0.5.9 `ErrorBody`),
-/// falling back to a top-level `code`.
+/// falling back to a top-level `code` or string `error`.
 pub fn kernel_error_code(resp: &CodexUdsJsonResponse) -> Option<String> {
     let json = resp.json.as_ref()?;
     json.get("error")
         .and_then(|e| e.get("code"))
         .or_else(|| json.get("code"))
+        .or_else(|| json.get("error").filter(|e| e.is_string()))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
 
@@ -644,5 +647,39 @@ mod kernel_error_redaction_tests {
             shown.contains("upstream 401"),
             "keeps the diagnosis: {shown}"
         );
+    }
+
+    /// The kernel often embeds the upstream body as an escaped JSON string, and a Cookie header
+    /// carries several `name=value` pairs: every credential value is masked, not only the first.
+    #[test]
+    fn kernel_error_message_masks_escaped_json_and_every_cookie_pair() {
+        let resp = CodexUdsJsonResponse {
+            status: 502,
+            ok: false,
+            json: Some(json!({ "error": {
+                "code": "refresh_failed",
+                "message": concat!(
+                    r#"upstream body: {\"error\":\"invalid_request\",\"refresh_token\":\"fake-refresh-value-0003\"} "#,
+                    "Cookie: session=fake-cookie-value-0004; __Secure-next-auth=fake-cookie-value-0005",
+                ),
+            } })),
+            raw: String::new(),
+            error: None,
+        };
+
+        let err = CodexKernelOpError::from_resp(&resp, "refresh_failed");
+
+        for secret in [
+            "fake-refresh-value-0003",
+            "fake-cookie-value-0004",
+            "fake-cookie-value-0005",
+        ] {
+            assert!(
+                !err.message.contains(secret),
+                "message leaks: {}",
+                err.message
+            );
+        }
+        assert!(err.message.contains("invalid_request"), "{}", err.message);
     }
 }

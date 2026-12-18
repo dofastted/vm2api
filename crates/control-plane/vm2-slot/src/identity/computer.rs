@@ -2474,6 +2474,19 @@ pub(crate) mod tests {
     /// checks pass or fail on demand (`kernels_ok = false` → `kernel_package_missing`).
     struct ToggleHost {
         kernels_ok: std::sync::atomic::AtomicBool,
+        /// Slot ids `ensure_slot_for_provider` registered (an active `slot_identities` row).
+        ensured: Mutex<Vec<String>>,
+        /// `(id, provider)` of every registration a failed create gave back.
+        released: Mutex<Vec<(String, String)>>,
+    }
+    impl ToggleHost {
+        fn new(kernels_ok: bool) -> Self {
+            Self {
+                kernels_ok: std::sync::atomic::AtomicBool::new(kernels_ok),
+                ensured: Mutex::new(Vec::new()),
+                released: Mutex::new(Vec::new()),
+            }
+        }
     }
     impl crate::lifecycle::create::CreateEnv for ToggleHost {
         fn probe_kvm<'a>(&'a self) -> crate::lifecycle::BoxFut<'a, Result<(), String>> {
@@ -2497,8 +2510,15 @@ pub(crate) mod tests {
         ) -> Result<JsObject, (String, String)> {
             unreachable!("the identity half builds the computer")
         }
-        fn ensure_slot(&self, _: &str, _: Option<&str>, _: &str) -> Option<(String, f64)> {
+        fn ensure_slot(&self, id: &str, _: Option<&str>, _: &str) -> Option<(String, f64)> {
+            self.ensured.lock().unwrap().push(id.to_string());
             None
+        }
+        fn release_slot(&self, id: &str, provider: &str) {
+            self.released
+                .lock()
+                .unwrap()
+                .push((id.to_string(), provider.to_string()));
         }
         fn picked_proxy_state(&self, _: &str, _: Option<&str>, _: &str) -> Option<bool> {
             Some(true)
@@ -2513,6 +2533,14 @@ pub(crate) mod tests {
         tool: Arc<FakeTool>,
         kernels_ok: bool,
     ) -> super::super::source::IdentityCreateEnv {
+        create_env_on(root, tool, Arc::new(ToggleHost::new(kernels_ok)))
+    }
+
+    fn create_env_on(
+        root: &str,
+        tool: Arc<FakeTool>,
+        host: Arc<ToggleHost>,
+    ) -> super::super::source::IdentityCreateEnv {
         use crate::util::FixedClock;
         super::super::source::IdentityCreateEnv {
             identity: Arc::new(super::super::source::SlotIdentity::new(
@@ -2523,9 +2551,7 @@ pub(crate) mod tests {
                 Arc::new(super::super::source::FixedPepper("pepper".into())),
                 Arc::new(FixedClock(1_700_000_000_000)),
             )),
-            host: Arc::new(ToggleHost {
-                kernels_ok: std::sync::atomic::AtomicBool::new(kernels_ok),
-            }),
+            host,
         }
     }
 
@@ -2948,7 +2974,8 @@ pub(crate) mod tests {
         let tool = Arc::new(FakeTool::new(CUSTOM_FLAGS, false));
         let mirror = Arc::new(RecordingMirror::default());
         let (lc, _) = real_lifecycle_mirrored(&root, tool.clone(), mirror.clone());
-        let env = create_env(&root, tool, true);
+        let host = Arc::new(ToggleHost::new(true));
+        let env = create_env_on(&root, tool.clone(), host.clone());
         let id = "vm-busy";
 
         // An exclusive job (a reset, a kernel install …) owns the id's queue.
@@ -2984,6 +3011,13 @@ pub(crate) mod tests {
             !Path::new(&format!("{root}/data/computer-specs/slots/{id}")).exists(),
             "pinned copy left behind"
         );
+        // Round 4 P2-1 ①: the queue refused before anything was built, so the slot registry
+        // was never touched (no active `slot_identities` row, no counter bump).
+        assert!(
+            host.ensured.lock().unwrap().is_empty(),
+            "slot registry row written by a refused create"
+        );
+        assert!(tool.runs().is_empty(), "computer built by a refused create");
 
         // The job ends: the same id is created normally.
         release_tx.send(()).unwrap();
@@ -2994,6 +3028,209 @@ pub(crate) mod tests {
         assert_eq!(vm.get("id").and_then(JsValue::as_str), Some(id));
         assert!(Path::new(&pinned(&root, id)).exists());
         assert!(mirror.0.lock().unwrap().contains(id));
+        assert_eq!(*host.ensured.lock().unwrap(), vec![id.to_string()]);
+        assert!(host.released.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A PG mirror whose next `upsert` records the row, signals, and never returns: the create
+    /// future is parked inside `write`, with the record already on disk.
+    struct ParkingMirror {
+        rows: Mutex<BTreeSet<String>>,
+        park: std::sync::atomic::AtomicBool,
+        parked: tokio::sync::Notify,
+    }
+    impl crate::lifecycle::VmPgMirror for ParkingMirror {
+        fn upsert<'a>(
+            &'a self,
+            vm: &'a JsObject,
+        ) -> crate::lifecycle::BoxFut<'a, Result<(), String>> {
+            let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
+            self.rows.lock().unwrap().insert(id);
+            let park = self.park.swap(false, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if park {
+                    self.parked.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            })
+        }
+        fn delete<'a>(
+            &'a self,
+            vm_id: &'a str,
+        ) -> crate::lifecycle::BoxFut<'a, Result<(), String>> {
+            self.rows.lock().unwrap().remove(vm_id);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// Round 4 P2-1 ②: a create future dropped while it holds the slot queue, after the
+    /// computer, the pinned copy and the registry row exist and the record is on disk (parked
+    /// inside `write`), leaves nothing behind; the queue moves on and the same id is created.
+    #[tokio::test]
+    async fn r4_a_create_cancelled_inside_its_write_leaves_nothing_behind() {
+        use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
+        let root = scratch("r4-create-cancel");
+        fs::create_dir_all(format!("{root}/vms")).unwrap();
+        let store = ComputerSpecStore::new(computer_specs_root(&root, &SlotEnv::empty()));
+        let now = "2026-01-01T00:00:00.000Z";
+        let (a, _) = store
+            .create_spec(Some("u"), &mac_spec_doc("A", "Mac14,2", "Apple M2"), now)
+            .unwrap();
+        let tool = Arc::new(FakeTool::new(CUSTOM_FLAGS, false));
+        let mirror = Arc::new(ParkingMirror {
+            rows: Mutex::new(BTreeSet::new()),
+            park: std::sync::atomic::AtomicBool::new(true),
+            parked: tokio::sync::Notify::new(),
+        });
+        let (lc, _) = real_lifecycle_mirrored(&root, tool.clone(), mirror.clone());
+        let host = Arc::new(ToggleHost::new(true));
+        let env = create_env_on(&root, tool.clone(), host.clone());
+        let id = "vm-cancel";
+
+        {
+            let fut = create_slot(&lc, &env, id, spec_body(&a["id"]));
+            tokio::pin!(fut);
+            tokio::select! {
+                r = &mut fut => panic!("the create finished: {r:?}"),
+                () = mirror.parked.notified() => {}
+            }
+            // Parked inside `write`: everything the create made is there right now.
+            assert!(Path::new(&format!("{root}/vms/{id}.json")).exists());
+            assert!(Path::new(&pinned(&root, id)).exists());
+            assert!(Path::new(&format!("{root}/vms/{id}")).exists());
+            assert_eq!(*host.ensured.lock().unwrap(), vec![id.to_string()]);
+        } // ← the create future is dropped (the caller went away)
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !Path::new(&format!("{root}/vms/{id}.json")).exists(),
+            "record left behind"
+        );
+        assert!(
+            !Path::new(&format!("{root}/data/computer-specs/slots/{id}")).exists(),
+            "pinned copy left behind"
+        );
+        assert!(
+            !Path::new(&format!("{root}/vms/{id}")).exists(),
+            "slot directory left behind"
+        );
+        assert!(
+            !mirror.rows.lock().unwrap().contains(id),
+            "PG mirror row left behind"
+        );
+        assert_eq!(
+            *host.released.lock().unwrap(),
+            vec![(id.to_string(), "anthropic".to_string())],
+            "the registry row was not given back"
+        );
+
+        // The queue is free and the id too: the same create succeeds.
+        let vm = create_slot(&lc, &env, id, spec_body(&a["id"]))
+            .await
+            .unwrap();
+        assert_eq!(vm.get("id").and_then(JsValue::as_str), Some(id));
+        assert!(Path::new(&pinned(&root, id)).exists());
+        assert!(mirror.rows.lock().unwrap().contains(id));
+        assert_eq!(host.released.lock().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Round 4 P2-2: a dangling `record.json` symlink in a bin entry (or a symlinked `slot/` /
+    /// `computer-spec/`) is damage: the restore is refused and the entry kept as it was.
+    #[tokio::test]
+    async fn r4_symlinks_in_a_bin_entry_are_never_restored() {
+        use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
+        use crate::lifecycle::SlotCmd;
+        use crate::trash::{SlotTrash, TrashError};
+        let root = scratch("r4-bin-link");
+        fs::create_dir_all(format!("{root}/vms")).unwrap();
+        let store = ComputerSpecStore::new(computer_specs_root(&root, &SlotEnv::empty()));
+        let now = "2026-01-01T00:00:00.000Z";
+        let (a, _) = store
+            .create_spec(Some("u"), &mac_spec_doc("A", "Mac14,2", "Apple M2"), now)
+            .unwrap();
+        let tool = Arc::new(FakeTool::new(CUSTOM_FLAGS, false));
+        let (lc, _) = real_lifecycle(&root, tool.clone());
+        let env = create_env(&root, tool, true);
+        let id = "vm-r4link";
+        create_slot(&lc, &env, id, spec_body(&a["id"]))
+            .await
+            .unwrap();
+        let entry = lc
+            .execute(
+                id,
+                SlotCmd::Delete {
+                    force: false,
+                    actor: "admin".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .extra
+            .get("trash_entry")
+            .and_then(JsValue::as_str)
+            .unwrap()
+            .to_string();
+        let dir = format!("{root}/vms/.slot-trash/{entry}");
+        let plain = SlotTrash::new(root.clone(), Arc::new(crate::util::SystemClock));
+        let record = format!("{dir}/record.json");
+        let real_record = format!("{root}/record.saved");
+        fs::rename(&record, &real_record).unwrap();
+        let is_link = |p: &str| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        let check = |what: &str| {
+            for trash in [lc.deps.trash.as_ref(), &plain] {
+                let e = trash.restore(&entry).unwrap_err();
+                assert!(
+                    matches!(e, TrashError::Damaged(ref n) if *n == entry),
+                    "{what}: {e:?}"
+                );
+                assert!(
+                    !Path::new(&format!("{root}/vms/{id}.json")).exists(),
+                    "{what}"
+                );
+                assert!(
+                    fs::symlink_metadata(format!("{root}/vms/{id}")).is_err(),
+                    "{what}"
+                );
+                assert!(!Path::new(&pinned(&root, id)).exists(), "{what}");
+                assert!(Path::new(&dir).is_dir(), "{what}: entry removed");
+            }
+        };
+        // ① A dangling record link: refused, the link and the rest of the entry kept.
+        std::os::unix::fs::symlink(format!("{root}/nowhere.json"), &record).unwrap();
+        check("dangling record.json");
+        assert!(is_link(&record));
+        assert!(Path::new(&format!("{dir}/slot")).is_dir());
+        assert!(Path::new(&format!("{dir}/computer-spec/spec.json")).exists());
+        // ② A record link to a real record: refused all the same.
+        fs::remove_file(&record).unwrap();
+        std::os::unix::fs::symlink(&real_record, &record).unwrap();
+        check("record.json symlink");
+        assert!(is_link(&record));
+        // ③ A record that is a directory.
+        fs::remove_file(&record).unwrap();
+        fs::create_dir(&record).unwrap();
+        check("record.json directory");
+        fs::remove_dir(&record).unwrap();
+        fs::rename(&real_record, &record).unwrap();
+        // ④ A symlinked `slot/` or `computer-spec/`.
+        for sub in ["slot", "computer-spec"] {
+            let p = format!("{dir}/{sub}");
+            let saved = format!("{root}/{sub}.saved");
+            fs::rename(&p, &saved).unwrap();
+            std::os::unix::fs::symlink(&saved, &p).unwrap();
+            check(sub);
+            assert!(is_link(&p), "{sub}");
+            fs::remove_file(&p).unwrap();
+            fs::rename(&saved, &p).unwrap();
+        }
+        // Intact again: the restore goes through.
+        lc.deps.trash.restore(&entry).unwrap();
+        assert!(Path::new(&format!("{root}/vms/{id}.json")).exists());
+        assert!(Path::new(&pinned(&root, id)).exists());
         let _ = fs::remove_dir_all(&root);
     }
 

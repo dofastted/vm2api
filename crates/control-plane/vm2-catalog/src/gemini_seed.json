@@ -1,6 +1,6 @@
 {
  "version": 1,
- "seed_version": 5,
+ "seed_version": 6,
  "updated_at": "__NOW__",
  "source": "seed",
  "platform": "google",
@@ -125,6 +125,73 @@
     "default_effort": "medium"
    },
    "aliases": [],
+   "effort_overrides": {}
+  },
+  "gemini-helium": {
+   "id": "gemini-helium",
+   "display_name": "Gemini Helium",
+   "family": "gemini",
+   "enabled": true,
+   "sort": 13,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "level",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "minimal",
+     "low",
+     "medium",
+     "high",
+     "xhigh"
+    ],
+    "min_effort": "minimal",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "minimal": {
+      "supported": true
+     },
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": true
+     },
+     "max": {
+      "supported": true
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [
+    "gemini-4-helium"
+   ],
    "effort_overrides": {}
   },
   "gemini-4-hydrogen": {

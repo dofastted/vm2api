@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { RiskAuditPolicy } from '@/types/panel-routing'
-import { ArrowRight, Check, ChevronsUpDown, Plus, X } from 'lucide-react'
+import { ArrowRight, Check, ChevronsUpDown, Plus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   Command,
@@ -25,10 +25,23 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import { modelsQueryOptions } from '@/features/models/queries'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
-import { Group, ToggleItem, ToggleList } from './blocks'
+import {
+  ActionConfirm,
+  Group,
+  type PendingRiskAction,
+  ResetButton,
+  ToggleItem,
+  ToggleList,
+  Trash2Icon,
+} from './blocks'
 import {
   endpointOptions,
   modelOptions,
@@ -84,6 +97,9 @@ export function RiskPolicyForm({
   onDirtyChange: (dirty: boolean) => void
 }) {
   const [draft, setDraft] = useState(value)
+  const [pendingAction, setPendingAction] = useState<PendingRiskAction | null>(
+    null
+  )
   const isRouting = section === 'jev'
   const pools = useQuery({
     ...schedulerPoolsQueryOptions(),
@@ -101,6 +117,14 @@ export function RiskPolicyForm({
     key: Key,
     next: RiskAuditPolicy[Key]
   ) => setDraft((current) => ({ ...current, [key]: next }))
+  const dropListItem = (
+    key: 'ban_steps' | 'blocked_tools' | 'upstream_policy_phrases',
+    index: number
+  ) =>
+    setDraft((current) => ({
+      ...current,
+      [key]: current[key].filter((_, position) => position !== index),
+    }))
 
   useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange])
 
@@ -255,15 +279,17 @@ export function RiskPolicyForm({
                 title='分级封禁'
                 hint={`按违规次数非递减配置，最后一级为永久。JEV 边缘分仅单次拦截不封禁，仅命中蒸馏封会话 ${formatDurationMinutes(sessionBlockMinutes)}；非永久拦截返回 429 伪装负载，永久封禁返回 400。`}
                 action={
-                  <Button
-                    type='button'
-                    size='sm'
-                    variant='ghost'
-                    className='cursor-pointer'
-                    onClick={() => change('ban_steps', [10, 10, 0])}
-                  >
-                    恢复默认阶梯
-                  </Button>
+                  <ResetButton
+                    label='恢复默认阶梯'
+                    onClick={() =>
+                      setPendingAction({
+                        title: '恢复默认分级封禁阶梯？',
+                        desc: '将重置违规阶梯为默认值（保存后生效）。',
+                        confirmText: '恢复默认阶梯',
+                        run: () => change('ban_steps', [10, 10, 0]),
+                      })
+                    }
+                  />
                 }
               >
                 <div
@@ -274,11 +300,7 @@ export function RiskPolicyForm({
                     const isPermanent = index === draft.ban_steps.length - 1
                     const label = isPermanent
                       ? '永久封禁'
-                      : minutes >= 1440 && minutes % 1440 === 0
-                        ? `${minutes / 1440} 天`
-                        : minutes >= 60 && minutes % 60 === 0
-                          ? `${minutes / 60} 小时`
-                          : `${minutes} 分钟`
+                      : formatDurationMinutes(minutes)
                     return (
                       <div key={index} className='flex items-center gap-1.5'>
                         {index > 0 ? (
@@ -323,12 +345,12 @@ export function RiskPolicyForm({
                       <RemoveButton
                         label={`删除第 ${index + 1} 级封禁`}
                         onClick={() =>
-                          change(
-                            'ban_steps',
-                            draft.ban_steps.filter(
-                              (_, position) => position !== index
-                            )
-                          )
+                          setPendingAction({
+                            title: `删除第 ${index + 1} 级封禁？`,
+                            desc: '将从阶梯草稿移除该级别（保存后生效）。',
+                            confirmText: `删除第 ${index + 1} 级封禁`,
+                            run: () => dropListItem('ban_steps', index),
+                          })
                         }
                       />
                     </div>
@@ -414,12 +436,12 @@ export function RiskPolicyForm({
                           <RemoveButton
                             label={`移除工具 ${tool.name}`}
                             onClick={() =>
-                              change(
-                                'blocked_tools',
-                                draft.blocked_tools.filter(
-                                  (_, position) => position !== index
-                                )
-                              )
+                              setPendingAction({
+                                title: `移除工具 ${tool.name}？`,
+                                desc: '将从禁用列表移除该工具（保存后生效）。',
+                                confirmText: '移除禁用工具',
+                                run: () => dropListItem('blocked_tools', index),
+                              })
                             }
                           />
                         </div>
@@ -483,12 +505,15 @@ export function RiskPolicyForm({
                       <RemoveButton
                         label={`移除第 ${index + 1} 条短语`}
                         onClick={() =>
-                          change(
-                            'upstream_policy_phrases',
-                            draft.upstream_policy_phrases.filter(
-                              (_, position) => position !== index
-                            )
-                          )
+                          setPendingAction({
+                            title: `移除第 ${index + 1} 条拒答短语？`,
+                            desc: phrase
+                              ? `将移除短语「${phrase}」（保存后生效）。`
+                              : '将移除这条短语（保存后生效）。',
+                            confirmText: '移除拒答短语',
+                            run: () =>
+                              dropListItem('upstream_policy_phrases', index),
+                          })
                         }
                       />
                     </div>
@@ -524,7 +549,8 @@ export function RiskPolicyForm({
             type='submit'
             size='sm'
             className='cursor-pointer'
-            disabled={pending || !dirty || !valid}
+            loading={pending}
+            disabled={!dirty || !valid}
           >
             {pending ? '保存中…' : '保存审核策略'}
           </Button>
@@ -542,6 +568,10 @@ export function RiskPolicyForm({
           )}
         </div>
       </form>
+      <ActionConfirm
+        action={pendingAction}
+        onClose={() => setPendingAction(null)}
+      />
     </Group>
   )
 }
@@ -775,15 +805,20 @@ function RemoveButton({
   onClick: () => void
 }) {
   return (
-    <Button
-      type='button'
-      size='icon'
-      variant='ghost'
-      className='cursor-pointer'
-      aria-label={label}
-      onClick={onClick}
-    >
-      <X aria-hidden='true' />
-    </Button>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type='button'
+          size='icon'
+          variant='destructive-outline'
+          className='cursor-pointer'
+          aria-label={label}
+          onClick={onClick}
+        >
+          <Trash2Icon />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
   )
 }
