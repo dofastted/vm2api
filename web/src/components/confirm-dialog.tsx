@@ -51,11 +51,14 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
   useEffect(() => {
     if (!open || !isLoading) return
     const content = contentRef.current
-    if (
-      content &&
-      typeof document !== 'undefined' &&
-      !content.contains(document.activeElement)
-    ) {
+    if (!content || typeof document === 'undefined') return
+    const active = document.activeElement
+    const activeDisabled =
+      active !== null &&
+      'matches' in active &&
+      typeof active.matches === 'function' &&
+      active.matches(':disabled')
+    if (!content.contains(active) || activeDisabled) {
       content.focus({ preventScroll: true })
     }
   }, [open, isLoading])

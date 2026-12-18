@@ -97,7 +97,6 @@ function ScheduleIntField({
     />
   )
 }
-ScheduleIntField.settingRowControl = true
 
 export function BackupPane() {
   const qc = useQueryClient()

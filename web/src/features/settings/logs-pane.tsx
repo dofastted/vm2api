@@ -90,7 +90,6 @@ function BoundedLogIntInput({
     />
   )
 }
-BoundedLogIntInput.settingRowControl = true
 
 export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
   const validation = validateLoggingDraft(logging)

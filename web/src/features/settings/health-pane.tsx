@@ -323,7 +323,6 @@ function DeferredIntInput({
     />
   )
 }
-DeferredIntInput.settingRowControl = true
 
 export function HealthPane(props: HealthPaneProps) {
   const {

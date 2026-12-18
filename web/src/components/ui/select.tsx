@@ -15,6 +15,7 @@ function Select({
     </SelectIdContext.Provider>
   )
 }
+Select.isSelectRoot = true
 
 function SelectGroup({
   ...props
@@ -56,6 +57,7 @@ function SelectTrigger({
     </SelectPrimitive.Trigger>
   )
 }
+SelectTrigger.isSelectTrigger = true
 
 function SelectContent({
   className,

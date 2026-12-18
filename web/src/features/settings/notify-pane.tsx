@@ -379,7 +379,6 @@ function NumberField({
     />
   )
 }
-NumberField.settingRowControl = true
 
 function QuotaWindowChecks({
   prefix,

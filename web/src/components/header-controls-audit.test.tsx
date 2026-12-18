@@ -549,21 +549,28 @@ describe('web-ux foundation primitives', () => {
       isConnected: true,
       focus: triggerFocus,
     } as unknown as HTMLElement
-    vi.stubGlobal('HTMLElement', Object)
-    vi.stubGlobal('document', {
+    const doc = {
       body: {},
-      activeElement: fakeTrigger,
-    })
+      activeElement: fakeTrigger as unknown,
+    }
+    vi.stubGlobal('HTMLElement', Object)
+    vi.stubGlobal('document', doc)
 
-    const idleHtml = renderToStaticMarkup(
-      <ConfirmDialog
-        open
-        onOpenChange={onOpenChange}
-        title='删除密钥'
-        desc='删除后立即失效。'
-        handleConfirm={() => undefined}
-      />
-    )
+    // 1) Enter on external trigger opens idle dialog and captures trigger
+    hookState.enabled = true
+    hookState.values.length = 0
+    hookState.refs.length = 0
+    hookState.cursor = 0
+    hookState.refCursor = 0
+    hookState.effects.length = 0
+    const idleEl = ConfirmDialog({
+      open: true,
+      onOpenChange,
+      title: '删除密钥',
+      desc: '删除后立即失效。',
+      handleConfirm: () => undefined,
+    })
+    const idleHtml = renderToStaticMarkup(idleEl)
     expect(idleHtml).toContain('>取消</button>')
     expect(idleHtml).toContain('<span class="contents">确认</span></button>')
     expect(idleHtml).not.toContain('Cancel')
@@ -580,13 +587,8 @@ describe('web-ux foundation primitives', () => {
     mockAlertDialogState.onOpenChange?.(false)
     expect(onOpenChange).toHaveBeenCalledWith(false)
 
-    const closeEvent = { preventDefault: vi.fn() }
-    mockAlertDialogState.onCloseAutoFocus?.(closeEvent)
-    expect(closeEvent.preventDefault).toHaveBeenCalledTimes(1)
-    expect(triggerFocus).toHaveBeenCalledWith({ preventScroll: true })
-
+    // 2) Tab to confirm button -> Space triggers isLoading while disabled button still holds activeElement
     onOpenChange.mockClear()
-    hookState.enabled = true
     hookState.cursor = 0
     hookState.refCursor = 0
     hookState.effects.length = 0
@@ -607,22 +609,64 @@ describe('web-ux foundation primitives', () => {
     expect(loadingHtml).toContain('opacity-0">删除当前密钥</span>')
     expect(loadingHtml).not.toContain('invisible')
 
-    const contentFocus = vi.fn()
     const contentRefObj = mockAlertDialogState.contentRef as {
       current: unknown
     }
+    const disabledConfirmBtn = {
+      matches: (selector: string) => selector === ':disabled',
+    }
+    const enabledInternalInput = {
+      matches: () => false,
+    }
+    const contentFocus = vi.fn(() => {
+      doc.activeElement = contentRefObj.current
+    })
+
+    // 2a) contains(active) === true AND active.matches(':disabled') === true -> moves focus to dialog container
+    doc.activeElement = disabledConfirmBtn
     contentRefObj.current = {
-      contains: () => false,
+      contains: (node: unknown) =>
+        node === disabledConfirmBtn || node === contentRefObj.current,
       focus: contentFocus,
     }
     for (const effect of hookState.effects) effect()
+    expect(contentFocus).toHaveBeenCalledTimes(1)
     expect(contentFocus).toHaveBeenCalledWith({ preventScroll: true })
+    expect(doc.activeElement).toBe(contentRefObj.current)
+
+    // 2b) contains(active) === true AND active is an enabled internal input -> preserves focus on input
+    contentFocus.mockClear()
+    doc.activeElement = enabledInternalInput
+    contentRefObj.current = {
+      contains: (node: unknown) => node === enabledInternalInput,
+      focus: contentFocus,
+    }
+    for (const effect of hookState.effects) effect()
+    expect(contentFocus).not.toHaveBeenCalled()
+    expect(doc.activeElement).toBe(enabledInternalInput)
+
+    // 2c) !contains(active) (focus already dropped to body) -> moves focus back to dialog container
+    contentFocus.mockClear()
+    doc.activeElement = doc.body
+    contentRefObj.current = {
+      contains: (node: unknown) => node === contentRefObj.current,
+      focus: contentFocus,
+    }
+    for (const effect of hookState.effects) effect()
+    expect(contentFocus).toHaveBeenCalledTimes(1)
+    expect(doc.activeElement).toBe(contentRefObj.current)
 
     const loadingEsc = { preventDefault: vi.fn() }
     mockAlertDialogState.onEscapeKeyDown?.(loadingEsc)
     expect(loadingEsc.preventDefault).toHaveBeenCalledTimes(1)
     mockAlertDialogState.onOpenChange?.(false)
     expect(onOpenChange).not.toHaveBeenCalled()
+
+    // 3) Closing restores focus to the still-connected external trigger captured on open
+    const closeEvent = { preventDefault: vi.fn() }
+    mockAlertDialogState.onCloseAutoFocus?.(closeEvent)
+    expect(closeEvent.preventDefault).toHaveBeenCalledTimes(1)
+    expect(triggerFocus).toHaveBeenCalledWith({ preventScroll: true })
   })
 
   it('renders PageHeader with h1 wrapping text, Main with #main-content, SkipToMain in Chinese, and NavGroup aria-current', () => {
@@ -723,10 +767,32 @@ describe('web-ux foundation primitives', () => {
     expect(explicitHtml).toContain('for="wrapped-input"')
     expect(explicitHtml).not.toMatch(/<div[^>]*id="/)
 
+    const explicitTriggerHtml = renderToStaticMarkup(
+      <SettingRow label='保留 Trigger ID'>
+        <Select value='normal' onValueChange={() => undefined}>
+          <SelectTrigger id='explicit-trigger'>
+            <SelectValue />
+          </SelectTrigger>
+        </Select>
+      </SettingRow>
+    )
+    expect(explicitTriggerHtml).toContain('for="explicit-trigger"')
+    expect(explicitTriggerHtml).toContain('id="explicit-trigger"')
+
+    const roleControlHtml = renderToStaticMarkup(
+      <SettingRow label='自定义角色开关'>
+        <div id='role-switch' role='switch' aria-checked='true' />
+      </SettingRow>
+    )
+    expect(roleControlHtml).toContain('for="role-switch"')
+
     const nonControlHtml = renderToStaticMarkup(
       <div>
         <SettingRow label='只读展示'>
           <span>未启用</span>
+        </SettingRow>
+        <SettingRow label='带 ID 的展示'>
+          <span id='status-badge'>正常</span>
         </SettingRow>
         <SettingRow label='多控件组'>
           <div>
