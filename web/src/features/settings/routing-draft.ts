@@ -16,8 +16,6 @@ import {
   cchEnabledFromCompat,
   countTokensEnabledFromCompat,
   countTokensModeFromCompat,
-  cragDropForeignThinkingFromCompat,
-  cragDropForeignThinkingToCompat,
   preservePrunedToolResultsFromCompat,
   sessionIdleTtlFromInference,
   thinkingDisplayFromCompat,
@@ -507,13 +505,6 @@ export function dirtySettingsTabLabels(
         delete dcRest[key]
         delete scRest[key]
       }
-      if (
-        !sameJson(dc.crag_drop_foreign_thinking, sc.crag_drop_foreign_thinking)
-      ) {
-        tabs.add('thinking-signatures')
-      }
-      delete dcRest.crag_drop_foreign_thinking
-      delete scRest.crag_drop_foreign_thinking
       if (!sameJson(dcRest, scRest)) tabs.add('protocol')
       continue
     }
@@ -568,23 +559,6 @@ export function buildRoutingSavePayload(
       delete other[key]
       delete otherPrevious[key]
     }
-    if (
-      Object.prototype.hasOwnProperty.call(
-        compat,
-        'crag_drop_foreign_thinking'
-      ) &&
-      !sameJson(
-        compat.crag_drop_foreign_thinking,
-        previous.crag_drop_foreign_thinking
-      )
-    ) {
-      signaturePatch.crag_drop_foreign_thinking =
-        cragDropForeignThinkingToCompat(
-          cragDropForeignThinkingFromCompat(compat)
-        )
-    }
-    delete other.crag_drop_foreign_thinking
-    delete otherPrevious.crag_drop_foreign_thinking
     body.compatibility = sameJson(other, otherPrevious)
       ? signaturePatch
       : {
@@ -598,9 +572,6 @@ export function buildRoutingSavePayload(
           official_cc_passthrough: compat.official_cc_passthrough === true,
           cch_enabled: cchEnabledFromCompat(compat),
           thinking_display: thinkingDisplayFromCompat(compat),
-          crag_drop_foreign_thinking: cragDropForeignThinkingToCompat(
-            cragDropForeignThinkingFromCompat(compat)
-          ),
           preserve_pruned_tool_results:
             preservePrunedToolResultsFromCompat(compat),
           tool_result_prune_cache_mib:
