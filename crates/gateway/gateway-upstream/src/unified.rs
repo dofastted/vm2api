@@ -40,6 +40,7 @@ use codex_overload::{CodexOverload, CodexReceipt};
 use gemini_compact::measure_flat_draft_text_bytes;
 use gemini_compact::{is_gemini_compact_overflow_retryable, trim_compact_flat_draft};
 
+use crate::anthropic_rate_limits::has_unified_quota_headers;
 use crate::api_direct::{SelectedSubKey, is_api_content_policy_error_text, resolve_upstream_pool};
 use crate::codex_uds::CodexBodyStream;
 use crate::crag_uds::{
@@ -73,7 +74,7 @@ use crate::pricing::{
 use crate::quota_headers::{
     apply_upstream_response_telemetry, classify_gemini_canonical_error_with_raw,
     classify_gemini_upstream_response, classify_upstream_http_response, is_codex_token_expired_401,
-    should_failover_header_or_body, to_scheduler_quota_headers,
+    parse_retry_after_sec, should_failover_header_or_body, to_scheduler_quota_headers,
     to_scheduler_quota_headers_with_context,
 };
 use bytes::{Bytes, BytesMut};
@@ -1942,6 +1943,27 @@ impl FailoverRunner {
                         guard.set_frame_quota(Some(frame_quota));
                     }
                 }
+                // #4590: `wrap` slots (`kin-kernel` + `cli-node`) return the upstream
+                // `anthropic-ratelimit-unified-*` headers only in-stream (`event: response_headers`,
+                // after `message_stop`), never on the UDS response head. Observe the body of every
+                // Claude dataplane attempt whose head lacks them, so both passive sinks see them on
+                // every response path. A head that has them (`crag-v2`) stays the single reading.
+                if matches!(
+                    target_channel,
+                    TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                ) && !has_unified_quota_headers(&up_headers)
+                {
+                    let (tap, frame_quota) = self.anthropic_response_headers_tap(
+                        node.node_key.clone(),
+                        node.node_id.as_str(),
+                        up_status,
+                        hop_started_ms,
+                    );
+                    up_stream = up_stream.with_anthropic_response_headers_tap(tap);
+                    if let Some((guard, _)) = active_lease.as_mut() {
+                        guard.set_frame_quota(Some(frame_quota));
+                    }
+                }
 
                 let codex_receipt = CodexReceipt::new(
                     &routing_snap.raw,
@@ -2737,7 +2759,14 @@ impl FailoverRunner {
                         quota_exhausted_confirmed: class.quota_exhausted_confirmed,
                         auth_dead: false,
                         auth_dead_reason: None,
-                    };
+                    }
+                    .with_frame_observation(
+                        active_lease
+                            .as_ref()
+                            .and_then(|(g, _)| g.frame_observation())
+                            .as_ref(),
+                        None,
+                    );
                     let upstream_body = (!err_text.is_empty())
                         .then(|| truncate_utf8(&err_text, ATTEMPT_ERROR_DETAIL_MAX_BYTES));
                     let mut attempt_log = make_attempt_log(
@@ -3045,7 +3074,14 @@ impl FailoverRunner {
                                     true,
                                 )
                                 .with_sse_timeout_signature(target_channel, upstream_is_sse)
-                                .with_codex_account_model_unsupported(target_channel);
+                                .with_codex_account_model_unsupported(target_channel)
+                                .with_frame_observation(
+                                    active_lease
+                                        .as_ref()
+                                        .and_then(|(g, _)| g.frame_observation())
+                                        .as_ref(),
+                                    parse_retry_after_sec(&up_headers, self.engine().now_ms()),
+                                );
                                 push_pre_commit_auth_dead_telemetry(
                                     self.engine(),
                                     &node.node_key,
@@ -3357,6 +3393,13 @@ impl FailoverRunner {
                                     .with_sse_timeout_signature(target_channel, upstream_is_sse)
                                     .with_codex_account_model_unsupported(target_channel)
                                     .with_gemini_raw_action_url(decoder.gemini_last_error_json())
+                                    .with_frame_observation(
+                                        active_lease
+                                            .as_ref()
+                                            .and_then(|(g, _)| g.frame_observation())
+                                            .as_ref(),
+                                        parse_retry_after_sec(&up_headers, self.engine().now_ms()),
+                                    )
                             };
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
@@ -3725,7 +3768,14 @@ impl FailoverRunner {
                             let pending =
                                 pending_from_pre_commit_sse_error(sse_err, quota_hdrs.clone())
                                     .with_sse_timeout_signature(target_channel, true)
-                                    .with_codex_account_model_unsupported(target_channel);
+                                    .with_codex_account_model_unsupported(target_channel)
+                                    .with_frame_observation(
+                                        active_lease
+                                            .as_ref()
+                                            .and_then(|(g, _)| g.frame_observation())
+                                            .as_ref(),
+                                        parse_retry_after_sec(&up_headers, self.engine().now_ms()),
+                                    );
                             push_pre_commit_auth_dead_telemetry(
                                 self.engine(),
                                 &node.node_key,
@@ -4216,6 +4266,13 @@ impl FailoverRunner {
                                     .with_sse_timeout_signature(target_channel, upstream_is_sse)
                                     .with_codex_account_model_unsupported(target_channel)
                                     .with_gemini_raw_action_url(decoder.gemini_last_error_json())
+                                    .with_frame_observation(
+                                        active_lease
+                                            .as_ref()
+                                            .and_then(|(g, _)| g.frame_observation())
+                                            .as_ref(),
+                                        parse_retry_after_sec(&up_headers, self.engine().now_ms()),
+                                    )
                             };
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;

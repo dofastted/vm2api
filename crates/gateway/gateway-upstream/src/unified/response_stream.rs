@@ -13,6 +13,7 @@ use super::{
     flat_stop_reason_to_log, is_context_length_exceeded_message, mpsc,
 };
 
+use crate::anthropic_rate_limits::AnthropicResponseHeadersTap;
 use crate::codex_rate_limits::CodexRateLimitTap;
 
 pub(super) const MAX_UPSTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
@@ -22,6 +23,11 @@ pub(super) enum UnifiedRawStream {
     CodexOrGemini(CodexBodyStream),
     /// Codex body observed by a passive [`CodexRateLimitTap`] (#4496).
     CodexTapped(CodexBodyStream, Box<CodexRateLimitTap>),
+    /// Claude dataplane body observed by a passive [`AnthropicResponseHeadersTap`] (#4590).
+    CragTapped(
+        crate::crag_uds::CragBodyStream,
+        Box<AnthropicResponseHeadersTap>,
+    ),
     Gemini(crate::gemini_turn::GeminiBody),
     ApiDirect(crate::api_direct::ApiDirectBodyStream),
 }
@@ -32,6 +38,15 @@ impl UnifiedRawStream {
             Self::Crag(s) => s.next_chunk().await,
             Self::CodexOrGemini(s) => s.next_chunk().await,
             Self::CodexTapped(s, tap) => {
+                let next = s.next_chunk().await;
+                match &next {
+                    Some(Ok(bytes)) => tap.observe(bytes),
+                    None => tap.finish(),
+                    Some(Err(_)) => {}
+                }
+                next
+            }
+            Self::CragTapped(s, tap) => {
                 let next = s.next_chunk().await;
                 match &next {
                     Some(Ok(bytes)) => tap.observe(bytes),
@@ -52,8 +67,8 @@ impl UnifiedRawStream {
         match self {
             Self::Crag(s) => s.collect_bounded(max_bytes).await,
             Self::CodexOrGemini(s) => s.collect_bounded(max_bytes).await,
-            Self::CodexTapped(..) => {
-                // Same contract as `CodexBodyStream::collect_bounded`, routed through the tap.
+            Self::CodexTapped(..) | Self::CragTapped(..) => {
+                // Same contract as the untapped `collect_bounded`, routed through the tap.
                 let mut out = Vec::new();
                 while let Some(chunk) = self.next_chunk().await {
                     let bytes = chunk?;
@@ -74,6 +89,17 @@ impl UnifiedRawStream {
     pub(super) fn with_codex_rate_limit_tap(self, tap: CodexRateLimitTap) -> Self {
         match self {
             Self::CodexOrGemini(s) => Self::CodexTapped(s, Box::new(tap)),
+            other => other,
+        }
+    }
+
+    /// Route a Claude dataplane body through `tap`; other upstream kinds are returned unchanged.
+    pub(super) fn with_anthropic_response_headers_tap(
+        self,
+        tap: AnthropicResponseHeadersTap,
+    ) -> Self {
+        match self {
+            Self::Crag(s) => Self::CragTapped(s, Box::new(tap)),
             other => other,
         }
     }

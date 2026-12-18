@@ -517,7 +517,9 @@ impl SchedulerEngine {
                 if let Some(lease) = self.leases.get(&req.lease_id) {
                     let node_type = lease.node_type;
                     let node_key = lease.node_key.clone();
-                    if let Some(rt) = self.nodes.get(&node_key) {
+                    if !qh.skip_live_telemetry
+                        && let Some(rt) = self.nodes.get(&node_key)
+                    {
                         health::apply_quota_headers(&rt, &qh);
                     }
                     if !qh.rejected_fable_7d && qh.quota_util_fable_7d_pct.is_some_and(|u| u < 95.0)
