@@ -478,8 +478,9 @@ pub fn reset_probe_at(
 /// What the monitor needs from its host (vm2d).
 #[async_trait]
 pub trait UsageMonitorHost: Send + Sync {
-    /// `listVms(project)` (all slot records; the monitor filters targets).
-    fn list_vms(&self) -> Vec<Value>;
+    /// `listVms(project)` (all slot summaries; the monitor filters targets). Async: a Codex
+    /// summary overlays the slot's `codex_slot_runtime` row (`mergeVmRuntime`).
+    async fn list_vms(&self) -> Vec<Value>;
     /// `accountForUsageProbe(vm)`.
     fn account_for_vm(&self, vm: &Value) -> Option<Value>;
     /// `usageProbeActive(vm, account)`.
@@ -577,11 +578,12 @@ impl UsageProbeMonitor {
         self.inner.last_run.lock().clone()
     }
 
-    fn list_targets(&self) -> Vec<Value> {
+    async fn list_targets(&self) -> Vec<Value> {
         let ipv6 = self.inner.host.ipv6_enabled();
         self.inner
             .host
             .list_vms()
+            .await
             .into_iter()
             .filter(|vm| is_usage_probe_target(vm, ipv6))
             .collect()
@@ -660,6 +662,7 @@ impl UsageProbeMonitor {
             me.inner.retries.lock().remove(&id);
             let Some(current) = me
                 .list_targets()
+                .await
                 .into_iter()
                 .find(|v| js::str_or_empty(v.get("id")) == id)
             else {
@@ -774,6 +777,7 @@ impl UsageProbeMonitor {
     pub async fn probe_now(&self, vm_id: &str, reason: &str) -> Value {
         let Some(vm) = self
             .list_targets()
+            .await
             .into_iter()
             .find(|v| js::str_or_empty(v.get("id")) == vm_id)
         else {
@@ -811,7 +815,7 @@ impl UsageProbeMonitor {
 
     async fn run_pass(&self) -> Value {
         let started = self.now();
-        let targets = self.list_targets();
+        let targets = self.list_targets().await;
         let ids: std::collections::HashSet<String> = targets
             .iter()
             .map(|v| js::str_or_empty(v.get("id")))

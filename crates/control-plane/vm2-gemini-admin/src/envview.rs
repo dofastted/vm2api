@@ -178,6 +178,49 @@ mod tests {
         let bare_view = environment_view(&oauth_env, &opts).unwrap();
         assert!(bare_view.get("effective_max_concurrency").is_none());
     }
+
+    #[test]
+    fn live_unschedulable_verification_lock_propagates_url_and_overrides_stale_eligible() {
+        let verify_url = "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7_xyz-123";
+        let env = json!({
+            "id": "gemini-verify-live",
+            "proxy_id": "proxy-01",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "models_discovered": true,
+            "models": ["gemini-4-neon"],
+            "account": {
+                "state": "ok",
+                "eligibility": "eligible",
+                "checked_at": "2026-12-17T01:00:00.000Z"
+            },
+            "last_inference": {
+                "state": "completed",
+                "finished_at": "2026-12-17T02:00:00.000Z"
+            }
+        });
+        let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 1_765_944_000_000);
+        opts.live_unschedulable = json!({
+            "reason": "verification_required",
+            "permanent": false,
+            "upstream_reason": "VALIDATION_REQUIRED",
+            "validation_url": verify_url,
+            "at": 1_765_943_000_000_i64
+        });
+        let view = environment_view(&env, &opts).unwrap();
+        assert_eq!(
+            view["google_account_status"],
+            json!("verification_required")
+        );
+        assert_eq!(view["validation_url"], json!(verify_url));
+        assert_eq!(view["unschedulable"]["validation_url"], json!(verify_url));
+        assert!(view["unschedulable"].get("permanent").is_none());
+        assert_eq!(
+            view["account"]["eligibility"],
+            json!("verification_required")
+        );
+        assert_eq!(view["account"]["validation_url"], json!(verify_url));
+    }
 }
 
 static CAPABILITY: LazyLock<Regex> =
@@ -896,12 +939,50 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
             .cloned()
             .unwrap_or(Value::Null),
         );
-        put(&mut m, "permanent", true);
+        if l.get("permanent") == Some(&Value::Bool(true)) {
+            put(&mut m, "permanent", true);
+        }
+        if let Some(u) = safe_google_validation_url(l.get("validation_url")) {
+            put(&mut m, "validation_url", u);
+        }
+        if let Some(u) = safe_google_appeal_url(or(l.get("appeal_url"), l.get("validation_url"))) {
+            put(&mut m, "appeal_url", u);
+        }
+        if let Some(r) = crate::prefs::normalize_google_upstream_reason(l.get("upstream_reason")) {
+            put(&mut m, "upstream_reason", r);
+        }
+        if let Some(d) = l
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::onboarding::redact)
+            .filter(|s| !s.is_empty())
+        {
+            put(&mut m, "detail", d);
+        }
+        if let Some(at_ms) = safe_int(l.get("at")).filter(|n| *n > 0) {
+            if let Some(at_iso) = crate::jsv::iso(at_ms as f64) {
+                put(&mut m, "at", at_iso);
+            }
+        } else if let Some(at_str) = l.get("at").and_then(Value::as_str).map(trim)
+            && !at_str.is_empty()
+            && date_parse(at_str).is_some()
+        {
+            put(&mut m, "at", at_str.to_owned());
+        }
         Some(Value::Object(m))
     } else {
         host_blocking
     };
-    let eu = effective_unsched.clone().unwrap_or(Value::Null);
+    let live_verdict_action_url = f(&o.live_node, "health_verdict")
+        .and_then(|v| v.get("findings"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find_map(|item| item.get("action_url").filter(|v| truthy(v)))
+        });
+    let mut eu = effective_unsched.clone().unwrap_or(Value::Null);
     let unsched_reason = trim(&string_of(nn(
         f(pref, "unschedulable_reason"),
         f(&eu, "reason"),
@@ -920,21 +1001,40 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
         );
     let effective_validation = safe_google_validation_url(or(
         or(
-            f(&eu, "validation_url"),
-            f(&raw_account_v, "validation_url"),
+            or(
+                f(&eu, "validation_url"),
+                f(&o.live_unschedulable, "validation_url"),
+            ),
+            live_verdict_action_url,
         ),
-        f(&raw_last_v, "validation_url"),
+        or(
+            f(&raw_account_v, "validation_url"),
+            f(&raw_last_v, "validation_url"),
+        ),
     ));
     let effective_appeal = safe_google_appeal_url(or(
         or(
+            or(f(&eu, "appeal_url"), f(&o.live_unschedulable, "appeal_url")),
             or(
-                or(f(&eu, "appeal_url"), f(&raw_account_v, "appeal_url")),
+                f(&raw_account_v, "appeal_url"),
                 f(&raw_last_v, "appeal_url"),
             ),
-            f(&eu, "validation_url"),
         ),
-        f(&raw_account_v, "validation_url"),
+        or(
+            or(
+                f(&eu, "validation_url"),
+                f(&o.live_unschedulable, "validation_url"),
+            ),
+            or(live_verdict_action_url, f(&raw_account_v, "validation_url")),
+        ),
     ));
+    if is_verification
+        && let Some(u) = &effective_validation
+        && let Value::Object(eu_map) = &mut eu
+        && !eu_map.get("validation_url").is_some_and(truthy)
+    {
+        put(eu_map, "validation_url", u.clone());
+    }
     let merged_account = match &raw_account {
         None => Value::Null,
         Some(acc) => {
@@ -942,12 +1042,14 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
             let detail = f(&eu, "detail").filter(|v| truthy(v));
             let has_msg = acc.get("error_message").is_some_and(truthy);
             if is_verification {
-                let elig = or(
-                    acc.get("eligibility"),
-                    Some(&Value::from("verification_required")),
-                )
-                .cloned();
-                m.insert("eligibility".into(), elig.unwrap_or(Value::Null));
+                let elig_str = acc
+                    .get("eligibility")
+                    .and_then(Value::as_str)
+                    .map(trim)
+                    .unwrap_or("");
+                if elig_str.is_empty() || elig_str == "eligible" {
+                    m.insert("eligibility".into(), Value::from("verification_required"));
+                }
                 let reason = or(
                     acc.get("upstream_reason"),
                     Some(&Value::from("VALIDATION_REQUIRED")),
@@ -955,7 +1057,9 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
                 .cloned();
                 m.insert("upstream_reason".into(), reason.unwrap_or(Value::Null));
                 if let Some(u) = &effective_validation
-                    && !acc.get("validation_url").is_some_and(truthy)
+                    && !acc
+                        .get("validation_url")
+                        .is_some_and(|v| safe_google_validation_url(Some(v)).is_some())
                 {
                     put(&mut m, "validation_url", u.clone());
                 }
@@ -963,6 +1067,26 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
                     && !has_msg
                 {
                     m.insert("error_message".into(), d.clone());
+                }
+                if pref_unsched.is_some() || live_unsched.is_some() {
+                    let at_ms = safe_int(f(&eu, "at")).filter(|n| *n > 0).or_else(|| {
+                        f(&eu, "at")
+                            .and_then(Value::as_str)
+                            .and_then(date_parse)
+                            .map(|t| t as i64)
+                    });
+                    if let Some(at_ms) = at_ms
+                        && at_ms > 0
+                        && let Some(at_iso) = crate::jsv::iso(at_ms as f64)
+                    {
+                        let acc_checked_ms = acc
+                            .get("checked_at")
+                            .and_then(Value::as_str)
+                            .and_then(date_parse);
+                        if acc_checked_ms.is_none_or(|c| c < at_ms as f64) {
+                            put(&mut m, "checked_at", at_iso);
+                        }
+                    }
                 }
             } else if is_banned {
                 let inferred = or(
@@ -981,8 +1105,14 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
                         },
                     )
                 });
-                let elig = or(acc.get("eligibility"), Some(&Value::from("ineligible"))).cloned();
-                m.insert("eligibility".into(), elig.unwrap_or(Value::Null));
+                let elig_str = acc
+                    .get("eligibility")
+                    .and_then(Value::as_str)
+                    .map(trim)
+                    .unwrap_or("");
+                if elig_str.is_empty() || elig_str == "eligible" {
+                    m.insert("eligibility".into(), Value::from("ineligible"));
+                }
                 m.insert("upstream_reason".into(), inferred);
                 if let Some(u) = &effective_appeal
                     && !acc.get("appeal_url").is_some_and(truthy)
@@ -1442,6 +1572,12 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     }
     if truthy(&o.circuit) {
         m.insert("circuit".into(), o.circuit.clone());
+    }
+    if let Some(hv) = f(live_node, "health_verdict").filter(|v| truthy(v)) {
+        m.insert("health_verdict".into(), hv.clone());
+    }
+    if let Some(hm) = f(live_node, "health_mode").filter(|v| truthy(v)) {
+        m.insert("health_mode".into(), hm.clone());
     }
     if oauth_imported {
         put(&mut m, "oauth_imported", true);

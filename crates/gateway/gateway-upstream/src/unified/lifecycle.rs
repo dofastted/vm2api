@@ -10,7 +10,7 @@ use super::{
     TargetChannel, UnifiedPricingInput, UnifiedRequestContext, UsageLogRow, Value,
     api_key_kind_for_log, apply_persona_hide_to_flat_usage, build_client_stream_encoder,
     compute_model_mismatch, emit_sideband_observability, extract_image_tool_model_from_inbound,
-    extract_inbound_facts, group_id_for_log, mpsc, session_id_for_log,
+    extract_inbound_facts, group_id_for_log, mpsc, scheduler_wait_ms, session_id_for_log,
     should_force_sync_flush_for_request, sse_frame_is_substantive_progress,
     target_channel_auth_method, target_channel_via,
 };
@@ -900,6 +900,7 @@ pub(super) fn enqueue_client_cancelled_usage_log(
             terminal_state: row.final_state.clone(),
             ttft_ms: first_byte_ms,
             latency_ms: Some(now_ms.saturating_sub(committed.started_ms) as i64),
+            wait_ms: scheduler_wait_ms(committed.queue_wait_ms, committed.scheduling_ms),
             queue_wait_ms: committed.queue_wait_ms,
             scheduling_ms: committed.scheduling_ms,
             error_code: row.error_code.clone(),

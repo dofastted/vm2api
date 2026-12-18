@@ -28,6 +28,9 @@ const state = vi.hoisted(() => ({
   role: 'admin',
   user: 'alice',
   authenticated: true,
+  loading: false,
+  meError: undefined as Error | undefined,
+  meRefetch: vi.fn(),
   targetResult: {} as Record<string, unknown>,
   hostStatus: undefined as CragHostStatus | undefined,
   hostRefetch: vi.fn(),
@@ -111,7 +114,11 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
         data: state.authenticated
           ? { user: state.user, role: state.role }
           : undefined,
-        isError: !state.authenticated,
+        isError: !state.authenticated && !state.loading,
+        error:
+          !state.authenticated && !state.loading ? state.meError : undefined,
+        isLoading: state.loading,
+        refetch: state.meRefetch,
       }
     if (options.queryKey.includes('activation-targets')) {
       state.queries.push(options as (typeof state.queries)[number])
@@ -276,6 +283,9 @@ beforeEach(() => {
   state.role = 'admin'
   state.user = 'alice'
   state.authenticated = true
+  state.loading = false
+  state.meError = undefined
+  state.meRefetch.mockReset()
   state.refs = []
   state.hostStatus = undefined
   state.hostRefetch.mockReset()
@@ -564,23 +574,31 @@ describe('CRAG buyer presentation and activation wire', () => {
   )
 
   it('times out an application, then preserves an unconfirmed result until the original order confirms it', async () => {
-    vi.useFakeTimers()
     state.values[3] = [{ ...order, activation: { state: 'ready_to_apply' } }]
     vi.mocked(cragDeviceApi)
       .mockImplementationOnce(
         (_path, opts) =>
           new Promise((_resolve, reject) => {
-            opts?.signal?.addEventListener('abort', () =>
-              reject(new DOMException('timeout', 'AbortError'))
-            )
+            const signal = opts?.signal
+            signal?.addEventListener('abort', () => reject(signal.reason))
           })
       )
       .mockRejectedValueOnce(new TypeError('offline'))
     render(true)
-    click('应用到本机')
-    await vi.advanceTimersByTimeAsync(15_000)
+    const nativeTimeout = AbortSignal.timeout
+    const timeout = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockImplementationOnce(() => nativeTimeout(1))
+    try {
+      click('应用到本机')
+      expect(timeout).toHaveBeenCalledWith(15_000)
+    } finally {
+      timeout.mockRestore()
+    }
+    await vi.waitFor(() => {
+      expect(render(true)).toContain('未能确认本机订阅到账')
+    })
     const html = render(true)
-    expect(html).toContain('未能确认本机订阅到账')
     expect(html).toContain('核对原订单')
     expect(html).not.toContain('订阅额度已加入此服务器')
     vi.mocked(cragDeviceApi).mockResolvedValueOnce({
@@ -1330,8 +1348,32 @@ describe('CRAG buyer presentation and activation wire', () => {
     expect(render()).not.toContain('自动激活到 vm-a')
     expect(state.queries[0].enabled).toBe(false)
     state.authenticated = false
-    expect(render()).toBe('')
+    const unauthHtml = render()
+    expect(unauthHtml).toContain('加载失败')
+    expect(unauthHtml).toContain('获取用户信息失败')
+    expect(unauthHtml).toContain('重试')
     expect(state.queries).toHaveLength(0)
+  })
+
+  it('shows skeleton while /me is loading and error with retry button when /me fails', () => {
+    state.authenticated = false
+    state.loading = true
+    const loadingHtml = render()
+    expect(loadingHtml).toContain('aria-busy="true"')
+    expect(loadingHtml).not.toContain('加载失败')
+
+    state.loading = false
+    state.meError = new Error('网络异常')
+    const errorHtml = render()
+    expect(errorHtml).toContain('加载失败')
+    expect(errorHtml).toContain('网络异常')
+    click('重试')
+    expect(state.meRefetch).toHaveBeenCalledOnce()
+  })
+
+  it('renders only one <main> landmark on CragDevicePurchasePage', () => {
+    const html = render(true)
+    expect(html.match(/<main\b/g) || []).toHaveLength(1)
   })
 
   it('keeps code-only checkout available without automatic targets', () => {

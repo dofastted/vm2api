@@ -18,9 +18,29 @@ use super::{
     insert_gemini_429_flavour_details, is_gemini_resource_exhausted_429,
     is_session_block_refusal_message, mpsc, reasoning_effort_of_inbound,
     render_health_probe_http_response, render_health_probe_ws_frames, resolve_request_log,
-    session_id_for_log, should_force_sync_flush_for_request, summarize_schedule_error,
-    with_no_retry_header, write_error_as,
+    scheduler_wait_ms, session_id_for_log, should_force_sync_flush_for_request,
+    summarize_schedule_error, with_no_retry_header, write_error_as,
 };
+
+#[derive(Clone, Debug)]
+pub(super) enum BoundedRefusalRecordOutcome {
+    /// Risk persistence completed before the pre-commit deadline and recorded a ban.
+    Recorded(gateway_store::BanRecord),
+    /// Risk persistence completed before the pre-commit deadline and definitively did not block.
+    NotBlocked,
+    /// Risk persistence timed out, skipped waiting due to deadline, or errored; the background
+    /// write may still persist a session/device ban.
+    Unknown,
+}
+
+impl BoundedRefusalRecordOutcome {
+    pub(super) fn ban(&self) -> Option<&gateway_store::BanRecord> {
+        match self {
+            Self::Recorded(ban) => Some(ban),
+            Self::NotBlocked | Self::Unknown => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ExtraBillingUsage {
@@ -210,6 +230,7 @@ pub(super) struct UnifiedUsageLogMeta {
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) outbound_capture: Option<DebugOutboundCapture>,
     pub(super) response_capture: Option<DebugResponseCapture>,
+    pub(super) intercept: Option<String>,
 }
 
 pub(super) fn committed_stream_log_outcome(
@@ -457,6 +478,7 @@ pub(super) async fn record_usage_and_billing_impl(
             terminal_state: Some(final_state.to_owned()),
             ttft_ms: meta.first_byte_ms,
             latency_ms: Some(duration_ms),
+            wait_ms: scheduler_wait_ms(meta.queue_wait_ms, meta.scheduling_ms),
             queue_wait_ms: meta.queue_wait_ms,
             scheduling_ms: meta.scheduling_ms,
             cooldown_until: attempt_error_code.as_ref().and_then(|_| {
@@ -595,6 +617,7 @@ pub(super) async fn record_usage_and_billing_impl(
                 ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
                 user_agent,
                 jev_state: jev_state.map(str::to_owned),
+                intercept: meta.intercept,
                 ..UsageLogRow::default()
             };
             let inbound_val = if meta.log_cfg.is_debug() || observability.is_some() {
@@ -1084,6 +1107,7 @@ impl FailoverRunner {
             inbound_device_id: snap.inbound_device_id,
             ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
             user_agent,
+            intercept: snap.intercept,
             ..UsageLogRow::default()
         };
         let inbound_val = if log_cfg.is_debug() || self.observability().is_some() {
@@ -1229,6 +1253,7 @@ impl FailoverRunner {
         err_code: &str,
         err_message: &str,
         rendered: &RenderedClientResponse,
+        pre_dispatch_intercept: Option<&str>,
         selected: Option<(&str, &str, i32, Option<&gateway_risk::AccountBlock>)>,
     ) {
         if log_cfg.is_off() {
@@ -1299,6 +1324,7 @@ impl FailoverRunner {
             error_message: Some(err_message.to_owned()),
             error_details,
             jev_state,
+            intercept: pre_dispatch_intercept.map(str::to_owned),
             session_id: session_id_for_log(facts.session_key.as_deref()),
             scheduler_session_id: session_id_for_log(effective_pre_session_id),
             reasoning_effort,
@@ -1315,7 +1341,9 @@ impl FailoverRunner {
             if let Some(block) = block {
                 row.via = block.via.clone().or(row.via);
                 row.final_state = block.final_state.clone().or(row.final_state);
-                row.intercept = block.intercept.clone();
+                if block.intercept.is_some() {
+                    row.intercept = block.intercept.clone();
+                }
             }
         }
         let inbound_ref = if log_cfg.is_debug() || self.observability().is_some() {
@@ -1347,9 +1375,9 @@ impl FailoverRunner {
         is_auto_mode_classifier: bool,
         deadline: Instant,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    ) -> Option<gateway_store::BanRecord> {
+    ) -> BoundedRefusalRecordOutcome {
         if is_auto_mode_classifier {
-            return None;
+            return BoundedRefusalRecordOutcome::NotBlocked;
         }
         let pre_dispatch = Arc::clone(self.pre_dispatch());
         let req_id_log = request_id.clone();
@@ -1365,8 +1393,6 @@ impl FailoverRunner {
                     stop_reason,
                 )
                 .await
-                .ok()
-                .flatten()
         });
         const MAX_PRE_RESPONSE_RISK_WAIT_MS: u64 = 500;
         let risk_wait_until = std::cmp::min(
@@ -1377,14 +1403,33 @@ impl FailoverRunner {
             match tokio::time::timeout_at(risk_wait_until, &mut risk_task).await {
                 // Recorded in time: surface the ban record so 400 client copy keeps the
                 // authoritative scope/expiry (`refusal_guard`, #9ac3d1f9d).
-                Ok(joined) => joined.ok().flatten(),
+                Ok(Ok(Ok(Some(ban)))) => BoundedRefusalRecordOutcome::Recorded(ban),
+                Ok(Ok(Ok(None))) => BoundedRefusalRecordOutcome::NotBlocked,
+                Ok(Ok(Err(err))) => {
+                    tracing::warn!(
+                        request_id = %req_id_log,
+                        status = http_status,
+                        error = %err,
+                        "failed recording upstream refusal to risk store; ban outcome unknown"
+                    );
+                    BoundedRefusalRecordOutcome::Unknown
+                }
+                Ok(Err(join_err)) => {
+                    tracing::warn!(
+                        request_id = %req_id_log,
+                        status = http_status,
+                        error = %join_err,
+                        "upstream refusal risk task failed to join; ban outcome unknown"
+                    );
+                    BoundedRefusalRecordOutcome::Unknown
+                }
                 Err(_) => {
                     tracing::warn!(
                         request_id = %req_id_log,
                         status = http_status,
                         "timed out recording upstream refusal to risk store within pre-commit deadline; continuing in background"
                     );
-                    None
+                    BoundedRefusalRecordOutcome::Unknown
                 }
             }
         } else {
@@ -1393,7 +1438,7 @@ impl FailoverRunner {
                 status = http_status,
                 "pre-commit deadline already reached before upstream refusal risk record; continuing in background"
             );
-            None
+            BoundedRefusalRecordOutcome::Unknown
         }
     }
 
@@ -1634,6 +1679,7 @@ impl FailoverRunner {
                 downstream_committed: Some(0),
                 terminal_state: Some(final_state.to_owned()),
                 latency_ms: Some(log_ctx.hop_started_at.elapsed().as_millis() as i64),
+                wait_ms: scheduler_wait_ms(log_ctx.queue_wait_ms, log_ctx.scheduling_ms),
                 queue_wait_ms: log_ctx.queue_wait_ms,
                 scheduling_ms: log_ctx.scheduling_ms,
                 error_code: Some("refusal_guard".to_owned()),

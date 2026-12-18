@@ -778,6 +778,7 @@ fn mirror_refreshed_codex_metadata(cp: &CpRoutesState, vm_id: &str, outcome: &Re
     let email = jwt_email.or(id_email);
     let plan_type = jwt_plan.or(id_plan);
     let active_until = jwt_until.or(id_until);
+    let now_iso = CpRoutesState::now_iso();
     let _ = cp.vm_store.patch(vm_id, |rec| {
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),
@@ -801,10 +802,36 @@ fn mirror_refreshed_codex_metadata(cp: &CpRoutesState, vm_id: &str, outcome: &Re
                 JsValue::String(u.clone()),
             );
         }
+        codex.remove("refresh_error");
+        codex.remove("refresh_error_at");
+        rec.remove("refresh_error");
+        rec.remove("refresh_error_at");
         rec.set("codex", JsValue::Object(codex));
-        rec.set("updated_at", JsValue::String(CpRoutesState::now_iso()));
+        rec.set("updated_at", JsValue::String(now_iso.clone()));
         Patch::Mutated
     });
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let store = cp.vm2_store.clone();
+        let vm_id_owned = vm_id.to_owned();
+        handle.spawn(async move {
+            match store
+                .codex_slot_runtime()
+                .clear_refresh_error(&vm_id_owned, &now_iso)
+                .await
+            {
+                Ok(c) => {
+                    let _ = c.publish(store.cache().as_ref());
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        vm_id = %vm_id_owned,
+                        error = %e,
+                        "codex_slot_runtime.clear_refresh_error failed after metadata mirror"
+                    );
+                }
+            }
+        });
+    }
 }
 
 fn build_quota_headers(
@@ -1099,6 +1126,7 @@ async fn persist_quota_snapshot_and_runtime(
         codex.remove("refresh_error");
         codex.remove("refresh_error_at");
         rec.remove("refresh_error");
+        rec.remove("refresh_error_at");
         rec.set("codex", JsValue::Object(codex));
         rec.set("updated_at", JsValue::String(now_iso.clone()));
         Patch::Mutated
@@ -1161,8 +1189,17 @@ async fn persist_quota_snapshot_and_runtime(
         usage_updated_at: Some(now_iso.clone()),
         updated_at: now_iso,
     };
-    if let Ok(committed) = cp.vm2_store.codex_slot_runtime().upsert(&rec).await {
-        committed.publish(cp.vm2_store.cache().as_ref());
+    match cp.vm2_store.codex_slot_runtime().upsert(&rec).await {
+        Ok(committed) => {
+            committed.publish(cp.vm2_store.cache().as_ref());
+        }
+        Err(e) => {
+            tracing::warn!(
+                vm_id = %vm_id,
+                error = %e,
+                "codex_slot_runtime.upsert failed after openai quota refresh"
+            );
+        }
     }
     crate::codex_cooldown_revalidation::push_persisted_quota_reading(
         &cp.engine, vm_id, usage, credits, now_ms,
@@ -1272,6 +1309,9 @@ async fn query_openai_quota_upstream(
                 })?;
             let status = usage_resp.status().as_u16();
             let usage_payload: Value = usage_resp.json().await.unwrap_or(Value::Null);
+            // The reading's own time: the reset-credit detail request and the writes below
+            // run after it, and traffic seen meanwhile is newer than this reading.
+            let sampled_at_ms = CpRoutesState::now_ms();
             if status == 401 || status == 403 {
                 return Err(QuotaFail::new(
                     map_upstream_status(status),
@@ -1290,11 +1330,11 @@ async fn query_openai_quota_upstream(
                 Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
                 _ => None,
             };
-            Ok((usage_payload, detail_payload))
+            Ok((usage_payload, detail_payload, sampled_at_ms))
         }
     };
 
-    let (usage_payload, detail_payload) =
+    let (usage_payload, detail_payload, sampled_at_ms) =
         match fetch_pair(slot.access.clone(), slot.account_id.clone()).await {
             Ok(pair) => pair,
             Err(err) if err.code == "upstream_auth" && rotate && !slot.refresh.is_empty() => {
@@ -1335,7 +1375,7 @@ async fn query_openai_quota_upstream(
             Err(err) => return Err(err),
         };
 
-    let now_ms = CpRoutesState::now_ms();
+    let now_ms = sampled_at_ms;
     let rate_limit = usage_payload
         .get("rate_limit")
         .or_else(|| usage_payload.get("rateLimit"))

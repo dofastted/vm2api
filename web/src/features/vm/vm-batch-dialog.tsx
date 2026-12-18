@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { AlertTriangle, CheckCircle2, CircleSlash, XCircle } from 'lucide-react'
 import { toast } from 'sonner'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -410,8 +411,8 @@ export function VmBatchDialog({
                   aria-label='批量操作确认口令'
                   value={confirmInput}
                   onChange={(e) => setConfirmInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && confirmReady) {
+                  onKeyDown={(event) => {
+                    if (confirmReady && consumeSubmitEnter(event)) {
                       void startBatch()
                     }
                   }}

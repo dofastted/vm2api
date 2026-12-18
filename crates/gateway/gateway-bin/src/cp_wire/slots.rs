@@ -949,7 +949,12 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
     let leader = i.leader;
     let root = project_root.to_string_lossy().into_owned();
     let clock: Arc<dyn SlotClock> = Arc::new(SlotSystemClock);
-    let trash = Arc::new(SlotTrash::new(root.clone(), clock.clone()));
+    // A deleted slot's pinned custom spec / database copy goes into its bin entry (Codex P1-6).
+    let trash = Arc::new(
+        SlotTrash::new(root.clone(), clock.clone()).with_pinned_specs(
+            vm2_slot::identity::custom_spec::computer_specs_root(&root, &slot_env(env)),
+        ),
+    );
     let mirror = Arc::new(PgVmMirror::new(
         store.db().pool(vm2_store::pool::PoolRole::Write).clone(),
         root.clone(),

@@ -1960,15 +1960,24 @@ export async function recycleStaleCodexKernels({
   return { recycled, deferred, failed }
 }
 
+/**
+ * Which live kernel this process tracks for the VM: `'per-slot'` (a spawned ABI 1 child that has
+ * not exited, e.g. after a shared → per-slot fallback), `'shared'` (an account this process
+ * registered on a shared daemon it still runs), or `null`. Read-only.
+ */
+export function codexKernelOwner(vmId) {
+  if (!childHasExited(starts.get(vmId))) return 'per-slot'
+  const entry = sharedAccountState.get(String(vmId || '').trim())
+  if (!entry) return null
+  for (const state of sharedDaemons.values()) {
+    if (state.paths?.socketPath === entry.socketPath && !childHasExited(state.child)) return 'shared'
+  }
+  return null
+}
+
 /** A child this process spawned for the VM (or shared daemon owning it) that has not exited. */
 export function codexKernelTracked(vmId) {
-  if (!childHasExited(starts.get(vmId))) return true
-  const entry = sharedAccountState.get(String(vmId || '').trim())
-  if (!entry) return false
-  for (const state of sharedDaemons.values()) {
-    if (state.paths?.socketPath === entry.socketPath && !childHasExited(state.child)) return true
-  }
-  return false
+  return codexKernelOwner(vmId) !== null
 }
 
 export function stopAllCodexKernels() {

@@ -2,6 +2,7 @@ import { type ComponentProps, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { ArrowRight, Plus, RefreshCw, X } from 'lucide-react'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -768,8 +769,7 @@ function ProbeDefaultsAndMatchCard({
               aria-label='添加探针关键词'
               onChange={(event) => setNewPrompt(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === 'Enter') {
-                  event.preventDefault()
+                if (consumeSubmitEnter(event)) {
                   addPromptKeyword()
                 }
               }}
@@ -1277,8 +1277,7 @@ function PlatformHealthCard({
                   aria-label={`添加 ${meta.name} 探测模型`}
                   onChange={(event) => setCustomModel(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === 'Enter') {
-                      event.preventDefault()
+                    if (consumeSubmitEnter(event)) {
                       addCustomModel()
                     }
                   }}
