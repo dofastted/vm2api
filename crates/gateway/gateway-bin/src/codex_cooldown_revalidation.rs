@@ -364,7 +364,9 @@ fn push_fresh_quota_sample(
     node_key: NodeKey,
     sample: &QuotaSample,
 ) -> bool {
-    if !engine.node_configured(node_key.as_str()) {
+    // Not owned by the Rust dataplane: the control-plane telemetry carries the dynamic Codex
+    // quota itself, a second writer would only race it.
+    if !engine.is_dataplane_owned(NodeType::CodexVm) || !engine.node_configured(node_key.as_str()) {
         return false;
     }
     let Some(update) = quota_telemetry_from_sample(node_key, sample) else {
@@ -1688,6 +1690,31 @@ mod tests {
             (node.quota_util_7d_pct - 41.0).abs() < 0.01,
             "7d: {}",
             node.quota_util_7d_pct
+        );
+    }
+
+    /// Codex not owned by the Rust dataplane (only Anthropic is): the control-plane telemetry
+    /// carries the dynamic Codex quota itself, so a refresh must not push a second copy that
+    /// the next resync and this push keep overwriting.
+    #[test]
+    fn refreshed_openai_quota_is_not_pushed_while_codex_is_not_dataplane_owned() {
+        let engine = boot_codex_engine();
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        let now = engine.now_ms();
+        let (usage, credits) = refreshed_usage(now, 44.0, 21.0);
+
+        assert!(!push_persisted_quota_reading(
+            &engine,
+            "vm-test",
+            &usage,
+            Some(&credits),
+            now as i64
+        ));
+        let node = live_node(&engine);
+        assert!(
+            node.quota_util_5h_pct.abs() < 0.01,
+            "5h: {}",
+            node.quota_util_5h_pct
         );
     }
 
