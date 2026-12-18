@@ -1576,7 +1576,8 @@ test('shared Codex kernel diagnosis probes shared socket + account health withou
       ['proxy_ok=false', { status: 200, body: { ...healthyBody, proxy_ok: false } }],
       ['credential=missing', { status: 200, body: { ...healthyBody, credential: 'missing' } }],
       ['state=draining', { status: 200, body: { ...healthyBody, state: 'draining' } }],
-      ['http 500 without health fields', { status: 500, body: { code: 'internal' } }, /账号探测失败（http_500）/],
+      ['http 500 with top-level code', { status: 500, body: { code: 'internal' } }, /账号探测失败（internal）/],
+      ['http 500 without error code', { status: 500, body: {} }, /账号探测失败（http_500）/],
     ]) {
       accountHealthHandler = () => reply
       const diag = await diagnoseSlotServices(vm, { projectRoot: root, probes: baseProbes })
