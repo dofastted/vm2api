@@ -3849,6 +3849,7 @@ struct ToolCallItemState {
 /// `tool_arguments_mismatch` guard, and `response.completed`/`incomplete`/`failed`).
 #[derive(Debug, Default)]
 pub struct ResponsesUpstreamEventDecoder {
+    pub(crate) response_tier: Option<CompactString>,
     origin_account_id: Option<CompactString>,
     message_started: bool,
     saw_stream_activity: bool,
@@ -4810,6 +4811,20 @@ impl ResponsesUpstreamEventDecoder {
             self.saw_stream_activity = true;
         }
 
+        if matches!(ev_type, "response.completed" | "response.incomplete") {
+            self.response_tier = val
+                .pointer("/response/service_tier")
+                .or_else(|| val.get("service_tier"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                })
+                .map(CompactString::from);
+        }
         if let Some(resp_obj) = val.get("response").and_then(Value::as_object) {
             if let Some(id) = resp_obj
                 .get("id")
@@ -5952,6 +5967,42 @@ mod tests {
             assert!(
                 ant_json["content"][0].get("citations").is_none(),
                 "OpenAI annotation leaked into Anthropic JSON: {ant_json}"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_tier_echo_is_independent_of_pricing_and_reaches_terminal() {
+        use gateway_proto::wire::ClientStreamEncoder;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesStreamEncoder;
+        for tier in [Some("default"), Some("priority"), None] {
+            let mut decoder = ResponsesUpstreamEventDecoder::new();
+            let mut events = Vec::new();
+            let mut response = json!({"id":"resp_echo","status":"completed","output":[]});
+            if let Some(t) = tier {
+                response["service_tier"] = json!(t);
+            }
+            decoder.decode_json_events(&response, &mut events).unwrap();
+            let decoder = crate::AnyUpstreamDecoder::Responses(decoder);
+            assert_eq!(decoder.responses_tier().as_deref(), tier);
+            assert!(decoder.upstream_service_tier().is_none());
+            let mut encoder = OpenAiResponsesStreamEncoder::new_websocket();
+            encoder.set_service_tier(decoder.responses_tier());
+            let mut terminal = None;
+            for event in events {
+                for frame in encoder.encode_ws_frames(event).unwrap() {
+                    let value: Value = serde_json::from_str(&frame).unwrap();
+                    if value["type"] == "response.completed" {
+                        terminal = Some(value);
+                    }
+                }
+            }
+            let output = terminal.unwrap();
+            assert_eq!(
+                output["response"]
+                    .get("service_tier")
+                    .and_then(Value::as_str),
+                tier
             );
         }
     }

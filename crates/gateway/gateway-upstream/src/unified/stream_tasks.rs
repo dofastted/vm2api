@@ -1034,7 +1034,10 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             }
                         }
                     }
-                    if let Some(st) = decoder.upstream_service_tier() {
+                    if let Some(st) = decoder
+                        .responses_tier()
+                        .or_else(|| decoder.upstream_service_tier())
+                    {
                         encoder.set_service_tier(Some(st));
                     }
                     if let Some(iters) = decoder.usage_iterations() {
@@ -1197,7 +1200,10 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         if !truncated && decoder.finish(&mut tail_evs).is_err() {
             truncated = true;
         }
-        if let Some(st) = decoder.upstream_service_tier() {
+        if let Some(st) = decoder
+            .responses_tier()
+            .or_else(|| decoder.upstream_service_tier())
+        {
             encoder.set_service_tier(Some(st));
         }
         if let Some(iters) = decoder.usage_iterations() {
@@ -1477,7 +1483,10 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     generation_ms: Some(total_ms.saturating_sub(generic_first_byte_ms)),
                     final_state,
                     error_code,
-                    upstream_service_tier: final_upstream_service_tier,
+                    upstream_service_tier: decoder
+                        .responses_tier()
+                        .map(|s| s.to_string())
+                        .or(final_upstream_service_tier),
                     log_cfg,
                     outbound_capture: stream_outbound_capture,
                     response_capture: debug_resp_tap,

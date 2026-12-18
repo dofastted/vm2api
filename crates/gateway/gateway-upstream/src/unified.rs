@@ -4681,7 +4681,7 @@ impl FailoverRunner {
                         custom_tool_names: &stream_custom_tool_names,
                         namespaced_tools: &stream_namespaced_tools,
                     };
-                    let encoder: Box<dyn ClientStreamEncoder> =
+                    let mut encoder: Box<dyn ClientStreamEncoder> =
                         if let AnyUpstreamDecoder::Anthropic(dec) = &mut decoder
                             && let Some(echo) = dec.take_cc_echo()
                         {
@@ -4694,6 +4694,9 @@ impl FailoverRunner {
                         } else {
                             build_client_stream_encoder(&ctx.endpoint_kind, opts)
                         };
+                    if let Some(tier) = decoder.responses_tier() {
+                        encoder.set_service_tier(Some(tier));
+                    }
                     let resp_content_type = encoder.content_type();
                     let mut resp_headers = HeaderMap::new();
                     if let Ok(hv) = HeaderValue::from_str(resp_content_type) {
