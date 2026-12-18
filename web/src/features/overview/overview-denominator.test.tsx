@@ -11,6 +11,7 @@ import { LS_TOKEN } from '@/lib/session'
 import { FleetActions } from '@/features/fleet/fleet-actions'
 import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { OverviewPage } from './index'
+import { refreshOverviewGemini } from './refresh'
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
@@ -24,6 +25,7 @@ const mockQueryState = vi.hoisted(() => ({
   dashOptions: null as null | UseQueryOptions<unknown>,
   geminiOptions: null as null | UseQueryOptions<unknown>,
   refreshClick: null as null | (() => void),
+  probeClick: null as null | (() => void),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
 }))
@@ -42,6 +44,9 @@ vi.mock('@/components/ui/button', async (importOriginal) => {
     Button: (props: React.ComponentProps<typeof actual.Button>) => {
       if (props['aria-label'] === '刷新' && props.onClick) {
         mockQueryState.refreshClick = props.onClick as () => void
+      }
+      if (props.children === '额度探测' && props.onClick) {
+        mockQueryState.probeClick = props.onClick as () => void
       }
       return actual.Button(props)
     },
@@ -199,6 +204,7 @@ describe('Overview manual refresh with FleetActions', () => {
     mockQueryState.dashOptions = null
     mockQueryState.geminiOptions = null
     mockQueryState.refreshClick = null
+    mockQueryState.probeClick = null
     mockQueryState.toastSuccess.mockReset()
     mockQueryState.toastError.mockReset()
     vi.unstubAllGlobals()
@@ -269,7 +275,7 @@ describe('Overview manual refresh with FleetActions', () => {
 
     renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <FleetActions />
+        <FleetActions onRefresh={(qc) => refreshOverviewGemini(qc, true)} />
         <OverviewPage />
       </QueryClientProvider>
     )
@@ -381,7 +387,7 @@ describe('Overview manual refresh with FleetActions', () => {
 
     renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <FleetActions />
+        <FleetActions onRefresh={(qc) => refreshOverviewGemini(qc, false)} />
         <OverviewPage />
       </QueryClientProvider>
     )
@@ -413,6 +419,155 @@ describe('Overview manual refresh with FleetActions', () => {
       expect(mockQueryState.toastSuccess).toHaveBeenCalledWith('已刷新')
     })
     expect(geminiCount).toBe(0)
+
+    dashSub()
+    geminiSub()
+  })
+
+  it('does not query gemini-environments when admin clicks refresh outside overview', async () => {
+    stubSession()
+    mockQueryState.useRealQuery = true
+
+    let dashCount = 0
+    let geminiCount = 0
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/api/panel/dashboard')) {
+        dashCount += 1
+        return Promise.resolve(
+          jsonResponse({
+            vms: [],
+            summary: { active_vm: `dash-${dashCount}` },
+            ops: {},
+          })
+        )
+      }
+      if (url.includes('/api/panel/gemini')) {
+        geminiCount += 1
+        return Promise.resolve(
+          jsonResponse({ available: true, environments: [sampleGeminiEnv] })
+        )
+      }
+      return Promise.resolve(jsonResponse({}))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { staleTime: 30_000 } },
+    })
+    client.setQueryData(['panel', 'me'], {
+      user: 'root',
+      role: 'admin',
+      views: ['overview', 'logs'],
+    })
+
+    const dashSub = new QueryObserver(client, {
+      queryKey: ['panel', 'dashboard'],
+      queryFn: () =>
+        fetch('/api/panel/dashboard').then(
+          (res) => res.json() as Promise<unknown>
+        ),
+    }).subscribe(() => {})
+
+    await vi.waitFor(() => {
+      expect(dashCount).toBe(1)
+      expect(client.getQueryState(['panel', 'dashboard'])?.status).toBe(
+        'success'
+      )
+    })
+
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <FleetActions />
+      </QueryClientProvider>
+    )
+
+    expect(mockQueryState.refreshClick).toBeTypeOf('function')
+    mockQueryState.refreshClick!()
+
+    await vi.waitFor(() => {
+      expect(dashCount).toBe(2)
+      expect(mockQueryState.toastSuccess).toHaveBeenCalledWith('已刷新')
+    })
+    expect(geminiCount).toBe(0)
+
+    dashSub()
+  })
+
+  it('does not refetch gemini-environments when admin triggers quota probe on overview', async () => {
+    stubSession()
+    mockQueryState.useRealQuery = true
+
+    let dashCount = 0
+    let geminiCount = 0
+    let probeCount = 0
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/api/panel/dashboard')) {
+        dashCount += 1
+        return Promise.resolve(
+          jsonResponse({
+            vms: [],
+            summary: { active_vm: `dash-${dashCount}` },
+            ops: {},
+          })
+        )
+      }
+      if (url.includes('/api/panel/gemini')) {
+        geminiCount += 1
+        return Promise.resolve(
+          jsonResponse({ available: true, environments: [sampleGeminiEnv] })
+        )
+      }
+      if (url.includes('/api/panel/probe')) {
+        probeCount += 1
+        return Promise.resolve(
+          jsonResponse({ items: [{ vm_id: 'vm-1', ok: true }] })
+        )
+      }
+      return Promise.resolve(jsonResponse({}))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { staleTime: 30_000 } },
+    })
+    client.setQueryData(['panel', 'me'], {
+      user: 'root',
+      role: 'admin',
+      views: ['overview', 'vm'],
+    })
+
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <FleetActions onRefresh={(qc) => refreshOverviewGemini(qc, true)} />
+        <OverviewPage />
+      </QueryClientProvider>
+    )
+
+    const dashSub = new QueryObserver(
+      client,
+      mockQueryState.dashOptions!
+    ).subscribe(() => {})
+    const geminiSub = new QueryObserver(
+      client,
+      mockQueryState.geminiOptions!
+    ).subscribe(() => {})
+
+    await vi.waitFor(() => {
+      expect(dashCount).toBe(1)
+      expect(geminiCount).toBe(1)
+    })
+
+    expect(mockQueryState.probeClick).toBeTypeOf('function')
+    mockQueryState.probeClick!()
+
+    await vi.waitFor(() => {
+      expect(probeCount).toBe(1)
+      expect(dashCount).toBe(2)
+      expect(mockQueryState.toastSuccess).toHaveBeenCalledWith('探测完成 1/1')
+    })
+    expect(geminiCount).toBe(1)
 
     dashSub()
     geminiSub()

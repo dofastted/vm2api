@@ -19,7 +19,6 @@ import {
 } from '@/components/ui/dialog'
 import { ChoiceTiles } from '@/components/choice-tiles'
 import { meQueryOptions } from '@/features/auth/queries'
-import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
@@ -63,7 +62,7 @@ function errorText(value: unknown): string {
   return String(value)
 }
 
-async function invalidateFleet(qc: QueryClient, includeGemini = false) {
+async function invalidateFleet(qc: QueryClient) {
   await Promise.all([
     qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
     qc.invalidateQueries({ queryKey: proxiesQueryOptions().queryKey }),
@@ -74,13 +73,14 @@ async function invalidateFleet(qc: QueryClient, includeGemini = false) {
         q.queryKey[0] === 'panel' &&
         q.queryKey[1] === 'vm',
     }),
-    ...(includeGemini
-      ? [qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })]
-      : []),
   ])
 }
 
-export function FleetActions() {
+export function FleetActions({
+  onRefresh,
+}: {
+  onRefresh?: (qc: QueryClient) => Promise<void> | void
+} = {}) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
   // 额度探测、全槽更新、重装内核都是管理员接口，其它角色点了只会 403。
@@ -89,7 +89,7 @@ export function FleetActions() {
   const [kernelOpen, setKernelOpen] = useState(false)
   const [kernelMode, setKernelMode] = useState<'keep' | 'traits'>('keep')
   const refresh = useMutation({
-    mutationFn: () => invalidateFleet(qc, canManage),
+    mutationFn: () => Promise.all([invalidateFleet(qc), onRefresh?.(qc)]),
     onSuccess: () => toast.success('已刷新'),
   })
   const probe = useMutation({
@@ -115,7 +115,7 @@ export function FleetActions() {
       } else {
         toast.success(`探测完成 ${ok}/${items.length}`)
       }
-      await invalidateFleet(qc, canManage)
+      await invalidateFleet(qc)
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -137,7 +137,7 @@ export function FleetActions() {
         toast.success(`${label} ${ok}/${total}`)
       }
       setFleetOpen(false)
-      await invalidateFleet(qc, canManage)
+      await invalidateFleet(qc)
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -167,7 +167,7 @@ export function FleetActions() {
         report ? `kernel 重装 ${syncReportSummary(report)}` : error.message
       )
     },
-    onSettled: () => invalidateFleet(qc, canManage),
+    onSettled: () => invalidateFleet(qc),
   })
 
   return (
