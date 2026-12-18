@@ -1774,6 +1774,38 @@ mod tests {
         );
     }
 
+    /// A probe sample whose windows only carry a relative reset (`reset_after_seconds`, no
+    /// absolute `reset_at`): the boundary counts from when the sample was taken, not from when
+    /// it is pushed (a restart seed pushes a reading that may be hours old).
+    #[test]
+    fn relative_reset_of_a_probe_sample_counts_from_its_sample_time() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        let sampled_at = now - 1_800_000;
+        let sample = QuotaSample {
+            snapshot: Some(json!({
+                "primary_used_percent": 47.0,
+                "primary_window_minutes": 300,
+                "primary_reset_after_seconds": 3600,
+                "secondary_used_percent": 12.0,
+                "secondary_window_minutes": 10080,
+                "secondary_reset_after_seconds": 86400,
+            })),
+            quota: None,
+            credits: None,
+            updated_at_ms: Some(sampled_at as i64),
+        };
+
+        assert!(push_fresh_quota_sample(
+            &engine,
+            NodeKey::from(NODE_KEY),
+            &sample
+        ));
+
+        let node = live_node(&engine);
+        assert_eq!(node.quota_reset_7d_at_ms, Some(sampled_at + 86_400_000));
+    }
+
     /// A persisted exhausted window whose reset passed while the gateway was down must not
     /// close the gate after the restart.
     #[test]
