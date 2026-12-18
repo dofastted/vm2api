@@ -479,7 +479,18 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         None,
     );
     let fail_attempts = log_sink.take_attempt_rows();
+    assert_eq!(
+        scheduler_attempt_timings(29_644_000, 25_987),
+        (Some(25_987), Some(3_657))
+    );
+    assert_eq!(scheduler_attempt_timings(500, 1), (Some(1), Some(0)));
+    assert_eq!(scheduler_attempt_timings(400, 1), (Some(0), Some(0)));
+    assert_eq!(scheduler_wait_ms(Some(12), Some(3)), Some(15));
+    assert_eq!(scheduler_wait_ms(Some(12), None), None);
     assert_eq!(fail_attempts.len(), 1);
+    assert_eq!(fail_attempts[0].wait_ms, Some(15));
+    assert_eq!(fail_attempts[0].queue_wait_ms, Some(12));
+    assert_eq!(fail_attempts[0].scheduling_ms, Some(3));
     assert_eq!(fail_attempts[0].request_id, "req-failover-1");
     assert_eq!(fail_attempts[0].upstream_status, Some(529));
     assert_eq!(fail_attempts[0].cooldown_until, Some(1_790_000_005_450));

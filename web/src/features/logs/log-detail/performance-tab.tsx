@@ -8,7 +8,7 @@ import {
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { CircularProgress } from '@/components/ui/circular-progress'
-import { latencySegments, queueWaitMs } from '../log-display'
+import { chainTimings, latencySegments } from '../log-display'
 import { LatencyBreakdownBar } from './latency-breakdown-bar'
 
 type Assessment = { label: string; color: string; bg: string }
@@ -94,9 +94,11 @@ function PerformanceGauge({
 export function PerformanceTab({ row }: { row: UsageLogRow }) {
   const { ttftMs, durationMs, outputTokens, firstByteMs, generationMs } = row
   const rate = calculateOutputRate(outputTokens, generationMs)
-  const wait = row.providerChain[0]?.waitMs ?? null
-  const queued = queueWaitMs(row.providerChain)
-  const scheduling = row.providerChain[0]?.schedulingMs ?? null
+  const {
+    waitMs: wait,
+    queueWaitMs: queued,
+    schedulingMs: scheduling,
+  } = chainTimings(row.providerChain)
   const breakdown = latencySegments({
     waitMs: wait,
     queueWaitMs: queued,
@@ -150,7 +152,8 @@ export function PerformanceTab({ row }: { row: UsageLogRow }) {
     breakdown?.find((s) => s.key === 'finalization')?.ms ?? 0
 
   const rows: [string, string][] = []
-  if (scheduling != null) rows.push(['调度处理', formatDuration(scheduling)])
+  if (scheduling != null)
+    rows.push(['调度与容量等待', formatDuration(scheduling)])
   if (queued != null) rows.push(['排队等待', formatDuration(queued)])
   if (scheduling == null && wait != null)
     rows.push(['调度与排队（未拆分）', formatDuration(wait)])

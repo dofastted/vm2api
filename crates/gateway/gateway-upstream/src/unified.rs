@@ -198,8 +198,9 @@ use failure_and_retry::{
     is_invalid_encrypted_content_400, is_unsatisfiable_schema_400, observe_sse_billing_frame,
     pending_from_pre_commit_sse_error, push_pre_commit_auth_dead_telemetry,
     release_active_lease_with_failure, render_pending_terminal_response,
-    render_wire_error_response, resolve_unified_pre_commit_failure, selection_notes,
-    should_repair_thinking_signature, truncate_utf8, with_no_retry_header,
+    render_wire_error_response, resolve_unified_pre_commit_failure, scheduler_attempt_timings,
+    scheduler_wait_ms, selection_notes, should_repair_thinking_signature, truncate_utf8,
+    with_no_retry_header,
 };
 #[cfg(test)]
 use failure_and_retry::{
@@ -894,14 +895,12 @@ impl FailoverRunner {
                 selection_notes_json: selection_notes(&acquired, is_ephemeral_probe),
                 ..Default::default()
             };
-            let mut lease_queue_wait_ms = Some(
+            let mut lease_timings = Some(scheduler_attempt_timings(
+                acquired.explain.decide_us,
                 acquired
                     .session_gate_wait_ms
-                    .saturating_add(acquired.explain.pool_queue_wait_ms.unwrap_or_default())
-                    as i64,
-            );
-            let attempt_scheduling_ms =
-                Some((acquired.explain.decide_us.saturating_add(500) / 1000) as i64);
+                    .saturating_add(acquired.explain.pool_queue_wait_ms.unwrap_or_default()),
+            ));
             let logged_vm_id = canonical_logged_vm_id(target_channel, node.node_id.as_str());
             let logged_usage_account_id = canonical_logged_usage_account_id(
                 target_channel,
@@ -1103,9 +1102,12 @@ impl FailoverRunner {
                 slot_ctx.channel = target_channel;
                 total_hops += 1;
                 hop_in_slot += 1;
-                // Silent repairs and transport fallbacks reuse the lease. Only a
-                // logged pre-commit failure can consume its wait before the final row.
-                let attempt_queue_wait_ms = lease_queue_wait_ms;
+                // An acquire happens once per lease, not once per retry. Silent repairs and
+                // transport fallbacks reuse the lease unlogged; only a logged pre-commit
+                // failure consumes the lease's timings before the final row, after which
+                // same-lease retries record measured zero (`Some(0)`) rather than `None`.
+                let (attempt_queue_wait_ms, attempt_scheduling_ms) =
+                    lease_timings.unwrap_or((Some(0), Some(0)));
                 let hop_started_at = Instant::now();
                 let hop_started_ms = self.engine().now_ms();
                 if hop_in_slot > 1 {
@@ -1123,6 +1125,8 @@ impl FailoverRunner {
                  -> UnifiedAttemptLogCtx<'_> {
                     let engine = Arc::clone(self.engine());
                     let scope = diagnostics.cooldown_scope.clone();
+                    let (queue_wait_ms, scheduling_ms) =
+                        lease_timings.take().unwrap_or((Some(0), Some(0)));
                     UnifiedAttemptLogCtx {
                         cooldown_until: Arc::new(move || scope.as_ref()?.lookup(&engine)),
                         log_sink: self.log_sink(),
@@ -1134,8 +1138,8 @@ impl FailoverRunner {
                         diagnostics: diagnostics.clone(),
                         hop_started_ms,
                         now_ms: self.engine().now_ms(),
-                        queue_wait_ms: lease_queue_wait_ms.take(),
-                        scheduling_ms: attempt_scheduling_ms,
+                        queue_wait_ms,
+                        scheduling_ms,
                         upstream_status,
                         upstream_type,
                         error_scope,
@@ -1606,6 +1610,10 @@ impl FailoverRunner {
                                     downstream_committed: Some(0),
                                     terminal_state: Some("blocked".to_owned()),
                                     latency_ms: Some(hop_started_at.elapsed().as_millis() as i64),
+                                    wait_ms: scheduler_wait_ms(
+                                        attempt_queue_wait_ms,
+                                        attempt_scheduling_ms,
+                                    ),
                                     queue_wait_ms: attempt_queue_wait_ms,
                                     scheduling_ms: attempt_scheduling_ms,
                                     error_code: Some(code.to_string()),

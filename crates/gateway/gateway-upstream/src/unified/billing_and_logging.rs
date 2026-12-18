@@ -18,8 +18,8 @@ use super::{
     insert_gemini_429_flavour_details, is_gemini_resource_exhausted_429,
     is_session_block_refusal_message, mpsc, reasoning_effort_of_inbound,
     render_health_probe_http_response, render_health_probe_ws_frames, resolve_request_log,
-    session_id_for_log, should_force_sync_flush_for_request, summarize_schedule_error,
-    with_no_retry_header, write_error_as,
+    scheduler_wait_ms, session_id_for_log, should_force_sync_flush_for_request,
+    summarize_schedule_error, with_no_retry_header, write_error_as,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -457,6 +457,7 @@ pub(super) async fn record_usage_and_billing_impl(
             terminal_state: Some(final_state.to_owned()),
             ttft_ms: meta.first_byte_ms,
             latency_ms: Some(duration_ms),
+            wait_ms: scheduler_wait_ms(meta.queue_wait_ms, meta.scheduling_ms),
             queue_wait_ms: meta.queue_wait_ms,
             scheduling_ms: meta.scheduling_ms,
             cooldown_until: attempt_error_code.as_ref().and_then(|_| {
@@ -1634,6 +1635,7 @@ impl FailoverRunner {
                 downstream_committed: Some(0),
                 terminal_state: Some(final_state.to_owned()),
                 latency_ms: Some(log_ctx.hop_started_at.elapsed().as_millis() as i64),
+                wait_ms: scheduler_wait_ms(log_ctx.queue_wait_ms, log_ctx.scheduling_ms),
                 queue_wait_ms: log_ctx.queue_wait_ms,
                 scheduling_ms: log_ctx.scheduling_ms,
                 error_code: Some("refusal_guard".to_owned()),
