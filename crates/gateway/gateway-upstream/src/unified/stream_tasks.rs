@@ -1,0 +1,1514 @@
+//! Post-commit streaming background task runners (`run_raw_sse_stream_task` and `run_decoded_stream_task`).
+//!
+//! Extracted verbatim from `execute_unified_inner`'s two post-commit `tokio::spawn(async move { ... })`
+//! closures. Preserves exact move/Drop ordering, lease heartbeats, client-disconnect cancellation,
+//! refusal memory, continuation persistence, and usage/billing accounting.
+
+use super::{
+    AnyUpstreamDecoder, Arc, AttemptDiagnostics, AttemptIdMap, BTreeMap, BTreeSet, Bytes,
+    CancelledUsageBilling, ClientOutputLimiter, ClientStreamEncoder, CodexReceipt,
+    CommittedCancelAttempt, CompactString, CragUdsClient, DebugOutboundCapture,
+    DebugResponseCapture, ErrorClass, ExtraBillingUsage, FailureReport, FlatItem,
+    FlatResultCollector, FlatStreamEvent, FlatToolDef, FlatUsage, GeminiSessionAcp,
+    GeminiSessionPresetStore, GeminiToolContinuationEntry, GeminiToolContinuationStore,
+    GeminiTurnLogAction, GenericStreamMaskState, HeaderMap, HeartbeatRequest, Instant,
+    KeepaliveTarget, LeaseGuard, LogSink, ParsedInbound, PersonaHideConfig,
+    PersonaResponseMaskConfig, PreviousResponseStore, PriceCatalog, ProtoCacheTtl, QuotaHeaders,
+    RawAttemptTelemetry, ReleaseOutcome, ResolvedRequestLog, RiskPrincipal, SchedulerEngine,
+    SidebandObservabilitySink, SseMode, SseRedactionRestorer, SseStreamProcessor, StreamKeepalive,
+    StreamOutcome, SystemDirective, TargetChannel, ToolContinuationRecord, UnifiedInflightGuard,
+    UnifiedRawStream, UnifiedRequestContext, UnifiedUsageLogMeta, UpstreamRefusalRememberInput,
+    Utf8SseFrameDecoder, Value, VmRuntimeRecord, advisor_usage_from_iterations_json,
+    append_collected_blocks_to_items, apply_persona_hide_to_flat_usage,
+    clear_gemini_continuation_ids, collect_response_custom_call_ids,
+    collect_response_namespaced_tools, committed_stream_log_outcome, encode_stream_events,
+    enqueue_client_cancelled_usage_log, finalize_gemini_tool_continuation,
+    flatten_headers_lowercase, flush_stream_tail, is_valid_gemini_conversation_id, json, mpsc,
+    observe_stream_events_for_log, quota_reads, record_session_last_message_id,
+    record_usage_and_billing_standalone, session_id_for_log, stream_lease_heartbeat_interval,
+    target_channel_via, valid_utf8_prefix_len,
+};
+
+pub(super) struct RawSseStreamTaskArgs {
+    pub(super) stream_inflight: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    pub(super) inflight_guard: UnifiedInflightGuard,
+    pub(super) log_engine: Arc<SchedulerEngine>,
+    pub(super) log_sink: Arc<dyn LogSink>,
+    pub(super) observability: Option<Arc<dyn SidebandObservabilitySink>>,
+    pub(super) ctx_clone: UnifiedRequestContext,
+    pub(super) req_model_str: String,
+    pub(super) up_model_str: String,
+    pub(super) log_cfg: ResolvedRequestLog,
+    pub(super) started_at: Instant,
+    pub(super) raw_logged_vm_id: String,
+    pub(super) acct_id_str: String,
+    pub(super) raw_logged_usage_account_id: String,
+    pub(super) target_channel: TargetChannel,
+    pub(super) attempt_count_val: i32,
+    pub(super) attempt_no_val: i32,
+    pub(super) attempt_started_ms_val: u64,
+    pub(super) queue_wait_ms_val: Option<i64>,
+    pub(super) scheduling_ms_val: Option<i64>,
+    pub(super) raw_first_byte_ms: i64,
+    pub(super) client_session_clone: Option<String>,
+    pub(super) scheduler_session_clone: Option<String>,
+    pub(super) outbound_session_clone: Option<String>,
+    pub(super) reasoning_effort_clone: Option<String>,
+    pub(super) device_id_clone: Option<String>,
+    pub(super) attempt_has_tools: bool,
+    pub(super) pre_commit_verified_outcome: Option<StreamOutcome>,
+    pub(super) processor_opt: Option<SseStreamProcessor>,
+    pub(super) pre_commit_remainder: Option<Bytes>,
+    pub(super) committed_first_byte: bool,
+    pub(super) raw_keepalive_interval_ms: u64,
+    pub(super) hb_engine: Arc<SchedulerEngine>,
+    pub(super) up_stream: UnifiedRawStream,
+    pub(super) tx_watch: mpsc::Sender<Bytes>,
+    pub(super) lease_guard: LeaseGuard,
+    pub(super) keepalive_protocol: &'static str,
+    pub(super) keepalive_ua: String,
+    pub(super) telemetry: RawAttemptTelemetry,
+    pub(super) stream_diagnostics: AttemptDiagnostics,
+    pub(super) delivery_mode: SseMode,
+    pub(super) quota_hdrs: Option<QuotaHeaders>,
+    pub(super) pending_read: Option<quota_reads::PendingRead>,
+    pub(super) raw_persona_hide: Option<PersonaHideConfig>,
+    pub(super) is_auto_mode_classifier: bool,
+    pub(super) pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate>,
+    pub(super) risk_principal: RiskPrincipal,
+    pub(super) inbound_clone: Arc<ParsedInbound>,
+    pub(super) resume_session_key_clone: Option<String>,
+    pub(super) slot_id_str: String,
+    pub(super) outbound_epoch_str: String,
+    pub(super) req_service_tier_clone: Option<String>,
+    pub(super) raw_outbound_capture: Option<DebugOutboundCapture>,
+    pub(super) resp_headers_for_debug: HeaderMap,
+    pub(super) auth_store: Arc<dyn gateway_store::AuthStore>,
+    pub(super) price_catalog: Arc<PriceCatalog>,
+    pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
+    pub(super) effective_fast_mode: bool,
+    pub(super) jev_state_clone: Option<String>,
+}
+
+pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
+    let RawSseStreamTaskArgs {
+        stream_inflight,
+        inflight_guard,
+        log_engine,
+        log_sink,
+        observability,
+        ctx_clone,
+        req_model_str,
+        up_model_str,
+        log_cfg,
+        started_at,
+        raw_logged_vm_id,
+        acct_id_str,
+        raw_logged_usage_account_id,
+        target_channel,
+        attempt_count_val,
+        attempt_no_val,
+        attempt_started_ms_val,
+        queue_wait_ms_val,
+        scheduling_ms_val,
+        raw_first_byte_ms,
+        client_session_clone,
+        scheduler_session_clone,
+        outbound_session_clone,
+        reasoning_effort_clone,
+        device_id_clone,
+        attempt_has_tools,
+        pre_commit_verified_outcome,
+        mut processor_opt,
+        pre_commit_remainder,
+        committed_first_byte,
+        raw_keepalive_interval_ms,
+        hb_engine,
+        mut up_stream,
+        tx_watch,
+        lease_guard,
+        keepalive_protocol,
+        keepalive_ua,
+        mut telemetry,
+        mut stream_diagnostics,
+        delivery_mode,
+        quota_hdrs,
+        pending_read,
+        raw_persona_hide,
+        is_auto_mode_classifier,
+        pre_dispatch,
+        risk_principal,
+        inbound_clone,
+        resume_session_key_clone,
+        slot_id_str,
+        outbound_epoch_str,
+        req_service_tier_clone,
+        mut raw_outbound_capture,
+        resp_headers_for_debug,
+        auth_store,
+        price_catalog,
+        effective_cache_ttl,
+        effective_fast_mode,
+        jev_state_clone,
+    } = args;
+    let _stream_inflight = stream_inflight;
+    let mut inflight_guard = inflight_guard;
+    let emit_raw_cancelled =
+        |stream_diagnostics: &AttemptDiagnostics, billing: Option<CancelledUsageBilling<'_>>| {
+            enqueue_client_cancelled_usage_log(
+                Some(log_engine.as_ref()),
+                &log_sink,
+                observability.as_ref(),
+                &ctx_clone,
+                &req_model_str,
+                Some(up_model_str.as_str()),
+                true,
+                log_cfg,
+                started_at,
+                Some(raw_logged_vm_id.as_str()),
+                Some(acct_id_str.as_str()),
+                Some(raw_logged_usage_account_id.as_str()),
+                Some(target_channel_via(target_channel)),
+                attempt_count_val,
+                Some(CommittedCancelAttempt {
+                    attempt_no: attempt_no_val,
+                    started_ms: attempt_started_ms_val,
+                    diagnostics: stream_diagnostics,
+                    queue_wait_ms: queue_wait_ms_val,
+                    scheduling_ms: scheduling_ms_val,
+                }),
+                Some(raw_first_byte_ms),
+                None,
+                session_id_for_log(client_session_clone.as_deref()),
+                session_id_for_log(scheduler_session_clone.as_deref()),
+                session_id_for_log(outbound_session_clone.as_deref()),
+                reasoning_effort_clone.clone(),
+                session_id_for_log(device_id_clone.as_deref()),
+                attempt_has_tools,
+                billing,
+            )
+        };
+    let mut raw_finish_error_message: Option<String> = None;
+    let (outcome, truncated_resp_cap) = if let Some(done_outcome) = pre_commit_verified_outcome {
+        (Some(done_outcome), None)
+    } else {
+        let mut processor = processor_opt
+            .take()
+            .expect("processor active for post_commit pump");
+        let mut truncated = false;
+        let mut protocol_error = match pre_commit_remainder {
+            Some(chunk) => processor.push_chunk(&chunk).await.err(),
+            None => None,
+        };
+        if committed_first_byte && protocol_error.is_none() {
+            let mut keepalive = StreamKeepalive::new(raw_keepalive_interval_ms);
+            let mut lease_heartbeat =
+                tokio::time::interval(stream_lease_heartbeat_interval(hb_engine.lease_ttl_ms()));
+            lease_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let _ = lease_heartbeat.tick().await;
+
+            loop {
+                let chunk = keepalive
+                    .wait_for_chunk(
+                        up_stream.next_chunk(),
+                        &tx_watch,
+                        &mut lease_heartbeat,
+                        || {
+                            let _ = hb_engine.heartbeat(HeartbeatRequest {
+                                controller_epoch: CompactString::default(),
+                                lease_ids: vec![lease_guard.lease_id().clone()],
+                            });
+                        },
+                        KeepaliveTarget::Raw(&mut processor, keepalive_protocol, &keepalive_ua),
+                    )
+                    .await;
+                match chunk {
+                    Err(()) => {
+                        drop(up_stream);
+                        telemetry.finish(&mut stream_diagnostics);
+                        let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                        let cancel_eff_tier = telemetry
+                            .observed_service_tier
+                            .as_deref()
+                            .or(req_service_tier_clone.as_deref());
+                        if let Some((delta, staged)) = emit_raw_cancelled(
+                            &stream_diagnostics,
+                            Some(CancelledUsageBilling {
+                                auth_store: &auth_store,
+                                price_catalog: &price_catalog,
+                                inbound_json: inbound_clone.raw_json(),
+                                target_channel,
+                                observed_usage: Some(&telemetry.observed_usage),
+                                extra_billing: Some(&telemetry.observed_extra_billing),
+                                persona_hide: raw_persona_hide.as_ref(),
+                                cache_ttl: effective_cache_ttl,
+                                fast_mode: effective_fast_mode,
+                                service_tier: cancel_eff_tier,
+                                upstream_service_tier: telemetry.observed_service_tier.as_deref(),
+                            }),
+                        ) {
+                            let _ = auth_store
+                                .record_billing_delta_with_stage(delta, staged)
+                                .await;
+                        }
+                        return;
+                    }
+                    Ok(Some(Ok(chunk))) => {
+                        telemetry.observe(&chunk, &mut stream_diagnostics);
+                        if let Err(error) = keepalive.push_raw(&mut processor, &chunk).await {
+                            protocol_error = Some(error);
+                            break;
+                        }
+                    }
+                    Ok(Some(Err(_))) => {
+                        truncated = true;
+                        break;
+                    }
+                    Ok(None) => break,
+                }
+            }
+        }
+
+        if truncated {
+            telemetry.finish(&mut stream_diagnostics);
+            (None, processor.take_captured_response())
+        } else if let Some(error) = protocol_error {
+            telemetry.finish(&mut stream_diagnostics);
+            if matches!(error, gateway_proto::ProtoError::DownstreamClosed) {
+                let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                let cancel_eff_tier = telemetry
+                    .observed_service_tier
+                    .as_deref()
+                    .or(req_service_tier_clone.as_deref());
+                if let Some((delta, staged)) = emit_raw_cancelled(
+                    &stream_diagnostics,
+                    Some(CancelledUsageBilling {
+                        auth_store: &auth_store,
+                        price_catalog: &price_catalog,
+                        inbound_json: inbound_clone.raw_json(),
+                        target_channel,
+                        observed_usage: Some(&telemetry.observed_usage),
+                        extra_billing: Some(&telemetry.observed_extra_billing),
+                        persona_hide: raw_persona_hide.as_ref(),
+                        cache_ttl: effective_cache_ttl,
+                        fast_mode: effective_fast_mode,
+                        service_tier: cancel_eff_tier,
+                        upstream_service_tier: telemetry.observed_service_tier.as_deref(),
+                    }),
+                ) {
+                    let _ = auth_store
+                        .record_billing_delta_with_stage(delta, staged)
+                        .await;
+                }
+                return;
+            }
+            raw_finish_error_message = Some(error.to_string());
+            (None, processor.take_captured_response())
+        } else {
+            match processor.finish().await {
+                Ok(outcome)
+                    if delivery_mode == SseMode::Verified
+                        && (!outcome.terminal_verified || outcome.error_class.is_some()) =>
+                {
+                    // Verified mode discarded its buffered frames. The
+                    // HTTP response is already committed, so surface the
+                    // failed verification as SSE and never bill that buffer.
+                    if tx_watch.send(Bytes::from_static(
+                        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Upstream stream ended without verified completion\"}}\n\n",
+                    )).await.is_err() {
+                        let _ = lease_guard.release_aborted(Some(
+                            "client_disconnected".into(),
+                        ));
+                        let _ = emit_raw_cancelled(&stream_diagnostics, None);
+                        return;
+                    }
+                    let exit_id = lease_guard.exit_id().map(str::to_owned);
+                    let _ = lease_guard.release_failure(
+                        ReleaseOutcome::Error,
+                        FailureReport {
+                            http_status: 502,
+                            error_class: outcome.error_class.unwrap_or(ErrorClass::Server5xx),
+                            error_message: Some(
+                                "Upstream stream ended without verified completion".to_owned(),
+                            ),
+                            quota_headers: quota_hdrs,
+                            exit_id,
+                            ..FailureReport::default()
+                        },
+                        None,
+                    );
+                    return;
+                }
+                Ok(outcome) => (Some(outcome), None),
+                Err(gateway_proto::ProtoError::DownstreamClosed) => {
+                    telemetry.finish(&mut stream_diagnostics);
+                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                    let cancel_eff_tier = telemetry
+                        .observed_service_tier
+                        .as_deref()
+                        .or(req_service_tier_clone.as_deref());
+                    if let Some((delta, staged)) = emit_raw_cancelled(
+                        &stream_diagnostics,
+                        Some(CancelledUsageBilling {
+                            auth_store: &auth_store,
+                            price_catalog: &price_catalog,
+                            inbound_json: inbound_clone.raw_json(),
+                            target_channel,
+                            observed_usage: Some(&telemetry.observed_usage),
+                            extra_billing: Some(&telemetry.observed_extra_billing),
+                            persona_hide: raw_persona_hide.as_ref(),
+                            cache_ttl: effective_cache_ttl,
+                            fast_mode: effective_fast_mode,
+                            service_tier: cancel_eff_tier,
+                            upstream_service_tier: telemetry.observed_service_tier.as_deref(),
+                        }),
+                    ) {
+                        let _ = auth_store
+                            .record_billing_delta_with_stage(delta, staged)
+                            .await;
+                    }
+                    return;
+                }
+                Err(error) => {
+                    telemetry.finish(&mut stream_diagnostics);
+                    raw_finish_error_message = Some(error.to_string());
+                    (None, None)
+                }
+            }
+        }
+    };
+    let truncated = outcome.is_none();
+
+    let (
+        mut usage,
+        saw_refusal,
+        raw_stop_details_category,
+        stream_err_class,
+        observed_service_tier,
+    ) = if let Some(ref out) = outcome {
+        (
+            FlatUsage {
+                input_tokens: Some(out.usage.input_tokens),
+                output_tokens: Some(out.usage.output_tokens),
+                cache_read_input_tokens: Some(out.usage.cache_read_input_tokens),
+                cache_creation_input_tokens: Some(out.usage.cache_creation_input_tokens),
+                cache_creation_5m_tokens: out.cache_creation_5m_tokens,
+                cache_creation_1h_tokens: out.cache_creation_1h_tokens,
+                ..FlatUsage::default()
+            },
+            out.stop_reason
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("refusal")),
+            out.stop_details_category.clone(),
+            out.error_class,
+            out.service_tier.as_deref().map(str::to_owned),
+        )
+    } else {
+        (
+            telemetry.observed_usage,
+            telemetry
+                .observed_stop_reason
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("refusal")),
+            telemetry
+                .observed_extra_billing
+                .stop_details_category
+                .as_deref()
+                .map(CompactString::from),
+            None,
+            telemetry.observed_service_tier.clone(),
+        )
+    };
+    if !truncated
+        && stream_err_class.is_none()
+        && let Some(read) = pending_read
+    {
+        read.finish(usage);
+    }
+    if let Some(ref hide_cfg) = raw_persona_hide {
+        apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
+    }
+
+    if saw_refusal && !is_auto_mode_classifier {
+        let refusal_marker = if raw_stop_details_category
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
+        {
+            "refusal:reasoning_extraction"
+        } else {
+            "refusal"
+        };
+        let recorded_ban = pre_dispatch
+            .record_upstream_400_refusal_or_session_ban(
+                &risk_principal,
+                ctx_clone.request_id.as_str(),
+                200,
+                None,
+                "",
+                Some(refusal_marker),
+            )
+            .await
+            .ok()
+            .flatten();
+        if pre_dispatch.has_vm2_engine() {
+            let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
+                || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+            let refusal_body = inbound_clone.raw_json().unwrap_or(&Value::Null);
+            let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
+            let _ = pre_dispatch
+                .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
+                    inbound_json: refusal_body,
+                    headers: &refusal_hdrs,
+                    request_id: ctx_clone.request_id.as_str(),
+                    http_status: 200,
+                    error_code: None,
+                    error_message: "",
+                    stop_reason: Some(refusal_marker),
+                    device_trusted: ctx_clone.api_key.trusts_inbound_device_id()
+                        && allow_device_ban,
+                    is_auto_mode_classifier,
+                })
+                .await;
+        }
+    }
+
+    if truncated || stream_err_class.is_some() {
+        let exit_id = lease_guard.exit_id().map(str::to_owned);
+        let _ = lease_guard.release_failure(
+            ReleaseOutcome::Error,
+            FailureReport {
+                http_status: 502,
+                error_class: stream_err_class.unwrap_or(ErrorClass::Server5xx),
+                error_message: raw_finish_error_message,
+                quota_headers: quota_hdrs,
+                exit_id,
+                ..FailureReport::default()
+            },
+            None,
+        );
+    } else {
+        if let (Some(sk), Some(mid)) = (
+            resume_session_key_clone.as_deref(),
+            outcome.as_ref().and_then(|o| o.message_id.as_deref()),
+        ) {
+            record_session_last_message_id(
+                sk,
+                &acct_id_str,
+                &slot_id_str,
+                &outbound_epoch_str,
+                mid,
+            );
+        }
+        // 12-17 A2：成功流把原生泵实测首字节（非流式=整段时长）交给质量档
+        let _ = lease_guard.release_ok(Some(raw_first_byte_ms.max(0) as u64), None, quota_hdrs);
+    }
+
+    let extra_billing = if let Some(ref out) = outcome {
+        let mut eb = ExtraBillingUsage {
+            image: telemetry.observed_extra_billing.image.clone(),
+            image_usage_json: telemetry.observed_extra_billing.image_usage_json.clone(),
+            stop_details_category: telemetry
+                .observed_extra_billing
+                .stop_details_category
+                .clone(),
+            ..ExtraBillingUsage::default()
+        };
+        if out.web_search_requests > 0 {
+            eb.web_search_requests = out.web_search_requests;
+        }
+        if let Some(ref iters) = out.usage_iterations {
+            let synth_usage = json!({ "iterations": iters });
+            let adv = advisor_usage_from_iterations_json(&synth_usage);
+            if !adv.is_empty() {
+                eb.advisor_usage_json = serde_json::to_string(&adv).ok();
+                eb.advisor_usage = adv;
+            }
+        }
+        eb
+    } else {
+        telemetry.observed_extra_billing.clone()
+    };
+    let raw_upstream_service_tier = observed_service_tier.clone();
+    let eff_service_tier = observed_service_tier.or(req_service_tier_clone);
+    let total_ms = started_at.elapsed().as_millis() as i64;
+    let stop_reason = outcome
+        .as_ref()
+        .and_then(|o| o.stop_reason.as_deref())
+        .map(str::to_owned)
+        .or(telemetry.observed_stop_reason);
+    let final_state = if truncated || stream_err_class.is_some() {
+        "incomplete"
+    } else {
+        "verified"
+    };
+    let error_code = if truncated || stream_err_class.is_some() {
+        Some("upstream_stream_error".to_owned())
+    } else {
+        None
+    };
+    let (cli_final_hdrs, sse_resp_cap) = match outcome {
+        Some(out) => (out.outbound_headers, out.captured_response),
+        None => (None, truncated_resp_cap),
+    };
+    if log_cfg.capture_outbound {
+        if let Some(cli_hdrs) = cli_final_hdrs {
+            raw_outbound_capture
+                .get_or_insert_with(DebugOutboundCapture::default)
+                .cli_final_headers = Some(cli_hdrs);
+        }
+    }
+    let response_capture = sse_resp_cap
+        .map(|cap| DebugResponseCapture::from_captured_sse(200, &resp_headers_for_debug, cap));
+    record_usage_and_billing_standalone(
+        Some(log_engine.as_ref()),
+        &auth_store,
+        &log_sink,
+        &price_catalog,
+        observability.as_ref(),
+        &ctx_clone,
+        inbound_clone.raw_json(),
+        &req_model_str,
+        &up_model_str,
+        &slot_id_str,
+        &acct_id_str,
+        target_channel,
+        &usage,
+        &extra_billing,
+        true,
+        effective_cache_ttl,
+        effective_fast_mode,
+        eff_service_tier.as_deref(),
+        total_ms,
+        jev_state_clone.as_deref(),
+        UnifiedUsageLogMeta {
+            overload: None,
+            client_session_id: client_session_clone,
+            scheduler_session_id: scheduler_session_clone,
+            outbound_session_id: outbound_session_clone,
+            inbound_device_id: device_id_clone,
+            actual_reasoning_effort: reasoning_effort_clone,
+            has_tools: attempt_has_tools,
+            attempt_count: attempt_count_val,
+            attempt_no: attempt_no_val,
+            diagnostics: stream_diagnostics,
+            attempt_started_ms: Some(attempt_started_ms_val),
+            queue_wait_ms: queue_wait_ms_val,
+            scheduling_ms: scheduling_ms_val,
+            stop_reason,
+            first_byte_ms: Some(raw_first_byte_ms),
+            first_token_ms: Some(raw_first_byte_ms),
+            generation_ms: Some(total_ms.saturating_sub(raw_first_byte_ms)),
+            final_state,
+            error_code,
+            upstream_service_tier: raw_upstream_service_tier,
+            log_cfg,
+            outbound_capture: raw_outbound_capture,
+            response_capture,
+        },
+    )
+    .await;
+    inflight_guard.clear_now();
+}
+
+pub(super) struct DecodedStreamTaskArgs {
+    pub(super) stream_inflight: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    pub(super) up_stream: UnifiedRawStream,
+    pub(super) inflight_guard: UnifiedInflightGuard,
+    pub(super) log_engine: Arc<SchedulerEngine>,
+    pub(super) log_sink: Arc<dyn LogSink>,
+    pub(super) observability: Option<Arc<dyn SidebandObservabilitySink>>,
+    pub(super) ctx_clone: UnifiedRequestContext,
+    pub(super) req_model_str: String,
+    pub(super) up_model_str: String,
+    pub(super) log_cfg: ResolvedRequestLog,
+    pub(super) started_at: Instant,
+    pub(super) conv_logged_vm_id: String,
+    pub(super) acct_id_str: String,
+    pub(super) conv_logged_usage_account_id: String,
+    pub(super) target_channel: TargetChannel,
+    pub(super) attempt_count_val: i32,
+    pub(super) attempt_no_val: i32,
+    pub(super) attempt_started_ms_val: u64,
+    pub(super) queue_wait_ms_val: Option<i64>,
+    pub(super) scheduling_ms_val: Option<i64>,
+    pub(super) generic_first_byte_ms: i64,
+    pub(super) client_session_clone: Option<String>,
+    pub(super) scheduler_session_clone: Option<String>,
+    pub(super) outbound_session_clone: Option<String>,
+    pub(super) reasoning_effort_clone: Option<String>,
+    pub(super) device_id_clone: Option<String>,
+    pub(super) attempt_has_tools: bool,
+    pub(super) resp_headers_for_debug: HeaderMap,
+    pub(super) generic_persona_mask: Option<PersonaResponseMaskConfig>,
+    pub(super) generic_persona_hide: Option<PersonaHideConfig>,
+    pub(super) record_prev: bool,
+    pub(super) initial_events: Vec<FlatStreamEvent>,
+    pub(super) decoder: AnyUpstreamDecoder,
+    pub(super) encoder: Box<dyn ClientStreamEncoder>,
+    pub(super) client_output_limiter: Option<ClientOutputLimiter>,
+    pub(super) id_map: AttemptIdMap,
+    pub(super) crag_output_limit_cancel: Option<(Arc<CragUdsClient>, Arc<VmRuntimeRecord>)>,
+    pub(super) tx: mpsc::Sender<Bytes>,
+    pub(super) is_gemini_compact: bool,
+    pub(super) gemini_cont_store: Arc<GeminiToolContinuationStore>,
+    pub(super) stream_continuation_call_ids: Vec<String>,
+    pub(super) lease_guard: LeaseGuard,
+    pub(super) stream_diagnostics: AttemptDiagnostics,
+    pub(super) stream_already_eof: bool,
+    pub(super) conv_keepalive_interval_ms: u64,
+    pub(super) hb_engine: Arc<SchedulerEngine>,
+    pub(super) upstream_is_sse: bool,
+    pub(super) framer: Utf8SseFrameDecoder,
+    pub(super) utf8_rem: Vec<u8>,
+    pub(super) pending_read: Option<quota_reads::PendingRead>,
+    pub(super) base_items: Vec<FlatItem>,
+    pub(super) base_custom_call_ids: BTreeSet<String>,
+    pub(super) stream_custom_tool_names: BTreeSet<String>,
+    pub(super) stream_namespaced_tools: BTreeMap<String, (CompactString, String)>,
+    pub(super) prev_store: Arc<PreviousResponseStore>,
+    pub(super) base_dirs: Vec<SystemDirective>,
+    pub(super) base_tools: Vec<FlatToolDef>,
+    pub(super) is_auto_mode_classifier: bool,
+    pub(super) pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate>,
+    pub(super) risk_principal: RiskPrincipal,
+    pub(super) inbound_clone: Arc<ParsedInbound>,
+    pub(super) quota_hdrs: Option<QuotaHeaders>,
+    pub(super) resume_session_key_clone: Option<String>,
+    pub(super) slot_id_str: String,
+    pub(super) outbound_epoch_str: String,
+    pub(super) initial_upstream_service_tier: Option<String>,
+    pub(super) req_service_tier_conv: Option<String>,
+    pub(super) stream_session_id_for_cont: String,
+    pub(super) stream_continuation_binding: Option<GeminiToolContinuationEntry>,
+    pub(super) stream_has_trailing_tool_results: bool,
+    pub(super) stream_is_ephemeral_probe: bool,
+    pub(super) gemini_preset_store: Arc<GeminiSessionPresetStore>,
+    pub(super) stream_frozen_preset: Option<CompactString>,
+    pub(super) stream_session_acp: Option<GeminiSessionAcp>,
+    pub(super) auth_store: Arc<dyn gateway_store::AuthStore>,
+    pub(super) price_catalog: Arc<PriceCatalog>,
+    pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
+    pub(super) effective_fast_mode: bool,
+    pub(super) jev_state_clone: Option<String>,
+    pub(super) codex_receipt: Option<CodexReceipt>,
+    pub(super) stream_outbound_capture: Option<DebugOutboundCapture>,
+}
+
+pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
+    let DecodedStreamTaskArgs {
+        stream_inflight,
+        up_stream,
+        inflight_guard,
+        log_engine,
+        log_sink,
+        observability,
+        ctx_clone,
+        req_model_str,
+        up_model_str,
+        log_cfg,
+        started_at,
+        conv_logged_vm_id,
+        acct_id_str,
+        conv_logged_usage_account_id,
+        target_channel,
+        attempt_count_val,
+        attempt_no_val,
+        attempt_started_ms_val,
+        queue_wait_ms_val,
+        scheduling_ms_val,
+        generic_first_byte_ms,
+        client_session_clone,
+        scheduler_session_clone,
+        outbound_session_clone,
+        reasoning_effort_clone,
+        device_id_clone,
+        attempt_has_tools,
+        resp_headers_for_debug,
+        generic_persona_mask,
+        generic_persona_hide,
+        record_prev,
+        initial_events,
+        mut decoder,
+        mut encoder,
+        mut client_output_limiter,
+        id_map,
+        crag_output_limit_cancel,
+        tx,
+        is_gemini_compact,
+        gemini_cont_store,
+        stream_continuation_call_ids,
+        lease_guard,
+        mut stream_diagnostics,
+        stream_already_eof,
+        conv_keepalive_interval_ms,
+        hb_engine,
+        upstream_is_sse,
+        mut framer,
+        mut utf8_rem,
+        pending_read,
+        base_items,
+        base_custom_call_ids,
+        stream_custom_tool_names,
+        stream_namespaced_tools,
+        prev_store,
+        base_dirs,
+        base_tools,
+        is_auto_mode_classifier,
+        pre_dispatch,
+        risk_principal,
+        inbound_clone,
+        quota_hdrs,
+        resume_session_key_clone,
+        slot_id_str,
+        outbound_epoch_str,
+        initial_upstream_service_tier,
+        req_service_tier_conv,
+        stream_session_id_for_cont,
+        stream_continuation_binding,
+        stream_has_trailing_tool_results,
+        stream_is_ephemeral_probe,
+        gemini_preset_store,
+        stream_frozen_preset,
+        stream_session_acp,
+        auth_store,
+        price_catalog,
+        effective_cache_ttl,
+        effective_fast_mode,
+        jev_state_clone,
+        codex_receipt,
+        stream_outbound_capture,
+    } = args;
+    let _stream_inflight = stream_inflight;
+    let mut up_stream = Some(up_stream);
+    let mut inflight_guard = inflight_guard;
+    let emit_conv_cancelled = |stream_diagnostics: &AttemptDiagnostics,
+                               ft_ms: Option<i64>,
+                               observed_usage: &FlatUsage,
+                               observed_extra: &ExtraBillingUsage,
+                               persona_hide: Option<&PersonaHideConfig>,
+                               eff_tier: Option<&str>,
+                               up_tier: Option<&str>| {
+        enqueue_client_cancelled_usage_log(
+            Some(log_engine.as_ref()),
+            &log_sink,
+            observability.as_ref(),
+            &ctx_clone,
+            &req_model_str,
+            Some(up_model_str.as_str()),
+            true,
+            log_cfg,
+            started_at,
+            Some(conv_logged_vm_id.as_str()),
+            Some(acct_id_str.as_str()),
+            Some(conv_logged_usage_account_id.as_str()),
+            Some(target_channel_via(target_channel)),
+            attempt_count_val,
+            Some(CommittedCancelAttempt {
+                attempt_no: attempt_no_val,
+                started_ms: attempt_started_ms_val,
+                diagnostics: stream_diagnostics,
+                queue_wait_ms: queue_wait_ms_val,
+                scheduling_ms: scheduling_ms_val,
+            }),
+            Some(generic_first_byte_ms),
+            ft_ms,
+            session_id_for_log(client_session_clone.as_deref()),
+            session_id_for_log(scheduler_session_clone.as_deref()),
+            session_id_for_log(outbound_session_clone.as_deref()),
+            reasoning_effort_clone.clone(),
+            session_id_for_log(device_id_clone.as_deref()),
+            attempt_has_tools,
+            Some(CancelledUsageBilling {
+                auth_store: &auth_store,
+                price_catalog: &price_catalog,
+                inbound_json: inbound_clone.raw_json(),
+                target_channel,
+                observed_usage: Some(observed_usage),
+                extra_billing: Some(observed_extra),
+                persona_hide,
+                cache_ttl: effective_cache_ttl,
+                fast_mode: effective_fast_mode,
+                service_tier: eff_tier,
+                upstream_service_tier: up_tier,
+            }),
+        )
+    };
+    let mut debug_resp_tap = log_cfg.is_debug().then(|| {
+        DebugResponseCapture::new(200, &resp_headers_for_debug, log_cfg.max_debug_body_chars)
+    });
+    let mut restorer = SseRedactionRestorer::new();
+    let mut mask_state = GenericStreamMaskState::new(generic_persona_mask, generic_persona_hide);
+    let mut usage = FlatUsage::default();
+    let mut extra_billing = ExtraBillingUsage::default();
+    let mut collector = record_prev.then(FlatResultCollector::new);
+    let mut truncated = false;
+    let mut saw_error_event = false;
+    let mut stream_error_code = None;
+    let mut transport_error = None;
+    let mut saw_refusal = false;
+    let mut first_token_ms: Option<i64> = None;
+    let mut observed_stop_reason: Option<String> = None;
+
+    observe_stream_events_for_log(
+        &initial_events,
+        started_at,
+        &mut first_token_ms,
+        &mut observed_stop_reason,
+        &mut stream_error_code,
+    );
+    // Quality stats need the TTFT of *successful* streams (12-17 A2). The
+    // node's release is consumed further down, so capture first-byte here;
+    // `first_token_ms` stays None for error/truncated streams -> fall back to
+    // the end-of-stream elapsed time so the sample is never silently dropped.
+    let first_byte_ms_early = first_token_ms.map(|ms| ms.max(0) as u64);
+    let release_ttft_ms = || first_byte_ms_early.or(Some(started_at.elapsed().as_millis() as u64));
+
+    if let Some(iters) = decoder.usage_iterations() {
+        let owned = iters.to_vec();
+        encoder.set_usage_iterations(Some(owned.clone()));
+        if let Some(col) = collector.as_mut() {
+            col.set_usage_iterations(Some(owned));
+        }
+    }
+    let first_bytes = encode_stream_events(
+        initial_events,
+        &mut restorer,
+        &mut client_output_limiter,
+        encoder.as_mut(),
+        &mut usage,
+        &mut collector,
+        &mut saw_error_event,
+        &mut saw_refusal,
+        &mut observed_stop_reason,
+        &id_map,
+        &mut mask_state,
+    );
+    let mut limiter_triggered = client_output_limiter
+        .as_ref()
+        .is_some_and(ClientOutputLimiter::is_triggered);
+    if limiter_triggered {
+        if let Some((ref crag_client, ref vm_rec)) = crag_output_limit_cancel {
+            let _ = crag_client
+                .cancel_request_with_reason(
+                    vm_rec,
+                    ctx_clone.request_id.as_str(),
+                    None,
+                    Some("output_limit"),
+                )
+                .await;
+        }
+        up_stream.take();
+    }
+    if !first_bytes.is_empty() {
+        let frozen = first_bytes.freeze();
+        if let Some(tap) = debug_resp_tap.as_mut() {
+            tap.push_bytes(&frozen);
+        }
+        if tx.send(frozen).await.is_err() {
+            if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                clear_gemini_continuation_ids(
+                    &gemini_cont_store,
+                    decoder
+                        .gemini_provider_result_meta()
+                        .and_then(|m| m.conversation_id.as_deref()),
+                    outbound_session_clone.as_deref(),
+                    &stream_continuation_call_ids,
+                );
+            }
+            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+            let cancel_up_tier = decoder
+                .upstream_service_tier()
+                .map(|s| s.to_string())
+                .or_else(|| initial_upstream_service_tier.clone());
+            let cancel_eff_tier = cancel_up_tier
+                .as_deref()
+                .or(req_service_tier_conv.as_deref());
+            if let Some((delta, staged)) = emit_conv_cancelled(
+                &stream_diagnostics,
+                first_token_ms,
+                &mask_state.raw_usage,
+                &extra_billing,
+                mask_state.hide_cfg.as_ref(),
+                cancel_eff_tier,
+                cancel_up_tier.as_deref(),
+            ) {
+                let _ = auth_store
+                    .record_billing_delta_with_stage(delta, staged)
+                    .await;
+            }
+            return;
+        }
+    }
+
+    if !stream_already_eof && !limiter_triggered {
+        let mut keepalive = StreamKeepalive::new(conv_keepalive_interval_ms);
+        let mut lease_heartbeat =
+            tokio::time::interval(stream_lease_heartbeat_interval(hb_engine.lease_ttl_ms()));
+        lease_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let _ = lease_heartbeat.tick().await;
+
+        loop {
+            let chunk = keepalive
+                .wait_for_chunk(
+                    async {
+                        match up_stream.as_mut() {
+                            Some(s) => s.next_chunk().await,
+                            None => None,
+                        }
+                    },
+                    &tx,
+                    &mut lease_heartbeat,
+                    || {
+                        let _ = hb_engine.heartbeat(HeartbeatRequest {
+                            controller_epoch: CompactString::default(),
+                            lease_ids: vec![lease_guard.lease_id().clone()],
+                        });
+                    },
+                    KeepaliveTarget::Converted(encoder.as_mut(), debug_resp_tap.as_mut()),
+                )
+                .await;
+            let Ok(chunk_opt) = chunk else {
+                up_stream.take();
+                if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                    clear_gemini_continuation_ids(
+                        &gemini_cont_store,
+                        decoder
+                            .gemini_provider_result_meta()
+                            .and_then(|m| m.conversation_id.as_deref()),
+                        outbound_session_clone.as_deref(),
+                        &stream_continuation_call_ids,
+                    );
+                }
+                let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                let cancel_up_tier = decoder
+                    .upstream_service_tier()
+                    .map(|s| s.to_string())
+                    .or_else(|| initial_upstream_service_tier.clone());
+                let cancel_eff_tier = cancel_up_tier
+                    .as_deref()
+                    .or(req_service_tier_conv.as_deref());
+                if let Some((delta, staged)) = emit_conv_cancelled(
+                    &stream_diagnostics,
+                    first_token_ms,
+                    &mask_state.raw_usage,
+                    &extra_billing,
+                    mask_state.hide_cfg.as_ref(),
+                    cancel_eff_tier,
+                    cancel_up_tier.as_deref(),
+                ) {
+                    let _ = auth_store
+                        .record_billing_delta_with_stage(delta, staged)
+                        .await;
+                }
+                return;
+            };
+            match chunk_opt {
+                Some(Ok(chunk)) => {
+                    let mut raw_evs = Vec::new();
+                    if upstream_is_sse {
+                        let batch = framer.push_events(&chunk).unwrap_or_else(|_| {
+                            truncated = true;
+                            Vec::new()
+                        });
+                        for (ev_name, data) in batch {
+                            stream_diagnostics.observe_frame(ev_name.as_deref(), &data);
+                            extra_billing.maybe_merge_raw_str(&data);
+                            if decoder
+                                .decode_chunk(ev_name.as_deref(), &data, &mut raw_evs)
+                                .is_err()
+                            {
+                                truncated = true;
+                                break;
+                            }
+                        }
+                    } else if decoder.is_gemini() {
+                        utf8_rem.extend_from_slice(&chunk);
+                        let valid_len = valid_utf8_prefix_len(&utf8_rem);
+                        if valid_len > 0 {
+                            let s = std::str::from_utf8(&utf8_rem[..valid_len])
+                                .unwrap()
+                                .to_owned();
+                            utf8_rem.drain(..valid_len);
+                            if decoder.decode_chunk(None, &s, &mut raw_evs).is_err() {
+                                truncated = true;
+                            }
+                        }
+                    }
+                    if let Some(st) = decoder.upstream_service_tier() {
+                        encoder.set_service_tier(Some(st));
+                    }
+                    if let Some(iters) = decoder.usage_iterations() {
+                        let owned = iters.to_vec();
+                        encoder.set_usage_iterations(Some(owned.clone()));
+                        if let Some(col) = collector.as_mut() {
+                            col.set_usage_iterations(Some(owned));
+                        }
+                    }
+                    observe_stream_events_for_log(
+                        &raw_evs,
+                        started_at,
+                        &mut first_token_ms,
+                        &mut observed_stop_reason,
+                        &mut stream_error_code,
+                    );
+                    let out_bytes = encode_stream_events(
+                        raw_evs,
+                        &mut restorer,
+                        &mut client_output_limiter,
+                        encoder.as_mut(),
+                        &mut usage,
+                        &mut collector,
+                        &mut saw_error_event,
+                        &mut saw_refusal,
+                        &mut observed_stop_reason,
+                        &id_map,
+                        &mut mask_state,
+                    );
+                    limiter_triggered = client_output_limiter
+                        .as_ref()
+                        .is_some_and(ClientOutputLimiter::is_triggered);
+                    if limiter_triggered {
+                        if let Some((ref crag_client, ref vm_rec)) = crag_output_limit_cancel {
+                            let _ = crag_client
+                                .cancel_request_with_reason(
+                                    vm_rec,
+                                    ctx_clone.request_id.as_str(),
+                                    None,
+                                    Some("output_limit"),
+                                )
+                                .await;
+                        }
+                        up_stream.take();
+                    }
+                    if !out_bytes.is_empty() {
+                        let frozen = out_bytes.freeze();
+                        if let Some(tap) = debug_resp_tap.as_mut() {
+                            tap.push_bytes(&frozen);
+                        }
+                        if tx.send(frozen).await.is_err() {
+                            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                            let mut cancel_usage = mask_state.raw_usage;
+                            if limiter_triggered && usage.output_tokens.is_some() {
+                                cancel_usage.output_tokens = usage.output_tokens;
+                            }
+                            let cancel_up_tier = decoder
+                                .upstream_service_tier()
+                                .map(|s| s.to_string())
+                                .or_else(|| initial_upstream_service_tier.clone());
+                            let cancel_eff_tier = cancel_up_tier
+                                .as_deref()
+                                .or(req_service_tier_conv.as_deref());
+                            if let Some((delta, staged)) = emit_conv_cancelled(
+                                &stream_diagnostics,
+                                first_token_ms,
+                                &cancel_usage,
+                                &extra_billing,
+                                mask_state.hide_cfg.as_ref(),
+                                cancel_eff_tier,
+                                cancel_up_tier.as_deref(),
+                            ) {
+                                let _ = auth_store
+                                    .record_billing_delta_with_stage(delta, staged)
+                                    .await;
+                            }
+                            return;
+                        }
+                        keepalive.reset();
+                    }
+                    if truncated || limiter_triggered {
+                        break;
+                    }
+                }
+                Some(Err(err)) => {
+                    transport_error = Some(err.kind);
+                    // Upstream TCP/UDS truncated mid-stream (#22 Rule 6):
+                    // NEVER fabricate terminal frame!
+                    truncated = true;
+                    break;
+                }
+                None => break,
+            }
+        }
+    }
+
+    if limiter_triggered {
+        if flush_stream_tail(
+            &tx,
+            Vec::new(),
+            &mut restorer,
+            &mut client_output_limiter,
+            encoder.as_mut(),
+            &mut usage,
+            &mut collector,
+            &mut saw_error_event,
+            &mut saw_refusal,
+            &mut observed_stop_reason,
+            &id_map,
+            false,
+            debug_resp_tap.as_mut(),
+            &mut mask_state,
+        )
+        .await
+        .is_err()
+        {
+            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+            let mut cancel_usage = mask_state.raw_usage;
+            if usage.output_tokens.is_some() {
+                cancel_usage.output_tokens = usage.output_tokens;
+            }
+            let cancel_up_tier = decoder
+                .upstream_service_tier()
+                .map(|s| s.to_string())
+                .or_else(|| initial_upstream_service_tier.clone());
+            let cancel_eff_tier = cancel_up_tier
+                .as_deref()
+                .or(req_service_tier_conv.as_deref());
+            if let Some((delta, staged)) = emit_conv_cancelled(
+                &stream_diagnostics,
+                first_token_ms,
+                &cancel_usage,
+                &extra_billing,
+                mask_state.hide_cfg.as_ref(),
+                cancel_eff_tier,
+                cancel_up_tier.as_deref(),
+            ) {
+                let _ = auth_store
+                    .record_billing_delta_with_stage(delta, staged)
+                    .await;
+            }
+            return;
+        }
+    } else if !truncated {
+        let mut tail_evs = Vec::new();
+        if upstream_is_sse {
+            if let Some((ev_name, data)) = framer.finish_events() {
+                stream_diagnostics.observe_frame(ev_name.as_deref(), &data);
+                extra_billing.maybe_merge_raw_str(&data);
+                if decoder
+                    .decode_chunk(ev_name.as_deref(), &data, &mut tail_evs)
+                    .is_err()
+                {
+                    truncated = true;
+                }
+            }
+        } else if !utf8_rem.is_empty() {
+            truncated = true;
+        }
+        if !truncated && decoder.finish(&mut tail_evs).is_err() {
+            truncated = true;
+        }
+        if let Some(st) = decoder.upstream_service_tier() {
+            encoder.set_service_tier(Some(st));
+        }
+        if let Some(iters) = decoder.usage_iterations() {
+            let owned = iters.to_vec();
+            encoder.set_usage_iterations(Some(owned.clone()));
+            if let Some(col) = collector.as_mut() {
+                col.set_usage_iterations(Some(owned));
+            }
+        }
+        observe_stream_events_for_log(
+            &tail_evs,
+            started_at,
+            &mut first_token_ms,
+            &mut observed_stop_reason,
+            &mut stream_error_code,
+        );
+        if flush_stream_tail(
+            &tx,
+            tail_evs,
+            &mut restorer,
+            &mut client_output_limiter,
+            encoder.as_mut(),
+            &mut usage,
+            &mut collector,
+            &mut saw_error_event,
+            &mut saw_refusal,
+            &mut observed_stop_reason,
+            &id_map,
+            truncated,
+            debug_resp_tap.as_mut(),
+            &mut mask_state,
+        )
+        .await
+        .is_err()
+        {
+            let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+            let cancel_up_tier = decoder
+                .upstream_service_tier()
+                .map(|s| s.to_string())
+                .or_else(|| initial_upstream_service_tier.clone());
+            let cancel_eff_tier = cancel_up_tier
+                .as_deref()
+                .or(req_service_tier_conv.as_deref());
+            if let Some((delta, staged)) = emit_conv_cancelled(
+                &stream_diagnostics,
+                first_token_ms,
+                &mask_state.raw_usage,
+                &extra_billing,
+                mask_state.hide_cfg.as_ref(),
+                cancel_eff_tier,
+                cancel_up_tier.as_deref(),
+            ) {
+                let _ = auth_store
+                    .record_billing_delta_with_stage(delta, staged)
+                    .await;
+            }
+            return;
+        }
+    }
+
+    if !truncated
+        && !saw_error_event
+        && let Some(read) = pending_read
+    {
+        read.finish(mask_state.raw_usage);
+    }
+    let mut billed_usage = mask_state.into_billed_usage();
+    if limiter_triggered && usage.output_tokens.is_some() {
+        billed_usage.output_tokens = usage.output_tokens;
+    }
+    usage = billed_usage;
+
+    if let Some(col) = collector {
+        if let Ok(collected) = col.finish() {
+            let mut full_items = base_items;
+            append_collected_blocks_to_items(&mut full_items, &collected.blocks);
+            let full_custom_ids = collect_response_custom_call_ids(
+                &base_custom_call_ids,
+                &stream_custom_tool_names,
+                &collected,
+            );
+            let full_namespaced_tools =
+                collect_response_namespaced_tools(&stream_namespaced_tools, &collected);
+            prev_store.record_turn(
+                collected.message_id,
+                base_dirs,
+                full_items,
+                base_tools,
+                full_custom_ids,
+                stream_custom_tool_names,
+                full_namespaced_tools,
+                scheduler_session_clone.as_deref().map(CompactString::from),
+            );
+        }
+    }
+
+    if saw_refusal && !is_auto_mode_classifier {
+        let refusal_marker = if decoder
+            .stop_details_category()
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
+            || extra_billing
+                .stop_details_category
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
+        {
+            "refusal:reasoning_extraction"
+        } else {
+            "refusal"
+        };
+        let recorded_ban = pre_dispatch
+            .record_upstream_400_refusal_or_session_ban(
+                &risk_principal,
+                ctx_clone.request_id.as_str(),
+                200,
+                None,
+                "",
+                Some(refusal_marker),
+            )
+            .await
+            .ok()
+            .flatten();
+        if pre_dispatch.has_vm2_engine() {
+            let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
+                || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+            let refusal_body = inbound_clone.raw_json().unwrap_or(&Value::Null);
+            let refusal_hdrs = flatten_headers_lowercase(&ctx_clone.headers);
+            let _ = pre_dispatch
+                .remember_upstream_refusal_body(&UpstreamRefusalRememberInput {
+                    inbound_json: refusal_body,
+                    headers: &refusal_hdrs,
+                    request_id: ctx_clone.request_id.as_str(),
+                    http_status: 200,
+                    error_code: None,
+                    error_message: "",
+                    stop_reason: Some(refusal_marker),
+                    device_trusted: ctx_clone.api_key.trusts_inbound_device_id()
+                        && allow_device_ban,
+                    is_auto_mode_classifier,
+                })
+                .await;
+        }
+    }
+
+    if truncated || saw_error_event {
+        let exit_id = lease_guard.exit_id().map(str::to_owned);
+        let _ = lease_guard.release_failure(
+            ReleaseOutcome::Error,
+            FailureReport {
+                http_status: 502,
+                error_class: ErrorClass::Server5xx,
+                quota_headers: quota_hdrs,
+                exit_id,
+                ..FailureReport::default()
+            },
+            None,
+        );
+    } else {
+        if let (Some(sk), Some(mid)) = (
+            resume_session_key_clone.as_deref(),
+            decoder.last_message_id(),
+        ) {
+            record_session_last_message_id(
+                sk,
+                &acct_id_str,
+                &slot_id_str,
+                &outbound_epoch_str,
+                mid,
+            );
+        }
+        let _ = lease_guard.release_ok(release_ttft_ms(), None, quota_hdrs);
+    }
+
+    let final_upstream_service_tier = decoder
+        .upstream_service_tier()
+        .map(|s| s.to_string())
+        .or(initial_upstream_service_tier);
+    let final_service_tier = final_upstream_service_tier
+        .clone()
+        .or(req_service_tier_conv);
+    let total_ms = started_at.elapsed().as_millis() as i64;
+    let (final_state, error_code) = committed_stream_log_outcome(
+        truncated || saw_error_event,
+        transport_error,
+        stream_error_code.as_deref(),
+    );
+    let effective_outbound_session = decoder
+        .gemini_provider_result_meta()
+        .and_then(|m| m.conversation_id.as_deref())
+        .and_then(|s| session_id_for_log(Some(s)))
+        .or(outbound_session_clone);
+    let gemini_log_action = if truncated || saw_error_event {
+        if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+            clear_gemini_continuation_ids(
+                &gemini_cont_store,
+                decoder
+                    .gemini_provider_result_meta()
+                    .and_then(|m| m.conversation_id.as_deref()),
+                effective_outbound_session.as_deref(),
+                &stream_continuation_call_ids,
+            );
+        }
+        GeminiTurnLogAction::Normal
+    } else {
+        finalize_gemini_tool_continuation(
+            &gemini_cont_store,
+            target_channel,
+            is_gemini_compact,
+            &acct_id_str,
+            ctx_clone.request_id.as_str(),
+            Some(stream_session_id_for_cont.as_str()),
+            effective_outbound_session.as_deref(),
+            stream_continuation_binding.as_ref(),
+            &stream_continuation_call_ids,
+            stream_has_trailing_tool_results,
+            decoder.gemini_provider_result_meta(),
+            decoder.gemini_observed_tool_calls(),
+            &usage,
+        )
+    };
+    if target_channel == TargetChannel::GeminiCrag
+        && !stream_is_ephemeral_probe
+        && !is_gemini_compact
+    {
+        if let Some(cid) = effective_outbound_session
+            .as_deref()
+            .filter(|s| is_valid_gemini_conversation_id(s))
+        {
+            gemini_preset_store.remember_conv_id_with_acp(
+                cid,
+                stream_frozen_preset.as_deref(),
+                stream_session_acp.clone(),
+            );
+        }
+    }
+    match gemini_log_action {
+        GeminiTurnLogAction::Normal => {
+            record_usage_and_billing_standalone(
+                Some(log_engine.as_ref()),
+                &auth_store,
+                &log_sink,
+                &price_catalog,
+                observability.as_ref(),
+                &ctx_clone,
+                inbound_clone.raw_json(),
+                &req_model_str,
+                &up_model_str,
+                &slot_id_str,
+                &acct_id_str,
+                target_channel,
+                &usage,
+                &extra_billing,
+                true,
+                effective_cache_ttl,
+                effective_fast_mode,
+                final_service_tier.as_deref(),
+                total_ms,
+                jev_state_clone.as_deref(),
+                UnifiedUsageLogMeta {
+                    overload: codex_receipt
+                        .and_then(|receipt| receipt.error(stream_error_code.as_deref()?)),
+                    client_session_id: client_session_clone,
+                    scheduler_session_id: scheduler_session_clone,
+                    outbound_session_id: effective_outbound_session,
+                    inbound_device_id: device_id_clone,
+                    actual_reasoning_effort: reasoning_effort_clone,
+                    has_tools: attempt_has_tools,
+                    attempt_count: attempt_count_val,
+                    attempt_no: attempt_no_val,
+                    diagnostics: stream_diagnostics,
+                    attempt_started_ms: Some(attempt_started_ms_val),
+                    queue_wait_ms: queue_wait_ms_val,
+                    scheduling_ms: scheduling_ms_val,
+                    stop_reason: observed_stop_reason,
+                    first_byte_ms: Some(generic_first_byte_ms),
+                    first_token_ms: first_token_ms.or(Some(generic_first_byte_ms)),
+                    generation_ms: Some(total_ms.saturating_sub(generic_first_byte_ms)),
+                    final_state,
+                    error_code,
+                    upstream_service_tier: final_upstream_service_tier,
+                    log_cfg,
+                    outbound_capture: stream_outbound_capture,
+                    response_capture: debug_resp_tap,
+                },
+            )
+            .await;
+        }
+        GeminiTurnLogAction::MergeIntoParent {
+            parent_request_id,
+            conversation_id,
+            tools,
+        } => {
+            if !log_cfg.is_off() {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                log_sink.merge_tool_continuation(
+                    &parent_request_id,
+                    total_ms,
+                    ToolContinuationRecord {
+                        request_id: ctx_clone.request_id.to_string(),
+                        ts: crate::error::format_utc_rfc3339_ms(now_ms),
+                        duration_ms: total_ms,
+                        conversation_id,
+                        tools,
+                    },
+                );
+            }
+        }
+        GeminiTurnLogAction::SkipLog => {}
+    }
+    inflight_guard.clear_now();
+}
