@@ -53,11 +53,7 @@ import {
   type LogsColumnWidths,
 } from './logs-display-prefs'
 import { LogsFullscreen } from './logs-fullscreen'
-import {
-  LOGS_QUERY_KEY,
-  logStatsQueryOptions,
-  refreshUsageLogsQueries,
-} from './queries'
+import { logStatsQueryOptions, refreshUsageLogsQueries } from './queries'
 import {
   activeFilterCount,
   filtersToApi,
@@ -198,7 +194,6 @@ export function LogsPage() {
     // 非 admin 只存本地，不触发 PUT（后端 ACL 只放行 GET）。
     if (role === 'admin') saveMuted.mutate(next)
     void refreshUsageLogsQueries(qc)
-    void qc.invalidateQueries({ queryKey: LOGS_QUERY_KEY })
   }
 
   async function handleRefresh() {

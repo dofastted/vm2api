@@ -164,6 +164,18 @@ export function RawDataTab({
   if (detail.isLoading) {
     return <p className='text-sm text-muted-foreground'>加载原始数据…</p>
   }
+  if (detail.isError) {
+    return (
+      <div className='space-y-2 rounded-lg border border-destructive/40 bg-destructive/5 p-6 text-sm text-destructive'>
+        <p>
+          原始数据加载失败
+          {detail.error instanceof Error && detail.error.message
+            ? `：${detail.error.message}`
+            : ''}
+        </p>
+      </div>
+    )
+  }
   if (!list.length) {
     return (
       <div className='space-y-2 rounded-lg border border-dashed p-6 text-sm text-muted-foreground'>

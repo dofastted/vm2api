@@ -967,48 +967,23 @@ describe('ActiveSessionsList auto-refresh control and in_progress rendering', ()
   })
 })
 
-describe('request log detail parallel fetch, log stats key, and batch-only reset refresh', () => {
-  it('fetches request-log item and attempts in parallel and tolerates attempts failure', async () => {
-    let resolveItem!: (value: unknown) => void
-    let resolveAttempts!: (value: unknown) => void
+describe('request log detail fetch, log stats key, and batch-only reset refresh', () => {
+  it('fetches request-log item only without unused /attempts request', async () => {
     const calls: string[] = []
     const apiSpy = vi.spyOn(apiModule, 'api').mockImplementation((path) => {
       calls.push(path)
-      if (path.endsWith('/attempts')) {
-        return new Promise((resolve) => {
-          resolveAttempts = resolve
-        })
-      }
-      return new Promise((resolve) => {
-        resolveItem = resolve
-      })
+      return Promise.resolve({ item: { id: 'req/1' } })
     })
     try {
       const opts = requestLogQueryOptions('req/1')
-      const pending = (opts.queryFn as () => Promise<unknown>)()
-      // Both requests must be dispatched before either settles.
-      expect(calls).toEqual([
-        '/api/panel/request-logs/req%2F1',
-        '/api/panel/request-logs/req%2F1/attempts',
-      ])
-      resolveItem({ item: { id: 'req/1' } })
-      resolveAttempts({ attempts: [{ attempt: 1 }] })
-      await expect(pending).resolves.toEqual({
-        item: { id: 'req/1' },
-        attempts: [{ attempt: 1 }],
-      })
+      const result = await (opts.queryFn as () => Promise<unknown>)()
+      expect(calls).toEqual(['/api/panel/request-logs/req%2F1'])
+      expect(result).toEqual({ item: { id: 'req/1' } })
 
-      apiSpy.mockImplementation((path) =>
-        path.endsWith('/attempts')
-          ? Promise.reject(new Error('attempts failed'))
-          : Promise.resolve({ item: { id: 'req_2' } })
-      )
+      apiSpy.mockRejectedValueOnce(new Error('not found'))
       await expect(
         (requestLogQueryOptions('req_2').queryFn as () => Promise<unknown>)()
-      ).resolves.toEqual({
-        item: { id: 'req_2' },
-        attempts: [],
-      })
+      ).rejects.toThrow('not found')
     } finally {
       apiSpy.mockRestore()
     }

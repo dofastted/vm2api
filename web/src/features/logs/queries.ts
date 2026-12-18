@@ -5,10 +5,7 @@ import {
   keepPreviousData,
   queryOptions,
 } from '@tanstack/react-query'
-import type {
-  RequestLogAttemptsPayload,
-  RequestLogDetailPayload,
-} from '@/types/panel-logs'
+import type { RequestLogDetailPayload } from '@/types/panel-logs'
 import type { RequestLogStats } from '@/types/panel-overview'
 import type {
   ActiveSessionsData,
@@ -24,8 +21,6 @@ import { api } from '@/lib/api'
 import { isInFlightLog, logRowKey } from './log-display'
 import { usageLogFiltersQuery } from './search'
 
-/** `/request-logs` 链路（错误归集、导出、调试详情）共用前缀。 */
-export const LOGS_QUERY_KEY = ['panel', 'request-logs'] as const
 /** 滚动日志页全部查询的前缀：屏蔽集或手动刷新时，batch 重置回第 1 页、其余子查询失效。 */
 export const USAGE_LOGS_QUERY_KEY = ['panel', 'usage-logs'] as const
 export const USAGE_LOGS_BATCH_QUERY_KEY = [
@@ -133,13 +128,10 @@ export function requestLogQueryOptions(id: string, enabled = true) {
     queryKey: ['panel', 'request-log', id] as const,
     queryFn: async () => {
       const encoded = encodeURIComponent(id)
-      const [item, attempts] = await Promise.all([
-        api<RequestLogDetailPayload>(`/api/panel/request-logs/${encoded}`),
-        api<RequestLogAttemptsPayload>(
-          `/api/panel/request-logs/${encoded}/attempts`
-        ).catch(() => ({ attempts: [] })),
-      ])
-      return { item: item.item || item, attempts: attempts.attempts || [] }
+      const item = await api<RequestLogDetailPayload>(
+        `/api/panel/request-logs/${encoded}`
+      )
+      return { item: item.item || item }
     },
     enabled,
   })

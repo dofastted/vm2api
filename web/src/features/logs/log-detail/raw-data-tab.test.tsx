@@ -6,6 +6,8 @@ import { RawDataTab } from './raw-data-tab'
 
 const fixture = vi.hoisted(() => ({
   item: {} as RequestLogItem,
+  isError: false,
+  error: null as Error | null,
   stateHarness: null as null | { values: unknown[]; cursor: number },
 }))
 vi.mock('react', async (importOriginal) => {
@@ -33,11 +35,21 @@ vi.mock('react', async (importOriginal) => {
   }
 })
 vi.mock('@tanstack/react-query', () => ({
-  useQuery: () => ({ data: { item: fixture.item }, isLoading: false }),
+  useQuery: () =>
+    fixture.isError
+      ? {
+          data: undefined,
+          isLoading: false,
+          isError: true,
+          error: fixture.error,
+        }
+      : { data: { item: fixture.item }, isLoading: false, isError: false },
 }))
 vi.mock('../queries', () => ({ requestLogQueryOptions: () => ({}) }))
 
 afterEach(() => {
+  fixture.isError = false
+  fixture.error = null
   fixture.stateHarness = null
 })
 
@@ -124,5 +136,15 @@ describe('outbound request header provenance', () => {
     expect(htmlOff).toContain('data-word-wrap="false"')
     expect(htmlOff).toContain('whitespace-pre"')
     expect(htmlOff).not.toContain('whitespace-pre-wrap')
+  })
+
+  it('renders error state instead of empty debug notice when detail query fails', () => {
+    fixture.isError = true
+    fixture.error = new Error('request failed')
+    const html = renderToStaticMarkup(
+      <RawDataTab requestId='req_err' logMode='normal' />
+    )
+    expect(html).toContain('原始数据加载失败：request failed')
+    expect(html).not.toContain('未开启 debug 采样')
   })
 })
