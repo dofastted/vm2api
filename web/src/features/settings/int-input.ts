@@ -33,41 +33,28 @@ export function handleRovingKeyDown<T>(
   items: readonly T[],
   currentIndex: number,
   onSelect: (item: T) => void,
-  options?: {
-    isDisabled?: (item: T, index: number) => boolean
-    vertical?: boolean
-  }
+  vertical = true
 ) {
   const len = items.length
-  if (!len) return
-  const v = options?.vertical ?? true
   const k = event.key
   const step =
-    k === 'ArrowRight' || (v && k === 'ArrowDown') || k === 'Home'
+    k === 'ArrowRight' || (vertical && k === 'ArrowDown')
       ? 1
-      : k === 'ArrowLeft' || (v && k === 'ArrowUp') || k === 'End'
+      : k === 'ArrowLeft' || (vertical && k === 'ArrowUp')
         ? -1
         : 0
-  if (!step) return
-  event.preventDefault()
-
-  const start =
-    k === 'Home'
+  const idx = step
+    ? (currentIndex + step + len) % len
+    : k === 'Home'
       ? 0
       : k === 'End'
         ? len - 1
-        : (currentIndex >= 0 ? currentIndex : 0) + step
-  for (let i = 0; i < len; i++) {
-    const idx = (((start + step * i) % len) + len) % len
-    if (!options?.isDisabled?.(items[idx], idx)) {
-      const group = event.currentTarget.closest(
-        '[role="radiogroup"], [role="tablist"]'
-      )
-      group
-        ?.querySelectorAll<HTMLElement>('[role="radio"], [role="tab"]')
-        ?.[idx]?.focus()
-      onSelect(items[idx])
-      return
-    }
-  }
+        : -1
+  if (idx < 0 || !len) return
+  event.preventDefault()
+  event.currentTarget
+    .closest('[role="radiogroup"],[role="tablist"]')
+    ?.querySelectorAll<HTMLElement>('[role="radio"],[role="tab"]')
+    ?.[idx]?.focus()
+  onSelect(items[idx])
 }

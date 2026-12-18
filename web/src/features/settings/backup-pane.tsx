@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { BackupScheduleConfig } from '@/types/panel-routing'
-import { Download, RotateCcw, Trash2 } from 'lucide-react'
+import { Download } from 'lucide-react'
 import { toast } from 'sonner'
 import { ApiError, api, panelFetch } from '@/lib/api'
 import { fmtBytes, fmtExpiresAt } from '@/lib/format'
@@ -439,7 +439,6 @@ export function BackupPane() {
                           title={restoreState.reason}
                           onClick={() => setRestoreId(b.id)}
                         >
-                          <RotateCcw aria-hidden='true' />
                           恢复
                         </Button>
                         <Button
@@ -449,7 +448,6 @@ export function BackupPane() {
                           disabled={restore.isPending || remove.isPending}
                           onClick={() => setDeleteId(b.id)}
                         >
-                          <Trash2 aria-hidden='true' />
                           删除
                         </Button>
                       </TableCell>

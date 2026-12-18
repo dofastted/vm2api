@@ -884,7 +884,7 @@ export function NotifyPane({
                 TABS.map((t) => t.key),
                 idx,
                 setActiveTab,
-                { vertical: false }
+                false
               )
             }
             className={`min-h-8 rounded-md px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring pointer-coarse:min-h-11 ${

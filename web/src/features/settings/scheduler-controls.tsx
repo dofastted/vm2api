@@ -19,7 +19,7 @@ import {
   typingInt,
 } from './int-input'
 
-const COARSE_HIT_CLASS =
+export const COARSE_HIT_CLASS =
   'relative pointer-coarse:after:absolute pointer-coarse:after:-inset-2'
 
 export { handleRovingKeyDown }
@@ -59,58 +59,6 @@ export function PaneSection({
   )
 }
 
-function FieldHead({
-  id,
-  labelId,
-  label,
-  desc,
-  value,
-  fallback,
-  onReset,
-  onLabelClick,
-}: {
-  id?: string
-  labelId?: string
-  label: string
-  desc?: React.ReactNode
-  value: React.ReactNode
-  fallback?: string
-  onReset?: () => void
-  onLabelClick?: () => void
-}) {
-  return (
-    <div className='flex items-start justify-between gap-3'>
-      <div className='min-w-0 space-y-0.5'>
-        <Label id={labelId} htmlFor={id} onClick={onLabelClick}>
-          {label}
-        </Label>
-        {desc ? (
-          <p className='text-xs leading-5 text-muted-foreground'>{desc}</p>
-        ) : null}
-      </div>
-      <div className='flex shrink-0 items-center gap-1'>
-        {onReset ? (
-          <Button
-            type='button'
-            size='sm'
-            variant='ghost'
-            className='h-6 cursor-pointer gap-1 px-1.5 text-[11px] text-muted-foreground'
-            onClick={onReset}
-            aria-label={`恢复 ${label} 为默认 ${fallback}`}
-            title={`恢复默认 ${fallback}`}
-          >
-            <RotateCcw className='size-3' aria-hidden />
-            默认 {fallback}
-          </Button>
-        ) : null}
-        <span className='rounded-md bg-muted px-2 py-0.5 text-sm font-semibold tabular-nums'>
-          {value}
-        </span>
-      </div>
-    </div>
-  )
-}
-
 /** 滑块 + 当前值 + 常用档位；`fallback` 与当前值不同时给出一键恢复默认。 */
 export function SliderSetting({
   id,
@@ -145,22 +93,41 @@ export function SliderSetting({
   const thumbRef = useRef<HTMLSpanElement>(null)
   const labelId = `${id}-label`
   const effectiveMax = sliderClassName ? max : Math.max(max, value)
+  const fallbackText = fallback == null ? undefined : format(fallback)
   return (
     <div className='space-y-2'>
-      <FieldHead
-        id={id}
-        labelId={labelId}
-        label={label}
-        desc={desc}
-        value={format(value)}
-        fallback={fallback == null ? undefined : format(fallback)}
-        onLabelClick={() => thumbRef.current?.focus()}
-        onReset={
-          fallback != null && fallback !== value
-            ? () => onChange(fallback)
-            : undefined
-        }
-      />
+      <div className='flex items-start justify-between gap-3'>
+        <div className='min-w-0 space-y-0.5'>
+          <Label
+            id={labelId}
+            htmlFor={id}
+            onClick={() => thumbRef.current?.focus()}
+          >
+            {label}
+          </Label>
+          {desc ? (
+            <p className='text-xs leading-5 text-muted-foreground'>{desc}</p>
+          ) : null}
+        </div>
+        <div className='flex shrink-0 items-center gap-1'>
+          {fallback != null && fallback !== value ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='ghost'
+              className='h-6 cursor-pointer gap-1 px-1.5 text-[11px] text-muted-foreground'
+              onClick={() => onChange(fallback)}
+              aria-label={`恢复 ${label} 为默认 ${fallbackText}`}
+            >
+              <RotateCcw className='size-3' aria-hidden />
+              默认 {fallbackText}
+            </Button>
+          ) : null}
+          <span className='rounded-md bg-muted px-2 py-0.5 text-sm font-semibold tabular-nums'>
+            {format(value)}
+          </span>
+        </div>
+      </div>
       <SliderPrimitive.Root
         data-slot='slider'
         className={cn(
@@ -237,12 +204,8 @@ export function ChipGroup<T extends string | number>({
             disabled={disabled}
             onClick={() => onChange(v)}
             onKeyDown={(event) =>
-              handleRovingKeyDown(
-                event,
-                options,
-                index,
-                ([nextVal]) => onChange(nextVal),
-                { isDisabled: () => Boolean(disabled) }
+              handleRovingKeyDown(event, options, index, ([nextVal]) =>
+                onChange(nextVal)
               )
             }
             className={cn(
@@ -318,20 +281,15 @@ export function DraftIntInput({
   onCommit: (next: number) => void
 }) {
   const [text, setText] = useState<string | null>(null)
-  const committedRef = useRef(value)
-  useEffect(() => {
-    if (committedRef.current !== value) {
-      committedRef.current = value
-      setText(null)
-    }
-  }, [value])
+  const [prevValue, setPrevValue] = useState(value)
+  if (value !== prevValue) {
+    setPrevValue(value)
+    if (!commitOnType || typingInt(text ?? '') !== value) setText(null)
+  }
   const commit = (rawText: string) => {
     const settled = settleInt(rawText, min, max, fallback)
     setText(null)
-    if (settled !== value) {
-      committedRef.current = settled
-      onCommit(settled)
-    }
+    if (settled !== value) onCommit(settled)
   }
   const commitRef = useRef<(() => void) | null>(null)
   commitRef.current = text === null ? null : () => commit(text)
@@ -355,7 +313,6 @@ export function DraftIntInput({
         setText(raw)
         const parsed = typingInt(raw)
         if (commitOnType && parsed !== null && parsed >= min && parsed <= max) {
-          committedRef.current = parsed
           onCommit(parsed)
         }
       }}
@@ -414,7 +371,6 @@ export function StepperSetting({
             className='h-7 cursor-pointer gap-1 px-1.5 text-[11px] text-muted-foreground'
             onClick={() => onChange(fallback)}
             aria-label={`恢复 ${label} 默认值 ${fallback}`}
-            title={`恢复默认 ${fallback}`}
           >
             <RotateCcw className='size-3' aria-hidden />
             {fallback}

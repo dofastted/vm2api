@@ -238,7 +238,7 @@ export function NotifyPreviewCard({
                   PREVIEW_TYPES.map((t) => t.key),
                   idx,
                   setPreviewType,
-                  { vertical: false }
+                  false
                 )
               }
               className={`min-h-7 rounded-xs px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring pointer-coarse:min-h-11 ${

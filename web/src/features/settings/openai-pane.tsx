@@ -398,8 +398,7 @@ export function OpenaiPane({
                     event,
                     OPENAI_STRATEGY_OPTIONS,
                     index,
-                    (next) => setOpenaiStrategy(next.id),
-                    { isDisabled: () => saving }
+                    (next) => setOpenaiStrategy(next.id)
                   )
                 }
                 className={cn(

@@ -31,6 +31,7 @@ import {
   geminiInventoryOptions,
 } from '@/features/import/gemini-operations'
 import { GoogleAiPlanConfigSection } from './google-ai-plan-section'
+import { typingInt } from './int-input'
 import {
   GEMINI_CONFIG_KEY,
   geminiConfigQueryOptions,
@@ -41,15 +42,13 @@ import {
 } from './queries'
 import { normalizeOptionalPoolStrategy } from './routing-draft'
 import {
+  COARSE_HIT_CLASS,
   ChipGroup,
   PaneSection,
   SliderSetting,
   StepperSetting,
   handleRovingKeyDown,
 } from './scheduler-controls'
-
-const COARSE_HIT_CLASS =
-  'relative pointer-coarse:after:absolute pointer-coarse:after:-inset-2'
 
 type Block = Record<string, unknown>
 type Strategy = PoolStrategy
@@ -907,12 +906,8 @@ export function GeminiConfigPane({
                 disabled={saving}
                 onClick={() => setGeminiStrategy(item.id)}
                 onKeyDown={(event) =>
-                  handleRovingKeyDown(
-                    event,
-                    STRATEGIES,
-                    index,
-                    (next) => setGeminiStrategy(next.id),
-                    { isDisabled: () => saving }
+                  handleRovingKeyDown(event, STRATEGIES, index, (next) =>
+                    setGeminiStrategy(next.id)
                   )
                 }
                 className={cn(
@@ -1197,8 +1192,7 @@ export function GeminiConfigPane({
                     index,
                     (next) => {
                       if (next.id !== perfTier) updateShm({ ...next.shm })
-                    },
-                    { isDisabled: () => saving }
+                    }
                   )
                 }
                 className={cn(
@@ -1468,18 +1462,14 @@ export function GeminiConfigPane({
                     }}
                     onBlur={() => {
                       const trimmed = usageIntervalDraft.trim()
-                      const rawNum = Number(trimmed)
                       const next =
                         trimmed === ''
                           ? GEMINI_DEFAULTS.pool.usage_probe_interval_secs
                           : normalizeUsageProbeIntervalSecs(usageIntervalDraft)
-                      if (
-                        trimmed !== '' &&
-                        Number.isFinite(rawNum) &&
-                        Math.round(rawNum) !== next
-                      ) {
-                        setUsageIntervalNotice(next)
-                      }
+                      const n = typingInt(trimmed)
+                      setUsageIntervalNotice(
+                        n !== null && n !== next ? next : null
+                      )
                       setUsageIntervalDraft(String(next))
                       if (next !== usageProbeInterval) {
                         updatePool({ usage_probe_interval_secs: next })
@@ -1495,7 +1485,7 @@ export function GeminiConfigPane({
                   aria-live='polite'
                   className='text-xs text-muted-foreground'
                 >
-                  已调整为 {usageIntervalNotice} 秒（支持 0 或 15–3600）
+                  已调整为 {usageIntervalNotice} 秒（0 或 15–3600）
                 </p>
               ) : null}
             </div>

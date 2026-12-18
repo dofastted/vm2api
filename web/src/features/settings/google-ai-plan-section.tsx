@@ -460,7 +460,6 @@ function CopyableEndpoint({ label, value }: { label: string; value: string }) {
 
 type UnbindRequest = {
   envId: string
-  email?: string | null
   perform: () => Promise<boolean>
 }
 
@@ -471,8 +470,8 @@ type ConfirmTarget =
 const unbindConfirmTitle = (envId: string) =>
   `解绑 Google AI Plan OAuth（${envId}）`
 
-const unbindConfirmDesc = (envId: string, email?: string | null) =>
-  `清除 ${envId}${email ? `（${email}）` : ''} 本地 OAuth 凭证与 DPoP 密钥；解绑后官方转发不可用，需重新授权。`
+const unbindConfirmDesc = (envId: string) =>
+  `清除 ${envId} 本地 OAuth 凭证与 DPoP 密钥；解绑后官方转发不可用，需重新授权。`
 
 const GAP_TIMEOUT_FIELDS = [
   [
@@ -703,7 +702,7 @@ function GoogleAiPlanAccountCardBody({
 
   const requestUnbind = () => {
     if (onRequestUnbind) {
-      onRequestUnbind({ envId, email: credential.email, perform: unbindOAuth })
+      onRequestUnbind({ envId, perform: unbindOAuth })
       return
     }
     setStandaloneUnbindConfirm(true)
@@ -1058,7 +1057,7 @@ function GoogleAiPlanAccountCardBody({
             }
           }}
           title={unbindConfirmTitle(envId)}
-          desc={unbindConfirmDesc(envId, credential.email)}
+          desc={unbindConfirmDesc(envId)}
           confirmText='确认解绑 OAuth'
           cancelBtnText='取消'
           destructive
@@ -1846,7 +1845,7 @@ function GoogleAiPlanConfigSectionBody({
           deleteConfirm
             ? `永久移除独立账号 ${deleteConfirm.id} 的本地 OAuth 凭证、DPoP 密钥与转发绑定，不可撤销。`
             : unbindConfirm
-              ? unbindConfirmDesc(unbindConfirm.envId, unbindConfirm.email)
+              ? unbindConfirmDesc(unbindConfirm.envId)
               : ''
         }
         confirmText={deleteConfirm ? '删除账号' : '确认解绑 OAuth'}

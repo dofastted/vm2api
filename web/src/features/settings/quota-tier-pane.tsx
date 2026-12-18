@@ -164,7 +164,7 @@ function TierTabs({
                     TIERS,
                     selectedIndex >= 0 ? selectedIndex : index,
                     (next) => onTier(next.key),
-                    { vertical: false }
+                    false
                   )
                 }
               >
