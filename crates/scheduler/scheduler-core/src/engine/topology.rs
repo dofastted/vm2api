@@ -523,119 +523,14 @@ impl SchedulerEngine {
         }
         let _ = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
 
-        // 3. Hydrate live sticky bindings (without marking dirty in DirtyDeltaRing!)
-        let mut sticky_loaded = 0usize;
-        for binding in &req.active_sticky_bindings {
-            if binding.expires_at_ms < now {
-                continue;
-            }
-            match binding.scope_kind {
-                StickyScopeKind::Session => {
-                    let key = ScopedSessionKey::new(
-                        &binding.pool_id,
-                        binding.model_family,
-                        &binding.identity_id,
-                    );
-                    let stick = SessionStick::from_dto(binding);
-                    self.record_latest_session_stick(
-                        binding.model_family,
-                        &key.api_key_id,
-                        &binding.identity_id,
-                        &binding.pool_id,
-                        &binding.node_key,
-                        stick.generation,
-                        stick.last_seen_ms,
-                        stick.expires_at_ms,
-                    );
-                    self.record_node_recent_session(
-                        &binding.node_key,
-                        &binding.identity_id,
-                        binding.machine_id.as_deref(),
-                        stick.last_seen_ms,
-                        stick.expires_at_ms,
-                    );
-                    let snap_cur = self.config.load();
-                    let hold_ttl_ms = snap_cur
-                        .get_pool(&binding.pool_id)
-                        .map(|p| p.unbound_idle_first_window_seconds.saturating_mul(1000))
-                        .unwrap_or(0);
-                    if hold_ttl_ms > 0
-                        && stick.last_seen_ms.saturating_add(hold_ttl_ms) > now
-                        && !binding.stood_in
-                    {
-                        if let Some(rt) = self.nodes.get(&binding.node_key) {
-                            let mut st = rt.inner.lock();
-                            st.upsert_held_seat(key.clone(), true, stick.last_seen_ms, hold_ttl_ms);
-                            st.prune_expired_held_seats(now);
-                            st.sync_fast(&rt.fast);
-                        }
-                    }
-                    self.session_sticks.insert(key, stick);
-                    sticky_loaded += 1;
-                }
-                StickyScopeKind::Machine => {
-                    let key = ScopedMachineKey::new(
-                        &binding.pool_id,
-                        binding.model_family,
-                        &binding.identity_id,
-                    );
-                    self.machine_sticks
-                        .insert(key, MachineStick::from_dto(binding));
-                    sticky_loaded += 1;
-                }
-            }
-        }
-
-        // 3b. Hydrate reset watermarks (merge max generation without marking dirty!)
-        for wm in &req.sticky_reset_watermarks {
-            if wm.scope_key.is_empty()
-                || wm.reset_generation == 0
-                || now.saturating_sub(wm.updated_at_ms) > RESET_WATERMARK_TTL_MS
-            {
-                continue;
-            }
-            self.reset_watermarks
-                .entry(wm.scope_key.clone())
-                .and_modify(|cur| {
-                    if wm.reset_generation > cur.reset_generation {
-                        cur.reset_generation = wm.reset_generation;
-                    }
-                    cur.updated_at_ms = cur.updated_at_ms.max(wm.updated_at_ms);
-                })
-                .or_insert_with(|| wm.clone());
-        }
-        self.prune_reset_watermarks(now);
-
-        // 4. Hydrate active penalties (without marking dirty!)
-        let mut penalties_loaded = 0usize;
-        for p in &req.active_penalties {
-            if !p.permanent && p.cooldown_until_ms <= now {
-                continue;
-            }
-            let rt = self.get_or_ensure_node_state(&p.node_key);
-            let mut st = rt.inner.lock();
-            if p.permanent {
-                st.permanent_unschedulable = true;
-                st.permanent_reason = Some(p.reason.clone());
-            } else if p.model_scope.as_str() == "*" {
-                st.node_cooldown_until_ms = st.node_cooldown_until_ms.max(p.cooldown_until_ms);
-                st.node_cooldown_reason = Some(p.reason.clone());
-                st.node_cooldown_step = p.ladder_step;
-            } else {
-                st.model_cooldowns.insert(
-                    p.model_scope.clone(),
-                    ModelCooldownEntry {
-                        until_ms: p.cooldown_until_ms,
-                        reason: p.reason.clone(),
-                        ladder_step: p.ladder_step,
-                    },
-                );
-            }
-            st.sync_fast(&rt.fast);
-            drop(st);
-            self.schedule_node_wakeup_if_needed(&p.node_key, now);
-            penalties_loaded += 1;
-        }
+        // 3-4. Hydrate live sticky bindings, reset watermarks, and active penalties
+        //      (without marking dirty in DirtyDeltaRing!)
+        let (sticky_loaded, penalties_loaded) = self.hydrate_persisted_state_at(
+            &req.active_sticky_bindings,
+            &req.active_penalties,
+            &req.sticky_reset_watermarks,
+            now,
+        );
 
         // 5. Hydrate initial telemetry
         let snap_ref = self.config.load();
@@ -758,7 +653,21 @@ impl SchedulerEngine {
         active_penalties: &[NodePenaltyDto],
         sticky_reset_watermarks: &[StickyResetWatermarkDto],
     ) -> (usize, usize) {
-        let now = self.now_ms();
+        self.hydrate_persisted_state_at(
+            active_sticky_bindings,
+            active_penalties,
+            sticky_reset_watermarks,
+            self.now_ms(),
+        )
+    }
+
+    fn hydrate_persisted_state_at(
+        &self,
+        active_sticky_bindings: &[StickyBindingDto],
+        active_penalties: &[NodePenaltyDto],
+        sticky_reset_watermarks: &[StickyResetWatermarkDto],
+        now: u64,
+    ) -> (usize, usize) {
         let mut sticky_loaded = 0usize;
         for binding in active_sticky_bindings {
             if binding.expires_at_ms < now {
