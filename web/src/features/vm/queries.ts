@@ -358,9 +358,10 @@ export function testModelsQueryOptions(vmId: string) {
 export function officialCcBootstrapQueryOptions(id: string, enabled = true) {
   return queryOptions({
     queryKey: ['panel', 'vm', id, 'official-cc'] as const,
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       api<OfficialCcBootstrapPayload>(
-        `/api/panel/vms/${encodeURIComponent(id)}/official-cc-bootstrap`
+        `/api/panel/vms/${encodeURIComponent(id)}/official-cc-bootstrap`,
+        { signal }
       ),
     enabled,
     refetchInterval: (query) =>

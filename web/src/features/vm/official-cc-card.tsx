@@ -168,9 +168,21 @@ export function OfficialCcCard({
   const qc = useQueryClient()
   const [tracking, setTracking] = useState(false)
   const [awaitingStart, setAwaitingStart] = useState(false)
+  const awaitingStartRef = useRef(false)
+  const trackingRef = useRef(false)
+  const vmIdRef = useRef(vmId)
+  vmIdRef.current = vmId
+  trackingRef.current = tracking
+  const updateTracking = (next: boolean) => {
+    trackingRef.current = next
+    setTracking(next)
+  }
+  const updateAwaitingStart = (next: boolean) => {
+    awaitingStartRef.current = next
+    setAwaitingStart(next)
+  }
   const queryEnabled = enabled || awaitingStart || tracking
   const queryOptions = officialCcBootstrapQueryOptions(vmId, queryEnabled)
-  const key = queryOptions.queryKey
   const q = useQuery(queryOptions)
 
   const cc = q.data?.status || null
@@ -188,27 +200,27 @@ export function OfficialCcCard({
 
   useEffect(() => {
     seen.current = ''
-    setTracking(false)
-    setAwaitingStart(false)
+    updateTracking(false)
+    updateAwaitingStart(false)
   }, [vmId])
 
   useEffect(() => {
     if (awaitingStart) return
     const st = cc?.status
     if (q.isError) {
-      if (tracking) setTracking(false)
+      if (tracking) updateTracking(false)
       return
     }
     if (!st || st === 'running') {
       if (st === 'running') {
         seen.current = 'running'
-        if (!tracking) setTracking(true)
+        if (!tracking) updateTracking(true)
       } else if (tracking && !q.isFetching) {
-        setTracking(false)
+        updateTracking(false)
       }
       return
     }
-    if (tracking) setTracking(false)
+    if (tracking) updateTracking(false)
     if (seen.current !== 'running') return
     seen.current = st
     if (st === 'ok') {
@@ -229,15 +241,24 @@ export function OfficialCcCard({
   }, [awaitingStart, cc, q.isError, q.isFetching, qc, tracking, vmId])
 
   const run = useMutation({
-    mutationFn: () =>
-      api(`/api/panel/vms/${encodeURIComponent(vmId)}/official-cc-bootstrap`, {
-        method: 'POST',
-        body: JSON.stringify({ force: true, manual: true }),
-      }),
-    onMutate: () => {
-      setAwaitingStart(true)
+    mutationFn: (targetVmId: string) =>
+      api(
+        `/api/panel/vms/${encodeURIComponent(targetVmId)}/official-cc-bootstrap`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ force: true, manual: true }),
+        }
+      ),
+    onMutate: async (targetVmId) => {
+      updateAwaitingStart(true)
+      seen.current = ''
+      await qc.cancelQueries({
+        queryKey: officialCcBootstrapQueryOptions(targetVmId).queryKey,
+        exact: true,
+      })
     },
-    onSuccess: (r) => {
+    onSuccess: async (r, targetVmId) => {
+      if (!mountedRef.current || vmIdRef.current !== targetVmId) return
       const d = (r as { scheduled?: boolean; reason?: string }) || {}
       const shouldTrack =
         d.scheduled !== false || d.reason === 'already_running'
@@ -256,44 +277,50 @@ export function OfficialCcCard({
       } else {
         toast.success('已排入官方初装，正在跟踪进度')
       }
+      const targetKey = officialCcBootstrapQueryOptions(targetVmId).queryKey
       if (!shouldTrack) {
-        setAwaitingStart(false)
-        void qc.invalidateQueries({ queryKey: key })
+        updateAwaitingStart(false)
+        void qc.invalidateQueries({ queryKey: targetKey, exact: true })
         return
       }
-      setTracking(true)
-      void qc
-        .fetchQuery({
-          ...officialCcBootstrapQueryOptions(vmId, true),
+      updateTracking(true)
+      try {
+        // 取消提交前或提交期间可能残留的在途 GET，确保读取的是 POST 之后的状态。
+        await qc.cancelQueries({ queryKey: targetKey, exact: true })
+        if (!mountedRef.current || vmIdRef.current !== targetVmId) return
+        const fresh = await qc.fetchQuery({
+          ...officialCcBootstrapQueryOptions(targetVmId, true),
           staleTime: 0,
         })
-        .then(
-          (fresh) => {
-            if (!mountedRef.current) return
-            const nextStatus = fresh?.status?.status
-            if (
-              nextStatus === 'running' ||
-              nextStatus === 'ok' ||
-              nextStatus === 'error'
-            ) {
-              // 若后台在首次 GET 返回前已完成，仍保留 running 标记以触发一次终态提示与详情刷新。
-              seen.current = 'running'
-            } else {
-              setTracking(false)
-            }
-          },
-          () => {
-            if (!mountedRef.current) return
-            setTracking(false)
-          }
-        )
-        .finally(() => {
-          if (mountedRef.current) setAwaitingStart(false)
-        })
+        if (!mountedRef.current || vmIdRef.current !== targetVmId) return
+        const nextStatus = fresh?.status?.status
+        if (
+          nextStatus === 'running' ||
+          nextStatus === 'ok' ||
+          nextStatus === 'error'
+        ) {
+          // 若后台在首次 GET 返回前已完成，仍保留 running 标记以触发一次终态提示与详情刷新。
+          seen.current = 'running'
+        } else {
+          updateTracking(false)
+        }
+      } catch {
+        if (!mountedRef.current || vmIdRef.current !== targetVmId) return
+        updateTracking(false)
+      } finally {
+        if (mountedRef.current && vmIdRef.current === targetVmId) {
+          updateAwaitingStart(false)
+        }
+      }
     },
-    onError: (e: Error) => {
-      setAwaitingStart(false)
+    onError: (e: Error, targetVmId) => {
+      if (!mountedRef.current || vmIdRef.current !== targetVmId) return
+      updateAwaitingStart(false)
       toast.error(e.message || '官方初装失败')
+      void qc.invalidateQueries({
+        queryKey: officialCcBootstrapQueryOptions(targetVmId).queryKey,
+        exact: true,
+      })
     },
   })
 
@@ -369,15 +396,36 @@ export function OfficialCcCard({
           <Button
             size='sm'
             variant={cc?.status === 'error' ? 'default' : 'outline'}
-            disabled={running || run.isPending || !!blockedReason}
-            onClick={() => run.mutate()}
+            disabled={
+              running ||
+              awaitingStart ||
+              tracking ||
+              run.isPending ||
+              !!blockedReason
+            }
+            onClick={() => {
+              if (
+                running ||
+                awaitingStartRef.current ||
+                trackingRef.current ||
+                run.isPending ||
+                blockedReason
+              ) {
+                return
+              }
+              run.mutate(vmId)
+            }}
           >
-            {run.isPending ? '提交中…' : runLabel}
+            {run.isPending
+              ? '提交中…'
+              : awaitingStart
+                ? '确认状态中…'
+                : runLabel}
           </Button>
           <Button
             size='sm'
             variant='ghost'
-            disabled={running || q.isFetching}
+            disabled={awaitingStart || running || q.isFetching}
             onClick={() => q.refetch()}
           >
             {running
