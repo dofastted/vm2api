@@ -157,9 +157,11 @@ describe('CragCommerce', () => {
       ['2', '7'],
       ['2.5', '3'],
     ]) {
-      state.values[0] = slots
-      state.values[1] = months
+      state.values = [slots, months]
       vi.mocked(api).mockClear()
+      expect(render({ rules: bounded })).not.toContain('槽位数须为')
+      state.inputs[0]?.onBlur?.({} as never)
+      state.inputs[1]?.onBlur?.({} as never)
       expect(render({ rules: bounded })).toContain('槽位数须为')
       await quote()
       expect(api).not.toHaveBeenCalled()

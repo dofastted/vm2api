@@ -640,3 +640,14 @@ export function previewStillCurrent(input: {
 }): boolean {
   return input.requestId === input.latestId && input.key === input.currentKey
 }
+
+export function strippedSummary(
+  fields: Record<string, number> | undefined
+): string {
+  const total = strippedTotal(fields)
+  if (!total) return ''
+  const names = [
+    ...new Set(Object.keys(fields || {}).map((k) => STRIPPED_LABELS[k] || k)),
+  ]
+  return `已自动剥离 ${total} 个个人设备标识（${names.join('、')}），每槽重新随机派生。`
+}

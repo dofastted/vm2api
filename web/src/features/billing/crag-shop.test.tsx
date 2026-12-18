@@ -14,7 +14,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api, cragDeviceApi } from '@/lib/api'
 import type { CragHostStatus } from '@/features/vm/queries'
 import type { CragCommerce } from './crag-commerce'
-import { CragDevicePurchasePage, CragSubscriptionPage } from './crag-shop'
+import { CragDevicePurchasePage } from './crag-shop'
+import { CragSubscriptionPage } from './crag-subscription-view'
 
 type ConfirmProps = ComponentProps<
   typeof import('@/components/confirm-dialog').ConfirmDialog
@@ -41,6 +42,8 @@ const state = vi.hoisted(() => ({
   hostForm: undefined as FormHTMLAttributes<HTMLFormElement> | undefined,
   hostInput: undefined as InputHTMLAttributes<HTMLInputElement> | undefined,
   confirmCancel: undefined as (() => void) | undefined,
+  cancelConfirm: undefined as ConfirmProps | undefined,
+  rebuildConfirm: undefined as ConfirmProps | undefined,
   recoverConfirm: undefined as ConfirmProps | undefined,
   purchaseConfirm: undefined as ConfirmProps | undefined,
   queries: [] as Array<{
@@ -82,25 +85,40 @@ vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
   return { ...actual, jsxDEV: captureHostControls(actual.jsxDEV) }
 })
 
-vi.mock('react', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('react')>()),
-  useState: (initial: unknown) => {
-    const index = state.cursor++
-    if (index >= state.values.length) state.values[index] = initial
-    return [
-      state.values[index],
-      (next: unknown) => {
-        state.values[index] =
-          typeof next === 'function' ? next(state.values[index]) : next
-      },
-    ]
-  },
-  useRef: (initial: unknown) => {
-    const index = state.refCursor++
-    state.refs[index] ??= { current: initial }
-    return state.refs[index]
-  },
-  useEffect: vi.fn(),
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    Suspense: ({ children }: { children: ReactNode }) => <>{children}</>,
+    lazy: (loader: () => Promise<{ default: unknown }>) => {
+      let Loaded: ((props: Record<string, unknown>) => ReactNode) | undefined
+      void loader().then((mod) => {
+        Loaded = mod.default as typeof Loaded
+      })
+      return (props: Record<string, unknown>) =>
+        Loaded ? <Loaded {...props} /> : null
+    },
+    useState: (initial: unknown) => {
+      const index = state.cursor++
+      if (index >= state.values.length) state.values[index] = initial
+      return [
+        state.values[index],
+        (next: unknown) => {
+          state.values[index] =
+            typeof next === 'function' ? next(state.values[index]) : next
+        },
+      ]
+    },
+    useRef: (initial: unknown) => {
+      const index = state.refCursor++
+      state.refs[index] ??= { current: initial }
+      return state.refs[index]
+    },
+    useEffect: vi.fn(),
+  }
+})
+vi.mock('./gemini-redeem-dialog', () => ({
+  GeminiRedeemDialog: () => <button type='button'>兑换 CRAGGemini</button>,
 }))
 vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tanstack/react-query')>()),
@@ -175,13 +193,74 @@ vi.mock('@/components/confirm-dialog', () => ({
     if (props.title === '启用本机槽位回收？') state.upgradeConfirm = props
     if (props.title === '使用当前发行包恢复原兑换？')
       state.recoveryConfirm = props
-    if (props.open && props.confirmText === '取消订单')
-      state.confirmCancel = props.handleConfirm
+    if (props.title === '取消这笔订单？') {
+      state.cancelConfirm = props
+      if (props.open) state.confirmCancel = props.handleConfirm
+    }
+    if (
+      props.title === '重建本机设备标识？' ||
+      props.title === '重建 CRAGGemini 设备标识？'
+    )
+      state.rebuildConfirm = props
     if (props.title === '用订单号找回订单') state.recoverConfirm = props
     if (props.title === '确认购买订阅') state.purchaseConfirm = props
     return null
   },
 }))
+vi.mock('@/components/ui/tabs', () => {
+  let onChange: ((value: string) => void) | undefined
+  return {
+    Tabs: ({
+      onValueChange,
+      children,
+    }: {
+      onValueChange?: (value: string) => void
+      children: ReactNode
+    }) => {
+      onChange = onValueChange
+      return <div>{children}</div>
+    },
+    TabsList: ({
+      children,
+      ...props
+    }: {
+      children: ReactNode
+      'aria-label'?: string
+    }) => (
+      <div role='tablist' aria-label={props['aria-label']}>
+        {children}
+      </div>
+    ),
+    TabsTrigger: ({
+      value,
+      children,
+    }: {
+      value: string
+      children: ReactNode
+    }) => {
+      state.buttons.push({
+        children,
+        onClick: () => onChange?.(value),
+      })
+      return (
+        <button type='button' role='tab'>
+          {children}
+        </button>
+      )
+    },
+    TabsContent: ({
+      value,
+      children,
+    }: {
+      value?: string
+      children: ReactNode
+    }) => (
+      <div role='tabpanel' data-value={value}>
+        {children}
+      </div>
+    ),
+  }
+})
 vi.mock('@/components/ui/button', () => ({
   Button: (props: ButtonHTMLAttributes<HTMLButtonElement>) => {
     state.buttons.push(props)
@@ -236,6 +315,8 @@ function render(device = false) {
   state.upgradeConfirm = undefined
   state.recoveryConfirm = undefined
   state.confirmCancel = undefined
+  state.cancelConfirm = undefined
+  state.rebuildConfirm = undefined
   state.recoverConfirm = undefined
   state.purchaseConfirm = undefined
   return renderToStaticMarkup(
@@ -243,8 +324,37 @@ function render(device = false) {
   )
 }
 
+function textOf(node: unknown): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  if (node && typeof node === 'object' && 'props' in node) {
+    return textOf((node as { props?: { children?: unknown } }).props?.children)
+  }
+  return ''
+}
+
+function findInputProps(
+  node: unknown
+): { onChange?: (event: unknown) => void } | undefined {
+  if (!node || typeof node !== 'object') return undefined
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = findInputProps(item)
+      if (found) return found
+    }
+    return undefined
+  }
+  const el = node as { props?: Record<string, unknown> }
+  if (el.props?.id === 'crag-recover-order-id') {
+    return el.props as { onChange?: (event: unknown) => void }
+  }
+  return el.props?.children ? findInputProps(el.props.children) : undefined
+}
+
 function click(label: string) {
-  const button = state.buttons.find((button) => button.children === label)
+  const button = state.buttons.find(
+    (button) => textOf(button.children).trim() === label
+  )
   expect(button).toBeDefined()
   button?.onClick?.({} as never)
 }
@@ -278,7 +388,8 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-beforeEach(() => {
+beforeEach(async () => {
+  await vi.dynamicImportSettled()
   vi.mocked(useEffect).mockClear()
   state.role = 'admin'
   state.user = 'alice'
@@ -438,10 +549,8 @@ describe('CRAG buyer presentation and activation wire', () => {
     expect(state.recoverConfirm?.disabled).toBe(true)
 
     const id = '6945109e-80be-4d23-9793-68ba195765ce'
-    const field = state.recoverConfirm?.children as {
-      props?: { onChange?: (event: unknown) => void }
-    }
-    field?.props?.onChange?.({ target: { value: id } })
+    const field = findInputProps(state.recoverConfirm?.children)
+    field?.onChange?.({ target: { value: id } })
     render(true)
     expect(state.recoverConfirm?.disabled).toBe(false)
 
@@ -460,10 +569,8 @@ describe('CRAG buyer presentation and activation wire', () => {
     render(true)
     click('找回订单')
     render(true)
-    const field = state.recoverConfirm?.children as {
-      props?: { onChange?: (event: unknown) => void }
-    }
-    field?.props?.onChange?.({ target: { value: id } })
+    const field = findInputProps(state.recoverConfirm?.children)
+    field?.onChange?.({ target: { value: id } })
     render(true)
     vi.mocked(cragDeviceApi).mockRejectedValue(
       new ApiError('refused', 409, { code: 'shop_order_recover_conflict' })
@@ -472,7 +579,10 @@ describe('CRAG buyer presentation and activation wire', () => {
     await settle()
     // The UNIQUE(owner, request_id) collision is the one recovery refusal left, and
     // retrying in this browser never clears it — the actionable part is saying so.
-    expect(render(true)).toContain('本浏览器已有一笔来自同一次结账的订单')
+    render(true)
+    expect(renderToStaticMarkup(state.recoverConfirm?.children)).toContain(
+      '本浏览器已有一笔来自同一次结账的订单'
+    )
   })
 
   it('keeps a safe actionable package error beside its order, including the authority request id', async () => {
@@ -1313,7 +1423,9 @@ describe('CRAG buyer presentation and activation wire', () => {
     ]
     render()
     expect(
-      state.buttons.filter((button) => button.children === '取消订单')
+      state.buttons.filter(
+        (button) => textOf(button.children).trim() === '取消订单'
+      )
     ).toHaveLength(1)
     click('取消订单')
     expect(api).not.toHaveBeenCalled()
@@ -1907,6 +2019,8 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
       expect(geminiHtml).toContain('按订单号取回订阅')
       expect(geminiHtml).toContain('CRAGGemini 原子订单与宿主机身份')
       expect(geminiHtml).not.toContain('免登录购买到本机')
+      expect(geminiHtml).toContain('data-value="crag-v2"')
+      expect(geminiHtml).toContain('data-value="craggemini"')
       expect(state.queries[0]?.enabled).toBe(false)
 
       const catalogEffect = vi.mocked(useEffect).mock.calls[1]?.[0]
@@ -1920,6 +2034,49 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
     } finally {
       click('Claude CRAG')
     }
+  })
+
+  it('keeps the cancel dialog open with inline error when cancel returns HTTP 400', async () => {
+    state.values[3] = [{ ...order, status: 'reserved', cancelable: true }]
+    render()
+    click('取消订单')
+    render()
+    expect(state.cancelConfirm?.open).toBe(true)
+
+    vi.mocked(api).mockRejectedValueOnce(
+      new ApiError('already paid', 400, { code: 'shop_order_paid' })
+    )
+    state.cancelConfirm?.handleConfirm?.()
+    await settle()
+
+    render()
+    expect(state.cancelConfirm?.open).toBe(true)
+    expect(renderToStaticMarkup(state.cancelConfirm?.children)).toContain(
+      '此订单已完成支付，不能取消'
+    )
+  })
+
+  it('keeps the host rebuild dialog open with error when rebuild-identity fails', async () => {
+    state.hostStatus = {
+      state: 'unredeemed',
+      ready: false,
+      credential_recovery: 'host_id_collision',
+    } as CragHostStatus
+    render()
+    click('重建设备标识')
+    render()
+    expect(state.rebuildConfirm?.open).toBe(true)
+    expect(state.rebuildConfirm?.destructive).toBe(true)
+
+    vi.mocked(api).mockRejectedValueOnce(new Error('network boom'))
+    state.rebuildConfirm?.handleConfirm?.()
+    await settle()
+
+    render()
+    expect(state.rebuildConfirm?.open).toBe(true)
+    expect(renderToStaticMarkup(state.rebuildConfirm?.children)).toContain(
+      '兑换尚未确认，请刷新或继续同步'
+    )
   })
 
   it('标签页切到后台后跳过定时目录轮询', async () => {
@@ -1942,5 +2099,93 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
 
     if (typeof cleanup === 'function') cleanup()
     vi.useRealTimers()
+  })
+
+  it('以 /plans 返回的 presentation 驱动唯一 PageHeader 并在切换产品时保持页签挂载且不残留旧文案', async () => {
+    state.role = 'user'
+    state.values = []
+    vi.stubGlobal('localStorage', makeStorage())
+    stubBrowserEnv()
+    vi.mocked(api).mockImplementation((path) => {
+      if (path === '/api/panel/crag-shop/plans') {
+        return Promise.resolve({
+          ...catalog,
+          presentation: {
+            title: 'CRAG 页头标题',
+            description: 'CRAG 页头说明',
+          },
+        })
+      }
+      if (path === '/api/panel/gemini/crag-shop/plans') {
+        return Promise.resolve({
+          plans: [
+            {
+              sku: 'gemini-monthly',
+              name: 'CRAGGemini 月卡',
+              term: '1m',
+              amount_minor: 9900,
+              slot_limit: 10,
+              product: 'craggemini',
+              stackable: true,
+            },
+          ],
+          payment_methods: ['alipay'],
+          presentation: {
+            title: 'Gemini 页头标题',
+            description: 'Gemini 页头说明',
+          },
+        })
+      }
+      return Promise.resolve({ orders: [] })
+    })
+
+    render()
+    const firstCatalogEffect = vi.mocked(useEffect).mock.calls[1]?.[0]
+    const firstCleanup = firstCatalogEffect?.()
+    await settle()
+
+    const cragHtml = render()
+    expect(cragHtml.match(/<h1[^>]*>CRAG 页头标题<\/h1>/g)).toHaveLength(1)
+    expect(cragHtml.split('CRAG 页头说明')).toHaveLength(2)
+    expect(cragHtml).not.toContain('<h2>CRAG 页头标题</h2>')
+    expect(cragHtml).not.toContain('订阅 CRAG')
+    expect(cragHtml).toContain('role="tablist"')
+    expect(cragHtml).toContain('data-value="crag-v2"')
+    expect(cragHtml).toContain('data-value="craggemini"')
+
+    click('CRAGGemini')
+    try {
+      vi.mocked(useEffect).mockClear()
+      render()
+      const loadingGeminiHtml = render()
+      expect(loadingGeminiHtml).toContain('role="tablist"')
+      expect(loadingGeminiHtml).not.toContain('CRAG 页头标题')
+      expect(loadingGeminiHtml).not.toContain('CRAG 页头说明')
+
+      const geminiCatalogEffect = vi.mocked(useEffect).mock.calls[1]?.[0]
+      const secondCleanup = geminiCatalogEffect?.()
+      await settle()
+
+      const geminiHtml = render()
+      expect(geminiHtml.match(/<h1[^>]*>Gemini 页头标题<\/h1>/g)).toHaveLength(
+        1
+      )
+      expect(geminiHtml.split('Gemini 页头说明')).toHaveLength(2)
+      expect(geminiHtml).not.toContain('<h2>Gemini 页头标题</h2>')
+      expect(geminiHtml).not.toContain('CRAG 页头标题')
+      expect(geminiHtml).not.toContain('CRAG 页头说明')
+
+      const planCalls = vi
+        .mocked(api)
+        .mock.calls.filter(([path]) => String(path).endsWith('/plans'))
+      expect(planCalls.map(([path]) => path)).toEqual([
+        '/api/panel/crag-shop/plans',
+        '/api/panel/gemini/crag-shop/plans',
+      ])
+      if (typeof secondCleanup === 'function') secondCleanup()
+    } finally {
+      click('Claude CRAG')
+      if (typeof firstCleanup === 'function') firstCleanup()
+    }
   })
 })

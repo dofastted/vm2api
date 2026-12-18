@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { RuntimeType } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import { Textarea } from '@/components/ui/textarea'
 import { ChoiceTiles } from '@/components/choice-tiles'
@@ -115,6 +116,8 @@ export function VmPackageImportCard() {
   const qc = useQueryClient()
   const createOptions = useQuery(vmCreateOptionsQueryOptions())
   const fileRef = useRef<HTMLInputElement>(null)
+  const packageFieldId = useId()
+  const progressLabelId = useId()
   const [text, setText] = useState('')
   const [parseError, setParseError] = useState('')
   const [result, setResult] = useState<ImportResult | null>(null)
@@ -227,19 +230,22 @@ export function VmPackageImportCard() {
         的整套凭证、邮箱、代理与环境指纹；导入时自动按顺序分配新槽位（兼容旧版
         v1 包）。
       </p>
-      <Textarea
-        className='h-56 font-mono text-[13px] leading-relaxed'
-        spellCheck={false}
-        value={text}
-        disabled={busy}
-        aria-label='虚拟机包 JSON'
-        placeholder='把 vm2api-vm-package 贴在这里'
-        onChange={(e) => {
-          setText(e.target.value)
-          setCodexRuntimeOverride(null)
-          if (parseError) setParseError('')
-        }}
-      />
+      <div className='space-y-1.5'>
+        <Label htmlFor={packageFieldId}>虚拟机包 JSON</Label>
+        <Textarea
+          id={packageFieldId}
+          className='h-56 font-mono text-[13px] leading-relaxed'
+          spellCheck={false}
+          value={text}
+          disabled={busy}
+          placeholder='把 vm2api-vm-package 贴在这里'
+          onChange={(e) => {
+            setText(e.target.value)
+            setCodexRuntimeOverride(null)
+            if (parseError) setParseError('')
+          }}
+        />
+      </div>
       {parseError ? (
         <p className='text-xs text-destructive'>{parseError}</p>
       ) : facts && !facts.ok ? (
@@ -302,12 +308,14 @@ export function VmPackageImportCard() {
       {progress ? (
         <div className='space-y-2'>
           <div className='flex items-baseline justify-between gap-3'>
-            <p className='text-sm'>{progress.label}</p>
+            <p id={progressLabelId} className='text-sm'>
+              {progress.label}
+            </p>
             <p className='text-xs text-muted-foreground tabular-nums'>
               {Math.round(progress.value)}%
             </p>
           </div>
-          <Progress value={progress.value} />
+          <Progress value={progress.value} aria-labelledby={progressLabelId} />
           {progress.detail ? (
             <p className='text-xs text-muted-foreground'>{progress.detail}</p>
           ) : null}
@@ -339,7 +347,12 @@ export function VmPackageImportCard() {
         >
           选择文件
         </Button>
-        <Button size='sm' disabled={!text.trim() || busy} onClick={submit}>
+        <Button
+          size='sm'
+          loading={busy}
+          disabled={!text.trim() || busy}
+          onClick={submit}
+        >
           {busy
             ? '创建中…'
             : geminiPackage
