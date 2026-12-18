@@ -1,5 +1,4 @@
 import { useState, type ComponentProps } from 'react'
-import type { Dashboard } from '@/types/panel-overview'
 import type {
   CredentialLifecycleAggregate,
   CredentialLifecycleSummary,
@@ -53,7 +52,6 @@ type VmAccountTabProps = {
   id: string
   vm: Vm
   acc: Record<string, unknown>
-  dash: { data: Dashboard | undefined }
   credType: CredType
   officialCc: boolean
   tierKey: string

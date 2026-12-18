@@ -117,8 +117,6 @@ import {
 import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
 import { resetNotice } from './reset-start-copy'
 
-const EMPTY_DASH = { data: undefined }
-
 function postVm<T = unknown>(id: string, path: string, body?: unknown) {
   return api<T>(`/api/panel/vms/${encodeURIComponent(id)}${path}`, {
     method: 'POST',
@@ -578,7 +576,6 @@ export function VmDetailBody({
             lifecycle={data.credential_lifecycle ?? vm.credential_lifecycle}
             acc={acc}
             proxy={proxy}
-            dash={EMPTY_DASH}
             now={now}
             cost={cost}
             split={split}
@@ -592,7 +589,6 @@ export function VmDetailBody({
             id={id}
             vm={vm}
             acc={acc}
-            dash={EMPTY_DASH}
             credType={credType}
             officialCc={officialCc}
             tierKey={tierKey}
