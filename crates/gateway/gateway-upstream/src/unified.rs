@@ -701,6 +701,10 @@ impl FailoverRunner {
             is_derived_session && !gate_derived_sessions && !has_previous_response_id;
         let mut distinct_nodes: HashSet<NodeKey> = HashSet::new();
         let mut gemini_429_nodes_hit: HashSet<NodeKey> = HashSet::new();
+        // Distinct nodes that answered this request with the Codex account-level "model not
+        // supported" wording; a second one stops the failover (see
+        // `resolve_unified_pre_commit_failure`).
+        let mut account_model_unsupported_nodes: usize = 0;
         let mut node_attempt_counts: HashMap<NodeKey, usize> = HashMap::new();
         let mut hard_exclude_nodes: Vec<NodeKey> = Vec::new();
         let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
@@ -1618,6 +1622,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
                                 &eff_cfg,
@@ -1829,6 +1834,7 @@ impl FailoverRunner {
                                     max_attempts,
                                     distinct_nodes.len(),
                                     effective_node_cap,
+                                    &mut account_model_unsupported_nodes,
                                     started_at,
                                     deadline,
                                     &eff_cfg,
@@ -2108,6 +2114,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
                                 &eff_cfg,
@@ -3093,6 +3100,7 @@ impl FailoverRunner {
                         max_attempts,
                         distinct_nodes.len(),
                         effective_node_cap,
+                        &mut account_model_unsupported_nodes,
                         started_at,
                         deadline,
                         &eff_cfg,
@@ -3383,6 +3391,7 @@ impl FailoverRunner {
                                     max_attempts,
                                     distinct_nodes.len(),
                                     effective_node_cap,
+                                    &mut account_model_unsupported_nodes,
                                     started_at,
                                     deadline,
                                     &eff_cfg,
@@ -3694,6 +3703,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
                                 &eff_cfg,
@@ -4119,6 +4129,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
                                 &eff_cfg,
@@ -4205,6 +4216,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
                                 &eff_cfg,
@@ -4599,6 +4611,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
                                 &eff_cfg,

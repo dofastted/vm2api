@@ -941,6 +941,7 @@ pub(super) async fn resolve_unified_pre_commit_failure(
     max_attempts: usize,
     distinct_nodes_count: usize,
     effective_node_cap: usize,
+    account_model_unsupported_nodes: &mut usize,
     started_at: Instant,
     deadline: Instant,
     eff_cfg: &FailoverConfig,
@@ -950,6 +951,18 @@ pub(super) async fn resolve_unified_pre_commit_failure(
     inbound_proto: WireProtocol,
     attempt_log: Option<&UnifiedAttemptLogCtx<'_>>,
 ) -> UnifiedAttemptFailureAction {
+    // How many distinct nodes already answered this request with the Codex account-level
+    // "model not supported" wording. Counted here so every call site shares one ledger.
+    let is_account_model_unsupported = pending.scheduler_signature
+        == Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
+    let prior_account_model_unsupported_nodes = if is_account_model_unsupported {
+        *account_model_unsupported_nodes
+    } else {
+        0
+    };
+    if is_account_model_unsupported {
+        *account_model_unsupported_nodes += 1;
+    }
     let action = resolve_unified_pre_commit_failure_inner(
         pending,
         is_home_node,
@@ -962,6 +975,7 @@ pub(super) async fn resolve_unified_pre_commit_failure(
         max_attempts,
         distinct_nodes_count,
         effective_node_cap,
+        prior_account_model_unsupported_nodes,
         started_at,
         deadline,
         eff_cfg,
@@ -1179,6 +1193,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     max_attempts: usize,
     distinct_nodes_count: usize,
     effective_node_cap: usize,
+    prior_account_model_unsupported_nodes: usize,
     started_at: Instant,
     deadline: Instant,
     eff_cfg: &FailoverConfig,
@@ -1188,14 +1203,15 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     inbound_proto: WireProtocol,
 ) -> UnifiedAttemptFailureAction {
     let now = Instant::now();
+    let account_model_unsupported = pending.scheduler_signature
+        == Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
     // Break `keep_session_home` lock immediately on account-side failures (429 / QuotaExhausted /
     // AuthError / PermanentBan) and `model_not_found`, while retaining home wait/retry on
     // `KernelBusy` (529) and transient `5xx`. A Codex account-level "model not supported" 400
     // breaks it too: the home node cannot serve this model, so the retry must leave it.
     let break_home_lock = is_account_side_failure_class(pending.error_class)
         || pending.canonical.code.as_str() == "model_not_found"
-        || pending.scheduler_signature
-            == Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
+        || account_model_unsupported;
     if is_home_node && !break_home_lock {
         if !pending.canonical.retryable {
             release_active_lease_with_failure(active_lease, pending, exit_id);
@@ -1265,7 +1281,18 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
         ));
     }
 
-    if pending.canonical.retryable && distinct_nodes_count < effective_node_cap && now < deadline {
+    // #4504 follow-up: the wording is identical when NO account can serve the model (retired or
+    // bare model id). One distinct account saying so still switches (a revoked seat or a free
+    // account); a second distinct account answering the same stops the failover, so the client
+    // gets its 400 immediately instead of re-uploading the full prompt to the rest of the pool
+    // and cooling healthy slots for a model nobody has.
+    let stop_account_model_fanout =
+        account_model_unsupported && prior_account_model_unsupported_nodes >= 1;
+    if !stop_account_model_fanout
+        && pending.canonical.retryable
+        && distinct_nodes_count < effective_node_cap
+        && now < deadline
+    {
         return UnifiedAttemptFailureAction::SwitchToNextNode;
     }
 
