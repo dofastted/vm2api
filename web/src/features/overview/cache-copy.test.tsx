@@ -76,19 +76,19 @@ describe('/overview route loader', () => {
     })
   }
 
+  function runOverviewLoader(queryClient: QueryClient) {
+    const loader = OverviewRoute.options.loader as unknown as (arg: {
+      context: { queryClient: QueryClient }
+    }) => Promise<unknown>
+    return loader({ context: { queryClient } })
+  }
+
   it('skips dashboard prefetch when session is absent or role lacks overview view', async () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
-    const loader = (
-      OverviewRoute.options as {
-        loader: (arg: {
-          context: { queryClient: QueryClient }
-        }) => Promise<unknown>
-      }
-    ).loader
 
     stubSession(false)
-    await loader({ context: { queryClient: new QueryClient() } })
+    await runOverviewLoader(new QueryClient())
     expect(fetchMock).not.toHaveBeenCalled()
 
     stubSession(true)
@@ -98,14 +98,14 @@ describe('/overview route loader', () => {
       role: 'user',
       views: ['vm', 'logs'],
     })
-    await loader({ context: { queryClient: tenantClient } })
+    await runOverviewLoader(tenantClient)
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('prefetches dashboard via ensureQueryData for authorized roles and reuses cache', async () => {
     stubSession(true)
     const fetchMock = vi.fn(
-      async () =>
+      async (_input: RequestInfo | URL) =>
         new Response(JSON.stringify({ vms: [], summary: {}, ops: {} }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -121,16 +121,9 @@ describe('/overview route loader', () => {
       role: 'super',
       views: ['overview', 'vm'],
     })
-    const loader = (
-      OverviewRoute.options as {
-        loader: (arg: {
-          context: { queryClient: QueryClient }
-        }) => Promise<unknown>
-      }
-    ).loader
 
-    await loader({ context: { queryClient } })
-    await loader({ context: { queryClient } })
+    await runOverviewLoader(queryClient)
+    await runOverviewLoader(queryClient)
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
