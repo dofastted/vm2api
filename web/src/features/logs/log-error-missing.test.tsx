@@ -5,26 +5,39 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ErrorCollectionPanel } from './error-collection-panel'
 import { LogsPage } from './index'
 
-const state = { isLoading: false, isError: false, data: undefined as unknown }
+const state = {
+  isLoading: false,
+  isError: false,
+  data: undefined as unknown,
+  search: {} as Record<string, unknown>,
+  queriedKeys: [] as Array<readonly unknown[]>,
+}
 vi.mock('@tanstack/react-router', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@tanstack/react-router')>()
   return {
     ...actual,
-    getRouteApi: () => ({ useNavigate: () => () => {}, useSearch: () => ({}) }),
+    getRouteApi: () => ({
+      useNavigate: () => () => {},
+      useSearch: () => state.search,
+    }),
   }
 })
 vi.mock('@tanstack/react-query', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@tanstack/react-query')>()
   return {
     ...actual,
-    useQuery: (options: Parameters<typeof actual.useQuery>[0]) =>
-      options.queryKey[1] === 'request-logs-stats'
+    useQuery: (options: Parameters<typeof actual.useQuery>[0]) => {
+      state.queriedKeys.push(options.queryKey)
+      return options.queryKey[1] === 'request-logs-stats'
         ? state
-        : actual.useQuery(options),
+        : actual.useQuery(options)
+    },
   }
 })
 
 beforeEach(() => {
+  state.search = {}
+  state.queriedKeys = []
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {} })
 })
 
@@ -43,6 +56,7 @@ describe('log error collection missing wording', () => {
     state.data = {
       window: { error_collection: { by_class: [], ingress_hits: [] } },
     }
+    state.queriedKeys = []
     const empty = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <LogsPage />
@@ -50,6 +64,22 @@ describe('log error collection missing wording', () => {
     )
     expect(empty).not.toContain('错误统计加载失败')
     expect(empty).not.toContain('错误集合')
+    expect(empty).not.toContain('应用筛选')
+    expect(state.queriedKeys.some((key) => key[2] === 'filter-options')).toBe(
+      false
+    )
+
+    state.search = { model: 'claude' }
+    state.queriedKeys = []
+    const filtered = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <LogsPage />
+      </QueryClientProvider>
+    )
+    expect(filtered).toContain('应用筛选')
+    expect(state.queriedKeys.some((key) => key[2] === 'filter-options')).toBe(
+      true
+    )
   })
 })
 

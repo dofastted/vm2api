@@ -421,10 +421,7 @@ export function LogsPage() {
               </div>
             </div>
           </div>
-          <CollapsibleContent
-            forceMount
-            className={cn(!isFilterOpen && 'hidden')}
-          >
+          <CollapsibleContent>
             <div className='mt-3 rounded-lg border border-border/60 bg-card p-3 sm:p-4'>
               <UsageLogsFilters
                 isAdmin={isAdmin}
