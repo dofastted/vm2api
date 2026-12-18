@@ -19,10 +19,7 @@
 use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::vm_codex::query_openai_quota_for_slot;
 use compact_str::CompactString;
-use gateway_upstream::quota_headers::{
-    CodexCreditsHeaders, PassiveQuotaHeaders, parse_codex_ratelimit_headers,
-};
-use http::{HeaderMap, HeaderName, HeaderValue};
+use gateway_upstream::quota_headers::CodexCreditsHeaders;
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
@@ -247,47 +244,46 @@ pub fn extract_quota_sample(result: &Value) -> Result<QuotaSample, String> {
     })
 }
 
-/// Render one probe-sample field as an HTTP header value. Numbers and non-empty strings only.
-fn sample_header_value(v: Option<&Value>) -> Option<String> {
-    match v? {
-        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()).map(|x| x.to_string()),
-        Value::String(s) => {
-            let t = s.trim();
-            (!t.is_empty()).then(|| t.to_owned())
-        }
-        _ => None,
-    }
+/// One standard window of a probe sample, as the scheduler node stores it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SampleWindow {
+    used_pct: Option<f32>,
+    reset_at_ms: Option<u64>,
 }
 
-/// Render the raw `primary` / `secondary` window readings of a probe sample as the `x-codex-*`
-/// header contract of the passive path, so the passive parser stays the single owner of the
-/// 5h/7d role classification (window minutes) and of reset-time normalization. A field the
-/// sample does not carry emits no header, which leaves the node state untouched.
-fn codex_window_headers_from_sample(sample: &QuotaSample) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    let Some(snapshot) = sample.snapshot.as_ref().and_then(Value::as_object) else {
-        return headers;
+/// The 5h / 7d readings of a probe sample, classified by the same normalizer the panel, the
+/// persisted `codex.usage` view and the control-plane telemetry use
+/// (`vm2_schedcfg::codex::normalize_codex_limits`): a window without `window_minutes` takes the
+/// role its sibling leaves free, and a custom-length window (24h, …) is neither 5h nor 7d. A
+/// relative reset (`reset_after_seconds`) counts from the sample's own time, not the push time.
+fn sample_windows(sample: &QuotaSample) -> (SampleWindow, SampleWindow) {
+    let Some(snapshot) = sample.snapshot.as_ref().filter(|s| s.is_object()) else {
+        return Default::default();
     };
-    for role in ["primary", "secondary"] {
-        for (suffix, field) in [
-            ("used-percent", "used_percent"),
-            ("window-minutes", "window_minutes"),
-            ("reset-at", "reset_at"),
-            ("reset-after-seconds", "reset_after_seconds"),
-        ] {
-            let Some(raw) = sample_header_value(snapshot.get(&format!("{role}_{field}"))) else {
-                continue;
-            };
-            let Ok(name) = HeaderName::from_bytes(format!("x-codex-{role}-{suffix}").as_bytes())
-            else {
-                continue;
-            };
-            if let Ok(value) = HeaderValue::from_str(&raw) {
-                headers.insert(name, value);
-            }
+    let limits = vm2_schedcfg::codex::normalize_codex_limits(snapshot);
+    let window = |key: &str| {
+        let used_pct = limits
+            .get(format!("used_{key}_percent"))
+            .and_then(Value::as_f64)
+            .filter(|p| p.is_finite())
+            .map(|p| p.clamp(0.0, 100.0) as f32);
+        let reset_at_ms = to_ms(limits.get(format!("reset_{key}_at")))
+            .map(|ms| if ms < 10_000_000_000 { ms * 1000 } else { ms })
+            .or_else(|| {
+                let after = limits
+                    .get(format!("reset_{key}_seconds"))
+                    .and_then(Value::as_f64)
+                    .filter(|s| s.is_finite() && *s > 0.0)?;
+                Some(sample.updated_at_ms? + (after * 1000.0).ceil() as i64)
+            })
+            .filter(|ms| *ms > 0)
+            .map(|ms| ms as u64);
+        SampleWindow {
+            used_pct,
+            reset_at_ms,
         }
-    }
-    headers
+    };
+    (window("5h"), window("7d"))
 }
 
 /// Credits reading of a probe sample in the passive `CodexCreditsHeaders` shape. The sample
@@ -327,27 +323,25 @@ fn codex_credits_from_sample(sample: &QuotaSample) -> Option<CodexCreditsHeaders
     })
 }
 
-/// Build the `DataPlane` telemetry update that installs a revalidated probe sample on a node.
-/// Quota fields reuse the passive header merge, so an absent reading stays untouched instead of
-/// being zeroed. The batch is flagged as an official probe reading: it is an admission fact, not
-/// a traffic observation, and must stay out of the passive `quota_samples` cache.
+/// Build the `DataPlane` telemetry update that installs a probe sample on a node. A window the
+/// sample does not carry stays untouched instead of being zeroed. The batch is flagged as an
+/// official probe reading: it is an admission fact, not a traffic observation, and must stay out
+/// of the passive `quota_samples` cache.
 fn quota_telemetry_from_sample(
     node_key: NodeKey,
     sample: &QuotaSample,
-    now_ms: u64,
 ) -> Option<NodeTelemetryUpdate> {
-    let quota = parse_codex_ratelimit_headers(&codex_window_headers_from_sample(sample), now_ms)
-        .unwrap_or_default();
+    let (w5, w7) = sample_windows(sample);
     let credits = codex_credits_from_sample(sample);
-    if quota == PassiveQuotaHeaders::default() && credits.is_none() {
+    if w5 == SampleWindow::default() && w7 == SampleWindow::default() && credits.is_none() {
         return None;
     }
     Some(NodeTelemetryUpdate {
         node_key,
-        quota_util_5h_pct: quota.quota_util_5h_pct,
-        quota_util_7d_pct: quota.quota_util_7d_pct,
-        quota_reset_5h_at_ms: quota.quota_reset_5h_at_ms.map(Some),
-        quota_reset_7d_at_ms: quota.quota_reset_7d_at_ms.map(Some),
+        quota_util_5h_pct: w5.used_pct,
+        quota_util_7d_pct: w7.used_pct,
+        quota_reset_5h_at_ms: w5.reset_at_ms.map(Some),
+        quota_reset_7d_at_ms: w7.reset_at_ms.map(Some),
         has_spendable_credits: credits.as_ref().map(CodexCreditsHeaders::is_spendable),
         codex_credits_expires_at_ms: credits.as_ref().map(CodexCreditsHeaders::expires_at_ms),
         codex_credits_balance: credits
@@ -369,7 +363,7 @@ fn push_fresh_quota_sample(
     if !engine.node_configured(node_key.as_str()) {
         return false;
     }
-    let Some(update) = quota_telemetry_from_sample(node_key, sample, engine.now_ms()) else {
+    let Some(update) = quota_telemetry_from_sample(node_key, sample) else {
         return false;
     };
     let source = TelemetrySource::DataPlane;
@@ -1346,6 +1340,112 @@ mod tests {
         })
     }
 
+    /// A probe sample whose primary is an explicit 300-minute window and whose secondary carries
+    /// no `window_minutes`: the panel/runtime normalizer files the secondary under 7d, so the
+    /// scheduler node must too (not let it overwrite the primary's 5h reading).
+    #[test]
+    fn probe_sample_with_a_durationless_secondary_files_it_under_7d() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        let sample = QuotaSample {
+            snapshot: Some(json!({
+                "primary_used_percent": 64.0,
+                "primary_window_minutes": 300,
+                "primary_reset_at": iso(now + 3_600_000),
+                "secondary_used_percent": 18.0,
+                "secondary_reset_at": iso(now + 86_400_000),
+            })),
+            quota: None,
+            credits: None,
+            updated_at_ms: Some(now as i64),
+        };
+        let limits = vm2_schedcfg::codex::normalize_codex_limits(sample.snapshot.as_ref().unwrap());
+        assert_eq!(limits["used_5h_percent"].as_f64(), Some(64.0));
+        assert_eq!(limits["used_7d_percent"].as_f64(), Some(18.0));
+
+        assert!(push_fresh_quota_sample(
+            &engine,
+            NodeKey::from(NODE_KEY),
+            &sample
+        ));
+
+        let node = live_node(&engine);
+        assert!(
+            (node.quota_util_5h_pct - 64.0).abs() < 0.01,
+            "5h: {}",
+            node.quota_util_5h_pct
+        );
+        assert!(
+            (node.quota_util_7d_pct - 18.0).abs() < 0.01,
+            "7d: {}",
+            node.quota_util_7d_pct
+        );
+    }
+
+    /// A custom 24h (1440-minute) window is neither 5h nor 7d: it must not overwrite the 5h
+    /// reading of the standard window next to it.
+    #[test]
+    fn probe_sample_with_a_custom_24h_window_leaves_the_5h_reading_alone() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        let sample = QuotaSample {
+            snapshot: Some(json!({
+                "primary_used_percent": 40.0,
+                "primary_window_minutes": 300,
+                "primary_reset_at": iso(now + 3_600_000),
+                "secondary_used_percent": 95.0,
+                "secondary_window_minutes": 1440,
+                "secondary_reset_at": iso(now + 43_200_000),
+            })),
+            quota: None,
+            credits: None,
+            updated_at_ms: Some(now as i64),
+        };
+
+        assert!(push_fresh_quota_sample(
+            &engine,
+            NodeKey::from(NODE_KEY),
+            &sample
+        ));
+
+        let node = live_node(&engine);
+        assert!(
+            (node.quota_util_5h_pct - 40.0).abs() < 0.01,
+            "5h: {}",
+            node.quota_util_5h_pct
+        );
+        assert_eq!(
+            node.quota_util_7d_pct, 0.0,
+            "a 24h window is not the 7d window"
+        );
+    }
+
+    /// A lone 24h window maps to neither standard window.
+    #[test]
+    fn probe_sample_with_only_a_24h_window_is_not_filed_under_7d() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        let sample = QuotaSample {
+            snapshot: Some(json!({
+                "primary_used_percent": 88.0,
+                "primary_window_minutes": 1440,
+                "primary_reset_at": iso(now + 43_200_000),
+            })),
+            quota: None,
+            credits: None,
+            updated_at_ms: Some(now as i64),
+        };
+
+        push_fresh_quota_sample(&engine, NodeKey::from(NODE_KEY), &sample);
+
+        let node = live_node(&engine);
+        assert_eq!(node.quota_util_5h_pct, 0.0);
+        assert_eq!(
+            node.quota_util_7d_pct, 0.0,
+            "a 24h window is not the 7d window"
+        );
+    }
+
     /// Restart with Codex owned by the Rust dataplane: the persisted reading re-enters the
     /// node (the control-plane telemetry omits it) without entering the passive sample cache.
     #[test]
@@ -1538,7 +1638,7 @@ mod tests {
             credits: None,
             updated_at_ms: Some(now as i64),
         };
-        let update = quota_telemetry_from_sample(NodeKey::from(NODE_KEY), &partial, now)
+        let update = quota_telemetry_from_sample(NodeKey::from(NODE_KEY), &partial)
             .expect("partial sample still yields an update");
         assert_eq!(update.quota_util_5h_pct, Some(30.0));
         assert_eq!(update.quota_util_7d_pct, None);
