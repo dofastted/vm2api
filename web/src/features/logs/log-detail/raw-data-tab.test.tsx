@@ -147,4 +147,17 @@ describe('outbound request header provenance', () => {
     expect(html).toContain('原始数据加载失败：request failed')
     expect(html).not.toContain('未开启 debug 采样')
   })
+
+  it('omits deprecated cache_continuity, cache_prefix, and classifier sections', () => {
+    const html = render({
+      inbound_body: { hello: 'world' },
+      cache_continuity: { score: 1 },
+      cache_prefix: { len: 10 },
+      classifier: { kind: 'ok' },
+    })
+    expect(html).toContain('入站请求体')
+    expect(html).not.toContain('缓存连续性')
+    expect(html).not.toContain('缓存前缀')
+    expect(html).not.toContain('分类器')
+  })
 })

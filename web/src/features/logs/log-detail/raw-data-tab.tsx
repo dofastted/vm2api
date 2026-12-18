@@ -87,13 +87,6 @@ function sections(item: RequestLogItem): Section[] {
     },
     { id: 'response_headers', label: '响应头', value: res?.headers },
     { id: 'hop_meta', label: '链路元数据', value: item.hop_meta },
-    {
-      id: 'cache_continuity',
-      label: '缓存连续性',
-      value: item.cache_continuity,
-    },
-    { id: 'cache_prefix', label: '缓存前缀', value: item.cache_prefix },
-    { id: 'classifier', label: '分类器', value: item.classifier },
   ]
   if (item._truncated && present(item.preview)) {
     const sizeParts = [
