@@ -794,9 +794,9 @@ export type CodexRoutingPoolConfig = {
   strategy?: PoolStrategy | null
 }
 
-/** `routing.gemini.pool`：Gemini 账号池并发、超时与 `agy /usage` 额度轮询配置。 */
+/** `routing.gemini.pool`：Gemini 账号池调度策略（null / 缺省回退全局 `routing.pool.strategy`）、并发、超时与 `agy /usage` 额度轮询配置。 */
 export type GeminiRoutingPoolConfig = {
-  strategy?: PoolStrategy | 'round_robin'
+  strategy?: PoolStrategy | 'round_robin' | null
   accounts_per_daemon?: number
   daemon_fault_isolation?: boolean
   max_concurrency_per_account?: number

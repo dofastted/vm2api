@@ -536,6 +536,7 @@ impl SchedulerEngine {
         self.session_escape_cooldowns
             .retain(|_, until_ms| now < *until_ms);
         self.prune_reset_watermarks(now);
+        self.daily_ledger.prune_expired(now);
         self.sweep_transient_bans(now);
         self.process_due_cooldown_wakeups();
         self.try_handoff_all_waiting_pools();

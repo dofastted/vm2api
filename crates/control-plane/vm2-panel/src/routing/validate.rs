@@ -92,6 +92,43 @@ fn is_codex_semver3(raw: &str) -> bool {
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Validate optional `{pool}.strategy`: absent, `null`, and `""` inherit/default; otherwise a
+/// case-insensitive `balanced | fill | cache_first | least_inflight_swrr | round_robin` string.
+fn optional_pool_strategy(pool: &serde_json::Map<String, Value>, code: &str, msg: &str) -> VResult {
+    let Some(strat) = pool
+        .get("strategy")
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+    else {
+        return Ok(());
+    };
+    let s = strat.as_str().map(|x| lower(trim(x))).unwrap_or_default();
+    if !matches!(
+        s.as_str(),
+        "balanced" | "fill" | "cache_first" | "least_inflight_swrr" | "round_robin"
+    ) {
+        return Err(bad(code, msg));
+    }
+    Ok(())
+}
+
+/// Validate global `routing.pool` patch (`pool` plain object and optional `pool.strategy`).
+pub fn pool(body: &Value) -> VResult {
+    let Some(b) = plain_object(Some(body)) else {
+        return Ok(());
+    };
+    if !b.contains_key("pool") {
+        return Ok(());
+    }
+    let Some(pool) = plain_object(b.get("pool")) else {
+        return Err(bad("invalid_pool", "pool 必须是对象"));
+    };
+    optional_pool_strategy(
+        pool,
+        "invalid_pool",
+        "pool.strategy 必须是 balanced、fill 或 cache_first",
+    )
+}
+
 /// codex-route.mjs:124 `validateInferenceWebsocketPatch` (both `websocket` and `codex` sections).
 pub fn websocket(body: &Value) -> VResult {
     let Some(b) = plain_object(Some(body)) else {
@@ -190,21 +227,11 @@ pub fn websocket(body: &Value) -> VResult {
         let Some(pool) = plain_object(Some(p)) else {
             return Err(bad("invalid_codex_pool", "codex.pool 必须是对象"));
         };
-        if let Some(strat) = pool
-            .get("strategy")
-            .filter(|v| !v.is_null() && v.as_str() != Some(""))
-        {
-            let s = strat.as_str().map(|x| lower(trim(x))).unwrap_or_default();
-            if !matches!(
-                s.as_str(),
-                "balanced" | "fill" | "cache_first" | "least_inflight_swrr" | "round_robin"
-            ) {
-                return Err(bad(
-                    "invalid_codex_pool",
-                    "codex.pool.strategy 必须是 balanced、fill 或 cache_first",
-                ));
-            }
-        }
+        optional_pool_strategy(
+            pool,
+            "invalid_codex_pool",
+            "codex.pool.strategy 必须是 balanced、fill 或 cache_first",
+        )?;
     }
     if let Some(q) = codex.get("quota") {
         let Some(qm) = plain_object(Some(q)) else {
@@ -379,15 +406,11 @@ pub fn gemini(body: &Value) -> VResult {
         let Some(pool) = plain_object(Some(p)) else {
             return Err(bad(code, "gemini.pool 必须是对象"));
         };
-        if let Some(s) = pool.get("strategy") {
-            let ok = matches!(s, Value::String(x) if ["balanced", "fill", "cache_first", "round_robin", "least_inflight_swrr"].contains(&x.as_str()));
-            if !ok {
-                return Err(bad(
-                    code,
-                    "gemini.pool.strategy 必须是 balanced、fill 或 cache_first",
-                ));
-            }
-        }
+        optional_pool_strategy(
+            pool,
+            code,
+            "gemini.pool.strategy 必须是 balanced、fill 或 cache_first",
+        )?;
         v_int(pool, "accounts_per_daemon", 1.0, 256.0, path, code)?;
         v_bool(pool, "daemon_fault_isolation", path, code)?;
         v_int(pool, "max_concurrency_per_account", 1.0, 64.0, path, code)?;

@@ -10,6 +10,7 @@ import {
   XCircle,
   type LucideIcon,
 } from 'lucide-react'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import type { LogsFilterState } from '../search'
@@ -136,7 +137,7 @@ export function QuickFiltersBar({
           value={searchTerm}
           onChange={(event) => setSearchTerm(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === 'Enter' && onSubmit) {
+            if (onSubmit && consumeSubmitEnter(event)) {
               const trimmed = searchTerm.trim() || undefined
               const next = { ...filters, q: trimmed }
               onChange(next)

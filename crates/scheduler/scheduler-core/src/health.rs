@@ -308,20 +308,48 @@ fn is_account_level_403_auth_error(failure: &FailureReport) -> bool {
     ACCOUNT_AUTH_TOKENS.iter().any(|tok| hay.contains(tok))
 }
 
+/// Return `resets_at_ms` when it represents a rate-limit / rejected-window reset rather than an
+/// allowed 5h/7d/7d_oi rolling window reset timestamp that leaked into `resets_at_ms`.
+fn effective_rate_limit_reset_ms(q: &QuotaHeaders) -> Option<u64> {
+    let r = q.resets_at_ms?;
+    let matches_rejected = (q.rejected_5h && q.reset_5h_at_ms == Some(r))
+        || (q.rejected_7d && q.reset_7d_at_ms == Some(r))
+        || (q.rejected_fable_7d && q.reset_fable_7d_at_ms == Some(r));
+    let matches_allowed = (!q.rejected_5h && q.reset_5h_at_ms == Some(r))
+        || (!q.rejected_7d && q.reset_7d_at_ms == Some(r))
+        || (!q.rejected_fable_7d && q.reset_fable_7d_at_ms == Some(r));
+    if matches_allowed && !matches_rejected {
+        return None;
+    }
+    Some(r)
+}
+
 /// Apply upstream quota response headers to a node's runtime state.
 pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     let mut st = node_rt.inner.lock();
     if let Some(p5) = headers.quota_util_5h_pct {
         st.quota_util_5h_pct = p5.clamp(0.0, 100.0);
+        st.quota_5h_fallback_expires_at_ms = None;
     }
     if let Some(p7) = headers.quota_util_7d_pct {
         st.quota_util_7d_pct = p7.clamp(0.0, 100.0);
+        st.quota_7d_fallback_expires_at_ms = None;
     }
     if let Some(r5) = headers.reset_5h_at_ms.filter(|&ts| ts > 0) {
         st.quota_reset_5h_at_ms = Some(r5);
+        st.quota_5h_fallback_expires_at_ms = None;
     }
     if let Some(r7) = headers.reset_7d_at_ms.filter(|&ts| ts > 0) {
         st.quota_reset_7d_at_ms = Some(r7);
+        st.quota_7d_fallback_expires_at_ms = None;
+    }
+    if let Some(pf) = headers.quota_util_fable_7d_pct {
+        st.quota_fable_util_7d_pct = pf.clamp(0.0, 100.0);
+        st.quota_fable_7d_fallback_expires_at_ms = None;
+    }
+    if let Some(rf) = headers.reset_fable_7d_at_ms.filter(|&ts| ts > 0) {
+        st.quota_reset_fable_7d_at_ms = Some(rf);
+        st.quota_fable_7d_fallback_expires_at_ms = None;
     }
     st.sync_fast(&node_rt.fast);
 }
@@ -352,11 +380,14 @@ pub fn earliest_wakeup_for_node(node_rt: &NodeRuntimeState, now_ms: u64) -> Opti
     for mc in st.model_group_cooldowns.values() {
         consider(mc.until_ms);
     }
-    if let Some(r5) = st.quota_reset_5h_at_ms {
+    if let Some(r5) = st.effective_quota_5h_reset_at_ms() {
         consider(r5);
     }
-    if let Some(r7) = st.quota_reset_7d_at_ms {
+    if let Some(r7) = st.effective_quota_7d_reset_at_ms() {
         consider(r7);
+    }
+    if let Some(rf) = st.effective_quota_fable_7d_reset_at_ms() {
+        consider(rf);
     }
     for q in st.model_group_quotas.values() {
         if let Some(p) = q.paused_until_ms {
@@ -520,7 +551,9 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     }
 
-    if let Some(qh) = &failure.quota_headers {
+    if let Some(qh) = &failure.quota_headers
+        && !qh.skip_live_telemetry
+    {
         apply_quota_headers(&node_rt, qh);
     }
 
@@ -673,7 +706,7 @@ pub fn apply_failure(
                 let header_reset_ms = failure
                     .quota_headers
                     .as_ref()
-                    .and_then(|q| q.resets_at_ms)
+                    .and_then(effective_rate_limit_reset_ms)
                     .filter(|&r| r > now_ms)
                     .map(|r| r.saturating_sub(now_ms).max(1_000));
                 let retry_ms = header_reset_ms
@@ -890,7 +923,7 @@ pub fn apply_failure(
                 let deterministic_overload = failure
                     .quota_headers
                     .as_ref()
-                    .and_then(|q| q.resets_at_ms)
+                    .and_then(effective_rate_limit_reset_ms)
                     .is_some_and(|r| r > now_ms)
                     || failure
                         .retry_after_sec
@@ -1059,7 +1092,7 @@ pub fn apply_failure(
                     let dur_ms = failure
                         .quota_headers
                         .as_ref()
-                        .and_then(|q| q.resets_at_ms)
+                        .and_then(effective_rate_limit_reset_ms)
                         .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                         .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                         .unwrap_or(
@@ -1085,7 +1118,7 @@ pub fn apply_failure(
                     let dur_ms = failure
                         .quota_headers
                         .as_ref()
-                        .and_then(|q| q.resets_at_ms)
+                        .and_then(effective_rate_limit_reset_ms)
                         .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                         .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                         .unwrap_or(
@@ -1134,7 +1167,7 @@ pub fn apply_failure(
                     let dur_ms = failure
                         .quota_headers
                         .as_ref()
-                        .and_then(|q| q.resets_at_ms)
+                        .and_then(effective_rate_limit_reset_ms)
                         .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                         .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                         .unwrap_or(
@@ -1185,7 +1218,7 @@ pub fn apply_failure(
                 let dur_ms = failure
                     .quota_headers
                     .as_ref()
-                    .and_then(|q| q.resets_at_ms)
+                    .and_then(effective_rate_limit_reset_ms)
                     .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                     .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
                     .unwrap_or(ladder_ms);

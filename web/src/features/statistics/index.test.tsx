@@ -135,7 +135,7 @@ describe('statistics duration card', () => {
     overviewState.todayAvgDurationMs = null
     overviewState.yesterdayAvgDurationMs = null
     const card = responseCard(renderToStaticMarkup(<StatisticsPage />))
-    expect(card).toContain('>—</h3>')
+    expect(card).toContain('>—</p>')
     expect(card).not.toContain('0ms')
   })
 
@@ -144,7 +144,7 @@ describe('statistics duration card', () => {
     overviewState.yesterdayAvgDurationMs = null
     const card = responseCard(renderToStaticMarkup(<StatisticsPage />))
     expect(card).toContain('>0ms<')
-    expect(card).not.toContain('>—</h3>')
+    expect(card).not.toContain('>—</p>')
   })
 
   it('keeps a real decrease pointed down', () => {

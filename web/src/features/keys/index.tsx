@@ -70,6 +70,7 @@ export function KeysPage() {
   if (statsId && !statsOpened) setStatsOpened(true)
   const [rotateId, setRotateId] = useState('')
   const [revealed, setRevealed] = useState<RevealedKey | null>(null)
+  const [resetId, setResetId] = useState('')
   const [delId, setDelId] = useState('')
   const dialogOpen = createOpen || !!editId
   const channels = useQuery({
@@ -87,6 +88,7 @@ export function KeysPage() {
   const keys = q.data?.keys || []
   const editing = keys.find((k) => k.id === editId) || null
   const rotating = keys.find((k) => k.id === rotateId) || null
+  const resetting = keys.find((k) => k.id === resetId) || null
   const refresh = () =>
     Promise.all([
       qc.invalidateQueries({ queryKey: apiKeysQueryOptions().queryKey }),
@@ -148,6 +150,7 @@ export function KeysPage() {
       }),
     onSuccess: async () => {
       toast.success('额度已清零')
+      setResetId('')
       await refresh()
     },
     onError: (error: Error) => toast.error(error.message),
@@ -305,7 +308,7 @@ export function KeysPage() {
                       enable: k.status === 'disabled',
                     })
                   }
-                  onReset={() => resetQuota.mutate(k.id)}
+                  onReset={() => setResetId(k.id)}
                   onDelete={() => setDelId(k.id)}
                 />
               ))}
@@ -369,19 +372,42 @@ export function KeysPage() {
       ) : null}
       <ConfirmDialog
         open={!!rotateId}
-        onOpenChange={() => setRotateId('')}
+        onOpenChange={(open) => {
+          if (!open && !rotate.isPending) setRotateId('')
+        }}
         title='换新密钥'
         desc={`${rotating?.name || rotateId} · 这条密钥建库时只留了哈希，明文取不回来。换新会立刻让旧值失效（客户端会收到 401），名称 / 分类 / 并发 / 额度 / 统计都保留。`}
         confirmText='换新'
         cancelBtnText='取消'
         isLoading={rotate.isPending}
         handleConfirm={() => {
-          if (rotateId) rotate.mutate(rotateId)
+          if (rotateId && !rotate.isPending) rotate.mutate(rotateId)
+        }}
+      />
+      <ConfirmDialog
+        open={!!resetId}
+        onOpenChange={(open) => {
+          if (!open && !resetQuota.isPending) setResetId('')
+        }}
+        title='清零密钥配额'
+        desc={
+          resetId
+            ? `将清零密钥「${resetting?.name || resetId}」的已用请求数与已用额度统计，操作不可撤销；此前额度耗尽的密钥可能恢复可用。`
+            : ''
+        }
+        confirmText='清零配额'
+        cancelBtnText='取消'
+        destructive
+        isLoading={resetQuota.isPending}
+        handleConfirm={() => {
+          if (resetId && !resetQuota.isPending) resetQuota.mutate(resetId)
         }}
       />
       <ConfirmDialog
         open={!!delId}
-        onOpenChange={() => setDelId('')}
+        onOpenChange={(open) => {
+          if (!open && !remove.isPending) setDelId('')
+        }}
         title='删除密钥'
         desc='删除后立即失效，客户端再用该 key 将收到 401。'
         confirmText='删除'
@@ -389,7 +415,7 @@ export function KeysPage() {
         destructive
         isLoading={remove.isPending}
         handleConfirm={() => {
-          if (delId) remove.mutate(delId)
+          if (delId && !remove.isPending) remove.mutate(delId)
         }}
       />
     </PageHeader>

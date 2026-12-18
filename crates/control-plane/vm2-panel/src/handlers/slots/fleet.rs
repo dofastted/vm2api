@@ -229,6 +229,7 @@ pub async fn export_package(
         ),
         Some(vm) => match vm2_slot::package::export_vm_package(
             &lc.deps.project_root,
+            &lc.deps.env,
             &vm,
             rt.proxies(),
             lc.deps.clock.now_ms(),

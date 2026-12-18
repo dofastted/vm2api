@@ -228,7 +228,7 @@ export function ProxyOverview({
                     }
                     title={`${c.label}：${c.proxies.length} 条代理，当前筛选下空位 ${c.free}。点击筛选该地区`}
                     className={cn(
-                      '-mx-1 mb-1.5 flex items-baseline gap-1.5 rounded px-1 text-[11px] whitespace-nowrap transition-colors hover:bg-accent/60',
+                      'relative -mx-1 mb-1.5 flex min-h-6 items-baseline gap-1.5 rounded px-1 text-[11px] whitespace-nowrap transition-colors hover:bg-accent/60 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
                       on ? 'text-primary' : 'text-muted-foreground'
                     )}
                   >
@@ -299,7 +299,12 @@ export function ProxyOverview({
               </span>
             ) : null}
           </h4>
-          <div className='flex min-w-0 flex-1 gap-1 overflow-x-auto'>
+          <div
+            tabIndex={0}
+            role='region'
+            aria-label='待接代理槽位列表'
+            className='flex min-w-0 flex-1 gap-1 overflow-x-auto rounded-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+          >
             {loose.map((v) => (
               <VmChip
                 key={v.id}

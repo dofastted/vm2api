@@ -10,7 +10,7 @@ const state = vi.hoisted(() => ({
   cursor: 0,
   refCursor: 0,
   effects: [] as Array<() => void | (() => void)>,
-  layouts: [] as Array<() => void>,
+  layouts: [] as Array<() => void | (() => void)>,
   fields: [] as Array<Parameters<typeof PreviewField>[0]>,
 }))
 
@@ -32,7 +32,8 @@ vi.mock('react', async (importOriginal) => ({
     return state.refs[index]
   },
   useEffect: (effect: () => void | (() => void)) => state.effects.push(effect),
-  useLayoutEffect: (effect: () => void) => state.layouts.push(effect),
+  useLayoutEffect: (effect: () => void | (() => void)) =>
+    state.layouts.push(effect),
 }))
 vi.mock('./crag-preview-field', () => ({
   PreviewField: (props: Parameters<typeof PreviewField>[0]) => {
@@ -104,6 +105,7 @@ beforeEach(() => {
   vi.stubGlobal('document', {
     referrer: '',
     documentElement: {
+      style: { colorScheme: '' },
       classList: {
         contains: (name: string) => classes.has(name),
         add: (...names: string[]) => names.forEach((name) => classes.add(name)),
@@ -119,7 +121,12 @@ beforeEach(() => {
     })
   )
   render()
-  cleanup = state.effects[0]()
+  const initialLayoutCleanup = state.layouts[0]?.()
+  const effectCleanup = state.effects[0]?.()
+  cleanup = () => {
+    effectCleanup?.()
+    initialLayoutCleanup?.()
+  }
 })
 
 afterEach(() => {
@@ -451,5 +458,26 @@ describe('preview parent channel', () => {
       },
       origin
     )
+  })
+
+  it('applies hash ?theme=light and color-scheme on initial layout before message arrives and removes animate-pulse', () => {
+    expect(html).not.toContain('animate-pulse')
+    cleanup?.()
+    classes = new Set(['dark'])
+    Object.defineProperty(window, 'location', {
+      value: {
+        ancestorOrigins: [origin],
+        search: '',
+        hash: '#/crag-preview?theme=light',
+      },
+      configurable: true,
+    })
+    render()
+    const cleanLayout = state.layouts[0]?.()
+    expect(classes.has('light')).toBe(true)
+    expect(classes.has('dark')).toBe(false)
+    expect(document.documentElement.style.colorScheme).toBe('light')
+    cleanLayout?.()
+    expect(classes.has('dark')).toBe(true)
   })
 })

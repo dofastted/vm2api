@@ -44,6 +44,7 @@ import {
   COMPUTER_SOURCE_OPTIONS,
   claudeComputerFields,
   computerSourceBlockedReason,
+  createLocaleField,
   databaseCountForOs,
 } from '@/features/specs/custom-spec-model'
 import {
@@ -489,7 +490,12 @@ export function useCreateVmDraft({
             id,
             ...(typedName ? { name: typedName } : {}),
             kernel: effectiveKernel,
-            locale,
+            // 自定义规格且没手选语言：不发，让规格预设生效（后端：手选 > 预设 > 默认）。
+            ...createLocaleField({
+              source: platform === 'anthropic' ? computerSource : 'builtin',
+              localeOverride,
+              locale,
+            }),
             // 「自动」是纯 UI 哨兵值，不发给后端。
             region: region === VM_REGION_AUTO ? undefined : region,
             // 并发、权重不在创建时定：后端按设置里的全局默认（Claude / OpenAI 各自）填。

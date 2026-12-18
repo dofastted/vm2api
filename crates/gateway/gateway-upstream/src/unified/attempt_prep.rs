@@ -6,20 +6,73 @@
 //! lease release and Drop scope semantics.
 
 use super::{
-    AnthropicSanitizerConfig, ApiEndpointRecord, Arc, AttemptDraft, CanonicalStreamError,
-    ClientOrigin, CompactString, FailoverRunner, GatewayError, GeminiSessionAcp,
-    GeminiToolContinuationEntry, GeminiWafConfig, HeaderMap, InboundEndpointKind, Instant,
-    NativeRedactor, NormalizedFlatRequest, OfficialCcOriginTier, ParsedInbound,
-    PlatformPreSanitizer, PoolId, ProtoCacheTtl, RemoteImageMaterializeOptions,
-    ResolvedPromptPolicy, SanitizerChannel, SanitizerPrefixCommit, SlotContext, TargetChannel,
-    UnifiedRequestContext, Value, VmRuntimeRecord, WireError, WireProtocol,
-    apply_pool_prompt_policy_to_draft, build_unified_outbound_epoch,
-    derive_scoped_gemini_conversation_id_with_reset, gemini_attempt_is_zero_mode,
-    has_compact_header, is_compact_flat_request, lookup_session_last_message_id,
-    materialize_remote_image_sources, populate_acp_extra_fields, resolve_slot_prompt_flags,
-    resolve_stable_outbound_epoch_generation, restore_gemini_idless_continuation_call_ids,
-    run_sanitizer_with_prefix_cache, trim_compact_flat_draft,
+    AcquireRequest, AnthropicSanitizerConfig, ApiEndpointRecord, ApiKeyScope, Arc, AttemptDraft,
+    CanonicalStreamError, ClientOrigin, CompactString, FailoverRunner, GatewayError,
+    GeminiSessionAcp, GeminiToolContinuationEntry, GeminiTransportOverride, GeminiWafConfig,
+    GoogleAiPlanConfig, GoogleAiPlanTransportMode, HeaderMap, InboundEndpointKind, Instant,
+    ModelFamily, NativeRedactor, NodeKey, NodeType, NormalizedFlatRequest, OfficialCcOriginTier,
+    ParsedInbound, PlatformPreSanitizer, PoolBindingMode, PoolId, ProtoCacheTtl,
+    RemoteImageMaterializeOptions, ResolvedPromptPolicy, SanitizerChannel, SanitizerPrefixCommit,
+    SlotContext, TargetChannel, UnifiedRequestContext, Value, VmRuntimeRecord, WireError,
+    WireProtocol, apply_pool_prompt_policy_to_draft, build_unified_outbound_epoch,
+    collect_model_gated_nodes_for_request, derive_scoped_gemini_conversation_id_with_reset,
+    gemini_attempt_is_zero_mode, has_compact_header, is_codex_compaction_request,
+    is_compact_flat_request, is_google_ai_plan_model, lookup_session_last_message_id,
+    materialize_remote_image_sources, populate_acp_extra_fields, quota_reads,
+    request_prep::AnthropicPromptRisk, resolve_continuing_node_keys_for_family,
+    resolve_gemini_target_channel_plan, resolve_legacy_allowed_node_keys_for_request,
+    resolve_slot_prompt_flags, resolve_stable_outbound_epoch_generation,
+    restore_gemini_idless_continuation_call_ids, run_sanitizer_with_prefix_cache,
+    trim_compact_flat_draft,
 };
+
+pub(super) fn is_model_only_from_overlay(
+    snap: &scheduler_core::snapshot::IndexedSnapshot,
+    node_key: &str,
+    requested_model: &str,
+    gap_canonical_model: Option<&str>,
+) -> bool {
+    snap.is_model_only_from_overlay(node_key, requested_model)
+        || gap_canonical_model.is_some_and(|canon| snap.is_model_only_from_overlay(node_key, canon))
+}
+
+pub(super) struct AcquireRequestBuildCtx<'a> {
+    pub(super) ctx: &'a UnifiedRequestContext,
+    pub(super) facts: &'a gateway_ir::RoutingFacts,
+    pub(super) inbound_proto: WireProtocol,
+    pub(super) model_family: ModelFamily,
+    pub(super) origin_pool_id: &'a PoolId,
+    pub(super) jev_downgrade_pool_id: Option<&'a PoolId>,
+    pub(super) panel_diagnostics: bool,
+    pub(super) pinned_node_key: Option<&'a NodeKey>,
+    pub(super) active_file_pin: Option<&'a NodeKey>,
+    pub(super) sched_model: &'a str,
+    pub(super) gap_canonical_model: Option<&'static str>,
+    pub(super) gap_client: Option<&'a Arc<crate::google_ai_plan::GoogleAiPlanClient>>,
+    pub(super) gap_config: &'a GoogleAiPlanConfig,
+    pub(super) gemini_transport_override: Option<GeminiTransportOverride>,
+    pub(super) inbound_body_json: &'a Value,
+    pub(super) has_previous_response_id: bool,
+    pub(super) is_ephemeral_probe: bool,
+    pub(super) has_stable_scheduler_session: bool,
+    pub(super) codex_skip_session_gate: bool,
+    pub(super) derived_skip_session_gate: bool,
+    pub(super) scheduler_request_id: &'a CompactString,
+    pub(super) machine_id: Option<&'a CompactString>,
+    pub(super) session_id: &'a CompactString,
+    pub(super) effective_legacy_session_id: Option<&'a CompactString>,
+    pub(super) effective_session_id_source: Option<&'a CompactString>,
+    pub(super) effective_parent_session_id: Option<&'a CompactString>,
+    pub(super) keep_pin_on_model_gate: bool,
+    pub(super) session_affinity_first: bool,
+    pub(super) gemini_quota_group: Option<&'a CompactString>,
+    pub(super) gemini_model_group: Option<&'a CompactString>,
+    pub(super) anthropic_prompt_risk: Option<AnthropicPromptRisk>,
+    pub(super) quota_turn: Option<&'a quota_reads::QuotaTurn>,
+    pub(super) has_trailing_tool_results: bool,
+    pub(super) afo_buyer_scope: Option<&'a gateway_store::AfoBuyerScope>,
+    pub(super) deadline: Instant,
+}
 
 pub(super) struct AttemptPrepInput<'a> {
     pub(super) ctx: &'a UnifiedRequestContext,
@@ -571,6 +624,10 @@ impl FailoverRunner {
                 .or_else(|| v.is_kvm.then_some(CompactString::const_new("linux")))
         });
         let effective_work_root = vm_rec.as_ref().and_then(|v| v.slot_work_root.clone());
+        let slot_guest_home = vm_rec.as_ref().and_then(|v| v.slot_guest_home.clone());
+        let crag_memory_aligns_to_caller_cwd = vm_rec.as_ref().is_some_and(|v| {
+            super::request_prep::vm_supports_caller_cwd_memory_align(self.engine(), v)
+        });
         let api_model_override = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
             ep_rec.as_ref().map(|ep| {
                 CompactString::from(
@@ -611,6 +668,8 @@ impl FailoverRunner {
             virtual_cwd,
             slot_os_family,
             effective_work_root,
+            slot_guest_home,
+            crag_memory_aligns_to_caller_cwd,
             persona_preset: resolved_persona_preset,
             model_override: api_model_override.map(|s| s.to_string()).or_else(|| {
                 (target_channel == TargetChannel::CodexOAuth)
@@ -716,5 +775,242 @@ impl FailoverRunner {
             }
         }
         Ok(Arc::new(parsed))
+    }
+
+    pub(super) fn build_unified_acquire_request(
+        &self,
+        acq: &AcquireRequestBuildCtx<'_>,
+        attempt_no: u32,
+        mut excluded: Vec<NodeKey>,
+        transient_tried: Vec<NodeKey>,
+        runtime_model_gated: &[NodeKey],
+        disable_queue: bool,
+    ) -> AcquireRequest {
+        let (pool_binding_mode, default_pool_id, allowed_pool_ids) = acq
+            .ctx
+            .api_key
+            .resolve_scheduler_pool_scope(acq.origin_pool_id);
+        let (mut allowed_node_keys, sched_owner_id, strict_tenant_only) =
+            if let Some(scope) = acq.afo_buyer_scope {
+                let (owner, strict) = scope.resolve_scheduler_owner_scope(acq.model_family);
+                (
+                    scope.resolve_allowed_node_keys(acq.model_family),
+                    owner,
+                    strict,
+                )
+            } else {
+                let allowed_node_keys: Vec<NodeKey> = if acq.panel_diagnostics
+                    || pool_binding_mode == PoolBindingMode::StrictPool
+                    || !allowed_pool_ids.is_empty()
+                {
+                    // Pool-bound keys authorize membership via the resolved pool; never intersect stale allowed_vms.
+                    Vec::new()
+                } else {
+                    resolve_legacy_allowed_node_keys_for_request(
+                        &acq.ctx.api_key,
+                        acq.model_family,
+                        Some(acq.inbound_proto),
+                        Some(acq.facts.requested_model.as_str()),
+                        self.fleet_store().as_ref(),
+                    )
+                };
+                let (owner, strict) = acq
+                    .ctx
+                    .api_key
+                    .resolve_scheduler_owner_scope(acq.panel_diagnostics);
+                (allowed_node_keys, owner, strict)
+            };
+        if acq.pinned_node_key.is_none() {
+            if let Some(file_nk) = acq.active_file_pin {
+                if allowed_node_keys.is_empty() {
+                    allowed_node_keys.push(file_nk.clone());
+                } else if allowed_node_keys.contains(file_nk) {
+                    allowed_node_keys.retain(|nk| nk == file_nk);
+                } else {
+                    allowed_node_keys = vec![CompactString::const_new(
+                        gateway_store::NO_ELIGIBLE_NODE_SENTINEL,
+                    )];
+                }
+            }
+        }
+        let mut allowed_models = acq
+            .ctx
+            .api_key
+            .effective_scheduler_allowed_models(acq.sched_model);
+        if acq.sched_model != acq.facts.requested_model.as_str()
+            && acq.ctx.api_key.allows_model(&acq.facts.requested_model)
+            && !allowed_models.is_empty()
+            && !allowed_models
+                .iter()
+                .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(acq.sched_model))
+        {
+            allowed_models.push(CompactString::from(acq.sched_model));
+        }
+        let lower_model = acq.facts.requested_model.to_ascii_lowercase();
+        let now_ms = self.engine().now_ms();
+        let mut model_gated_node_keys = collect_model_gated_nodes_for_request(
+            self.fleet_store().as_ref(),
+            acq.facts.requested_model.as_str(),
+            acq.pinned_node_key,
+            acq.model_family,
+            now_ms,
+        );
+        for nk in runtime_model_gated {
+            if !model_gated_node_keys.contains(nk) {
+                model_gated_node_keys.push(nk.clone());
+            }
+        }
+        for nk in &model_gated_node_keys {
+            if acq.pinned_node_key != Some(nk) && !excluded.contains(nk) {
+                excluded.push(nk.clone());
+            }
+        }
+        // Google AI Plan / dual-transport candidate filtering:
+        // - Standalone `GoogleAiPlanOnly`: only GeminiEnv accounts with ready Google AI Plan OAuth credentials.
+        // - Explicit `CragGeminiOnly`: exclude standalone-only Google AI Plan accounts.
+        // - Normal routes: exclude standalone-only or strict `google_ai_plan` accounts when the
+        //   requested model is outside the 4-model catalog or Google AI Plan OAuth is not ready.
+        if let Some(gap) = acq.gap_client {
+            let gap_store = gap.store();
+            let model_in_gap_catalog = is_google_ai_plan_model(acq.facts.requested_model.as_str());
+            let snap = self.engine().config_snapshot();
+            let snap_nodes = &snap.raw.nodes;
+            for n in snap_nodes {
+                if acq.pinned_node_key == Some(&n.node_key) {
+                    continue;
+                }
+                let should_exclude = match acq.gemini_transport_override {
+                    Some(GeminiTransportOverride::GoogleAiPlanOnly) => {
+                        n.node_type != NodeType::GeminiEnv
+                            || !gap_store.is_account_ready(n.node_id.as_str())
+                    }
+                    Some(GeminiTransportOverride::CragGeminiOnly) => {
+                        n.node_type == NodeType::GeminiEnv
+                            && (gap_store.is_standalone_env(n.node_id.as_str())
+                                || self.engine().is_node_crag_unavailable(n.node_key.as_str())
+                                || is_model_only_from_overlay(
+                                    &snap,
+                                    n.node_key.as_str(),
+                                    acq.facts.requested_model.as_str(),
+                                    acq.gap_canonical_model,
+                                ))
+                    }
+                    None => {
+                        if n.node_type == NodeType::GeminiEnv {
+                            let eid = n.node_id.as_str();
+                            let is_standalone = gap_store.is_standalone_env(eid);
+                            let strict_gap = gap_store.get_transport_mode(eid)
+                                == GoogleAiPlanTransportMode::GoogleAiPlan;
+                            if is_standalone || strict_gap {
+                                !model_in_gap_catalog || !gap_store.is_account_ready(eid)
+                            } else {
+                                let (planned_ch, _) = resolve_gemini_target_channel_plan(
+                                    eid,
+                                    acq.facts.requested_model.as_str(),
+                                    None,
+                                    Some(gap.as_ref()),
+                                    acq.gap_config,
+                                );
+                                planned_ch == TargetChannel::GeminiCrag
+                                    && (self.engine().is_node_crag_unavailable(n.node_key.as_str())
+                                        || is_model_only_from_overlay(
+                                            &snap,
+                                            n.node_key.as_str(),
+                                            acq.facts.requested_model.as_str(),
+                                            acq.gap_canonical_model,
+                                        ))
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if should_exclude && !excluded.contains(&n.node_key) {
+                    excluded.push(n.node_key.clone());
+                }
+            }
+        }
+        // Codex compaction snapshots (foreground or async V2 background) have no state
+        // dependency on the in-flight main turn; FIFO-serializing them stalls the whole
+        // conversation for the compaction duration (#4181).
+        let is_codex_compaction = acq.model_family == ModelFamily::Openai
+            && !acq.has_previous_response_id
+            && is_codex_compaction_request(&acq.ctx.headers, acq.inbound_body_json);
+        let skip_session_gate = acq.panel_diagnostics
+            || acq.is_ephemeral_probe
+            || !acq.has_stable_scheduler_session
+            || acq.codex_skip_session_gate
+            || acq.derived_skip_session_gate
+            || is_codex_compaction;
+        let continuing_node_keys = resolve_continuing_node_keys_for_family(
+            self.engine(),
+            acq.has_stable_scheduler_session,
+            acq.model_family,
+            &acq.ctx.api_key.id,
+            acq.session_id.as_str(),
+        );
+        let (anthropic_is_large_cold, anthropic_uncached_tokens) = acq
+            .anthropic_prompt_risk
+            .map(|risk| risk.for_attempt(attempt_no))
+            .unwrap_or((false, None));
+        AcquireRequest {
+            request_id: acq.scheduler_request_id.clone(),
+            attempt_no,
+            controller_epoch: self.config().controller_epoch.clone(),
+            min_config_version: self.config().min_config_version,
+            origin_pool_id: acq.origin_pool_id.clone(),
+            jev_downgrade_pool_id: acq.jev_downgrade_pool_id.cloned(),
+            api_key_scope: ApiKeyScope {
+                api_key_id: acq.ctx.api_key.id.clone(),
+                pool_binding_mode,
+                default_pool_id,
+                allowed_pool_ids,
+                allowed_models,
+                owner_id: sched_owner_id,
+                strict_tenant_only,
+                allowed_node_keys,
+            },
+            model: CompactString::from(acq.sched_model),
+            model_family: acq.model_family,
+            protocol: CompactString::from(acq.inbound_proto.as_str()),
+            // On failover `switch_to` (`attempt_no > 1`), clear sticky `machine_id` so a bad/full
+            // machine affinity never pins retries onto the failing node!
+            machine_id: if attempt_no > 1 {
+                None
+            } else {
+                acq.machine_id.cloned()
+            },
+            session_id: acq.session_id.clone(),
+            legacy_session_id: acq.effective_legacy_session_id.cloned(),
+            session_id_source: acq.effective_session_id_source.cloned(),
+            parent_session_id: acq.effective_parent_session_id.cloned(),
+            is_ephemeral_probe: acq.is_ephemeral_probe,
+            no_queue: disable_queue,
+            is_admin_diagnostic: acq.panel_diagnostics,
+            pin_node_key: acq.pinned_node_key.cloned(),
+            exclude_nodes: excluded,
+            transient_tried_nodes: transient_tried,
+            keep_pin_on_model_gate: acq.keep_pin_on_model_gate,
+            model_gated_node_keys,
+            skip_session_gate,
+            session_affinity_first: acq.session_affinity_first,
+            continuing_node_keys,
+            quota_group: acq.gemini_quota_group.cloned(),
+            is_large_cold: anthropic_is_large_cold,
+            estimated_uncached_tokens: anthropic_uncached_tokens,
+            verified_quota_read: acq.quota_turn.and_then(|turn| turn.read.clone()),
+            is_tool_continuation: acq.has_trailing_tool_results || acq.has_previous_response_id,
+            // Matches `isFableModel` in `src/lib/pool/upstream-error-policy.mjs:208` (`cc_native.rs:939`):
+            // never misclassify `claude-opus-*` as Max-only Fable!
+            is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),
+            model_group: acq.gemini_model_group.map(ToString::to_string),
+            bypass_model_group_quota: acq.panel_diagnostics && acq.pinned_node_key.is_some(),
+            max_wait_ms: Some(
+                acq.deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64,
+            ),
+        }
     }
 }

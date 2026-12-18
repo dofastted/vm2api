@@ -9,7 +9,7 @@ WORKDIR /src/web
 COPY web/package.json web/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY web/ ./
-RUN pnpm build
+RUN pnpm build && node scripts/compress-dist.mjs
 
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS helpers
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64

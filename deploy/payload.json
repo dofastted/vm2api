@@ -1,6 +1,6 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.17-codex-kernel-0.5.20",
+  "release": "payload-2026.12.19-kin-computer-3",
   "crag_release": "payload-2026.12.18-crag-6.0.34",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
@@ -71,8 +71,8 @@
     {
       "path": "bin/kin-computer",
       "asset": "kin-computer",
-      "size": 5515480,
-      "sha256": "930d6c6e3e1da4cafe6d29359e5f20865d5e86c594e8542d2d5f85d5771a4687"
+      "size": 5675224,
+      "sha256": "c7cf82e42f932353c5f6bd1396b8a524a3b27f02bcd07c9b87c9b024ead4bf45"
     },
     {
       "path": "bin/kin-worker",

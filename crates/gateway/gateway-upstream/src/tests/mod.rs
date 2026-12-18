@@ -10,6 +10,7 @@ mod inbound_gates_and_count_tokens;
 mod routing_and_policy;
 mod unified_observability_and_codex;
 mod unified_raw_sse;
+mod wrap_inline_quota;
 
 use super::*;
 use async_trait::async_trait;

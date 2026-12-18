@@ -81,40 +81,6 @@ export type DebugResponseCapture = {
   truncated: boolean
 }
 
-export type RequestAttempt = {
-  id?: number
-  request_id?: string
-  attempt_no?: number
-  vm_id?: string | null
-  account_id?: string | null
-  model?: string | null
-  selection_reason?: string | null
-  started_at?: string
-  completed_at?: string | null
-  upstream_status?: number | string | null
-  error_scope?: string | null
-  error_code?: string | null
-  upstream_type?: string | null
-  error_details?: Record<string, string | number | boolean> | null
-  action?: string | null
-  cooldown_until?: number | null
-  downstream_committed?: boolean
-  status?: number | string | null
-  terminal_state?: string | null
-  usage?: Record<string, unknown> | null
-  hop_request_id?: string | null
-  provider_run_id?: string | null
-  provider_turn_id?: string | null
-  provider_attempt_id?: number | null
-  provider_request_id?: string | null
-  wait_ms?: number | null
-  queue_wait_ms?: number | null
-  scheduling_ms?: number | null
-  ttft_ms?: number | null
-  latency_ms?: number | null
-  [key: string]: unknown
-}
-
 /** `GET /request-logs` normal 模式响应。debug 模式不返回 total/limit/offset。 */
 export type RequestLogsResponse = {
   mode?: 'normal' | 'debug'
@@ -181,8 +147,4 @@ export type ErrorCollection = {
 
 export type RequestLogDetailPayload = {
   item?: RequestLogItem
-}
-
-export type RequestLogAttemptsPayload = {
-  attempts?: RequestAttempt[]
 }

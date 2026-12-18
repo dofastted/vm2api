@@ -386,6 +386,13 @@ describe('Gemini account presentation', () => {
         'gemini-4-hydrogen-high',
       ])
     ).toBe('gemini-4-hydrogen')
+    expect(
+      defaultGeminiTestModel([
+        'gemini-3.8-flash-medium',
+        'gemini-helium-high',
+        'gemini-4-hydrogen-high',
+      ])
+    ).toBe('gemini-helium')
     expect(defaultGeminiTestModel(['gemini-3-flash', 'gemini-2.5-pro'])).toBe(
       'gemini-3-flash'
     )
@@ -413,6 +420,17 @@ describe('Gemini account presentation', () => {
     )
     expect(geminiInferenceErrorAction('gemini_oauth_required')).toContain(
       '重新完成官方 Google 授权'
+    )
+    // #4392: AGY "not logged in" maps here even when the RT refresh succeeded,
+    // so the copy must not claim the grant was revoked.
+    expect(geminiInferenceErrorAction('gemini_oauth_required')).not.toContain(
+      'invalid_grant'
+    )
+    expect(geminiInferenceErrorAction('gemini_oauth_required')).toContain(
+      'unified'
+    )
+    expect(geminiInferenceErrorLabel('gemini_oauth_required')).not.toContain(
+      'invalid_grant'
     )
     expect(geminiInferenceErrorAction('gemini_proxy_error')).toContain('SOCKS5')
     expect(geminiInferenceErrorAction('gemini_inference_failed')).toContain(

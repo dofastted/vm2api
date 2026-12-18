@@ -313,6 +313,12 @@ fn default_gemini_seed_models() -> Vec<Value> {
             &["low", "medium", "high"],
         ),
         (
+            "gemini-helium",
+            "Gemini Helium",
+            true,
+            &["minimal", "low", "medium", "high", "xhigh"],
+        ),
+        (
             "gemini-4-hydrogen",
             "Gemini 4 Hydrogen",
             true,
@@ -388,6 +394,16 @@ fn default_gemini_seed_models() -> Vec<Value> {
             let has_effort = *thinking && !efforts.is_empty();
             let has = |k: &str| has_effort && efforts.contains(&k);
             let xhigh = has("xhigh") || has("max");
+            let mut effort_caps = serde_json::Map::new();
+            effort_caps.insert("supported".to_owned(), json!(has_effort));
+            if has("minimal") {
+                effort_caps.insert("minimal".to_owned(), json!({ "supported": true }));
+            }
+            effort_caps.insert("low".to_owned(), json!({ "supported": has("low") }));
+            effort_caps.insert("medium".to_owned(), json!({ "supported": has("medium") }));
+            effort_caps.insert("high".to_owned(), json!({ "supported": has("high") }));
+            effort_caps.insert("xhigh".to_owned(), json!({ "supported": xhigh }));
+            effort_caps.insert("max".to_owned(), json!({ "supported": xhigh }));
             json!({
                 "id": id,
                 "object": "model",
@@ -408,14 +424,7 @@ fn default_gemini_seed_models() -> Vec<Value> {
                             "enabled": { "supported": thinking },
                         }
                     },
-                    "effort": {
-                        "supported": has_effort,
-                        "low": { "supported": has("low") },
-                        "medium": { "supported": has("medium") },
-                        "high": { "supported": has("high") },
-                        "xhigh": { "supported": xhigh },
-                        "max": { "supported": xhigh },
-                    }
+                    "effort": Value::Object(effort_caps)
                 }
             })
         })
@@ -569,9 +578,9 @@ fn model_allowed_by_pattern_list(patterns: &[CompactString], model_id: &str) -> 
         .strip_prefix("models/")
         .unwrap_or(model_id.trim());
     let bare = clean.strip_suffix("[1m]").unwrap_or(clean);
-    let lower = bare.to_ascii_lowercase();
+    let lower = canonicalize_gemini_catalog_lookup(bare);
     patterns.iter().any(|pat| {
-        let p = pat.trim().to_ascii_lowercase();
+        let p = canonicalize_gemini_catalog_lookup(pat);
         if p == "*" {
             return true;
         }
@@ -580,6 +589,17 @@ fn model_allowed_by_pattern_list(patterns: &[CompactString], model_id: &str) -> 
         }
         lower == p
     })
+}
+
+fn canonicalize_gemini_catalog_lookup(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "gemini-4-helium" {
+        "gemini-helium".to_owned()
+    } else if let Some(rest) = lower.strip_prefix("gemini-4-helium-") {
+        format!("gemini-helium-{rest}")
+    } else {
+        lower
+    }
 }
 
 fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) -> bool {
@@ -1118,11 +1138,11 @@ pub async fn handle_models_route(
     }
 
     if let Some(target_id) = single_model {
-        let want = target_id
+        let want_raw = target_id
             .trim()
             .strip_prefix("models/")
-            .unwrap_or(target_id.trim())
-            .to_ascii_lowercase();
+            .unwrap_or(target_id.trim());
+        let want = canonicalize_gemini_catalog_lookup(want_raw);
         let hit = catalog.into_iter().find(|m| {
             m.get("id")
                 .and_then(Value::as_str)

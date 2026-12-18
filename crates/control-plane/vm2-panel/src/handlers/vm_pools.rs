@@ -335,7 +335,7 @@ async fn sync_upsert(
             &pool.updated_at
         };
         tx.execute(
-            "INSERT INTO scheduler_pools (\n           id, slug, name, enabled, provider_scope, system_prompt_mode, created_at, updated_at\n         ) VALUES ($1, $2, $3, $4, 'anthropic', $5, $6, $7)",
+            "INSERT INTO scheduler_pools (\n           id, slug, name, enabled, provider_scope, intra_tier_strategy, system_prompt_mode, created_at, updated_at\n         ) VALUES ($1, $2, $3, $4, 'anthropic', 'inherit', $5, $6, $7)",
             &[
                 &pool.id,
                 &slug,

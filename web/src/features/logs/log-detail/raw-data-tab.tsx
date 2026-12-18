@@ -87,13 +87,6 @@ function sections(item: RequestLogItem): Section[] {
     },
     { id: 'response_headers', label: '响应头', value: res?.headers },
     { id: 'hop_meta', label: '链路元数据', value: item.hop_meta },
-    {
-      id: 'cache_continuity',
-      label: '缓存连续性',
-      value: item.cache_continuity,
-    },
-    { id: 'cache_prefix', label: '缓存前缀', value: item.cache_prefix },
-    { id: 'classifier', label: '分类器', value: item.classifier },
   ]
   if (item._truncated && present(item.preview)) {
     const sizeParts = [
@@ -164,6 +157,18 @@ export function RawDataTab({
   if (detail.isLoading) {
     return <p className='text-sm text-muted-foreground'>加载原始数据…</p>
   }
+  if (detail.isError && !list.length) {
+    return (
+      <div className='space-y-2 rounded-lg border border-destructive/40 bg-destructive/5 p-6 text-sm text-destructive'>
+        <p>
+          原始数据加载失败
+          {detail.error instanceof Error && detail.error.message
+            ? `：${detail.error.message}`
+            : ''}
+        </p>
+      </div>
+    )
+  }
   if (!list.length) {
     return (
       <div className='space-y-2 rounded-lg border border-dashed p-6 text-sm text-muted-foreground'>
@@ -198,6 +203,18 @@ export function RawDataTab({
       : text
   return (
     <div className='space-y-3'>
+      {detail.isError ? (
+        <div
+          role='alert'
+          className='rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive'
+        >
+          原始数据刷新失败
+          {detail.error instanceof Error && detail.error.message
+            ? `：${detail.error.message}`
+            : ''}
+          ，当前显示缓存内容
+        </div>
+      ) : null}
       <div className='flex flex-wrap items-center gap-2 text-xs'>
         {item?.upstream_status != null && item.upstream_status !== '' ? (
           <Badge variant='outline' className='font-mono'>

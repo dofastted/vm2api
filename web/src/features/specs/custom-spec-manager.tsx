@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   CustomSpec,
@@ -21,20 +21,21 @@ import {
 import { Segmented } from '@/components/choice-tiles'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { VM_LOCALES } from '@/features/vm/create-options'
-import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import {
   SPEC_OS_OPTIONS,
-  STRIPPED_LABELS,
   draftFromSpec,
   emptySpecDraft,
   fieldsFor,
   specDraftErrors,
   specPayload,
   specPreviewRows,
-  strippedTotal,
+  strippedSummary,
   type SpecDraft,
 } from './custom-spec-model'
-import { customSpecsQueryOptions } from './queries'
+import { customSpecsQueryOptions, invalidateSpecData } from './queries'
+import { PencilIcon, PlusIcon, Trash2Icon } from './spec-icons'
+
+export { strippedSummary } from './custom-spec-model'
 
 const NONE = '__none__'
 
@@ -62,20 +63,56 @@ function specSummary(s: CustomSpec): string {
     .join(' · ')
 }
 
-export function strippedSummary(
-  fields: Record<string, number> | undefined
-): string {
-  const total = strippedTotal(fields)
-  if (!total) return ''
-  const names = [
-    ...new Set(Object.keys(fields || {}).map((k) => STRIPPED_LABELS[k] || k)),
-  ]
-  return `已自动剥离 ${total} 个个人设备标识（${names.join('、')}），每槽重新随机派生。`
+function FieldError({ id, text }: { id?: string; text?: string }) {
+  if (!text) return null
+  return (
+    <p id={id} role='alert' className='text-xs text-[color:var(--status-bad)]'>
+      {text}
+    </p>
+  )
 }
 
-function FieldError({ text }: { text?: string }) {
-  if (!text) return null
-  return <p className='text-xs text-[color:var(--status-bad)]'>{text}</p>
+function errA11y(id: string, err?: string) {
+  return err ? ({ 'aria-invalid': true, 'aria-describedby': id } as const) : {}
+}
+
+function SpecFieldRow({
+  id,
+  label,
+  required,
+  errorId,
+  error,
+  children,
+}: {
+  id: string
+  label: string
+  required?: boolean
+  errorId?: string
+  error?: string
+  children: React.ReactNode
+}) {
+  return (
+    <div className='space-y-1'>
+      <Label htmlFor={id}>
+        {label}
+        {required ? (
+          <span className='text-[color:var(--status-bad)]'> *</span>
+        ) : null}
+      </Label>
+      {children}
+      <FieldError id={errorId ?? `${id}-error`} text={error} />
+    </div>
+  )
+}
+
+function errorFieldId(key: string) {
+  if (key === 'name') return 'custom-spec-name'
+  if (key === 'mac_oui') return 'custom-spec-oui'
+  if (key === 'preset.locale') return 'custom-spec-locale'
+  if (key === 'preset.timezone') return 'custom-spec-tz'
+  if (key.startsWith('hardware.'))
+    return `custom-spec-hw-${key.slice('hardware.'.length)}`
+  return undefined
 }
 
 function SpecEditor({
@@ -88,6 +125,7 @@ function SpecEditor({
   onDone: () => void
 }) {
   const qc = useQueryClient()
+  const formRef = useRef<HTMLFormElement>(null)
   const [d, setD] = useState<SpecDraft>(initial)
   const [touched, setTouched] = useState(false)
   const errors = specDraftErrors(d)
@@ -115,12 +153,7 @@ function SpecEditor({
       toast.success(editingId ? '规格已更新' : '规格已保存', {
         description: stripped || undefined,
       })
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: customSpecsQueryOptions().queryKey }),
-        qc.invalidateQueries({
-          queryKey: vmCreateOptionsQueryOptions().queryKey,
-        }),
-      ])
+      await invalidateSpecData(qc, customSpecsQueryOptions().queryKey)
       onDone()
     },
     onError: (error: Error) => toast.error(error.message),
@@ -129,9 +162,27 @@ function SpecEditor({
   const show = (key: string) => (touched ? errors[key] : undefined)
   const preview = specPreviewRows(d)
 
+  function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setTouched(true)
+    const firstKey = Object.keys(errors)[0]
+    if (firstKey) {
+      const id = errorFieldId(firstKey)
+      if (id) formRef.current?.querySelector<HTMLElement>(`#${id}`)?.focus()
+      return
+    }
+    save.mutate()
+  }
+
   return (
     <div className='grid gap-x-8 gap-y-5 rounded-md border p-4 lg:grid-cols-[minmax(0,1fr)_18rem]'>
-      <div className='min-w-0 space-y-4'>
+      <form
+        ref={formRef}
+        noValidate
+        autoComplete='off'
+        className='min-w-0 space-y-4'
+        onSubmit={handleSubmit}
+      >
         <div className='flex flex-wrap items-end gap-4'>
           <div className='min-w-48 flex-1 space-y-1.5'>
             <Label htmlFor='custom-spec-name'>名称</Label>
@@ -140,12 +191,17 @@ function SpecEditor({
               value={d.name}
               maxLength={64}
               onChange={(e) => set({ name: e.target.value })}
-              aria-invalid={!!show('name')}
+              {...errA11y('custom-spec-name-error', show('name'))}
             />
-            <FieldError text={show('name')} />
+            <FieldError id='custom-spec-name-error' text={show('name')} />
           </div>
           <div className='space-y-1.5'>
-            <Label id='custom-spec-os-label'>系统</Label>
+            <span
+              id='custom-spec-os-label'
+              className='block text-sm leading-none font-medium'
+            >
+              系统
+            </span>
             <Segmented
               label='自定义规格系统'
               value={d.os}
@@ -169,13 +225,13 @@ function SpecEditor({
               const id = `custom-spec-hw-${f.key}`
               const err = show(`hardware.${f.key}`)
               return (
-                <div key={f.key} className='space-y-1'>
-                  <Label htmlFor={id}>
-                    {f.label}
-                    {f.required ? (
-                      <span className='text-[color:var(--status-bad)]'> *</span>
-                    ) : null}
-                  </Label>
+                <SpecFieldRow
+                  key={f.key}
+                  id={id}
+                  label={f.label}
+                  required={f.required}
+                  error={err}
+                >
                   {f.options ? (
                     <Select
                       value={d.hardware[f.key] || NONE}
@@ -184,7 +240,7 @@ function SpecEditor({
                       <SelectTrigger
                         id={id}
                         aria-label={f.label}
-                        aria-invalid={!!err}
+                        {...errA11y(`${id}-error`, err)}
                       >
                         <SelectValue />
                       </SelectTrigger>
@@ -206,12 +262,11 @@ function SpecEditor({
                       placeholder={f.placeholder}
                       value={d.hardware[f.key] ?? ''}
                       onChange={(e) => setHw(f.key, e.target.value)}
-                      aria-invalid={!!err}
+                      {...errA11y(`${id}-error`, err)}
                       className={cn(f.kind === 'int' && 'tabular-nums')}
                     />
                   )}
-                  <FieldError text={err} />
-                </div>
+                </SpecFieldRow>
               )
             })}
           </div>
@@ -222,20 +277,22 @@ function SpecEditor({
             网卡与预设
           </legend>
           <div className='grid gap-3 sm:grid-cols-2 xl:grid-cols-4'>
-            <div className='space-y-1'>
-              <Label htmlFor='custom-spec-oui'>MAC 前缀（可选）</Label>
+            <SpecFieldRow
+              id='custom-spec-oui'
+              label='MAC 前缀（可选）'
+              errorId='custom-spec-oui-error'
+              error={show('mac_oui')}
+            >
               <Input
                 id='custom-spec-oui'
                 className='font-mono tabular-nums'
                 placeholder={d.os === 'macos' ? '3c:22:fb' : '00:1b:21'}
                 value={d.macOui}
                 onChange={(e) => set({ macOui: e.target.value })}
-                aria-invalid={!!show('mac_oui')}
+                {...errA11y('custom-spec-oui-error', show('mac_oui'))}
               />
-              <FieldError text={show('mac_oui')} />
-            </div>
-            <div className='space-y-1'>
-              <Label htmlFor='custom-spec-theme'>主题</Label>
+            </SpecFieldRow>
+            <SpecFieldRow id='custom-spec-theme' label='主题'>
               <Select
                 value={d.theme || NONE}
                 onValueChange={(v) =>
@@ -251,14 +308,25 @@ function SpecEditor({
                   <SelectItem value='light'>light</SelectItem>
                 </SelectContent>
               </Select>
-            </div>
-            <div className='space-y-1'>
-              <Label htmlFor='custom-spec-locale'>语言</Label>
+            </SpecFieldRow>
+            <SpecFieldRow
+              id='custom-spec-locale'
+              label='语言'
+              errorId='custom-spec-locale-error'
+              error={show('preset.locale')}
+            >
               <Select
                 value={d.locale || NONE}
                 onValueChange={(v) => set({ locale: v === NONE ? '' : v })}
               >
-                <SelectTrigger id='custom-spec-locale' aria-label='语言'>
+                <SelectTrigger
+                  id='custom-spec-locale'
+                  aria-label='语言'
+                  {...errA11y(
+                    'custom-spec-locale-error',
+                    show('preset.locale')
+                  )}
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -270,42 +338,49 @@ function SpecEditor({
                   ))}
                 </SelectContent>
               </Select>
-            </div>
-            <div className='space-y-1'>
-              <Label htmlFor='custom-spec-tz'>时区</Label>
+            </SpecFieldRow>
+            <SpecFieldRow
+              id='custom-spec-tz'
+              label='时区'
+              errorId='custom-spec-tz-error'
+              error={show('preset.timezone')}
+            >
               <Input
                 id='custom-spec-tz'
                 placeholder='跟随出口'
                 value={d.timezone}
                 onChange={(e) => set({ timezone: e.target.value })}
-                aria-invalid={!!show('preset.timezone')}
+                {...errA11y('custom-spec-tz-error', show('preset.timezone'))}
               />
-              <FieldError text={show('preset.timezone')} />
-            </div>
+            </SpecFieldRow>
           </div>
         </fieldset>
 
         <div className='flex flex-wrap items-center gap-2'>
           <Button
+            type='submit'
             size='sm'
-            disabled={!!firstError || save.isPending}
-            onClick={() => save.mutate()}
+            loading={save.isPending}
+            disabled={save.isPending}
           >
             {save.isPending ? '保存中…' : editingId ? '更新规格' : '保存规格'}
           </Button>
-          <Button size='sm' variant='ghost' onClick={onDone}>
+          <Button type='button' size='sm' variant='ghost' onClick={onDone}>
             取消
           </Button>
           {touched && firstError ? (
-            <span className='text-xs text-[color:var(--status-bad)]'>
+            <span
+              role='alert'
+              className='text-xs text-[color:var(--status-bad)]'
+            >
               {firstError}
             </span>
           ) : null}
         </div>
-      </div>
+      </form>
 
       <aside className='space-y-2'>
-        <h5 className='text-xs font-medium text-muted-foreground'>写入预览</h5>
+        <h3 className='text-xs font-medium text-muted-foreground'>写入预览</h3>
         <p className='text-xs text-muted-foreground'>
           序列号、UUID、MAC 后三字节与主机名不在这里填，每槽由 kin-computer
           独立随机派生。
@@ -359,12 +434,7 @@ export function CustomSpecManager() {
     onSuccess: async () => {
       toast.success('规格已删除；已用它创建的槽位不受影响')
       setPendingDelete(null)
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: customSpecsQueryOptions().queryKey }),
-        qc.invalidateQueries({
-          queryKey: vmCreateOptionsQueryOptions().queryKey,
-        }),
-      ])
+      await invalidateSpecData(qc, customSpecsQueryOptions().queryKey)
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -396,22 +466,26 @@ export function CustomSpecManager() {
                   {s.updated_by} 更新
                 </span>
               ) : null}
-              <span className='flex gap-1'>
+              <span className='flex gap-1.5'>
                 <Button
+                  type='button'
                   size='sm'
                   variant='ghost'
                   onClick={() =>
                     setEditing({ id: s.id, draft: draftFromSpec(s) })
                   }
                 >
+                  <PencilIcon className='size-3.5' />
                   编辑
                 </Button>
                 <Button
+                  type='button'
                   size='sm'
-                  variant='ghost'
+                  variant='destructive-outline'
                   onClick={() => setPendingDelete(s)}
                 >
-                  删除
+                  <Trash2Icon className='size-3.5' />
+                  删除规格
                 </Button>
               </span>
             </li>
@@ -432,10 +506,12 @@ export function CustomSpecManager() {
         />
       ) : (
         <Button
+          type='button'
           size='sm'
           variant='outline'
           onClick={() => setEditing({ id: null, draft: emptySpecDraft() })}
         >
+          <PlusIcon className='size-3.5' />
           新建自定义规格
         </Button>
       )}
@@ -446,7 +522,7 @@ export function CustomSpecManager() {
         title='删除自定义规格'
         desc={`删除「${pendingDelete?.name ?? ''}」？这份规格全员共享，删除后所有成员都看不到它；已用它创建的槽位保留自己的固定副本，不受影响。`}
         destructive
-        confirmText='删除'
+        confirmText='删除规格'
         isLoading={remove.isPending}
         handleConfirm={() => pendingDelete && remove.mutate(pendingDelete.id)}
       />

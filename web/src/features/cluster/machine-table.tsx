@@ -135,7 +135,12 @@ export function MachineTable({
   showCreator?: boolean
 }) {
   return (
-    <div className='overflow-x-auto [contain:inline-size]'>
+    <div
+      tabIndex={0}
+      role='region'
+      aria-label='集群机器列表'
+      className='overflow-x-auto [contain:inline-size] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+    >
       <div
         className={cn(
           'grid gap-x-3',
@@ -144,166 +149,179 @@ export function MachineTable({
             : `min-w-[980px] ${GRID}`
         )}
         role='table'
+        aria-label='集群机器'
       >
-        <div
-          className='col-span-full grid h-8 grid-cols-subgrid items-center border-b bg-muted/30 px-4 text-[11px] font-medium tracking-wide text-muted-foreground/80'
-          role='row'
-        >
-          {[
-            '机器',
-            ...(showCreator ? ['添加人'] : []),
-            '连接',
-            '负载',
-            '内存',
-            '磁盘',
-            '槽位',
-            '还能放',
-            '今日花费 · 北京时间',
-          ].map((h) => (
-            <div
-              key={h}
-              role='columnheader'
-              className={h === '今日花费 · 北京时间' ? 'text-right' : undefined}
-            >
-              {h}
-            </div>
-          ))}
-        </div>
-        {machines.map((m) => {
-          const sel = m.id === selectedId
-          const fit = m.capacity?.fit
-          return (
-            <div
-              key={m.id}
-              role='row'
-              tabIndex={0}
-              aria-selected={sel}
-              onClick={() => onSelect(m.id)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault()
-                  onSelect(m.id)
+        <div role='rowgroup' className='col-span-full grid grid-cols-subgrid'>
+          <div
+            className='col-span-full grid h-8 grid-cols-subgrid items-center border-b bg-muted/30 px-4 text-[11px] font-medium tracking-wide text-muted-foreground/80'
+            role='row'
+          >
+            {[
+              '机器',
+              ...(showCreator ? ['添加人'] : []),
+              '连接',
+              '负载',
+              '内存',
+              '磁盘',
+              '槽位',
+              '还能放',
+              '今日花费 · 北京时间',
+            ].map((h) => (
+              <div
+                key={h}
+                role='columnheader'
+                className={
+                  h === '今日花费 · 北京时间' ? 'text-right' : undefined
                 }
-              }}
-              className={cn(
-                'relative col-span-full grid cursor-pointer grid-cols-subgrid items-center border-b border-border/40 px-4 py-2 last:border-b-0 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none',
-                sel &&
-                  'bg-accent/50 before:absolute before:inset-y-0 before:left-0 before:w-0.5 before:bg-primary hover:bg-accent/60'
-              )}
-            >
-              <div className='min-w-0'>
-                <div className='flex min-w-0 items-center gap-1.5'>
-                  <span
-                    className='truncate text-[13px] font-semibold'
-                    title={m.remote?.label || m.name}
+              >
+                {h}
+              </div>
+            ))}
+          </div>
+        </div>
+        <div role='rowgroup' className='col-span-full grid grid-cols-subgrid'>
+          {machines.map((m) => {
+            const sel = m.id === selectedId
+            const fit = m.capacity?.fit
+            return (
+              <div
+                key={m.id}
+                role='row'
+                aria-selected={sel}
+                className={cn(
+                  'relative col-span-full grid grid-cols-subgrid items-center border-b border-border/40 px-4 py-2 last:border-b-0 hover:bg-muted/40',
+                  sel &&
+                    'bg-accent/50 before:absolute before:inset-y-0 before:left-0 before:w-0.5 before:bg-primary hover:bg-accent/60'
+                )}
+              >
+                <div role='cell' className='min-w-0'>
+                  <button
+                    type='button'
+                    aria-pressed={sel}
+                    onClick={() => onSelect(m.id)}
+                    className='flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-xs text-start after:absolute after:inset-0 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
                   >
-                    {m.name}
+                    <span
+                      className='truncate text-[13px] font-semibold'
+                      title={m.remote?.label || m.name}
+                    >
+                      {m.name}
+                    </span>
+                    <MachineChip role={m.role} />
+                  </button>
+                  <div className='field-host mt-0.5 truncate text-[11px] text-muted-foreground'>
+                    {m.address}
+                  </div>
+                </div>
+                {showCreator ? (
+                  <div
+                    role='cell'
+                    className='min-w-0 truncate text-[13px]'
+                    title={machineCreatorLabel(m)}
+                  >
+                    {machineCreatorLabel(m)}
+                  </div>
+                ) : null}
+                <div role='cell' className='min-w-0'>
+                  <StatusMark tone={m.tone} />
+                  <div
+                    className='field-metric mt-0.5 truncate text-[11px] text-muted-foreground'
+                    title={m.linkSub}
+                  >
+                    {m.linkSub}
+                  </div>
+                </div>
+                <div role='cell'>
+                  {m.cpu ? (
+                    <MeterCell
+                      pct={m.cpu.pct}
+                      sub={`${m.cpu.cores} 核 · load ${m.cpu.load[0].toFixed(2)}`}
+                      title={`load ${m.cpu.load.map((n) => (n == null ? '—' : n.toFixed(2))).join(' / ')}（1 / 5 / 15 分钟）`}
+                    />
+                  ) : (
+                    <Dash />
+                  )}
+                </div>
+                <div role='cell'>
+                  {m.mem ? (
+                    <MeterCell
+                      pct={m.mem.pct}
+                      sub={
+                        m.memPressure
+                          ? `${PRESSURE_TEXT[m.memPressure.level]} · 可用 ${(m.memPressure.ratio * 100).toFixed(0)}%`
+                          : memSub(m.mem)
+                      }
+                      subClass={
+                        m.memPressure
+                          ? PRESSURE_CLASS[m.memPressure.level]
+                          : undefined
+                      }
+                      title={
+                        m.memPressure
+                          ? PRESSURE_TITLE[m.memPressure.level]
+                          : '实际用量（不含可回收缓存）'
+                      }
+                    />
+                  ) : (
+                    <Dash />
+                  )}
+                </div>
+                <div role='cell'>
+                  {m.disk ? (
+                    <MeterCell
+                      pct={m.disk.pct}
+                      sub={
+                        m.disks && m.disks.length > 1
+                          ? `${diskSub(m.disk)} · +${m.disks.length - 1} 盘`
+                          : diskSub(m.disk)
+                      }
+                      title={diskTitle(m)}
+                    />
+                  ) : (
+                    <Dash sub={m.cpu ? '没读到' : undefined} />
+                  )}
+                </div>
+                <div role='cell'>
+                  <span className='field-metric text-[13px] font-semibold'>
+                    {m.slots.length}
                   </span>
-                  <MachineChip role={m.role} />
+                  <div className='mt-0.5 truncate text-[11px] text-muted-foreground'>
+                    {tierSummary(m.slots)}
+                  </div>
                 </div>
-                <div className='field-host mt-0.5 truncate text-[11px] text-muted-foreground'>
-                  {m.address}
+                <div role='cell'>
+                  {fit == null ? (
+                    <Dash />
+                  ) : (
+                    <div title={capacityTitle(m)}>
+                      <span
+                        className={cn(
+                          'field-metric text-[13px] font-semibold',
+                          fit === 0 && 'text-[color:var(--status-caution)]'
+                        )}
+                      >
+                        {fit === 0 ? '满' : `${fit} 台`}
+                      </span>
+                      <div className='field-metric mt-0.5 text-[11px] text-muted-foreground'>
+                        剩 {gibFloor(m.capacity?.free)}G
+                      </div>
+                    </div>
+                  )}
                 </div>
-              </div>
-              {showCreator ? (
-                <div
-                  className='min-w-0 truncate text-[13px]'
-                  title={machineCreatorLabel(m)}
-                >
-                  {machineCreatorLabel(m)}
-                </div>
-              ) : null}
-              <div className='min-w-0'>
-                <StatusMark tone={m.tone} />
-                <div
-                  className='field-metric mt-0.5 truncate text-[11px] text-muted-foreground'
-                  title={m.linkSub}
-                >
-                  {m.linkSub}
-                </div>
-              </div>
-              {m.cpu ? (
-                <MeterCell
-                  pct={m.cpu.pct}
-                  sub={`${m.cpu.cores} 核 · load ${m.cpu.load[0].toFixed(2)}`}
-                  title={`load ${m.cpu.load.map((n) => (n == null ? '—' : n.toFixed(2))).join(' / ')}（1 / 5 / 15 分钟）`}
-                />
-              ) : (
-                <Dash />
-              )}
-              {m.mem ? (
-                <MeterCell
-                  pct={m.mem.pct}
-                  sub={
-                    m.memPressure
-                      ? `${PRESSURE_TEXT[m.memPressure.level]} · 可用 ${(m.memPressure.ratio * 100).toFixed(0)}%`
-                      : memSub(m.mem)
-                  }
-                  subClass={
-                    m.memPressure
-                      ? PRESSURE_CLASS[m.memPressure.level]
-                      : undefined
-                  }
-                  title={
-                    m.memPressure
-                      ? PRESSURE_TITLE[m.memPressure.level]
-                      : '实际用量（不含可回收缓存）'
-                  }
-                />
-              ) : (
-                <Dash />
-              )}
-              {m.disk ? (
-                <MeterCell
-                  pct={m.disk.pct}
-                  sub={
-                    m.disks && m.disks.length > 1
-                      ? `${diskSub(m.disk)} · +${m.disks.length - 1} 盘`
-                      : diskSub(m.disk)
-                  }
-                  title={diskTitle(m)}
-                />
-              ) : (
-                <Dash sub={m.cpu ? '没读到' : undefined} />
-              )}
-              <div>
-                <span className='field-metric text-[13px] font-semibold'>
-                  {m.slots.length}
-                </span>
-                <div className='mt-0.5 truncate text-[11px] text-muted-foreground'>
-                  {tierSummary(m.slots)}
-                </div>
-              </div>
-              {fit == null ? (
-                <Dash />
-              ) : (
-                <div title={capacityTitle(m)}>
+                <div role='cell' className='text-right'>
                   <span
                     className={cn(
                       'field-metric text-[13px] font-semibold',
-                      fit === 0 && 'text-[color:var(--status-caution)]'
+                      !m.todayUsd && 'text-muted-foreground'
                     )}
                   >
-                    {fit === 0 ? '满' : `${fit} 台`}
+                    {fmtUsd(m.todayUsd, 2)}
                   </span>
-                  <div className='field-metric mt-0.5 text-[11px] text-muted-foreground'>
-                    剩 {gibFloor(m.capacity?.free)}G
-                  </div>
                 </div>
-              )}
-              <div className='text-right'>
-                <span
-                  className={cn(
-                    'field-metric text-[13px] font-semibold',
-                    !m.todayUsd && 'text-muted-foreground'
-                  )}
-                >
-                  {fmtUsd(m.todayUsd, 2)}
-                </span>
               </div>
-            </div>
-          )
-        })}
+            )
+          })}
+        </div>
       </div>
     </div>
   )

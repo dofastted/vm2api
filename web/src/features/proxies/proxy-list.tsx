@@ -19,6 +19,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import type { GeminiSeats } from '@/features/import/gemini-operations'
 import type { ProxyBatchSelection } from './proxy-batch-model'
 import { GeminiProxyTable } from './proxy-gemini-table'
@@ -164,7 +169,7 @@ export function ProxyList({
       className='@container/plist min-w-0 rounded-xl border bg-card'
     >
       <div className='flex flex-wrap items-center gap-2 border-b px-4 py-3'>
-        <div className='relative min-w-[200px] flex-1'>
+        <search className='relative min-w-[200px] flex-1'>
           <Search
             aria-hidden='true'
             className='pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground'
@@ -187,7 +192,7 @@ export function ProxyList({
           <kbd className='pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 rounded border bg-muted px-1 font-mono text-[10px] text-muted-foreground sm:block'>
             /
           </kbd>
-        </div>
+        </search>
 
         <div
           role='group'
@@ -254,81 +259,109 @@ export function ProxyList({
               ))}
             </SelectContent>
           </Select>
-          <Button
-            size='icon'
-            variant='outline'
-            className='size-8'
-            onClick={onSortDir}
-            aria-label={
-              sortDir === 'asc'
-                ? '当前升序，切换为降序'
-                : '当前降序，切换为升序'
-            }
-            title={sortDir === 'asc' ? '升序' : '降序'}
-          >
-            {sortDir === 'asc' ? (
-              <ArrowUpNarrowWide />
-            ) : (
-              <ArrowDownWideNarrow />
-            )}
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size='icon'
+                variant='outline'
+                className='size-8'
+                onClick={onSortDir}
+                aria-label={
+                  sortDir === 'asc'
+                    ? '当前升序，切换为降序'
+                    : '当前降序，切换为升序'
+                }
+              >
+                {sortDir === 'asc' ? (
+                  <ArrowUpNarrowWide aria-hidden='true' />
+                ) : (
+                  <ArrowDownWideNarrow aria-hidden='true' />
+                )}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>
+              {sortDir === 'asc'
+                ? '当前升序（点切降序）'
+                : '当前降序（点切升序）'}
+            </TooltipContent>
+          </Tooltip>
         </div>
       </div>
 
       {batchBar}
 
       {rows.length ? (
-        <>
-          <div
-            className={cn(
-              'hidden border-b bg-muted/30 px-4 py-1 text-[11px] font-medium text-muted-foreground',
-              selection ? PROXY_ROW_GRID_SELECT : PROXY_ROW_GRID
-            )}
-          >
-            {selection ? (
-              <div className='flex items-center justify-center'>
-                <Checkbox
-                  aria-label='全选当前列表代理'
-                  className='data-[state=indeterminate]:border-primary data-[state=indeterminate]:bg-primary/20 data-[state=indeterminate]:text-primary'
-                  checked={
-                    allVisibleSelected
-                      ? true
-                      : someVisibleSelected
-                        ? 'indeterminate'
-                        : false
-                  }
-                  disabled={rowIds.length === 0}
-                  onCheckedChange={() =>
-                    selection.onToggleMany?.(rowIds, !allVisibleSelected)
-                  }
-                />
-              </div>
-            ) : null}
-            {COLUMNS.map((c) =>
-              c.sort ? (
-                <SortHeader
-                  key={c.label}
-                  label={c.label}
-                  active={sortKey === c.sort}
-                  dir={sortDir}
-                  // 行首有展开箭头，表头文字对齐到名称上。
-                  className={c.sort === 'host' ? 'ms-[18px]' : undefined}
-                  onClick={() => onSort(c.sort as ProxySortKey)}
-                />
-              ) : c.label === 'Anthropic' ? (
-                <AnthropicHeader key={c.label} label={c.label} />
-              ) : (
-                <span
-                  key={c.label}
-                  className={cn(c.label === '操作' && 'sr-only')}
+        <div role='table' aria-label='代理列表'>
+          <div role='rowgroup'>
+            <div
+              role='row'
+              className={cn(
+                'hidden border-b bg-muted/30 px-4 py-1 text-[11px] font-medium text-muted-foreground',
+                selection ? PROXY_ROW_GRID_SELECT : PROXY_ROW_GRID
+              )}
+            >
+              {selection ? (
+                <div
+                  role='columnheader'
+                  className='flex items-center justify-center'
                 >
-                  {c.label}
-                </span>
-              )
-            )}
+                  <Checkbox
+                    aria-label='全选当前列表代理'
+                    className='data-[state=indeterminate]:border-primary data-[state=indeterminate]:bg-primary/20 data-[state=indeterminate]:text-primary'
+                    checked={
+                      allVisibleSelected
+                        ? true
+                        : someVisibleSelected
+                          ? 'indeterminate'
+                          : false
+                    }
+                    disabled={rowIds.length === 0}
+                    onCheckedChange={() =>
+                      selection.onToggleMany?.(rowIds, !allVisibleSelected)
+                    }
+                  />
+                </div>
+              ) : null}
+              {COLUMNS.map((c) =>
+                c.sort ? (
+                  <div
+                    key={c.label}
+                    role='columnheader'
+                    aria-sort={
+                      sortKey === c.sort
+                        ? sortDir === 'asc'
+                          ? 'ascending'
+                          : 'descending'
+                        : 'none'
+                    }
+                    className={c.sort === 'host' ? 'ms-[18px]' : undefined}
+                  >
+                    <SortHeader
+                      label={c.label}
+                      active={sortKey === c.sort}
+                      dir={sortDir}
+                      // 行首有展开箭头，表头文字对齐到名称上。
+                      onClick={() => onSort(c.sort as ProxySortKey)}
+                    />
+                  </div>
+                ) : c.label === 'Anthropic' ? (
+                  <span key={c.label} role='columnheader'>
+                    <AnthropicHeader label={c.label} />
+                  </span>
+                ) : (
+                  <span
+                    key={c.label}
+                    role='columnheader'
+                    className={cn(c.label === '操作' && 'sr-only')}
+                  >
+                    {c.label}
+                  </span>
+                )
+              )}
+            </div>
           </div>
-          <ul className='divide-y divide-border/60'>
-            {rows.map((p) => (
+          <ul role='rowgroup' className='divide-y divide-border/60'>
+            {rows.map((p, idx) => (
               <ProxyRow
                 key={p.id}
                 proxy={p}
@@ -340,6 +373,7 @@ export function ProxyList({
                 dragVm={dragVm}
                 pending={pending}
                 actions={actions}
+                deferRender={idx >= 20}
                 selected={
                   selection ? selection.selectedIds.has(p.id || '') : undefined
                 }
@@ -347,7 +381,7 @@ export function ProxyList({
               />
             ))}
           </ul>
-        </>
+        </div>
       ) : (
         <div className='flex flex-col items-center gap-3 px-6 py-16 text-center'>
           <p className='text-sm text-muted-foreground'>
@@ -396,7 +430,7 @@ function ClearChip({ label, onClear }: { label: string; onClear: () => void }) {
     <button
       type='button'
       onClick={onClear}
-      className='inline-flex h-7 items-center gap-1 rounded-md bg-primary/10 px-2 text-xs font-medium text-primary transition-colors hover:bg-primary/15'
+      className='relative inline-flex h-7 items-center gap-1 rounded-md bg-primary/10 px-2 text-xs font-medium text-primary transition-colors hover:bg-primary/15 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
       aria-label={`清除筛选：${label}`}
     >
       {label}
@@ -429,7 +463,7 @@ function SortHeader({
           : `按${label}排序`
       }
       className={cn(
-        'group -mx-1 inline-flex h-6 w-fit items-center gap-1 rounded px-1 text-start transition-colors hover:text-foreground',
+        'group relative -mx-1 inline-flex h-6 w-fit items-center gap-1 rounded px-1 text-start transition-colors hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
         active && 'text-foreground',
         className
       )}

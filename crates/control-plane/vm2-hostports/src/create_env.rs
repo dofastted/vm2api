@@ -270,6 +270,8 @@ pub type EnsureSlotFn =
     Arc<dyn Fn(&str, &str, Option<&str>, &str) -> Option<(String, f64)> + Send + Sync>;
 /// `slotRegistry.syncSlotMetadata({ rawId, provider, displayName })`.
 pub type SyncSlotDisplayNameFn = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+/// `slotRegistry.markSlotInactive(rawId, provider)`.
+pub type ReleaseSlotFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
 /// A pool row by id (snapshot view).
 pub type ProxyRowFn = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 
@@ -285,6 +287,9 @@ pub struct HostCreateEnv {
     pub ensure_slot: EnsureSlotFn,
     /// Optional `slotRegistry.syncSlotMetadata` callback when default slot name adopts `slot_code`.
     pub sync_slot_name: Option<SyncSlotDisplayNameFn>,
+    /// `slotRegistry.markSlotInactive(id, provider)` for a create that was rolled back after
+    /// [`Self::ensure_slot`] activated its row.
+    pub release_slot: Option<ReleaseSlotFn>,
     /// Pool row of a picked exit (`proxyPool.snapshot().proxies` view with
     /// `bound_claude_count` / `bound_vm_ids` / `bind_limit` / `blocked_reason`).
     pub proxy_row: ProxyRowFn,
@@ -389,6 +394,12 @@ impl CreateEnv for HostCreateEnv {
     fn sync_slot_display_name(&self, id: &str, provider: &str, display_name: &str) {
         if let Some(f) = &self.sync_slot_name {
             f(id, provider, display_name);
+        }
+    }
+
+    fn release_slot(&self, id: &str, provider: &str) {
+        if let Some(f) = &self.release_slot {
+            f(id, provider);
         }
     }
 

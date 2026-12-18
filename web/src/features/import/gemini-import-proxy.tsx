@@ -110,7 +110,7 @@ export function GeminiImportProxy({
         </Label>
         <select
           id='gemini-proxy'
-          className='block h-9 w-full rounded-md border bg-background px-2.5 text-sm'
+          className='block h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50'
           disabled={busy}
           value={proxyId}
           onChange={(event) => {

@@ -277,7 +277,7 @@ fn is_compressible_ext(ext: &str) -> bool {
 
 fn cache_control_for(rel: &str, ext: &str) -> &'static str {
     if ext == ".html" {
-        "no-store"
+        "no-cache"
     } else if rel.starts_with("assets/") {
         "public, max-age=31536000, immutable"
     } else {
@@ -794,4 +794,287 @@ async fn read_sidecar_if_fresh(
         return None;
     }
     Some(Bytes::from(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt as _;
+
+    struct TempDist {
+        root: PathBuf,
+    }
+
+    impl TempDist {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "kin-other-routes-{name}-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(root.join("web").join("dist").join("assets")).unwrap();
+            Self { root }
+        }
+
+        fn write(&self, rel: &str, content: &[u8]) -> PathBuf {
+            let p = self.root.join("web").join("dist").join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, content).unwrap();
+            p
+        }
+    }
+
+    impl Drop for TempDist {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[tokio::test]
+    async fn web_dist_html_uses_no_cache_with_304_and_hashed_assets_stay_immutable() {
+        let tmp = TempDist::new("cache-headers");
+        let index_html = b"<!doctype html><html><body><div id=\"root\"></div></body></html>";
+        let asset_js = b"console.log('hello-hashed-asset');";
+        let favicon_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+        tmp.write("index.html", index_html);
+        tmp.write("assets/app-abc12345.js", asset_js);
+        tmp.write("favicon.svg", favicon_svg);
+
+        let srv = WebDistServer::new(&tmp.root, None);
+
+        let mut html_etag = None::<String>;
+        for path in ["/index.html", "/cc", "/cc/", "/console", "/console/"] {
+            let resp = srv
+                .try_serve(&HttpMethod::GET, path, &HeaderMap::new())
+                .await
+                .unwrap_or_else(|| panic!("expected response for {path}"));
+            assert_eq!(resp.status(), StatusCode::OK, "GET {path}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-cache"),
+                "GET {path} Cache-Control"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("text/html; charset=utf-8"),
+                "GET {path} Content-Type"
+            );
+            let etag = resp
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .expect("html response must carry ETag")
+                .to_owned();
+            assert!(etag.starts_with("W/\""), "unexpected ETag format: {etag}");
+            if let Some(ref first) = html_etag {
+                assert_eq!(&etag, first, "all console HTML entries share index ETag");
+            } else {
+                html_etag = Some(etag.clone());
+            }
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body.as_ref(), index_html);
+
+            let mut inm_headers = HeaderMap::new();
+            inm_headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+            let not_mod = srv
+                .try_serve(&HttpMethod::GET, path, &inm_headers)
+                .await
+                .unwrap_or_else(|| panic!("expected 304 response for {path}"));
+            assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED, "304 {path}");
+            assert_eq!(
+                not_mod
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-cache"),
+                "304 {path} Cache-Control"
+            );
+            assert_eq!(
+                not_mod
+                    .headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok()),
+                Some(etag.as_str()),
+                "304 {path} ETag"
+            );
+            let empty_body = not_mod.into_body().collect().await.unwrap().to_bytes();
+            assert!(empty_body.is_empty(), "304 {path} must have empty body");
+        }
+
+        // Mismatched If-None-Match falls back to 200 OK with full body.
+        let mut stale_headers = HeaderMap::new();
+        stale_headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("W/\"0000000000000000-1\""),
+        );
+        let miss_resp = srv
+            .try_serve(&HttpMethod::GET, "/cc", &stale_headers)
+            .await
+            .unwrap();
+        assert_eq!(miss_resp.status(), StatusCode::OK);
+        assert_eq!(
+            miss_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        // Hashed asset keeps immutable long-term cache and also supports 304.
+        let asset_resp = srv
+            .try_serve(
+                &HttpMethod::GET,
+                "/assets/app-abc12345.js",
+                &HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(asset_resp.status(), StatusCode::OK);
+        assert_eq!(
+            asset_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        let asset_etag = asset_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        let mut asset_inm = HeaderMap::new();
+        asset_inm.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&asset_etag).unwrap(),
+        );
+        let asset_304 = srv
+            .try_serve(&HttpMethod::GET, "/assets/app-abc12345.js", &asset_inm)
+            .await
+            .unwrap();
+        assert_eq!(asset_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            asset_304
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        // Unhashed root static assets keep 1-day public cache.
+        let svg_resp = srv
+            .try_serve(&HttpMethod::GET, "/favicon.svg", &HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(svg_resp.status(), StatusCode::OK);
+        assert_eq!(
+            svg_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=86400")
+        );
+    }
+
+    #[tokio::test]
+    async fn web_dist_prefers_fresh_smaller_sidecars_and_ignores_oversized_ones() {
+        let tmp = TempDist::new("sidecars");
+        // Small raw payload (< BROTLI_MIN_BYTES) so runtime fallback would not create br,
+        // proving the precompressed .br sidecar was picked up from disk.
+        let raw_js =
+            b"export const v = 'repeated-repeated-repeated-repeated-repeated-repeated-repeated';";
+        let side_br = b"br-side";
+        let side_gz = b"gz-side";
+        tmp.write("assets/chunk-1111.js", raw_js);
+        tmp.write("assets/chunk-1111.js.br", side_br);
+        tmp.write("assets/chunk-1111.js.gz", side_gz);
+
+        // Oversized sidecar (>= raw_len) must be ignored.
+        let tiny_raw = b"ok";
+        tmp.write("assets/tiny-2222.js", tiny_raw);
+        tmp.write("assets/tiny-2222.js.br", b"bigger-than-raw");
+        tmp.write("assets/tiny-2222.js.gz", b"bigger-than-raw");
+
+        let srv = WebDistServer::new(&tmp.root, None);
+
+        let mut br_req = HeaderMap::new();
+        br_req.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br, gzip"),
+        );
+        let br_resp = srv
+            .try_serve(&HttpMethod::GET, "/assets/chunk-1111.js", &br_req)
+            .await
+            .unwrap();
+        assert_eq!(
+            br_resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("br")
+        );
+        assert_eq!(
+            br_resp
+                .headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        assert_eq!(
+            br_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            side_br
+        );
+
+        let mut gz_req = HeaderMap::new();
+        gz_req.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let gz_resp = srv
+            .try_serve(&HttpMethod::GET, "/assets/chunk-1111.js", &gz_req)
+            .await
+            .unwrap();
+        assert_eq!(
+            gz_resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            gz_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            side_gz
+        );
+
+        let tiny_resp = srv
+            .try_serve(&HttpMethod::GET, "/assets/tiny-2222.js", &br_req)
+            .await
+            .unwrap();
+        assert!(tiny_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            tiny_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            tiny_raw
+        );
+    }
 }

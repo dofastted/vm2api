@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { VmProxySnap } from '@/types/panel-vm'
 import { AlertTriangle, CheckCircle2, CircleSlash, XCircle } from 'lucide-react'
 import { toast } from 'sonner'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -318,23 +319,26 @@ export function ProxyBatchDialog({
 
             {phrase ? (
               <div className='space-y-1.5'>
-                <p className='text-xs text-muted-foreground'>
+                <label
+                  htmlFor='proxy-batch-confirm-input'
+                  className='block text-xs text-muted-foreground'
+                >
                   请输入{' '}
                   <code className='rounded bg-muted px-1.5 py-0.5 font-mono font-semibold text-foreground'>
                     {phrase}
                   </code>{' '}
                   以确认：
-                </p>
+                </label>
                 <Input
+                  id='proxy-batch-confirm-input'
                   autoFocus
                   autoComplete='off'
                   spellCheck={false}
                   placeholder={phrase}
-                  aria-label='批量操作确认口令'
                   value={confirmInput}
                   onChange={(e) => setConfirmInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && confirmReady) {
+                  onKeyDown={(event) => {
+                    if (confirmReady && consumeSubmitEnter(event)) {
                       void startBatch()
                     }
                   }}
@@ -346,37 +350,45 @@ export function ProxyBatchDialog({
 
         {phase === 'running' && progress ? (
           <div className='space-y-3 py-2'>
-            <Progress value={pct} />
-            <div className='flex items-center justify-between gap-2 text-xs tabular-nums'>
-              <span className='min-w-0 truncate text-muted-foreground'>
-                进度 {progress.completed} / {progress.total}
-                {progress.currentId ? (
-                  <>
-                    {' '}
-                    · 当前{' '}
-                    <span className='font-mono text-foreground'>
-                      {currentProxy
-                        ? proxyDisplayTitle(currentProxy)
-                        : progress.currentId}
-                    </span>
-                  </>
-                ) : null}
-              </span>
-              <span className='shrink-0 font-mono text-muted-foreground'>
-                {pct}%
-              </span>
-            </div>
-            {counts ? (
-              <div className='flex gap-3 text-xs text-muted-foreground tabular-nums'>
-                <span>成功 {counts.succeeded}</span>
-                {counts.failed > 0 ? (
-                  <span className='text-destructive'>失败 {counts.failed}</span>
-                ) : null}
-                {counts.cancelled > 0 ? (
-                  <span>未执行 {counts.cancelled}</span>
-                ) : null}
+            <Progress
+              value={pct}
+              aria-label='批量执行进度'
+              aria-valuetext={`进度 ${progress.completed} / ${progress.total}（${pct}%）`}
+            />
+            <div aria-live='polite' className='space-y-2'>
+              <div className='flex items-center justify-between gap-2 text-xs tabular-nums'>
+                <span className='min-w-0 truncate text-muted-foreground'>
+                  进度 {progress.completed} / {progress.total}
+                  {progress.currentId ? (
+                    <>
+                      {' '}
+                      · 当前{' '}
+                      <span className='font-mono text-foreground'>
+                        {currentProxy
+                          ? proxyDisplayTitle(currentProxy)
+                          : progress.currentId}
+                      </span>
+                    </>
+                  ) : null}
+                </span>
+                <span className='shrink-0 font-mono text-muted-foreground'>
+                  {pct}%
+                </span>
               </div>
-            ) : null}
+              {counts ? (
+                <div className='flex gap-3 text-xs text-muted-foreground tabular-nums'>
+                  <span>成功 {counts.succeeded}</span>
+                  {counts.failed > 0 ? (
+                    <span className='text-destructive'>
+                      失败 {counts.failed}
+                    </span>
+                  ) : null}
+                  {counts.cancelled > 0 ? (
+                    <span>未执行 {counts.cancelled}</span>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
             {stopRequested ? (
               <p className='text-xs text-muted-foreground'>
                 已请求停止，等待当前代理执行完成后结束剩余项…

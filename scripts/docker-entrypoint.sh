@@ -425,6 +425,9 @@ if [ "$GATEWAY_ENABLED" = 1 ]; then
     echo "vm2api: $GATEWAY missing or not executable (kin-gateway is the default PID 1). Rebuild the control-plane image so kin-gateway is staged in image-bin, or set KIN_LEGACY_NODE=1 to start the legacy pure-Node control plane." >&2
     exit 1
   fi
+  # Bound glibc malloc arenas for the multi-threaded Tokio runtime unless overridden.
+  : "${MALLOC_ARENA_MAX:=2}"
+  export MALLOC_ARENA_MAX
   exec "$GATEWAY"
 fi
 # Legacy pure Node: no gateway owns the scheduler topology, so an inherited

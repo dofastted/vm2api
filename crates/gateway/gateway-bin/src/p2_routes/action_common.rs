@@ -100,11 +100,9 @@ pub(crate) async fn read_decompressed_request_parts(
         match tokio::time::timeout_at(deadline, axum::body::to_bytes(body, body_limit)).await {
             Ok(Ok(b)) => b,
             Ok(Err(e)) => {
-                return Err(localized_error_response(
+                return Err(crate::proxy::body_read_error_response(
                     WireProtocol::OpenAiResponses,
-                    413,
-                    "payload_too_large",
-                    format!("request body error: {e}"),
+                    e,
                 ));
             }
             Err(_) => {

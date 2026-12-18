@@ -756,13 +756,13 @@ fn evaluate_anthropic_gates(
             block_5h,
             u5,
             lim_5h,
-            st.and_then(|s| s.quota_reset_5h_at_ms),
+            st.and_then(|s| s.effective_quota_5h_reset_at_ms()),
         ),
         (
             block_7d,
             u7,
             lim_7d,
-            st.and_then(|s| s.quota_reset_7d_at_ms),
+            st.and_then(|s| s.effective_quota_7d_reset_at_ms()),
         ),
     ] {
         if enabled {
@@ -868,16 +868,19 @@ fn evaluate_anthropic_gates(
 
         // Independent Fable 7d_oi gate (#4073): the Fable window at its limit stops
         // dispatching Fable requests only — other models keep their own 5h/7d gates.
-        // Reads the dedicated Fable telemetry field; no reset timestamp is recorded
-        // (the Fable window does not publish one), recovery follows the next probe.
+        // Respects real upstream `7d_oi` reset timestamps and bounded fallback expiries for
+        // reset-less rejections (#4590).
         if policy.quota.fable_7d_gate && is_fable {
             let u_fable = st
-                .map(|s| (s.quota_fable_util_7d_pct as f64 / 100.0).clamp(0.0, 1.0))
+                .map(|s| (s.effective_quota_fable_7d_pct(now_ms) as f64 / 100.0).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
             if u_fable + eps >= 1.0 {
                 out.push_restrict(RestrictReason::QuotaGateReached);
                 out.restricted_band = out.restricted_band.max(2);
                 out.dispatchable_now = false;
+                if let Some(r) = st.and_then(|s| s.effective_quota_fable_7d_reset_at_ms()) {
+                    out.note_until(r, now_ms);
+                }
                 if out.exclude_reason.is_none() {
                     out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
                     out.exclude_detail = Some("fable_7d_gate".to_owned());
@@ -892,7 +895,7 @@ fn evaluate_anthropic_gates(
         if weekly_split_enabled {
             let share = policy.quota.weekly_split.fable_share.clamp(0.0, 1.0);
             let u_oi = st
-                .map(|s| (s.quota_fable_util_7d_pct as f64 / 100.0).clamp(0.0, 1.0))
+                .map(|s| (s.effective_quota_fable_7d_pct(now_ms) as f64 / 100.0).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
             let fable_used = (u_oi * share).min(share);
             let regular_used = (u7 - fable_used).clamp(0.0, 1.0);
@@ -1510,12 +1513,12 @@ pub fn classify_node_with_state(
                 cls.dispatchable_now = false;
                 if let Some(st) = st_opt {
                     if block5 && metrics.quota_util_5h_pct >= lim5 {
-                        if let Some(r5) = st.quota_reset_5h_at_ms {
+                        if let Some(r5) = st.effective_quota_5h_reset_at_ms() {
                             cls.note_until(r5, now_ms);
                         }
                     }
                     if block7 && metrics.quota_util_7d_pct >= lim7 {
-                        if let Some(r7) = st.quota_reset_7d_at_ms {
+                        if let Some(r7) = st.effective_quota_7d_reset_at_ms() {
                             cls.note_until(r7, now_ms);
                         }
                     }
@@ -1548,10 +1551,16 @@ pub fn classify_node_with_state(
                             effective_codex_limits(node, st_opt, &snap.raw.codex_quota);
                         let start = (snap.raw.codex_quota.new_session_ratio * 100.0) as f32;
                         if block5 && metrics.quota_util_5h_pct >= start {
-                            cls.note_until(st.quota_reset_5h_at_ms.unwrap_or(0), now_ms);
+                            cls.note_until(
+                                st.effective_quota_5h_reset_at_ms().unwrap_or(0),
+                                now_ms,
+                            );
                         }
                         if block7 && metrics.quota_util_7d_pct >= start {
-                            cls.note_until(st.quota_reset_7d_at_ms.unwrap_or(0), now_ms);
+                            cls.note_until(
+                                st.effective_quota_7d_reset_at_ms().unwrap_or(0),
+                                now_ms,
+                            );
                         }
                     }
                 }
@@ -2522,7 +2531,11 @@ fn canonicalize_pool_model_id(raw: &str) -> String {
         "opus" => return "claude-opus-5".to_string(),
         "haiku" => return "claude-haiku-4-5-20251001".to_string(),
         "fable" => return "claude-fable-5".to_string(),
+        "gemini-4-helium" => return "gemini-helium".to_string(),
         _ => {}
+    }
+    if let Some(rest) = lower.strip_prefix("gemini-4-helium-") {
+        return format!("gemini-helium-{rest}");
     }
     if lower.starts_with("claude-") {
         let bytes = lower.as_bytes();
@@ -2596,10 +2609,29 @@ pub fn classify_anthropic_model_tier(model: &str) -> Option<&'static str> {
     }
 }
 
+fn canonicalize_gemini_helium_alias(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "gemini-4-helium" {
+        Some("gemini-helium".to_owned())
+    } else if let Some(rest) = lower.strip_prefix("gemini-4-helium-") {
+        Some(format!("gemini-helium-{rest}"))
+    } else if lower == "gemini-helium" || lower.starts_with("gemini-helium-") {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
 pub fn model_matches(allowed: &[CompactString], model: &str) -> bool {
-    allowed
-        .iter()
-        .any(|m| m.as_str() == "*" || m.eq_ignore_ascii_case(model))
+    let target_helium = canonicalize_gemini_helium_alias(model);
+    allowed.iter().any(|m| {
+        if m.as_str() == "*" || m.eq_ignore_ascii_case(model) {
+            return true;
+        }
+        target_helium
+            .as_deref()
+            .is_some_and(|t| canonicalize_gemini_helium_alias(m).as_deref() == Some(t))
+    })
 }
 
 /// Prefix-safe per-node `model_allowlist` matcher matching `slot-model-gate.mjs` rules

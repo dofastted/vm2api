@@ -838,6 +838,11 @@ pub(crate) fn resolve_gemini_model_group(
     }
     s = strip_gemini_or_anti_prefix(s);
     let cleaned = s.trim().to_ascii_lowercase();
+    let cleaned = cleaned
+        .strip_prefix("gemini-4-helium")
+        .filter(|rest| rest.is_empty() || rest.starts_with('-'))
+        .map(|rest| format!("gemini-helium{rest}"))
+        .unwrap_or(cleaned);
     if cleaned.is_empty() {
         return None;
     }
@@ -2577,6 +2582,24 @@ pub(crate) fn vm_supports_count_tokens_prompt_spec(
             vm.supports_count_tokens_prompt_spec_with_runtime(&rt.inner.lock().runtime_capabilities)
         }
         None => vm.supports_count_tokens_prompt_spec(),
+    }
+}
+
+/// True when this slot is a CRAG kernel advertising `caller_cwd_memory_align_v1` in record or
+/// live scheduler runtime capabilities.
+pub(crate) fn vm_supports_caller_cwd_memory_align(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> bool {
+    if !vm.dataplane.eq_ignore_ascii_case("crag") {
+        return false;
+    }
+    let snap = engine.config_snapshot();
+    match snap.get_node_rt(vm.node_key.as_str()) {
+        Some(rt) => {
+            vm.supports_caller_cwd_memory_align_with_runtime(&rt.inner.lock().runtime_capabilities)
+        }
+        None => vm.supports_caller_cwd_memory_align_with_runtime(&BTreeMap::new()),
     }
 }
 

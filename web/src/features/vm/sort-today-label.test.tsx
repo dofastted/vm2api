@@ -1,7 +1,13 @@
 import { type ReactNode } from 'react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  QueryClient,
+  QueryClientProvider,
+  type UseMutationOptions,
+  type useMutation as UseMutationFn,
+} from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { api } from '@/lib/api'
 import { VmDetailBody, VmDetailPage } from './detail-page'
 import { VmListPage } from './list-page'
 import {
@@ -15,6 +21,72 @@ const recordedQueries = vi.hoisted(
     [] as Array<{ queryKey?: readonly unknown[]; refetchInterval?: unknown }>
 )
 
+const detailHarness = vi.hoisted(() => ({
+  hooks: null as null | { values: unknown[]; cursor: number },
+  confirmDialogs: [] as Array<{
+    open: boolean
+    title: ReactNode
+    desc: ReactNode
+    confirmText?: ReactNode
+    isLoading?: boolean
+    disabled?: boolean
+    onOpenChange: (open: boolean) => void
+    handleConfirm?: () => void
+  }>,
+  buttonClicks: [] as Array<{
+    label: string
+    onClick?: () => void
+    disabled?: boolean
+  }>,
+  inputs: [] as Array<{
+    ariaLabel?: string
+    value?: unknown
+    onChange?: (e: { target: { value: string } }) => void
+  }>,
+  mutations: [] as Array<{
+    options: UseMutationOptions<unknown, Error, unknown, unknown>
+    mutateSpy: ReturnType<typeof vi.fn>
+  }>,
+  pendingPredicate: null as
+    | null
+    | ((
+        options: UseMutationOptions<unknown, Error, unknown, unknown>
+      ) => boolean),
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      if (!detailHarness.hooks) return actual.useState(initial as never)
+      const idx = detailHarness.hooks.cursor++
+      if (idx >= detailHarness.hooks.values.length) {
+        detailHarness.hooks.values[idx] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        detailHarness.hooks.values[idx],
+        (next: unknown) => {
+          detailHarness.hooks!.values[idx] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(
+                  detailHarness.hooks!.values[idx]
+                )
+              : next
+        },
+      ]
+    },
+    useEffect: (
+      effect: () => void | (() => void),
+      deps?: readonly unknown[]
+    ) => {
+      if (detailHarness.hooks) return
+      return actual.useEffect(effect, deps)
+    },
+  }
+})
+
 vi.mock('@tanstack/react-query', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@tanstack/react-query')>()
   return {
@@ -26,6 +98,125 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       recordedQueries.push(opts)
       return actual.useQuery(opts as never)
     }) as typeof actual.useQuery,
+    useMutation: ((
+      options: UseMutationOptions<unknown, Error, unknown, unknown>,
+      qc?: QueryClient
+    ) => {
+      const result = (actual.useMutation as typeof UseMutationFn)(options, qc)
+      const mutateSpy = vi.fn((vars: unknown) =>
+        options.mutationFn ? options.mutationFn(vars, {} as never) : undefined
+      )
+      detailHarness.mutations.push({ options, mutateSpy })
+      if (!detailHarness.hooks) return result
+      return {
+        ...result,
+        isPending: Boolean(detailHarness.pendingPredicate?.(options)),
+        mutate: mutateSpy,
+      }
+    }) as typeof UseMutationFn,
+  }
+})
+
+vi.mock('@/components/confirm-dialog', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/confirm-dialog')>()
+  return {
+    ConfirmDialog: (props: (typeof detailHarness.confirmDialogs)[number]) => {
+      detailHarness.confirmDialogs.push(props)
+      return actual.ConfirmDialog(props as never)
+    },
+  }
+})
+
+vi.mock('@/components/ui/alert-dialog', () => ({
+  AlertDialog: ({
+    open,
+    children,
+  }: {
+    open?: boolean
+    children?: ReactNode
+  }) => (open ? <div data-slot='alert-dialog'>{children}</div> : null),
+  AlertDialogTrigger: ({ children }: { children?: ReactNode }) => (
+    <>{children}</>
+  ),
+  AlertDialogContent: ({ children }: { children?: ReactNode }) => (
+    <div data-slot='alert-dialog-content'>{children}</div>
+  ),
+  AlertDialogHeader: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogFooter: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogTitle: ({ children }: { children?: ReactNode }) => (
+    <h2>{children}</h2>
+  ),
+  AlertDialogDescription: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogCancel: ({
+    children,
+    disabled,
+  }: {
+    children?: ReactNode
+    disabled?: boolean
+  }) => (
+    <button type='button' disabled={disabled}>
+      {children}
+    </button>
+  ),
+  AlertDialogAction: ({
+    children,
+    disabled,
+  }: {
+    children?: ReactNode
+    disabled?: boolean
+  }) => (
+    <button type='button' disabled={disabled}>
+      {children}
+    </button>
+  ),
+}))
+
+vi.mock('@/components/ui/button', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/button')>()
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number')
+      return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && 'props' in node) {
+      return textOf(
+        (node as { props?: { children?: unknown } }).props?.children
+      )
+    }
+    return ''
+  }
+  return {
+    ...actual,
+    Button: (props: React.ComponentProps<typeof actual.Button>) => {
+      detailHarness.buttonClicks.push({
+        label: textOf(props.children).trim(),
+        onClick: props.onClick as (() => void) | undefined,
+        disabled: props.disabled,
+      })
+      return actual.Button(props)
+    },
+  }
+})
+
+vi.mock('@/components/ui/input', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/input')>()
+  return {
+    ...actual,
+    Input: (props: React.ComponentProps<typeof actual.Input>) => {
+      detailHarness.inputs.push({
+        ariaLabel: props['aria-label'],
+        value: props.value,
+        onChange: props.onChange as unknown as
+          ((e: { target: { value: string } }) => void) | undefined,
+      })
+      return actual.Input(props)
+    },
   }
 })
 
@@ -209,5 +400,100 @@ describe('VM today sort wording and query convergence', () => {
         vm: { id: 'vm-01', name: 'slot-01', platform: 'anthropic' },
       })
     ).toContain('桌面')
+  })
+
+  it('requires typing the slot ID before deleting from VmDetailBody and disables confirm while isLoading', () => {
+    const apiMock = vi.mocked(api)
+    apiMock.mockReset()
+    apiMock.mockResolvedValue({ ok: true })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'vms'], {
+      items: [{ id: 'vm-01', name: 'slot-01' }],
+    })
+    client.setQueryData(['panel', 'vm', 'vm-01'], {
+      vm: { id: 'vm-01', name: 'slot-01' },
+    })
+    detailHarness.hooks = { values: [], cursor: 0 }
+
+    const renderOps = () => {
+      detailHarness.hooks!.cursor = 0
+      detailHarness.confirmDialogs.length = 0
+      detailHarness.buttonClicks.length = 0
+      detailHarness.inputs.length = 0
+      detailHarness.mutations.length = 0
+      return renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmDetailBody id='vm-01' tab='ops' onTabChange={() => {}} />
+        </QueryClientProvider>
+      )
+    }
+
+    try {
+      renderOps()
+      const deleteTrigger = detailHarness.buttonClicks.find(
+        (b) => b.label === '删除此实例'
+      )
+      expect(deleteTrigger).toBeDefined()
+      deleteTrigger?.onClick?.()
+      expect(apiMock).not.toHaveBeenCalled()
+
+      renderOps()
+      const dialogBeforeId = detailHarness.confirmDialogs.find(
+        (d) => d.title === '删除 vm-01'
+      )
+      expect(dialogBeforeId?.open).toBe(true)
+      expect(dialogBeforeId?.disabled).toBe(true)
+      dialogBeforeId?.handleConfirm?.()
+      expect(apiMock).not.toHaveBeenCalled()
+
+      // Typing a mismatched ID keeps confirm disabled
+      const idInput = detailHarness.inputs.find(
+        (i) => i.ariaLabel === '确认 ID'
+      )
+      expect(idInput).toBeDefined()
+      idInput?.onChange?.({ target: { value: 'wrong-id' } })
+      renderOps()
+      expect(
+        detailHarness.confirmDialogs.find((d) => d.title === '删除 vm-01')
+          ?.disabled
+      ).toBe(true)
+
+      // Typing the exact slot ID enables confirm and triggers DELETE on confirm
+      detailHarness.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onChange?.({ target: { value: 'vm-01' } })
+      renderOps()
+      const dialogAfterId = detailHarness.confirmDialogs.find(
+        (d) => d.title === '删除 vm-01'
+      )
+      expect(dialogAfterId?.confirmText).toBe('删除槽位')
+      expect(dialogAfterId?.disabled).toBe(false)
+      dialogAfterId?.handleConfirm?.()
+      expect(apiMock).toHaveBeenCalledWith('/api/panel/vms/vm-01', {
+        method: 'DELETE',
+      })
+
+      detailHarness.pendingPredicate = (opts) =>
+        String(opts.mutationFn).includes('vmDeletePath')
+      apiMock.mockClear()
+      const pendingHtml = renderOps()
+      const pendingDialog = detailHarness.confirmDialogs.find(
+        (d) => d.title === '删除 vm-01'
+      )
+      expect(pendingDialog?.isLoading).toBe(true)
+      const dialogHtml =
+        pendingHtml.split('data-slot="alert-dialog-content"')[1] ?? ''
+      expect(dialogHtml).toContain('disabled=""')
+      expect(dialogHtml).toContain('删除槽位')
+      pendingDialog?.handleConfirm?.()
+      expect(apiMock).not.toHaveBeenCalled()
+    } finally {
+      detailHarness.hooks = null
+      detailHarness.pendingPredicate = null
+      client.clear()
+    }
   })
 })

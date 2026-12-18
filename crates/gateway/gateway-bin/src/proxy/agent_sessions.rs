@@ -4,9 +4,9 @@ use super::agent_sessions_billing::{
 };
 use super::{
     GatewayHttpState, acquire_key_and_user_conc_or_429, authenticate_and_check_quota,
-    current_time_ms, extract_client_ip, extract_device_id, is_model_allowed_by_key,
-    localized_error_response, rendered_to_axum_response, resolve_origin_pool_id,
-    resolve_request_id, stamp_dataplane_response,
+    body_read_error_response, current_time_ms, extract_client_ip, extract_device_id,
+    is_model_allowed_by_key, localized_error_response, rendered_to_axum_response,
+    resolve_origin_pool_id, resolve_request_id, stamp_dataplane_response,
 };
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
@@ -67,12 +67,7 @@ async fn handle_agent_sessions_http_inner(
     let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
         Ok(b) => b,
         Err(e) => {
-            return localized_error_response(
-                proto,
-                413,
-                "payload_too_large",
-                format!("request body error: {e}"),
-            );
+            return body_read_error_response(proto, e);
         }
     };
     let plain_bytes =
