@@ -20,43 +20,29 @@ const ISO_DATETIME_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/
 const ERROR_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/
 
-function isIsoDatetime(value: unknown): value is string {
-  if (typeof value !== 'string') return false
-  const m = ISO_DATETIME_RE.exec(value)
-  if (!m) return false
-  const [year, month, day, hour, minute, second] = m.slice(1).map(Number)
-  const d = new Date(0)
-  d.setUTCFullYear(year, month - 1, day)
-  d.setUTCHours(hour, minute, second, 0)
-  return (
-    d.getUTCFullYear() === year &&
-    d.getUTCMonth() === month - 1 &&
-    d.getUTCDate() === day &&
-    d.getUTCHours() === hour &&
-    d.getUTCMinutes() === minute &&
-    d.getUTCSeconds() === second
-  )
-}
-
 function parseAuditRecord(raw: unknown) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const r = raw as Record<string, unknown>
-  if (!isIsoDatetime(r.at) || typeof r.ok !== 'boolean') return null
+  const { at, ok, events, error } = raw as Record<string, unknown>
+  const m = typeof at === 'string' ? ISO_DATETIME_RE.exec(at) : null
+  if (!m || typeof ok !== 'boolean') return null
+  const [y, mo, da, h, mi, s] = m.slice(1).map(Number)
+  const d = new Date(0)
+  d.setUTCFullYear(y, mo - 1, da)
+  d.setUTCHours(h, mi, s, 0)
+  if (d.toISOString().slice(0, 19) !== (at as string).slice(0, 19)) return null
   if (
-    typeof r.events !== 'number' ||
-    !Number.isInteger(r.events) ||
-    r.events < 0 ||
-    r.events > 1000
-  ) {
+    typeof events !== 'number' ||
+    !Number.isInteger(events) ||
+    events < 0 ||
+    events > 1000
+  )
     return null
-  }
   if (
-    r.error !== null &&
-    (typeof r.error !== 'string' || !ERROR_CODE_RE.test(r.error))
-  ) {
+    error !== null &&
+    (typeof error !== 'string' || !ERROR_CODE_RE.test(error))
+  )
     return null
-  }
-  return { at: r.at, ok: r.ok, events: r.events, error: r.error }
+  return { at: at as string, ok, events, error }
 }
 
 export function parseUploadLine(raw: string): UploadEntry | null {
