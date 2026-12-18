@@ -305,7 +305,11 @@ describe('VM today sort wording and query convergence', () => {
   it('gates /api/panel/proxies in useCreateExit to admin users only', () => {
     function Probe() {
       const exit = useCreateExit('')
-      return <span>{exit.visible ? 'admin' : 'auto'}</span>
+      return (
+        <span data-proxy={exit.proxyId === null ? 'null' : exit.proxyId}>
+          {exit.visible ? 'admin' : 'auto'}
+        </span>
+      )
     }
 
     const renderWithRole = (role: string) => {
@@ -314,6 +318,9 @@ describe('VM today sort wording and query convergence', () => {
         defaultOptions: { queries: { retry: false } },
       })
       client.setQueryData(['panel', 'me'], { role })
+      client.setQueryData(['panel', 'proxies'], {
+        proxies: [{ id: 'px-1', ok: true, bindable: true, slots: 0 }],
+      })
       const html = renderToStaticMarkup(
         <QueryClientProvider client={client}>
           <Probe />
@@ -330,6 +337,7 @@ describe('VM today sort wording and query convergence', () => {
 
     const userRes = renderWithRole('user')
     expect(userRes.html).toContain('auto')
+    expect(userRes.html).toContain('data-proxy="null"')
     expect(userRes.proxiesQuery?.enabled).toBe(false)
 
     const adminRes = renderWithRole('admin')
@@ -905,5 +913,49 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
 
     const withoutExternal = await mountWithSlots(undefined)
     expect(withoutExternal.observers).toBe(1)
+  })
+
+  it('keeps exit.visible false and proxyId null without proxy_id in non-admin create submission', async () => {
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'user' })
+    h.client.setQueryData(['panel', 'proxies'], {
+      proxies: [{ id: 'px-1', ok: true, bindable: true, slots: 0 }],
+    })
+    h.client.setQueryData(['panel', 'vms', 'create-options'], {
+      vm: { default_runtime: 'docker' },
+      kvm: { available: false },
+    })
+    h.apiMock.mockResolvedValue({ id: 'vm-new' })
+
+    const { useCreateVmDraft } = await import('./create-vm-form')
+    let latestDraft: ReturnType<typeof useCreateVmDraft> = null!
+    function DraftProbe() {
+      latestDraft = useCreateVmDraft({})
+      return null
+    }
+
+    try {
+      h.render(DraftProbe, {})
+      expect(latestDraft.exit.visible).toBe(false)
+      expect(latestDraft.exit.proxyId).toBeNull()
+
+      latestDraft.exit.setValue('px-1')
+      h.render(DraftProbe, {})
+      expect(latestDraft.exit.visible).toBe(false)
+      expect(latestDraft.exit.proxyId).toBeNull()
+
+      latestDraft.create.mutate()
+      await new Promise((r) => setTimeout(r, 0))
+      const createCall = h.apiMock.mock.calls.find(
+        ([path]) => path === '/api/panel/vms/create'
+      )
+      expect(createCall).toBeDefined()
+      const body = JSON.parse(
+        String((createCall?.[1] as { body?: string })?.body || '{}')
+      )
+      expect(body.proxy_id).toBeUndefined()
+    } finally {
+      h.unmount()
+    }
   })
 })

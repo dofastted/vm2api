@@ -121,7 +121,13 @@ describe('slot name wording', () => {
 
     const adminHtml = renderToStaticMarkup(
       <CreateVmForm
-        draft={{ ...exitDraft, isAdmin: true } as never}
+        draft={
+          {
+            ...exitDraft,
+            isAdmin: true,
+            exit: { ...exitDraft.exit, visible: true },
+          } as never
+        }
         variant='dialog'
       />
     )
