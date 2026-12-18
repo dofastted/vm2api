@@ -1893,7 +1893,7 @@ async fn codex_uds_json_request_rejects_invalid_json_on_200_and_marks_not_listen
     .await;
     assert!(!missing.ok);
     assert_eq!(missing.status, 0);
-    assert!(missing.not_listening);
+    assert!(missing.is_not_listening());
 
     // 2. Stale regular file -> not_listening = true.
     std::fs::write(&sock, b"").unwrap();
@@ -1908,7 +1908,7 @@ async fn codex_uds_json_request_rejects_invalid_json_on_200_and_marks_not_listen
     .await;
     assert!(!stale.ok);
     assert_eq!(stale.status, 0);
-    assert!(stale.not_listening);
+    assert!(stale.is_not_listening());
     std::fs::remove_file(&sock).unwrap();
 
     // 3. HTTP 200 with invalid JSON -> ok = false, error = Some("invalid_json"), json = None.
@@ -1939,7 +1939,7 @@ async fn codex_uds_json_request_rejects_invalid_json_on_200_and_marks_not_listen
     assert!(!invalid.ok);
     assert!(invalid.json.is_none());
     assert_eq!(invalid.error.as_deref(), Some("invalid_json"));
-    assert!(!invalid.not_listening);
+    assert!(!invalid.is_not_listening());
 
     srv.abort();
     let _ = std::fs::remove_dir_all(&tmp);

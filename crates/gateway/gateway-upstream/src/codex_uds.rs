@@ -721,10 +721,9 @@ pub struct CodexUdsJsonResponse {
     pub json: Option<serde_json::Value>,
     pub raw: String,
     pub error: Option<String>,
-    /// True only when `UnixStream::connect` failed with `ENOENT` / `ECONNREFUSED` / `ENOTSOCK`,
-    /// proving no live process is listening on the socket path.
-    pub not_listening: bool,
 }
+
+const UDS_NOT_LISTENING_PREFIX: &str = "uds connect failed (not_listening):";
 
 impl CodexUdsJsonResponse {
     pub fn transport_err(msg: impl Into<String>) -> Self {
@@ -734,19 +733,21 @@ impl CodexUdsJsonResponse {
             json: None,
             raw: String::new(),
             error: Some(msg.into()),
-            not_listening: false,
         }
     }
 
-    pub fn not_listening_err(msg: impl Into<String>) -> Self {
-        Self {
-            status: 0,
-            ok: false,
-            json: None,
-            raw: String::new(),
-            error: Some(msg.into()),
-            not_listening: true,
-        }
+    pub fn not_listening_err(msg: impl std::fmt::Display) -> Self {
+        Self::transport_err(format!("{UDS_NOT_LISTENING_PREFIX} {msg}"))
+    }
+
+    /// True only when `UnixStream::connect` failed with `ENOENT` / `ECONNREFUSED` / non-socket
+    /// file, proving no live process is listening on the socket path.
+    pub fn is_not_listening(&self) -> bool {
+        self.status == 0
+            && self
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with(UDS_NOT_LISTENING_PREFIX))
     }
 }
 
@@ -785,7 +786,7 @@ pub async fn codex_uds_json_request(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
             ) || not_socket_file;
             if not_listening {
-                return CodexUdsJsonResponse::not_listening_err(format!("uds connect failed: {e}"));
+                return CodexUdsJsonResponse::not_listening_err(e);
             }
             return CodexUdsJsonResponse::transport_err(format!("uds connect failed: {e}"));
         }
@@ -898,7 +899,6 @@ pub async fn codex_uds_json_request(
         } else {
             None
         },
-        not_listening: false,
     }
 }
 

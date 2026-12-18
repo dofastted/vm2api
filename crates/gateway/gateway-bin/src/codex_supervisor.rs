@@ -782,7 +782,7 @@ impl CodexKernelSupervisor {
                     tracked_owner: owner,
                 };
             }
-            let idle = owner.is_none() && per_slot.not_listening;
+            let idle = owner.is_none() && per_slot.is_not_listening();
             return CodexKernelDiagnosis {
                 serving_mode: CodexKernelMode::Shared,
                 health: shared,
@@ -807,7 +807,7 @@ impl CodexKernelSupervisor {
         let per_slot_ok = is_healthy_per_slot_response(&per_slot, vm_id);
         let idle = !per_slot_ok
             && self.mode == CodexKernelMode::PerSlot
-            && per_slot.not_listening
+            && per_slot.is_not_listening()
             && owner.is_none();
         CodexKernelDiagnosis {
             serving_mode: if per_slot_ok {
