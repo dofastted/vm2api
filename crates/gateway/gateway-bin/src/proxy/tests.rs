@@ -1,3 +1,6 @@
+use super::unified_http::{
+    PreCommitRace, PreCommitTail, canonical_from_rendered, race_pre_commit_keepalive,
+};
 use super::ws_codec::{
     WsConnectionReplay, WsTurnObserver, decode_ws_response_create_frame, is_ws_protocol_warmup,
     peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_http_error_to_frame,
