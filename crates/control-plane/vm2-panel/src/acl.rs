@@ -43,6 +43,7 @@ pub const RETIRED_VIEWS: &[&str] = &[];
 
 const USER_VIEWS: &[&str] = &[
     "vm",
+    "specs",
     "keys",
     "billing",
     "logs",
@@ -55,6 +56,7 @@ const SUPER_VIEWS: &[&str] = &[
     "logs",
     "statistics",
     "vm",
+    "specs",
     "crag-subscription",
 ];
 
@@ -238,6 +240,26 @@ static RE_MIGRATION: LazyLock<Regex> =
     LazyLock::new(|| re(r"^/api/panel/vms/[^/]+/migration(?:/|$)"));
 static RE_GEMINI_ENV_USAGE: LazyLock<Regex> =
     LazyLock::new(|| re(r"^/api/panel/gemini/environments/[^/]+/usage$"));
+static RE_COMPUTER_SPEC_ONE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^/api/panel/computer-specs/[^/]+$"));
+static RE_COMPUTER_DB_ONE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^/api/panel/computer-databases/[^/]+$"));
+
+/// The `/specs` page's shared spec list and shared computer database: open to every signed-in
+/// panel role (`admin`, `user`, `super`), with no per-account scoping. `GET/PUT
+/// /api/panel/routing`, the global defaults, stay admin-only.
+fn is_computer_specs_route(m: &str, p: &str) -> bool {
+    match p {
+        "/api/panel/computer-specs" | "/api/panel/computer-databases" => m == "GET" || m == "POST",
+        "/api/panel/computer-databases/validate" | "/api/panel/computer-databases/clear" => {
+            m == "POST"
+        }
+        "/api/panel/computer-databases/template" => m == "GET",
+        _ if RE_COMPUTER_SPEC_ONE.is_match(p) => m == "PUT" || m == "DELETE",
+        _ if RE_COMPUTER_DB_ONE.is_match(p) => m == "DELETE",
+        _ => false,
+    }
+}
 
 fn is_request_log_path(path: &str) -> bool {
     path == "/api/panel/request-logs"
@@ -436,6 +458,10 @@ pub fn authorize_panel_route(method: &str, path: &str, role: Option<&str>) -> Ac
         return AclDecision::deny(r, MSG_FORBIDDEN_DEFAULT);
     }
 
+    // Shared specs / computer database: every signed-in role.
+    if is_computer_specs_route(m, p) {
+        return AclDecision::allow(r);
+    }
     if r == PanelRole::User && is_user_allowed(m, p) {
         return AclDecision::allow(r);
     }
@@ -504,5 +530,83 @@ pub fn me_payload(identity: &PanelIdentity, vm_create_quota: Option<f64>) -> MeP
         views: views_for_role(identity.role).to_vec(),
         capabilities: capabilities_for_role(identity.role).to_vec(),
         vm_create_quota: quota,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPEC_ROUTES: &[(&str, &str)] = &[
+        ("GET", "/api/panel/computer-specs"),
+        ("POST", "/api/panel/computer-specs"),
+        ("PUT", "/api/panel/computer-specs/cs_0123456789abcdef"),
+        ("DELETE", "/api/panel/computer-specs/cs_0123456789abcdef"),
+        ("GET", "/api/panel/computer-databases"),
+        ("POST", "/api/panel/computer-databases"),
+        ("POST", "/api/panel/computer-databases/validate"),
+        ("POST", "/api/panel/computer-databases/clear"),
+        (
+            "DELETE",
+            "/api/panel/computer-databases/ce_0123456789abcdef",
+        ),
+        ("GET", "/api/panel/computer-databases/template"),
+    ];
+
+    fn allowed(m: &str, p: &str, role: &str) -> bool {
+        authorize_panel_route(m, p, Some(role)).ok
+    }
+
+    #[test]
+    fn computer_spec_routes_matrix() {
+        for (m, p) in SPEC_ROUTES {
+            for role in ["admin", "user", "super"] {
+                assert!(allowed(m, p, role), "{role} {m} {p}");
+            }
+        }
+        // Methods / shapes outside the table stay forbidden for non-admins.
+        for (m, p) in [
+            ("DELETE", "/api/panel/computer-specs"),
+            ("GET", "/api/panel/computer-specs/cs_0123456789abcdef"),
+            ("PATCH", "/api/panel/computer-specs/cs_0123456789abcdef"),
+            ("PUT", "/api/panel/computer-databases/ce_0123456789abcdef"),
+            ("GET", "/api/panel/computer-databases/validate"),
+            ("GET", "/api/panel/computer-databases/clear"),
+            ("POST", "/api/panel/computer-databases/template"),
+            ("DELETE", "/api/panel/computer-specs/a/b"),
+        ] {
+            assert!(!allowed(m, p, "user"), "user {m} {p}");
+            assert!(!allowed(m, p, "super"), "super {m} {p}");
+        }
+    }
+
+    #[test]
+    fn global_routing_stays_admin_only_and_every_role_sees_specs() {
+        for m in ["GET", "PUT"] {
+            assert!(allowed(m, "/api/panel/routing", "admin"));
+            assert!(!allowed(m, "/api/panel/routing", "user"));
+            assert!(!allowed(m, "/api/panel/routing", "super"));
+        }
+        for role in [PanelRole::Admin, PanelRole::User, PanelRole::Super] {
+            assert!(can_view_page(role, "specs"), "{role:?}");
+        }
+        // Non-admins already had create-options and create; nothing else changed for them.
+        assert!(allowed("GET", "/api/panel/vms/create-options", "user"));
+        assert!(allowed("POST", "/api/panel/vms/create", "user"));
+        assert!(!allowed("GET", "/api/panel/vms/create-options", "super"));
+    }
+
+    #[test]
+    fn every_spec_route_is_in_the_route_table() {
+        for (m, p) in SPEC_ROUTES {
+            let pattern = p
+                .replace("cs_0123456789abcdef", ":id")
+                .replace("ce_0123456789abcdef", ":id");
+            assert!(
+                crate::routes::all_routes()
+                    .any(|r| r.method.as_str() == *m && r.path == pattern && r.implemented),
+                "{m} {pattern} missing from routes/"
+            );
+        }
     }
 }

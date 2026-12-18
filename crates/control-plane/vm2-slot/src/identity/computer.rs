@@ -978,7 +978,17 @@ pub struct ComputerDirOpts {
     pub taken_usernames: Option<Vec<String>>,
     pub telemetry: bool,
     pub force: bool,
+    /// A hand-filled spec or user corpus (`computer_source` other than `builtin`): its flag
+    /// (`--spec-file` / `--macos-corpus` / `--pc-corpus`) and `--corpus-mode` are required, so a
+    /// binary that does not list them fails the create instead of building a builtin computer.
+    pub custom_input: Option<super::custom_spec::ComputerInput>,
+    /// The slot names a non-builtin source whose pinned copy is unusable: an existing computer
+    /// directory is still reused, but a new one is never built (no silent builtin fallback).
+    pub custom_input_error: Option<ComputerError>,
 }
+
+/// `kin-computer` too old for a hand-filled spec or user corpus.
+pub const CUSTOM_CORPUS_UNSUPPORTED_MESSAGE: &str = "当前 kin-computer 不支持自定义规格 / 共享真机数据库（缺少参数：{flags}）。请升级 bin/kin-computer 后再创建，或改用内置真机池。";
 
 fn rm_rf(dir: &str) {
     let _ = fs::remove_dir_all(dir);
@@ -1053,6 +1063,9 @@ pub fn ensure_computer_dir(
             }
         }
     }
+    if let Some(e) = &o.custom_input_error {
+        return Err(e.clone());
+    }
     if !ce.tool.exists() {
         return Err(ComputerError::new(
             Some("computer_service_missing"),
@@ -1060,11 +1073,34 @@ pub fn ensure_computer_dir(
         ));
     }
     let flags = ce.tool.create_flags();
+    if let Some(input) = &o.custom_input {
+        // The flags must be listed: an unknown help text (`None`) is not proof of support either,
+        // and `filter_computer_create_argv` would otherwise drop them silently.
+        let missing: Vec<&str> = input
+            .required_flags()
+            .into_iter()
+            .filter(|f| !flags.as_ref().is_some_and(|set| set.contains(*f)))
+            .collect();
+        if !missing.is_empty() {
+            return Err(ComputerError::new(
+                Some("kin_computer_custom_corpus_unsupported"),
+                CUSTOM_CORPUS_UNSUPPORTED_MESSAGE.replace("{flags}", &missing.join(" ")),
+            ));
+        }
+        if !Path::new(&input.path).is_file() {
+            return Err(ComputerError::new(
+                Some("computer_spec_snapshot_missing"),
+                "槽位的自定义规格 / 真机库固定副本缺失，无法按原来源创建计算机",
+            ));
+        }
+    }
     // A KVM macOS computer needs a binary that builds one (`--arch` marks it). Older
     // binaries refuse `--runtime kvm --os macos`: the runner then gets a host-vendor PC
     // (CPUID stays host compatible) and the slot keeps its macOS target on the record.
-    let kvm_macos_known_unsupported =
-        kvm && os == "macos" && flags.as_ref().is_some_and(|f| !f.contains("--arch"));
+    let kvm_macos_known_unsupported = kvm
+        && os == "macos"
+        && o.custom_input.is_none()
+        && flags.as_ref().is_some_and(|f| !f.contains("--arch"));
     let first_os = if kvm_macos_known_unsupported {
         "linux".to_string()
     } else {
@@ -1074,7 +1110,11 @@ pub fn ensure_computer_dir(
     let mut argv = run_computer_create(o, &seed, &dir, &runtime, &first_os, flags.as_ref(), ce)?;
     let mut ran = ce.tool.run(&argv, timeout);
     if let Err(detail) = &ran {
-        if kvm && first_os == "macos" && detail.contains(KVM_MACOS_UNSUPPORTED) {
+        if kvm
+            && first_os == "macos"
+            && o.custom_input.is_none()
+            && detail.contains(KVM_MACOS_UNSUPPORTED)
+        {
             argv = run_computer_create(o, &seed, &dir, &runtime, "linux", flags.as_ref(), ce)?;
             ran = ce.tool.run(&argv, timeout);
         }
@@ -1199,6 +1239,14 @@ fn run_computer_create(
             argv.push(list.join(","));
         }
     }
+    if let Some(input) = &o.custom_input {
+        argv.push(input.flag.into());
+        argv.push(input.path.clone());
+        if let Some(mode) = input.corpus_mode {
+            argv.push("--corpus-mode".into());
+            argv.push(mode.into());
+        }
+    }
     let (argv, dropped) = filter_computer_create_argv(&argv, flags);
     if !dropped.is_empty() {
         tracing_warn(seed, &dropped);
@@ -1282,6 +1330,12 @@ pub fn ensure_slot_computer(
         .and_then(JsValue::as_str)
         .map(|t| js_trim(t).to_string())
         .unwrap_or_default();
+    // A slot created from a hand-filled spec or user corpus rebuilds from its pinned copy.
+    let (custom_input, custom_input_error) =
+        match super::custom_spec::slot_computer_input(project_root, ce.env, vm) {
+            Ok(c) => (c, None),
+            Err(e) => (None, Some(ComputerError::new(Some(e.code), e.message))),
+        };
     ensure_computer_dir(
         &ComputerDirOpts {
             seed_id: id.clone(),
@@ -1301,6 +1355,8 @@ pub fn ensure_slot_computer(
             taken_usernames: opts.taken.map(|t| t.username.iter().cloned().collect()),
             telemetry,
             force: false,
+            custom_input,
+            custom_input_error,
         },
         ce,
     )
@@ -2205,5 +2261,197 @@ mod tests {
         assert_eq!(sum.get("physical_cores"), Some(&JsValue::Number(8.0)));
         assert_eq!(s(&sum, "disk_model").as_deref(), Some("APPLE SSD AP0256Z"));
         assert_eq!(s(&sum, "serial_number").as_deref(), Some("C02XL0GHJGH5"));
+    }
+
+    // ------------------------------------------------------------- user spec / corpus input
+
+    const CUSTOM_FLAGS: &[&str] = &[
+        "--spec-file",
+        "--macos-corpus",
+        "--pc-corpus",
+        "--corpus-mode",
+    ];
+
+    /// A slot pinned to a user spec / database (the copy create would have written).
+    fn pinned_vm(root: &str, source: &str, os: &str) -> JsObject {
+        use super::super::custom_spec::{ComputerSource, ComputerSpecStore, computer_specs_root};
+        let store = ComputerSpecStore::new(computer_specs_root(root, &SlotEnv::empty()));
+        let src = ComputerSource::parse(source).unwrap();
+        let doc = if src == ComputerSource::CustomSpec {
+            serde_json::json!({ "id": "cs_0123456789abcdef", "name": "Air", "os": os,
+                "hardware": { "model_identifier": "Mac14,2", "arch": "arm64" }, "preset": {} })
+        } else {
+            serde_json::json!({ "id": "shared", "name": "共享真机数据库",
+                "macos": { "entries": [{ "id": "ce_0123456789abcdef", "profile": { "model_identifier": "Mac14,2" } }] },
+                "pc": { "entries": [{ "id": "ce_1123456789abcdef", "profile": { "system": { "Manufacturer": "Dell Inc." } } }] } })
+        };
+        let snap = store
+            .pin_for_slot("vm-07", src, &doc, os, "2026-01-01T00:00:00.000Z")
+            .unwrap();
+        JsObject::new()
+            .with("id", "vm-07")
+            .with("computer_os", os)
+            .with("target_computer_os", os)
+            .with("computer_source", source)
+            .with(
+                "computer_spec_snapshot",
+                crate::json_bridge::from_serde(&snap),
+            )
+    }
+
+    fn try_create(
+        root: &str,
+        vm: JsObject,
+        tool: &FakeTool,
+    ) -> Result<(Computer, Vec<String>), ComputerError> {
+        let env = SlotEnv::empty().with("KIN_KVM_HOST_CPU_VENDOR", "amd");
+        let ce = ComputerEnv {
+            tool,
+            random: &SystemRandom,
+            env: &env,
+            cpuinfo_path: "/nonexistent/cpuinfo",
+        };
+        ensure_slot_computer(
+            root,
+            &JsValue::Object(vm),
+            &SlotComputerOpts::default(),
+            &ce,
+        )
+    }
+
+    #[test]
+    fn user_sources_pass_their_pinned_file_and_corpus_mode() {
+        let cases = [
+            ("custom_spec", "macos", "--spec-file", "spec.json", None),
+            (
+                "user_db",
+                "macos",
+                "--macos-corpus",
+                "macos-corpus.json",
+                Some("replace"),
+            ),
+            (
+                "user_db",
+                "linux",
+                "--pc-corpus",
+                "pc-corpus.json",
+                Some("replace"),
+            ),
+            (
+                "merged_prefer_user",
+                "windows",
+                "--pc-corpus",
+                "pc-corpus.json",
+                Some("merge_prefer_custom"),
+            ),
+        ];
+        for (source, os, flag, file, mode) in cases {
+            let root = scratch("custom-argv");
+            let tool = FakeTool::new(CUSTOM_FLAGS, false);
+            let (_, argv) = try_create(&root, pinned_vm(&root, source, os), &tool).unwrap();
+            let path = arg(&argv, flag)
+                .unwrap_or_else(|| panic!("{source}/{os}: {flag} missing in {argv:?}"));
+            assert!(
+                path.ends_with(&format!("computer-specs/slots/vm-07/{file}")),
+                "{path}"
+            );
+            assert_eq!(arg(&argv, "--corpus-mode"), mode, "{source}");
+            assert_eq!(arg(&argv, "--os"), (os != "linux").then_some(os));
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn an_old_kin_computer_refuses_user_sources_instead_of_dropping_them() {
+        for (source, os, missing) in [
+            ("custom_spec", "macos", "--spec-file"),
+            ("user_db", "macos", "--macos-corpus --corpus-mode"),
+            ("merged_prefer_user", "linux", "--pc-corpus --corpus-mode"),
+        ] {
+            let root = scratch("custom-old");
+            let tool = FakeTool::new(&[], false);
+            let e = try_create(&root, pinned_vm(&root, source, os), &tool).unwrap_err();
+            assert_eq!(
+                e.code.as_deref(),
+                Some("kin_computer_custom_corpus_unsupported"),
+                "{source}"
+            );
+            assert!(e.message.contains(missing), "{}", e.message);
+            assert!(tool.runs().is_empty(), "the binary must not run");
+            // Only the corpus flag listed, not --corpus-mode: still refused.
+            let partial = FakeTool::new(&["--pc-corpus", "--macos-corpus"], false);
+            if source != "custom_spec" {
+                let e = try_create(&root, pinned_vm(&root, source, os), &partial).unwrap_err();
+                assert_eq!(
+                    e.code.as_deref(),
+                    Some("kin_computer_custom_corpus_unsupported")
+                );
+            }
+            // An unknown help text is not proof of support either.
+            let unknown = FakeTool {
+                flags: None,
+                refuse_kvm_macos: false,
+                runs: Mutex::new(Vec::new()),
+            };
+            let e = try_create(&root, pinned_vm(&root, source, os), &unknown).unwrap_err();
+            assert_eq!(
+                e.code.as_deref(),
+                Some("kin_computer_custom_corpus_unsupported")
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn builtin_slots_build_exactly_as_before_on_an_upgraded_binary() {
+        let root = scratch("custom-builtin");
+        let tool = FakeTool::new(CUSTOM_FLAGS, false);
+        let old = FakeTool::new(&[], false);
+        let vm = JsObject::new()
+            .with("id", "vm-07")
+            .with("target_computer_os", "macos");
+        let (_, argv) = try_create(&root, vm.clone(), &tool).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        let (_, argv_old) = try_create(&root, vm, &old).unwrap();
+        for f in CUSTOM_FLAGS {
+            assert!(!argv.contains(&f.to_string()), "{f} on a builtin slot");
+        }
+        assert_eq!(argv, argv_old);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_pinned_copy_never_falls_back_to_builtin() {
+        let root = scratch("custom-missing");
+        let tool = FakeTool::new(CUSTOM_FLAGS, false);
+        let vm = pinned_vm(&root, "user_db", "macos");
+        fs::write(
+            format!("{root}/data/computer-specs/slots/vm-07/macos-corpus.json"),
+            "{}",
+        )
+        .unwrap();
+        let e = try_create(&root, vm.clone(), &tool).unwrap_err();
+        assert_eq!(e.code.as_deref(), Some("computer_spec_snapshot_missing"));
+        assert!(tool.runs().is_empty());
+        // A computer that already exists is still reused (start path of an existing slot).
+        let built = FakeTool::new(&[], false);
+        try_create(&root, JsObject::new().with("id", "vm-07"), &built).unwrap();
+        let (c, argv) = try_create(&root, vm, &tool).unwrap();
+        assert!(argv.is_empty() && !c.created);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_kvm_macos_user_spec_is_not_rebuilt_as_linux() {
+        let root = scratch("custom-kvm-macos");
+        let tool = FakeTool::new(CUSTOM_FLAGS, true);
+        let mut vm = pinned_vm(&root, "custom_spec", "macos");
+        vm.set("runtime", JsObject::new().with("type", "kvm"));
+        let e = try_create(&root, vm, &tool).unwrap_err();
+        assert_eq!(e.code.as_deref(), Some("computer_create_failed"));
+        let runs = tool.runs();
+        assert_eq!(runs.len(), 1, "no silent linux retry");
+        assert_eq!(arg(&runs[0], "--os"), Some("macos"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

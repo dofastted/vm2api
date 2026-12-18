@@ -1,0 +1,564 @@
+import type {
+  ComputerSource,
+  CreateOptionDatabase,
+  CreateOptionSpec,
+  CustomSpecInput,
+  CustomSpecOs,
+  DatabaseImportMode,
+} from '@/types/panel-computer-specs'
+import { VM_LOCALES } from '@/features/vm/create-options'
+
+/** 手动填写的硬件字段。和后端白名单一一对应，其余键后端会丢弃。 */
+export type SpecField = {
+  key: string
+  label: string
+  kind: 'text' | 'int'
+  required?: boolean
+  placeholder?: string
+  min?: number
+  max?: number
+  options?: readonly string[]
+}
+
+/** kin-computer 接受的 Mac 机型名（custom_corpus.MAC_CHASSIS_NAMES）。 */
+export const MAC_CHASSIS_NAMES = [
+  'MacBook Air',
+  'MacBook Pro',
+  'iMac',
+  'Mac mini',
+  'Mac Studio',
+  'Mac Pro',
+] as const
+
+export const MAC_FIELDS: SpecField[] = [
+  {
+    key: 'model_identifier',
+    label: '型号标识',
+    kind: 'text',
+    required: true,
+    placeholder: 'Mac14,2',
+  },
+  {
+    key: 'model_name',
+    label: '机型',
+    kind: 'text',
+    required: true,
+    options: MAC_CHASSIS_NAMES,
+  },
+  {
+    key: 'marketing_name',
+    label: '营销名称',
+    kind: 'text',
+    placeholder: 'MacBook Air (M2, 2022)',
+  },
+  {
+    key: 'arch',
+    label: '架构',
+    kind: 'text',
+    required: true,
+    options: ['arm64', 'x64'],
+  },
+  {
+    key: 'chip_brand',
+    label: '芯片',
+    kind: 'text',
+    required: true,
+    placeholder: 'Apple M2',
+  },
+  {
+    key: 'cores_total',
+    label: '总核数',
+    kind: 'int',
+    required: true,
+    min: 2,
+    max: 64,
+  },
+  {
+    key: 'cores_perf',
+    label: '性能核',
+    kind: 'int',
+    required: true,
+    min: 1,
+    max: 64,
+  },
+  {
+    key: 'cores_eff',
+    label: '能效核',
+    kind: 'int',
+    required: true,
+    min: 0,
+    max: 64,
+  },
+  { key: 'threads', label: '线程', kind: 'int', min: 2, max: 128 },
+  {
+    key: 'ram_gb',
+    label: '内存 GB',
+    kind: 'int',
+    required: true,
+    min: 8,
+    max: 192,
+  },
+  {
+    key: 'ssd_model',
+    label: 'SSD 型号',
+    kind: 'text',
+    placeholder: 'APPLE SSD AP0512Z',
+  },
+  {
+    key: 'macos_version',
+    label: 'macOS 版本',
+    kind: 'text',
+    placeholder: '15.7.3',
+  },
+  {
+    key: 'macos_build',
+    label: 'macOS Build',
+    kind: 'text',
+    placeholder: '24G419',
+  },
+  { key: 'board_id', label: 'Board ID', kind: 'text', placeholder: 'J413AP' },
+  { key: 'boot_rom_version', label: 'Boot ROM', kind: 'text' },
+]
+
+export const PC_FIELDS: SpecField[] = [
+  {
+    key: 'manufacturer',
+    label: 'SMBIOS 厂商',
+    kind: 'text',
+    required: true,
+    placeholder: 'Dell Inc.',
+  },
+  {
+    key: 'product_name',
+    label: 'SMBIOS 型号',
+    kind: 'text',
+    required: true,
+    placeholder: 'OptiPlex 7010',
+  },
+  { key: 'family', label: '系列', kind: 'text', placeholder: 'OptiPlex' },
+  { key: 'version', label: '版本', kind: 'text' },
+  { key: 'sku', label: 'SKU', kind: 'text' },
+  { key: 'bios_vendor', label: 'BIOS 厂商', kind: 'text' },
+  { key: 'bios_version', label: 'BIOS 版本', kind: 'text' },
+  {
+    key: 'bios_date',
+    label: 'BIOS 日期',
+    kind: 'text',
+    placeholder: '11/02/2023',
+  },
+  { key: 'board_manufacturer', label: '主板厂商', kind: 'text' },
+  { key: 'board_product', label: '主板型号', kind: 'text' },
+  {
+    key: 'chassis_type',
+    label: '机箱类型',
+    kind: 'text',
+    placeholder: 'Desktop',
+  },
+  {
+    key: 'cpu_model',
+    label: 'CPU',
+    kind: 'text',
+    required: true,
+    placeholder: 'Intel(R) Core(TM) i5-13500',
+  },
+  {
+    key: 'cpuid_vendor',
+    label: 'CPU 厂商',
+    kind: 'text',
+    options: ['GenuineIntel', 'AuthenticAMD'],
+  },
+  { key: 'cores', label: '核心', kind: 'int', min: 1, max: 64 },
+  { key: 'threads', label: '线程', kind: 'int', min: 1, max: 128 },
+  {
+    key: 'ram_gb',
+    label: '内存 GB',
+    kind: 'int',
+    required: true,
+    min: 2,
+    max: 1024,
+  },
+  { key: 'disk_model', label: '磁盘型号', kind: 'text' },
+]
+
+export function fieldsFor(os: CustomSpecOs): SpecField[] {
+  return os === 'macos' ? MAC_FIELDS : PC_FIELDS
+}
+
+export const SPEC_OS_OPTIONS: [CustomSpecOs, string][] = [
+  ['macos', 'macOS'],
+  ['linux', 'Linux'],
+  ['windows', 'Windows'],
+]
+
+/** 表单草稿：数值字段先按字符串存，提交时再转。 */
+export type SpecDraft = {
+  name: string
+  os: CustomSpecOs
+  hardware: Record<string, string>
+  theme: '' | 'light' | 'dark'
+  locale: string
+  timezone: string
+  macOui: string
+}
+
+export function emptySpecDraft(os: CustomSpecOs = 'macos'): SpecDraft {
+  return {
+    name: '',
+    os,
+    hardware: {},
+    theme: '',
+    locale: '',
+    timezone: '',
+    macOui: '',
+  }
+}
+
+const MODEL_ID_RE = /^[A-Za-z]+[0-9]+,[0-9]+$/
+const OUI_RE = /^[0-9a-f]{2}([:-]?)[0-9a-f]{2}\1[0-9a-f]{2}$/i
+const MACOS_VERSION_RE = /^[0-9]{2}\.[0-9]{1,2}(\.[0-9]{1,2})?$/
+const MACOS_BUILD_RE = /^[0-9]{2}[A-Z][0-9]{1,4}[a-z]?$/
+const MAC_SSD_RE = /AP(0256|0512|1024|2048|4096)/
+
+/** 单播 OUI：三字节、组播位为 0。 */
+export function isUnicastOui(raw: string): boolean {
+  const v = raw.trim()
+  if (!OUI_RE.test(v)) return false
+  return (parseInt(v.slice(0, 2), 16) & 1) === 0
+}
+
+function int(raw: string | undefined): number | null {
+  if (raw == null || raw.trim() === '') return null
+  const n = Number(raw)
+  return Number.isInteger(n) ? n : NaN
+}
+
+/** 实时字段校验（与后端同口径；后端仍做最终校验）。键：`name` / `hardware.<key>` / `mac_oui` / `preset.*`。 */
+export function specDraftErrors(d: SpecDraft): Record<string, string> {
+  const e: Record<string, string> = {}
+  const name = d.name.trim()
+  if (!name) e.name = '名称必填'
+  else if (name.length > 64) e.name = '名称最多 64 个字符'
+  for (const f of fieldsFor(d.os)) {
+    const raw = (d.hardware[f.key] ?? '').trim()
+    const path = `hardware.${f.key}`
+    if (!raw) {
+      if (f.required) e[path] = `${f.label}必填`
+      continue
+    }
+    if (f.kind === 'int') {
+      const n = int(raw)
+      if (n === null || Number.isNaN(n)) e[path] = `${f.label}应为整数`
+      else if ((f.min != null && n < f.min) || (f.max != null && n > f.max))
+        e[path] = `${f.label}应在 ${f.min}–${f.max} 之间`
+    } else if (f.options && !f.options.includes(raw)) {
+      e[path] = `${f.label}应为 ${f.options.join(' / ')}`
+    }
+  }
+  const hw = d.hardware
+  if (d.os === 'macos') {
+    const model = (hw.model_identifier ?? '').trim()
+    if (model && !MODEL_ID_RE.test(model))
+      e['hardware.model_identifier'] = '型号标识应形如 Mac14,2'
+    const total = int(hw.cores_total)
+    const perf = int(hw.cores_perf)
+    const eff = int(hw.cores_eff)
+    const nums = [total, perf, eff].every((n) => n != null && !Number.isNaN(n))
+    if (
+      nums &&
+      !e['hardware.cores_perf'] &&
+      !e['hardware.cores_eff'] &&
+      perf! + eff! !== total
+    )
+      e['hardware.cores_perf'] = '性能核 + 能效核应等于总核数'
+    const arm = (hw.arch ?? '').trim() === 'arm64'
+    const chip = (hw.chip_brand ?? '').trim()
+    if (arm && chip && !chip.startsWith('Apple M'))
+      e['hardware.chip_brand'] =
+        'arm64 机型的芯片应为 Apple M 系列（如 Apple M2）'
+    if (arm && eff === 0 && !e['hardware.cores_eff'])
+      e['hardware.cores_eff'] = 'Apple 芯片至少有 1 个能效核'
+    const threads = int(hw.threads)
+    if (
+      threads != null &&
+      !Number.isNaN(threads) &&
+      total != null &&
+      !Number.isNaN(total) &&
+      (threads < total || threads > total * 2)
+    )
+      e['hardware.threads'] = '线程数应在总核数与其 2 倍之间'
+    const ssd = (hw.ssd_model ?? '').trim()
+    if (ssd && !MAC_SSD_RE.test(ssd))
+      e['hardware.ssd_model'] = 'SSD 型号应为 Apple AP0256–AP4096 部件'
+    const ver = (hw.macos_version ?? '').trim()
+    if (ver && !MACOS_VERSION_RE.test(ver))
+      e['hardware.macos_version'] = 'macOS 版本应形如 15.7.3'
+    const build = (hw.macos_build ?? '').trim()
+    if (build && !ver)
+      e['hardware.macos_build'] = '填写 Build 时也要填 macOS 版本'
+    else if (build && !MACOS_BUILD_RE.test(build))
+      e['hardware.macos_build'] = 'macOS Build 应形如 24G419'
+  } else {
+    const cores = int(hw.cores)
+    const threads = int(hw.threads)
+    if (
+      cores != null &&
+      threads != null &&
+      !Number.isNaN(cores) &&
+      !Number.isNaN(threads) &&
+      threads < cores
+    )
+      e['hardware.threads'] = '线程数不能少于核心数'
+  }
+  if (d.macOui.trim() && !isUnicastOui(d.macOui))
+    e.mac_oui = 'MAC 前缀应为三字节十六进制，且组播位为 0'
+  if (d.locale && !VM_LOCALES.some(([id]) => id === d.locale))
+    e['preset.locale'] = '不支持的语言'
+  if (d.timezone && !/^[A-Za-z_]+(\/[A-Za-z0-9_+-]+)+$|^UTC$/.test(d.timezone))
+    e['preset.timezone'] = '时区应为 IANA 名称，如 America/Los_Angeles'
+  return e
+}
+
+/** 草稿 → 提交载荷（只发白名单字段，空值不发）。 */
+export function specPayload(d: SpecDraft): CustomSpecInput {
+  const hardware: Record<string, string | number> = {}
+  for (const f of fieldsFor(d.os)) {
+    const raw = (d.hardware[f.key] ?? '').trim()
+    if (!raw) continue
+    hardware[f.key] = f.kind === 'int' ? Number(raw) : raw
+  }
+  const preset: CustomSpecInput['preset'] = {}
+  if (d.theme) preset.theme = d.theme
+  if (d.locale) preset.locale = d.locale
+  if (d.timezone.trim()) preset.timezone = d.timezone.trim()
+  return {
+    name: d.name.trim(),
+    os: d.os,
+    hardware,
+    preset,
+    ...(d.macOui.trim() ? { mac_oui: d.macOui.trim() } : {}),
+  }
+}
+
+/** 已保存规格 → 编辑草稿。 */
+export function draftFromSpec(spec: {
+  name: string
+  os: CustomSpecOs
+  hardware: Record<string, string | number>
+  preset?: { theme?: string; locale?: string; timezone?: string }
+  mac_oui?: string
+}): SpecDraft {
+  const hardware: Record<string, string> = {}
+  for (const [k, v] of Object.entries(spec.hardware || {}))
+    hardware[k] = String(v)
+  const theme = spec.preset?.theme
+  return {
+    name: spec.name,
+    os: spec.os,
+    hardware,
+    theme: theme === 'light' || theme === 'dark' ? theme : '',
+    locale: spec.preset?.locale ?? '',
+    timezone: spec.preset?.timezone ?? '',
+    macOui: spec.mac_oui ?? '',
+  }
+}
+
+export type PreviewRow = {
+  file: string
+  key: string
+  value: string
+  derived?: boolean
+}
+
+const DERIVED = '每槽独立随机派生'
+
+/** 将写入 identity.json / slot-hardware-manifest.json / 10-slot-preset.json 的摘要。 */
+export function specPreviewRows(d: SpecDraft): PreviewRow[] {
+  const hw = d.hardware
+  const v = (k: string) => (hw[k] ?? '').trim() || '—'
+  const rows: PreviewRow[] = []
+  const id = (key: string, value: string, derived = false) =>
+    rows.push({ file: 'identity.json', key, value, derived })
+  const man = (key: string, value: string, derived = false) =>
+    rows.push({ file: 'slot-hardware-manifest.json', key, value, derived })
+  id('target_guest_os', d.os)
+  if (d.os === 'macos') {
+    id('arch', v('arch'))
+    man('model_identifier', v('model_identifier'))
+    man('cpu_model', v('chip_brand'))
+    man('cpu_cores', v('cores_total'))
+    man('memory', hw.ram_gb ? `${hw.ram_gb} GB` : '—')
+    man('root_disk', v('ssd_model'))
+    man('macos', v('macos_version'))
+    man('serial / board_serial', DERIVED, true)
+    man('hardware_uuid / provisioning_udid', DERIVED, true)
+  } else {
+    man('dmi.sys_vendor', v('manufacturer'))
+    man('dmi.product_name', v('product_name'))
+    man('dmi.bios_vendor', v('bios_vendor'))
+    man('cpu_model', v('cpu_model'))
+    man('memory', hw.ram_gb ? `${hw.ram_gb} GB` : '—')
+    man('dmi.product_serial / product_uuid', DERIVED, true)
+    man('disk serial', DERIVED, true)
+  }
+  id('hostname / machine_id / username', DERIVED, true)
+  const oui = d.macOui.trim().toLowerCase().replace(/-/g, ':')
+  id('mac', `${oui || '厂商前缀'}:xx:xx:xx（后三字节${DERIVED}）`, true)
+  rows.push({
+    file: '10-slot-preset.json',
+    key: 'theme',
+    value: d.theme || 'dark（默认）',
+  })
+  rows.push({
+    file: '10-slot-preset.json',
+    key: 'env.LANG',
+    value: d.locale || '跟随槽位',
+  })
+  rows.push({
+    file: '10-slot-preset.json',
+    key: 'env.TZ',
+    value: d.timezone || '跟随出口',
+  })
+  return rows
+}
+
+// ------------------------------------------------------------------ database import
+
+export const DATABASE_FILE_ACCEPT = '.json,.jsonl,.ndjson,application/json'
+
+/** 读前预检：后端同样限 2 MiB。 */
+export const DATABASE_MAX_BYTES = 2 * 1024 * 1024
+
+export const STRIPPED_LABELS: Record<string, string> = {
+  serial_number: '序列号',
+  serial_number_12: '序列号',
+  mlb: 'MLB',
+  mlb_serial_17: 'MLB',
+  hardware_uuid: '硬件 UUID',
+  uuid: 'UUID',
+  provisioning_udid: 'Provisioning UDID',
+  machine_id: 'machine-id',
+  guest_machine_id: 'machine-id',
+  en0_mac: 'MAC',
+  mac: 'MAC',
+  rom_hex: 'ROM',
+  ssd_serial: 'SSD 序列号',
+  disk_serial: '磁盘序列号',
+  chassis_serial: '机箱序列号',
+  baseboard_serial: '主板序列号',
+  username: '用户名',
+  full_name: '姓名',
+  hostname: '主机名',
+  local_hostname: '主机名',
+  computer_name: '电脑名',
+}
+
+export function strippedTotal(
+  fields: Record<string, number> | undefined
+): number {
+  return Object.values(fields || {}).reduce((a, b) => a + b, 0)
+}
+
+// ------------------------------------------------------------------ create form source
+
+export const COMPUTER_SOURCE_OPTIONS: [ComputerSource, string][] = [
+  ['builtin', '内置真机池（默认）'],
+  ['user_db', '共享真机数据库'],
+  ['merged_prefer_user', '合并（优先共享真机数据库）'],
+  ['custom_spec', '指定自定义规格'],
+]
+
+/** 共享真机数据库里能造这个系统的模板条数（macOS 用 macOS 模板，Linux / Windows 用 PC 模板）。 */
+export function databaseCountForOs(
+  db: CreateOptionDatabase | null | undefined,
+  os: string
+): number {
+  if (!db) return 0
+  if (os === 'macos') return db.distribution.macos
+  if (os === 'linux' || os === 'windows') return db.distribution.pc
+  // auto：落到哪种系统建槽时才知道。
+  return db.entries
+}
+
+/** 建槽载荷里的来源字段；builtin 不发任何新字段，与旧版完全一致。共享库不需要库 ID。 */
+export function computerSourcePayload(input: {
+  source: ComputerSource
+  specId: string
+}): {
+  computer_source?: ComputerSource
+  computer_spec_id?: string
+} {
+  if (input.source === 'builtin') return {}
+  if (input.source === 'custom_spec')
+    return input.specId
+      ? { computer_source: 'custom_spec', computer_spec_id: input.specId }
+      : { computer_source: 'custom_spec' }
+  return { computer_source: input.source }
+}
+
+/**
+ * Claude 槽建槽载荷里与计算机相关的字段。builtin 只发 `{dataplane, computer_os}`，
+ * 与旧版逐字节一致；指定自定义规格时系统取规格自己的 os。
+ */
+export function claudeComputerFields<D extends string>(input: {
+  dataplane: D
+  computerOs: string
+  source: ComputerSource
+  specId: string
+  specs: CreateOptionSpec[]
+}) {
+  const spec =
+    input.source === 'custom_spec'
+      ? input.specs.find((s) => s.id === input.specId)
+      : undefined
+  return {
+    dataplane: input.dataplane,
+    computer_os: spec?.os ?? input.computerOs,
+    ...computerSourcePayload(input),
+  }
+}
+
+/** 选了来源但还不能提交的原因；null = 可以提交。合并模式在共享库为空时回落内置池，不拦。 */
+export function computerSourceBlockedReason(input: {
+  source: ComputerSource
+  specId: string
+  specs: CreateOptionSpec[]
+  database: CreateOptionDatabase | null | undefined
+  computerOs: string
+}): string | null {
+  if (input.source === 'builtin' || input.source === 'merged_prefer_user')
+    return null
+  if (input.source === 'custom_spec') {
+    if (!input.specs.length) return '还没有自定义规格，请先到「规格」页添加'
+    return input.specId ? null : '请选择一个自定义规格'
+  }
+  if (databaseCountForOs(input.database, input.computerOs) > 0) return null
+  if (input.computerOs === 'macos')
+    return '共享真机数据库还没有 macOS 机型模板，请先到「规格」页导入'
+  if (input.computerOs === 'linux' || input.computerOs === 'windows')
+    return '共享真机数据库还没有 PC（Linux / Windows）模板，请先到「规格」页导入'
+  return '共享真机数据库还是空的，请先到「规格」页导入'
+}
+
+export const DATABASE_IMPORT_MODES: [DatabaseImportMode, string, string][] = [
+  ['append', '追加合并', '加到共享库里，完全相同的模板自动跳过'],
+  [
+    'replace',
+    '按系统替换',
+    '导入内容里有哪种系统，就用它替换共享库里这种系统的全部模板',
+  ],
+]
+
+/** 「确认导入」的请求体。 */
+export function databaseImportBody(input: {
+  content: string
+  mode: DatabaseImportMode
+}): { content: string; mode: DatabaseImportMode } {
+  return { content: input.content, mode: input.mode }
+}
+
+/** 干跑通过且至少一条有效模板，才允许确认导入。 */
+export function canImportDatabase(
+  report: { valid: boolean; entries: number } | null
+): boolean {
+  return !!report && report.valid && report.entries > 0
+}
