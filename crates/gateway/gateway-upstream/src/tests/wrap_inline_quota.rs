@@ -1114,3 +1114,165 @@ async fn wrap_cold_slot_rejected_5h_without_reset_recovers_after_retry_after_und
     );
     server.abort();
 }
+
+/// PR #4623 P2: runtime parity for reset-less rejected `7d_oi` Fable window under
+/// `fable_7d_gate = true` — gates Fable during the 60s `Retry-After` window (without blocking
+/// non-Fable models), expires after 61s so Fable can acquire again, and strictly preserves a real
+/// upstream `7d_oi-reset` when present.
+#[tokio::test]
+async fn wrap_cold_slot_rejected_fable_7d_oi_without_reset_recovers_after_retry_after_under_fable_7d_gate()
+ {
+    let t0_ms: u64 = 1_900_000_000_000;
+    let t0_sec = t0_ms / 1000;
+    let clock = Arc::new(scheduler_core::ManualClock::new(t0_ms));
+    let engine = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+    let mut policy = scheduler_proto::AnthropicQuotaPolicy::default();
+    policy.quota.fable_7d_gate = true;
+    let key = CompactString::const_new("claude_vm:vm1");
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-fable"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: key.clone(),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm1"),
+                provider: Provider::Anthropic,
+                protocol: None,
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 1,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 2,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                members: vec![PoolMemberConfig {
+                    node_key: key.clone(),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm1"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                queue_wait_ms: 0,
+                recovery_wait_ms: 0,
+                ..Default::default()
+            }],
+            anthropic_quota: Some(policy),
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        ..Default::default()
+    });
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(
+        "anthropic-ratelimit-unified-5h-status",
+        HeaderValue::from_static("allowed"),
+    );
+    hdrs.insert(
+        "anthropic-ratelimit-unified-5h-utilization",
+        HeaderValue::from_static("0.10"),
+    );
+    hdrs.insert(
+        "anthropic-ratelimit-unified-7d-status",
+        HeaderValue::from_static("allowed"),
+    );
+    hdrs.insert(
+        "anthropic-ratelimit-unified-7d-utilization",
+        HeaderValue::from_static("0.20"),
+    );
+    hdrs.insert(
+        "anthropic-ratelimit-unified-7d_oi-status",
+        HeaderValue::from_static("rejected"),
+    );
+    hdrs.insert("retry-after", HeaderValue::from_static("60"));
+
+    let _ = crate::quota_headers::apply_upstream_response_telemetry(
+        &engine,
+        key.clone(),
+        StatusCode::TOO_MANY_REQUESTS,
+        &hdrs,
+        None,
+    );
+
+    let fable_req = |id: &str| -> scheduler_proto::AcquireRequest {
+        serde_json::from_value(json!({
+            "request_id": id,
+            "origin_pool_id": "__virtual_claude__",
+            "api_key_scope": { "api_key_id": "ak_1", "allowed_pool_ids": ["__virtual_claude__"] },
+            "model": "claude-fable-5",
+            "is_fable_model": true,
+            "session_id": id,
+            "skip_session_gate": true
+        }))
+        .unwrap()
+    };
+
+    // During the 60s window, Fable is gated by `fable_7d_gate`.
+    assert!(
+        engine.acquire(fable_req("fable-during")).await.is_err(),
+        "Fable must be gated during the 60s Retry-After hold"
+    );
+
+    // Advance past the 60s Retry-After window: Fable must recover and acquire cleanly.
+    clock.advance_ms(61_000);
+    let lease = engine
+        .acquire(fable_req("fable-after"))
+        .await
+        .expect("reset-less rejected 7d_oi must expire after 60s Retry-After so Fable can acquire");
+    assert_eq!(lease.selected_node.node_key.as_str(), "claude_vm:vm1");
+    engine.release(scheduler_proto::ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: scheduler_proto::ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+
+    // Conversely, a REAL future `7d_oi-reset` 2 hours away must stay enforced past 61s.
+    let mut real_hdrs = hdrs.clone();
+    real_hdrs.insert(
+        "anthropic-ratelimit-unified-7d_oi-reset",
+        HeaderValue::from_str(&(t0_sec + 7_200).to_string()).unwrap(),
+    );
+    let _ = crate::quota_headers::apply_upstream_response_telemetry(
+        &engine,
+        key,
+        StatusCode::TOO_MANY_REQUESTS,
+        &real_hdrs,
+        None,
+    );
+    clock.advance_ms(61_000);
+    assert!(
+        engine.acquire(fable_req("fable-real-reset")).await.is_err(),
+        "real upstream 7d_oi reset must remain strictly enforced past Retry-After"
+    );
+}

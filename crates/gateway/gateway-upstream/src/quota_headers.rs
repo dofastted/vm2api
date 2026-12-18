@@ -2569,6 +2569,7 @@ pub fn apply_upstream_response_telemetry(
         || util_fable_7d.is_some()
         || signals.quota.quota_reset_5h_at_ms.is_some()
         || signals.quota.quota_reset_7d_at_ms.is_some()
+        || signals.quota_reset_fable_at_ms.is_some()
         || signals.codex_credits.is_some()
         || auth_dead_reason.is_some();
 
@@ -2576,7 +2577,7 @@ pub fn apply_upstream_response_telemetry(
         return None;
     }
 
-    // When a rejected 5h/7d reading carries no valid future upstream window reset timestamp,
+    // When a rejected 5h/7d/7d_oi reading carries no valid future upstream window reset timestamp,
     // attach a bounded fallback scheduling expiry (derived from `Retry-After` when present, or a
     // 5-minute default cap) so a cold-started slot with `anthropic_quota` gating enabled and
     // `usage_probe` disabled is never permanently bricked at 100% after its cooldown elapses.
@@ -2599,6 +2600,8 @@ pub fn apply_upstream_response_telemetry(
         fallback_reject_expiry_ms(signals.rejected_5h, signals.quota.quota_reset_5h_at_ms);
     let quota_7d_fallback_expires_at_ms =
         fallback_reject_expiry_ms(signals.rejected_7d, signals.quota.quota_reset_7d_at_ms);
+    let quota_fable_7d_fallback_expires_at_ms =
+        fallback_reject_expiry_ms(signals.rejected_fable_7d, signals.quota_reset_fable_at_ms);
 
     let upd = NodeTelemetryUpdate {
         node_key,
@@ -2609,8 +2612,10 @@ pub fn apply_upstream_response_telemetry(
         quota_fable_util_7d_pct: util_fable_7d,
         quota_reset_5h_at_ms: signals.quota.quota_reset_5h_at_ms.map(Some),
         quota_reset_7d_at_ms: signals.quota.quota_reset_7d_at_ms.map(Some),
+        quota_reset_fable_7d_at_ms: signals.quota_reset_fable_at_ms.map(Some),
         quota_5h_fallback_expires_at_ms,
         quota_7d_fallback_expires_at_ms,
+        quota_fable_7d_fallback_expires_at_ms,
         has_spendable_credits: signals
             .codex_credits
             .as_ref()

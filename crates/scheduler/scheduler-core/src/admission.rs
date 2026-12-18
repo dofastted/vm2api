@@ -868,16 +868,19 @@ fn evaluate_anthropic_gates(
 
         // Independent Fable 7d_oi gate (#4073): the Fable window at its limit stops
         // dispatching Fable requests only — other models keep their own 5h/7d gates.
-        // Reads the dedicated Fable telemetry field; no reset timestamp is recorded
-        // (the Fable window does not publish one), recovery follows the next probe.
+        // Respects real upstream `7d_oi` reset timestamps and bounded fallback expiries for
+        // reset-less rejections (#4590).
         if policy.quota.fable_7d_gate && is_fable {
             let u_fable = st
-                .map(|s| (s.quota_fable_util_7d_pct as f64 / 100.0).clamp(0.0, 1.0))
+                .map(|s| (s.effective_quota_fable_7d_pct(now_ms) as f64 / 100.0).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
             if u_fable + eps >= 1.0 {
                 out.push_restrict(RestrictReason::QuotaGateReached);
                 out.restricted_band = out.restricted_band.max(2);
                 out.dispatchable_now = false;
+                if let Some(r) = st.and_then(|s| s.effective_quota_fable_7d_reset_at_ms()) {
+                    out.note_until(r, now_ms);
+                }
                 if out.exclude_reason.is_none() {
                     out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
                     out.exclude_detail = Some("fable_7d_gate".to_owned());
@@ -892,7 +895,7 @@ fn evaluate_anthropic_gates(
         if weekly_split_enabled {
             let share = policy.quota.weekly_split.fable_share.clamp(0.0, 1.0);
             let u_oi = st
-                .map(|s| (s.quota_fable_util_7d_pct as f64 / 100.0).clamp(0.0, 1.0))
+                .map(|s| (s.effective_quota_fable_7d_pct(now_ms) as f64 / 100.0).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
             let fable_used = (u_oi * share).min(share);
             let regular_used = (u7 - fable_used).clamp(0.0, 1.0);

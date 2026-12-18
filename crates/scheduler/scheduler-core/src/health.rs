@@ -343,6 +343,14 @@ pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
         st.quota_reset_7d_at_ms = Some(r7);
         st.quota_7d_fallback_expires_at_ms = None;
     }
+    if let Some(pf) = headers.quota_util_fable_7d_pct {
+        st.quota_fable_util_7d_pct = pf.clamp(0.0, 100.0);
+        st.quota_fable_7d_fallback_expires_at_ms = None;
+    }
+    if let Some(rf) = headers.reset_fable_7d_at_ms.filter(|&ts| ts > 0) {
+        st.quota_reset_fable_7d_at_ms = Some(rf);
+        st.quota_fable_7d_fallback_expires_at_ms = None;
+    }
     st.sync_fast(&node_rt.fast);
 }
 
@@ -377,6 +385,9 @@ pub fn earliest_wakeup_for_node(node_rt: &NodeRuntimeState, now_ms: u64) -> Opti
     }
     if let Some(r7) = st.effective_quota_7d_reset_at_ms() {
         consider(r7);
+    }
+    if let Some(rf) = st.effective_quota_fable_7d_reset_at_ms() {
+        consider(rf);
     }
     for q in st.model_group_quotas.values() {
         if let Some(p) = q.paused_until_ms {
