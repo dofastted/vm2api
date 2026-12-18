@@ -182,8 +182,17 @@ export function OfficialCcCard({
     setAwaitingStart(next)
   }
   const queryEnabled = enabled || awaitingStart || tracking
-  const queryOptions = officialCcBootstrapQueryOptions(vmId, queryEnabled)
-  const q = useQuery(queryOptions)
+  const baseQueryOptions = officialCcBootstrapQueryOptions(vmId, queryEnabled)
+  const q = useQuery({
+    ...baseQueryOptions,
+    refetchInterval: (query) => {
+      const base =
+        typeof baseQueryOptions.refetchInterval === 'function'
+          ? baseQueryOptions.refetchInterval(query)
+          : false
+      return base || (trackingRef.current ? 2500 : false)
+    },
+  })
 
   const cc = q.data?.status || null
   const running = cc?.status === 'running'
@@ -208,7 +217,11 @@ export function OfficialCcCard({
     if (awaitingStart) return
     const st = cc?.status
     if (q.isError) {
-      if (tracking) updateTracking(false)
+      // 状态读取失败（如短暂 503）不代表后台任务结束，保留在途任务的轮询与跨页签跟踪。
+      if (st === 'running') {
+        seen.current = 'running'
+        if (!tracking) updateTracking(true)
+      }
       return
     }
     if (!st || st === 'running') {
@@ -306,7 +319,8 @@ export function OfficialCcCard({
         }
       } catch {
         if (!mountedRef.current || vmIdRef.current !== targetVmId) return
-        updateTracking(false)
+        // 已排入后台任务但首次读取失败，保留跟踪状态等待后续轮询恢复。
+        seen.current = 'running'
       } finally {
         if (mountedRef.current && vmIdRef.current === targetVmId) {
           updateAwaitingStart(false)
@@ -382,6 +396,25 @@ export function OfficialCcCard({
           ) : null}
         </div>
 
+        {q.isError ? (
+          <div
+            role='alert'
+            className='space-y-1 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs'
+          >
+            <div>
+              <span className='font-medium'>状态读取失败</span> ·{' '}
+              <span className='break-all'>
+                {q.error instanceof Error ? q.error.message : '请求失败'}
+              </span>
+            </div>
+            <div className='text-muted-foreground'>
+              {running || tracking
+                ? '后台初装可能仍在执行，将自动重试或可点击「刷新进度」。'
+                : '请点击「刷新进度」重新读取当前状态。'}
+            </div>
+          </div>
+        ) : null}
+
         {cc?.error ? (
           <div className='space-y-1 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs'>
             <div>
@@ -425,14 +458,18 @@ export function OfficialCcCard({
           <Button
             size='sm'
             variant='ghost'
-            disabled={awaitingStart || running || q.isFetching}
+            disabled={awaitingStart || (running && !q.isError) || q.isFetching}
             onClick={() => q.refetch()}
           >
-            {running
-              ? '每 2.5s 自动刷新'
-              : q.isFetching
+            {q.isError
+              ? q.isFetching
                 ? '读取中…'
-                : '刷新进度'}
+                : '刷新进度'
+              : running
+                ? '每 2.5s 自动刷新'
+                : q.isFetching
+                  ? '读取中…'
+                  : '刷新进度'}
           </Button>
           {blockedReason ? (
             <span className='text-xs text-muted-foreground'>
