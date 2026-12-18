@@ -2671,7 +2671,7 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
                     { "type": "text", "text": "# Memory\n\nYou have a persistent file-based memory at `/home/alice/.claude/projects/-home-alice-win-repo/memory/`." }
                 ],
                 "tools": [{ "name": "Read", "input_schema": { "type": "object" } }],
-                "messages": [{ "role": "user", "content": "Read /home/alice/win-repo/src/lib.rs" }]
+                "messages": [{ "role": "user", "content": "Read /home/alice/win-repo/src/lib.rs and /home/alice/.claude/projects/-home-alice-win-repo/memory/MEMORY.md" }]
             }))
             .unwrap(),
         );
@@ -2728,6 +2728,15 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
                 .to_string()
                 .contains("/home/alice/win-repo/src/lib.rs"),
             "{label}"
+        );
+        // Same-OS: the client's own memory dir is what a crag#124 kernel shows in `system[3]`,
+        // so it must reach the kernel verbatim (no forward rewrite to the slot-home dir).
+        assert!(
+            env["body"]["messages"]
+                .to_string()
+                .contains("/home/alice/.claude/projects/-home-alice-win-repo/memory/MEMORY.md"),
+            "{label}: {}",
+            env["body"]["messages"]
         );
     }
     fleet.vms.lock().unwrap()[0] = vm.clone();
