@@ -1298,7 +1298,12 @@ impl FailoverRunner {
                 selection_notes_json: selection_notes(&acquired, is_ephemeral_probe),
                 ..Default::default()
             };
-            let attempt_queue_wait_ms = Some(acquired.session_gate_wait_ms as i64);
+            let attempt_queue_wait_ms = Some(
+                acquired
+                    .session_gate_wait_ms
+                    .saturating_add(acquired.explain.pool_queue_wait_ms.unwrap_or_default())
+                    as i64,
+            );
             let attempt_scheduling_ms =
                 Some((acquired.explain.decide_us.saturating_add(500) / 1000) as i64);
             let logged_vm_id = canonical_logged_vm_id(target_channel, node.node_id.as_str());
@@ -1517,7 +1522,20 @@ impl FailoverRunner {
                                         error_scope: &'static str,
                                         upstream_body: Option<String>|
                  -> UnifiedAttemptLogCtx<'_> {
+                    let engine = Arc::clone(self.engine());
+                    let key = node.node_key.clone();
+                    let model = CompactString::from(sched_model);
+                    let model_group = gemini_model_group.clone();
+                    let quota_group = gemini_quota_group.clone();
                     UnifiedAttemptLogCtx {
+                        cooldown_until: Arc::new(move || {
+                            engine.attempt_cooldown_until(
+                                &key,
+                                &model,
+                                model_group.as_deref(),
+                                quota_group.as_deref(),
+                            )
+                        }),
                         log_sink: self.log_sink(),
                         log_enabled: !log_cfg.is_off(),
                         request_id: ctx.request_id.as_str(),

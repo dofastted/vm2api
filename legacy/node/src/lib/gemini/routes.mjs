@@ -4414,7 +4414,7 @@ export function createGeminiPanelHandler({
       actor: 'terminal',
     })
     syncDiscoveredAgySlotModels(completed)
-    await geminiScheduler?.clearRestriction?.(id)
+    await geminiScheduler?.clearRestriction?.(id, { credentialReplaced: true })
     const healthTermAuth =
       (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : getSchedulerRuntime) || null
     void healthTermAuth
@@ -6403,7 +6403,7 @@ export function createGeminiPanelHandler({
             })
           } catch {}
         } else {
-          await geminiScheduler?.clearRestriction?.(id)
+          await geminiScheduler?.clearRestriction?.(id, { credentialReplaced: true })
           syncGeminiSlotAndLifecycle(created, {
             loaded: true,
             fallbackEmail: importedEmail,
@@ -7600,7 +7600,7 @@ export function createGeminiPanelHandler({
           actor: authActor,
         })
         syncDiscoveredAgySlotModels(completed)
-        await geminiScheduler?.clearRestriction?.(id)
+        await geminiScheduler?.clearRestriction?.(id, { credentialReplaced: true })
         const healthRtReauth =
           (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : getSchedulerRuntime) || null
         void healthRtReauth

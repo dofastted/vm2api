@@ -507,6 +507,22 @@ impl Default for NodeMutable {
 }
 
 impl NodeMutable {
+    /// A committed inference can supersede an authentication rejection, but
+    /// must never enable a manually disabled or permanently banned environment.
+    pub(crate) fn recover_gemini_inference_lock(&mut self) {
+        if self.dataplane_locked_unschedulable
+            && !self.permanent_unschedulable
+            && matches!(
+                self.unschedulable_reason.as_deref(),
+                Some("auth_dead" | "reauth_required" | "auth_error")
+            )
+        {
+            self.dataplane_locked_unschedulable = false;
+            self.schedulable = true;
+            self.unschedulable_reason = None;
+        }
+    }
+
     /// Start (or restart) the fixed 30s transient ban; any earlier hold / probe is superseded.
     pub fn apply_transient_ban(&mut self, cause: TransientBanCause, now_ms: u64) {
         self.transient_ban_until_ms = now_ms.saturating_add(TRANSIENT_BAN_MS).max(1);

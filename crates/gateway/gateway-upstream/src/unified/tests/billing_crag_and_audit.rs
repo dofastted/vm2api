@@ -390,6 +390,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         auth_dead_reason: None,
     };
     let fail_ctx = UnifiedAttemptLogCtx {
+        cooldown_until: Arc::new(|| Some(1_790_000_005_450)),
         log_sink: &log_sink_dyn,
         log_enabled: true,
         request_id: "req-failover-1",
@@ -416,11 +417,13 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         450,
         &pending,
         &UnifiedAttemptFailureAction::SwitchToNextNode,
+        None,
     );
     let fail_attempts = log_sink.take_attempt_rows();
     assert_eq!(fail_attempts.len(), 1);
     assert_eq!(fail_attempts[0].request_id, "req-failover-1");
     assert_eq!(fail_attempts[0].upstream_status, Some(529));
+    assert_eq!(fail_attempts[0].cooldown_until, Some(1_790_000_005_450));
     assert_eq!(fail_attempts[0].action.as_deref(), Some("switch"));
     assert_eq!(fail_attempts[0].downstream_committed, Some(0));
     assert_eq!(

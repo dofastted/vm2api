@@ -507,6 +507,19 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     };
 
+    if gemini_environment_conflict(lease.node_type, failure) {
+        // A stale host snapshot can advertise a removed or onboarding environment.
+        // Give discovery time to catch up without treating it as a revoked account.
+        let mut st = node_rt.inner.lock();
+        let until = now_ms.saturating_add(3_000);
+        if st.node_cooldown_until_ms < until {
+            st.node_cooldown_until_ms = until;
+            st.node_cooldown_reason = Some(CompactString::const_new("gemini_environment_conflict"));
+            st.sync_fast(&node_rt.fast);
+        }
+        return FailureVerdict::Recorded;
+    }
+
     if let Some(qh) = &failure.quota_headers {
         apply_quota_headers(&node_rt, qh);
     }
@@ -677,7 +690,16 @@ pub fn apply_failure(
                     || failure
                         .retry_after_sec
                         .is_some_and(|s| s >= ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC);
-                let wants_cooldown = api_endpoint_timed_cooldown
+                // A Gemini group suppresses the node-wide sink even when Google
+                // supplies neither RetryInfo nor a reset. Use its scoped ladder.
+                let gemini_group = lease.node_type == NodeType::GeminiEnv
+                    && lease
+                        .quota_group
+                        .as_deref()
+                        .and_then(format_quota_group_scope)
+                        .is_some();
+                let wants_cooldown = gemini_group
+                    || api_endpoint_timed_cooldown
                     || failure.cooldown_scope.is_some()
                     || header_reset_ms.is_some()
                     || retry_ms.is_some_and(|ms| ms >= 2_000)
@@ -723,11 +745,7 @@ pub fn apply_failure(
                         .error_signature
                         .as_deref()
                         .is_some_and(|sig| sig.trim().eq_ignore_ascii_case("fable_rate_limited"))
-                    || (lease.node_type == NodeType::GeminiEnv
-                        && lease
-                            .quota_group
-                            .as_deref()
-                            .is_some_and(|g| format_quota_group_scope(g).is_some()));
+                    || gemini_group;
                 if api_endpoint_timed_cooldown {
                     st.sink_seq = 0;
                     st.sink_is_rate_limit = false;
@@ -1166,6 +1184,13 @@ pub fn apply_failure(
                         NODE_COOLDOWN_LADDER_MS
                             [(step as usize).min(NODE_COOLDOWN_LADDER_MS.len() - 1)],
                     );
+                // Start confirmed Gemini auth failures at the first durable ladder
+                // step. The separate credential lock survives this timed penalty.
+                let dur_ms = if gemini_auth_rejected(lease.node_type, failure) {
+                    dur_ms.max(120_000)
+                } else {
+                    dur_ms
+                };
                 let target_until = now_ms.saturating_add(dur_ms);
                 if st.node_cooldown_until_ms <= now_ms || target_until >= st.node_cooldown_until_ms
                 {
@@ -1411,7 +1436,9 @@ pub fn apply_failure(
     let poison_eligible = (failure.http_status == 403 || failure.http_status >= 500)
         && effective_class != ErrorClass::Overloaded529
         && !(effective_class == ErrorClass::AuthError
-            && (failure.http_status != 403 || is_account_level_403_auth_error(failure)))
+            && (failure.http_status != 403
+                || is_account_level_403_auth_error(failure)
+                || gemini_auth_rejected(lease.node_type, failure)))
         && was_healthy_node
         && is_provider_recently_healthy(provider_last_healthy, lease.provider, now_ms);
 
@@ -1644,6 +1671,23 @@ pub fn is_account_model_unsupported_400(http_status: u16, message: &str) -> bool
     http_status == 400 && is_account_model_unsupported_text(message)
 }
 
+fn gemini_auth_rejected(node_type: NodeType, failure: &FailureReport) -> bool {
+    node_type == NodeType::GeminiEnv
+        && failure.http_status == 403
+        && !failure.html_or_edge_403
+        && !failure.wording_only_ban
+        && failure
+            .error_signature
+            .as_deref()
+            .is_some_and(credential_health::adapters::gemini::is_auth_rejection)
+}
+
+fn gemini_environment_conflict(node_type: NodeType, failure: &FailureReport) -> bool {
+    node_type == NodeType::GeminiEnv
+        && failure.error_class == ErrorClass::KernelBusy
+        && failure.error_signature.as_deref() == Some("gemini_environment_conflict")
+}
+
 /// `true` when a failure report carries the Codex account-level "model not supported" 400.
 fn is_account_model_unsupported_failure(f: &FailureReport) -> bool {
     f.http_status == 400
@@ -1661,6 +1705,9 @@ fn is_account_model_unsupported_failure(f: &FailureReport) -> bool {
 /// node/model-scoped and [`apply_failure`] cools that model on that node. The wording is
 /// Codex-specific, so it is only honoured for `NodeType::CodexVm`.
 pub fn is_request_scoped_failure(node_type: NodeType, f: &FailureReport) -> bool {
+    if gemini_environment_conflict(node_type, f) {
+        return false;
+    }
     if node_type == NodeType::CodexVm && is_account_model_unsupported_failure(f) {
         return false;
     }
@@ -1758,7 +1805,11 @@ pub fn record_healthy_recovery(
         if is_probe_one {
             st.last_probe_at_ms = 0;
         }
-        if is_probe_one || st.node_cooldown_until_ms <= now_ms {
+        let recovered_auth = node_key.starts_with("gemini_env:")
+            && committed_lease_id.is_none()
+            && success_lease_id.is_some_and(|id| st.committed_leases.contains(id))
+            && st.node_cooldown_reason.as_deref() == Some("auth_error");
+        if is_probe_one || recovered_auth || st.node_cooldown_until_ms <= now_ms {
             if st.node_cooldown_until_ms > now_ms {
                 cleared_active_cooldown = true;
             }

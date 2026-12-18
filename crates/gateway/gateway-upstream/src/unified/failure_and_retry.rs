@@ -20,6 +20,8 @@ pub(super) const MAX_ERROR_SNIPPET_BYTES: usize = 64 * 1024;
 /// 503 immediately.
 ///
 /// Returns `Some((error_class, hard_exclude_node))`:
+/// - `gemini_environment_conflict`: the scheduler briefly excludes this stale environment
+///   and unbinds the failed session without revoking the credential.
 /// - `gemini_operation_busy` / `gemini_turn_state_unavailable` / `gemini_admission_unavailable`:
 ///   `ErrorClass::KernelBusy` (zero node health penalty; excludes this node for the remainder of
 ///   the request and switches to another eligible account).
@@ -49,7 +51,8 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
     }
     match code {
         "gemini_maintenance_draining" => Some((ErrorClass::KernelBusy, false)),
-        "gemini_operation_busy"
+        "gemini_environment_conflict"
+        | "gemini_operation_busy"
         | "gemini_turn_state_unavailable"
         | "gemini_admission_unavailable" => Some((ErrorClass::KernelBusy, true)),
         "gemini_submission_uncertain"
@@ -849,6 +852,7 @@ impl RawAttemptTelemetry {
 }
 
 pub(super) struct UnifiedAttemptLogCtx<'a> {
+    pub(super) cooldown_until: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
     pub(super) log_sink: &'a Arc<dyn LogSink>,
     pub(super) log_enabled: bool,
     pub(super) request_id: &'a str,
@@ -873,6 +877,7 @@ pub(super) fn emit_unified_pre_commit_attempt(
     hop_ms: u64,
     pending: &PendingAttemptFailure,
     action: &UnifiedAttemptFailureAction,
+    switch_guard: Option<&mut LeaseGuard>,
 ) {
     if !ctx.log_enabled && ctx.overload.is_none() {
         return;
@@ -892,7 +897,7 @@ pub(super) fn emit_unified_pre_commit_attempt(
         .as_deref()
         .or(ctx.upstream_type.as_deref())
         .unwrap_or(pending.canonical.code.as_str());
-    let row = RequestAttemptRow {
+    let mut row = RequestAttemptRow {
         request_id: ctx.request_id.to_owned(),
         attempt_no: attempt_no.max(1),
         vm_id: Some(ctx.vm_id.to_owned()),
@@ -919,6 +924,25 @@ pub(super) fn emit_unified_pre_commit_attempt(
         )),
         ..ctx.diagnostics.row()
     };
+    if let Some(guard) = switch_guard {
+        let lookup = Arc::clone(&ctx.cooldown_until);
+        let sink = Arc::clone(ctx.log_sink);
+        let logging = ctx.log_enabled;
+        let overload = ctx.overload.clone();
+        let body = ctx.upstream_body.clone();
+        guard.after_attribution = Some(Box::new(move || {
+            row.cooldown_until = lookup().and_then(|ms| i64::try_from(ms).ok());
+            codex_overload::enqueue_attempt(
+                sink.as_ref(),
+                row,
+                logging,
+                overload.as_ref(),
+                body.as_deref(),
+            );
+        }));
+        return;
+    }
+    row.cooldown_until = (ctx.cooldown_until)().and_then(|ms| i64::try_from(ms).ok());
     codex_overload::enqueue_attempt(
         ctx.log_sink.as_ref(),
         row,
@@ -972,7 +996,20 @@ pub(super) async fn resolve_unified_pre_commit_failure(
     )
     .await;
     if let Some(log_ctx) = attempt_log {
-        emit_unified_pre_commit_attempt(log_ctx, total_hops as i32, hop_ms, pending, &action);
+        let switch_guard = match action {
+            UnifiedAttemptFailureAction::SwitchToNextNode => {
+                active_lease.as_mut().map(|(guard, _)| guard)
+            }
+            _ => None,
+        };
+        emit_unified_pre_commit_attempt(
+            log_ctx,
+            total_hops as i32,
+            hop_ms,
+            pending,
+            &action,
+            switch_guard,
+        );
     }
     action
 }

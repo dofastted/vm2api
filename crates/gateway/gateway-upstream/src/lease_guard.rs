@@ -20,6 +20,7 @@ pub struct LeaseGuard {
     exit_id: Option<String>,
     committed: AtomicBool,
     released: bool,
+    pub(crate) after_attribution: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl LeaseGuard {
@@ -31,6 +32,7 @@ impl LeaseGuard {
             exit_id: None,
             committed: AtomicBool::new(false),
             released: false,
+            after_attribution: None,
         }
     }
 
@@ -42,6 +44,7 @@ impl LeaseGuard {
             exit_id: None,
             committed: AtomicBool::new(false),
             released: false,
+            after_attribution: None,
         }
     }
 
@@ -209,13 +212,14 @@ impl LeaseGuard {
         self.released = true;
 
         let resp = engine
-            .switch_with_deadline(
+            .switch_with_observer(
                 SwitchRequest {
                     release_lease_id: old_lease_id,
                     failure,
                     next_attempt,
                 },
                 explicit_deadline,
+                || self.finish_attempt(),
             )
             .await?;
 
@@ -225,6 +229,12 @@ impl LeaseGuard {
             resp.selected_node.node_key.clone(),
         );
         Ok((resp, next_guard))
+    }
+
+    fn finish_attempt(&mut self) {
+        if let Some(emit) = self.after_attribution.take() {
+            emit();
+        }
     }
 
     /// Disarm the guard when ownership of the lease is transferred (e.g. atomic `switch`).
@@ -254,6 +264,8 @@ impl Drop for LeaseGuard {
                 ..Default::default()
             });
         }
+        // A cancelled switch, early rejection or explicit release still owns its log row.
+        self.finish_attempt();
     }
 }
 

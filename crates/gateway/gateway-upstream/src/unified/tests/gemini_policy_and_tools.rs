@@ -1887,6 +1887,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         Empty200Eof,
         CompactOverflowOver(usize),
         AdmissionUnavailable,
+        EnvironmentConflict,
     }
 
     let tmp_dir = std::env::temp_dir().join(format!(
@@ -1929,14 +1930,20 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                         let body_bytes = raw.len();
                         if path == "/infer-admit" {
                             let admit_a: Value = serde_json::from_slice(&raw).unwrap_or_default();
-                            if matches!(mode, SlotAMode::AdmissionUnavailable)
-                                && admit_a["id"]
-                                    .as_str()
-                                    .is_some_and(|id| id.starts_with("genv-a"))
+                            if matches!(
+                                mode,
+                                SlotAMode::AdmissionUnavailable | SlotAMode::EnvironmentConflict
+                            ) && admit_a["id"]
+                                .as_str()
+                                .is_some_and(|id| id.starts_with("genv-a"))
                             {
                                 hits_ref.lock().unwrap().push(path);
                                 return Ok(http::Response::builder()
-                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .status(if matches!(mode, SlotAMode::EnvironmentConflict) {
+                                        StatusCode::CONFLICT
+                                    } else {
+                                        StatusCode::SERVICE_UNAVAILABLE
+                                    })
                                     .header("content-type", "application/json")
                                     .body(http_body_util::Full::new(Bytes::from_static(b"{}")))
                                     .unwrap());
@@ -1999,7 +2006,8 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                 }
                                 SlotAMode::CompactOverflowOver(_)
                                 | SlotAMode::Ok
-                                | SlotAMode::AdmissionUnavailable => {}
+                                | SlotAMode::AdmissionUnavailable
+                                | SlotAMode::EnvironmentConflict => {}
                             }
                         }
                         Ok(http::Response::builder()
@@ -2430,6 +2438,34 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         assert!(!body.contains("RESOURCE_EXHAUSTED"), "{body}");
         let ban = engine.transient_ban_snapshot("gemini_env:genv-a");
         assert!(ban.0 == 0 && ban.1.is_none(), "{ban:?}");
+    }
+
+    // The switch must log the cooldown applied by the scheduler before it acquires genv-b.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::EnvironmentConflict;
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, _, _, attempts) = build_runner(bindings, true);
+        let out = runner
+            .execute_unified(make_gem_req("conflict", "sess-conflict", false))
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, UnifiedExecutionOutcome::Immediate(resp) if resp.status == StatusCode::OK)
+        );
+        let until = engine.node_health_snapshot("gemini_env:genv-a").0;
+        assert!(until > engine.now_ms());
+        assert!(
+            attempts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(
+                    |row| row.error_code.as_deref() == Some("gemini_environment_conflict")
+                        && row.cooldown_until == Some(until as i64)
+                )
+        );
     }
 
     // 2d) A host that cannot answer the admission check is no verdict on the account: the

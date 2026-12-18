@@ -14,6 +14,17 @@ pub struct Evidence {
     pub appeal_url: Option<String>,
 }
 
+pub fn is_auth_rejection(code: &str) -> bool {
+    matches!(
+        code,
+        "upstream_403"
+            | "auth_dead"
+            | "gemini_auth_failed"
+            | "crag_license_denied"
+            | "license_invalid"
+    )
+}
+
 fn eligibility(code: &str) -> Option<ReasonCode> {
     match code {
         "VALIDATION_REQUIRED"
@@ -33,6 +44,7 @@ fn eligibility(code: &str) -> Option<ReasonCode> {
         | "gemini_account_suspended"
         | "gemini_account_tos_disabled" => Some(AccountBanned),
         "reauth_required" | "gemini_account_reauth_required" => Some(Reauth),
+        code if is_auth_rejection(code) => Some(Reauth),
         "ban_suspected" => Some(BanSuspected),
         _ => None,
     }

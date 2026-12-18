@@ -2013,7 +2013,7 @@ fn is_gemini_upstream_switch_text(text_lower: &str) -> bool {
 
 /// Gemini / Google-series SSOT upstream error classifier (aligns with `src/lib/gemini/error-policy.mjs`).
 /// Ensures account/quota/capacity/proxy/worker/upstream errors cool the failing account and switch
-/// accounts, while keeping refusals, context overflow, license errors, and invalid requests terminal.
+/// accounts, while keeping refusals, context overflow, host configuration errors and invalid requests terminal.
 pub fn classify_gemini_upstream_response(
     status: StatusCode,
     headers: &HeaderMap,
@@ -2035,6 +2035,18 @@ pub fn classify_gemini_upstream_response(
             refusal: true,
             reason: CompactString::const_new("gemini_content_rejected"),
             retry_after_sec: None,
+            ..Default::default()
+        };
+    }
+
+    if code == 403
+        && (text_lower.contains("license_invalid") || text_lower.contains("crag_license_denied"))
+    {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::AuthError,
+            retryable: true,
+            auth_dead: true,
+            reason: CompactString::const_new("crag_license_denied"),
             ..Default::default()
         };
     }
@@ -2809,6 +2821,19 @@ mod tests {
             0,
         );
         assert!(!generic_409.retryable);
+    }
+
+    #[test]
+    fn gemini_health_invalid_license_switches_accounts() {
+        let failure = classify_gemini_upstream_response(
+            StatusCode::FORBIDDEN,
+            &HeaderMap::new(),
+            Some(r#"{"error":{"type":"license_invalid"}}"#),
+            1000,
+        );
+        assert_eq!(failure.reason, "crag_license_denied");
+        assert_eq!(failure.error_class, ErrorClass::AuthError);
+        assert!(failure.auth_dead && failure.retryable && !failure.retry_same_account);
     }
 
     #[test]

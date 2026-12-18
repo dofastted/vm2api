@@ -4779,6 +4779,196 @@ async fn gemini_quota_exhausted_3p_group_scope_keeps_gemini_and_argon_routable()
     }
 }
 
+fn gemini_health_pool(ids: &[&str]) -> Arc<SchedulerEngine> {
+    let mut pool = PoolConfig {
+        id: "google".into(),
+        provider_scope: ProviderScope::Google,
+        main_pool: Some(MainPoolKind::Google),
+        queue_wait_ms: 3000,
+        recovery_wait_ms: 3000,
+        queue_max: 32,
+        ..Default::default()
+    };
+    let mut nodes = Vec::new();
+    for id in ids {
+        let key = format!("gemini_env:{id}");
+        let mut node = node_cfg(&key, id, 5, 10, 1, 16);
+        node.node_type = NodeType::GeminiEnv;
+        node.provider = Provider::Google;
+        nodes.push(node);
+        let mut m = member(&key, id, MemberRole::Active, 1);
+        m.node_type = NodeType::GeminiEnv;
+        pool.members.push(m);
+    }
+    boot_pool(EngineOptions::default(), pool, nodes, vec![])
+}
+
+fn gemini_health_req(id: &str) -> AcquireRequest {
+    let mut request = req(id, "google", "gemini-2.5-pro", id);
+    request.model_family = ModelFamily::Gemini;
+    request.protocol = "gemini".into();
+    request.quota_group = Some("gemini".into());
+    request
+}
+
+#[tokio::test]
+async fn gemini_health_429_without_delay_cools_only_group() {
+    let eng = gemini_health_pool(&["a", "b"]);
+    let first = eng.acquire(gemini_health_req("first")).await.unwrap();
+    let key = &first.selected_node.node_key;
+    release_err(&eng, &first.lease_id, ErrorClass::RateLimit429, 429, None);
+    assert!(eng.model_cooldown_until_ms(key, "group:gemini") > 0);
+    assert_eq!(
+        eng.attempt_cooldown_until(key, "gemini-2.5-pro", None, Some("gemini")),
+        Some(eng.model_cooldown_until_ms(key, "group:gemini"))
+    );
+    assert_eq!(
+        eng.attempt_cooldown_until(key, "other", None, Some("3p")),
+        None
+    );
+    assert_eq!(eng.node_health_snapshot(key).0, 0);
+    let next = eng.acquire(gemini_health_req("next")).await.unwrap();
+    assert_ne!(next.selected_node.node_key, *key);
+    release_ok(&eng, &next.lease_id);
+}
+
+#[tokio::test]
+async fn gemini_health_403_survives_drain_and_hydration() {
+    let eng = gemini_health_pool(&["a"]);
+    let first = eng.acquire(gemini_health_req("first")).await.unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: first.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(403),
+        error_class: Some(ErrorClass::AuthError),
+        error_signature: Some("upstream_403".into()),
+        ..Default::default()
+    });
+    let batch = eng
+        .drain_persistence(DrainRequest {
+            max_items: 32,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(batch.credential_health_upserts.len(), 1);
+    assert_eq!(batch.penalty_upserts.len(), 1);
+    assert_eq!(batch.penalty_upserts[0].reason, "auth_error");
+    let restored = gemini_health_pool(&["a"]);
+    restored.hydrate_credential_health_states(&batch.credential_health_upserts);
+    assert!(!restored.live_snapshot().nodes[0].schedulable);
+    let probe = HealthObserveRequest {
+        node_key: "gemini_env:a".into(),
+        source: "kernel_health".into(),
+        http_status: Some(200),
+        eligibility: Some("eligible".into()),
+        ..Default::default()
+    };
+    restored.observe_health(probe);
+    assert!(!restored.live_snapshot().nodes[0].schedulable);
+    restored.unrest(UnrestRequest {
+        node_key: "gemini_env:a".into(),
+        credential_replaced: true,
+        ..Default::default()
+    });
+    assert!(restored.live_snapshot().nodes[0].schedulable);
+    assert_eq!(
+        restored
+            .drain_persistence(DrainRequest::default())
+            .unwrap()
+            .credential_health_deletes
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn gemini_health_committed_success_recovers_inference_lock() {
+    let eng = gemini_health_pool(&["a"]);
+    let turn = eng.acquire(gemini_health_req("live")).await.unwrap();
+    eng.commit(CommitRequest {
+        lease_id: turn.lease_id.clone(),
+    });
+    eng.observe_health(HealthObserveRequest {
+        node_key: "gemini_env:a".into(),
+        source: "inference".into(),
+        http_status: Some(403),
+        error_code: Some("auth_dead".into()),
+        ..Default::default()
+    });
+    assert!(!eng.live_snapshot().nodes[0].schedulable);
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    release_ok(&eng, &turn.lease_id);
+    assert!(eng.live_snapshot().nodes[0].schedulable);
+}
+
+#[tokio::test]
+async fn gemini_health_conflict_escapes_sticky_slot() {
+    let eng = gemini_health_pool(&["a", "b"]);
+    let first = eng.acquire(gemini_health_req("sticky")).await.unwrap();
+    eng.commit(CommitRequest {
+        lease_id: first.lease_id.clone(),
+    });
+    release_ok(&eng, &first.lease_id);
+    let mut continuation = gemini_health_req("second");
+    continuation.session_id = "sticky".into();
+    let second = eng.acquire(continuation.clone()).await.unwrap();
+    assert_eq!(second.selected_node.node_key, first.selected_node.node_key);
+    eng.release(ReleaseRequest {
+        lease_id: second.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(503),
+        error_class: Some(ErrorClass::KernelBusy),
+        error_signature: Some("gemini_environment_conflict".into()),
+        ..Default::default()
+    });
+    continuation.request_id = "third".into();
+    let next = eng.acquire(continuation).await.unwrap();
+    assert_ne!(next.selected_node.node_key, first.selected_node.node_key);
+    release_ok(&eng, &next.lease_id);
+}
+
+#[tokio::test]
+async fn gemini_health_queue_wakes_and_measures_both_modes() {
+    for kind in [QueueKind::Capacity, QueueKind::Recovery] {
+        let eng = gemini_health_pool(&["a"]);
+        let first = eng.acquire(gemini_health_req("first")).await.unwrap();
+        if kind == QueueKind::Recovery {
+            release_err(
+                &eng,
+                &first.lease_id,
+                ErrorClass::QuotaExhausted,
+                429,
+                Some(2),
+            );
+        }
+        let waiter = tokio::spawn({
+            let eng = eng.clone();
+            async move { eng.acquire(gemini_health_req("waiter")).await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while eng.pool_queue_depth("google") == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Pass 2 ticket");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        if kind == QueueKind::Recovery {
+            eng.unrest(UnrestRequest {
+                node_key: "gemini_env:a".into(),
+                ..Default::default()
+            });
+        } else {
+            release_ok(&eng, &first.lease_id);
+        }
+        let result = waiter.await.unwrap().unwrap();
+        assert_eq!(result.explain.queue_kind, Some(kind));
+        assert!(result.explain.pool_queue_wait_ms.unwrap() >= 25);
+        assert_eq!(eng.pool_queue_depth("google"), 0);
+        release_ok(&eng, &result.lease_id);
+    }
+}
+
 #[tokio::test]
 async fn gemini_transient_rate_limit_429_allows_probe_one_and_recovers_group_cooldown() {
     let mut g1 = node_cfg("gemini_env:g1", "g1", 5, 10, 8, 16);
@@ -8850,7 +9040,20 @@ async fn gemini_20_concurrency_multi_round_mixed_queue_full_and_transient_429_no
         members,
         ..Default::default()
     };
-    let eng = boot_pool(EngineOptions::default(), pool, nodes, vec![]);
+    let clock = Arc::new(ManualClock::new(BAN_T0));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
 
     for round in 0..5 {
         let mut round_leases = Vec::with_capacity(20);
@@ -8872,6 +9075,7 @@ async fn gemini_20_concurrency_multi_round_mixed_queue_full_and_transient_429_no
             round_leases.push((slot, acq));
         }
 
+        let limited = round_leases[2].1.selected_node.node_key.clone();
         for (slot, acq) in round_leases {
             // 10% (2/20) 503 queue_full, 5% (1/20) transient 429, 85% (17/20) OK
             if slot < 2 {
@@ -8899,6 +9103,11 @@ async fn gemini_20_concurrency_multi_round_mixed_queue_full_and_transient_429_no
                 release_ok(&eng, &acq.lease_id);
             }
         }
+        // Earlier in-flight successes must not erase a newly inferred group
+        // cooldown. All 20 seats are available again when that deadline passes.
+        let until = eng.model_cooldown_until_ms(&limited, "group:gemini");
+        assert!(until > eng.now_ms());
+        clock.set(until + 1);
     }
 
     let live = eng.live_snapshot();

@@ -7387,6 +7387,7 @@ class Host:
         self.active_infers = {}
         self.last_inference = {}
         self._maintenance_draining = False
+        self._admission_change = None
         self._active_ops = 0
         self.runtime_policy = self._load_runtime_policy()
         self.network_scope = os.stat("/proc/self/ns/net").st_ino
@@ -14197,10 +14198,7 @@ class Host:
 
     def request(self, operation, body):
         if operation == "infer-admit":
-            with self.lock:
-                self._reject_if_maintenance_draining()
-                self._check_admission_locked(self.environments.get(body.get("id")))
-                return {"allowed": True}
+            return self._infer_admit(body.get("id"))
         if operation == "infer-target":
             return self._resolve_infer_target(body)
         if operation == "usage-probe":
@@ -14237,7 +14235,38 @@ class Host:
             if env_to_warm is not None:
                 self._prewarm_license_cache_unlocked([env_to_warm], allow_swr=False)
         with self.lock:
-            return self._locked_request(operation, body)
+            # These operations can stop a worker before changing auth_state. Writers
+            # are serialized here, so only the affected environment needs a fence.
+            if operation not in ("logout", "delete", "disable", "authorize-rt", "onboarding-reset", "license-clear", "proxy-bind"):
+                return self._locked_request(operation, body)
+            self._admission_change = body.get("id")
+            try:
+                return self._locked_request(operation, body)
+            finally:
+                self._admission_change = None
+
+    def _infer_admit(self, identifier):
+        # Cleanup can spend 500 ms per worker in health I/O under the global lock.
+        # Sample only the live gates. Reject a concurrent environment replacement or
+        # onboarding reset instead of caching an authorization across requests.
+        started = time.monotonic()
+        try:
+            self._reject_if_maintenance_draining()
+            if not isinstance(identifier, str):
+                raise Failure(409, "gemini_environment_conflict")
+            env = self.environments.get(identifier)
+            self._check_admission_locked(env.copy() if env else None)
+            if getattr(self, "_admission_change", None) == identifier:
+                raise Failure(409, "gemini_operation_busy")
+            if self.environments.get(identifier) is not env:
+                raise Failure(409, "gemini_environment_conflict")
+            self._check_admission_locked(env)
+            self._reject_if_maintenance_draining()
+            return {"allowed": True}
+        finally:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            if elapsed_ms >= 100:
+                print(f"Gemini host op=infer-admit reason=slow_admission elapsed_ms={elapsed_ms}", file=sys.stderr)
 
     def _reject_if_maintenance_draining(self):
         if getattr(self, "_maintenance_draining", False):

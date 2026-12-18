@@ -817,6 +817,27 @@ fn gemini_tier_recheck_never_launders_other_credential_faults_or_clears_capacity
 }
 
 #[test]
+fn gemini_health_auth_failures_require_reauthorization() {
+    for code in [
+        "upstream_403",
+        "auth_dead",
+        "gemini_auth_failed",
+        "crag_license_denied",
+    ] {
+        let obs = gemini::observe(
+            Origin {
+                channel: Channel::GeminiHost,
+                source: Source::Inference,
+                observed_at_ms: 1000,
+            },
+            &serde_json::from_value(serde_json::json!({"http_status":403,"error_code":code}))
+                .unwrap(),
+        );
+        assert_eq!(obs.signals.first().map(|s| s.code), Some(Reauth), "{code}");
+    }
+}
+
+#[test]
 fn gemini_503_model_capacity_exhausted_and_action_urls() {
     let origin = Origin {
         channel: Channel::GeminiHost,

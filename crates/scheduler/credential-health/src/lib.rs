@@ -388,7 +388,8 @@ pub fn manual_unban(mut state: HealthState, observed_at_ms: u64, now_ms: u64) ->
     Transition { state, events }
 }
 
-/// Clear capacity, path, and recoverable credential faults (keeping banned/revoked/action-required unless `clear_ban`).
+/// Operator unrest clears capacity, path, recoverable faults and Gemini inference
+/// reauth locks. Other action-required and banned/revoked states need `clear_ban`.
 pub fn clear_recoverable(
     mut state: HealthState,
     clear_ban: bool,
@@ -406,6 +407,12 @@ pub fn clear_recoverable(
     if let Some(held) = state.entries.get(&key) {
         let should_clear = match held.current.code {
             AuthRejected | BanSuspected => true,
+            Reauth
+                if state.channel.platform() == Platform::Gemini
+                    && held.current.source == Source::Inference =>
+            {
+                true
+            }
             AccountBanned | CredentialRevoked | Reauth | VerifyAccount | LocationUnsupported
             | ClientUnsupported | AccountIneligible => clear_ban,
             _ => false,
