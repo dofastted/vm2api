@@ -116,18 +116,20 @@ function Group({
       onOpenChange={setOpen}
       className='border-t first:border-t-0'
     >
-      <CollapsibleTrigger className='flex w-full cursor-pointer items-baseline gap-1.5 rounded-sm py-3 text-left outline-none focus-visible:ring-[3px] focus-visible:ring-select-border/40 data-[state=open]:[&_svg]:rotate-90'>
-        <ChevronRight className='size-3.5 shrink-0 translate-y-px text-muted-foreground transition-transform duration-150' />
-        <span className='text-sm font-semibold'>{title}</span>
-        <span
-          className={cn(
-            'min-w-0 truncate text-sm font-normal text-muted-foreground tabular-nums',
-            open && 'sr-only'
-          )}
-        >
-          {summary}
-        </span>
-      </CollapsibleTrigger>
+      <h3 className='text-sm font-semibold'>
+        <CollapsibleTrigger className='flex w-full cursor-pointer items-baseline gap-1.5 rounded-sm py-3 text-left outline-none focus-visible:ring-[3px] focus-visible:ring-select-border/40 data-[state=open]:[&_svg]:rotate-90'>
+          <ChevronRight className='size-3.5 shrink-0 translate-y-px text-muted-foreground transition-transform duration-150' />
+          <span className='text-sm font-semibold'>{title}</span>
+          <span
+            className={cn(
+              'min-w-0 truncate text-sm font-normal text-muted-foreground tabular-nums',
+              open && 'sr-only'
+            )}
+          >
+            {summary}
+          </span>
+        </CollapsibleTrigger>
+      </h3>
       <CollapsibleContent className='space-y-4 pb-6'>
         {desc ? (
           <p className='max-w-[60ch] text-xs leading-relaxed text-muted-foreground'>
@@ -140,9 +142,13 @@ function Group({
   )
 }
 
-function FieldError({ text }: { text?: string }) {
+function FieldError({ id, text }: { id?: string; text?: string }) {
   if (!text) return null
-  return <p className='text-xs text-[color:var(--status-bad)]'>{text}</p>
+  return (
+    <p id={id} role='alert' className='text-xs text-[color:var(--status-bad)]'>
+      {text}
+    </p>
+  )
 }
 
 /** 宿主 KVM 的一句话状态：create-options 的探测是按已保存配置跑的。 */
@@ -332,6 +338,7 @@ function AdminDefaults() {
       >
         <div className='grid max-w-6xl items-start gap-x-12 gap-y-8 lg:grid-cols-[minmax(0,1fr)_20rem]'>
           <div className='min-w-0 space-y-0'>
+            <h2 className='sr-only'>默认规格配置</h2>
             <Group
               title='默认形态'
               summary={
@@ -369,7 +376,9 @@ function AdminDefaults() {
             >
               <div className='space-y-4'>
                 <div className='space-y-2'>
-                  <Label>平台</Label>
+                  <span className='block text-sm leading-none font-medium'>
+                    平台
+                  </span>
                   <ChoiceTiles
                     label='默认平台'
                     value={cfg.default_platform}
@@ -403,7 +412,9 @@ function AdminDefaults() {
                 </div>
                 {cfg.default_platform === 'anthropic' ? (
                   <div className='space-y-2'>
-                    <Label>推理内核</Label>
+                    <span className='block text-sm leading-none font-medium'>
+                      推理内核
+                    </span>
                     <ChoiceTiles
                       label='默认推理内核'
                       value={cragOs ? 'crag' : cfg.default_dataplane}
@@ -448,7 +459,9 @@ function AdminDefaults() {
             >
               <div className='space-y-4'>
                 <div className='space-y-2'>
-                  <Label>客体系统</Label>
+                  <span className='block text-sm leading-none font-medium'>
+                    客体系统
+                  </span>
                   <ChoiceTiles
                     label='默认客体系统'
                     value={cfg.default_kernel}
@@ -582,7 +595,14 @@ function AdminDefaults() {
                       value={String(cfg.vcpus)}
                       onValueChange={(next) => set({ vcpus: Number(next) })}
                     >
-                      <SelectTrigger className='w-28' aria-label='默认 vCPU'>
+                      <SelectTrigger
+                        className='w-28'
+                        aria-label='默认 vCPU'
+                        aria-invalid={!!errors.vcpus}
+                        aria-describedby={
+                          errors.vcpus ? 'specs-vcpus-error' : undefined
+                        }
+                      >
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -593,7 +613,7 @@ function AdminDefaults() {
                         ))}
                       </SelectContent>
                     </Select>
-                    <FieldError text={errors.vcpus} />
+                    <FieldError id='specs-vcpus-error' text={errors.vcpus} />
                   </div>
                 </SettingRow>
                 <SettingRow
@@ -613,11 +633,14 @@ function AdminDefaults() {
                           set({ disk_gb: raw === '' ? raw : Number(raw) })
                         }}
                         aria-invalid={!!errors.disk_gb}
+                        aria-describedby={
+                          errors.disk_gb ? 'specs-disk-error' : undefined
+                        }
                         aria-label='默认磁盘 GB'
                       />
                       <span className='text-sm text-muted-foreground'>GB</span>
                     </div>
-                    <FieldError text={errors.disk_gb} />
+                    <FieldError id='specs-disk-error' text={errors.disk_gb} />
                   </div>
                 </SettingRow>
               </div>
@@ -663,9 +686,12 @@ function AdminDefaults() {
                       value={macValue}
                       onChange={(e) => set({ mac_oui: e.target.value })}
                       aria-invalid={!!errors.mac_oui}
+                      aria-describedby={
+                        errors.mac_oui ? 'specs-mac-error' : undefined
+                      }
                       aria-label='MAC 前缀'
                     />
-                    <FieldError text={errors.mac_oui} />
+                    <FieldError id='specs-mac-error' text={errors.mac_oui} />
                   </div>
                 </SettingRow>
               </div>
@@ -712,9 +738,9 @@ function AdminDefaults() {
 
           <aside className='space-y-6 lg:sticky lg:top-20'>
             <section className='space-y-2'>
-              <h4 className='text-xs font-medium text-muted-foreground'>
+              <h3 className='text-xs font-medium text-muted-foreground'>
                 本机宿主
-              </h4>
+              </h3>
               <div className='flex items-center gap-2'>
                 <StatusMark tone={tone} variant='pill' />
               </div>
@@ -733,9 +759,9 @@ function AdminDefaults() {
             </section>
             <section className='space-y-3 border-t pt-5'>
               <div className='space-y-0.5'>
-                <h4 className='text-xs font-medium text-muted-foreground'>
+                <h3 className='text-xs font-medium text-muted-foreground'>
                   客户机读到的硬件
-                </h4>
+                </h3>
                 <p className='text-xs text-muted-foreground'>
                   按当前草稿预览 dmidecode 与网卡。
                 </p>
@@ -744,9 +770,9 @@ function AdminDefaults() {
             </section>
             <section className='space-y-3 border-t pt-5'>
               <div className='space-y-0.5'>
-                <h4 className='text-xs font-medium text-muted-foreground'>
+                <h3 className='text-xs font-medium text-muted-foreground'>
                   新建 / 导入默认预选
-                </h4>
+                </h3>
                 <p className='text-xs text-muted-foreground'>
                   打开新建弹窗或导入流程时自动填入。
                 </p>
@@ -780,7 +806,7 @@ function SpecSection({
   return (
     <section className='max-w-6xl space-y-3 border-t pt-6'>
       <div className='space-y-0.5'>
-        <h3 className='text-sm font-medium'>{title}</h3>
+        <h2 className='text-sm font-medium'>{title}</h2>
         <p className='text-xs text-muted-foreground'>{desc}</p>
       </div>
       {children}

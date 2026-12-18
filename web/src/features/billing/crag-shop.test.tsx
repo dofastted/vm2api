@@ -14,7 +14,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api, cragDeviceApi } from '@/lib/api'
 import type { CragHostStatus } from '@/features/vm/queries'
 import type { CragCommerce } from './crag-commerce'
-import { CragDevicePurchasePage, CragSubscriptionPage } from './crag-shop'
+import { CragDevicePurchasePage } from './crag-shop'
+import { CragSubscriptionPage } from './crag-subscription-view'
 
 type ConfirmProps = ComponentProps<
   typeof import('@/components/confirm-dialog').ConfirmDialog
@@ -182,6 +183,52 @@ vi.mock('@/components/confirm-dialog', () => ({
     return null
   },
 }))
+vi.mock('@/components/ui/tabs', () => {
+  let onChange: ((value: string) => void) | undefined
+  return {
+    Tabs: ({
+      onValueChange,
+      children,
+    }: {
+      onValueChange?: (value: string) => void
+      children: ReactNode
+    }) => {
+      onChange = onValueChange
+      return <div>{children}</div>
+    },
+    TabsList: ({
+      children,
+      ...props
+    }: {
+      children: ReactNode
+      'aria-label'?: string
+    }) => (
+      <div role='tablist' aria-label={props['aria-label']}>
+        {children}
+      </div>
+    ),
+    TabsTrigger: ({
+      value,
+      children,
+    }: {
+      value: string
+      children: ReactNode
+    }) => {
+      state.buttons.push({
+        children,
+        onClick: () => onChange?.(value),
+      })
+      return (
+        <button type='button' role='tab'>
+          {children}
+        </button>
+      )
+    },
+    TabsContent: ({ children }: { children: ReactNode }) => (
+      <div role='tabpanel'>{children}</div>
+    ),
+  }
+})
 vi.mock('@/components/ui/button', () => ({
   Button: (props: ButtonHTMLAttributes<HTMLButtonElement>) => {
     state.buttons.push(props)
@@ -243,8 +290,37 @@ function render(device = false) {
   )
 }
 
+function textOf(node: unknown): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  if (node && typeof node === 'object' && 'props' in node) {
+    return textOf((node as { props?: { children?: unknown } }).props?.children)
+  }
+  return ''
+}
+
+function findInputProps(
+  node: unknown
+): { onChange?: (event: unknown) => void } | undefined {
+  if (!node || typeof node !== 'object') return undefined
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = findInputProps(item)
+      if (found) return found
+    }
+    return undefined
+  }
+  const el = node as { props?: Record<string, unknown> }
+  if (el.props?.id === 'crag-recover-order-id') {
+    return el.props as { onChange?: (event: unknown) => void }
+  }
+  return el.props?.children ? findInputProps(el.props.children) : undefined
+}
+
 function click(label: string) {
-  const button = state.buttons.find((button) => button.children === label)
+  const button = state.buttons.find(
+    (button) => textOf(button.children).trim() === label
+  )
   expect(button).toBeDefined()
   button?.onClick?.({} as never)
 }
@@ -438,10 +514,8 @@ describe('CRAG buyer presentation and activation wire', () => {
     expect(state.recoverConfirm?.disabled).toBe(true)
 
     const id = '6945109e-80be-4d23-9793-68ba195765ce'
-    const field = state.recoverConfirm?.children as {
-      props?: { onChange?: (event: unknown) => void }
-    }
-    field?.props?.onChange?.({ target: { value: id } })
+    const field = findInputProps(state.recoverConfirm?.children)
+    field?.onChange?.({ target: { value: id } })
     render(true)
     expect(state.recoverConfirm?.disabled).toBe(false)
 
@@ -460,10 +534,8 @@ describe('CRAG buyer presentation and activation wire', () => {
     render(true)
     click('找回订单')
     render(true)
-    const field = state.recoverConfirm?.children as {
-      props?: { onChange?: (event: unknown) => void }
-    }
-    field?.props?.onChange?.({ target: { value: id } })
+    const field = findInputProps(state.recoverConfirm?.children)
+    field?.onChange?.({ target: { value: id } })
     render(true)
     vi.mocked(cragDeviceApi).mockRejectedValue(
       new ApiError('refused', 409, { code: 'shop_order_recover_conflict' })
@@ -472,7 +544,10 @@ describe('CRAG buyer presentation and activation wire', () => {
     await settle()
     // The UNIQUE(owner, request_id) collision is the one recovery refusal left, and
     // retrying in this browser never clears it — the actionable part is saying so.
-    expect(render(true)).toContain('本浏览器已有一笔来自同一次结账的订单')
+    render(true)
+    expect(renderToStaticMarkup(state.recoverConfirm?.children)).toContain(
+      '本浏览器已有一笔来自同一次结账的订单'
+    )
   })
 
   it('keeps a safe actionable package error beside its order, including the authority request id', async () => {

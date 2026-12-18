@@ -6,6 +6,7 @@ import type {
   DatabaseImportMode,
   SharedDatabase,
 } from '@/types/panel-computer-specs'
+import { RotateCcw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, isApiError, panelFetch } from '@/lib/api'
 import { Button } from '@/components/ui/button'
@@ -240,6 +241,10 @@ function DatabaseImport({ onDone }: { onDone: () => void }) {
           id='computer-db-file'
           type='file'
           accept={DATABASE_FILE_ACCEPT}
+          aria-invalid={!!rejected || tooBig}
+          aria-describedby={
+            rejected || tooBig ? 'computer-db-error' : undefined
+          }
           onChange={(e) => void pickFile(e.target.files?.[0])}
         />
       </div>
@@ -251,6 +256,10 @@ function DatabaseImport({ onDone }: { onDone: () => void }) {
           spellCheck={false}
           placeholder='macos_machine_profiles.json / pc_dmi_profiles.json 格式，或每行一条的 JSONL'
           value={content}
+          aria-invalid={!!rejected || tooBig}
+          aria-describedby={
+            rejected || tooBig ? 'computer-db-error' : undefined
+          }
           onChange={(e) => {
             setContent(e.target.value)
             reset()
@@ -264,6 +273,7 @@ function DatabaseImport({ onDone }: { onDone: () => void }) {
       </div>
       <div className='flex flex-wrap items-center gap-2'>
         <Button
+          type='button'
           size='sm'
           variant='ghost'
           onClick={() => void downloadTemplate('macos')}
@@ -271,6 +281,7 @@ function DatabaseImport({ onDone }: { onDone: () => void }) {
           下载 macOS 样例
         </Button>
         <Button
+          type='button'
           size='sm'
           variant='ghost'
           onClick={() => void downloadTemplate('pc')}
@@ -280,14 +291,23 @@ function DatabaseImport({ onDone }: { onDone: () => void }) {
       </div>
 
       {rejected ? (
-        <p role='alert' className='text-sm text-[color:var(--status-bad)]'>
+        <p
+          id='computer-db-error'
+          role='alert'
+          className='text-sm text-[color:var(--status-bad)]'
+        >
           {rejected}
         </p>
       ) : null}
       {report ? <ReportView report={report} /> : null}
 
       <div className='space-y-1.5'>
-        <Label id='computer-db-mode-label'>导入方式</Label>
+        <span
+          id='computer-db-mode-label'
+          className='block text-sm leading-none font-medium'
+        >
+          导入方式
+        </span>
         <Segmented
           label='导入方式'
           value={mode}
@@ -307,21 +327,33 @@ function DatabaseImport({ onDone }: { onDone: () => void }) {
 
       <div className='flex flex-wrap items-center gap-2'>
         <Button
+          type='button'
           size='sm'
           variant='outline'
+          loading={validate.isPending}
           disabled={!content.trim() || tooBig || validate.isPending}
           onClick={startValidate}
         >
           {validate.isPending ? '校验中…' : '校验并预览'}
         </Button>
-        <Button size='sm' disabled={!canSave} onClick={() => save.mutate()}>
+        <Button
+          type='button'
+          size='sm'
+          loading={save.isPending}
+          disabled={!canSave}
+          onClick={() => save.mutate()}
+        >
           {save.isPending ? '导入中…' : '确认导入'}
         </Button>
-        <Button size='sm' variant='ghost' onClick={onDone}>
+        <Button type='button' size='sm' variant='ghost' onClick={onDone}>
           取消
         </Button>
         {tooBig ? (
-          <span className='text-xs text-[color:var(--status-bad)]'>
+          <span
+            id={!rejected ? 'computer-db-error' : undefined}
+            role='alert'
+            className='text-xs text-[color:var(--status-bad)]'
+          >
             内容超过 2 MiB 上限
           </span>
         ) : null}
@@ -399,18 +431,22 @@ export function ComputerDatabaseManager() {
                 .map((k) => (
                   <Button
                     key={k}
+                    type='button'
                     size='sm'
-                    variant='ghost'
+                    variant='destructive-outline'
                     onClick={() => setPending({ type: 'clear', kind: k })}
                   >
+                    <RotateCcw className='size-3.5' aria-hidden='true' />
                     清空 {KIND_LABEL[k]}
                   </Button>
                 ))}
               <Button
+                type='button'
                 size='sm'
-                variant='ghost'
+                variant='destructive-outline'
                 onClick={() => setPending({ type: 'clear', kind: 'all' })}
               >
+                <RotateCcw className='size-3.5' aria-hidden='true' />
                 全部清空
               </Button>
             </span>
@@ -428,7 +464,7 @@ export function ComputerDatabaseManager() {
           {data.items.map((it) => (
             <li
               key={it.id}
-              className='flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1.5'
+              className='flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1.5 [contain-intrinsic-size:auto_2.25rem] [content-visibility:auto]'
             >
               <span className='w-12 text-xs text-muted-foreground'>
                 {KIND_LABEL[it.kind]}
@@ -440,13 +476,15 @@ export function ComputerDatabaseManager() {
                 {formatTime(it.added_at)}
               </span>
               <Button
+                type='button'
                 size='sm'
-                variant='ghost'
+                variant='destructive-outline'
                 onClick={() =>
                   setPending({ type: 'entry', id: it.id, label: it.label })
                 }
               >
-                删除
+                <Trash2 className='size-3.5' aria-hidden='true' />
+                删除模板
               </Button>
             </li>
           ))}
@@ -456,7 +494,12 @@ export function ComputerDatabaseManager() {
       {importing ? (
         <DatabaseImport onDone={() => setImporting(false)} />
       ) : (
-        <Button size='sm' variant='outline' onClick={() => setImporting(true)}>
+        <Button
+          type='button'
+          size='sm'
+          variant='outline'
+          onClick={() => setImporting(true)}
+        >
           导入到共享真机数据库
         </Button>
       )}
@@ -471,7 +514,7 @@ export function ComputerDatabaseManager() {
             : `清空${pending ? CLEAR_LABEL[pending.kind] : ''}？共享库全员可见，所有成员都会受影响；已建的槽位保留自己的固定副本。`
         }
         destructive
-        confirmText={pending?.type === 'entry' ? '删除' : '清空'}
+        confirmText={pending?.type === 'entry' ? '删除模板' : '确认清空'}
         isLoading={remove.isPending}
         handleConfirm={() => pending && remove.mutate(pending)}
       />

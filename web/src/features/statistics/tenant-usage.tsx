@@ -136,9 +136,14 @@ function ParameterGrid({ snapshot }: { snapshot: UsageSnapshot }) {
 
 function LoadingGrid() {
   return (
-    <div className='grid grid-cols-2 gap-3 sm:grid-cols-3'>
+    <div
+      role='status'
+      aria-busy='true'
+      aria-label='正在加载用量统计'
+      className='grid grid-cols-2 gap-3 sm:grid-cols-3'
+    >
       {Array.from({ length: 6 }, (_, i) => (
-        <Skeleton key={i} className='h-10' />
+        <Skeleton key={i} aria-hidden='true' className='h-10' />
       ))}
     </div>
   )
@@ -157,7 +162,7 @@ export function TenantUsage({ tz }: { tz: string }) {
     <div className='grid gap-6 lg:grid-cols-2'>
       <BentoCard>
         <div className='mb-3'>
-          <h3 className='text-sm font-semibold'>今日用量</h3>
+          <h2 className='text-sm font-semibold'>今日用量</h2>
           <p className='text-xs text-muted-foreground'>按浏览器时区的自然日</p>
         </div>
         {today ? (
@@ -171,12 +176,16 @@ export function TenantUsage({ tz }: { tz: string }) {
       <BentoCard>
         <div className='mb-3 flex flex-wrap items-start justify-between gap-2'>
           <div>
-            <h3 className='text-sm font-semibold'>区间用量</h3>
+            <h2 className='text-sm font-semibold'>区间用量</h2>
             <p className='text-xs text-muted-foreground'>
               同一组参数，按所选窗口合计
             </p>
           </div>
-          <div className='inline-flex rounded-md border bg-muted/30 p-0.5'>
+          <div
+            role='group'
+            aria-label='统计时间范围'
+            className='inline-flex rounded-md border bg-muted/30 p-0.5'
+          >
             {HISTORY_RANGES.map((item) => (
               <button
                 key={item.id}
@@ -184,7 +193,7 @@ export function TenantUsage({ tz }: { tz: string }) {
                 aria-pressed={history === item.id}
                 onClick={() => setHistory(item.id)}
                 className={cn(
-                  'cursor-pointer rounded px-2 py-1 text-xs font-medium',
+                  'relative min-h-6 cursor-pointer rounded px-2 py-1 text-xs font-medium pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
                   history === item.id
                     ? 'bg-primary/10 text-primary'
                     : 'text-muted-foreground hover:text-foreground'

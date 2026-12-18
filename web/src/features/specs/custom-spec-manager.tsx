@@ -1,10 +1,11 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   CustomSpec,
   CustomSpecOs,
   StrippedReport,
 } from '@/types/panel-computer-specs'
+import { Pencil, Plus, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -73,9 +74,22 @@ export function strippedSummary(
   return `已自动剥离 ${total} 个个人设备标识（${names.join('、')}），每槽重新随机派生。`
 }
 
-function FieldError({ text }: { text?: string }) {
+function FieldError({ id, text }: { id?: string; text?: string }) {
   if (!text) return null
-  return <p className='text-xs text-[color:var(--status-bad)]'>{text}</p>
+  return (
+    <p id={id} role='alert' className='text-xs text-[color:var(--status-bad)]'>
+      {text}
+    </p>
+  )
+}
+
+function errorFieldId(key: string) {
+  if (key === 'name') return 'custom-spec-name'
+  if (key === 'mac_oui') return 'custom-spec-oui'
+  if (key === 'preset.timezone') return 'custom-spec-tz'
+  if (key.startsWith('hardware.'))
+    return `custom-spec-hw-${key.slice('hardware.'.length)}`
+  return undefined
 }
 
 function SpecEditor({
@@ -88,6 +102,7 @@ function SpecEditor({
   onDone: () => void
 }) {
   const qc = useQueryClient()
+  const formRef = useRef<HTMLFormElement>(null)
   const [d, setD] = useState<SpecDraft>(initial)
   const [touched, setTouched] = useState(false)
   const errors = specDraftErrors(d)
@@ -129,9 +144,26 @@ function SpecEditor({
   const show = (key: string) => (touched ? errors[key] : undefined)
   const preview = specPreviewRows(d)
 
+  function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setTouched(true)
+    const firstKey = Object.keys(errors)[0]
+    if (firstKey) {
+      const id = errorFieldId(firstKey)
+      if (id) formRef.current?.querySelector<HTMLElement>(`#${id}`)?.focus()
+      return
+    }
+    save.mutate()
+  }
+
   return (
     <div className='grid gap-x-8 gap-y-5 rounded-md border p-4 lg:grid-cols-[minmax(0,1fr)_18rem]'>
-      <div className='min-w-0 space-y-4'>
+      <form
+        ref={formRef}
+        noValidate
+        className='min-w-0 space-y-4'
+        onSubmit={handleSubmit}
+      >
         <div className='flex flex-wrap items-end gap-4'>
           <div className='min-w-48 flex-1 space-y-1.5'>
             <Label htmlFor='custom-spec-name'>名称</Label>
@@ -141,11 +173,19 @@ function SpecEditor({
               maxLength={64}
               onChange={(e) => set({ name: e.target.value })}
               aria-invalid={!!show('name')}
+              aria-describedby={
+                show('name') ? 'custom-spec-name-error' : undefined
+              }
             />
-            <FieldError text={show('name')} />
+            <FieldError id='custom-spec-name-error' text={show('name')} />
           </div>
           <div className='space-y-1.5'>
-            <Label id='custom-spec-os-label'>系统</Label>
+            <span
+              id='custom-spec-os-label'
+              className='block text-sm leading-none font-medium'
+            >
+              系统
+            </span>
             <Segmented
               label='自定义规格系统'
               value={d.os}
@@ -185,6 +225,7 @@ function SpecEditor({
                         id={id}
                         aria-label={f.label}
                         aria-invalid={!!err}
+                        aria-describedby={err ? `${id}-error` : undefined}
                       >
                         <SelectValue />
                       </SelectTrigger>
@@ -207,10 +248,11 @@ function SpecEditor({
                       value={d.hardware[f.key] ?? ''}
                       onChange={(e) => setHw(f.key, e.target.value)}
                       aria-invalid={!!err}
+                      aria-describedby={err ? `${id}-error` : undefined}
                       className={cn(f.kind === 'int' && 'tabular-nums')}
                     />
                   )}
-                  <FieldError text={err} />
+                  <FieldError id={`${id}-error`} text={err} />
                 </div>
               )
             })}
@@ -231,8 +273,11 @@ function SpecEditor({
                 value={d.macOui}
                 onChange={(e) => set({ macOui: e.target.value })}
                 aria-invalid={!!show('mac_oui')}
+                aria-describedby={
+                  show('mac_oui') ? 'custom-spec-oui-error' : undefined
+                }
               />
-              <FieldError text={show('mac_oui')} />
+              <FieldError id='custom-spec-oui-error' text={show('mac_oui')} />
             </div>
             <div className='space-y-1'>
               <Label htmlFor='custom-spec-theme'>主题</Label>
@@ -279,33 +324,43 @@ function SpecEditor({
                 value={d.timezone}
                 onChange={(e) => set({ timezone: e.target.value })}
                 aria-invalid={!!show('preset.timezone')}
+                aria-describedby={
+                  show('preset.timezone') ? 'custom-spec-tz-error' : undefined
+                }
               />
-              <FieldError text={show('preset.timezone')} />
+              <FieldError
+                id='custom-spec-tz-error'
+                text={show('preset.timezone')}
+              />
             </div>
           </div>
         </fieldset>
 
         <div className='flex flex-wrap items-center gap-2'>
           <Button
+            type='submit'
             size='sm'
-            disabled={!!firstError || save.isPending}
-            onClick={() => save.mutate()}
+            loading={save.isPending}
+            disabled={save.isPending}
           >
             {save.isPending ? '保存中…' : editingId ? '更新规格' : '保存规格'}
           </Button>
-          <Button size='sm' variant='ghost' onClick={onDone}>
+          <Button type='button' size='sm' variant='ghost' onClick={onDone}>
             取消
           </Button>
           {touched && firstError ? (
-            <span className='text-xs text-[color:var(--status-bad)]'>
+            <span
+              role='alert'
+              className='text-xs text-[color:var(--status-bad)]'
+            >
               {firstError}
             </span>
           ) : null}
         </div>
-      </div>
+      </form>
 
       <aside className='space-y-2'>
-        <h5 className='text-xs font-medium text-muted-foreground'>写入预览</h5>
+        <h3 className='text-xs font-medium text-muted-foreground'>写入预览</h3>
         <p className='text-xs text-muted-foreground'>
           序列号、UUID、MAC 后三字节与主机名不在这里填，每槽由 kin-computer
           独立随机派生。
@@ -396,22 +451,26 @@ export function CustomSpecManager() {
                   {s.updated_by} 更新
                 </span>
               ) : null}
-              <span className='flex gap-1'>
+              <span className='flex gap-1.5'>
                 <Button
+                  type='button'
                   size='sm'
                   variant='ghost'
                   onClick={() =>
                     setEditing({ id: s.id, draft: draftFromSpec(s) })
                   }
                 >
+                  <Pencil className='size-3.5' aria-hidden='true' />
                   编辑
                 </Button>
                 <Button
+                  type='button'
                   size='sm'
-                  variant='ghost'
+                  variant='destructive-outline'
                   onClick={() => setPendingDelete(s)}
                 >
-                  删除
+                  <Trash2 className='size-3.5' aria-hidden='true' />
+                  删除规格
                 </Button>
               </span>
             </li>
@@ -432,10 +491,12 @@ export function CustomSpecManager() {
         />
       ) : (
         <Button
+          type='button'
           size='sm'
           variant='outline'
           onClick={() => setEditing({ id: null, draft: emptySpecDraft() })}
         >
+          <Plus className='size-3.5' aria-hidden='true' />
           新建自定义规格
         </Button>
       )}
@@ -446,7 +507,7 @@ export function CustomSpecManager() {
         title='删除自定义规格'
         desc={`删除「${pendingDelete?.name ?? ''}」？这份规格全员共享，删除后所有成员都看不到它；已用它创建的槽位保留自己的固定副本，不受影响。`}
         destructive
-        confirmText='删除'
+        confirmText='删除规格'
         isLoading={remove.isPending}
         handleConfirm={() => pendingDelete && remove.mutate(pendingDelete.id)}
       />

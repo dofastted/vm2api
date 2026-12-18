@@ -26,12 +26,13 @@ import { Skeleton } from '@/components/ui/skeleton'
 import {
   Table,
   TableBody,
+  TableCaption,
   TableCell,
   TableHead,
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { EntryName } from './leaderboard-card'
 import { LEADERBOARD_DEFAULT_LIMIT, leaderboardQueryOptions } from './queries'
 import { STATS_RANGES } from './stats-format'
@@ -270,14 +271,15 @@ export function LeaderboardSection({
 
   return (
     <section className='w-full'>
-      <h3 className='mb-3 text-base font-semibold'>排行榜</h3>
-      <div className='mb-4 flex flex-wrap items-start gap-4'>
-        <div className='flex min-w-[220px] flex-1 flex-col gap-2'>
-          <Tabs
-            value={scope}
-            onValueChange={(value) => onScopeChange(value as LeaderboardScope)}
-          >
+      <h2 className='mb-3 text-base font-semibold'>排行榜</h2>
+      <Tabs
+        value={scope}
+        onValueChange={(value) => onScopeChange(value as LeaderboardScope)}
+      >
+        <div className='mb-4 flex flex-wrap items-start gap-4'>
+          <div className='flex min-w-[220px] flex-1 flex-col gap-2'>
             <TabsList
+              aria-label='排行榜维度'
               className='grid w-full'
               style={{
                 gridTemplateColumns: `repeat(${scopes.length}, minmax(0, 1fr))`,
@@ -294,146 +296,215 @@ export function LeaderboardSection({
                 </TabsTrigger>
               ))}
             </TabsList>
-          </Tabs>
+          </div>
         </div>
-      </div>
 
-      <div className='mb-6 flex flex-wrap items-center gap-1'>
-        {PERIODS.map((item) => (
-          <Button
-            key={item.id}
-            variant={period === item.id ? 'default' : 'outline'}
-            size='sm'
-            className='h-8'
-            onClick={() => setPeriod(item.id)}
-            onMouseEnter={() => prefetchBoard(item.id, scope)}
-            onFocus={() => prefetchBoard(item.id, scope)}
+        <TabsContent value={scope} className='mt-0'>
+          <div
+            role='group'
+            aria-label='统计时间范围'
+            className='mb-6 flex flex-wrap items-center gap-1'
           >
-            {item.label}
-          </Button>
-        ))}
-      </div>
+            {PERIODS.map((item) => (
+              <Button
+                key={item.id}
+                variant={period === item.id ? 'default' : 'outline'}
+                size='sm'
+                aria-pressed={period === item.id}
+                className='h-8'
+                onClick={() => setPeriod(item.id)}
+                onMouseEnter={() => prefetchBoard(item.id, scope)}
+                onFocus={() => prefetchBoard(item.id, scope)}
+              >
+                {item.label}
+              </Button>
+            ))}
+          </div>
 
-      {board.isLoading || board.isPlaceholderData ? (
-        <Card>
-          <CardContent className='space-y-4 py-6'>
-            <div className='space-y-2'>
-              {Array.from({ length: 6 }).map((_, row) => (
-                <div
-                  key={row}
-                  className='grid gap-4'
-                  style={{
-                    gridTemplateColumns: `repeat(${COLUMNS.length + 2}, minmax(0, 1fr))`,
-                  }}
-                >
-                  {Array.from({ length: COLUMNS.length + 2 }).map((_, col) => (
-                    <Skeleton key={col} className='h-4 w-full' />
+          {board.isLoading || board.isPlaceholderData ? (
+            <Card role='status' aria-busy='true' aria-label='正在加载排行榜'>
+              <CardContent className='space-y-4 py-6'>
+                <div className='space-y-2' aria-hidden='true'>
+                  {Array.from({ length: 6 }).map((_, row) => (
+                    <div
+                      key={row}
+                      className='grid gap-4'
+                      style={{
+                        gridTemplateColumns: `repeat(${COLUMNS.length + 2}, minmax(0, 1fr))`,
+                      }}
+                    >
+                      {Array.from({ length: COLUMNS.length + 2 }).map(
+                        (_, col) => (
+                          <Skeleton key={col} className='h-4 w-full' />
+                        )
+                      )}
+                    </div>
                   ))}
                 </div>
-              ))}
-            </div>
-            <div className='text-center text-xs text-muted-foreground'>
-              加载中...
-            </div>
-          </CardContent>
-        </Card>
-      ) : board.error && !board.data ? (
-        <Card>
-          <CardContent className='py-8'>
-            <div className='text-center text-destructive'>
-              获取排行榜数据失败
-            </div>
-          </CardContent>
-        </Card>
-      ) : sorted.length === 0 ? (
-        <Card>
-          <CardContent className='py-8'>
-            <div className='text-center text-muted-foreground'>{empty}</div>
-          </CardContent>
-        </Card>
-      ) : (
-        <Card className='py-0'>
-          <CardContent className='p-0'>
-            <div className='rounded-md border'>
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead className='w-24'>排名</TableHead>
-                    <TableHead>
-                      {scopeLabels?.[scope] ?? SCOPE_LABELS[scope]}
-                    </TableHead>
-                    {COLUMNS.map((col) => (
-                      <TableHead
-                        key={col.key}
-                        className={cn(
-                          'cursor-pointer text-right transition-colors select-none hover:bg-muted/50',
-                          col.mono && 'font-mono'
-                        )}
-                        aria-sort={
-                          sortKey === col.key
-                            ? sortDir === 'asc'
-                              ? 'ascending'
-                              : 'descending'
-                            : undefined
-                        }
-                        onClick={() => handleSort(col.key)}
-                      >
+                <div className='text-center text-xs text-muted-foreground'>
+                  加载中...
+                </div>
+              </CardContent>
+            </Card>
+          ) : board.error && !board.data ? (
+            <Card>
+              <CardContent className='py-8'>
+                <div className='text-center text-destructive'>
+                  获取排行榜数据失败
+                </div>
+              </CardContent>
+            </Card>
+          ) : sorted.length === 0 ? (
+            <Card>
+              <CardContent className='py-8'>
+                <div className='text-center text-muted-foreground'>{empty}</div>
+              </CardContent>
+            </Card>
+          ) : (
+            <Card className='py-0'>
+              <CardContent className='p-0'>
+                <div className='divide-y rounded-md border sm:hidden'>
+                  {sorted.map((row, index) => (
+                    <div
+                      key={row.id}
+                      className={cn(
+                        'space-y-2 p-3',
+                        index < 3 && 'bg-muted/50'
+                      )}
+                    >
+                      <div className='flex items-center justify-between gap-2'>
+                        <RankCell rank={index + 1} />
                         <div
                           className={cn(
-                            'flex items-center justify-end',
-                            isBold(col) && 'font-bold'
+                            'min-w-0 flex-1',
+                            scope === 'model' && 'font-mono text-sm'
                           )}
                         >
-                          {col.header}
-                          {sortKey !== col.key ? (
-                            <ArrowUpDown className='ml-1 h-3 w-3 text-muted-foreground/50' />
-                          ) : sortDir === 'asc' ? (
-                            <ArrowUp className='ml-1 h-3 w-3' />
-                          ) : (
-                            <ArrowDown className='ml-1 h-3 w-3' />
-                          )}
+                          <EntryName entry={row} scope={scope} />
                         </div>
-                      </TableHead>
-                    ))}
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {sorted.map((row, index) => (
-                    <TableRow
-                      key={row.id}
-                      className={cn(index < 3 && 'bg-muted/50')}
-                    >
-                      <TableCell>
-                        <RankCell rank={index + 1} />
-                      </TableCell>
-                      <TableCell
-                        className={cn(
-                          'max-w-[280px]',
-                          scope === 'model' && 'font-mono text-sm'
-                        )}
-                      >
-                        <EntryName entry={row} scope={scope} />
-                      </TableCell>
-                      {COLUMNS.map((col) => (
-                        <TableCell
-                          key={col.key}
-                          className={cn(
-                            'text-right tabular-nums',
-                            col.mono && 'font-mono',
-                            isBold(col) && 'font-bold'
-                          )}
-                        >
-                          {col.cell(row)}
-                        </TableCell>
-                      ))}
-                    </TableRow>
+                      </div>
+                      <dl className='grid grid-cols-2 gap-x-3 gap-y-1 text-xs'>
+                        {COLUMNS.map((col) => (
+                          <div
+                            key={col.key}
+                            className='flex items-baseline justify-between gap-1'
+                          >
+                            <dt className='text-muted-foreground'>
+                              {col.header}
+                            </dt>
+                            <dd
+                              className={cn(
+                                'tabular-nums',
+                                col.mono && 'font-mono',
+                                isBold(col) && 'font-bold'
+                              )}
+                            >
+                              {col.cell(row)}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
                   ))}
-                </TableBody>
-              </Table>
-            </div>
-          </CardContent>
-        </Card>
-      )}
+                </div>
+                <div className='hidden rounded-md border sm:block'>
+                  <Table>
+                    <TableCaption className='sr-only'>
+                      {`${scopeLabels?.[scope] ?? SCOPE_LABELS[scope]}排行（${PERIODS.find((p) => p.id === period)?.label ?? ''}）`}
+                    </TableCaption>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead scope='col' className='w-24'>
+                          排名
+                        </TableHead>
+                        <TableHead scope='col'>
+                          {scopeLabels?.[scope] ?? SCOPE_LABELS[scope]}
+                        </TableHead>
+                        {COLUMNS.map((col) => (
+                          <TableHead
+                            key={col.key}
+                            scope='col'
+                            className={cn(
+                              'text-right',
+                              col.mono && 'font-mono'
+                            )}
+                            aria-sort={
+                              sortKey === col.key
+                                ? sortDir === 'asc'
+                                  ? 'ascending'
+                                  : 'descending'
+                                : undefined
+                            }
+                          >
+                            <button
+                              type='button'
+                              onClick={() => handleSort(col.key)}
+                              className={cn(
+                                'inline-flex w-full cursor-pointer items-center justify-end gap-1 rounded px-1 py-1 transition-colors select-none hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-ring',
+                                isBold(col) && 'font-bold'
+                              )}
+                            >
+                              <span>{col.header}</span>
+                              {sortKey !== col.key ? (
+                                <ArrowUpDown
+                                  aria-hidden='true'
+                                  className='ml-1 h-3 w-3 text-muted-foreground/50'
+                                />
+                              ) : sortDir === 'asc' ? (
+                                <ArrowUp
+                                  aria-hidden='true'
+                                  className='ml-1 h-3 w-3'
+                                />
+                              ) : (
+                                <ArrowDown
+                                  aria-hidden='true'
+                                  className='ml-1 h-3 w-3'
+                                />
+                              )}
+                            </button>
+                          </TableHead>
+                        ))}
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {sorted.map((row, index) => (
+                        <TableRow
+                          key={row.id}
+                          className={cn(index < 3 && 'bg-muted/50')}
+                        >
+                          <TableCell>
+                            <RankCell rank={index + 1} />
+                          </TableCell>
+                          <TableCell
+                            className={cn(
+                              'max-w-[280px]',
+                              scope === 'model' && 'font-mono text-sm'
+                            )}
+                          >
+                            <EntryName entry={row} scope={scope} />
+                          </TableCell>
+                          {COLUMNS.map((col) => (
+                            <TableCell
+                              key={col.key}
+                              className={cn(
+                                'text-right tabular-nums',
+                                col.mono && 'font-mono',
+                                isBold(col) && 'font-bold'
+                              )}
+                            >
+                              {col.cell(row)}
+                            </TableCell>
+                          ))}
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+        </TabsContent>
+      </Tabs>
     </section>
   )
 }

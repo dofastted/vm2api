@@ -168,6 +168,9 @@ export function CragCommerce({
     status?: AccessPassStatus
     error?: string
   }>()
+  // Keep these after existing useState calls so unit tests indexing hook state remain aligned.
+  const [slotsTouched, setSlotsTouched] = useState(false)
+  const [monthsTouched, setMonthsTouched] = useState(false)
   const accessPassPolicy = rules.access_pass?.enabled
     ? rules.access_pass
     : undefined
@@ -229,6 +232,10 @@ export function CragCommerce({
     effectiveSku !== 'renewal'
   const slotsCount = count(slots, rules.min_slots ?? 1, rules.max_slots)
   const monthsCount = count(months, rules.min_months ?? 1, rules.max_months)
+  const slotsInvalid = slotsTouched && slotsCount === null
+  const monthsInvalid = monthsTouched && monthsCount === null
+  const showCustomRangeError =
+    effectiveSku === 'custom' && (slotsInvalid || monthsInvalid)
   const plan = plans.find(
     (plan) => plan.sku === effectiveSku && plan.enabled !== false
   )
@@ -390,8 +397,12 @@ export function CragCommerce({
               <legend className='px-1 text-xs font-semibold text-primary'>
                 首次开通使用权（一次性门槛）
               </legend>
-              <label className='flex cursor-pointer items-start gap-2.5 text-sm'>
+              <label
+                htmlFor={`${id}-access-pass`}
+                className='flex cursor-pointer items-start gap-2.5 text-sm'
+              >
                 <input
+                  id={`${id}-access-pass`}
                   type='radio'
                   name={id}
                   className='mt-0.5 accent-primary'
@@ -426,41 +437,50 @@ export function CragCommerce({
             <legend className='mb-1.5 text-xs font-medium text-muted-foreground'>
               固定套餐{allowRenewal ? '与续费' : ''}
             </legend>
-            {visiblePlans.map((plan) => (
+            {visiblePlans.map((plan) => {
+              const planInputId = `${id}-plan-${plan.sku}`
+              return (
+                <label
+                  key={plan.sku}
+                  htmlFor={planInputId}
+                  data-density={density}
+                  data-featured={plan.sku === featuredSku || undefined}
+                  className={`flex items-center gap-2.5 rounded-xl border bg-card ${space.card} text-sm text-card-foreground transition-colors has-checked:border-primary has-checked:bg-primary/[0.06] has-checked:ring-1 has-checked:ring-primary/30 has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ring has-enabled:cursor-pointer has-enabled:hover:border-primary/50 has-disabled:opacity-60`}
+                >
+                  <input
+                    id={planInputId}
+                    type='radio'
+                    name={id}
+                    className='accent-primary'
+                    checked={effectiveSku === plan.sku}
+                    disabled={plan.remaining === 0}
+                    onChange={() => onSelect(plan.sku)}
+                  />
+                  <CommercePlanContent
+                    plan={plan}
+                    density={density}
+                    featured={
+                      plan.sku === featuredSku
+                        ? (layout.featuredLabel ?? featuredFallback)
+                        : undefined
+                    }
+                    monthly={monthlyFor(
+                      layout,
+                      plan.amount_minor,
+                      plan.term,
+                      plan.months
+                    )}
+                  />
+                </label>
+              )
+            })}
+            {allowRenewal ? (
               <label
-                key={plan.sku}
-                data-density={density}
-                data-featured={plan.sku === featuredSku || undefined}
-                className={`flex items-center gap-2.5 rounded-xl border bg-card ${space.card} text-sm text-card-foreground transition-colors has-checked:border-primary has-checked:bg-primary/[0.06] has-checked:ring-1 has-checked:ring-primary/30 has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ring has-enabled:cursor-pointer has-enabled:hover:border-primary/50 has-disabled:opacity-60`}
+                htmlFor={`${id}-renewal`}
+                className='flex cursor-pointer items-center gap-2.5 rounded-xl border bg-card px-3.5 py-3 text-sm font-medium transition-colors hover:border-primary/50 has-checked:border-primary has-checked:bg-primary/[0.06] has-checked:ring-1 has-checked:ring-primary/30'
               >
                 <input
-                  type='radio'
-                  name={id}
-                  className='accent-primary'
-                  checked={effectiveSku === plan.sku}
-                  disabled={plan.remaining === 0}
-                  onChange={() => onSelect(plan.sku)}
-                />
-                <CommercePlanContent
-                  plan={plan}
-                  density={density}
-                  featured={
-                    plan.sku === featuredSku
-                      ? (layout.featuredLabel ?? featuredFallback)
-                      : undefined
-                  }
-                  monthly={monthlyFor(
-                    layout,
-                    plan.amount_minor,
-                    plan.term,
-                    plan.months
-                  )}
-                />
-              </label>
-            ))}
-            {allowRenewal ? (
-              <label className='flex cursor-pointer items-center gap-2.5 rounded-xl border bg-card px-3.5 py-3 text-sm font-medium transition-colors hover:border-primary/50 has-checked:border-primary has-checked:bg-primary/[0.06] has-checked:ring-1 has-checked:ring-primary/30'>
-                <input
+                  id={`${id}-renewal`}
                   type='radio'
                   name={id}
                   className='accent-primary'
@@ -483,8 +503,12 @@ export function CragCommerce({
                 : (customTitle ??
                   (accessPassPolicy ? '月度槽位扩展' : '自定义槽位和时长'))}
             </legend>
-            <label className='flex cursor-pointer items-center gap-2 text-sm font-medium'>
+            <label
+              htmlFor={`${id}-custom-radio`}
+              className='flex cursor-pointer items-center gap-2 text-sm font-medium'
+            >
               <input
+                id={`${id}-custom-radio`}
                 type='radio'
                 name={id}
                 className='accent-primary'
@@ -501,29 +525,55 @@ export function CragCommerce({
               <div className='space-y-2.5 pt-0.5'>
                 <CommerceRulesSummary rules={rules} />
                 <div className='grid max-w-md grid-cols-2 gap-2.5'>
-                  <label className='grid gap-1 text-xs font-medium text-muted-foreground'>
-                    {needsAccessPass ? '额外扩展槽位数' : '槽位数'}
+                  <div className='grid gap-1'>
+                    <label
+                      htmlFor={`${id}-slots`}
+                      className='text-xs font-medium text-muted-foreground'
+                    >
+                      {needsAccessPass ? '额外扩展槽位数' : '槽位数'}
+                    </label>
                     <Input
+                      id={`${id}-slots`}
                       className='h-9 bg-background tabular-nums'
                       value={slots}
                       inputMode='numeric'
                       maxLength={8}
+                      aria-invalid={slotsInvalid}
+                      aria-describedby={
+                        showCustomRangeError ? `${id}-custom-error` : undefined
+                      }
+                      onBlur={() => setSlotsTouched(true)}
                       onChange={(e) => setSlots(e.target.value)}
                     />
-                  </label>
-                  <label className='grid gap-1 text-xs font-medium text-muted-foreground'>
-                    月数
+                  </div>
+                  <div className='grid gap-1'>
+                    <label
+                      htmlFor={`${id}-months`}
+                      className='text-xs font-medium text-muted-foreground'
+                    >
+                      月数
+                    </label>
                     <Input
+                      id={`${id}-months`}
                       className='h-9 bg-background tabular-nums'
                       value={months}
                       inputMode='numeric'
                       maxLength={3}
+                      aria-invalid={monthsInvalid}
+                      aria-describedby={
+                        showCustomRangeError ? `${id}-custom-error` : undefined
+                      }
+                      onBlur={() => setMonthsTouched(true)}
                       onChange={(e) => setMonths(e.target.value)}
                     />
-                  </label>
+                  </div>
                 </div>
-                {effectiveSku === 'custom' && !available ? (
-                  <p className='text-xs text-destructive'>
+                {showCustomRangeError ? (
+                  <p
+                    id={`${id}-custom-error`}
+                    role='alert'
+                    className='text-xs text-destructive'
+                  >
                     槽位数须为 {rules.min_slots ?? 1}–{rules.max_slots} 的整数，
                     月份须为 {rules.min_months ?? 1}–{rules.max_months} 的整数。
                   </p>

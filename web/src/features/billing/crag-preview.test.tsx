@@ -402,13 +402,13 @@ describe('draft canvas shared presentation', () => {
       <PreviewCanvas draft={draft} selected='hidden' onPick={vi.fn()} />
     )
     expect(buyer).not.toContain('下架套餐')
-    expect(buyer).toContain('disabled=""')
+    expect(buyer).toMatch(/<input[^>]*type="radio"[^>]*disabled=""/)
     const editor = renderToStaticMarkup(
       <PreviewCanvas draft={draft} selected='hidden' edit onPick={vi.fn()} />
     )
     expect(editor).toContain('已售罄')
     expect(editor).toContain('下架套餐编辑区')
-    expect(editor).not.toContain('disabled=""')
+    expect(editor).not.toMatch(/<input[^>]*type="radio"[^>]*disabled/)
     expect(editor).toContain('仅预览，不可购买')
   })
 
