@@ -1163,9 +1163,21 @@ impl NodeMutable {
             || upd.codex_credits_expires_at_ms.is_some()
             || upd.codex_credits_balance.is_some()
         {
+            // A control-plane reading that carries its credits' fetch time (#4635 review P1-2),
+            // clamped to now like every sample time (P2-2).
+            let cp_credits_at = upd
+                .codex_credits_sampled_at_ms
+                .filter(|_| control_plane_only && source != TelemetrySource::DataPlane)
+                .map(|at| at.min(now_ms));
             let allow_credits = if source == TelemetrySource::DataPlane {
                 self.dataplane_reported_codex_credits = true;
                 true
+            } else if let Some(at) = cp_credits_at {
+                // Ordered by fetch time against the credits reading the node holds, the same
+                // clock official and traffic readings stamp: a newer "none spendable" reading
+                // has no expiry and still wins, a late older official `true` cannot replace it,
+                // and sending the same reading again keeps it.
+                at >= self.quota_reading_sampled_ms[2].unwrap_or(0)
             } else if !control_plane_only || !self.dataplane_reported_codex_credits {
                 true
             } else {
@@ -1192,6 +1204,9 @@ impl NodeMutable {
                 }
                 if let Some(v) = &upd.codex_credits_balance {
                     self.codex_credits_balance = v.clone();
+                }
+                if let Some(at) = cp_credits_at {
+                    self.quota_reading_sampled_ms[2] = Some(at);
                 }
                 if !prev_spendable
                     && self.has_spendable_credits_live == Some(true)
@@ -1685,14 +1700,38 @@ impl NodeRuntimeState {
             }
             _ => None,
         };
+        // A control-plane tick that carries its credits' fetch time (#4635 review P1-2) stamps
+        // the credits history of the same account (`apply_telemetry_scoped_at` orders and stamps
+        // it), so a credential switch first starts a fresh history here too.
+        if let Some(account) = account
+            && control_plane_only
+            && source != TelemetrySource::DataPlane
+            && upd.codex_credits_sampled_at_ms.is_some()
+            && st.quota_sample_account.as_ref() != Some(account)
+        {
+            st.quota_samples = [None; 2];
+            st.quota_reading_sampled_ms = [None; 3];
+            st.quota_sample_account = Some(account.clone());
+        }
+        // An official reading's credits are ordered by their own fetch time when it has one,
+        // else by the reading's sample time.
+        let credits_sampled_at = sampled_at.map(|at| {
+            if official {
+                upd.codex_credits_sampled_at_ms.map_or(at, clamp)
+            } else {
+                at
+            }
+        });
         // An official reading sampled before the 5h / 7d / credits reading the node already
         // holds (a newer traffic response, or an official reading pushed out of order) leaves
         // that field alone, under the node lock.
         let trimmed;
         let upd = match sampled_at {
             Some(at) if official => {
-                let newer = |i: usize| st.quota_reading_sampled_ms[i].is_some_and(|t| t > at);
-                let keep = [newer(0), newer(1), newer(2)];
+                let newer =
+                    |i: usize, at: u64| st.quota_reading_sampled_ms[i].is_some_and(|t| t > at);
+                let credits_newer = credits_sampled_at.is_some_and(|c| newer(2, c));
+                let keep = [newer(0, at), newer(1, at), credits_newer];
                 if keep.contains(&true) {
                     let mut u = upd.clone();
                     if keep[0] {
@@ -1725,7 +1764,13 @@ impl NodeRuntimeState {
                     || upd.codex_credits_expires_at_ms.is_some()
                     || upd.codex_credits_balance.is_some(),
             ];
-            for (slot, installed) in st.quota_reading_sampled_ms.iter_mut().zip(installed) {
+            let stamps = [at, at, credits_sampled_at.unwrap_or(at)];
+            for ((slot, installed), at) in st
+                .quota_reading_sampled_ms
+                .iter_mut()
+                .zip(installed)
+                .zip(stamps)
+            {
                 if installed {
                     *slot = Some(at);
                 }

@@ -943,6 +943,8 @@ pub struct CodexCreditsStatus {
     pub has_spendable_credits: bool,
     pub expires_at_ms: Option<u64>,
     pub balance: Option<String>,
+    /// When the reading was fetched (`fetched_at`), `None` when it carries no parseable time.
+    pub fetched_at_ms: Option<u64>,
 }
 
 fn credit_flag(v: Js<'_>) -> Option<bool> {
@@ -1007,6 +1009,7 @@ pub fn extract_codex_credits_status(vm: &Value, now: f64) -> Option<CodexCredits
         has_spendable_credits,
         expires_at_ms,
         balance,
+        fetched_at_ms: fetched_at_ms.filter(|ms| *ms > 0.0).map(|ms| ms as u64),
     })
 }
 
@@ -1441,6 +1444,11 @@ pub fn codex_telemetry_update(
             "codex_credits_balance".into(),
             credits.balance.map(|b| json!(b)).unwrap_or(Value::Null),
         );
+        // Rust-only (#4635 review P1-2): the fetch time orders this re-read against the data
+        // plane's own credits readings; a "none spendable" reading has no expiry to compare.
+        if let Some(at) = credits.fetched_at_ms {
+            m.insert("codex_credits_sampled_at_ms".into(), json!(at));
+        }
     }
     m.insert(
         "quota_override".into(),
