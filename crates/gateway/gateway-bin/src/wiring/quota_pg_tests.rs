@@ -253,3 +253,55 @@ async fn refresh_error_records_its_account() {
     );
     let _ = repo.delete(id).await.unwrap().into_parts();
 }
+
+/// The restart / promotion seed reads the runtime row through the topology decoder, not the
+/// repo record: the refresh-error owner and every field's future high-water mark survive it.
+#[tokio::test]
+#[ignore = "requires isolated QUOTA_TEST_DATABASE_URL"]
+async fn seed_decoder_keeps_owner_and_future_marks() {
+    let store = isolated_store().await;
+    let repo = store.codex_slot_runtime();
+    let id = "fake-seed-decode";
+    let _ = repo.delete(id).await.unwrap().into_parts();
+    let mut extra = serde_json::Map::new();
+    for f in scheduler_proto::codex_quota::QuotaField::ALL {
+        extra.insert(
+            vm2_schedcfg::codex_quota_record::future_key(f),
+            serde_json::json!({"raw": 1_800_086_400_000_u64, "clamped": 1_800_000_000_000_u64}),
+        );
+    }
+    let row = CodexSlotRuntimeRecord {
+        vm_id: id.to_owned(),
+        extra: Value::Object(extra.clone()),
+        updated_at: "2027-01-15T08:00:00.000Z".into(),
+        ..Default::default()
+    };
+    let _ = repo
+        .merge_with(id, |_| Some(row))
+        .await
+        .unwrap()
+        .into_parts();
+    persist_refresh_result(
+        store.clone(),
+        id.into(),
+        Some("oauth_revoked".into()),
+        "2027-01-15T08:00:01.000Z".into(),
+        Some("openai:fake-a".into()),
+    )
+    .await;
+    let scheduler =
+        gateway_store::SchedulerPersistenceStore::new(gateway_store::StoreDatabase::Postgres(
+            gateway_store::build_pg_pool(&std::env::var("QUOTA_TEST_DATABASE_URL").unwrap(), 1)
+                .unwrap(),
+        ));
+    let decoded = scheduler.load_topology_codex_runtime().await.unwrap();
+    extra.insert(
+        "codex_refresh_error_account".into(),
+        serde_json::json!("openai:fake-a"),
+    );
+    assert_eq!(decoded[id]["extra"], Value::Object(extra.clone()));
+    let fields =
+        vm2_schedcfg::codex_quota_record::codex_reading_fields(Some(&decoded[id]["extra"]), None);
+    assert!(fields.future.iter().all(Option::is_some));
+    let _ = repo.delete(id).await.unwrap().into_parts();
+}
