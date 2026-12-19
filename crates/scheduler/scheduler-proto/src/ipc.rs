@@ -33,6 +33,13 @@ pub struct HealthResponse {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StickyBindingDto {
+    #[serde(default = "default_true")]
+    pub is_primary: bool,
+    /// Legacy bindings omit this field. Zero means no successful idle transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "CompactString::is_empty")]
+    pub api_key_id: CompactString,
     pub scope_kind: StickyScopeKind,
     pub pool_id: PoolId,
     pub model_family: ModelFamily,
@@ -897,6 +904,12 @@ pub struct LiveSessionEntry {
     pub session_id: CompactString,
     pub inflight: u32,
     pub is_primary: bool,
+    #[serde(default)]
+    pub subagents_running: u32,
+    #[serde(default)]
+    pub subagents_queued: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<CompactString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_until_ms: Option<u64>,
 }
@@ -927,10 +940,16 @@ pub struct LiveNodeSnapshot {
     pub kernel_busy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_ready_slots: Option<u32>,
+    #[serde(default)]
+    pub online_sessions: u32,
+    #[serde(default)]
+    pub held_sessions: u32,
     pub active_sessions: u32,
     pub max_sessions: u32,
     pub active_primary_sessions: u32,
     pub max_primary_sessions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_subagents_per_session: Option<u32>,
     pub sessions: Vec<LiveSessionEntry>,
     /// Requests currently waiting on THIS node's sticky session gate (a session pinned to
     /// this node is in-flight and later turns of the same session queue behind it).

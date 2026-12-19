@@ -2113,13 +2113,21 @@ pub fn resolve_scheduler_session_identity_with_model(
         .or_else(|| extract_gemini_cli_session(input.headers, eff))
         .or_else(|| extract_valid_previous_response_id(eff, outer));
 
+    let parent_for = |sid: &str| {
+        input
+            .explicit_parent_session_id
+            .and_then(sanitize_explicit_session_id)
+            .filter(|parent| *parent != sid)
+            .map(CompactString::from)
+    };
     if let Some(root) = explicit_root {
+        let explicit_parent = parent_for(&root);
         if let Some(aid) = agent_id {
             return ResolvedSessionIdentity {
                 session_id: derive_agent_session_id(&root, &aid),
                 legacy_session_id: None,
                 audit_session_id,
-                parent_session_id: Some(root),
+                parent_session_id: explicit_parent.or(Some(root)),
                 session_id_source: Some(CompactString::const_new("subagent")),
                 generated: false,
                 is_ephemeral_probe,
@@ -2129,16 +2137,11 @@ pub fn resolve_scheduler_session_identity_with_model(
                 first_user_anchor,
             };
         }
-        let parent = input
-            .explicit_parent_session_id
-            .and_then(sanitize_explicit_session_id)
-            .filter(|p| *p != root.as_str())
-            .map(CompactString::from);
         return ResolvedSessionIdentity {
             session_id: root,
             legacy_session_id: None,
             audit_session_id,
-            parent_session_id: parent,
+            parent_session_id: explicit_parent,
             session_id_source: Some(CompactString::const_new("explicit")),
             generated: false,
             is_ephemeral_probe,
@@ -2179,7 +2182,7 @@ pub fn resolve_scheduler_session_identity_with_model(
                 session_id: derive_agent_session_id(&base_session, &aid),
                 legacy_session_id: legacy_base.map(|lb| derive_agent_session_id(&lb, &aid)),
                 audit_session_id: None,
-                parent_session_id: Some(base_session),
+                parent_session_id: parent_for(&base_session).or(Some(base_session)),
                 session_id_source: Some(CompactString::const_new("subagent")),
                 generated: true,
                 is_ephemeral_probe: false,
@@ -2195,10 +2198,10 @@ pub fn resolve_scheduler_session_identity_with_model(
             CompactString::const_new("derived_first_turn")
         };
         return ResolvedSessionIdentity {
+            parent_session_id: parent_for(&base_session),
             session_id: base_session,
             legacy_session_id: legacy_base,
             audit_session_id: None,
-            parent_session_id: None,
             session_id_source: Some(source),
             generated: true,
             is_ephemeral_probe: false,
@@ -2214,7 +2217,7 @@ pub fn resolve_scheduler_session_identity_with_model(
         session_id: CompactString::from(input.request_id),
         legacy_session_id: None,
         audit_session_id: None,
-        parent_session_id: None,
+        parent_session_id: parent_for(input.request_id),
         session_id_source: None,
         generated: true,
         is_ephemeral_probe,
@@ -2776,6 +2779,36 @@ mod tests {
         assert_eq!(sub.session_id_source.as_deref(), Some("subagent"));
         assert_eq!(sub.parent_session_id.as_deref(), Some("sess-explicit-123"));
         assert_ne!(sub.session_id, "sess-explicit-123");
+    }
+
+    #[test]
+    fn derived_child_preserves_explicit_parent_and_rejects_self_parent() {
+        let headers = HeaderMap::new();
+        let body = json!({"model":"claude-sonnet-4-6", "system":"x-anthropic-billing-header: cc_version=2.1.337; cc_is_subagent=true;",
+            "messages":[{"role":"user","content":"Compare the two example documents in detail."}]});
+        let mut input = SessionIdentityInput {
+            request_id: "example-turn",
+            pool_id: "pool",
+            api_key_id: "example-id",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: Some("example-parent"),
+            headers: &headers,
+            body_json: &body,
+        };
+        let resolved = resolve_scheduler_session_identity(&input);
+        assert_eq!(
+            resolved.parent_session_id.as_deref(),
+            Some("example-parent")
+        );
+        let ordinary = json!({"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"Summarize the first example document."}]});
+        input.body_json = &ordinary;
+        input.explicit_metadata_session_id = "example-parent";
+        assert!(
+            resolve_scheduler_session_identity(&input)
+                .parent_session_id
+                .is_none()
+        );
     }
 
     #[test]

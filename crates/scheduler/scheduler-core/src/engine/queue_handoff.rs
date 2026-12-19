@@ -86,7 +86,7 @@ impl SchedulerEngine {
     /// when that lane is full they fall back to the regular `queue_max` lane, so a switch is never
     /// rejected earlier than before. Either way a switch ticket waits the regular `plan.wait_ms`:
     /// it is looking for any servable node, not waiting for its old one, so the sticky wait
-    /// (`sticky_wait_timeout_ms`) does not apply and it never hangs longer than a regular queue
+    /// (`session_busy_wait_ms`) does not apply and it never hangs longer than a regular queue
     /// ticket would (decision 4).
     pub(super) async fn wait_joint_pool_queues(
         &self,

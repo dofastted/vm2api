@@ -380,6 +380,11 @@ export function vmSessionOccupancy(vm: Vm): VmSessionOccupancy | null {
   }
 }
 
+export function sessionBreakdown(vm: Vm): string {
+  if (vm.online_sessions == null || vm.held_sessions == null) return ''
+  return `在线 ${vm.online_sessions} · 保留中 ${vm.held_sessions}`
+}
+
 /** Claude / OpenAI / Gemini 会话占位悬浮说明。 */
 export function seatTitle(vm: Vm): string {
   if (vm.gemini)
@@ -407,17 +412,17 @@ export function seatTitle(vm: Vm): string {
           const state =
             seat.state === 'active' || reqCount > 0
               ? reqCount > 1
-                ? `进行中 ×${reqCount}`
-                : '进行中'
+                ? `在线 ×${reqCount}`
+                : '在线'
               : seat.state === 'held'
-                ? '粘性保留'
+                ? '保留中'
                 : '占用'
           return `#${Number(seat.index)} ${short || '—'} ${state}`
         })
       parts.push(labels.join(' · '))
     }
     if (queued) parts.push(`排队 ${queued}`)
-    return parts.join(' · ')
+    return [...parts, sessionBreakdown(vm)].filter(Boolean).join(' · ')
   }
   const used = Number(vm.seats_used) || 0
   const parts = [`会话占位 ${used}/${Number(vm.seats_max) || 0}`]
@@ -431,9 +436,9 @@ export function seatTitle(vm: Vm): string {
         const short = id.length > 13 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id
         const state =
           seat.state === 'active'
-            ? '进行中'
+            ? '在线'
             : seat.state === 'held'
-              ? '交接'
+              ? '保留中'
               : '占用'
         const children =
           seat.subagents_max == null
@@ -444,7 +449,7 @@ export function seatTitle(vm: Vm): string {
     parts.push(labels.join(' · '))
   }
   if (queued) parts.push(`排队 ${queued}`)
-  return parts.join(' · ')
+  return [...parts, sessionBreakdown(vm)].filter(Boolean).join(' · ')
 }
 
 /**
@@ -462,7 +467,7 @@ export function vmRequestingCount(
   for (const seat of vm.seat_sessions) {
     const inflight = Number(seat.inflight) || 0
     if (inflight > 0) total += inflight
-    else if (seat.state === 'active') total += 1
+    else if (seat.state === 'active' && !seat.subagents_running) total += 1
   }
   return total
 }

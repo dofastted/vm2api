@@ -535,6 +535,22 @@ impl SchedulerEngine {
         self.machine_sticks.retain(|_, v| now <= v.expires_at_ms);
         self.session_escape_cooldowns
             .retain(|_, until_ms| now < *until_ms);
+        let mut freed_nodes: Vec<NodeKey> = Vec::new();
+        for entry in self.nodes.iter() {
+            let rt = entry.value();
+            let mut st = rt.inner.lock();
+            let pruned_held = st.prune_expired_held_seats(now);
+            let pruned_codex = st.prune_expired_codex_recent_sessions(now);
+            if pruned_held || pruned_codex {
+                st.sync_fast(&rt.fast);
+                if pruned_held {
+                    freed_nodes.push(entry.key().clone());
+                }
+            }
+        }
+        for nk in freed_nodes {
+            self.try_handoff_for_node(&nk);
+        }
         self.prune_reset_watermarks(now);
         self.daily_ledger.prune_expired(now);
         self.sweep_transient_bans(now);

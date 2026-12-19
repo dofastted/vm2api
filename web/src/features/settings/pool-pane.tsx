@@ -552,40 +552,38 @@ export function PoolPane({
                 }
               />
             </div>
-            {normalizePoolStrategy(poolDraft.strategy) === 'cache_first' ? (
-              <div className='space-y-2 rounded-md border px-3 py-2.5'>
-                <div className='flex flex-wrap items-center justify-between gap-3'>
-                  <div className='min-w-44 flex-1'>
-                    <Label htmlFor='pool-idle-first-window'>
-                      无绑定会话空闲优先窗口（秒）
-                    </Label>
-                    <p className='text-xs leading-5 text-muted-foreground'>
-                      缓存优先下，无会话绑定的新请求优先避开此窗口内有异机活跃对话的节点（默认
-                      300 秒，仅对 Claude / Google / 混合池生效；设 0
-                      关闭空闲优先，各分组池可独立覆盖）。
-                    </p>
-                  </div>
-                  <DraftIntInput
-                    id='pool-idle-first-window'
-                    step={60}
-                    min={0}
-                    max={86400}
-                    fallback={POOL_DEFAULTS.unbound_idle_first_window_seconds}
-                    className='h-9 w-32 font-mono tabular-nums'
-                    value={numOf(
-                      poolDraft,
-                      'unbound_idle_first_window_seconds',
-                      POOL_DEFAULTS.unbound_idle_first_window_seconds
-                    )}
-                    onCommit={(unbound_idle_first_window_seconds) =>
-                      updateDraft('pool', {
-                        unbound_idle_first_window_seconds,
-                      })
-                    }
-                  />
+            <div className='space-y-2 rounded-md border px-3 py-2.5'>
+              <div className='flex flex-wrap items-center justify-between gap-3'>
+                <div className='min-w-44 flex-1'>
+                  <Label htmlFor='pool-idle-first-window'>
+                    无绑定会话空闲优先窗口（秒）
+                  </Label>
+                  <p className='text-xs leading-5 text-muted-foreground'>
+                    请求成功后保留主会话占位，最长为会话粘性时长。默认 300
+                    秒，设为 0
+                    立即释放。缓存优先策略也使用此窗口，各分组池可独立覆盖。
+                  </p>
                 </div>
+                <DraftIntInput
+                  id='pool-idle-first-window'
+                  step={60}
+                  min={0}
+                  max={86400}
+                  fallback={POOL_DEFAULTS.unbound_idle_first_window_seconds}
+                  className='h-9 w-32 font-mono tabular-nums'
+                  value={numOf(
+                    poolDraft,
+                    'unbound_idle_first_window_seconds',
+                    POOL_DEFAULTS.unbound_idle_first_window_seconds
+                  )}
+                  onCommit={(unbound_idle_first_window_seconds) =>
+                    updateDraft('pool', {
+                      unbound_idle_first_window_seconds,
+                    })
+                  }
+                />
               </div>
-            ) : null}
+            </div>
           </>
         ) : null}
         {dialog === 'seats' ? (
@@ -646,7 +644,7 @@ export function PoolPane({
                 id='pool-max-subagents'
                 label='每会话子代理上限'
                 min={0}
-                emptyText='不限（每个子代理单独占用 1 个会话占位）'
+                emptyText='不限（共享主会话占位）'
                 value={
                   typeof poolDraft.max_subagents_per_session === 'number'
                     ? poolDraft.max_subagents_per_session

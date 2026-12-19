@@ -62,13 +62,6 @@ pub fn default_sticky_max_waiting() -> u32 {
     DEFAULT_STICKY_MAX_WAITING
 }
 
-/// §5 StickyWait suggested value (sub2api `sticky_session_wait_timeout` = 120s).
-pub const DEFAULT_STICKY_WAIT_TIMEOUT_MS: u64 = 120_000;
-
-pub fn default_sticky_wait_timeout_ms() -> u64 {
-    DEFAULT_STICKY_WAIT_TIMEOUT_MS
-}
-
 /// R7 (design §4.2 / §12-3): sticky escape is on by default (sub2api `sticky_escape_enabled`).
 pub fn default_sticky_escape_enabled() -> bool {
     true
@@ -684,10 +677,6 @@ pub struct PoolConfig {
     /// waits the regular queue wait, like any other queue ticket.
     #[serde(default = "default_sticky_max_waiting")]
     pub sticky_max_waiting: u32,
-    /// Reserved for the §5 StickyWait on a busy L1 node; currently read by nothing. Slot-switch
-    /// tickets do NOT use it: they wait the regular queue wait (decision 4).
-    #[serde(default = "default_sticky_wait_timeout_ms")]
-    pub sticky_wait_timeout_ms: u64,
     /// R7: leave a live L1 stick when its node's quality EWMA crosses a threshold.
     /// `Strict` overflow pools never escape.
     #[serde(default = "default_sticky_escape_enabled")]
@@ -744,6 +733,12 @@ pub struct PoolConfig {
 }
 
 impl PoolConfig {
+    pub fn idle_window_ms(&self) -> u64 {
+        self.unbound_idle_first_window_seconds
+            .min(self.session_ttl_seconds)
+            .saturating_mul(1000)
+    }
+
     /// Resolve canonical main pool (`anthropic | openai | google`), auto-deriving
     /// from virtual pool ID or `provider_scope` when `main_pool` is omitted.
     pub fn resolved_main_pool(&self) -> Option<MainPoolKind> {
@@ -776,7 +771,6 @@ impl Default for PoolConfig {
             queue_max: default_queue_max(),
             slot_switch_enqueue_buffer_ms: default_slot_switch_enqueue_buffer_ms(),
             sticky_max_waiting: default_sticky_max_waiting(),
-            sticky_wait_timeout_ms: default_sticky_wait_timeout_ms(),
             sticky_escape_enabled: default_sticky_escape_enabled(),
             sticky_escape_ttft_ms: default_sticky_escape_ttft_ms(),
             sticky_escape_error_rate: default_sticky_escape_error_rate(),

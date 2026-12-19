@@ -23,6 +23,7 @@ use tokio::sync::oneshot;
 pub struct GateToken(pub u64);
 
 struct GateWaiter {
+    parent: Option<ScopedSessionKey>,
     waiter_id: u64,
     tx: oneshot::Sender<GateToken>,
 }
@@ -137,6 +138,32 @@ impl SessionGateTable {
         queue_max: u32,
         timeout_ms: u64,
     ) -> Result<GateHoldGuard, ScheduleError> {
+        self.acquire_for_parent(key, None, no_queue, queue_max, timeout_ms)
+            .await
+    }
+
+    pub(crate) fn queued_children(&self) -> std::collections::HashMap<ScopedSessionKey, u32> {
+        let mut counts = std::collections::HashMap::new();
+        for gate in self.gates.iter() {
+            for waiter in &gate.waiters {
+                if !waiter.tx.is_closed()
+                    && let Some(parent) = &waiter.parent
+                {
+                    *counts.entry(parent.clone()).or_default() += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    pub(crate) async fn acquire_for_parent(
+        self: &Arc<Self>,
+        key: &ScopedSessionKey,
+        parent_id: Option<&str>,
+        no_queue: bool,
+        queue_max: u32,
+        timeout_ms: u64,
+    ) -> Result<GateHoldGuard, ScheduleError> {
         let wait_rx = {
             // Single shard lock critical section: zero `.await`, zero nested locks.
             match self.gates.entry(key.clone()) {
@@ -170,7 +197,17 @@ impl SessionGateTable {
                     }
                     let waiter_id = self.alloc_waiter_id();
                     let (tx, rx) = oneshot::channel();
-                    state.waiters.push_back(GateWaiter { waiter_id, tx });
+                    let parent = parent_id
+                        .filter(|p| !p.is_empty() && *p != key.session_id.as_str())
+                        .map(|p| ScopedSessionKey {
+                            session_id: p.into(),
+                            ..key.clone()
+                        });
+                    state.waiters.push_back(GateWaiter {
+                        waiter_id,
+                        tx,
+                        parent,
+                    });
                     (waiter_id, rx)
                 }
             }
@@ -352,6 +389,7 @@ mod tests {
         stale_rx.close();
         if let Some(mut state) = table.gates.get_mut(&key) {
             state.waiters.push_back(GateWaiter {
+                parent: None,
                 waiter_id: 999_999,
                 tx: stale_tx,
             });

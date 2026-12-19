@@ -1,7 +1,6 @@
 import { type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
-import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import {
@@ -373,23 +372,21 @@ describe('Claude account warm-up', () => {
 })
 
 describe('VM scheduling priority', () => {
-  it('groups the three Claude seat PATCH fields under one VM type check', () => {
-    const source = readFileSync(
-      new URL('./vm-scheduling-model.ts', import.meta.url),
-      'utf8'
-    )
-    const guards = [...source.matchAll(/if \(!isCodexVm\(vm\)\) \{([^}]+)\}/g)]
-    const fields = [
-      'session_slots',
-      'max_primary_sessions',
-      'max_subagents_per_session',
-    ]
-    expect(
-      guards.some(([, block]) =>
-        fields.every((field) => block.includes(`knob('${field}',`))
-      )
-    ).toBe(true)
-  })
+  it.each(['anthropic', 'openai'] as const)(
+    'patches family limits on %s and reserves physical slots for Claude',
+    (platform) => {
+      const vm: Vm = { id: 'example', platform }
+      const draft = draftOf(vm)
+      draft.seats = { own: true, value: 5 }
+      draft.primary = { own: true, value: 2 }
+      draft.subagents = { own: true, value: 0 }
+      expect(patchOf(vm, draft)).toEqual({
+        ...(platform === 'anthropic' ? { session_slots: 5 } : {}),
+        max_primary_sessions: 2,
+        max_subagents_per_session: 0,
+      })
+    }
+  )
 
   it.each(['anthropic', 'openai'] as const)(
     'shows and edits the same %s priority throughout the panel',
@@ -513,14 +510,14 @@ describe('VM row interaction and health', () => {
     )
     expect(block).toContain('主会话上限')
     expect(block).toContain('子代理 0/0 · 排队 2')
-    expect(block).toContain('当前实例单独指定；全局 关闭')
+    expect(block).toContain('当前实例单独指定；全局 不限')
     expect(
       renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
           <VmSchedulingBlock vm={{ id: 'legacy' }} />
         </QueryClientProvider>
       )
-    ).toContain('关闭(子代理各占一个会话占位)')
+    ).toContain('不限（共享主会话占位）')
     const editor = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <VmSchedulingEditor vm={vm} />
@@ -3643,6 +3640,10 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       queue_depth: 1,
       session_active: 2,
       session_max: 6,
+      online_sessions: 1,
+      held_sessions: 1,
+      max_primary_sessions: 3,
+      max_subagents_per_session: 4,
       sessions: {
         active: 2,
         max: 6,
@@ -3711,6 +3712,9 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(schedHtml).toContain('2/6')
     expect(schedHtml).toContain('sess-cod…0001')
     expect(schedHtml).toContain('sess-cod…0002')
+    expect(schedHtml).toContain('在线 1 · 保留中 1')
+    expect(schedHtml).toContain('主会话上限')
+    expect(schedHtml).toContain('每个主会话的子代理上限')
 
     const rackHtml = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
@@ -3947,14 +3951,6 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       useQuery: () => ({ data: undefined }),
       useMutation: () => ({ mutate: vi.fn(), isPending: false }),
     }))
-    vi.doMock('./vm-actions-context', () => ({
-      useVmActions: () => ({
-        openDetail: vi.fn(),
-        openSupplierTag: vi.fn(),
-        openSubscriptionExpiry: vi.fn(),
-      }),
-    }))
-
     const openDetail = vi.fn()
     vi.doMock('./vm-actions-context', () => ({
       useVmActions: () => ({

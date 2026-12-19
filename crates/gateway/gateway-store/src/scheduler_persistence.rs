@@ -4,7 +4,7 @@
 //! `#persistDrainBatch` / `saveResetWatermarks*`), `src/lib/db/repos/scheduler-pools-repo.mjs`,
 //! `src/lib/db/repos/settings-repo.mjs`, and `src/lib/db/repos/cluster-nodes-repo.mjs`:
 //! - PostgreSQL 18 (`UNNEST` inside a transaction).
-//! - Persists `scheduler_sticky_bindings` (13 cols), `scheduler_node_penalties` (7 cols), and
+//! - Persists `scheduler_sticky_bindings` (16 cols), `scheduler_node_penalties` (7 cols), and
 //!   `settings['scheduler_sticky_reset_watermarks']` (7d TTL, max 4096 entries).
 //! - Reads `settings['model_price_overrides']` & `settings['price_catalog_modelsdev']` for
 //!   3-layer `PriceCatalog` hot-reload, and `cluster_node_direct_links` for `ClusterDirectDialer`.
@@ -86,7 +86,7 @@ impl SchedulerPersistenceStore {
                 let rows = match client
                     .query(
                         "SELECT scope_kind, pool_id, model_family, identity_id, node_type, node_id,
-                                machine_id, stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation
+                                machine_id, stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id
                          FROM scheduler_sticky_bindings
                          WHERE expires_at_ms > $1
                          ORDER BY scope_kind, pool_id, model_family, identity_id",
@@ -127,6 +127,9 @@ impl SchedulerPersistenceStore {
                         expires_at_ms,
                         hits,
                         generation,
+                        r.get(13),
+                        r.get(14),
+                        r.get(15),
                     ) {
                         out.push(dto);
                     }
@@ -506,6 +509,15 @@ impl SchedulerPersistenceStore {
                         .iter()
                         .map(|s| s.machine_id.as_ref().map(|m| m.to_string()))
                         .collect();
+                    let roles: Vec<bool> = sticky_upserts.iter().map(|s| s.is_primary).collect();
+                    let idle_since: Vec<Option<i64>> = sticky_upserts
+                        .iter()
+                        .map(|s| s.idle_since_ms.map(|v| v as i64))
+                        .collect();
+                    let key_ids: Vec<&str> = sticky_upserts
+                        .iter()
+                        .map(|s| s.api_key_id.as_str())
+                        .collect();
                     let stood_ins: Vec<i32> = sticky_upserts
                         .iter()
                         .map(|s| i32::from(s.stood_in))
@@ -531,16 +543,20 @@ impl SchedulerPersistenceStore {
                     tx.execute(
                         "INSERT INTO scheduler_sticky_bindings (
                             scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
-                            stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation
+                            stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id
                          )
                          SELECT * FROM UNNEST(
                             $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
-                            $8::integer[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[]
+                            $8::integer[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[],
+                            $14::boolean[], $15::bigint[], $16::text[]
                          )
                          ON CONFLICT (scope_kind, pool_id, model_family, identity_id) DO UPDATE SET
                             node_type = EXCLUDED.node_type,
                             node_id = EXCLUDED.node_id,
                             machine_id = COALESCE(EXCLUDED.machine_id, scheduler_sticky_bindings.machine_id),
+                            is_primary = EXCLUDED.is_primary,
+                            idle_since_ms = EXCLUDED.idle_since_ms,
+                            api_key_id = EXCLUDED.api_key_id,
                             stood_in = EXCLUDED.stood_in,
                             bound_at_ms = EXCLUDED.bound_at_ms,
                             last_seen_ms = EXCLUDED.last_seen_ms,
@@ -561,6 +577,7 @@ impl SchedulerPersistenceStore {
                             &expires_at,
                             &hits,
                             &generations,
+                            &roles, &idle_since, &key_ids,
                         ],
                     )
                     .await
@@ -1538,7 +1555,6 @@ impl SchedulerPersistenceStore {
                 slot_switch_enqueue_buffer_ms:
                     scheduler_proto::default_slot_switch_enqueue_buffer_ms(),
                 sticky_max_waiting: scheduler_proto::default_sticky_max_waiting(),
-                sticky_wait_timeout_ms: scheduler_proto::default_sticky_wait_timeout_ms(),
                 sticky_escape_enabled: scheduler_proto::default_sticky_escape_enabled(),
                 sticky_escape_ttft_ms: scheduler_proto::default_sticky_escape_ttft_ms(),
                 sticky_escape_error_rate: scheduler_proto::default_sticky_escape_error_rate(),
@@ -1577,92 +1593,19 @@ impl SchedulerPersistenceStore {
             .cloned()
             .collect();
 
-        let make_virtual = |id: &str,
-                            name: &str,
-                            provider_scope: ProviderScope,
-                            intra_tier_strategy: IntraTierStrategy,
-                            prompt_mode: SystemPromptMode,
-                            idle_first_window: u64,
-                            machine_sticky_enabled: bool,
-                            session_ttl_seconds: u64,
-                            members: Vec<PoolMemberConfig>| PoolConfig {
-            id: PoolId::from(id),
-            slug: CompactString::from(id),
-            name: CompactString::from(name),
-            enabled: true,
-            exclusive_members: false,
-            provider_scope,
-            main_pool: MainPoolKind::from_provider_scope(provider_scope),
-            sort_order: 10_000,
-            intra_tier_strategy,
-            session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
-            unbound_idle_first_window_seconds: idle_first_window,
-            system_prompt_mode: prompt_mode,
-            machine_sticky_enabled,
-            session_sticky_enabled: true,
-            session_ttl_seconds,
-            members,
-            ..Default::default()
-        };
-
-        let virtual_pools = [
-            make_virtual(
-                "__virtual_claude__",
-                "Virtual Legacy Claude",
-                ProviderScope::Anthropic,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                routing_strategies.idle_first_window_seconds,
-                true,
-                86_400,
-                claude_members,
-            ),
-            make_virtual(
-                "__virtual_codex__",
-                "Virtual Legacy Codex",
-                ProviderScope::Openai,
-                routing_strategies.codex,
-                SystemPromptMode::Passthrough,
-                0,
-                true,
-                86_400,
-                codex_members,
-            ),
-            make_virtual(
-                "__virtual_gemini__",
-                "Virtual Legacy Gemini",
-                ProviderScope::Google,
-                routing_strategies.gemini,
-                SystemPromptMode::Passthrough,
-                routing_strategies.idle_first_window_seconds,
-                false,
-                1_800,
-                gemini_members,
-            ),
-            make_virtual(
-                "__virtual_api__",
-                "Virtual Legacy API",
-                ProviderScope::Api,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                0,
-                true,
-                86_400,
-                api_members,
-            ),
-            make_virtual(
-                "__virtual_all__",
-                "Virtual Legacy All",
-                ProviderScope::Mixed,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                routing_strategies.idle_first_window_seconds,
-                true,
-                86_400,
-                all_members,
-            ),
-        ];
-        for vp in virtual_pools {
+        // Use the same virtual pool policy during PG startup and control-plane refresh.
+        let virtual_pools = vm2_schedcfg::pools::VirtualCfg::from_routing(&routing_snap.raw)
+            .virtual_pools(vec![], vec![], vec![], vec![]);
+        for value in virtual_pools {
+            let mut vp: PoolConfig = serde_json::from_value(value)
+                .map_err(|e| StoreError::Database(format!("invalid virtual pool settings: {e}")))?;
+            vp.members = match vp.provider_scope {
+                ProviderScope::Anthropic => claude_members.clone(),
+                ProviderScope::Openai => codex_members.clone(),
+                ProviderScope::Google => gemini_members.clone(),
+                ProviderScope::Api => api_members.clone(),
+                ProviderScope::Mixed => all_members.clone(),
+            };
             if !pools_by_id.contains(vp.id.as_str()) {
                 pools_by_id.insert(vp.id.to_string());
                 pools.push(vp);
@@ -2087,11 +2030,17 @@ fn decode_sticky_row(
     expires_at_ms: i64,
     hits: i64,
     generation: i64,
+    is_primary: bool,
+    idle_since_ms: Option<i64>,
+    api_key_id: String,
 ) -> Option<StickyBindingDto> {
     let scope = parse_sticky_scope(scope_kind)?;
     let family = parse_model_family(model_family)?;
     let nt = parse_node_type(node_type)?;
     Some(StickyBindingDto {
+        is_primary,
+        idle_since_ms: idle_since_ms.map(|v| v.max(0) as u64),
+        api_key_id: api_key_id.into(),
         scope_kind: scope,
         pool_id: CompactString::from(pool_id),
         model_family: family,

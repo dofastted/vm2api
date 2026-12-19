@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct SessionStick {
+    pub is_primary: bool,
+    pub idle_since_ms: Option<u64>,
     pub pinned_node: NodeKey,
     pub node_type: NodeType,
     pub node_id: CompactString,
@@ -31,6 +33,9 @@ pub struct SessionStick {
 impl SessionStick {
     pub fn to_dto(&self, key: &ScopedSessionKey) -> StickyBindingDto {
         StickyBindingDto {
+            is_primary: self.is_primary,
+            idle_since_ms: self.idle_since_ms,
+            api_key_id: key.api_key_id.clone(),
             scope_kind: StickyScopeKind::Session,
             pool_id: key.pool_id.clone(),
             model_family: key.model_family,
@@ -50,6 +55,8 @@ impl SessionStick {
 
     pub fn from_dto(dto: &StickyBindingDto) -> Self {
         Self {
+            is_primary: dto.is_primary,
+            idle_since_ms: dto.idle_since_ms,
             pinned_node: dto.node_key.clone(),
             node_type: dto.node_type,
             node_id: dto.node_id.clone(),
@@ -80,6 +87,9 @@ pub struct MachineStick {
 impl MachineStick {
     pub fn to_dto(&self, key: &ScopedMachineKey) -> StickyBindingDto {
         StickyBindingDto {
+            is_primary: false,
+            idle_since_ms: None,
+            api_key_id: CompactString::default(),
             scope_kind: StickyScopeKind::Machine,
             pool_id: key.pool_id.clone(),
             model_family: key.model_family,

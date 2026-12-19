@@ -1335,6 +1335,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "vm2-schedcfg",
  "webpki-roots 1.0.12",
 ]
 

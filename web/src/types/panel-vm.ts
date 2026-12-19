@@ -483,6 +483,8 @@ export type VmPhysicalFeatures = {
 
 /** 单台 VM 上一个被 client session 占住的槽位。 */
 export type SeatOccupant = {
+  is_primary?: boolean
+  parent_session_id?: string | null
   index: number
   session_id: string
   state: 'active' | 'held' | 'idle' | string
@@ -1064,6 +1066,8 @@ export type Vm = {
     last_fatal_at: string | null
   } | null
   /** 预调度会话占位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
+  online_sessions?: number
+  held_sessions?: number
   seats_used?: number | null
   /** 会话占位上限（VM 覆盖 → 全局 `inference.session_slots`）。 */
   seats_max?: number | null
@@ -1112,6 +1116,8 @@ export type VmsListResponse = {
 
 /** 单台 VM 的实时会话占位；缺席的 VM 表示空闲（全 0）。 */
 export type PoolSeatLive = {
+  online_sessions?: number
+  held_sessions?: number
   seats_used: number
   seats_max: number
   queue_depth: number

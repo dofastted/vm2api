@@ -7,6 +7,9 @@ use scheduler_proto::*;
 fn sample_sticky(id: &str, node: &str, generation: u64) -> StickyBindingDto {
     let now = scheduler_core::now_ms();
     StickyBindingDto {
+        is_primary: true,
+        idle_since_ms: None,
+        api_key_id: Default::default(),
         scope_kind: StickyScopeKind::Machine,
         pool_id: CompactString::const_new("pool_1"),
         model_family: ModelFamily::Claude,

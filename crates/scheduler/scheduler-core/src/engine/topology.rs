@@ -677,9 +677,10 @@ impl SchedulerEngine {
             }
             match binding.scope_kind {
                 StickyScopeKind::Session => {
-                    let key = ScopedSessionKey::new(
+                    let key = ScopedSessionKey::for_api_key(
                         &binding.pool_id,
                         binding.model_family,
+                        &binding.api_key_id,
                         &binding.identity_id,
                     );
                     let stick = SessionStick::from_dto(binding);
@@ -700,37 +701,27 @@ impl SchedulerEngine {
                         stick.last_seen_ms,
                         stick.expires_at_ms,
                     );
-                    if binding.node_type == NodeType::CodexVm {
-                        let held_until = stick
-                            .last_seen_ms
-                            .saturating_add(crate::node_state::CODEX_RECENT_SESSION_WINDOW_MS)
-                            .min(stick.expires_at_ms);
-                        if held_until > now {
-                            let active_node =
-                                stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node);
-                            self.record_node_codex_recent_session(
-                                active_node,
-                                &binding.identity_id,
-                                held_until,
-                                now,
-                            );
-                        }
-                    }
-                    let snap_cur = self.config.load();
-                    let hold_ttl_ms = snap_cur
+                    let idle_since = binding.idle_since_ms.unwrap_or(stick.last_seen_ms);
+                    let hold_ms = self
+                        .config
+                        .load()
                         .get_pool(&binding.pool_id)
-                        .map(|p| p.unbound_idle_first_window_seconds.saturating_mul(1000))
-                        .unwrap_or(0);
-                    if hold_ttl_ms > 0
-                        && stick.last_seen_ms.saturating_add(hold_ttl_ms) > now
+                        .filter(|p| p.session_sticky_enabled)
+                        .map(PoolConfig::idle_window_ms)
+                        .unwrap_or(0)
+                        .min(stick.expires_at_ms.saturating_sub(idle_since));
+                    if binding.is_primary
                         && !binding.stood_in
+                        && idle_since > 0
+                        && idle_since.saturating_add(hold_ms) > now
                     {
-                        if let Some(rt) = self.nodes.get(&binding.node_key) {
-                            let mut st = rt.inner.lock();
-                            st.upsert_held_seat(key.clone(), true, stick.last_seen_ms, hold_ttl_ms);
-                            st.prune_expired_held_seats(now);
-                            st.sync_fast(&rt.fast);
-                        }
+                        self.record_node_held_seat(
+                            &binding.node_key,
+                            key.clone(),
+                            binding.is_primary,
+                            idle_since,
+                            hold_ms,
+                        );
                     }
                     self.session_sticks.insert(key, stick);
                     sticky_loaded += 1;
@@ -922,7 +913,30 @@ impl SchedulerEngine {
         let mut health_locked_evict_nodes: SmallVec<[NodeKey; 4]> = SmallVec::new();
         for (nk, node_type, max_conc, provider) in merged_nodes {
             let rt = self.get_or_ensure_node_state(&nk);
-            let was_locked = rt.inner.lock().dataplane_locked_unschedulable;
+            let was_locked = {
+                let mut st = rt.inner.lock();
+                let config = self.config.load();
+                // Shorter windows take effect on existing idle seats without extending expired ones.
+                let trim = |key: &ScopedSessionKey,
+                            seat: &mut crate::node_state::HeldSeatEntry,
+                            sticky: bool| {
+                    let Some(pool) = config.get_pool(&key.pool_id) else {
+                        return false;
+                    };
+                    if sticky && !pool.session_sticky_enabled {
+                        return false;
+                    }
+                    seat.held_until_ms = seat
+                        .held_until_ms
+                        .min(seat.last_seen_ms.saturating_add(pool.idle_window_ms()));
+                    seat.held_until_ms > now
+                };
+                st.held_seats.retain(|key, seat| trim(key, seat, true));
+                st.codex_recent_sessions
+                    .retain(|key, seat| trim(key, seat, false));
+                st.sync_fast(&rt.fast);
+                st.dataplane_locked_unschedulable
+            };
             rt.apply_config_sync(max_conc);
             if self
                 .replay_enforced_health_verdict(&nk, node_type, &cred_health_policy, now)

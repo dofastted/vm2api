@@ -486,6 +486,9 @@ async fn bootstrap_accepts_sticky_payload_larger_than_axum_default_2mib() {
     let now = 4_000_000_000_000u64;
     let bindings: Vec<StickyBindingDto> = (0..BINDINGS)
         .map(|i| StickyBindingDto {
+            is_primary: true,
+            idle_since_ms: None,
+            api_key_id: Default::default(),
             scope_kind: StickyScopeKind::Session,
             pool_id: CompactString::const_new("p1"),
             model_family: ModelFamily::Claude,
@@ -1739,6 +1742,9 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
     for i in 0..6_000usize {
         let node = &snap.nodes[i % snap.nodes.len()];
         stickies.push(StickyBindingDto {
+            is_primary: true,
+            idle_since_ms: None,
+            api_key_id: Default::default(),
             scope_kind: StickyScopeKind::Session,
             pool_id: CompactString::const_new("pool_main"),
             model_family: ModelFamily::Claude,
@@ -1755,6 +1761,9 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
             stood_in: false,
         });
         stickies.push(StickyBindingDto {
+            is_primary: true,
+            idle_since_ms: None,
+            api_key_id: Default::default(),
             scope_kind: StickyScopeKind::Machine,
             pool_id: CompactString::const_new("pool_main"),
             model_family: ModelFamily::Claude,

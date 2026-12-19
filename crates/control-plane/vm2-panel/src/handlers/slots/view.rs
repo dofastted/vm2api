@@ -792,7 +792,8 @@ fn family_limits(
         path(Some(v), &["policy", "maxSubagentsPerSessionOverride"]),
         v.get("max_subagents_per_session_override"),
     ]);
-    let inherited_primary = session_limit(at(pool, "max_primary_sessions"), 1.0).or(Some(physical));
+    let inherited_primary = session_limit(at(pool, "max_primary_sessions"), 1.0)
+        .or_else(|| (!super::summary::is_codex_vm_val(v)).then_some(physical));
     let inherited_sub = session_limit(at(pool, "max_subagents_per_session"), 0.0);
     let primary = if truthy(primary_ov) {
         session_limit(
@@ -1852,25 +1853,25 @@ pub fn enrich_vm_with(
                     let inflight = number_or0(s.get("inflight"));
                     let held = number_or0(coalesce(&[s.get("held_until"), s.get("held_until_ms")]));
                     let held = (held > 0.0).then_some(held);
-                    let state =
-                        s.get("state")
-                            .and_then(Value::as_str)
-                            .unwrap_or(if inflight > 0.0 {
-                                "active"
-                            } else if held.is_some() {
-                                "held"
-                            } else {
-                                "occupied"
-                            });
+                    let state = s.get("state").and_then(Value::as_str).unwrap_or(
+                        if inflight > 0.0 || number_or0(s.get("subagents_running")) > 0.0 {
+                            "active"
+                        } else if held.is_some() {
+                            "held"
+                        } else {
+                            "occupied"
+                        },
+                    );
                     json!({
                         "index": idx + 1,
                         "session_id": string_or_empty(s.get("session_id")),
                         "state": state,
                         "inflight": num(inflight),
                         "is_primary": truthy(s.get("is_primary")),
-                        "subagents_running": 0,
-                        "subagents_queued": 0,
-                        "subagents_max": null,
+                        "subagents_running": num(number_or0(s.get("subagents_running"))),
+                        "subagents_queued": num(number_or0(s.get("subagents_queued"))),
+                        "subagents_max": at(live_node, "max_subagents_per_session"),
+                        "parent_session_id": s.get("parent_session_id"),
                         "held_until": held.map(num).unwrap_or(Value::Null),
                     })
                 })
@@ -2260,27 +2261,19 @@ pub fn enrich_vm_with(
         )
         .set(
             "max_primary_sessions",
-            if is_codex {
-                Value::Null
-            } else {
-                lim_primary.map(num).unwrap_or(Value::Null)
-            },
+            lim_primary.map(num).unwrap_or(Value::Null),
         )
         .set(
             "max_primary_sessions_override",
-            !is_codex && v.get("max_primary_sessions_override") == Some(&Value::Bool(true)),
+            v.get("max_primary_sessions_override") == Some(&Value::Bool(true)),
         )
         .set(
             "max_subagents_per_session",
-            if is_codex {
-                Value::Null
-            } else {
-                lim_sub.map(num).unwrap_or(Value::Null)
-            },
+            lim_sub.map(num).unwrap_or(Value::Null),
         )
         .set(
             "max_subagents_per_session_override",
-            !is_codex && v.get("max_subagents_per_session_override") == Some(&Value::Bool(true)),
+            v.get("max_subagents_per_session_override") == Some(&Value::Bool(true)),
         )
         .set(
             "scheduling_inherited",
@@ -2290,8 +2283,8 @@ pub fn enrich_vm_with(
                     "max_rpm": open_ai_global["max_rpm"],
                     "max_sessions": open_ai_global["max_sessions"],
                     "session_slots": null,
-                    "max_primary_sessions": null,
-                    "max_subagents_per_session": null,
+                    "max_primary_sessions": inh_primary.map(num).unwrap_or(Value::Null),
+                    "max_subagents_per_session": inh_sub.map(num).unwrap_or(Value::Null),
                 })
             } else {
                 json!({
@@ -2789,6 +2782,22 @@ pub fn enrich_vm_with(
         "revoked_at",
         or_null(&[v.get("revoked_at"), v.get("invalid_at")]),
     )
+    .opt(
+        "online_sessions",
+        coalesce(&[
+            at(active_seat_row, "online_sessions"),
+            at(live_node, "online_sessions"),
+        ])
+        .cloned(),
+    )
+    .opt(
+        "held_sessions",
+        coalesce(&[
+            at(active_seat_row, "held_sessions"),
+            at(live_node, "held_sessions"),
+        ])
+        .cloned(),
+    )
     .set("seats_used", seats_used.map(num).unwrap_or(Value::Null))
     .set("seats_max", seats_max.map(num).unwrap_or(Value::Null))
     .opt(
@@ -2797,7 +2806,6 @@ pub fn enrich_vm_with(
             json!({
                 "active": num(codex_active),
                 "max": num(codex_session_cap),
-                "idle_min": 5,
                 "items": codex_session_items,
             })
         }),
@@ -3224,13 +3232,18 @@ mod codex_computer_profile_tests {
     #[test]
     fn vm_view_projects_health_verdict_mode_model_cooldowns_live_rpm_and_codex_sessions() {
         let now = 1_800_000_000_000.0;
-        let mut i = ListInputs::default();
+        let mut i = ListInputs {
+            routing: json!({"pool":{"max_primary_sessions":2,"max_subagents_per_session":3}}),
+            ..Default::default()
+        };
         i.live_nodes.insert(
             "codex_vm:vm-c9".into(),
             json!({
                 "in_flight": 1,
                 "active_sessions": 2,
                 "recent_rpm": 19,
+                "online_sessions": 1, "held_sessions": 1,
+                "max_subagents_per_session": 3,
                 "health_mode": "enforce",
                 "health_verdict": {
                     "credential": { "kind": "valid" },
@@ -3246,7 +3259,7 @@ mod codex_computer_profile_tests {
                     "cooldown_left_ms": 30_000
                 }],
                 "sessions": [
-                    { "session_id": "sess-1", "inflight": 1, "is_primary": true, "held_until_ms": null },
+                    { "session_id": "sess-1", "inflight": 1, "is_primary": true, "held_until_ms": null, "subagents_running": 2, "subagents_queued": 1 },
                     { "session_id": "sess-2", "inflight": 0, "is_primary": true, "held_until_ms": (now + 240_000.0) as u64 }
                 ]
             }),
@@ -3270,6 +3283,13 @@ mod codex_computer_profile_tests {
         assert_eq!(out["sessions"]["items"].as_array().unwrap().len(), 2);
         assert_eq!(out["sessions"]["items"][0]["state"], json!("active"));
         assert_eq!(out["sessions"]["items"][1]["state"], json!("held"));
+        assert_eq!(out["sessions"]["items"][0]["subagents_running"], 2);
+        assert_eq!(out["sessions"]["items"][0]["subagents_queued"], 1);
+        assert_eq!(out["sessions"]["items"][0]["subagents_max"], 3);
+        assert_eq!(out["online_sessions"], 1);
+        assert_eq!(out["held_sessions"], 1);
+        assert_eq!(out["max_primary_sessions"], 2);
+        assert_eq!(out["max_subagents_per_session"], 3);
         assert_eq!(out["health_mode"], json!("enforce"));
         assert_eq!(out["health_verdict"]["credential"]["kind"], json!("valid"));
         assert_eq!(

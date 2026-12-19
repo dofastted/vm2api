@@ -9,7 +9,7 @@ use scheduler_proto::{
     LivePoolSnapshot, LiveSessionEntry, LiveSnapshotResponse, MainPoolKind, MainPoolLiveSummary,
     MemberRole, NodeKey, NodeType, PoolAvailabilityState, PoolConfig, PoolMemberConfig,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 impl SchedulerEngine {
     /// `GET /internal/v1/live`: Strictly read-only two-state SSOT snapshot of live node metrics,
@@ -34,6 +34,31 @@ impl SchedulerEngine {
                     .or_insert(0) += waiters as u32;
             }
         }
+        // Read both queues before taking node locks. A joint ticket is scoped to its pool,
+        // and already handed-off or cancelled tickets no longer count as waiting.
+        let mut queued = self.session_gates.queued_children();
+        for pool_id in self.pool_queues.waiting_pool_ids() {
+            if let Some(queue) = self.pool_queues.get(&pool_id) {
+                let inner = queue.inner.lock();
+                for ticket in inner.continuing.iter().chain(&inner.normal) {
+                    if ticket.is_claimed() || ticket.tx.is_closed() {
+                        continue;
+                    }
+                    if let Some(parent) = ticket
+                        .req
+                        .parent_session_id
+                        .as_ref()
+                        .filter(|p| !p.is_empty() && **p != ticket.session_key.session_id)
+                    {
+                        let key = scheduler_proto::ScopedSessionKey {
+                            session_id: parent.clone(),
+                            ..ticket.session_key.clone()
+                        };
+                        *queued.entry(key).or_default() += 1;
+                    }
+                }
+            }
+        }
         let mut nodes: Vec<LiveNodeSnapshot> = snap
             .raw
             .nodes
@@ -41,6 +66,7 @@ impl SchedulerEngine {
             .map(|cfg| {
                 let cap = &cfg.capacity;
                 let max_primary = cap.max_primary_sessions.unwrap_or(0);
+                let max_subagents = cap.max_subagents_per_session;
                 let effective_sub_weight = cfg.sub_weight.clamp(1, 1000);
                 let sub_weight = effective_sub_weight.min(u16::MAX as u32) as u16;
                 let main_pool = cfg.resolved_main_pool();
@@ -86,6 +112,12 @@ impl SchedulerEngine {
                             session_id: sk.session_id.clone(),
                             inflight: cnt,
                             is_primary: st.active_primary_sessions.contains_key(sk),
+                            subagents_queued: queued.get(sk).copied().unwrap_or(0),
+                            subagents_running: st.active_subagents.get(sk).copied().unwrap_or(0),
+                            parent_session_id: st
+                                .active_session_parents
+                                .get(sk)
+                                .map(|pk| pk.session_id.clone()),
                             held_until_ms: st
                                 .held_seats
                                 .get(sk)
@@ -93,26 +125,45 @@ impl SchedulerEngine {
                                 .map(|h| h.held_until_ms),
                         })
                         .collect();
+                    for (parent, &running) in &st.active_subagents {
+                        if !st.active_sessions.contains_key(parent) {
+                            sessions.push(LiveSessionEntry {
+                                session_id: parent.session_id.clone(),
+                                inflight: 0,
+                                is_primary: true,
+                                subagents_running: running,
+                                subagents_queued: queued.get(parent).copied().unwrap_or(0),
+                                parent_session_id: None,
+                                held_until_ms: None,
+                            });
+                        }
+                    }
+                    let mut codex_recent_count = 0u32;
                     for (sk, h) in &st.held_seats {
-                        if h.held_until_ms > now && !st.active_sessions.contains_key(sk) {
+                        if h.held_until_ms > now && !st.has_online_root(sk) {
                             sessions.push(LiveSessionEntry {
                                 session_id: sk.session_id.clone(),
                                 inflight: 0,
                                 is_primary: h.is_primary,
+                                subagents_queued: queued.get(sk).copied().unwrap_or(0),
+                                subagents_running: 0,
+                                parent_session_id: None,
                                 held_until_ms: Some(h.held_until_ms),
                             });
                         }
                     }
                     if cfg.node_type == NodeType::CodexVm && !st.codex_recent_sessions.is_empty() {
-                        let seen: HashSet<CompactString> =
-                            sessions.iter().map(|s| s.session_id.clone()).collect();
-                        for (sid, &until_ms) in &st.codex_recent_sessions {
-                            if until_ms > now && !seen.contains(sid) {
+                        for (key, recent) in &st.codex_recent_sessions {
+                            if recent.held_until_ms > now && !st.has_seat_for(key, now) {
+                                codex_recent_count = codex_recent_count.saturating_add(1);
                                 sessions.push(LiveSessionEntry {
-                                    session_id: sid.clone(),
+                                    session_id: key.session_id.clone(),
                                     inflight: 0,
                                     is_primary: true,
-                                    held_until_ms: Some(until_ms),
+                                    subagents_queued: queued.get(key).copied().unwrap_or(0),
+                                    subagents_running: 0,
+                                    parent_session_id: None,
+                                    held_until_ms: Some(recent.held_until_ms),
                                 });
                             }
                         }
@@ -122,9 +173,12 @@ impl SchedulerEngine {
                             .cmp(&a.inflight)
                             .then_with(|| a.session_id.cmp(&b.session_id))
                     });
-                    let occupied_sessions_count = sessions.len() as u32;
-                    let occupied_primary_count =
-                        sessions.iter().filter(|s| s.is_primary).count() as u32;
+                    let occupied_sessions_count = st
+                        .occupied_seat_count_at(now)
+                        .saturating_add(codex_recent_count);
+                    let occupied_primary_count = st
+                        .occupied_primary_seat_count_at(now)
+                        .saturating_add(codex_recent_count);
                     let mut model_cooldowns: Vec<LiveModelCooldownEntry> = st
                         .model_cooldowns
                         .iter()
@@ -166,10 +220,14 @@ impl SchedulerEngine {
                         effective_max_concurrency: st.effective_max_concurrency(cap),
                         kernel_busy: st.kernel_busy,
                         kernel_ready_slots: st.kernel_ready_slots_at(now),
+                        online_sessions: st.online_root_count(),
+                        held_sessions: occupied_sessions_count
+                            .saturating_sub(st.online_root_count()),
                         active_sessions: occupied_sessions_count,
                         max_sessions: cap.max_sessions,
                         active_primary_sessions: occupied_primary_count,
                         max_primary_sessions: max_primary,
+                        max_subagents_per_session: max_subagents,
                         sessions,
                         session_queue_depth: node_gate_waiters
                             .get(&cfg.node_key)
@@ -233,10 +291,13 @@ impl SchedulerEngine {
                         effective_max_concurrency: cap.max_concurrency,
                         kernel_busy: false,
                         kernel_ready_slots: None,
+                        online_sessions: 0,
+                        held_sessions: active_sessions,
                         active_sessions,
                         max_sessions: cap.max_sessions,
                         active_primary_sessions: active_sessions,
                         max_primary_sessions: max_primary,
+                        max_subagents_per_session: max_subagents,
                         sessions,
                         session_queue_depth: 0,
                         recent_rpm: 0,

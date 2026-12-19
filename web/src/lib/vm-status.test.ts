@@ -1538,8 +1538,8 @@ describe('vmSessionOccupancy & seatTitle for OpenAI / Claude / Gemini', () => {
     expect(tip).toContain('会话占用 2/6')
     expect(tip).toContain('请求中 1/4')
     expect(tip).toContain('排队 1')
-    expect(tip).toContain('进行中')
-    expect(tip).toContain('粘性保留')
+    expect(tip).toContain('在线')
+    expect(tip).toContain('保留中')
 
     const uncappedCodex: Vm = {
       id: 'vm-c2',

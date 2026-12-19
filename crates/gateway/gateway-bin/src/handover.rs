@@ -1466,6 +1466,7 @@ mod tests {
                    machine_id TEXT, stood_in INTEGER NOT NULL DEFAULT 0, bound_at_ms BIGINT NOT NULL,
                    last_seen_ms BIGINT NOT NULL, expires_at_ms BIGINT NOT NULL,
                    hits BIGINT NOT NULL DEFAULT 0, generation BIGINT NOT NULL DEFAULT 1,
+                   is_primary BOOLEAN NOT NULL DEFAULT TRUE, idle_since_ms BIGINT, api_key_id TEXT NOT NULL DEFAULT '',
                    PRIMARY KEY (scope_kind, pool_id, model_family, identity_id)
                  );
                  INSERT INTO scheduler_sticky_bindings
