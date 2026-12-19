@@ -552,7 +552,7 @@ impl FileSlotData {
     }
 }
 
-fn apply_codex_samples(
+pub(crate) fn apply_codex_samples(
     vm: &mut Value,
     samples: [Option<scheduler_core::node_state::QuotaSample>; 2],
     now: f64,
@@ -594,9 +594,14 @@ fn apply_codex_samples(
             .get("reset_at")
             .unwrap_or(&usage["quota"][format!("reset_{key}")])
             .clone();
+        // A live sample is a passive frame: under the one merge rule it wins a same-ms tie
+        // with the stored reading, as it did on the node (#4663 review P2-4).
         if let Some(s) = sample.filter(|s| {
-            s.sampled_ms as f64 > updated
-                && s.sampled_ms as f64 + window::history_window_ms(key) > now
+            scheduler_proto::codex_quota::SampleOrder::PassiveFrame.accepts(
+                Some(s.sampled_ms),
+                (updated > 0.0).then_some(updated as u64),
+                now as u64,
+            ) && s.sampled_ms as f64 + window::history_window_ms(key) > now
                 && s.reset_ms.is_none_or(|ms| ms as f64 > now)
         }) {
             pct = json!(s.used_pct);

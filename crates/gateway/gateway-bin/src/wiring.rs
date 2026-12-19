@@ -1889,8 +1889,16 @@ pub(crate) fn merge_codex_runtime_event(
             .as_ref(),
         account.as_deref(),
         clock,
-        scheduler_proto::codex_quota::SampleOrder::PassiveFrame,
+        scheduler_proto::codex_quota::SampleOrder::PassiveCarried {
+            carried: incoming.carried,
+        },
     );
+    // A field keeps the carried flag of whichever event supplied the merged value.
+    for (i, applied) in merged.applied.into_iter().enumerate() {
+        if applied {
+            target.carried[i] = incoming.carried[i];
+        }
+    }
     let mut patch = merged.extra;
     if keep_metadata {
         // The earlier-observed event's other keys do not replace the later one's.
@@ -2070,7 +2078,9 @@ pub(crate) fn apply_codex_runtime_event_to_record(
         ev.credits.as_ref().map(passive_credits_value).as_ref(),
         passive_account(ev),
         writer_now_ms,
-        scheduler_proto::codex_quota::SampleOrder::PassiveFrame,
+        scheduler_proto::codex_quota::SampleOrder::PassiveCarried {
+            carried: ev.carried,
+        },
     );
     let [apply_5h, apply_7d, apply_credits, reset_5h, reset_7d] = merged.applied;
     let apply_window = apply_5h || apply_7d || reset_5h || reset_7d;
@@ -2180,15 +2190,20 @@ pub(crate) fn build_codex_runtime_persist_hook(
 #[cfg(test)]
 pub(crate) mod quota_pg_tests;
 
+/// `account` is the account key (`account_session_key`) whose refresh token produced `reason`.
 async fn persist_refresh_result_inner(
     store: vm2_store::Store,
     vm_id: String,
     reason: Option<String>,
     at: String,
+    account: Option<String>,
 ) -> bool {
     let repo = store.codex_slot_runtime();
     let result = match reason {
-        Some(code) => repo.set_refresh_error(&vm_id, &code, &at).await,
+        Some(code) => {
+            repo.set_refresh_error(&vm_id, &code, &at, account.as_deref())
+                .await
+        }
         None => repo.clear_refresh_error(&vm_id, &at).await,
     };
     match result {
@@ -2206,8 +2221,9 @@ pub(crate) async fn persist_refresh_result(
     vm_id: String,
     reason: Option<String>,
     at: String,
+    account: Option<String>,
 ) {
-    let _ = persist_refresh_result_inner(store, vm_id, reason, at).await;
+    let _ = persist_refresh_result_inner(store, vm_id, reason, at, account).await;
 }
 
 async fn flush_codex_runtime_batch(
@@ -2541,13 +2557,31 @@ impl CodexPerSlotRefresher {
 
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
             if let Some(ref store) = self.vm2_store {
+                // The refresh token that failed is the credential file's first account, read
+                // under the slot lock above.
+                let account = accounts
+                    .first()
+                    .and_then(|a| a.get("chatgpt_account_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.runtime_view
+                            .get_vm(vm_id)
+                            .and_then(|vm| vm.account_id.as_deref().map(str::to_owned))
+                    })
+                    .and_then(|id| {
+                        vm2_schedcfg::codex::codex_chatgpt_account_session_key(
+                            &serde_json::json!({"codex": {"chatgpt_account_id": id}}),
+                        )
+                    });
                 let store = store.clone();
                 let inv_slot = Arc::clone(&self.list_cache_invalidator);
                 let vm_id_owned = vm_id.to_owned();
                 let reason_owned = Some(reason.to_string());
                 let at = store.now_iso();
                 tokio::spawn(async move {
-                    if persist_refresh_result_inner(store, vm_id_owned, reason_owned, at).await
+                    if persist_refresh_result_inner(store, vm_id_owned, reason_owned, at, account)
+                        .await
                         && let Some(invalidate) = inv_slot.get()
                     {
                         invalidate();
@@ -2656,7 +2690,7 @@ impl CodexPerSlotRefresher {
             let vm_id_owned = vm_id.to_owned();
             let at = store.now_iso();
             tokio::spawn(async move {
-                if persist_refresh_result_inner(store, vm_id_owned, None, at).await
+                if persist_refresh_result_inner(store, vm_id_owned, None, at, None).await
                     && let Some(invalidate) = inv_slot.get()
                 {
                     invalidate();
@@ -4300,6 +4334,7 @@ mod tests {
         let mut ev1 = CodexRuntimePersistEvent {
             vm_id: CompactString::const_new("vm-c1"),
             account_key: CompactString::default(),
+            carried: [false; 5],
             observed_at_ms: now_ms,
             extra_patch: {
                 let mut m = Map::new();
@@ -4317,6 +4352,7 @@ mod tests {
         let ev2 = CodexRuntimePersistEvent {
             vm_id: CompactString::const_new("vm-c1"),
             account_key: CompactString::default(),
+            carried: [false; 5],
             observed_at_ms: now_ms + 500,
             extra_patch: {
                 let mut m = Map::new();
@@ -4534,6 +4570,7 @@ mod tests {
         let mut target = CodexRuntimePersistEvent {
             vm_id: CompactString::const_new("vm-order"),
             account_key: CompactString::default(),
+            carried: [false; 5],
             observed_at_ms: t_new,
             extra_patch: {
                 let mut m = Map::new();
@@ -4561,6 +4598,7 @@ mod tests {
         let older_incoming = CodexRuntimePersistEvent {
             vm_id: CompactString::const_new("vm-order"),
             account_key: CompactString::default(),
+            carried: [false; 5],
             observed_at_ms: t_old,
             extra_patch: {
                 let mut m = Map::new();
