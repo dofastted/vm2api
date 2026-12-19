@@ -242,6 +242,17 @@ SELECT
   2
 FROM generate_series(1, 50) AS g;
 
+-- 8. Disable scheduled full-DB backup dumps during benchmarks so backup-scheduler
+--    does not inject vm2api_dump_cur / information_schema traffic into pg_stat_statements.
+INSERT INTO settings (key, value, updated_at)
+VALUES (
+  'backup_schedule',
+  '{"enabled":false,"interval_hours":24,"retention":7}',
+  '2026-12-19T12:00:00.000Z'
+)
+ON CONFLICT (key) DO UPDATE
+SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at;
+
 COMMIT;
 
 ANALYZE;
