@@ -128,14 +128,23 @@ pub(super) fn resolve_unified_scheduler_identity(
     let session_id_source = resolved
         .session_id_source
         .or_else(|| Some(CompactString::const_new("generated_random")));
-    let parent_session_id = if ctx.endpoint_kind.wire_protocol() == WireProtocol::Anthropic
-        && facts.client_origin.is_verified_official_cc()
-    {
-        resolved.parent_session_id
-    } else {
-        resolved
-            .parent_session_id
-            .filter(|id| Some(id) == inbound_parent_session_id)
+    let parent_session_id = match ctx.endpoint_kind.wire_protocol() {
+        WireProtocol::Anthropic if facts.client_origin.is_verified_official_cc() => {
+            resolved.parent_session_id
+        }
+        // Require the CLI version fingerprint. Originator or installation ID alone
+        // also classify as OfficialCodex, but do not identify a CLI request.
+        WireProtocol::OpenAiResponses
+            if matches!(
+                facts.client_origin,
+                ClientOrigin::OfficialCodex { version: Some(_) }
+            ) =>
+        {
+            resolved
+                .parent_session_id
+                .filter(|id| Some(id) == inbound_parent_session_id)
+        }
+        _ => None,
     };
     UnifiedSchedulerIdentityResolution {
         effective_pre_session_id,

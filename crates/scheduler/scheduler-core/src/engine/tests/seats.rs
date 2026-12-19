@@ -617,6 +617,32 @@ fn codex_request(session: &str, parent: Option<&str>) -> AcquireRequest {
 }
 
 #[tokio::test]
+async fn codex_parent_needs_an_online_or_held_root() {
+    for (outcome, elapsed, children) in [
+        (ReleaseOutcome::Ok, 500, 1),
+        (ReleaseOutcome::Ok, 1350, 0),
+        (ReleaseOutcome::Aborted, 0, 0),
+    ] {
+        let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
+        let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+        let mut cfg = codex_boot(1);
+        cfg.config_snapshot.pools[0].unbound_idle_first_window_seconds = 1;
+        engine.bootstrap(cfg);
+        turn(&engine, codex_request("P", None), outcome).await;
+        clock.advance_ms(elapsed);
+        engine.acquire(codex_request("C", Some("P"))).await.unwrap();
+        let live = &engine.live_snapshot().nodes[0];
+        assert_eq!(
+            live.sessions
+                .iter()
+                .map(|s| s.subagents_running)
+                .sum::<u32>(),
+            children
+        );
+    }
+}
+
+#[tokio::test]
 async fn online_shrink_trims_each_successful_release() {
     for codex in [false, true] {
         let engine = SchedulerEngine::new(EngineOptions::default());

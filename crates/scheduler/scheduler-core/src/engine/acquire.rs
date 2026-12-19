@@ -193,7 +193,17 @@ impl SchedulerEngine {
             return Some(root);
         }
         let retained = self.session_sticks.get(&root).is_some_and(|stick| {
-            pool.session_sticky_enabled && stick.is_primary && stick.expires_at_ms > now
+            let serving = stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node);
+            pool.session_sticky_enabled
+                && stick.is_primary
+                && stick.expires_at_ms > now
+                && self.nodes.get(serving).is_some_and(|node| {
+                    node.inner
+                        .lock()
+                        .held_seats
+                        .get(&root)
+                        .is_some_and(|seat| seat.is_primary && seat.held_until_ms > now)
+                })
         });
         retained.then_some(root)
     }
