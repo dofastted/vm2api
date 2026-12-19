@@ -4107,6 +4107,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "regex",
+ "reqwest",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
