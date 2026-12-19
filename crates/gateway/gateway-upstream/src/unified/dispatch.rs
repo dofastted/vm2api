@@ -194,7 +194,7 @@ impl FailoverRunner {
         ),
         GatewayError,
     > {
-        let gemini_prompt_audit = || {
+        let gemini_prompt_audit = |plan| {
             if super::request_prep::resolve_effective_gemini_prompt_mask_enabled(
                 slot_ctx,
                 draft.facts().client_origin.is_agy_cli(),
@@ -202,7 +202,7 @@ impl FailoverRunner {
                 vm_rec,
                 routing_raw,
             ) {
-                gateway_platform::gemini_native::build_gemini_persona_mask_audit(draft)
+                gateway_platform::gemini_native::build_gemini_persona_mask_audit(draft, plan)
             } else {
                 (None, None)
             }
@@ -1049,7 +1049,7 @@ impl FailoverRunner {
                             .and_then(|v| v.to_str().ok())
                             .and_then(|s| session_id_for_log(Some(s)))
                     });
-                let (persona_hide, persona_mask) = gemini_prompt_audit();
+                let (persona_hide, persona_mask) = gemini_prompt_audit(None);
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id,
@@ -1116,7 +1116,8 @@ impl FailoverRunner {
                     .await?;
                 let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())
                     .with_account_id(slot_ctx.account_id.clone());
-                let (persona_hide, persona_mask) = gemini_prompt_audit();
+                let (persona_hide, persona_mask) =
+                    gemini_prompt_audit(Some((&gap_cfg, &outbound.payload)));
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id: session_id_for_log(fallback_session_seed),

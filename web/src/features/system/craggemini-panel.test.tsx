@@ -67,6 +67,36 @@ function elements(
 }
 
 describe('Google system prompt panel', () => {
+  it('inherits the legacy preset and restores the exact server draft on round trip', () => {
+    for (const server of [
+      { persona_preset: 'zero' },
+      {},
+      { persona_preset: 'zero', craggemini_persona_preset: 'official_full' },
+    ]) {
+      let draft: Record<string, unknown> = server
+      const tabs = () =>
+        elements(
+          CragGeminiPanel({
+            compat: draft,
+            server,
+            onChange: (next) => {
+              draft = next
+            },
+          })
+        ).find((el) => el.type === SlidingTabs)!.props
+      const original =
+        'craggemini_persona_preset' in server
+          ? 'official_full'
+          : (server.persona_preset ?? 'official_full')
+      expect(tabs().value).toBe(original)
+      const other = original === 'zero' ? 'official_full' : 'zero'
+      ;(tabs().onChange as (mode: string) => void)(other)
+      expect(tabs().value).toBe(other)
+      ;(tabs().onChange as (mode: string) => void)(original)
+      expect(JSON.stringify(draft)).toBe(JSON.stringify(server))
+    }
+  })
+
   it.each(['official_full', 'zero'])(
     'isolates the %s response and usage switch',
     (preset) => {

@@ -27,6 +27,9 @@ pub use acp_budget::{
     AcpPromptOverflowPolicy, DEFAULT_MAX_ACP_OOM_TEXT_BYTES, DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES,
 };
 
+use crate::google_interactions::{
+    GoogleAiPlanConfig, GoogleAiPlanSystemPromptMode, GoogleInteractionsPayload,
+};
 use crate::{BuildError, DecodeError, OutboundRequest, PlatformBuilder, UpstreamEventDecoder};
 use compact_str::CompactString;
 use gateway_ir::{
@@ -49,54 +52,77 @@ static GEMINI_RESPONSE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 /// caller directives even when placement has since moved them to contents or stripped them.
 pub fn build_gemini_persona_mask_audit(
     draft: &AttemptDraft,
+    plan: Option<(&GoogleAiPlanConfig, &GoogleInteractionsPayload)>,
 ) -> (Option<PersonaHideConfig>, Option<PersonaResponseMaskConfig>) {
-    if draft.gateway_injected_system_texts.is_empty() {
+    if draft.gateway_injected_system_indices.is_empty() {
         return (None, None);
     }
-    let mut caller_texts = HashSet::new();
+    // An override replaces the entire source, even if its replacement happens to contain
+    // a copy of the previous prompt. Prepend/append retain the original instruction.
+    let plan_system = match plan {
+        Some((cfg, _)) if cfg.system_prompt_mode == GoogleAiPlanSystemPromptMode::Override => {
+            return (None, None);
+        }
+        Some((_, payload)) => Some(payload.system_instruction.as_deref().unwrap_or_default()),
+        None => None,
+    };
+    let mut caller_texts: HashSet<_> = draft
+        .shared_base()
+        .directives
+        .iter()
+        .map(|dir| {
+            draft
+                .id_map
+                .restore_mapped_text_cow(dir.text.trim())
+                .into_owned()
+        })
+        .collect();
+    let mut injected_texts = Vec::new();
+    let mut injected_chars = 0;
     let mut caller_chars = 0;
-    for dir in &draft.shared_base().directives {
-        caller_chars += dir.text.encode_utf16().count();
-        caller_texts.insert(dir.text.trim().to_owned());
-    }
-    let mut retained_caller_chars = 0;
-    for dir in draft.directives() {
-        if !draft
-            .gateway_injected_system_texts
-            .iter()
-            .any(|text| text == dir.text.trim())
-        {
-            retained_caller_chars += dir.text.encode_utf16().count();
-            caller_texts.insert(dir.text.trim().to_owned());
+    for (index, dir) in draft.directives().iter().enumerate() {
+        let wire = dir.text.trim();
+        if wire.is_empty() {
+            continue;
+        }
+        // Responses have placeholders restored before masking. Usage, in contrast, is
+        // measured on the exact redacted text that reached the provider.
+        let restored = draft.id_map.restore_mapped_text_cow(wire).into_owned();
+        if draft.gateway_injected_system_indices.contains(&index) {
+            if plan_system.is_none_or(|system| system.contains(wire)) {
+                injected_chars += wire.encode_utf16().count();
+                injected_texts.push(restored);
+            }
+        } else {
+            caller_chars += wire.encode_utf16().count();
+            caller_texts.insert(restored);
         }
     }
-    // The WAF reuses an identical leading directive for idempotence. Never charge a
-    // deduction or mask a caller copy when that happens.
-    let injected_texts: Vec<_> = draft
-        .gateway_injected_system_texts
-        .iter()
-        .filter(|text| {
-            !caller_texts
-                .iter()
-                .any(|caller| caller.contains(text.as_str()))
-        })
-        .cloned()
-        .collect();
+    if injected_texts.is_empty() {
+        return (None, None);
+    }
+    // Placement wraps relocated caller system text in its own first-turn item.
+    for item in draft.items().iter().take_while(|item| item.turn_index == 0) {
+        if item.is_system_context
+            && let FlatBlock::Text { text, .. } = &item.block
+            && let Some((_, body)) = text.split_once('\n')
+            && let Some((body, _)) = body.rsplit_once('\n')
+        {
+            caller_chars += body.encode_utf16().count();
+            caller_texts.insert(draft.id_map.restore_mapped_text_cow(body).into_owned());
+        }
+    }
     let estimate = |chars: usize| {
         (chars as f64 / crate::cc_native::PERSONA_HIDE_TOKEN_CHAR_DIVISOR).floor() as u64
     };
-    let tokens = estimate(
-        injected_texts
-            .iter()
-            .map(|text| text.encode_utf16().count())
-            .sum(),
-    );
+    let tokens = estimate(injected_chars);
     // Gemini implicitly caches the prefix. The shared deduction falls back to uncached
     // input on cold turns and caps the deduction at the cache size on warm turns.
     let hide = (tokens > 0).then(|| PersonaHideConfig {
         official: tokens,
         cache_hide: tokens,
-        min_input_tokens: estimate(caller_chars.max(retained_caller_chars)),
+        cache_read_only: true,
+        min_input_tokens: estimate(caller_chars),
         ..Default::default()
     });
     let mask = PersonaResponseMaskConfig::build(&injected_texts, &caller_texts, "", false);

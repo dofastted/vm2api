@@ -563,10 +563,7 @@ impl RoutingRuntime {
             prop(prop(c, "compatibility"), "persona_preset")
                 .or_else(|| prop(prop(c, "compatibility"), "crag_persona_preset")),
         )));
-        let prev_craggemini_preset = normalize_craggemini_persona_preset(prop(
-            prop(c, "compatibility"),
-            "craggemini_persona_preset",
-        ));
+        let prev_craggemini_preset = effective_craggemini_preset(prop(c, "compatibility"));
         let prev_craggemini_agent = normalize_craggemini_custom_agent_profile(prop(
             prop(c, "compatibility"),
             "craggemini_custom_agent_profile",
@@ -1065,10 +1062,7 @@ impl RoutingRuntime {
             self.record("kernel_reload", json!({ "idle_only": true }));
             kernel_reload = num(n);
         }
-        let next_craggemini_preset = normalize_craggemini_persona_preset(prop(
-            prop(rv, "compatibility"),
-            "craggemini_persona_preset",
-        ));
+        let next_craggemini_preset = effective_craggemini_preset(prop(rv, "compatibility"));
         let next_craggemini_agent = normalize_craggemini_custom_agent_profile(prop(
             prop(rv, "compatibility"),
             "craggemini_custom_agent_profile",
@@ -1152,6 +1146,14 @@ fn gemini_policy_with_effective_strategy(r: &Value, preset: &str, agent: &str) -
     set(&mut m, "default_system_prompt_mode", s(preset));
     set(&mut m, "default_custom_agent_profile", s(agent));
     Value::Object(m)
+}
+
+fn effective_craggemini_preset(compat: Js<'_>) -> &'static str {
+    normalize_craggemini_persona_preset(
+        prop(compat, "craggemini_persona_preset")
+            .or_else(|| prop(compat, "persona_preset"))
+            .or_else(|| prop(compat, "preset")),
+    )
 }
 
 /// Normalize `compatibility.craggemini_persona_preset` to `"zero"` or `"official_full"`.
@@ -1446,6 +1448,16 @@ mod tests {
 
     #[tokio::test]
     async fn google_mask_patch_is_independent_and_does_not_broadcast() {
+        assert_eq!(
+            effective_craggemini_preset(Some(&json!({"persona_preset":"zero"}))),
+            "zero"
+        );
+        assert_eq!(
+            effective_craggemini_preset(Some(
+                &json!({"persona_preset":"zero","craggemini_persona_preset":"official_full"})
+            )),
+            "official_full"
+        );
         let dir =
             std::env::temp_dir().join(format!("vm2-panel-google-mask-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

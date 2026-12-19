@@ -471,7 +471,7 @@ Claude 号池的 `failover.max_accounts_per_request` 由 Web「号池 → 重试
 
 ### Google 系统提示词回包遮罩与计费
 
-系统提示词页的 Google 面板通过 `GET/PUT /api/panel/routing` 读写 `compatibility.craggemini_usage_passthrough_presets`。`zero`（零注入）和 `official_full`（官方提示词）独立生效，未配置时均为 `false`。仅接受这两个键和布尔值。PUT 按档合并，关闭某一档需显式传 `false`。
+系统提示词页的 Google 面板通过 `GET/PUT /api/panel/routing` 读写 `compatibility.craggemini_usage_passthrough_presets`。`zero`（零注入）和 `official_full`（官方提示词）独立生效，未配置时均为 `false`。仅接受这两个键和布尔值。PUT 按档合并，关闭某一档需显式传 `false`。旧配置缺少 `craggemini_persona_preset` 时，面板和网关依次读取 `persona_preset`、`preset`，最终默认 `official_full`。
 
 ```json
 {"compatibility":{"craggemini_usage_passthrough_presets":{"zero":true}}}

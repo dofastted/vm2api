@@ -14,6 +14,8 @@ pub struct PersonaHideConfig {
     pub official: u64,
     pub uncached: u64,
     pub cache_hide: u64,
+    /// Gemini implicit prefix hits are reads. Writes never pay for the injected prefix.
+    pub cache_read_only: bool,
     pub overlay: u64,
     pub tools: u64,
     pub wipe_cache: bool,
@@ -24,6 +26,14 @@ pub struct PersonaHideConfig {
 }
 
 impl PersonaHideConfig {
+    /// None denotes a cold turn, so the estimate comes out of uncached input.
+    pub fn cached_deduction(&self, read: u64, written: u64) -> Option<u64> {
+        if self.cache_read_only {
+            return (read > 0).then_some(self.cache_hide.min(read));
+        }
+        (read > 0 || written > 0).then_some(self.cache_hide)
+    }
+
     pub fn from_total(total: u64) -> Self {
         Self {
             official: total,
@@ -200,10 +210,17 @@ pub fn hide_persona_usage_in_place(usage: &mut Value, cfg: &PersonaHideConfig) -
     if cfg.wipe_cache {
         wipe_official_cache(obj);
     }
-    let has_upstream_cache = read_cache_sum(obj) > 0;
+    let read = value_u64(
+        obj.get("cache_read_input_tokens")
+            .or_else(|| obj.get("cache_read_tokens")),
+    );
+    let written = value_u64(
+        obj.get("cache_creation_input_tokens")
+            .or_else(|| obj.get("cache_creation_tokens")),
+    );
     let mut total_input_hide = cfg.input_hide;
     if cfg.cache_hide > 0 && !cfg.wipe_cache {
-        if has_upstream_cache {
+        if let Some(amount) = cfg.cached_deduction(read, written) {
             let ttl = if cfg.cache_ttl.is_empty() {
                 "1h"
             } else {
@@ -211,7 +228,7 @@ pub fn hide_persona_usage_in_place(usage: &mut Value, cfg: &PersonaHideConfig) -
             };
             // Cached injected blocks were accounted in cache buckets; never overflow
             // estimation overshoot remainder into caller's uncached `input_tokens`.
-            let _ = deduct_cache_tokens(obj, cfg.cache_hide, ttl);
+            let _ = deduct_cache_tokens(obj, amount, ttl);
         } else {
             total_input_hide += cfg.cache_hide;
         }
@@ -653,7 +670,7 @@ impl PersonaResponseMaskConfig {
             }
         }
         let is_caller_text = |s: &str| -> bool {
-            if caller_normalized.contains(s) {
+            if caller_normalized.iter().any(|caller| caller.contains(s)) {
                 return true;
             }
             if is_any_wrapped_system_reminder(s) {
@@ -807,21 +824,47 @@ impl PersonaTextStreamMasker {
         if chunk.is_empty() {
             return String::new();
         }
-        self.buffer.push_str(chunk);
-        self.scan(false)
+        self.process_marked::<()>(chunk, false, &mut []).0
     }
 
     pub fn flush(&mut self) -> String {
-        let out = self.scan(true);
-        self.buffer.clear();
-        self.just_replaced = false;
-        out
+        self.process_marked::<()>("", true, &mut []).0
     }
 
-    fn scan(&mut self, final_flush: bool) -> String {
+    pub fn pending_bytes(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// Translate ordered byte positions of intervening metadata without terminating a
+    /// possible match. The first returned-count markers now point into the visible output,
+    /// the rest remain relative to the unconsumed prefix. A marker inside a removed span
+    /// follows its replacement. Positions are obtained with `pending_bytes`.
+    pub fn process_marked<T>(
+        &mut self,
+        chunk: &str,
+        final_flush: bool,
+        markers: &mut [(usize, T)],
+    ) -> (String, usize) {
+        self.buffer.push_str(chunk);
         let mut out = String::new();
         let buf = std::mem::take(&mut self.buffer);
         let mut pos = 0usize;
+        let mut ready = 0;
+        // Between replacements the mapping is linear, including any whitespace retained
+        // after the previous match. Inside a replacement the output position is fixed.
+        let mut map_span = |start: usize, end: usize, before: usize, after: usize| {
+            while let Some((at, _)) = markers.get_mut(ready) {
+                if *at > end {
+                    break;
+                }
+                *at = if *at <= start {
+                    before - (start - *at)
+                } else {
+                    after
+                };
+                ready += 1;
+            }
+        };
 
         while pos < buf.len() {
             if self.just_replaced {
@@ -845,6 +888,7 @@ impl PersonaTextStreamMasker {
                 match match_target_at(&buf, ws_end, &self.cfg, final_flush) {
                     Some(MatchResult::Prefix) => break,
                     Some(MatchResult::Match(len)) => {
+                        map_span(pos, ws_end + len, out.len(), out.len());
                         pos = ws_end + len;
                         continue;
                     }
@@ -880,6 +924,12 @@ impl PersonaTextStreamMasker {
 
             if let Some((idx, len)) = found_match {
                 out.push_str(&buf[pos..idx]);
+                map_span(
+                    idx,
+                    idx + len,
+                    out.len(),
+                    out.len() + self.cfg.zero_replacement.len(),
+                );
                 out.push_str(&self.cfg.zero_replacement);
                 pos = idx + len;
                 self.just_replaced = true;
@@ -909,8 +959,16 @@ impl PersonaTextStreamMasker {
             remaining = remaining[cut..].to_owned();
             self.just_replaced = false;
         }
+        let consumed = buf.len() - remaining.len();
+        map_span(consumed, consumed, out.len(), out.len());
+        for (at, _) in &mut markers[ready..] {
+            *at -= consumed;
+        }
         self.buffer = remaining;
-        out
+        if final_flush {
+            self.just_replaced = false;
+        }
+        (out, ready)
     }
 }
 

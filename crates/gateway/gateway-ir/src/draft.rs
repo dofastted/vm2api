@@ -1201,11 +1201,9 @@ pub struct AttemptDraft {
     /// or automatic cross-OS derivation `<effective_work_root>/<project_slug>`).
     pub caller_cwd_virtualized: bool,
     pub id_map: AttemptIdMap,
-    /// Post-WAF gateway-injected operator system prompt texts (global
-    /// `craggemini_system_prompt` + pool `override` / `append`) recorded by the Gemini
-    /// pre-sanitizer for response masking and usage deduction audits. Internal audit state:
-    /// never serialized onto any upstream wire, `transport_envelope`, or `extra_fields`.
-    pub gateway_injected_system_texts: Vec<String>,
+    /// Operator positions in the current directives. Read their text only after prefix
+    /// replay and redaction. Internal provenance, never part of a wire payload.
+    pub gateway_injected_system_indices: Vec<usize>,
 }
 
 impl AttemptDraft {
@@ -1227,7 +1225,7 @@ impl AttemptDraft {
             caller_cwd_resolved: false,
             caller_cwd_virtualized: false,
             id_map: AttemptIdMap::new(),
-            gateway_injected_system_texts: Vec::new(),
+            gateway_injected_system_indices: Vec::new(),
         }
     }
 
@@ -1273,6 +1271,24 @@ impl AttemptDraft {
     pub fn directives_mut(&mut self) -> &mut Vec<SystemDirective> {
         self.directives_override
             .get_or_insert_with(|| self.base.directives.clone())
+    }
+
+    /// Keep operator provenance aligned when placement or pruning removes a directive.
+    pub fn retain_directives_mut(&mut self, mut keep: impl FnMut(&mut SystemDirective) -> bool) {
+        let mut indices = std::mem::take(&mut self.gateway_injected_system_indices);
+        let mut old = 0;
+        let mut new = 0;
+        self.directives_mut().retain_mut(|dir| {
+            let retained = keep(dir);
+            if let Some(index) = indices.iter_mut().find(|i| **i == old) {
+                *index = if retained { new } else { usize::MAX };
+            }
+            old += 1;
+            new += usize::from(retained);
+            retained
+        });
+        indices.retain(|i| *i != usize::MAX);
+        self.gateway_injected_system_indices = indices;
     }
 
     pub fn items(&self) -> &[FlatItem] {

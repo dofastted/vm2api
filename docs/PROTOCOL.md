@@ -329,11 +329,11 @@ Node 兼容入口收到上一轮带显式 ID 的多工具调用结果时，要�
 
 ### Google 账号通道的回包遮罩与计费
 
-`compatibility.craggemini_usage_passthrough_presets` 分别控制 `zero` 与 `official_full`，两档默认关闭。GeminiCrag 和 Google AI Plan 按成员、池、槽位、当前档位的顺序解析开关。Google 专属池历史上随直通策略固定写入的 `off` 按继承处理。官方 `agy_cli` 直通和 Gemini API 直连豁免。
+`compatibility.craggemini_usage_passthrough_presets` 分别控制 `zero` 与 `official_full`，两档默认关闭。GeminiCrag 和 Google AI Plan 按成员、池、槽位、当前档位的顺序解析开关。Google 专属池沿用全局提示词策略，历史上随直通策略固定写入的 `off` 按继承处理。混合池可对 Gemini 账号显式设置非空 `override` 或 `append`。Gemini API 直连豁免。账号通道仅在已验证 `agy_cli` 且允许官方直通时豁免，关闭官方直通或选择 `convert` 时执行 WAF 和遮罩策略。
 
-开启后，网关按 WAF 清洗后实际保留的全局提示词和池 `override` / `append` 正文，遮罩流式与非流式响应中的文字和思考内容。原始调用方指令在池策略和 WAF 之前留作比对，移到首条用户消息的调用方提示词仍受保护。无网关注入正文时沿用原响应与用量。
+开启后，网关按最终出站保留的全局及池提示词遮罩流式与非流式响应中的文字和思考内容。会话命中已确认前缀时，注入来源随缓存指令一起恢复。Google AI Plan 覆盖或清空系统指令后，原提示词退出遮罩与扣减。调用方已有的正文和公共段落受保护，网关额外注入的副本按实际份数扣减。无网关注入正文时沿用原响应与用量。
 
-扣减量按注入正文的 UTF-16 代码单元数除以 4.2 向下取整。冷轮从输入扣除，保留调用方系统提示词估算下限。命中隐式前缀缓存时优先从缓存读取量扣除，扣减上限为可用缓存量。对外用量、用户计费与 `usage_logs` 使用相同结果，客户端中断（499）按已观测用量结算。Rust 网关在扣减前保留原始用量用于流内核对，成功和 499 路径的 `request_attempts.usage_json` 沿用空值。
+扣减量按脱敏后注入正文的 UTF-16 代码单元数除以 4.2 向下取整。冷轮和仅写缓存的轮次从输入扣除，保留调用方系统提示词估算下限。读命中时只从缓存读取量扣除，扣减上限为读取量，写入量按原值结算。对外用量、用户计费与 `usage_logs` 使用相同结果，客户端中断（499）按已观测用量结算。Rust 网关在扣减前保留原始用量用于流内核对，成功和 499 路径的 `request_attempts.usage_json` 沿用空值。
 
 ### Google 思考签名
 

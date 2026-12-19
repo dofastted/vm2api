@@ -1477,7 +1477,9 @@ pub(super) fn resolve_effective_gemini_prompt_mask_enabled(
     let preset = normalize_frozen_gemini_preset(
         slot.persona_preset
             .as_deref()
-            .or_else(|| compat["craggemini_persona_preset"].as_str()),
+            .or_else(|| compat["craggemini_persona_preset"].as_str())
+            .or_else(|| compat["persona_preset"].as_str())
+            .or_else(|| compat["preset"].as_str()),
     );
     compat["craggemini_usage_passthrough_presets"][preset.as_str()].as_bool() == Some(true)
 }
@@ -1507,12 +1509,12 @@ pub(super) fn apply_persona_hide_to_flat_usage(
             }
         }
     }
-    let has_upstream_cache = usage.cache_read_input_tokens.unwrap_or(0) > 0
-        || usage.cache_creation_input_tokens.unwrap_or(0) > 0;
     let mut total_input_hide = cfg.input_hide;
     if cfg.cache_hide > 0 && !cfg.wipe_cache {
-        if has_upstream_cache {
-            let mut rem = cfg.cache_hide;
+        if let Some(mut rem) = cfg.cached_deduction(
+            usage.cache_read_input_tokens.unwrap_or(0),
+            usage.cache_creation_input_tokens.unwrap_or(0),
+        ) {
             if let Some(ref mut r) = usage.cache_read_input_tokens {
                 if rem > 0 && *r > 0 {
                     let take = (*r).min(rem);
@@ -1629,11 +1631,13 @@ pub(super) fn resolve_slot_prompt_flags(
                 .map(CompactString::from)
                 .or_else(|| prompt_policy.preset.clone()),
         };
-        let gemini_passthrough = match pool_mode {
-            SystemPromptMode::ZeroInject | SystemPromptMode::Override => false,
-            SystemPromptMode::Passthrough => true,
-            _ => is_official_agy && gemini_official_passthrough_enabled,
-        };
+        // ProviderExempt's passthrough refers to pool template selection only.
+        let gemini_passthrough = is_official_agy
+            && gemini_official_passthrough_enabled
+            && !matches!(
+                pool_mode,
+                SystemPromptMode::ZeroInject | SystemPromptMode::Override
+            );
         return (preset, gemini_passthrough, false);
     }
 
@@ -2395,12 +2399,15 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             let mat = materialize_cached_segment(Some(hit), raw_s);
             if let Ok(frozen_dirs) = serde_json::from_value::<Vec<SystemDirective>>(mat) {
                 *draft.directives_mut() = frozen_dirs;
+                draft.gateway_injected_system_indices =
+                    hit.gateway_injected_system_indices.to_vec();
             }
         } else if let Ok(san_sys) = serde_json::to_value(draft.directives()) {
             let mut input = BuildSegmentRecordInput::new(s_dig, &san_sys);
             input.raw_value = Some(raw_s);
             input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
-            let rec = cache.build_segment_record(input);
+            let rec = cache
+                .build_segment_record_with_origins(input, &draft.gateway_injected_system_indices);
             prepared.commit_builder.set_system(rec, true);
         }
     }

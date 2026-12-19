@@ -199,7 +199,7 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
     }
 
     fn sanitize(&self, draft: &mut AttemptDraft, ctx: &SlotContext) -> Result<(), SanitizeError> {
-        draft.gateway_injected_system_texts.clear();
+        draft.gateway_injected_system_indices.clear();
         // Hard exemption (#3026 / C4): Gemini API-Direct is 100% exempt from WAF v2 & placement.
         if ctx.is_exempt_api_direct() {
             return Ok(());
@@ -288,20 +288,17 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         // prompts BEFORE Policy/WAF mutates identities.
         let is_compact_exempt = placement::is_gemini_compact_exempt(draft);
         let existing_gp = placement::detach_existing_global_prompt(draft, ctx, &cfg);
-        // A first caller directive equal to the configured prompt is reused for idempotence.
-        // Remember that collision before the WAF can change its spelling.
+        // Reusing the first caller directive for idempotence added no new copy. An
+        // operator directive separately inserted alongside it is still billable overhead.
         let reused_caller = existing_gp.as_ref().is_some_and(|gp| {
-            draft
-                .shared_base()
-                .directives
-                .iter()
-                .any(|dir| dir.text.trim() == gp.text.trim())
+            draft.shared_base().directives.iter().any(|dir| {
+                dir.position == DirectivePos::Leading && dir.text.trim() == gp.text.trim()
+            })
         });
         let had_caller_leading_system =
             placement::has_caller_leading_system_before_policy(draft, ctx, &cfg);
-        let skip_contents_system_waf = agy_strip::apply_agy_cli_strip_with_config(draft, &cfg);
-        let official_agy_passthrough =
-            ctx.official_passthrough && draft.facts().client_origin.is_agy_cli();
+        let is_official_agy = agy_strip::apply_agy_cli_strip_with_config(draft, &cfg);
+        let official_agy_passthrough = ctx.official_passthrough && is_official_agy;
 
         // Step B1 (Policy pre-WAF): apply KeywordReplace + directive replacement-rules ONLY to
         // caller directives, apply StrictPure strip, and insert operator `global_prompt` as a
@@ -347,28 +344,24 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
                 draft,
                 ctx,
                 &cfg,
-                skip_contents_system_waf,
+                false,
                 had_caller_leading_system,
                 Some(&mut is_operator_leading),
             )?;
-        }
 
-        // Placement moves caller directives into contents, invalidating the parallel origin mask.
-        if !official_agy_passthrough {
-            let directives = draft.directives().iter().zip(&is_operator_leading);
-            draft.gateway_injected_system_texts = directives
-                .clone()
+            // Identical caller and operator copies still occupy distinct input positions.
+            draft.gateway_injected_system_indices = draft
+                .directives()
+                .iter()
+                .zip(&is_operator_leading)
+                .enumerate()
                 .skip(usize::from(reused_caller))
-                .filter(|(dir, operator)| **operator && dir.position == DirectivePos::Leading)
-                .map(|(dir, _)| dir.text.trim())
-                .filter(|text| !text.is_empty())
-                // Different caller and operator strings can become identical after scrubbing.
-                .filter(|text| {
-                    !directives
-                        .clone()
-                        .any(|(dir, operator)| !operator && dir.text.contains(*text))
+                .filter(|(_, (dir, operator))| {
+                    **operator
+                        && dir.position == DirectivePos::Leading
+                        && !dir.text.trim().is_empty()
                 })
-                .map(str::to_owned)
+                .map(|(index, _)| index)
                 .collect();
         }
 

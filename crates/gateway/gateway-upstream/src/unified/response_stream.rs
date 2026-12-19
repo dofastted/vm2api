@@ -147,13 +147,68 @@ pub(super) fn decode_upstream_json_events(
 // Model Routing, Token Estimation & Redactor Config Helpers
 // ============================================================================
 
+/// A Gemini part signature may occur inside a still-open text or thinking block.
+struct SignedBlockMasker {
+    text: PersonaTextStreamMasker,
+    markers: Vec<(usize, FlatStreamEvent)>,
+}
+
+impl SignedBlockMasker {
+    fn new(cfg: &PersonaResponseMaskConfig) -> Self {
+        Self {
+            text: PersonaTextStreamMasker::new(cfg.clone()),
+            markers: Vec::new(),
+        }
+    }
+
+    fn marker(&mut self, event: FlatStreamEvent, out: &mut Vec<FlatStreamEvent>) {
+        let pending = self.text.pending_bytes();
+        if pending == 0 {
+            out.push(event);
+            return;
+        }
+        // Repeated metadata without text must never grow the queue indefinitely.
+        // At saturation forward the oldest signature, keeping the prefix private.
+        if self.markers.len() == 64 {
+            out.push(self.markers.remove(0).1);
+        }
+        self.markers.push((pending, event));
+    }
+
+    fn emit(
+        &mut self,
+        chunk: &str,
+        finish: bool,
+        delta: impl Fn(String) -> FlatStreamEvent,
+        out: &mut Vec<FlatStreamEvent>,
+    ) {
+        let (text, ready) = self.text.process_marked(chunk, finish, &mut self.markers);
+        let mut start = 0;
+        for (end, marker) in self.markers.drain(..ready) {
+            if start < end {
+                out.push(delta(text[start..end].to_owned()));
+            }
+            out.push(marker);
+            start = end;
+        }
+        if start < text.len() {
+            out.push(delta(if start == 0 {
+                text
+            } else {
+                text[start..].to_owned()
+            }));
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct GenericStreamMaskState {
     pub(super) mask_cfg: Option<PersonaResponseMaskConfig>,
     pub(super) hide_cfg: Option<PersonaHideConfig>,
-    pub(super) text_maskers: BTreeMap<u32, PersonaTextStreamMasker>,
+    text_maskers: BTreeMap<u32, SignedBlockMasker>,
     pub(super) text_phases: BTreeMap<u32, CompactString>,
-    pub(super) thinking_maskers: BTreeMap<u32, PersonaTextStreamMasker>,
+    thinking_maskers: BTreeMap<u32, SignedBlockMasker>,
+    signed_index: Option<u32>,
     pub(super) raw_usage: FlatUsage,
     pub(super) client_usage_hide_applied: bool,
 }
@@ -172,31 +227,33 @@ impl GenericStreamMaskState {
 
     pub(super) fn flush_thinking_index(&mut self, idx: u32, out: &mut Vec<FlatStreamEvent>) {
         if let Some(mut m) = self.thinking_maskers.remove(&idx) {
-            let tail = m.flush();
-            if !tail.is_empty() {
-                out.push(FlatStreamEvent::ThinkingDelta {
-                    index: idx,
-                    text: tail,
-                });
-            }
+            m.emit(
+                "",
+                true,
+                |text| FlatStreamEvent::ThinkingDelta { index: idx, text },
+                out,
+            );
         }
     }
 
     pub(super) fn flush_text_index(&mut self, idx: u32, out: &mut Vec<FlatStreamEvent>) {
         if let Some(mut m) = self.text_maskers.remove(&idx) {
-            let tail = m.flush();
             let phase = self.text_phases.remove(&idx);
-            if !tail.is_empty() {
-                out.push(FlatStreamEvent::TextDelta {
+            m.emit(
+                "",
+                true,
+                |text| FlatStreamEvent::TextDelta {
                     index: idx,
-                    text: tail,
-                    phase,
-                });
-            }
+                    text,
+                    phase: phase.clone(),
+                },
+                out,
+            );
         }
     }
 
     pub(super) fn flush_open_maskers(&mut self, out: &mut Vec<FlatStreamEvent>) {
+        self.signed_index = None;
         let thinking_indices: Vec<u32> = self.thinking_maskers.keys().copied().collect();
         for idx in thinking_indices {
             self.flush_thinking_index(idx, out);
@@ -208,6 +265,19 @@ impl GenericStreamMaskState {
     }
 
     pub(super) fn process_event(&mut self, event: FlatStreamEvent, out: &mut Vec<FlatStreamEvent>) {
+        // A new content block must not overtake the preceding block's pending signature.
+        if let Some(previous) = self.signed_index
+            && matches!(&event, FlatStreamEvent::ThinkingStart { index, .. }
+                | FlatStreamEvent::ThinkingDelta { index, .. }
+                | FlatStreamEvent::TextDelta { index, .. }
+                | FlatStreamEvent::ThinkingSignature { index, .. }
+                | FlatStreamEvent::SealedThinking { index, .. }
+                | FlatStreamEvent::TextSignature { index, .. } if *index != previous)
+        {
+            self.flush_thinking_index(previous, out);
+            self.flush_text_index(previous, out);
+            self.signed_index = None;
+        }
         match event {
             FlatStreamEvent::Usage(ev_u) => {
                 self.raw_usage.merge_from(&ev_u);
@@ -268,15 +338,17 @@ impl GenericStreamMaskState {
                         let m = self
                             .text_maskers
                             .entry(index)
-                            .or_insert_with(|| PersonaTextStreamMasker::new(cfg.clone()));
-                        let next = m.push(&text);
-                        if !next.is_empty() {
-                            out.push(FlatStreamEvent::TextDelta {
+                            .or_insert_with(|| SignedBlockMasker::new(cfg));
+                        m.emit(
+                            &text,
+                            false,
+                            |text| FlatStreamEvent::TextDelta {
                                 index,
-                                text: next,
-                                phase: effective_phase,
-                            });
-                        }
+                                text,
+                                phase: effective_phase.clone(),
+                            },
+                            out,
+                        );
                     }
                 } else {
                     out.push(FlatStreamEvent::TextDelta {
@@ -291,26 +363,33 @@ impl GenericStreamMaskState {
                     let m = self
                         .thinking_maskers
                         .entry(index)
-                        .or_insert_with(|| PersonaTextStreamMasker::new(cfg.clone()));
-                    let next = m.push(&text);
-                    if !next.is_empty() {
-                        out.push(FlatStreamEvent::ThinkingDelta { index, text: next });
-                    }
+                        .or_insert_with(|| SignedBlockMasker::new(cfg));
+                    m.emit(
+                        &text,
+                        false,
+                        |text| FlatStreamEvent::ThinkingDelta { index, text },
+                        out,
+                    );
                 } else {
                     out.push(FlatStreamEvent::ThinkingDelta { index, text });
                 }
             }
-            FlatStreamEvent::ThinkingSignature { index, signature } => {
-                self.flush_thinking_index(index, out);
-                out.push(FlatStreamEvent::ThinkingSignature { index, signature });
+            FlatStreamEvent::ThinkingSignature { index, .. }
+            | FlatStreamEvent::SealedThinking { index, .. } => {
+                if let Some(block) = self.thinking_maskers.get_mut(&index) {
+                    self.signed_index = Some(index);
+                    block.marker(event, out);
+                } else {
+                    out.push(event);
+                }
             }
-            FlatStreamEvent::SealedThinking { index, sealed } => {
-                self.flush_thinking_index(index, out);
-                out.push(FlatStreamEvent::SealedThinking { index, sealed });
-            }
-            FlatStreamEvent::TextSignature { index, signature } => {
-                self.flush_text_index(index, out);
-                out.push(FlatStreamEvent::TextSignature { index, signature });
+            FlatStreamEvent::TextSignature { index, .. } => {
+                if let Some(block) = self.text_maskers.get_mut(&index) {
+                    self.signed_index = Some(index);
+                    block.marker(event, out);
+                } else {
+                    out.push(event);
+                }
             }
             other @ (FlatStreamEvent::ToolCallStart { .. }
             | FlatStreamEvent::SearchResult { .. }

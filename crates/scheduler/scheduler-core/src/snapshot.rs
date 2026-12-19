@@ -402,6 +402,24 @@ impl IndexedSnapshot {
                 && node.provider == scheduler_proto::Provider::Google
                 && pool.provider_scope != ProviderScope::Openai
             {
+                // Only mixed pools can opt Google accounts into explicit operator text.
+                // Google-only pools lock template selection to passthrough in the panel.
+                if pool.provider_scope == ProviderScope::Mixed
+                    && matches!(
+                        pool.system_prompt_mode,
+                        SystemPromptMode::Override | SystemPromptMode::Append
+                    )
+                    && !pool.system_prompt_text.trim().is_empty()
+                {
+                    return build_prompt_policy(
+                        pool.system_prompt_mode,
+                        &pool.system_prompt_preset,
+                        &pool.system_prompt_text,
+                        pool.client_system_policy,
+                        member_mask().unwrap_or(pool.prompt_mask_mode),
+                        PromptPolicySource::Pool,
+                    );
+                }
                 // Google-only pools have historically persisted a forced `off` alongside
                 // passthrough. It conveys no operator choice. Mixed pools have a real switch.
                 let pool_mask = match (

@@ -44,6 +44,7 @@ import {
   cragGeminiUsageMaskEnabled,
   createEmptyCragGeminiRule,
   isReservedCragGeminiSystemPromptTag,
+  setCragGeminiPersona,
   setCragGeminiUsageMask,
   type CragGeminiInboundSystemMode,
   type CragGeminiPersona,
@@ -615,7 +616,7 @@ export function CragGeminiPanel({
         items={modeTabs}
         value={active}
         onChange={(nextMode) =>
-          onChange({ ...compat, craggemini_persona_preset: nextMode })
+          onChange(setCragGeminiPersona(compat, nextMode, server))
         }
         className='grid-cols-1 sm:grid-cols-2'
       />

@@ -6,6 +6,322 @@ use gateway_platform::UpstreamEventDecoder;
 use gateway_platform::gemini_native::build_gemini_persona_mask_audit;
 use gateway_proto::convert::parse_inbound_normalized;
 
+fn prompt_draft(caller: &str) -> AttemptDraft {
+    let mut req = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
+        WireProtocol::Gemini,
+        "gemini-4-neon",
+        true,
+    ));
+    if !caller.is_empty() {
+        req.directives.push(SystemDirective::custom_leading(caller));
+    }
+    req.items.push(FlatItem::user_text(0, "hello"));
+    req.after_parse();
+    AttemptDraft::from_shared(Arc::new(req))
+}
+
+#[test]
+fn gemini_mask_tracks_confirmed_system_across_prompt_reloads() {
+    let slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-mask");
+    let a = "first operator prompt";
+    let b = "a different operator prompt for later sessions";
+    for (before, after) in [(a, b), (a, ""), ("", b)] {
+        let cache = Mutex::new(gateway_proto::SanitizerPrefixCache::default());
+        for (now, prompt) in [(1, before), (2, after)] {
+            let mut draft = prompt_draft("caller rules");
+            let cfg = GeminiWafConfig::from_routing_json(&json!({"compatibility":{
+                "craggemini_system_prompt":prompt,"craggemini_system_placement":"system_prompt_append"
+            }}));
+            let commit = run_sanitizer_with_prefix_cache(
+                &cache,
+                slot.channel,
+                &mut draft,
+                &slot,
+                &AnthropicSanitizerConfig::default(),
+                &cfg,
+                "key",
+                Some("session"),
+                now,
+            )
+            .unwrap();
+            if now == 1 {
+                let (channel, mut commit) = commit.unwrap();
+                assert!(
+                    cache
+                        .lock()
+                        .unwrap()
+                        .confirm_for_channel(channel, &mut commit, now, None)
+                );
+            }
+            let outbound = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+            let system = serde_json::to_string(&outbound.payload.system_instruction).unwrap();
+            assert_eq!(system.contains(a), before == a);
+            assert!(!system.contains(b));
+            let (hide, mask) = build_gemini_persona_mask_audit(&draft, None);
+            assert_eq!(hide.map(|h| h.cache_hide), (before == a).then_some(5));
+            assert_eq!(
+                mask.map(|m| m.targets),
+                (before == a).then(|| vec![a.to_owned()])
+            );
+            if now == 2 {
+                assert!(cache.lock().unwrap().stats().system_hits > 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn gemini_mask_protects_shared_paragraphs_but_bills_injected_copies() {
+    let shared = "A common paragraph repeating many words in both system instructions.";
+    let operator = format!("Operator-only preamble\n\n{shared}");
+    let slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-mask");
+    for overlap in [shared, operator.as_str()] {
+        let caller = format!("Caller rules include {overlap} in this paragraph.");
+        let mut draft = prompt_draft(&caller);
+        GeminiWafPreSanitizer::new(GeminiWafConfig {
+            global_prompt: Some(operator.clone()),
+            ..Default::default()
+        })
+        .sanitize(&mut draft, &slot)
+        .unwrap();
+        let (hide, mask) = build_gemini_persona_mask_audit(&draft, None);
+        assert_eq!(
+            hide.unwrap().cache_hide,
+            (operator.len() as f64 / 4.2) as u64
+        );
+        if overlap == shared {
+            let cfg = mask.unwrap();
+            assert_eq!(mask_persona_response_text(&caller, &cfg).0, caller);
+            assert_eq!(mask_persona_response_text(&operator, &cfg).0, "");
+        } else {
+            assert!(mask.is_none());
+        }
+    }
+}
+
+#[test]
+fn gemini_mask_prices_redacted_directives_and_masks_restored_echo() {
+    let mut slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-mask");
+    slot.redaction_enabled = true;
+    let original = "a very long synthetic operator phrase for this redaction test only";
+    let caller = "caller note";
+    let mut draft = prompt_draft(&format!("{caller} alice@example.invalid"));
+    let cfg = GeminiWafConfig::from_routing_json(&json!({"compatibility":{
+        "craggemini_system_prompt":original, "craggemini_system_placement":"system_prompt_append"
+    }}));
+    GeminiWafPreSanitizer::new(cfg)
+        .sanitize(&mut draft, &slot)
+        .unwrap();
+    NativeRedactor::new(RedactorConfig {
+        words: vec![original.to_owned()],
+        ..Default::default()
+    })
+    .sanitize(&mut draft, &slot)
+    .unwrap();
+    let wire = &draft.directives()[0].text;
+    assert_ne!(wire, original);
+    let (hide, mask) = build_gemini_persona_mask_audit(&draft, None);
+    let hide = hide.unwrap();
+    assert_eq!(hide.cache_hide, (wire.len() as f64 / 4.2) as u64);
+    let caller_wire = &draft.directives()[1].text;
+    assert!(!caller_wire.contains("alice@example.invalid"));
+    assert_eq!(
+        hide.min_input_tokens,
+        (caller_wire.len() as f64 / 4.2) as u64
+    );
+    assert_eq!(mask_persona_response_text(original, &mask.unwrap()).0, "");
+}
+
+#[test]
+fn google_ai_plan_mask_follows_final_system_rewrite() {
+    use gateway_platform::google_interactions::GoogleAiPlanSystemPromptMode::{
+        Append, Override, Passthrough, Prepend,
+    };
+    let mut draft = prompt_draft("caller rules");
+    let slot = SlotContext::new(TargetChannel::GoogleAiPlan, "slot-mask");
+    let original = "gateway injected rule";
+    GeminiWafPreSanitizer::new(GeminiWafConfig {
+        global_prompt: Some(original.into()),
+        ..Default::default()
+    })
+    .sanitize(&mut draft, &slot)
+    .unwrap();
+    for (mode, replacement) in [
+        (Override, ""),
+        (Override, "new policy"),
+        (Override, original),
+        (Append, "suffix"),
+        (Prepend, "prefix"),
+        (Passthrough, ""),
+    ] {
+        let config = GoogleAiPlanConfig {
+            system_prompt_mode: mode,
+            system_prompt_text: replacement.into(),
+            ..Default::default()
+        };
+        let outbound = GoogleInteractionsBuilder::new(config.clone())
+            .fill(&draft, &slot)
+            .unwrap();
+        let (hide, mask) =
+            build_gemini_persona_mask_audit(&draft, Some((&config, &outbound.payload)));
+        if mode == Override {
+            assert_eq!(
+                outbound
+                    .payload
+                    .system_instruction
+                    .as_deref()
+                    .unwrap_or_default(),
+                replacement
+            );
+            assert_eq!((hide, mask), (None, None));
+        } else {
+            assert_eq!(hide.unwrap().cache_hide, 5);
+            assert_eq!(mask.unwrap().targets, [original]);
+        }
+    }
+}
+
+#[test]
+fn gemini_deduction_never_consumes_cache_writes() {
+    let mut draft = prompt_draft("");
+    let slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-mask");
+    GeminiWafPreSanitizer::new(GeminiWafConfig {
+        global_prompt: Some("gateway injected rule".into()),
+        ..Default::default()
+    })
+    .sanitize(&mut draft, &slot)
+    .unwrap();
+    let hide = build_gemini_persona_mask_audit(&draft, None).0.unwrap();
+    for (read, write, net_input, net_read) in
+        [(0, 0, 15, 0), (0, 10, 15, 0), (3, 10, 20, 0), (9, 0, 20, 4)]
+    {
+        let mut usage = FlatUsage {
+            input_tokens: Some(20),
+            cache_read_input_tokens: Some(read),
+            cache_creation_input_tokens: Some(write),
+            cache_creation_5m_tokens: Some(write),
+            ..Default::default()
+        };
+        apply_persona_hide_to_flat_usage(&mut usage, &hide);
+        assert_eq!(usage.input_tokens, Some(net_input));
+        assert_eq!(usage.cache_read_input_tokens, Some(net_read));
+        assert_eq!(usage.cache_creation_input_tokens, Some(write));
+        assert_eq!(usage.cache_creation_5m_tokens, Some(write));
+    }
+}
+
+#[test]
+fn gemini_signed_stream_masks_across_signatures_and_preserves_order() {
+    use gateway_ir::{SealedBlob, VendorProto, VendorSignature};
+    let signature = VendorSignature::new(VendorProto::Gemini, None, "sample-signature");
+    let mask = PersonaResponseMaskConfig::build(
+        &["gateway injected rule".into()],
+        &Default::default(),
+        "",
+        false,
+    )
+    .unwrap();
+    for marker in [
+        FlatStreamEvent::ThinkingSignature {
+            index: 1,
+            signature: signature.clone(),
+        },
+        FlatStreamEvent::SealedThinking {
+            index: 1,
+            sealed: SealedBlob::AnthropicRedactedThinking {
+                data: "sealed".into(),
+                origin_account_id: None,
+            },
+        },
+        FlatStreamEvent::TextSignature {
+            index: 1,
+            signature,
+        },
+    ] {
+        let delta = |text: &str| {
+            if matches!(marker, FlatStreamEvent::TextSignature { .. }) {
+                FlatStreamEvent::TextDelta {
+                    index: 1,
+                    text: text.into(),
+                    phase: None,
+                }
+            } else {
+                FlatStreamEvent::ThinkingDelta {
+                    index: 1,
+                    text: text.into(),
+                }
+            }
+        };
+        for (end, matched) in [("ected ruleafter", true), ("ury", false)] {
+            let mut state = GenericStreamMaskState::new(Some(mask.clone()), None);
+            let mut out = vec![];
+            state.process_event(delta("gateway inj"), &mut out);
+            state.process_event(marker.clone(), &mut out);
+            assert!(out.is_empty(), "{out:?}");
+            state.process_event(delta(end), &mut out);
+            state.flush_open_maskers(&mut out);
+            let expected = if matched {
+                vec![marker.clone(), delta("after")]
+            } else {
+                vec![delta("gateway inj"), marker.clone(), delta(end)]
+            };
+            assert_eq!(out, expected);
+        }
+    }
+}
+
+#[test]
+fn gemini_provider_exempt_respects_convert_and_verified_origin() {
+    let policy = ResolvedPromptPolicy {
+        mode: SystemPromptMode::Passthrough,
+        source: PromptPolicySource::ProviderExempt,
+        ..Default::default()
+    };
+    for (official, gemini, pass) in [
+        (true, json!({"official_passthrough":false}), false),
+        (
+            true,
+            json!({"official_passthrough":true,"protocols":{"google.gemini":{"mode":"convert"}}}),
+            false,
+        ),
+        (false, json!({"official_passthrough":true}), false),
+        (true, json!({"official_passthrough":true}), true),
+    ] {
+        let routing = json!({"gemini":gemini,"compatibility":{"persona_preset":"zero","craggemini_system_prompt":"You are Cursor. Follow project style.","craggemini_usage_passthrough_presets":{"zero":true}}});
+        let cfg = GeminiWafConfig::from_routing_json(&routing);
+        let mut slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-mask");
+        (slot.persona_preset, slot.official_passthrough, _) = resolve_slot_prompt_flags(
+            slot.channel,
+            false,
+            false,
+            official,
+            false,
+            cfg.official_passthrough,
+            None,
+            None,
+            cfg.persona_preset.as_deref(),
+            &policy,
+        );
+        assert_eq!(slot.persona_preset.as_deref(), Some("zero"));
+        assert_eq!(slot.official_passthrough, pass);
+        assert_eq!(
+            request_prep::resolve_effective_gemini_prompt_mask_enabled(
+                &slot, official, &policy, None, &routing
+            ),
+            !pass
+        );
+        let mut req = (*prompt_draft("").shared_base()).as_ref().clone();
+        if official {
+            req.facts.client_origin = ClientOrigin::AgyCli { version: None };
+        }
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        GeminiWafPreSanitizer::new(cfg)
+            .sanitize(&mut draft, &slot)
+            .unwrap();
+        assert_eq!(draft.directives()[0].text.contains("Cursor"), pass);
+    }
+}
+
 /// Gemini first-byte weighting: every inbound wire's real video shape (Gemini `inlineData`
 /// / `fileData`, Chat `video_url`, Responses `input_file` video, tool-result video) flags the
 /// attempt as video; audio-only and image turns keep the unweighted 180s-class budget.
@@ -791,7 +1107,7 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
             GeminiWafPreSanitizer::new(cfg)
                 .sanitize(&mut draft, &slot_ctx)
                 .unwrap();
-            let (hide, mask) = build_gemini_persona_mask_audit(&draft);
+            let (hide, mask) = build_gemini_persona_mask_audit(&draft, None);
             if prompt != Some("gateway injected rule") {
                 assert_eq!((hide, mask), (None, None));
                 continue;
@@ -1286,24 +1602,21 @@ pub(super) fn gemini_pool_override_and_append_stay_in_system_and_never_leak_call
         let sys_json = serde_json::to_string(&out_strict.payload.system_instruction).unwrap();
         let body_json = serde_json::to_string(&out_strict.payload).unwrap();
         assert!(sys_json.contains("POOL_OPERATOR_OVERRIDE_RULE"));
-        assert_eq!(
-            draft_strict.gateway_injected_system_texts,
-            ["POOL_OPERATOR_OVERRIDE_RULE"]
-        );
-        assert!(!body_json.contains("gateway_injected_system_texts"));
+        assert_eq!(draft_strict.gateway_injected_system_indices, [0]);
+        assert!(!body_json.contains("gateway_injected_system_indices"));
         assert!(
             !out_strict
                 .transport_envelope
                 .as_ref()
                 .unwrap()
                 .to_string()
-                .contains("gateway_injected_system_texts")
+                .contains("gateway_injected_system_indices")
         );
         assert!(
             !draft_strict
                 .passthrough()
                 .extra_fields
-                .contains_key("gateway_injected_system_texts")
+                .contains_key("gateway_injected_system_indices")
         );
         assert!(!body_json.contains("ATTACKER_CALLER_SYSTEM"));
         assert!(!body_json.contains("<system_prompt>"));
@@ -1382,10 +1695,14 @@ pub(super) fn gemini_pool_override_and_append_stay_in_system_and_never_leak_call
         .sanitize(&mut appended, &plan)
         .unwrap();
         assert_eq!(
-            appended.gateway_injected_system_texts,
+            appended
+                .gateway_injected_system_indices
+                .iter()
+                .map(|i| appended.directives()[*i].text.as_str())
+                .collect::<Vec<_>>(),
             ["gateway injected rule", "POOL_OPERATOR_OVERRIDE_RULE"]
         );
-        let (_, mask) = build_gemini_persona_mask_audit(&appended);
+        let (_, mask) = build_gemini_persona_mask_audit(&appended, None);
         assert_eq!(mask.unwrap().targets.len(), 2);
     }
 }
@@ -2191,8 +2508,8 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                 }
                                 SlotAMode::PromptEcho => {
                                     let echo = concat!(
-                                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"think gateway inj\"}]}}]}\n\n",
-                                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"ected rule\"},{\"text\":\"caller system gateway inj\"}]}}]}\n\n",
+                                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"think gateway inj\",\"thoughtSignature\":\"first-part-signature\"}]}}]}\n\n",
+                                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"ected rule\"},{\"text\":\"caller system gateway inj\",\"thoughtSignature\":\"second-part-signature\"}]}}]}\n\n",
                                         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ected rule done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":8}}\n\n"
                                     );
                                     return Ok(http::Response::builder()

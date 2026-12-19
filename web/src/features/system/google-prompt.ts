@@ -167,7 +167,12 @@ const LOOKBEHIND_RE = /\(\?<[=!]/
 export function cragGeminiPersonaFromCompat(
   compat: Compat | undefined
 ): CragGeminiPersona {
-  const raw = String(compat?.craggemini_persona_preset ?? '')
+  const raw = String(
+    compat?.craggemini_persona_preset ??
+      compat?.persona_preset ??
+      compat?.preset ??
+      ''
+  )
     .trim()
     .toLowerCase()
     .replace(/_/g, '-')
@@ -179,6 +184,25 @@ export function cragGeminiPersonaFromCompat(
     raw === 'zero-inject'
     ? 'zero'
     : 'official_full'
+}
+
+export function setCragGeminiPersona(
+  compat: Compat,
+  preset: CragGeminiPersona,
+  server?: Compat
+): Compat {
+  const next = { ...compat }
+  // Undo restores the original spelling or absence, even on legacy inherited configurations.
+  if (server && preset === cragGeminiPersonaFromCompat(server)) {
+    if ('craggemini_persona_preset' in server) {
+      next.craggemini_persona_preset = server.craggemini_persona_preset
+      return next
+    }
+    delete next.craggemini_persona_preset
+    if (cragGeminiPersonaFromCompat(next) === preset) return next
+  }
+  next.craggemini_persona_preset = preset
+  return next
 }
 
 export function cragGeminiGlobalPromptFromCompat(

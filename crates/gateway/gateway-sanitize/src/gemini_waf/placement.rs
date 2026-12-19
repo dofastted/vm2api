@@ -603,7 +603,7 @@ pub(super) fn apply_step_b2_place(
     if caller_parts.is_empty() {
         if has_empty_caller_leading {
             let mut idx = 0usize;
-            draft.directives_mut().retain(|d| {
+            draft.retain_directives_mut(|d| {
                 let is_gp = is_global_prompt.get(idx).copied().unwrap_or(false);
                 idx += 1;
                 if is_gp || d.position != DirectivePos::Leading || !d.text.trim().is_empty() {
@@ -624,7 +624,7 @@ pub(super) fn apply_step_b2_place(
     }
 
     let mut idx = 0usize;
-    draft.directives_mut().retain_mut(|d| {
+    draft.retain_directives_mut(|d| {
         let is_gp = is_global_prompt.get(idx).copied().unwrap_or(false);
         idx += 1;
         if is_gp || d.position != DirectivePos::Leading {
