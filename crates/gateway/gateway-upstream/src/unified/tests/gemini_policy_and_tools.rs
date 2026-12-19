@@ -97,6 +97,104 @@ fn gemini_system_cache_isolates_caller_and_pool_origins_in_both_directions() {
 }
 
 #[test]
+fn gemini_prefix_cache_isolates_frozen_presets_for_identical_pool_directives() {
+    let cfg = GeminiWafConfig::from_routing_json(&json!({"compatibility":{
+        "craggemini_persona_preset":"official_full",
+        "craggemini_inbound_system_mode":"strict_pure"
+    }}));
+    for second_seed in ["first", "other"] {
+        for zero_first in [true, false] {
+            let presets = GeminiSessionPresetStore::new();
+            let cache = Mutex::new(gateway_proto::SanitizerPrefixCache::default());
+            for (now, seed, zero) in [
+                (1, "first", zero_first),
+                (2, second_seed, !zero_first),
+                (3, second_seed, !zero_first),
+                (4, "fresh", zero_first),
+            ] {
+                let mut draft = prompt_draft("caller X");
+                draft.items_mut()[0] =
+                    FlatItem::user_text(0, "<system_prompt>turn X</system_prompt>\nhello");
+                let policy = ResolvedPromptPolicy {
+                    mode: if zero {
+                        SystemPromptMode::Override
+                    } else {
+                        SystemPromptMode::Append
+                    },
+                    client_system_policy: zero.then_some(ClientSystemPolicy::AppendPool),
+                    source: PromptPolicySource::Pool,
+                    text: Some("gateway injected rule".into()),
+                    ..Default::default()
+                };
+                let mut slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-mask");
+                let (preset, _, _) = resolve_slot_prompt_flags(
+                    slot.channel,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    cfg.persona_preset.as_deref(),
+                    &policy,
+                );
+                let pool = if zero { "pool-a" } else { "pool-b" };
+                slot.persona_preset = Some(presets.resolve_or_freeze(
+                    Some(&format!("key:{pool}:0:{seed}")),
+                    None,
+                    preset.as_deref(),
+                ));
+                assert_eq!(
+                    slot.persona_preset.as_deref(),
+                    Some(if zero { "zero" } else { "official_full" })
+                );
+                apply_pool_prompt_policy_to_draft(&mut draft, &policy, false, false);
+                assert_eq!(draft.gateway_injected_system_indices, [1]);
+                let commit = run_sanitizer_with_prefix_cache(
+                    &cache,
+                    slot.channel,
+                    &mut draft,
+                    &slot,
+                    &AnthropicSanitizerConfig::default(),
+                    &cfg,
+                    "key",
+                    Some(seed),
+                    now,
+                )
+                .unwrap();
+                if let Some((channel, mut commit)) = commit {
+                    cache
+                        .lock()
+                        .unwrap()
+                        .confirm_for_channel(channel, &mut commit, now, None);
+                }
+                let texts: Vec<_> = draft
+                    .directives()
+                    .iter()
+                    .map(|dir| dir.text.as_str())
+                    .collect();
+                let expected = if zero {
+                    vec!["caller X", "gateway injected rule"]
+                } else {
+                    vec!["gateway injected rule"]
+                };
+                assert_eq!(texts, expected, "seed={seed}, zero={zero}");
+                assert_eq!(
+                    matches!(&draft.items()[0].block, FlatBlock::Text { text, .. } if text.contains("turn X")),
+                    zero
+                );
+                assert_eq!(draft.gateway_injected_system_indices, [usize::from(zero)]);
+                assert_eq!(crag_audit(&draft, &slot).0.unwrap().cache_hide, 5);
+                let stats = cache.lock().unwrap().stats();
+                assert_eq!(stats.system_hits, now.saturating_sub(2));
+                assert_eq!(stats.system_shared_hits, u64::from(now == 4));
+            }
+        }
+    }
+}
+
+#[test]
 fn gemini_pool_origin_survives_agy_strip_and_caller_removal() {
     let text = "gateway injected rule";
     let slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-mask");
@@ -191,8 +289,8 @@ fn gemini_compact_audits_only_final_budgeted_operator_parts() {
 }
 
 #[test]
-fn gemini_signature_overflow_flushes_pending_text_before_all_65_markers() {
-    use gateway_ir::{VendorProto, VendorSignature};
+fn gemini_signature_flood_keeps_pending_prefix_private_and_preserves_order() {
+    use gateway_ir::{SealedBlob, VendorProto, VendorSignature};
     let mask = PersonaResponseMaskConfig::build(
         &["gateway injected rule".into()],
         &Default::default(),
@@ -200,34 +298,63 @@ fn gemini_signature_overflow_flushes_pending_text_before_all_65_markers() {
         false,
     )
     .unwrap();
-    let mut state = GenericStreamMaskState::new(Some(mask), None);
-    let mut out = vec![];
-    let start = FlatStreamEvent::ThinkingDelta {
+    let delta = |text: &str| FlatStreamEvent::ThinkingDelta {
         index: 1,
-        text: "gateway inj".into(),
+        text: text.into(),
     };
-    state.process_event(start.clone(), &mut out);
-    let mut expected = vec![start];
-    for i in 0..65 {
-        let marker = FlatStreamEvent::ThinkingSignature {
-            index: 1,
-            signature: VendorSignature::new(VendorProto::Gemini, None, format!("sig-{i}")),
-        };
-        state.process_event(marker.clone(), &mut out);
-        expected.push(marker);
-        if i < 64 {
-            assert!(out.is_empty());
+    let marker = |i| {
+        if i % 2 == 0 {
+            FlatStreamEvent::ThinkingSignature {
+                index: 1,
+                signature: VendorSignature::new(VendorProto::Gemini, None, format!("sig-{i}")),
+            }
+        } else {
+            FlatStreamEvent::SealedThinking {
+                index: 1,
+                sealed: SealedBlob::AnthropicRedactedThinking {
+                    data: format!("sealed-{i}"),
+                    origin_account_id: None,
+                },
+            }
+        }
+    };
+    for count in [64, 65, 1024] {
+        for tail in ["ected rule", "ury", "", "ected rule gateway"] {
+            let mut state = GenericStreamMaskState::new(Some(mask.clone()), None);
+            let mut out = vec![];
+            state.process_event(delta("gateway inj"), &mut out);
+            for i in 0..count {
+                state.process_event(marker(i), &mut out);
+                assert!(out.is_empty(), "premature output at marker {i}");
+            }
+            state.process_event(delta(tail), &mut out);
+            state.flush_open_maskers(&mut out);
+            let mut expected = vec![];
+            if tail == "ury" || (tail.is_empty() && count == 64) {
+                expected.push(delta("gateway inj"));
+            }
+            expected.extend((0..64).map(marker));
+            if tail == "ury" {
+                expected.push(delta(tail));
+            } else if tail == "ected rule gateway" {
+                // A later, unrelated prefix must still get its normal end-of-block flush.
+                expected.push(delta(" gateway"));
+            }
+            assert_eq!(out, expected);
         }
     }
-    assert_eq!(out, expected);
-    let end = FlatStreamEvent::ThinkingDelta {
-        index: 1,
-        text: "ury".into(),
-    };
-    state.process_event(end.clone(), &mut out);
-    state.flush_open_maskers(&mut out);
-    expected.push(end);
-    assert_eq!(out, expected);
+    let mut state = GenericStreamMaskState::new(Some(mask), None);
+    let mut out = vec![];
+    state.process_event(delta("ordinary"), &mut out);
+    for i in 0..65 {
+        state.process_event(marker(i), &mut out);
+    }
+    assert_eq!(
+        out,
+        std::iter::once(delta("ordinary"))
+            .chain((0..65).map(marker))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

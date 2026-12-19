@@ -153,6 +153,7 @@ const MAX_PENDING_SIGNATURES: usize = 64;
 struct SignedBlockMasker {
     text: PersonaTextStreamMasker,
     markers: Vec<(usize, FlatStreamEvent)>,
+    overflowed_prefix: bool,
 }
 
 impl SignedBlockMasker {
@@ -160,23 +161,20 @@ impl SignedBlockMasker {
         Self {
             text: PersonaTextStreamMasker::new(cfg.clone()),
             markers: Vec::new(),
+            overflowed_prefix: false,
         }
     }
 
-    fn marker(
-        &mut self,
-        event: FlatStreamEvent,
-        delta: impl Fn(String) -> FlatStreamEvent,
-        out: &mut Vec<FlatStreamEvent>,
-    ) {
-        // End this matching window before accepting another signature. Emitting only the
-        // oldest marker would let it overtake earlier text if the prefix later mismatches.
-        if self.markers.len() == MAX_PENDING_SIGNATURES {
-            self.emit("", true, delta, out);
-        }
+    fn marker(&mut self, event: FlatStreamEvent, out: &mut Vec<FlatStreamEvent>) {
         let pending = self.text.pending_bytes();
         if pending == 0 {
             out.push(event);
+            return;
+        }
+        // A signature cannot resolve a partial match. Drop excess metadata and keep
+        // matching so ordinary text can still precede its queued signatures on mismatch.
+        if self.markers.len() == MAX_PENDING_SIGNATURES {
+            self.overflowed_prefix = true;
             return;
         }
         self.markers.push((pending, event));
@@ -189,7 +187,16 @@ impl SignedBlockMasker {
         delta: impl Fn(String) -> FlatStreamEvent,
         out: &mut Vec<FlatStreamEvent>,
     ) {
+        // A block ending during a flood must not expose the unresolved candidate.
+        if finish && self.overflowed_prefix {
+            out.extend(self.markers.drain(..).map(|(_, marker)| marker));
+            return;
+        }
         let (text, ready) = self.text.process_marked(chunk, finish, &mut self.markers);
+        // The pending suffix no longer contains any bytes from before this chunk.
+        if self.text.pending_bytes() <= chunk.len() {
+            self.overflowed_prefix = false;
+        }
         let mut start = 0;
         for (end, marker) in self.markers.drain(..ready) {
             if start < end {
@@ -385,11 +392,7 @@ impl GenericStreamMaskState {
             | FlatStreamEvent::SealedThinking { index, .. } => {
                 if let Some(block) = self.thinking_maskers.get_mut(&index) {
                     self.signed_index = Some(index);
-                    block.marker(
-                        event,
-                        |text| FlatStreamEvent::ThinkingDelta { index, text },
-                        out,
-                    );
+                    block.marker(event, out);
                 } else {
                     out.push(event);
                 }
@@ -397,15 +400,7 @@ impl GenericStreamMaskState {
             FlatStreamEvent::TextSignature { index, .. } => {
                 if let Some(block) = self.text_maskers.get_mut(&index) {
                     self.signed_index = Some(index);
-                    block.marker(
-                        event,
-                        |text| FlatStreamEvent::TextDelta {
-                            index,
-                            text,
-                            phase: self.text_phases.get(&index).cloned(),
-                        },
-                        out,
-                    );
+                    block.marker(event, out);
                 } else {
                     out.push(event);
                 }

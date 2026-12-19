@@ -2278,7 +2278,14 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                     compute_policy_digest(&v)
                 })
                 .unwrap_or_default();
-            Some((ch, "gemini", scoped_key, pol_digest))
+            // Session hits deliberately ignore policy reloads. Scope both the session
+            // (including turn one) and shared segments by the post-freeze WAF preset.
+            let namespace = if gemini_attempt_is_zero_mode(slot_ctx, draft, gemini_cfg) {
+                "gemini:zero"
+            } else {
+                "gemini:official_full"
+            };
+            Some((ch, namespace, scoped_key, pol_digest))
         }
         TargetChannel::CodexOAuth
         | TargetChannel::GoogleAiPlan
