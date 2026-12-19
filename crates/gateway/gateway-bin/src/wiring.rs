@@ -1682,7 +1682,8 @@ impl RustTopologyController {
 // Codex Runtime PG Write-Behind (`P1-1`) & Per-Slot 401 OAuth Refresher (`P0-15`)
 // ---------------------------------------------------------------------------
 
-const CODEX_RUNTIME_QUEUE_CAPACITY: usize = 1024;
+const CODEX_RUNTIME_QUEUE_CAPACITY: usize = 4096;
+const CODEX_RUNTIME_MAX_RETRIES: u8 = 5;
 const CODEX_RUNTIME_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const CODEX_RUNTIME_TOPO_THROTTLE_NORMAL: Duration = Duration::from_secs(5);
 const CODEX_RUNTIME_TOPO_THROTTLE_CRITICAL: Duration = Duration::from_secs(1);
@@ -2182,7 +2183,7 @@ pub(crate) fn build_codex_runtime_persist_hook(
 ) -> CodexRuntimePersistHook {
     Arc::new(move |ev: CodexRuntimePersistEvent| {
         if let Err(err) = tx.try_send(ev) {
-            debug!(error = %err, "codex_slot_runtime write-behind channel full or closed; dropping non-blocking event");
+            warn!(error = %err, "codex_slot_runtime write-behind channel full or closed; dropping non-blocking event");
         }
     })
 }
@@ -2226,10 +2227,55 @@ pub(crate) async fn persist_refresh_result(
     let _ = persist_refresh_result_inner(store, vm_id, reason, at, account).await;
 }
 
+fn requeue_failed_codex_event(
+    engine: &SchedulerEngine,
+    pending: &mut HashMap<String, CodexRuntimePersistEvent>,
+    retry_counts: &mut HashMap<String, u8>,
+    vm_id: &str,
+    ev: CodexRuntimePersistEvent,
+) -> Option<u8> {
+    let attempts = retry_counts.entry(vm_id.to_owned()).or_insert(0);
+    *attempts = attempts.saturating_add(1);
+    let attempt = *attempts;
+    if attempt <= CODEX_RUNTIME_MAX_RETRIES {
+        queue_codex_event(engine, pending, ev);
+        Some(attempt)
+    } else {
+        retry_counts.remove(vm_id);
+        None
+    }
+}
+
+#[cfg(test)]
 async fn flush_codex_runtime_batch(
     engine: &SchedulerEngine,
     vm2_store: &vm2_store::Store,
     pending: &mut HashMap<String, CodexRuntimePersistEvent>,
+    topology_resync_wake: Option<&Arc<Notify>>,
+    topology_trigger_slot: &Arc<OnceLock<CodexRuntimeTopologyTrigger>>,
+    list_cache_invalidator_slot: &Arc<OnceLock<CodexRuntimeListCacheInvalidator>>,
+    last_topo_notify: &mut Option<tokio::time::Instant>,
+) {
+    let mut retry_counts = HashMap::new();
+    flush_codex_runtime_batch_with_retries(
+        engine,
+        vm2_store,
+        pending,
+        &mut retry_counts,
+        topology_resync_wake,
+        topology_trigger_slot,
+        list_cache_invalidator_slot,
+        last_topo_notify,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_codex_runtime_batch_with_retries(
+    engine: &SchedulerEngine,
+    vm2_store: &vm2_store::Store,
+    pending: &mut HashMap<String, CodexRuntimePersistEvent>,
+    retry_counts: &mut HashMap<String, u8>,
     topology_resync_wake: Option<&Arc<Notify>>,
     topology_trigger_slot: &Arc<OnceLock<CodexRuntimeTopologyTrigger>>,
     list_cache_invalidator_slot: &Arc<OnceLock<CodexRuntimeListCacheInvalidator>>,
@@ -2259,6 +2305,7 @@ async fn flush_codex_runtime_batch(
             .await;
         match merged {
             Ok(committed) => {
+                retry_counts.remove(&vm_id);
                 // Defer cache invalidation to the batch throttler below; publishing per-row
                 // emits `sched:` immediately and bypasses the 5s topology resync throttle.
                 if committed.into_parts().0.is_none() {
@@ -2268,11 +2315,24 @@ async fn flush_codex_runtime_batch(
                 batch_critical |= ev.critical || credits_changed;
             }
             Err(e) => {
-                warn!(
-                    vm_id = %vm_id,
-                    error = %e,
-                    "codex_slot_runtime async write-behind merge failed"
-                );
+                if let Some(attempt) =
+                    requeue_failed_codex_event(engine, pending, retry_counts, &vm_id, ev)
+                {
+                    warn!(
+                        vm_id = %vm_id,
+                        retry_attempt = attempt,
+                        max_retries = CODEX_RUNTIME_MAX_RETRIES,
+                        error = %e,
+                        "codex_slot_runtime async write-behind merge failed; requeued for retry"
+                    );
+                } else {
+                    warn!(
+                        vm_id = %vm_id,
+                        max_retries = CODEX_RUNTIME_MAX_RETRIES,
+                        error = %e,
+                        "codex_slot_runtime async write-behind merge failed; max retries exceeded, dropping event"
+                    );
+                }
             }
         }
     }
@@ -3085,6 +3145,7 @@ impl WiredGatewayRuntime {
             let mut rx = shutdown_tx.subscribe();
             let handle = tokio::spawn(async move {
                 let mut pending: HashMap<String, CodexRuntimePersistEvent> = HashMap::new();
+                let mut retry_counts: HashMap<String, u8> = HashMap::new();
                 let mut last_topo_notify: Option<tokio::time::Instant> = None;
                 let mut ticker = tokio::time::interval_at(
                     tokio::time::Instant::now() + CODEX_RUNTIME_FLUSH_INTERVAL,
@@ -3098,10 +3159,11 @@ impl WiredGatewayRuntime {
                                 while let Ok(ev) = codex_runtime_rx.try_recv() {
                                     queue_codex_event(&quota_engine, &mut pending, ev);
                                 }
-                                flush_codex_runtime_batch(
+                                flush_codex_runtime_batch_with_retries(
                                     &quota_engine,
                                     &vm2_store_bg,
                                     &mut pending,
+                                    &mut retry_counts,
                                     topo_wake_bg.as_ref(),
                                     &topo_trigger_bg,
                                     &list_cache_inv_bg,
@@ -3112,10 +3174,11 @@ impl WiredGatewayRuntime {
                         }
                         maybe_ev = codex_runtime_rx.recv() => {
                             let Some(ev) = maybe_ev else {
-                                flush_codex_runtime_batch(
+                                flush_codex_runtime_batch_with_retries(
                                     &quota_engine,
                                     &vm2_store_bg,
                                     &mut pending,
+                                    &mut retry_counts,
                                     topo_wake_bg.as_ref(),
                                     &topo_trigger_bg,
                                     &list_cache_inv_bg,
@@ -3130,10 +3193,11 @@ impl WiredGatewayRuntime {
                                 queue_codex_event(&quota_engine, &mut pending, more);
                             }
                             if has_critical {
-                                flush_codex_runtime_batch(
+                                flush_codex_runtime_batch_with_retries(
                                     &quota_engine,
                                     &vm2_store_bg,
                                     &mut pending,
+                                    &mut retry_counts,
                                     topo_wake_bg.as_ref(),
                                     &topo_trigger_bg,
                                     &list_cache_inv_bg,
@@ -3143,10 +3207,11 @@ impl WiredGatewayRuntime {
                         }
                         _ = ticker.tick() => {
                             if !pending.is_empty() {
-                                flush_codex_runtime_batch(
+                                flush_codex_runtime_batch_with_retries(
                                     &quota_engine,
                                     &vm2_store_bg,
                                     &mut pending,
+                                    &mut retry_counts,
                                     topo_wake_bg.as_ref(),
                                     &topo_trigger_bg,
                                     &list_cache_inv_bg,
@@ -4985,5 +5050,63 @@ mod tests {
         );
         assert!((live_5h("vm-1") - 25.0).abs() < 0.01);
         assert!((live_5h("vm-2") - 88.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn requeue_failed_codex_event_retries_up_to_cap_and_merges_newer_reading() {
+        let engine = SchedulerEngine::new(Default::default());
+        let mut pending: HashMap<String, CodexRuntimePersistEvent> = HashMap::new();
+        let mut retry_counts: HashMap<String, u8> = HashMap::new();
+        let base_ev = CodexRuntimePersistEvent {
+            vm_id: CompactString::const_new("vm-retry"),
+            observed_at_ms: 10_000,
+            used_5h_pct: Some(42.0),
+            ..Default::default()
+        };
+
+        for expected_attempt in 1..=CODEX_RUNTIME_MAX_RETRIES {
+            let drained = pending
+                .remove("vm-retry")
+                .unwrap_or_else(|| base_ev.clone());
+            assert_eq!(
+                requeue_failed_codex_event(
+                    &engine,
+                    &mut pending,
+                    &mut retry_counts,
+                    "vm-retry",
+                    drained
+                ),
+                Some(expected_attempt)
+            );
+            assert!(pending.contains_key("vm-retry"));
+        }
+
+        // A newer event arriving while pending merges cleanly with the requeued reading.
+        queue_codex_event(
+            &engine,
+            &mut pending,
+            CodexRuntimePersistEvent {
+                vm_id: CompactString::const_new("vm-retry"),
+                observed_at_ms: 12_000,
+                used_5h_pct: Some(55.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(pending["vm-retry"].used_5h_pct, Some(55.0));
+
+        // Exceeding CODEX_RUNTIME_MAX_RETRIES drops the event and clears retry state.
+        let exhausted = pending.remove("vm-retry").unwrap();
+        assert_eq!(
+            requeue_failed_codex_event(
+                &engine,
+                &mut pending,
+                &mut retry_counts,
+                "vm-retry",
+                exhausted
+            ),
+            None
+        );
+        assert!(!pending.contains_key("vm-retry"));
+        assert!(!retry_counts.contains_key("vm-retry"));
     }
 }

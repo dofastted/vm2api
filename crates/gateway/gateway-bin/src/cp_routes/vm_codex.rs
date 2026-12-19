@@ -1593,7 +1593,7 @@ async fn persist_quota_snapshot_and_runtime(
     plan_type: Option<&str>,
     email: Option<&str>,
     now_ms: i64,
-) {
+) -> bool {
     let requested_account = (!slot.account_id.is_empty()).then_some(slot.account_id.as_str());
     let mut updated_vm_opt = None;
 
@@ -1617,7 +1617,7 @@ async fn persist_quota_snapshot_and_runtime(
                 vm_id,
                 "discarding Codex probe completed after account switch"
             );
-            return;
+            return false;
         }
         if !written {
             tracing::info!(
@@ -1650,9 +1650,10 @@ async fn persist_quota_snapshot_and_runtime(
             ))
         })
         .await;
-    match merged {
+    let pg_persisted = match merged {
         Ok(committed) => {
             committed.publish(cp.vm2_store.cache().as_ref());
+            true
         }
         Err(e) => {
             tracing::warn!(
@@ -1660,12 +1661,14 @@ async fn persist_quota_snapshot_and_runtime(
                 error = %e,
                 "codex_slot_runtime merge failed after openai quota refresh"
             );
+            false
         }
-    }
+    };
     crate::codex_cooldown_revalidation::push_persisted_quota_reading(
         &cp.engine, vm_id, usage, credits, now_ms,
     );
     cp.notify_topology_resync("openai_quota_updated", &["codex_slot_runtime", "vms"]);
+    pg_persisted
 }
 
 /// The account key (`account_session_key`) of a vm.json record's ChatGPT account.
@@ -1865,7 +1868,7 @@ async fn query_openai_quota_upstream(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    persist_quota_snapshot_and_runtime(
+    let pg_persisted = persist_quota_snapshot_and_runtime(
         cp,
         vm_id,
         &slot,
@@ -1881,6 +1884,7 @@ async fn query_openai_quota_upstream(
 
     let mut out = Map::new();
     out.insert("ok".into(), json!(true));
+    out.insert("pg_persisted".into(), json!(pg_persisted));
     out.insert("usage".into(), usage.clone());
     out.insert(
         "quota".into(),

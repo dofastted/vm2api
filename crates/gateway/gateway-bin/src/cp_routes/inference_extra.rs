@@ -1462,6 +1462,32 @@ pub(crate) enum RealtimeSidebandPath {
     CallId(String),
 }
 
+fn record_codex_extra_route_telemetry(
+    dp: &GatewayDataPlane,
+    node_key: &NodeKey,
+    vm_id: &str,
+    status: StatusCode,
+    headers: &HeaderMap,
+    raw_resp: &[u8],
+) -> Option<scheduler_proto::QuotaHeaders> {
+    let body_snippet =
+        (!status.is_success()).then(|| String::from_utf8_lossy(raw_resp).into_owned());
+    let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
+        &dp.engine,
+        node_key.clone(),
+        status,
+        headers,
+        body_snippet.as_deref(),
+    );
+    dp.failover
+        .record_codex_runtime_response(vm_id, status, headers, body_snippet.as_deref());
+    gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
+        headers,
+        body_snippet.as_deref(),
+        dp.engine.now_ms(),
+    )
+}
+
 pub(crate) fn is_codex_files_path(path: &str) -> bool {
     path == "/v1/files" || path == "/files"
 }
@@ -2124,10 +2150,18 @@ async fn handle_codex_files_upload_inner(
                     transient_tried.push(node.node_key.clone());
                     continue;
                 }
+                let qh = record_codex_extra_route_telemetry(
+                    dp,
+                    &node.node_key,
+                    vm.vm_id.as_str(),
+                    outcome.response.status,
+                    &outcome.response.headers,
+                    &raw_resp,
+                );
                 if outcome.response.status.is_success() {
                     if let Some(guard) = active_lease.take() {
                         guard.commit();
-                        guard.release_ok(None, None, None);
+                        guard.release_ok(None, None, qh);
                     }
                     if let Ok(parsed) = serde_json::from_slice::<Value>(&raw_resp) {
                         let (file_id_opt, enriched) = enrich_codex_file_response(parsed);
@@ -2172,12 +2206,13 @@ async fn handle_codex_files_upload_inner(
                             FailureReport {
                                 http_status: st,
                                 error_class: cls,
+                                quota_headers: qh,
                                 ..FailureReport::default()
                             },
                             None,
                         );
                     } else {
-                        guard.release_ok(None, None, None);
+                        guard.release_ok(None, None, qh);
                     }
                 }
                 return forward_codex_json_or_raw_response(
@@ -2544,10 +2579,18 @@ async fn handle_codex_realtime_create_inner(
                     transient_tried.push(node.node_key.clone());
                     continue;
                 }
+                let qh = record_codex_extra_route_telemetry(
+                    dp,
+                    &node.node_key,
+                    vm.vm_id.as_str(),
+                    outcome.response.status,
+                    &outcome.response.headers,
+                    &raw_resp,
+                );
                 if outcome.response.status.is_success() {
                     if let Some(guard) = active_lease.take() {
                         guard.commit();
-                        guard.release_ok(None, None, None);
+                        guard.release_ok(None, None, qh);
                     }
                     if let Some(ref cid) = outcome.call_id {
                         dp.failover.codex_realtime_registry().register(
@@ -2591,12 +2634,13 @@ async fn handle_codex_realtime_create_inner(
                             FailureReport {
                                 http_status: st,
                                 error_class: cls,
+                                quota_headers: qh,
                                 ..FailureReport::default()
                             },
                             None,
                         );
                     } else {
-                        guard.release_ok(None, None, None);
+                        guard.release_ok(None, None, qh);
                     }
                 }
                 return forward_codex_json_or_raw_response(
@@ -3015,6 +3059,14 @@ async fn handle_codex_realtime_hangup_inner(
         .collect_bounded(MAX_REALTIME_BODY_BYTES)
         .await
         .unwrap_or_default();
+    let _ = record_codex_extra_route_telemetry(
+        dp,
+        &binding.node_key,
+        vm.vm_id.as_str(),
+        resp.status,
+        &resp.headers,
+        &raw,
+    );
     forward_codex_json_or_raw_response(resp.status, &resp.headers, raw)
 }
 
@@ -3327,5 +3379,217 @@ mod tests {
         );
         assert!(out.contains("你好🚀世界"));
         assert!(out.contains("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn codex_extra_route_telemetry_records_quota_headers_and_runtime_persist_event() {
+        use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
+        use gateway_store::{
+            ApiEndpointRecord, ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit,
+            DrainStats, FleetSnapshotStore, InflightMeta, LogSink, RequestAttemptRow,
+            RequestDebugRow, RoutingSnapshot, StoreError, UsageLogRow, VmRuntimeRecord,
+        };
+        use gateway_upstream::{
+            AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CragUdsClient,
+            FailoverRunner, PriceCatalog, quota_headers::CodexRuntimePersistEvent,
+        };
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            NodeType, PoolConfig, PoolMemberConfig, Provider, ProviderScope, Role, WeightTierMode,
+        };
+        use std::path::Path;
+        use std::sync::Mutex;
+
+        struct NoopAuth;
+        #[async_trait::async_trait]
+        impl AuthStore for NoopAuth {
+            async fn authenticate_api_key(
+                &self,
+                _: &str,
+            ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+                Ok(None)
+            }
+            async fn acquire_concurrency(
+                &self,
+                key_id: &str,
+                _: u32,
+            ) -> Result<ConcurrencyPermit, StoreError> {
+                Ok(ConcurrencyPermit::new(key_id, "tok", None))
+            }
+            async fn record_billing_delta(&self, _: BillingDelta) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+        struct NoopFleet;
+        impl FleetSnapshotStore for NoopFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                Vec::new()
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+                Vec::new()
+            }
+            fn read_token_cached(&self, _: &Path) -> Result<Arc<str>, StoreError> {
+                Err(StoreError::NotFound("unused".to_owned()))
+            }
+        }
+        struct NoopLogs;
+        #[async_trait::async_trait]
+        impl LogSink for NoopLogs {
+            fn enqueue_usage(&self, _: UsageLogRow) {}
+            fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+            fn enqueue_debug(&self, _: RequestDebugRow) {}
+            fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+            fn clear_inflight(&self, _: &str) {}
+            async fn drain(&self, _: Duration) -> Result<DrainStats, StoreError> {
+                Ok(DrainStats::default())
+            }
+        }
+        struct AllowLicense;
+        impl CragLicenseVerifier for AllowLicense {
+            fn check_slot(&self, _: &Path, _: &VmRuntimeRecord, _: i64) -> CragLicenseVerdict {
+                CragLicenseVerdict::Allowed
+            }
+        }
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let nk = NodeKey::from("codex_vm:vm-rt-1");
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-rt-telemetry"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: nk.clone(),
+                    node_id: CompactString::const_new("vm-rt-1"),
+                    node_type: NodeType::CodexVm,
+                    provider: Provider::Openai,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 5,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: Vec::new(),
+                    capacity: NodeCapacityConfig::default(),
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: Vec::new(),
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_codex__"),
+                    enabled: true,
+                    provider_scope: ProviderScope::Openai,
+                    members: vec![PoolMemberConfig {
+                        node_key: nk.clone(),
+                        node_type: NodeType::CodexVm,
+                        node_id: CompactString::const_new("vm-rt-1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 0,
+                    }],
+                    ..PoolConfig::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+
+        let persisted: Arc<Mutex<Vec<CodexRuntimePersistEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let persisted_cb = Arc::clone(&persisted);
+        let auth: Arc<dyn AuthStore> = Arc::new(NoopAuth);
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(NoopFleet);
+        let logs: Arc<dyn LogSink> = Arc::new(NoopLogs);
+        let crag = Arc::new(CragUdsClient::new(
+            std::env::temp_dir(),
+            Arc::clone(&fleet),
+            Arc::new(AllowLicense),
+        ));
+        let failover = Arc::new(
+            FailoverRunner::new(
+                Arc::clone(&engine),
+                Arc::clone(&auth),
+                Arc::clone(&fleet),
+                Arc::clone(&logs),
+                Arc::new(NoopPreDispatchGate),
+                Arc::clone(&crag),
+                Arc::new(ApiDirectClient::default()),
+            )
+            .with_codex_runtime_persist_hook(Arc::new(move |ev| {
+                persisted_cb.lock().unwrap().push(ev);
+            })),
+        );
+        let dp = GatewayDataPlane {
+            engine: Arc::clone(&engine),
+            auth_store: auth,
+            fleet_store: fleet,
+            pre_dispatch: Arc::new(NoopPreDispatchGate),
+            failover,
+            log_sink: logs,
+            agent_sessions: Arc::new(AgentSessionClient::new(crag)),
+            price_catalog: Arc::new(PriceCatalog::new()),
+            direct_dialer: Arc::new(ClusterDirectDialer::default()),
+            observability: None,
+        };
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("64"),
+        );
+        hdrs.insert(
+            "x-codex-primary-window-minutes",
+            HeaderValue::from_static("300"),
+        );
+        hdrs.insert(
+            "x-codex-secondary-used-percent",
+            HeaderValue::from_static("28"),
+        );
+        hdrs.insert(
+            "x-codex-secondary-window-minutes",
+            HeaderValue::from_static("10080"),
+        );
+
+        let qh =
+            record_codex_extra_route_telemetry(&dp, &nk, "vm-rt-1", StatusCode::OK, &hdrs, b"{}");
+        let qh = qh.expect("quota headers extracted for lease release");
+        assert_eq!(qh.quota_util_5h_pct, Some(64.0));
+        assert_eq!(qh.quota_util_7d_pct, Some(28.0));
+
+        let events = persisted.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].vm_id, "vm-rt-1");
+        assert_eq!(events[0].used_5h_pct, Some(64.0));
+        assert_eq!(events[0].used_7d_pct, Some(28.0));
+
+        let snap = engine.live_snapshot();
+        let node = snap.nodes.iter().find(|n| n.node_key == nk).unwrap();
+        assert!((node.quota_util_5h_pct - 64.0).abs() < 0.01);
+        assert!((node.quota_util_7d_pct - 28.0).abs() < 0.01);
     }
 }

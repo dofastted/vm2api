@@ -15,8 +15,8 @@ use gateway_store::observability::GatewayObservabilityStore;
 use gateway_upstream::pricing::{
     ImageUsageInput, ModelPriceSpec, PriceCatalog, PriceCatalogEntry, PriceCatalogSnapshot,
     PricingChannelContext, PricingPlatform, SETTINGS_KEY_MODELS_DEV, SETTINGS_KEY_OVERRIDES,
-    UNPRICED_MODEL, UnifiedPricingInput, advisor_usage_from_iterations_json, parse_models_dev_json,
-    validate_price_json,
+    UNPRICED_MODEL, UnifiedPricingInput, advisor_usage_from_iterations_json, is_valid_override_key,
+    parse_models_dev_json, validate_price_json,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -259,17 +259,28 @@ pub fn models_dev_apply(
                 }
             };
 
-            prices.update_snapshot(PriceCatalogSnapshot {
-                overrides_raw: prev.overrides_raw.clone(),
-                models_dev_raw: Some(next_raw.clone()),
-            });
             if let Err(e) = store
                 .settings()
                 .set(SETTINGS_KEY_MODELS_DEV, &next_raw)
                 .await
             {
                 tracing::warn!(error = %e, "[pricing] models.dev snapshot not persisted");
+                return json!({
+                    "ok": false,
+                    "status": "error",
+                    "fetched_at": prev
+                        .models_dev_raw
+                        .as_ref()
+                        .and_then(|v| v.get("fetched_at"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    "error": format!("failed to persist models.dev snapshot: {e}"),
+                });
             }
+            prices.update_snapshot(PriceCatalogSnapshot {
+                overrides_raw: prev.overrides_raw.clone(),
+                models_dev_raw: Some(next_raw.clone()),
+            });
             let prefixes = vm2_store::cache::table_prefixes(&["settings"]);
             let _ = gw
                 .cache
@@ -408,6 +419,16 @@ impl vm2_panel::p10::PriceCatalog for PanelPrices {
         if clean_key.is_empty() {
             return Err("override key is required".into());
         }
+        // Reject unmatchable keys when setting an override (must match `pricing.rs`'s
+        // `is_valid_override_key`: `<anthropic|openai|google|*>/<model|*>` in lowercase,
+        // not `*/*`). Deleting (`price.is_null()`) still accepts legacy keys so operators can
+        // clean up previously persisted malformed entries.
+        if !price.is_null() && !is_valid_override_key(clean_key) {
+            return Err(
+                "invalid override key: expected lowercase <anthropic|openai|google|*>/<model|*> (not */*)"
+                    .into(),
+            );
+        }
         let platform_hint = override_platform_hint(clean_key);
 
         let snap = self.prices.snapshot();
@@ -427,10 +448,6 @@ impl vm2_panel::p10::PriceCatalog for PanelPrices {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         );
-        self.prices.update_snapshot(PriceCatalogSnapshot {
-            overrides_raw: next_overrides,
-            models_dev_raw: snap.models_dev_raw.clone(),
-        });
 
         let st = self.store.clone();
         let persisted =
@@ -439,6 +456,10 @@ impl vm2_panel::p10::PriceCatalog for PanelPrices {
             tracing::warn!(error = %e, "[pricing] price override not persisted");
             return Err(format!("failed to persist price override: {e}"));
         }
+        self.prices.update_snapshot(PriceCatalogSnapshot {
+            overrides_raw: next_overrides,
+            models_dev_raw: snap.models_dev_raw.clone(),
+        });
         self.invalidate_settings_cache();
         Ok(())
     }
@@ -567,6 +588,24 @@ impl PriceEngine for GatewayPriceEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if via.to_ascii_lowercase().starts_with("codex") {
+                let has_fast_alias = [
+                    Some(model),
+                    row.get("requested_model").and_then(Value::as_str),
+                    row.get("model").and_then(Value::as_str),
+                    row.get("upstream_model").and_then(Value::as_str),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|m| {
+                    gateway_platform::codex_oauth::resolve_codex_fast_alias(m)
+                        .1
+                        .is_some()
+                });
+                if has_fast_alias {
+                    input.service_tier = Some("priority".to_owned());
+                }
+            }
             input.channel = PricingChannelContext {
                 via: Some(via.to_owned()),
                 auth_method: row
@@ -1104,5 +1143,46 @@ mod tests {
         let fb_cols = engine.cost_columns(&fb_row, "custom-unpriced-vendor-id", 0);
         assert_eq!(fb_cols.pricing_model, "claude-sonnet-5");
         close(fb_cols.total_cost.expect("total_cost"), expected_base);
+
+        // 5. Historical Codex `-fast` row with stale `service_tier = "standard"` reprices at priority.
+        let codex_fast_row = json!({
+            "via": "codex-kernel",
+            "requested_model": "gpt-5.5-fast",
+            "model": "gpt-5.5-fast",
+            "upstream_model": "gpt-5.5",
+            "service_tier": "standard",
+            "input_tokens": 100_000,
+            "output_tokens": 10_000,
+            "cache_read_tokens": 20_000,
+        });
+        let fast_cols = engine.cost_columns(&codex_fast_row, "gpt-5.5", 0);
+        assert_eq!(fast_cols.pricing_model, "gpt-5.5");
+        close(fast_cols.total_cost.expect("total_cost"), 2.025);
+    }
+
+    #[test]
+    fn override_key_guard_and_codex_slot_account_id_parity() {
+        assert!(is_valid_override_key("openai/gpt-6.3-astra"));
+        assert!(is_valid_override_key("openai/*"));
+        assert!(is_valid_override_key("*/gpt-6.3-astra"));
+        assert!(!is_valid_override_key("gpt-6.3-astra"));
+        assert!(!is_valid_override_key("openai/GPT-6.3-Astra"));
+        assert!(!is_valid_override_key("*/*"));
+
+        let tmp = std::env::temp_dir();
+        let codex_vm = json!({
+            "id": "vm-07",
+            "platform": "openai",
+            "codex": { "chatgpt_account_id": "acct-codex-7" }
+        });
+        assert_eq!(
+            crate::cp_wire::panel::slot_account_id(&codex_vm, &tmp, "vm-07"),
+            "acct-codex-7"
+        );
+        let codex_no_acct = json!({ "id": "vm-08", "platform": "openai", "codex": {} });
+        assert_eq!(
+            crate::cp_wire::panel::slot_account_id(&codex_no_acct, &tmp, "vm-08"),
+            "vm-08"
+        );
     }
 }
