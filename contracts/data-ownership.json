@@ -68,6 +68,12 @@
     "rust"
    ]
   },
+  "billing_applied_ops": {
+   "writers": [
+    "node",
+    "rust"
+   ]
+  },
   "cluster_node_direct_links": {
    "writers": [
     "node",
@@ -119,6 +125,11 @@
   "groups": {
    "writers": [
     "node",
+    "rust"
+   ]
+  },
+  "image_billing_holds": {
+   "writers": [
     "rust"
    ]
   },
