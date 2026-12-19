@@ -699,3 +699,29 @@ export async function ensureGeminiOAuthImport({
 
   return { environmentId: envId, proxyId: proxy.id }
 }
+
+export const PAYLOAD_ISSUES = {
+  gemini_public_key_missing: '缺少 Gemini 发行公钥。',
+  gemini_payload_source_missing: '缺少 Antigravity 签名载荷安装源。',
+  gemini_agy_missing: '缺少 Antigravity CLI（agy）。',
+  gemini_payload_incomplete: 'Antigravity 签名载荷不完整或不可执行。',
+  gemini_payload_invalid: 'Gemini 载荷校验失败，请检查宿主服务日志。',
+  gemini_payload_not_installed: '请先在宿主机安装签名载荷。',
+  gemini_release_not_configured: '缺少 CRAGGemini 发行授权配置。',
+  gemini_release_invalid: 'CRAGGemini 发行授权配置无效，请联系部署管理员。',
+  gemini_release_payload_mismatch: 'CRAGGemini 发行授权配置与签名载荷不匹配。',
+}
+
+export function geminiPayloadIssue(inventory?: GeminiInventory) {
+  if (inventory?.payload_issue) return PAYLOAD_ISSUES[inventory.payload_issue]
+  if (inventory?.payload_state === 'invalid')
+    return PAYLOAD_ISSUES.gemini_payload_invalid
+  if (inventory?.payload_state === 'not_configured')
+    return '缺少签名载荷安装源或发行公钥。'
+  if (
+    inventory?.available &&
+    (!inventory.payload_state || inventory.payload_state === 'unknown')
+  )
+    return '宿主未报告可识别的载荷状态，请对齐版本。'
+  return null
+}
