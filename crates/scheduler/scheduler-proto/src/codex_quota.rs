@@ -261,6 +261,26 @@ pub enum QuotaOrigin {
     /// The committed runtime row at revision `rev` (or a local frame acknowledged as committed
     /// in it).
     Row(u64),
+    /// vm.json while the runtime row is known to be absent.
+    Disk,
+    /// vm.json because the runtime rows could not be read: it is not known to be the committed
+    /// reading, so it only fills a gap or replaces a strictly older value.
+    DiskFallback,
+}
+
+impl QuotaOrigin {
+    /// Whether a seed of this origin replaces a held value of origin `held` sampled at the same
+    /// time. Never an unacknowledged local frame; a row only by a revision at least as new; the
+    /// disk never a row value.
+    pub fn seed_wins_tie(self, held: Self) -> bool {
+        match (self, held) {
+            (_, Self::Local(_)) | (Self::DiskFallback | Self::Copy | Self::Local(_), _) => false,
+            (Self::Row(new), Self::Row(old)) => new >= old,
+            (Self::Row(_), _) => true,
+            (Self::Disk, Self::Row(_)) => false,
+            (Self::Disk, _) => true,
+        }
+    }
 }
 
 /// High-water mark of a skewed producer. Replaying any earlier future stamp cannot
@@ -399,11 +419,21 @@ pub fn newest_fields<T: Clone>(
     account: Option<&str>,
     now_ms: u64,
 ) -> QuotaFields<T> {
+    newest_fields_sourced(sources, account, now_ms).0
+}
+
+/// [`newest_fields`], also naming per field the index in `sources` it was picked from.
+pub fn newest_fields_sourced<T: Clone>(
+    sources: &[&QuotaFields<T>],
+    account: Option<&str>,
+    now_ms: u64,
+) -> (QuotaFields<T>, [Option<usize>; 5]) {
     let mut out = QuotaFields {
         account: account.map(str::to_owned),
         ..Default::default()
     };
-    for src in sources {
+    let mut from = [None; 5];
+    for (index, src) in sources.iter().enumerate() {
         if let (Some(want), Some(have)) = (account, src.account.as_deref())
             && want != have
         {
@@ -419,10 +449,11 @@ pub fn newest_fields<T: Clone>(
                 SampleOrder::PassiveFrame.accepts(rank, Some(best.at.unwrap_or(0)), now_ms)
             }) {
                 out.set(f, Some(cand.clone()));
+                from[f as usize] = Some(index);
             }
         }
     }
-    out
+    (out, from)
 }
 
 #[cfg(test)]

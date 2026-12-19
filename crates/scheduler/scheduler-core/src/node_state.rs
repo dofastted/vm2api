@@ -1867,12 +1867,14 @@ impl NodeRuntimeState {
             } else {
                 FutureClamp::apply(&mut st.quota_future_clamps[i], raw, now_ms)
             };
-            // A cold start picks the committed reading on a tie, so the seed replaces a held
-            // official copy of the same time; it never replaces this node's own passive frame.
-            let field_order = if upd.codex_persisted_seed && !matches!(st.quota_reading_origin[i], QuotaOrigin::Local(_)) {
-                scheduler_proto::codex_quota::SampleOrder::PassiveFrame
-            } else {
-                order
+            // A cold start picks the committed reading on a tie. A seed replaces a held value of
+            // the same time only when its origin is at least as committed (#4680 review P1-3).
+            let field_order = match upd.codex_seed_origin {
+                Some(origin) if origin.seed_wins_tie(st.quota_reading_origin[i]) => {
+                    scheduler_proto::codex_quota::SampleOrder::PassiveFrame
+                }
+                Some(_) => scheduler_proto::codex_quota::SampleOrder::Timestamp,
+                None => order,
             };
             if codex && !field_order.accepts(Some(at), st.quota_reading_sampled_ms[i], now_ms) {
                 skip[i] = true;
@@ -1887,7 +1889,7 @@ impl NodeRuntimeState {
             st.quota_reading_origin[i] = if passive {
                 QuotaOrigin::Local(st.quota_passive_gen)
             } else {
-                QuotaOrigin::Copy
+                upd.codex_seed_origin.unwrap_or_default()
             };
         }
         let mut trimmed;

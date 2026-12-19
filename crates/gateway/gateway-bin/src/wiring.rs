@@ -808,6 +808,8 @@ struct GatheredTopology {
     codex_daily_gate_enabled: bool,
     cluster_node_statuses: HashMap<String, String>,
     pg_ok: bool,
+    /// Whether `input.codex_runtime` was read (an empty map then means no rows).
+    codex_runtime_read: crate::codex_cooldown_revalidation::RuntimeRows,
 }
 
 fn current_epoch_ms() -> u64 {
@@ -1214,7 +1216,11 @@ impl RustTopologyController {
             ));
         }
         let api_endpoints = endpoints_res.unwrap_or_default();
-        let codex_runtime = codex_rt_res.unwrap_or_default();
+        use crate::codex_cooldown_revalidation::RuntimeRows;
+        let (codex_runtime, codex_runtime_read) = match codex_rt_res {
+            Ok(rows) => (rows, RuntimeRows::Loaded),
+            Err(_) => (HashMap::new(), RuntimeRows::Failed),
+        };
         let gemini_owners = gemini_owners_res.ok();
         let proxy_vals = proxies_res.unwrap_or_default();
         let proxy_rows = json_proxy_rows_to_js_objects(&proxy_vals);
@@ -1344,6 +1350,7 @@ impl RustTopologyController {
             codex_daily_gate_enabled,
             cluster_node_statuses,
             pg_ok,
+            codex_runtime_read,
         }
     }
 
@@ -1595,6 +1602,7 @@ impl RustTopologyController {
                     &current,
                     &gathered.raw_by_id,
                     &gathered.input.codex_runtime,
+                    gathered.codex_runtime_read,
                     now_u64 as i64,
                 );
             }
@@ -1720,6 +1728,7 @@ pub(crate) fn seed_newly_configured_codex_slots(
     current: &scheduler_core::snapshot::IndexedSnapshot,
     raw_by_id: &HashMap<String, Value>,
     codex_runtime: &HashMap<String, Value>,
+    rows: crate::codex_cooldown_revalidation::RuntimeRows,
     now_ms: i64,
 ) -> usize {
     let slots = raw_by_id.iter().filter_map(|(id, vm)| {
@@ -1733,8 +1742,9 @@ pub(crate) fn seed_newly_configured_codex_slots(
         }
         Some((vm.clone(), codex_runtime.get(id).cloned()))
     });
-    let seeded =
-        crate::codex_cooldown_revalidation::seed_scheduler_from_codex_slots(engine, slots, now_ms);
+    let seeded = crate::codex_cooldown_revalidation::seed_scheduler_from_codex_slots_read(
+        engine, slots, now_ms, rows,
+    );
     if seeded > 0 {
         info!(
             seeded,
@@ -4964,7 +4974,7 @@ mod tests {
         });
         let cur1 = engine.config_snapshot();
         assert_eq!(
-            seed_newly_configured_codex_slots(&engine, &prev0, &cur1, &raw, &runtime, now as i64),
+            seed_newly_configured_codex_slots(&engine, &prev0, &cur1, &raw, &runtime, crate::codex_cooldown_revalidation::RuntimeRows::Loaded, now as i64),
             1
         );
         assert!((live_5h("vm-1") - 75.0).abs() < 0.01);
@@ -5008,7 +5018,7 @@ mod tests {
         });
         let cur2 = engine.config_snapshot();
         assert_eq!(
-            seed_newly_configured_codex_slots(&engine, &prev1, &cur2, &raw, &runtime, now2 as i64),
+            seed_newly_configured_codex_slots(&engine, &prev1, &cur2, &raw, &runtime, crate::codex_cooldown_revalidation::RuntimeRows::Loaded, now2 as i64),
             1
         );
         assert!((live_5h("vm-1") - 91.0).abs() < 0.01);
@@ -5033,7 +5043,7 @@ mod tests {
             cur3.get_node("codex_vm:vm-1").unwrap().account_session_key
         );
         assert_eq!(
-            seed_newly_configured_codex_slots(&engine, &prev2, &cur3, &raw, &runtime, now3 as i64),
+            seed_newly_configured_codex_slots(&engine, &prev2, &cur3, &raw, &runtime, crate::codex_cooldown_revalidation::RuntimeRows::Loaded, now3 as i64),
             1
         );
         assert!((live_5h("vm-1") - 25.0).abs() < 0.01);

@@ -17,7 +17,7 @@
 use crate::codex::{CodexWindowReading, codex_window_id_from_minutes, codex_window_reading};
 use crate::js::opt_num;
 use scheduler_proto::codex_quota::{
-    Applied, FutureClamp, QuotaField, QuotaFields, Stamped, merge_fields, newest_fields,
+    Applied, FutureClamp, QuotaField, QuotaFields, Stamped, merge_fields, newest_fields_sourced,
     parse_sample_time,
 };
 use serde_json::{Map, Value, json};
@@ -181,6 +181,7 @@ pub fn is_window_key(k: &str) -> bool {
     }) || k == "codex_usage_updated_at"
         || k == ACCOUNT_KEY
         || k == CREDITS_FUTURE_KEY
+        || k == ROW_REVISION_KEY
 }
 
 /// The result of merging one incoming reading onto a stored one.
@@ -428,6 +429,35 @@ pub fn newest_codex_reading(
     runtime: Option<&Value>,
     now_ms: u64,
 ) -> QuotaFields<FieldValue> {
+    newest_codex_reading_sourced(vm, runtime, now_ms).0
+}
+
+/// Which stored reading a field of [`newest_codex_reading_sourced`] came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadingSource {
+    Disk,
+    Row,
+}
+
+/// The extra key of the runtime row's commit revision, advanced by every locked merge
+/// (`codex_slot_runtime::merge_with`). It orders two committed readings of the same sample time.
+pub const ROW_REVISION_KEY: &str = "codex_row_rev";
+
+/// The commit revision of a runtime row (`0` for a row written before revisions existed).
+pub fn runtime_revision(runtime: &Value) -> u64 {
+    runtime
+        .get("extra")
+        .and_then(|e| e.get(ROW_REVISION_KEY))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// [`newest_codex_reading`], also naming per field the source it was picked from.
+pub fn newest_codex_reading_sourced(
+    vm: &Value,
+    runtime: Option<&Value>,
+    now_ms: u64,
+) -> (QuotaFields<FieldValue>, [Option<ReadingSource>; 5]) {
     let codex = vm.get("codex");
     let disk = codex_reading_fields(
         codex
@@ -453,9 +483,11 @@ pub fn newest_codex_reading(
         .as_deref()
         .or(row.account.as_deref())
         .or(disk.account.as_deref());
-    let sources: Vec<_> = [&disk, &row]
+    let sources: Vec<_> = [(&disk, ReadingSource::Disk), (&row, ReadingSource::Row)]
         .into_iter()
-        .filter(|src| src.account.as_deref() == account)
+        .filter(|(src, _)| src.account.as_deref() == account)
         .collect();
-    newest_fields(&sources, account, now_ms)
+    let readings: Vec<_> = sources.iter().map(|(src, _)| *src).collect();
+    let (picked, from) = newest_fields_sourced(&readings, account, now_ms);
+    (picked, from.map(|i| i.map(|i| sources[i].1)))
 }
