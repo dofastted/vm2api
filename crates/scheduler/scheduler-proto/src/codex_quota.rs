@@ -233,13 +233,31 @@ impl SampleOrder {
 
 /// High-water mark of a skewed producer. Replaying any earlier future stamp cannot
 /// move the comparison clock forward, even if another future stamp intervened.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct FutureClamp {
     raw: u64,
     clamped: u64,
 }
 
 impl FutureClamp {
+    pub fn from_record(value: &Value) -> Option<Self> {
+        let raw = value.get("raw")?.as_u64()?;
+        let clamped = value.get("clamped")?.as_u64()?;
+        (raw > clamped && clamped > 0).then_some(Self { raw, clamped })
+    }
+
+    /// A promotion can race live traffic. Restore the highest producer stamp and keep
+    /// its first observation time even if another writer observed it later.
+    pub fn restore(memo: &mut Option<Self>, stored: Option<Self>) {
+        if let Some(next) = stored
+            && memo.is_none_or(|old| {
+                next.raw > old.raw || (next.raw == old.raw && next.clamped < old.clamped)
+            })
+        {
+            *memo = Some(next);
+        }
+    }
+
     /// The incoming time `at` as stored and compared at `now_ms`, remembering a clamp.
     pub fn apply(memo: &mut Option<FutureClamp>, at: u64, now_ms: u64) -> u64 {
         match memo {
@@ -271,6 +289,7 @@ pub struct Stamped<T> {
 pub struct QuotaFields<T> {
     /// The account key the fields belong to (`account_session_key`); `None` = not recorded.
     pub account: Option<String>,
+    pub credits_future: Option<FutureClamp>,
     pub fields: [Option<Stamped<T>>; 5],
 }
 
@@ -278,6 +297,7 @@ impl<T> Default for QuotaFields<T> {
     fn default() -> Self {
         Self {
             account: None,
+            credits_future: None,
             fields: Default::default(),
         }
     }
@@ -309,6 +329,7 @@ pub fn merge_fields<T>(
     let switched = matches!((&out.account, &incoming.account), (Some(a), Some(b)) if a != b);
     if switched {
         out.fields = Default::default();
+        out.credits_future = None;
     }
     if incoming.account.is_some() {
         out.account = incoming.account;
@@ -316,7 +337,13 @@ pub fn merge_fields<T>(
     let mut applied = [false; 5];
     for (i, inc) in incoming.fields.into_iter().enumerate() {
         let Some(mut inc) = inc else { continue };
-        inc.at = inc.at.map(|at| clamp_sample_time(at, now_ms));
+        inc.at = inc.at.map(|at| {
+            if i == QuotaField::Credits as usize && matches!(order, SampleOrder::Timestamp) {
+                FutureClamp::apply(&mut out.credits_future, at, now_ms)
+            } else {
+                clamp_sample_time(at, now_ms)
+            }
+        });
         if order.accepts(
             inc.at,
             out.fields[i].as_ref().map(|h| h.at.unwrap_or(0)),
@@ -348,6 +375,7 @@ pub fn newest_fields<T: Clone>(
         {
             continue;
         }
+        FutureClamp::restore(&mut out.credits_future, src.credits_future);
         for f in QuotaField::ALL {
             let Some(cand) = src.get(f) else { continue };
             let rank = cand.at.map(|at| held_rank(at, now_ms));
@@ -385,6 +413,7 @@ mod tests {
         QuotaFields {
             account: account.map(str::to_owned),
             fields: [w5, w7, credits, None, None],
+            credits_future: None,
         }
     }
 

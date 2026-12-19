@@ -1276,7 +1276,20 @@ fn patch_vm_quota_record(
             );
             written = merged.applied.contains(&true);
             if !written {
-                return Patch::Skip;
+                if !merged.credits_clock_changed {
+                    return Patch::Skip;
+                }
+                // A higher producer stamp can tie the held field after clamping. Record only
+                // its ordering information, without refreshing usage or clearing an error.
+                let key = vm2_schedcfg::codex_quota_record::CREDITS_FUTURE_KEY;
+                let mut extra = match codex.get("extra") {
+                    Some(JsValue::Object(o)) => o.clone(),
+                    _ => JsObject::new(),
+                };
+                extra.set(key, from_serde(&merged.extra[key]));
+                codex.set("extra", JsValue::Object(extra));
+                rec.set("codex", JsValue::Object(codex));
+                return Patch::Mutated;
             }
             let merged_extra = Value::Object(merged.extra);
             let usage = merged_usage_view(&merged_extra, p.usage, p.sampled_at_ms);
@@ -1460,21 +1473,25 @@ fn probe_runtime_record(
     if let Some(row) = &mut existing {
         prepare_codex_runtime_row(row, account.as_deref());
     }
-    let existing = existing.as_ref();
     let merged = vm2_schedcfg::codex_quota_record::merge_codex_reading(
-        existing.map(|r| &r.extra),
-        existing.and_then(|r| r.credits.as_ref()),
+        existing.as_ref().map(|r| &r.extra),
+        existing.as_ref().and_then(|r| r.credits.as_ref()),
         extra,
         credits,
         account.as_deref(),
         u64::try_from(wall_now_ms).unwrap_or(0),
         scheduler_proto::codex_quota::SampleOrder::Timestamp,
     );
-    if let Some(row) = existing
-        && !merged.applied.contains(&true)
+    if !merged.applied.contains(&true)
+        && let Some(mut row) = existing
     {
-        return row.clone();
+        if merged.credits_clock_changed {
+            let key = vm2_schedcfg::codex_quota_record::CREDITS_FUTURE_KEY;
+            row.extra[key] = merged.extra[key].clone();
+        }
+        return row;
     }
+    let existing = existing.as_ref();
     let extra_val = Value::Object(merged.extra);
     let merged_usage = merged_usage_view(&extra_val, usage, now_ms);
     let usage = &merged_usage;

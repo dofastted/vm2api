@@ -10,6 +10,8 @@ enum Event {
     Opening,
     TiedPassive,
     TiedProbe,
+    CreditProbe,
+    TiedCreditFrame,
     Tick,
     Probe,
     Credits,
@@ -22,6 +24,8 @@ enum Event {
     SwitchParked,
     OldFrame,
     Future,
+    Gate,
+    FutureSample(u64, bool),
     Restart,
     Promotion,
 }
@@ -32,11 +36,19 @@ use Event::*;
 // Values are integral percentages, absolute reset milliseconds and the credits flag (0/1).
 type Values = [Option<u64>; 5];
 
-fn replay(log: &[(u64, bool, Values)]) -> Values {
+fn replay(log: &[(u64, u64, bool, Values)]) -> Values {
     let mut times = [None; 5];
     let mut result = [None; 5];
-    for &(at, passive, fields) in log {
+    let mut highest_future_credit = None;
+    for &(raw, now, passive, fields) in log {
+        let at = raw.min(now);
         for (i, value) in fields.into_iter().enumerate() {
+            if i == 4 && value.is_some() && raw > now {
+                if highest_future_credit.is_some_and(|highest| raw <= highest) {
+                    continue;
+                }
+                highest_future_credit = Some(raw);
+            }
             if value.is_some() && times[i].is_none_or(|old| at > old || (at == old && passive)) {
                 times[i] = Some(at);
                 result[i] = value;
@@ -114,8 +126,14 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
     let mut disk_log = Vec::new();
     let mut previous = codex_vm_with_account("fake-previous");
     let mut now = CLOCK_T0;
+    let mut future_base = CLOCK_T0;
     for (i, &event) in events.iter().enumerate() {
-        if i > 0 && !matches!(event, TiedPassive | TiedProbe | Tick | SwitchParked) {
+        if i > 0
+            && !matches!(
+                event,
+                TiedPassive | TiedProbe | TiedCreditFrame | Tick | SwitchParked
+            )
+        {
             now += 1000;
         }
         clock.set(now);
@@ -124,9 +142,13 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         let mut values = [None; 5];
         let mut at = now;
         match event {
-            Passive | TiedPassive | Reset | Custom | Limited | OldFrame => {
+            Passive | TiedPassive | TiedCreditFrame | Reset | Custom | Limited | OldFrame => {
                 let mut status = http::StatusCode::OK;
                 let headers = match event {
+                    TiedCreditFrame => {
+                        values[4] = Some(0);
+                        credits_headers("false", "false")
+                    }
                     Reset => {
                         values[2] = Some(now + 3_500_000);
                         header_map(&[
@@ -185,27 +207,41 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
                 frames.push(frame);
                 flush_test_frames(&engine, pg, &mut row, frames).await;
             }
-            Probe | Opening | TiedProbe | Credits | Weekly | Future => {
+            Probe | Opening | TiedProbe | CreditProbe | Credits | Weekly | Future | Gate
+            | FutureSample(..) => {
                 at = match event {
-                    Opening | TiedProbe => now,
+                    Opening | TiedProbe | CreditProbe => now,
+                    Gate => {
+                        future_base = now;
+                        now
+                    }
+                    FutureSample(offset, _) => future_base + 86_400_000 + offset,
                     Future => now + 86_400_000,
                     Credits | Weekly => now - 1500,
                     _ => now - 250,
                 };
-                let has = pct % 2 == 0;
-                if matches!(event, Probe | Opening | TiedProbe) {
-                    values[0] = Some(if matches!(event, Opening) { 30 } else { pct });
+                let has = match event {
+                    CreditProbe => true,
+                    FutureSample(_, flag) => flag,
+                    _ => pct % 2 == 0,
+                };
+                if matches!(event, Probe | Opening | TiedProbe | Gate) {
+                    values[0] = Some(match event {
+                        Opening => 30,
+                        Gate => 100,
+                        _ => pct,
+                    });
                     values[2] = Some(at / 1000 * 1000 + 3_600_000);
                 }
-                if matches!(event, Probe | Opening | TiedProbe | Weekly) {
-                    values[1] = Some(if matches!(event, Opening) {
+                if matches!(event, Probe | Opening | TiedProbe | Weekly | Gate) {
+                    values[1] = Some(if matches!(event, Opening | Gate) {
                         40
                     } else {
                         100 - pct
                     });
                     values[3] = Some(at / 1000 * 1000 + 86_400_000);
                 }
-                if !matches!(event, Weekly | Opening | TiedProbe) {
+                if !matches!(event, Weekly | Opening | TiedProbe | Gate) {
                     values[4] = Some(u64::from(has));
                 }
                 let payload = wham_payload(
@@ -240,7 +276,7 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
                     credits.as_ref(),
                     at as i64,
                 );
-                disk_log.push((at.min(now), false, values));
+                disk_log.push((at, now, false, values));
             }
             RefreshError => {
                 let error = Some("fake-grant-error".to_owned());
@@ -293,8 +329,11 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
             }
             Restart | Promotion | Tick => {}
         }
-        let passive = matches!(event, Passive | TiedPassive | Reset | Custom);
-        log.push((at.min(now), passive, values));
+        let passive = matches!(
+            event,
+            Passive | TiedPassive | TiedCreditFrame | Reset | Custom
+        );
+        log.push((at, now, passive, values));
         let expected = replay(&log);
         let context = format!("seed={seed} step={i} {event:?}");
         if let Some(store) = pg {
@@ -303,6 +342,8 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         vm = read_vm(&root, "vm-test");
         let persisted = row.as_ref().map(|r| serde_json::to_value(r).unwrap());
         if matches!(event, Tick) {
+            // A control-plane read can see just the same-ms probe before the batch commits.
+            control_plane_tick(&engine, &vm, None);
             control_plane_tick(&engine, &vm, persisted.as_ref());
         }
         if let Some(saved) = &row {
@@ -339,13 +380,11 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
             }
             seed_scheduler_from_codex_slots(&engine, [(vm.clone(), persisted.clone())], now as i64);
         }
+        let view =
+            vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, persisted.as_ref(), now as f64);
+        check_view(&view, None, now, expected, &format!("{context} merged VM"));
         if matches!(event, SwitchParked) || (i > 0 && matches!(events[i - 1], SwitchParked)) {
             control_plane_tick(&engine, &vm, persisted.as_ref());
-            let view = vm2_schedcfg::codex::merge_codex_runtime_into_vm(
-                &vm,
-                persisted.as_ref(),
-                now as f64,
-            );
             assert!(
                 live_node(&engine).schedulable,
                 "{context} new account parked"
@@ -401,11 +440,11 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
             gate_reached(&engine),
             "{context} gate"
         );
-        if matches!(event, TiedPassive) {
+        if matches!(event, TiedPassive | FutureSample(..)) {
             assert_eq!(
                 gate_reached(&restart),
                 expected[4] != Some(1),
-                "{context} tied frame gate"
+                "{context} quota gate"
             );
         }
         check_view(
@@ -449,6 +488,25 @@ async fn database() -> Option<vm2_store::Store> {
     } else {
         None
     }
+}
+
+#[tokio::test]
+async fn observe_future() {
+    let _guard = PG_SLOT.lock().await;
+    run(
+        10006,
+        &[
+            Gate,
+            FutureSample(0, true),
+            FutureSample(2000, false),
+            FutureSample(0, true),
+            Restart,
+            FutureSample(0, true),
+            Promotion,
+        ],
+        database().await.as_ref(),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -683,9 +741,20 @@ async fn deterministic_quota_interleavings() {
                 rng ^= rng << 17;
                 block.swap(i, (rng % (i + 1) as u64) as usize);
             }
+            let split = (rng % (block.len() + 1) as u64) as usize;
+            events.extend_from_slice(&block[..split]);
             events.extend([Opening, TiedPassive, Tick, TiedProbe]);
             events.extend([SwitchParked, Passive]);
-            events.extend(block);
+            events.extend([
+                Gate,
+                FutureSample(0, true),
+                FutureSample(2000, false),
+                FutureSample(0, true),
+                Restart,
+                FutureSample(0, true),
+            ]);
+            events.extend([CreditProbe, TiedCreditFrame, Tick]);
+            events.extend_from_slice(&block[split..]);
         }
         run(seed, &events, pg.as_ref()).await;
     }
