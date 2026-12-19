@@ -51,10 +51,11 @@ pub fn codex_chatgpt_account_session_key(vm: &Value) -> Option<String> {
 }
 
 pub(crate) fn chatgpt_account_key(id: Option<&Value>) -> Option<String> {
-    let id = id
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+    chatgpt_id_key(id.and_then(Value::as_str))
+}
+
+pub(crate) fn chatgpt_id_key(id: Option<&str>) -> Option<String> {
+    let id = id.map(str::trim).filter(|s| !s.is_empty())?;
     use sha2::{Digest, Sha256};
     Some(format!("openai:{:x}", Sha256::digest(id.as_bytes())))
 }
@@ -777,9 +778,25 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
     let Some(rt) = rt.filter(|r| truthy(Some(r))) else {
         return vm.clone();
     };
-    let r = Some(rt);
+    // Rows written before the switch fix may contain B's marked quota alongside A's
+    // identity. Keep the individually attributed quota, never A's metadata or limits.
+    let r = Some(rt).filter(|row| {
+        codex_quota_record::runtime_metadata_matches(
+            owner.as_deref(),
+            row.get("extra"),
+            row.get("chatgpt_account_id").and_then(Value::as_str),
+        )
+    });
+    if r.is_none()
+        && rt
+            .pointer("/extra/codex_quota_account")
+            .and_then(Value::as_str)
+            != owner.as_deref()
+    {
+        return vm.clone();
+    }
     let v = Some(vm);
-    let picked = newest_codex_reading(vm, r, now as u64);
+    let picked = newest_codex_reading(vm, Some(rt), now as u64);
     let mut merged_extra = Map::new();
     for source in [
         path(v, &["codex", "extra"]).or_else(|| prop(v, "codex_extra")),
@@ -877,7 +894,7 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
             next_codex.get("refresh_error_at"),
         ));
         js_set(&mut next_codex, "refresh_error_at", at);
-    } else {
+    } else if r.is_some() {
         js_delete(&mut next, "refresh_error");
         js_delete(&mut next_codex, "refresh_error");
         js_delete(&mut next_codex, "refresh_error_at");
@@ -895,7 +912,7 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
                 Some(x) => js_set(m, "temp_unschedulable_reason", x.clone()),
                 None => js_delete(m, "temp_unschedulable_reason"),
             }
-        } else {
+        } else if r.is_some() {
             js_delete(m, "temp_unschedulable_until");
             js_delete(m, "temp_unschedulable_reason");
         }

@@ -1830,6 +1830,9 @@ impl NodeRuntimeState {
         } else {
             scheduler_proto::codex_quota::SampleOrder::Timestamp
         };
+        if codex && official {
+            FutureClamp::restore(&mut st.quota_future_clamps[2], upd.codex_credits_future);
+        }
         let mut skip = [false; 5];
         for (i, stamp) in stamps.iter_mut().enumerate() {
             if !present[i] {

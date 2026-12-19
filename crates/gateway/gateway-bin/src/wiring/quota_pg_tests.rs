@@ -2,6 +2,39 @@ use super::*;
 use gateway_store::{DbBackend, StoreConfig};
 use vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord;
 
+pub(crate) async fn flush_test_frames(
+    engine: &SchedulerEngine,
+    store: Option<&vm2_store::Store>,
+    row: &mut Option<CodexSlotRuntimeRecord>,
+    frames: Vec<CodexRuntimePersistEvent>,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(frames.len());
+    let send = build_codex_runtime_persist_hook(tx);
+    for frame in frames {
+        send(frame);
+    }
+    drop(send);
+    let mut pending = HashMap::new();
+    while let Some(frame) = rx.recv().await {
+        queue_codex_event(engine, &mut pending, frame);
+    }
+    if let Some(store) = store {
+        flush_codex_runtime_batch(
+            engine,
+            store,
+            &mut pending,
+            None,
+            &Arc::default(),
+            &mut None,
+        )
+        .await;
+        assert!(pending.is_empty());
+    } else if let Some(frame) = pending.remove("vm-test") {
+        // Without a database the fixture substitutes only the locked row write.
+        *row = Some(apply_codex_runtime_event_to_record(row.take(), &frame, engine.now_ms()).0);
+    }
+}
+
 pub(crate) async fn isolated_store() -> vm2_store::Store {
     let root = std::env::temp_dir().join(format!(
         "quota-pg-{}-{:?}",
