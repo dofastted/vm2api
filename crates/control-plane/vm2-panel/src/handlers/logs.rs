@@ -15,8 +15,8 @@ use crate::sse::{SseFrame, SseOptions, sse_response};
 use crate::state::PanelState;
 use crate::usage::{Query, UsageDeps, unavailable, usage_log_filters};
 use crate::usage_log_stream::{
-    BroadcastItem, CompiledStreamFilter, snapshot_required_409_body, snapshot_required_sse_frame,
-    usage_logs_stream_after,
+    BroadcastItem, CompiledStreamFilter, KeyOwnerCheck, log_remove_sse_frame,
+    snapshot_required_409_body, snapshot_required_sse_frame, usage_logs_stream_after,
 };
 use axum::Extension;
 use axum::extract::State;
@@ -73,7 +73,7 @@ async fn session_still_valid(state: &PanelState, auth: &AuthContext) -> bool {
         return true;
     }
     let now = state.now();
-    let Some(session) = state.sessions.verify(&auth.token, now).await else {
+    let Some(session) = state.sessions.verify_readonly(&auth.token, now).await else {
         return false;
     };
     let Ok(rec) = state.users.get_by_username(&session.user).await else {
@@ -118,43 +118,134 @@ async fn usage_logs_stream(
 
     let after = usage_logs_stream_after(&meta.search, meta.headers.get_or_empty("last-event-id"));
     let now = state.now();
-    let sub = match d.log_stream.subscribe(after.as_deref(), now) {
+    let mut sub = match d.log_stream.subscribe(after.as_deref(), now) {
         Ok(s) => s,
         Err(snapshot) => {
             return json(StatusCode::CONFLICT, &snapshot_required_409_body(&snapshot));
         }
     };
 
-    // Re-evaluate authoritative api_key ownership against PG for tenant replay so key transfers
-    // or revocations take effect immediately even on resumed streams.
-    let replay_owners = if filter.owner_user_id.is_some() && !sub.replay.is_empty() {
+    // Register stream ticket BEFORE any `.await` (e.g. replay PG owner lookup) so `close_all()`
+    // during shutdown/handover is never missed while awaiting PG.
+    let mut ticket = state.streams.register();
+    let is_session = auth.kind == AuthKind::Session;
+
+    // Re-evaluate authoritative api_key ownership against PG for tenant replay (including any
+    // prior in-flight rows needed to initialize `sent_inflight_ids`) so key transfers or
+    // revocations take effect immediately even on resumed streams. Fail closed on ANY error.
+    let replay_owners = if filter.owner_user_id.is_some()
+        && (!sub.replay.is_empty() || !sub.prior_inflight.is_empty())
+    {
         let mut key_ids: Vec<String> = Vec::new();
-        for ev in &sub.replay {
-            if let Some(kid) = ev.event.api_key_id() {
-                if !key_ids.contains(&kid) {
-                    key_ids.push(kid);
+        for ev in sub.replay.iter().chain(sub.prior_inflight.iter()) {
+            if !filter.is_directly_owned(&ev.event) {
+                if let Some(kid) = ev.event.api_key_id() {
+                    if !key_ids.contains(&kid) {
+                        key_ids.push(kid);
+                    }
                 }
             }
         }
         if key_ids.is_empty() {
-            None
+            Some(std::collections::HashMap::new())
         } else {
-            d.store
-                .usage_logs_view(None)
-                .lookup_api_key_owners(&key_ids)
-                .await
-                .ok()
+            let view = d.store.usage_logs_view(None);
+            let lookup_fut = view.lookup_api_key_owners(&key_ids);
+            let lookup_res = if is_session {
+                tokio::select! {
+                    biased;
+                    _ = ticket.closed() => {
+                        return json(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            &json!({ "ok": false, "error": { "code": "stream_closed", "message": "stream closed" } }),
+                        );
+                    }
+                    changed = sub.auth_rev_rx.changed() => {
+                        if changed.is_err() || !session_still_valid(&state, &auth).await {
+                            return crate::auth::missing_credentials();
+                        }
+                        d.store
+                            .usage_logs_view(None)
+                            .lookup_api_key_owners(&key_ids)
+                            .await
+                    }
+                    res = lookup_fut => res,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = ticket.closed() => {
+                        return json(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            &json!({ "ok": false, "error": { "code": "stream_closed", "message": "stream closed" } }),
+                        );
+                    }
+                    res = lookup_fut => res,
+                }
+            };
+            match lookup_res {
+                Ok(map) => Some(map),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        keys = key_ids.len(),
+                        "usage-logs SSE replay key-owner lookup failed; failing closed"
+                    );
+                    return store_failed(&e);
+                }
+            }
         }
     } else {
         None
     };
 
+    if is_session && !session_still_valid(&state, &auth).await {
+        return crate::auth::missing_credentials();
+    }
+
+    const MAX_TRACKED_INFLIGHT_PER_SUB: usize = 4_096;
+    let mut sent_inflight_ids: indexmap::IndexSet<String> = indexmap::IndexSet::new();
+    let mut replay_done = false;
+    let replay_owner_check = match replay_owners.as_ref() {
+        Some(map) => KeyOwnerCheck::Authoritative(map),
+        None if filter.owner_user_id.is_some() => KeyOwnerCheck::FailClosed,
+        None => KeyOwnerCheck::PublishTime,
+    };
+    for prior in &sub.prior_inflight {
+        if filter.matches(&prior.event, replay_owner_check)
+            && !prior.event.request_id.is_empty()
+            && sent_inflight_ids.len() < MAX_TRACKED_INFLIGHT_PER_SUB
+        {
+            sent_inflight_ids.insert(prior.event.request_id.clone());
+        }
+    }
+
     let mut replay_frames: VecDeque<SseFrame> = VecDeque::new();
     let mut last_sent_seq: u64 = 0;
     for ev in sub.replay {
         last_sent_seq = last_sent_seq.max(ev.seq);
-        if filter.matches(&ev.event, replay_owners.as_ref()) {
+        let matched = filter.matches(&ev.event, replay_owner_check);
+        if matched {
+            if ev.event.in_flight {
+                if !ev.event.request_id.is_empty() {
+                    if !sent_inflight_ids.contains(&ev.event.request_id)
+                        && sent_inflight_ids.len() >= MAX_TRACKED_INFLIGHT_PER_SUB
+                    {
+                        replay_frames.push_back(snapshot_required_sse_frame());
+                        replay_done = true;
+                        break;
+                    }
+                    sent_inflight_ids.insert(ev.event.request_id.clone());
+                }
+            } else if !ev.event.request_id.is_empty() {
+                sent_inflight_ids.shift_remove(&ev.event.request_id);
+            }
             replay_frames.push_back(ev.to_sse_frame());
+        } else if !ev.event.in_flight
+            && !ev.event.request_id.is_empty()
+            && sent_inflight_ids.shift_remove(&ev.event.request_id)
+        {
+            replay_frames.push_back(log_remove_sse_frame(&ev.cursor, &ev.event.request_id));
         }
     }
 
@@ -162,102 +253,136 @@ async fn usage_logs_stream(
     let timeout_metrics = Arc::clone(&metrics);
     let send_timeout = d.log_stream.send_timeout();
     let auth_interval = d.log_stream.auth_recheck_interval();
-    let is_session = auth.kind == AuthKind::Session;
-    let ticket = state.streams.register();
     let heartbeat = Duration::from_millis(state.stream_ping_ms);
+
+    // For session-authenticated streams, run an independent revocation watcher that interrupts
+    // replay, idle waits, AND blocked slow sends immediately using read-only verification.
+    let (abort_rx_for_sse, abort_rx_for_stream, done_tx) = if is_session {
+        let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let watch_state = state.clone();
+        let watch_auth = auth.clone();
+        let mut watch_rev = sub.auth_rev_rx;
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + auth_interval,
+                auth_interval,
+            );
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut done_rx => break,
+                    changed = watch_rev.changed() => {
+                        if changed.is_err() || !session_still_valid(&watch_state, &watch_auth).await {
+                            let _ = abort_tx.send(true);
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        if !session_still_valid(&watch_state, &watch_auth).await {
+                            let _ = abort_tx.send(true);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (Some(abort_rx.clone()), Some(abort_rx), Some(done_tx))
+    } else {
+        (None, None, None)
+    };
+
     let stream_state = StreamLoopState {
-        state,
-        auth,
+        usage: d,
         filter,
         replay: replay_frames,
+        sent_inflight_ids,
         rx: sub.rx,
-        auth_rev_rx: sub.auth_rev_rx,
-        auth_tick: tokio::time::interval_at(
-            tokio::time::Instant::now() + auth_interval,
-            auth_interval,
-        ),
-        is_session,
+        abort_rx: abort_rx_for_stream,
         last_sent_seq,
-        done: false,
+        done: replay_done,
         metrics,
+        _done_tx: done_tx,
         _guard: sub.guard,
     };
 
     let frames = futures_util::stream::unfold(stream_state, |mut st| async move {
-        if st.done {
+        if st.abort_rx.as_ref().is_some_and(|r| *r.borrow()) {
             return None;
         }
         if let Some(frame) = st.replay.pop_front() {
             return Some((frame, st));
         }
+        if st.done {
+            return None;
+        }
         loop {
-            if st.is_session {
+            if st.abort_rx.as_ref().is_some_and(|r| *r.borrow()) {
+                return None;
+            }
+            let msg = if let Some(ref mut abort_rx) = st.abort_rx {
                 tokio::select! {
-                    changed = st.auth_rev_rx.changed() => {
-                        if changed.is_err() || !session_still_valid(&st.state, &st.auth).await {
+                    biased;
+                    changed = abort_rx.changed() => {
+                        if changed.is_err() || *abort_rx.borrow_and_update() {
                             return None;
                         }
+                        continue;
                     }
-                    _ = st.auth_tick.tick() => {
-                        if !session_still_valid(&st.state, &st.auth).await {
-                            return None;
-                        }
-                    }
-                    msg = st.rx.recv() => {
-                        match msg {
-                            Ok(BroadcastItem::Event(ev)) => {
-                                if ev.seq <= st.last_sent_seq {
-                                    continue;
-                                }
-                                st.last_sent_seq = ev.seq;
-                                if st.filter.matches(&ev.event, None) {
-                                    return Some((ev.to_sse_frame(), st));
-                                }
-                            }
-                            Ok(BroadcastItem::SnapshotRequired) => {
-                                st.done = true;
-                                return Some((snapshot_required_sse_frame(), st));
-                            }
-                            Err(broadcast::error::RecvError::Lagged(_)) => {
-                                st.metrics.lagged_disconnects.fetch_add(1, Ordering::Relaxed);
-                                st.metrics.dropped_slow_consumers.fetch_add(1, Ordering::Relaxed);
-                                st.done = true;
-                                return Some((snapshot_required_sse_frame(), st));
-                            }
-                            Err(broadcast::error::RecvError::Closed) => {
-                                return None;
-                            }
-                        }
-                    }
+                    msg = st.rx.recv() => msg,
                 }
             } else {
-                match st.rx.recv().await {
-                    Ok(BroadcastItem::Event(ev)) => {
-                        if ev.seq <= st.last_sent_seq {
-                            continue;
+                st.rx.recv().await
+            };
+            match msg {
+                Ok(BroadcastItem::Event(ev)) => {
+                    if ev.seq <= st.last_sent_seq {
+                        continue;
+                    }
+                    st.last_sent_seq = ev.seq;
+                    let matched = match evaluate_live_event_match(&st.usage, &st.filter, &ev).await
+                    {
+                        Ok(m) => m,
+                        Err(()) => return None,
+                    };
+                    if matched {
+                        if ev.event.in_flight {
+                            if !ev.event.request_id.is_empty() {
+                                if !st.sent_inflight_ids.contains(&ev.event.request_id)
+                                    && st.sent_inflight_ids.len() >= MAX_TRACKED_INFLIGHT_PER_SUB
+                                {
+                                    st.done = true;
+                                    return Some((snapshot_required_sse_frame(), st));
+                                }
+                                st.sent_inflight_ids.insert(ev.event.request_id.clone());
+                            }
+                        } else if !ev.event.request_id.is_empty() {
+                            st.sent_inflight_ids.shift_remove(&ev.event.request_id);
                         }
-                        st.last_sent_seq = ev.seq;
-                        if st.filter.matches(&ev.event, None) {
-                            return Some((ev.to_sse_frame(), st));
-                        }
+                        return Some((ev.to_sse_frame(), st));
+                    } else if !ev.event.in_flight
+                        && !ev.event.request_id.is_empty()
+                        && st.sent_inflight_ids.shift_remove(&ev.event.request_id)
+                    {
+                        return Some((log_remove_sse_frame(&ev.cursor, &ev.event.request_id), st));
                     }
-                    Ok(BroadcastItem::SnapshotRequired) => {
-                        st.done = true;
-                        return Some((snapshot_required_sse_frame(), st));
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        st.metrics
-                            .lagged_disconnects
-                            .fetch_add(1, Ordering::Relaxed);
-                        st.metrics
-                            .dropped_slow_consumers
-                            .fetch_add(1, Ordering::Relaxed);
-                        st.done = true;
-                        return Some((snapshot_required_sse_frame(), st));
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        return None;
-                    }
+                }
+                Ok(BroadcastItem::SnapshotRequired) => {
+                    st.done = true;
+                    return Some((snapshot_required_sse_frame(), st));
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    st.metrics
+                        .lagged_disconnects
+                        .fetch_add(1, Ordering::Relaxed);
+                    st.metrics
+                        .dropped_slow_consumers
+                        .fetch_add(1, Ordering::Relaxed);
+                    st.done = true;
+                    return Some((snapshot_required_sse_frame(), st));
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    return None;
                 }
             }
         }
@@ -280,22 +405,52 @@ async fn usage_logs_stream(
                     .dropped_slow_consumers
                     .fetch_add(1, Ordering::Relaxed);
             })),
+            abort_rx: abort_rx_for_sse,
         },
     )
 }
 
+async fn evaluate_live_event_match(
+    usage: &UsageDeps,
+    filter: &CompiledStreamFilter,
+    ev: &crate::usage_log_stream::PublishedLogEvent,
+) -> Result<bool, ()> {
+    if filter.owner_user_id.is_some()
+        && ev.seq <= usage.log_stream.last_key_mutation_seq()
+        && !filter.is_directly_owned(&ev.event)
+    {
+        if let Some(kid) = ev.event.api_key_id() {
+            match usage
+                .store
+                .usage_logs_view(None)
+                .lookup_api_key_owners(&[kid])
+                .await
+            {
+                Ok(map) => return Ok(filter.matches(&ev.event, KeyOwnerCheck::Authoritative(&map))),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "usage-logs SSE live key-owner recheck failed; failing closed and disconnecting"
+                    );
+                    return Err(());
+                }
+            }
+        }
+    }
+    Ok(filter.matches(&ev.event, KeyOwnerCheck::PublishTime))
+}
+
 struct StreamLoopState {
-    state: PanelState,
-    auth: AuthContext,
+    usage: Arc<UsageDeps>,
     filter: CompiledStreamFilter,
     replay: VecDeque<SseFrame>,
+    sent_inflight_ids: indexmap::IndexSet<String>,
     rx: broadcast::Receiver<BroadcastItem>,
-    auth_rev_rx: tokio::sync::watch::Receiver<u64>,
-    auth_tick: tokio::time::Interval,
-    is_session: bool,
+    abort_rx: Option<tokio::sync::watch::Receiver<bool>>,
     last_sent_seq: u64,
     done: bool,
     metrics: Arc<crate::usage_log_stream::UsageLogStreamMetrics>,
+    _done_tx: Option<tokio::sync::oneshot::Sender<()>>,
     _guard: crate::usage_log_stream::SubscriberGuard,
 }
 
@@ -432,7 +587,9 @@ mod stream_tests {
     use crate::state::{PanelState, PanelStateBuilder};
     use crate::store::{MemorySessions, MemorySettings, MemoryUsers, PanelUserRecord};
     use crate::usage::UsageDeps;
-    use crate::usage_log_stream::{PublishSource, UsageLogStreamConfig};
+    use crate::usage_log_stream::{
+        CompiledStreamFilter, KeyOwnerCheck, PublishSource, UsageLogStreamConfig,
+    };
     use axum::body::Body;
     use http::{Request, StatusCode};
     use http_body_util::BodyExt as _;
@@ -1614,6 +1771,1502 @@ mod stream_tests {
             &sse_row2, &list_json2["data"]["logs"][0],
             "late attempt SSE row must match GET /api/panel/usage-logs logs[] field-for-field"
         );
+
+        let _ = admin_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn p0_replay_owner_lookup_error_fails_closed() {
+        // Harness PG pool points to unreachable postgres://localhost/unused -> lookup_api_key_owners errors.
+        let h = make_harness(UsageLogStreamConfig::default());
+        let now = h.state.now();
+        let tok_a = h
+            .state
+            .sessions
+            .create(
+                "alice",
+                None,
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-a")),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await;
+
+        let ev1 = publish_committed_row(
+            &h.usage,
+            json!({
+                "id": "log-p0-1",
+                "request_id": "req-p0-1",
+                "created_at": "2026-12-19T08:20:01.000Z",
+                "user_id": null,
+                "api_key_id": "key-a",
+                "model": "claude-sonnet-4-6",
+                "status": 200
+            }),
+            &[],
+            Some("u-a"),
+            now,
+        )
+        .unwrap();
+        publish_committed_row(
+            &h.usage,
+            json!({
+                "id": "log-p0-2",
+                "request_id": "req-p0-2",
+                "created_at": "2026-12-19T08:20:02.000Z",
+                "user_id": null,
+                "api_key_id": "key-a",
+                "model": "claude-sonnet-4-6",
+                "status": 200
+            }),
+            &[],
+            Some("u-a"),
+            now + 1,
+        )
+        .unwrap();
+
+        // Resume after ev1 when PG owner lookup fails: MUST fail closed (no log rows leaked).
+        let res = open_stream(
+            &h.state,
+            &format!("/api/panel/usage-logs/stream?after={}", ev1.cursor),
+            Some(&tok_a),
+            None,
+        )
+        .await;
+        if res.status() == StatusCode::OK {
+            let mut body = res.into_body();
+            let mut leaked = Vec::new();
+            while let Ok(Some(Ok(frame))) =
+                tokio::time::timeout(Duration::from_millis(200), body.frame()).await
+            {
+                if let Ok(bytes) = frame.into_data() {
+                    let s = std::str::from_utf8(&bytes).unwrap_or("");
+                    if s.contains("event: log") {
+                        leaked.push(s.to_owned());
+                    }
+                }
+            }
+            assert!(
+                leaked.is_empty(),
+                "owner lookup error MUST fail closed and emit 0 log frames, leaked: {leaked:?}"
+            );
+        } else {
+            assert!(
+                res.status().is_server_error(),
+                "expected 5xx fail-closed status, got {}",
+                res.status()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn p0_pg_key_transfer_and_deletion_block_replay_inflight_and_live() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+
+        let schema = format!(
+            "usage_logs_p0_{}_{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        );
+        let (admin_client, admin_conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect pg");
+        tokio::spawn(async move {
+            let _ = admin_conn.await;
+        });
+        admin_client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(scoped_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run migrations");
+        let pool = gateway_store::build_pg_pool(&scoped_url, 4).expect("pg pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+
+        let c = pool.get().await.expect("pg client");
+        c.batch_execute(
+            "INSERT INTO users (id, email, username, password_hash, role, status, created_at, updated_at)
+             VALUES
+               ('u-a', 'alice@example.com', 'alice', 'x', 'user', 'active', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z'),
+               ('u-b', 'bob@example.com', 'bob', 'x', 'user', 'active', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z');
+             INSERT INTO api_keys (id, name, key, user_id, created_at)
+             VALUES
+               ('key-transfer', 'Transfer Key', 'sk-transfer-1', 'u-a', '2026-12-19T00:00:00.000Z'),
+               ('key-delete', 'Delete Key', 'sk-delete-1', 'u-a', '2026-12-19T00:00:00.000Z');",
+        )
+        .await
+        .expect("seed users and keys");
+
+        let users = Arc::new(MemoryUsers::new());
+        users.upsert(PanelUserRecord {
+            id: "u-a".to_owned(),
+            username: "alice".to_owned(),
+            password_hash: crate::password::hash_password("pass-a"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        users.upsert(PanelUserRecord {
+            id: "u-b".to_owned(),
+            username: "bob".to_owned(),
+            password_hash: crate::password::hash_password("pass-b"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        let usage = Arc::new(UsageDeps::new(store.clone()));
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("VM2API_API_KEY", "test-master-key"),
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+        ]));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            users,
+            Arc::new(MemorySessions::new()),
+        )
+        .usage(Arc::clone(&usage))
+        .build();
+        let now = state.now();
+        let tok_a = state
+            .sessions
+            .create(
+                "alice",
+                None,
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-a")),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await;
+        let tok_b = state
+            .sessions
+            .create(
+                "bob",
+                None,
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-b")),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await;
+
+        // Open initial streams for A and B.
+        let res_a = open_stream(&state, "/api/panel/usage-logs/stream", Some(&tok_a), None).await;
+        assert_eq!(res_a.status(), StatusCode::OK);
+        let mut body_a = res_a.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_a).await.unwrap().raw,
+            ": connected\n\n"
+        );
+        let res_b = open_stream(&state, "/api/panel/usage-logs/stream", Some(&tok_b), None).await;
+        assert_eq!(res_b.status(), StatusCode::OK);
+        let mut body_b = res_b.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_b).await.unwrap().raw,
+            ": connected\n\n"
+        );
+
+        let anchor_epoch = usage.log_stream.current_epoch();
+        // Insert initial committed rows (user_id IS NULL; only visible via api_key_id) while A owns both keys.
+        c.batch_execute(
+            "INSERT INTO usage_logs (id, request_id, created_at, user_id, api_key_id, model, status)
+             VALUES
+               ('ul-pre-1', 'req-pre-transfer', '2026-12-19T08:30:01.000Z', NULL, 'key-transfer', 'claude-sonnet-4-6', 200),
+               ('ul-pre-2', 'req-pre-delete', '2026-12-19T08:30:02.000Z', NULL, 'key-delete', 'claude-sonnet-4-6', 200);",
+        )
+        .await
+        .expect("insert pre rows");
+        usage.log_stream.notify_committed_ids(
+            vec!["req-pre-transfer".into(), "req-pre-delete".into()],
+            false,
+            HashMap::new(),
+        );
+        usage.log_stream.flush_pending().await;
+
+        let fa1 = read_sse_frame(&mut body_a).await.expect("a pre 1");
+        let fa2 = read_sse_frame(&mut body_a).await.expect("a pre 2");
+        assert!(fa1.data.as_deref().unwrap().contains("req-pre-transfer"));
+        assert!(fa2.data.as_deref().unwrap().contains("req-pre-delete"));
+
+        // Now transfer `key-transfer` from A -> B, and soft-delete `key-delete`.
+        c.batch_execute(
+            "UPDATE api_keys SET user_id = 'u-b' WHERE id = 'key-transfer';
+             UPDATE api_keys SET deleted_at = '2026-12-19T08:31:00.000Z' WHERE id = 'key-delete';",
+        )
+        .await
+        .expect("transfer & delete keys");
+
+        // 1. Replay path: A resumes from `<epoch>:0`; MUST NOT receive either pre-transfer/pre-delete row.
+        let res_a_replay = open_stream(
+            &state,
+            &format!("/api/panel/usage-logs/stream?after={anchor_epoch}:0"),
+            Some(&tok_a),
+            None,
+        )
+        .await;
+        assert_eq!(res_a_replay.status(), StatusCode::OK);
+        let mut body_a_replay = res_a_replay.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_a_replay).await.unwrap().raw,
+            ": connected\n\n"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), body_a_replay.frame())
+                .await
+                .is_err(),
+            "A must NOT receive replayed rows for transferred or deleted keys"
+        );
+
+        // B resumes from `<epoch>:0`: SHOULD receive `req-pre-transfer`, NOT `req-pre-delete`.
+        let res_b_replay = open_stream(
+            &state,
+            &format!("/api/panel/usage-logs/stream?after={anchor_epoch}:0"),
+            Some(&tok_b),
+            None,
+        )
+        .await;
+        assert_eq!(res_b_replay.status(), StatusCode::OK);
+        let mut body_b_replay = res_b_replay.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_b_replay).await.unwrap().raw,
+            ": connected\n\n"
+        );
+        let fb_rep = read_sse_frame(&mut body_b_replay).await.expect("b replay");
+        assert!(fb_rep.data.as_deref().unwrap().contains("req-pre-transfer"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), body_b_replay.frame())
+                .await
+                .is_err(),
+            "B must NOT receive deleted key's row"
+        );
+
+        // 2. Live committed path: new rows for both keys.
+        c.batch_execute(
+            "INSERT INTO usage_logs (id, request_id, created_at, user_id, api_key_id, model, status)
+             VALUES
+               ('ul-post-1', 'req-post-transfer', '2026-12-19T08:32:01.000Z', NULL, 'key-transfer', 'claude-sonnet-4-6', 200),
+               ('ul-post-2', 'req-post-delete', '2026-12-19T08:32:02.000Z', NULL, 'key-delete', 'claude-sonnet-4-6', 200);",
+        )
+        .await
+        .expect("insert post rows");
+        usage.log_stream.notify_committed_ids(
+            vec!["req-post-transfer".into(), "req-post-delete".into()],
+            false,
+            HashMap::new(),
+        );
+        // 3. In-flight path for both keys.
+        usage.log_stream.notify_inflight(
+            "req-inflight-transfer".into(),
+            json!({
+                "request_id": "req-inflight-transfer",
+                "in_flight": true,
+                "user_id": null,
+                "api_key_id": "key-transfer",
+                "model": "claude-sonnet-4-6",
+                "created_at": "2026-12-19T08:32:03.000Z"
+            }),
+            now + 100,
+        );
+        usage.log_stream.notify_inflight(
+            "req-inflight-delete".into(),
+            json!({
+                "request_id": "req-inflight-delete",
+                "in_flight": true,
+                "user_id": null,
+                "api_key_id": "key-delete",
+                "model": "claude-sonnet-4-6",
+                "created_at": "2026-12-19T08:32:04.000Z"
+            }),
+            now + 101,
+        );
+        // 4. LiveRecent (Redis-recent) path for both keys.
+        usage.log_stream.notify_live_recent(
+            "req-recent-transfer".into(),
+            json!({
+                "request_id": "req-recent-transfer",
+                "in_flight": false,
+                "user_id": null,
+                "api_key_id": "key-transfer",
+                "model": "claude-sonnet-4-6",
+                "status": 200,
+                "created_at": "2026-12-19T08:32:05.000Z"
+            }),
+            now + 102,
+        );
+        usage.log_stream.notify_live_recent(
+            "req-recent-delete".into(),
+            json!({
+                "request_id": "req-recent-delete",
+                "in_flight": false,
+                "user_id": null,
+                "api_key_id": "key-delete",
+                "model": "claude-sonnet-4-6",
+                "status": 200,
+                "created_at": "2026-12-19T08:32:06.000Z"
+            }),
+            now + 103,
+        );
+        usage.log_stream.flush_pending().await;
+
+        // A MUST receive ZERO frames across committed, inflight, and live-recent paths!
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), body_a.frame())
+                .await
+                .is_err(),
+            "A must NOT receive any new committed/inflight/recent frames for transferred or deleted keys"
+        );
+
+        // B MUST receive all 3 transferred-key events (inflight, recent, committed) and 0 deleted-key events.
+        let mut b_ids = Vec::new();
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(Duration::from_millis(250), body_b.frame()).await
+        {
+            if let Ok(bytes) = frame.into_data() {
+                let s = std::str::from_utf8(&bytes).unwrap_or("");
+                if let Some(data_line) = s.lines().find_map(|l| l.strip_prefix("data: ")) {
+                    if let Ok(v) = serde_json::from_str::<Value>(data_line) {
+                        if let Some(id) = v["requestId"].as_str() {
+                            b_ids.push(id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            b_ids.contains(&"req-post-transfer".to_owned())
+                && b_ids.contains(&"req-inflight-transfer".to_owned())
+                && b_ids.contains(&"req-recent-transfer".to_owned()),
+            "B should receive all transferred-key events, got: {b_ids:?}"
+        );
+        assert!(
+            !b_ids.iter().any(|id| id.contains("delete")),
+            "B must NOT receive deleted-key events, got: {b_ids:?}"
+        );
+
+        let _ = admin_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn p1_1_stream_auth_recheck_does_not_renew_session_and_interrupts_replay_and_slow_send() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        // Part A: Read-only auth recheck MUST NOT extend session expiration (sliding renewal).
+        let clock_ms = Arc::new(AtomicI64::new(1_700_000_000_000));
+        let clock_fn = {
+            let c = Arc::clone(&clock_ms);
+            Arc::new(move || c.load(Ordering::SeqCst))
+        };
+        let pool = gateway_store::build_pg_pool("postgres://localhost/unused", 1).expect("pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let users = Arc::new(MemoryUsers::new());
+        users.upsert(PanelUserRecord {
+            id: "u-a".to_owned(),
+            username: "alice".to_owned(),
+            password_hash: crate::password::hash_password("pass-a"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("VM2API_API_KEY", "test-master-key"),
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+        ]));
+        let usage = Arc::new(UsageDeps::with_stream_config(
+            store,
+            UsageLogStreamConfig {
+                auth_recheck_interval: Duration::from_millis(25),
+                send_timeout: Duration::from_secs(10),
+                ..UsageLogStreamConfig::default()
+            },
+        ));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            users,
+            Arc::new(MemorySessions::new()),
+        )
+        .clock(clock_fn)
+        .usage(Arc::clone(&usage))
+        .build();
+
+        let t0 = clock_ms.load(Ordering::SeqCst);
+        // Full 7-day TTL so initial HTTP handshake at t0 does NOT renew (`remaining == SESSION_TTL_MS >= TTL/2`),
+        // then advancing by 4 days puts it inside the sliding-renewal window (`remaining == 3 days < TTL/2`).
+        let ttl = crate::session::SESSION_TTL_MS;
+        let tok = state
+            .sessions
+            .create(
+                "alice",
+                Some(ttl),
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-a")),
+                    ..Default::default()
+                },
+                t0,
+            )
+            .await;
+
+        let res = open_stream(&state, "/api/panel/usage-logs/stream", Some(&tok), None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut body = res.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body).await.unwrap().raw,
+            ": connected\n\n"
+        );
+
+        // Advance clock by 4 days (inside renewal window) and let several background auth ticks run.
+        clock_ms.store(t0 + (ttl * 4 / 7), Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Now advance past the original 7-day expiry: if stream auth recheck renewed the session, it would stay alive!
+        clock_ms.store(t0 + ttl + 5_000, Ordering::SeqCst);
+        let end = tokio::time::timeout(Duration::from_millis(500), body.frame())
+            .await
+            .expect("stream must close once original session TTL expires (not auto-renewed!)");
+        assert!(
+            end.is_none(),
+            "expected stream EOF after original session TTL expired, got {end:?}"
+        );
+
+        // Part B: Revocation MUST interrupt an in-progress replay AND a stalled slow send promptly (< 1s, not 10s send_timeout).
+        let t1 = clock_ms.load(Ordering::SeqCst);
+        let tok2 = state
+            .sessions
+            .create(
+                "alice",
+                Some(300_000),
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-a")),
+                    ..Default::default()
+                },
+                t1,
+            )
+            .await;
+
+        let epoch = usage.log_stream.current_epoch();
+        for i in 1..=200 {
+            publish_committed_row(
+                &usage,
+                json!({
+                    "id": format!("rep-{i}"),
+                    "request_id": format!("req-rep-{i}"),
+                    "created_at": format!("2026-12-19T08:40:{:02}.{:03}Z", (i / 1000) % 60, i % 1000),
+                    "user_id": "u-a",
+                    "model": "claude-sonnet-4-6",
+                    "status": 200
+                }),
+                &[],
+                None,
+                t1 + i,
+            );
+        }
+
+        // Open replay stream (`?after=<epoch>:0`) which queues 200 replay frames, exceeding the 64-frame SSE channel
+        // so the sender task blocks in slow-send while replay still has >130 frames left.
+        let res2 = open_stream(
+            &state,
+            &format!("/api/panel/usage-logs/stream?after={epoch}:0"),
+            Some(&tok2),
+            None,
+        )
+        .await;
+        assert_eq!(res2.status(), StatusCode::OK);
+        let mut body2 = res2.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body2).await.unwrap().raw,
+            ": connected\n\n"
+        );
+        // Let the producer fill the SSE channel buffer and block on send_sse_bytes.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Revoke session and notify auth revision while producer is blocked in replay/slow-send.
+        let revoked_at = Instant::now();
+        assert!(state.sessions.revoke(&tok2).await);
+        usage.log_stream.bump_auth_revision();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Drain whatever arrives after revocation: stream MUST terminate quickly and NOT deliver all 200 frames!
+        let mut received_after_revoke = 0usize;
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(2), body2.frame())
+                .await
+                .expect("stream must terminate promptly on revocation (not wait 10s send_timeout)");
+            match next {
+                Some(Ok(_)) => received_after_revoke += 1,
+                Some(Err(_)) | None => break,
+            }
+        }
+        assert!(
+            revoked_at.elapsed() < Duration::from_secs(2),
+            "revocation took too long: {:?}",
+            revoked_at.elapsed()
+        );
+        assert!(
+            received_after_revoke == 0,
+            "revoked session must receive 0 buffered/replayed frames after revocation, got {received_after_revoke}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p2_3_hub_drop_terminates_worker_without_arc_leak() {
+        let pool = gateway_store::build_pg_pool("postgres://localhost/unused", 1).expect("pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let live = Arc::new(crate::live_logs::LiveLogs::new());
+        let hub = crate::usage_log_stream::UsageLogStreamHub::new(
+            store,
+            live,
+            UsageLogStreamConfig::default(),
+        );
+        let weak = Arc::downgrade(&hub);
+        drop(hub);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "dropping UsageLogStreamHub must terminate its worker task without self-sender Arc cycle leak"
+        );
+    }
+
+    #[tokio::test]
+    async fn p2_3_close_all_during_replay_pg_wait_does_not_leak_stream() {
+        // Point PG pool to a non-routable / silent TCP socket that accepts but stalls PG startup
+        // so lookup_api_key_owners genuinely awaits while close_all() fires.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind blackhole tcp");
+        let addr = listener.local_addr().unwrap();
+        let _accept_task = tokio::spawn(async move {
+            if let Ok((sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                drop(sock);
+            }
+        });
+
+        let pool = gateway_store::build_pg_pool(
+            &format!("postgres://vm2api:test@127.0.0.1:{}/vm2api", addr.port()),
+            1,
+        )
+        .expect("pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let users = Arc::new(MemoryUsers::new());
+        users.upsert(PanelUserRecord {
+            id: "u-a".to_owned(),
+            username: "alice".to_owned(),
+            password_hash: crate::password::hash_password("pass-a"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("VM2API_API_KEY", "test-master-key"),
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+        ]));
+        let usage = Arc::new(UsageDeps::new(store));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            users,
+            Arc::new(MemorySessions::new()),
+        )
+        .usage(Arc::clone(&usage))
+        .build();
+        let now = state.now();
+        let tok_a = state
+            .sessions
+            .create(
+                "alice",
+                None,
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-a")),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await;
+
+        let ev1 = publish_committed_row(
+            &usage,
+            json!({
+                "id": "log-c1",
+                "request_id": "req-c1",
+                "created_at": "2026-12-19T08:50:01.000Z",
+                "user_id": null,
+                "api_key_id": "key-a",
+                "model": "claude-sonnet-4-6",
+                "status": 200
+            }),
+            &[],
+            Some("u-a"),
+            now,
+        )
+        .unwrap();
+        publish_committed_row(
+            &usage,
+            json!({
+                "id": "log-c2",
+                "request_id": "req-c2",
+                "created_at": "2026-12-19T08:50:02.000Z",
+                "user_id": null,
+                "api_key_id": "key-a",
+                "model": "claude-sonnet-4-6",
+                "status": 200
+            }),
+            &[],
+            Some("u-a"),
+            now + 1,
+        )
+        .unwrap();
+
+        let state_closer = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            state_closer.streams.close_all();
+        });
+
+        let started = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            open_stream(
+                &state,
+                &format!("/api/panel/usage-logs/stream?after={}", ev1.cursor),
+                Some(&tok_a),
+                None,
+            ),
+        )
+        .await
+        .expect("close_all() during replay PG wait must abort handler promptly");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "handler stalled despite close_all()"
+        );
+        assert_ne!(res.status(), StatusCode::OK);
+        assert_eq!(state.streams.open_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn p1_2_non_recent_only_recheck_exhaustion_resets_instead_of_fake_terminal() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+
+        let schema = format!(
+            "usage_logs_p1_2_{}_{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        );
+        let (admin_client, admin_conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect pg");
+        tokio::spawn(async move {
+            let _ = admin_conn.await;
+        });
+        admin_client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(scoped_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run migrations");
+        let pool = gateway_store::build_pg_pool(&scoped_url, 2).expect("pg pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let usage = Arc::new(UsageDeps::with_stream_config(
+            store,
+            UsageLogStreamConfig {
+                batch_window: Duration::from_millis(10),
+                recheck_base_delay: Duration::from_millis(20),
+                recheck_max_attempts: 2,
+                ..UsageLogStreamConfig::default()
+            },
+        ));
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("VM2API_API_KEY", "test-master-key"),
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+        ]));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .usage(Arc::clone(&usage))
+        .build();
+
+        let res = open_stream(&state, "/api/panel/usage-logs/stream", None, None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut body = res.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body).await.unwrap().raw,
+            ": connected\n\n"
+        );
+
+        // Normal (non-recent-only) live:recent payload whose row never committed to PG:
+        // after recheck exhaustion, MUST reset epoch (snapshot_required), NOT emit a fake terminal log!
+        let mut fallbacks = HashMap::new();
+        fallbacks.insert(
+            "req-uncommitted-normal".to_owned(),
+            json!({
+                "request_id": "req-uncommitted-normal",
+                "in_flight": false,
+                "status": 200,
+                "model": "claude-sonnet-4-6",
+                "created_at": "2026-12-19T09:00:00.000Z"
+            }),
+        );
+        usage.log_stream.notify_committed_ids(
+            vec!["req-uncommitted-normal".into()],
+            true,
+            fallbacks,
+        );
+
+        let frame = read_sse_frame(&mut body)
+            .await
+            .expect("expected snapshot_required after normal recheck exhaustion");
+        assert_eq!(
+            frame.event.as_deref(),
+            Some("snapshot_required"),
+            "non-recent-only recheck exhaustion must reset instead of emitting fake terminal: {frame:?}"
+        );
+
+        let _ = admin_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn p1_4_pg_read_failure_backs_off_and_resets_without_hot_loop() {
+        let h = make_harness(UsageLogStreamConfig {
+            batch_window: Duration::from_millis(10),
+            recheck_base_delay: Duration::from_millis(40),
+            recheck_max_attempts: 2,
+            ..UsageLogStreamConfig::default()
+        });
+        let res = open_stream(&h.state, "/api/panel/usage-logs/stream", None, None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut body = res.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body).await.unwrap().raw,
+            ": connected\n\n"
+        );
+
+        // Unreachable PG pool -> initial batch read fails; must re-enqueue with bounded backoff,
+        // NOT drop silently and NOT hot-loop, and must reset epoch when retries exhaust.
+        h.usage
+            .log_stream
+            .notify_committed_ids(vec!["req-pg-err-1".into()], false, HashMap::new());
+
+        let frame = read_sse_frame(&mut body)
+            .await
+            .expect("expected snapshot_required when PG read retries exhaust");
+        assert_eq!(frame.event.as_deref(), Some("snapshot_required"));
+
+        let snap = h.usage.log_stream.metrics_snapshot();
+        let queries = snap["pg_batch_queries"].as_u64().unwrap();
+        assert!(
+            (2..=5).contains(&queries),
+            "PG retries must use bounded backoff without hot-looping, got pg_batch_queries={queries}"
+        );
+        assert!(snap["epoch_resets"].as_u64().unwrap() >= 1);
+    }
+
+    #[tokio::test]
+    async fn p1_5_pg_inflight_whose_terminal_is_muted_or_filtered_emits_log_remove() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+
+        let schema = format!(
+            "usage_logs_p1_5_{}_{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        );
+        let (admin_client, admin_conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect pg");
+        tokio::spawn(async move {
+            let _ = admin_conn.await;
+        });
+        admin_client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(scoped_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run migrations");
+        let pool = gateway_store::build_pg_pool(&scoped_url, 4).expect("pg pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let users = Arc::new(MemoryUsers::new());
+        users.upsert(PanelUserRecord {
+            id: "u-a".to_owned(),
+            username: "alice".to_owned(),
+            password_hash: crate::password::hash_password("pass-a"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        users.upsert(PanelUserRecord {
+            id: "u-b".to_owned(),
+            username: "bob".to_owned(),
+            password_hash: crate::password::hash_password("pass-b"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        let usage = Arc::new(UsageDeps::new(store));
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("VM2API_API_KEY", "test-master-key"),
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+        ]));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            users,
+            Arc::new(MemorySessions::new()),
+        )
+        .usage(Arc::clone(&usage))
+        .build();
+        let now = state.now();
+        let tok_a = state
+            .sessions
+            .create(
+                "alice",
+                None,
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-a")),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await;
+        let tok_b = state
+            .sessions
+            .create(
+                "bob",
+                None,
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-b")),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await;
+
+        // Default stream mutes error_class="auth".
+        let res_a = open_stream(&state, "/api/panel/usage-logs/stream", Some(&tok_a), None).await;
+        assert_eq!(res_a.status(), StatusCode::OK);
+        let mut body_a = res_a.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_a).await.unwrap().raw,
+            ": connected\n\n"
+        );
+        let res_b = open_stream(&state, "/api/panel/usage-logs/stream", Some(&tok_b), None).await;
+        assert_eq!(res_b.status(), StatusCode::OK);
+        let mut body_b = res_b.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_b).await.unwrap().raw,
+            ": connected\n\n"
+        );
+
+        // Emit in-flight event for u-a.
+        usage.log_stream.notify_inflight(
+            "req-muted-term-1".into(),
+            json!({
+                "request_id": "req-muted-term-1",
+                "in_flight": true,
+                "user_id": "u-a",
+                "model": "claude-sonnet-4-6",
+                "created_at": "2026-12-19T09:05:00.000Z"
+            }),
+            now,
+        );
+        usage.log_stream.flush_pending().await;
+
+        let inf_frame = read_sse_frame(&mut body_a).await.expect("a inflight");
+        assert_eq!(inf_frame.event.as_deref(), Some("log"));
+        let inflight_cursor = inf_frame.id.clone().expect("inflight cursor");
+        let inf_json: Value = serde_json::from_str(inf_frame.data.as_deref().unwrap()).unwrap();
+        assert_eq!(inf_json["inFlight"], true);
+
+        // Commit terminal row in PG with 401 auth error (muted by default).
+        let c = pool.get().await.expect("pg client");
+        c.batch_execute(
+            "INSERT INTO usage_logs (id, request_id, created_at, user_id, model, status, error_code, error_message)
+             VALUES ('ul-muted-1', 'req-muted-term-1', '2026-12-19T09:05:00.500Z', 'u-a', 'claude-sonnet-4-6', 401, 'invalid_api_key', 'unauthorized');",
+        )
+        .await
+        .expect("insert muted terminal row");
+        usage.log_stream.notify_committed_ids(
+            vec!["req-muted-term-1".into()],
+            false,
+            HashMap::new(),
+        );
+        usage.log_stream.flush_pending().await;
+
+        // A MUST receive `event: log_remove` so the in-flight row does not hang forever.
+        let rem_frame = read_sse_frame(&mut body_a)
+            .await
+            .expect("expected log_remove frame for muted terminal of sent inflight");
+        assert_eq!(rem_frame.event.as_deref(), Some("log_remove"));
+        let rem_json: Value = serde_json::from_str(rem_frame.data.as_deref().unwrap()).unwrap();
+        assert_eq!(rem_json["requestId"], "req-muted-term-1");
+
+        // B MUST NOT receive anything (no cross-tenant requestId leak!).
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), body_b.frame())
+                .await
+                .is_err(),
+            "B must NOT receive log_remove for A's request"
+        );
+
+        // Reconnect replay after `inflight_cursor` MUST also emit `log_remove` for A!
+        let res_a2 = open_stream(
+            &state,
+            &format!("/api/panel/usage-logs/stream?after={inflight_cursor}"),
+            Some(&tok_a),
+            None,
+        )
+        .await;
+        assert_eq!(res_a2.status(), StatusCode::OK);
+        let mut body_a2 = res_a2.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_a2).await.unwrap().raw,
+            ": connected\n\n"
+        );
+        let rem_replay = read_sse_frame(&mut body_a2)
+            .await
+            .expect("expected log_remove on replay after inflight cursor");
+        assert_eq!(rem_replay.event.as_deref(), Some("log_remove"));
+        let rem_replay_json: Value =
+            serde_json::from_str(rem_replay.data.as_deref().unwrap()).unwrap();
+        assert_eq!(rem_replay_json["requestId"], "req-muted-term-1");
+
+        let _ = admin_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn p1_6_same_window_inflight_and_recent_preserve_two_phase_order() {
+        let h = make_harness(UsageLogStreamConfig {
+            batch_window: Duration::from_millis(60),
+            ..UsageLogStreamConfig::default()
+        });
+        let now = h.state.now();
+        let res = open_stream(&h.state, "/api/panel/usage-logs/stream", None, None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut body = res.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body).await.unwrap().raw,
+            ": connected\n\n"
+        );
+
+        // Enqueue both Inflight and LiveRecent for the same request_id inside one batch window.
+        h.usage.log_stream.notify_inflight(
+            "req-two-phase-1".into(),
+            json!({
+                "request_id": "req-two-phase-1",
+                "in_flight": true,
+                "model": "claude-sonnet-4-6",
+                "created_at": "2026-12-19T09:10:00.000Z"
+            }),
+            now,
+        );
+        h.usage.log_stream.notify_live_recent(
+            "req-two-phase-1".into(),
+            json!({
+                "request_id": "req-two-phase-1",
+                "in_flight": false,
+                "model": "claude-sonnet-4-6",
+                "status": 200,
+                "created_at": "2026-12-19T09:10:00.010Z"
+            }),
+            now + 10,
+        );
+        h.usage.log_stream.flush_pending().await;
+
+        let f1 = read_sse_frame(&mut body).await.expect("first frame");
+        let f2 = read_sse_frame(&mut body)
+            .await
+            .expect("second frame (must not be overwritten in same window!)");
+        let d1: Value = serde_json::from_str(f1.data.as_deref().unwrap()).unwrap();
+        let d2: Value = serde_json::from_str(f2.data.as_deref().unwrap()).unwrap();
+        assert_eq!(d1["requestId"], "req-two-phase-1");
+        assert_eq!(d1["inFlight"], true, "first frame must be inFlight=true");
+        assert_eq!(d2["requestId"], "req-two-phase-1");
+        assert_eq!(d2["inFlight"], false, "second frame must be inFlight=false");
+    }
+
+    #[tokio::test]
+    async fn p1_7_oversized_single_frame_never_exceeds_ring_budget_and_resets_epoch() {
+        let h = make_harness(UsageLogStreamConfig {
+            ring_max_bytes: 512,
+            ..UsageLogStreamConfig::default()
+        });
+        let now = h.state.now();
+        let res = open_stream(&h.state, "/api/panel/usage-logs/stream", None, None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut body = res.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body).await.unwrap().raw,
+            ": connected\n\n"
+        );
+
+        let huge_msg = "x".repeat(2048);
+        let before_epoch = h.usage.log_stream.current_epoch();
+        publish_committed_row(
+            &h.usage,
+            json!({
+                "id": "ul-huge-1",
+                "request_id": "req-huge-1",
+                "created_at": "2026-12-19T09:12:00.000Z",
+                "model": "claude-sonnet-4-6",
+                "status": 500,
+                "error_message": huge_msg
+            }),
+            &[],
+            None,
+            now,
+        );
+
+        let snap = h.usage.log_stream.metrics_snapshot();
+        let ring_bytes = snap["ring_bytes"].as_u64().unwrap();
+        assert!(
+            ring_bytes <= 512,
+            "single oversized frame must NOT exceed ring_max_bytes=512, got ring_bytes={ring_bytes}"
+        );
+        assert_ne!(
+            h.usage.log_stream.current_epoch(),
+            before_epoch,
+            "oversized single frame must rotate epoch"
+        );
+        let frame = read_sse_frame(&mut body)
+            .await
+            .expect("expected snapshot_required on oversized frame");
+        assert_eq!(frame.event.as_deref(), Some("snapshot_required"));
+    }
+
+    #[tokio::test]
+    async fn p2_4_conflict_409_body_strictly_two_fields() {
+        let state = test_panel_state();
+        let res = open_stream(
+            &state,
+            "/api/panel/usage-logs/stream?after=invalid-cursor",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let body: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "ok": false,
+                "code": "snapshot_required"
+            }),
+            "409 body MUST strictly contain only `ok` and `code`, got: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p2_1_pg_filter_parity_2xx_error_code_and_like_wildcards() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+
+        let schema = format!(
+            "usage_logs_p2_1_{}_{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        );
+        let (admin_client, admin_conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect pg");
+        tokio::spawn(async move {
+            let _ = admin_conn.await;
+        });
+        admin_client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(scoped_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run migrations");
+        let pool = gateway_store::build_pg_pool(&scoped_url, 2).expect("pg pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let c = pool.get().await.expect("pg client");
+        c.batch_execute(
+            "INSERT INTO usage_logs (id, request_id, created_at, path, model, status, error_code)
+             VALUES
+               ('ul-p21-1', 'req-2xx-err', '2026-12-19T09:20:01.000Z', '/v1/messages', 'claude-sonnet-4-6', 200, 'stream_truncated'),
+               ('ul-p21-2', 'req-like-lit', '2026-12-19T09:20:02.000Z', '/v1/a_b/messages', 'claude-sonnet-4-6', 200, NULL),
+               ('ul-p21-3', 'req-like-wild', '2026-12-19T09:20:03.000Z', '/v1/axb/messages', 'claude-sonnet-4-6', 200, NULL);",
+        )
+        .await
+        .expect("seed rows");
+
+        let view = store.usage_logs_view(None);
+        let all_rows = view
+            .fetch_by_request_ids(&[
+                "req-2xx-err".into(),
+                "req-like-lit".into(),
+                "req-like-wild".into(),
+            ])
+            .await
+            .expect("fetch rows")
+            .rows;
+        assert_eq!(all_rows.len(), 3);
+
+        let check_case = |filters: serde_json::Map<String, Value>| {
+            let compiled = CompiledStreamFilter::compile(&filters, &["auth".to_owned()]);
+            let mut matched: Vec<String> = all_rows
+                .iter()
+                .filter(|raw| {
+                    let ev = crate::usage_log_stream::UsageLogStreamEvent {
+                        request_id: raw["request_id"].as_str().unwrap_or("").to_owned(),
+                        version: 1,
+                        in_flight: false,
+                        created_at_ms: 0,
+                        row_id: raw["id"].as_str().unwrap_or("").to_owned(),
+                        raw_row: Arc::new((*raw).clone()),
+                        api_key_owner: None,
+                        projected_json: Arc::new("{}".to_owned()),
+                        approx_bytes: 64,
+                    };
+                    compiled.matches(&ev, KeyOwnerCheck::PublishTime)
+                })
+                .map(|r| r["request_id"].as_str().unwrap().to_owned())
+                .collect();
+            matched.sort();
+            matched
+        };
+
+        // 1. errors_only=1 MUST match 2xx-with-error_code identically to PG list_batch.
+        let mut f_err = serde_json::Map::new();
+        f_err.insert("errors_only".into(), json!(true));
+        let mut pg_err: Vec<String> = view
+            .list_batch(&f_err)
+            .await
+            .expect("pg errors_only")
+            .rows
+            .iter()
+            .map(|r| r["request_id"].as_str().unwrap().to_owned())
+            .collect();
+        pg_err.sort();
+        assert_eq!(pg_err, vec!["req-2xx-err"]);
+        assert_eq!(
+            check_case(f_err),
+            pg_err,
+            "stream filter must match PG SQL on 2xx-with-error_code"
+        );
+
+        // 2. q=a_b MUST match LIKE `_` wildcard identically to PG list_batch.
+        let mut f_like = serde_json::Map::new();
+        f_like.insert("q".into(), json!("a_b"));
+        let mut pg_like: Vec<String> = view
+            .list_batch(&f_like)
+            .await
+            .expect("pg like _")
+            .rows
+            .iter()
+            .map(|r| r["request_id"].as_str().unwrap().to_owned())
+            .collect();
+        pg_like.sort();
+        assert_eq!(pg_like, vec!["req-like-lit", "req-like-wild"]);
+        assert_eq!(
+            check_case(f_like),
+            pg_like,
+            "stream filter must match PG SQL on LIKE `_` wildcard"
+        );
+
+        // 3. q=v1%x%messages MUST match LIKE `%` wildcard identically to PG list_batch.
+        let mut f_pct = serde_json::Map::new();
+        f_pct.insert("q".into(), json!("v1%x%messages"));
+        let mut pg_pct: Vec<String> = view
+            .list_batch(&f_pct)
+            .await
+            .expect("pg like %")
+            .rows
+            .iter()
+            .map(|r| r["request_id"].as_str().unwrap().to_owned())
+            .collect();
+        pg_pct.sort();
+        assert_eq!(pg_pct, vec!["req-like-wild"]);
+        assert_eq!(
+            check_case(f_pct),
+            pg_pct,
+            "stream filter must match PG SQL on LIKE `%` wildcard"
+        );
+
+        let _ = admin_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn p2_5_pg_empty_request_id_uses_row_id_locator_and_delivers_sse() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+
+        let schema = format!(
+            "usage_logs_p2_5_{}_{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        );
+        let (admin_client, admin_conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect pg");
+        tokio::spawn(async move {
+            let _ = admin_conn.await;
+        });
+        admin_client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(scoped_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run migrations");
+        let pool = gateway_store::build_pg_pool(&scoped_url, 2).expect("pg pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let usage = Arc::new(UsageDeps::new(store));
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("VM2API_API_KEY", "test-master-key"),
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+        ]));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .usage(Arc::clone(&usage))
+        .build();
+
+        let sink = gateway_store::GatewayLogSink::new(
+            gateway_store::StoreDatabase::Postgres(pool),
+            gateway_store::LogSinkConfig {
+                auto_spawn_worker: false,
+                ..gateway_store::LogSinkConfig::default()
+            },
+        );
+        let stream_obs = Arc::clone(&usage.log_stream);
+        sink.attach_commit_observer(Arc::new(move |batch| {
+            stream_obs.notify_committed_locators(
+                batch.request_ids,
+                batch.row_ids,
+                false,
+                HashMap::new(),
+            );
+        }));
+
+        let res = open_stream(&state, "/api/panel/usage-logs/stream", None, None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut body = res.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body).await.unwrap().raw,
+            ": connected\n\n"
+        );
+
+        use gateway_store::LogSink as _;
+        sink.enqueue_usage(gateway_store::UsageLogRow {
+            id: "ul-empty-req-1".into(),
+            request_id: String::new(),
+            created_at: "2026-12-19T09:25:00.000Z".into(),
+            model: Some("claude-sonnet-4-6".into()),
+            status: Some(200),
+            ..gateway_store::UsageLogRow::default()
+        });
+        let (u_ok, _, _, errs) = sink.flush_one_batch().await;
+        assert_eq!((u_ok, errs), (1, 0));
+        usage.log_stream.flush_pending().await;
+
+        let frame = read_sse_frame(&mut body)
+            .await
+            .expect("empty request_id row must still be hydrated by row id locator and emitted");
+        assert_eq!(frame.event.as_deref(), Some("log"));
+        let row: Value = serde_json::from_str(frame.data.as_deref().unwrap()).unwrap();
+        assert_eq!(row["id"], "ul-empty-req-1");
+        assert!(row["requestId"].is_null(), "requestId should remain null");
 
         let _ = admin_client
             .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))

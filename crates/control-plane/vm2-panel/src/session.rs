@@ -306,6 +306,49 @@ impl SessionService {
         Some(entry)
     }
 
+    /// Read-only session verification for background/long-lived streams (e.g. SSE re-checks).
+    /// Unlike [`Self::verify`], this NEVER performs sliding renewal, NEVER writes/prunes PG, and
+    /// NEVER mutates `neg_cache` or `fallback`.
+    pub async fn verify_readonly(&self, token: &str, now: i64) -> Option<SessionEntry> {
+        if !token.starts_with(PANEL_TOKEN_PREFIX) {
+            return None;
+        }
+        let hash = hash_key(token);
+        if self
+            .neg_cache
+            .lock()
+            .get(&hash)
+            .copied()
+            .is_some_and(|exp| now < exp)
+        {
+            return None;
+        }
+        let mut entry = match self.backend.read(&hash).await {
+            Ok(Some(row)) => {
+                if now > row.exp_ms {
+                    return None;
+                }
+                Some(from_row(row))
+            }
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(error = %e, "panel session pg read degraded (readonly)");
+                None
+            }
+        };
+        if entry.is_none() {
+            entry = self
+                .fallback
+                .lock()
+                .get(&hash)
+                .cloned()
+                .filter(|e| now <= e.exp);
+        }
+        let mut entry = entry?;
+        self.resolve_role(&mut entry).await;
+        Some(entry)
+    }
+
     async fn revoke_hash(&self, hash: &str, _known_user: Option<&str>) -> bool {
         match self.backend.delete(hash).await {
             Ok(user) => user.is_some(),

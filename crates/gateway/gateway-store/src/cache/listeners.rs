@@ -455,6 +455,30 @@ pub fn spawn_redis_reconnect_supervisor(
     })
 }
 
+const USAGE_LOGS_PUSH_CHANNEL_CAP: usize = 512;
+const USAGE_LOGS_PUSH_MAX_BYTES: usize = 4 * 1024 * 1024;
+const USAGE_LOGS_PUSH_MAX_SINGLE_BYTES: usize = 512 * 1024;
+
+fn approx_push_bytes(info: &redis::PushInfo) -> usize {
+    fn val_bytes(v: &redis::Value) -> usize {
+        match v {
+            redis::Value::BulkString(b) => b.len() + 24,
+            redis::Value::SimpleString(s) => s.len() + 24,
+            redis::Value::Array(items) | redis::Value::Set(items) => {
+                24 + items.iter().map(val_bytes).sum::<usize>()
+            }
+            redis::Value::Map(pairs) => {
+                24 + pairs
+                    .iter()
+                    .map(|(k, v)| val_bytes(k) + val_bytes(v))
+                    .sum::<usize>()
+            }
+            _ => 32,
+        }
+    }
+    64 + info.data.iter().map(val_bytes).sum::<usize>()
+}
+
 /// Lifecycle and hint events emitted by the shared per-process Redis Pub/Sub subscriber for
 /// `{key_prefix}usage_logs:committed`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -464,12 +488,17 @@ pub enum RedisUsageLogsEvent {
     Connected { reconnected: bool },
     /// Pub/Sub connection dropped or failed to establish.
     Disconnected,
+    /// Bounded push queue or single-frame byte budget overflowed; continuity cannot be proven.
+    Overflow,
     /// Batch of committed / live-recent request IDs published by some gateway instance.
     Hint {
         source: String,
+        seq: Option<u64>,
         ts_ms: i64,
         ids: Vec<String>,
+        row_ids: Vec<String>,
         live_recent_only: bool,
+        gap: bool,
     },
 }
 
@@ -478,11 +507,17 @@ struct UsageLogsHintPayload {
     #[serde(default)]
     source: String,
     #[serde(default)]
+    seq: Option<u64>,
+    #[serde(default)]
     ts: i64,
     #[serde(default)]
     ids: Vec<String>,
     #[serde(default)]
+    row_ids: Vec<String>,
+    #[serde(default)]
     live_recent_only: bool,
+    #[serde(default)]
+    gap: bool,
 }
 
 /// Spawn a dedicated auto-reconnecting Redis Pub/Sub subscriber on
@@ -520,11 +555,45 @@ pub fn spawn_redis_usage_logs_subscriber(
                 }
             };
 
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, mut rx) =
+                tokio::sync::mpsc::channel::<(redis::PushInfo, usize)>(USAGE_LOGS_PUSH_CHANNEL_CAP);
+            let queued_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let overflow_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let overflow_notify = Arc::new(tokio::sync::Notify::new());
+            let sender_bytes = Arc::clone(&queued_bytes);
+            let sender_overflow = Arc::clone(&overflow_flag);
+            let sender_notify = Arc::clone(&overflow_notify);
             let cfg = AsyncConnectionConfig::new()
                 .set_connection_timeout(cache.connect_timeout())
                 .set_response_timeout(cache.command_timeout())
-                .set_push_sender(tx);
+                .set_push_sender(move |msg: redis::PushInfo| {
+                    let bytes = approx_push_bytes(&msg);
+                    if bytes > USAGE_LOGS_PUSH_MAX_SINGLE_BYTES {
+                        sender_overflow.store(true, std::sync::atomic::Ordering::Release);
+                        sender_notify.notify_one();
+                        return Ok(());
+                    }
+                    let prev = sender_bytes.fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
+                    if prev.saturating_add(bytes) > USAGE_LOGS_PUSH_MAX_BYTES {
+                        sender_bytes.fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
+                        sender_overflow.store(true, std::sync::atomic::Ordering::Release);
+                        sender_notify.notify_one();
+                        return Ok(());
+                    }
+                    match tx.try_send((msg, bytes)) {
+                        Ok(()) => Ok(()),
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            sender_bytes.fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
+                            sender_overflow.store(true, std::sync::atomic::Ordering::Release);
+                            sender_notify.notify_one();
+                            Ok(())
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            sender_bytes.fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
+                            Err(redis::aio::SendError)
+                        }
+                    }
+                });
 
             let conn_res = tokio::time::timeout(
                 cache.connect_timeout(),
@@ -601,38 +670,60 @@ pub fn spawn_redis_usage_logs_subscriber(
 
             let mut should_exit = false;
             loop {
+                if overflow_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    tracing::warn!("redis usage_logs pubsub push queue overflowed; resetting");
+                    on_event(RedisUsageLogsEvent::Overflow);
+                    break;
+                }
                 tokio::select! {
+                    biased;
                     res = shutdown.changed() => {
                         if res.is_err() || *shutdown.borrow() {
                             should_exit = true;
                             break;
                         }
                     }
+                    _ = overflow_notify.notified() => {
+                        if overflow_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            tracing::warn!("redis usage_logs pubsub push queue overflowed; resetting");
+                            on_event(RedisUsageLogsEvent::Overflow);
+                            break;
+                        }
+                    }
                     maybe_push = rx.recv() => {
                         match maybe_push {
-                            Some(push) => match push.kind {
-                                PushKind::Message => {
-                                    if let Some(payload) = extract_push_message_payload(&push.data) {
-                                        if let Ok(parsed) =
-                                            serde_json::from_str::<UsageLogsHintPayload>(&payload)
-                                        {
-                                            if !parsed.ids.is_empty() {
-                                                on_event(RedisUsageLogsEvent::Hint {
-                                                    source: parsed.source,
-                                                    ts_ms: parsed.ts,
-                                                    ids: parsed.ids,
-                                                    live_recent_only: parsed.live_recent_only,
-                                                });
+                            Some((push, bytes)) => {
+                                queued_bytes.fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
+                                match push.kind {
+                                    PushKind::Message => {
+                                        if let Some(payload) = extract_push_message_payload(&push.data) {
+                                            if let Ok(parsed) =
+                                                serde_json::from_str::<UsageLogsHintPayload>(&payload)
+                                            {
+                                                if parsed.gap
+                                                    || !parsed.ids.is_empty()
+                                                    || !parsed.row_ids.is_empty()
+                                                {
+                                                    on_event(RedisUsageLogsEvent::Hint {
+                                                        source: parsed.source,
+                                                        seq: parsed.seq,
+                                                        ts_ms: parsed.ts,
+                                                        ids: parsed.ids,
+                                                        row_ids: parsed.row_ids,
+                                                        live_recent_only: parsed.live_recent_only,
+                                                        gap: parsed.gap,
+                                                    });
+                                                }
                                             }
                                         }
                                     }
+                                    PushKind::Disconnection => {
+                                        tracing::warn!("redis usage_logs pubsub disconnected, reconnecting");
+                                        break;
+                                    }
+                                    _ => {}
                                 }
-                                PushKind::Disconnection => {
-                                    tracing::warn!("redis usage_logs pubsub disconnected, reconnecting");
-                                    break;
-                                }
-                                _ => {}
-                            },
+                            }
                             None => break,
                         }
                     }

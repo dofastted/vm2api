@@ -546,6 +546,13 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
                 u.log_stream.bump_auth_revision();
             }
         }
+        if method != "GET"
+            && (path.starts_with("/api/panel/api-keys") || path.starts_with("/api/panel/keys"))
+        {
+            if let Some(u) = state.usage.as_ref() {
+                u.log_stream.notify_key_ownership_changed();
+            }
+        }
         if let Ok(plan) = mutation_plan(&method, &path) {
             let sync = should_sync_scheduler(&method, &path);
             if plan.is_some() || sync {

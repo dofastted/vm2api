@@ -23,15 +23,13 @@ use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
-use vm2_core::errors::class as ec;
 use vm2_store::Store;
-use vm2_store::jscompat_local::{
-    js_trim, parse_date_ms, to_js_string, to_number, truthy, utf16_prefix,
-};
+use vm2_store::jscompat_local::{js_trim, parse_date_ms, to_js_string, truthy};
+use vm2_store::usage_logs_view::{Built, build_filter_with};
 
 pub const DEFAULT_RING_CAPACITY: usize = 2_000;
 pub const DEFAULT_RING_MAX_AGE_MS: i64 = 120_000;
@@ -45,8 +43,11 @@ pub const DEFAULT_AUTH_RECHECK_INTERVAL_MS: u64 = 5_000;
 const DEDUP_CACHE_MAX_ENTRIES: usize = 16_384;
 const DEFAULT_RECHECK_MAX_ATTEMPTS: u8 = 3;
 const DEFAULT_RECHECK_BASE_DELAY_MS: u64 = 250;
+const DEFAULT_RECHECK_MAX_DELAY_MS: u64 = 5_000;
 const DEFAULT_RECHECK_MAX_ENTRIES: usize = 2_048;
-const UPSTREAM_RISK_STATUSES: [f64; 4] = [400.0, 401.0, 403.0, 422.0];
+const DEFAULT_RECHECK_MAX_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_PENDING_MAX_ENTRIES: usize = 4_096;
+const DEFAULT_PENDING_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Tuning parameters for [`UsageLogStreamHub`].
 #[derive(Clone, Debug)]
@@ -63,6 +64,9 @@ pub struct UsageLogStreamConfig {
     pub recheck_max_attempts: u8,
     pub recheck_base_delay: Duration,
     pub recheck_max_entries: usize,
+    pub recheck_max_bytes: usize,
+    pub pending_max_entries: usize,
+    pub pending_max_bytes: usize,
 }
 
 impl Default for UsageLogStreamConfig {
@@ -80,6 +84,9 @@ impl Default for UsageLogStreamConfig {
             recheck_max_attempts: DEFAULT_RECHECK_MAX_ATTEMPTS,
             recheck_base_delay: Duration::from_millis(DEFAULT_RECHECK_BASE_DELAY_MS),
             recheck_max_entries: DEFAULT_RECHECK_MAX_ENTRIES,
+            recheck_max_bytes: DEFAULT_RECHECK_MAX_BYTES,
+            pending_max_entries: DEFAULT_PENDING_MAX_ENTRIES,
+            pending_max_bytes: DEFAULT_PENDING_MAX_BYTES,
         }
     }
 }
@@ -196,18 +203,11 @@ pub enum BroadcastItem {
     SnapshotRequired,
 }
 
-/// Exact HTTP 409 body for pre-header `snapshot_required` rejections.
-pub fn snapshot_required_409_body(err: &SnapshotRequired) -> Value {
+/// Exact HTTP 409 body for pre-header `snapshot_required` rejections (strictly two fields).
+pub fn snapshot_required_409_body(_err: &SnapshotRequired) -> Value {
     json!({
         "ok": false,
         "code": "snapshot_required",
-        "error": {
-            "code": "snapshot_required",
-            "message": err.message,
-            "current_epoch": err.current_epoch,
-            "oldest_seq": err.oldest_seq,
-            "latest_seq": err.latest_seq,
-        }
     })
 }
 
@@ -217,6 +217,20 @@ pub fn snapshot_required_sse_frame() -> SseFrame {
         id: None,
         event: Some("snapshot_required".to_owned()),
         data: r#"{"code":"snapshot_required"}"#.to_owned(),
+    }
+}
+
+/// Exact mid-stream SSE frame emitted when a previously-delivered in-flight row finishes into a
+/// terminal state that is muted or no longer matches the subscriber's filter.
+pub fn log_remove_sse_frame(cursor: &str, request_id: &str) -> SseFrame {
+    SseFrame::Event {
+        id: Some(cursor.to_owned()),
+        event: Some("log_remove".to_owned()),
+        data: json!({
+            "requestId": request_id,
+            "request_id": request_id,
+        })
+        .to_string(),
     }
 }
 
@@ -235,335 +249,65 @@ pub fn usage_logs_stream_after(search: &str, last_event_id: &str) -> Option<Stri
 
 // ------------------------------------------------------------------------------ compiled filter
 
-/// Compiled in-memory representation of `usage_log_filters` (`P/usage.rs:258` +
-/// `S/usage_logs_view.rs:371`), ignoring pagination parameters (`limit`, `cursor_created_at`,
-/// `cursor_id`).
-#[derive(Clone, Debug)]
+/// Compiled stream filter delegating directly to `vm2_store::usage_logs_view::Built` so SSE
+/// filtering shares one single source of truth with `GET /api/panel/usage-logs` SQL + `keep()`.
+#[derive(Clone)]
 pub struct CompiledStreamFilter {
     pub owner_user_id: Option<String>,
-    user_id: Option<String>,
-    key_id: Option<String>,
-    vm_id: Option<String>,
-    account_id: Option<String>,
-    session_ids: Option<Vec<String>>,
-    endpoint: Option<String>,
-    protocol: Option<String>,
-    via: Option<String>,
-    final_state: Option<String>,
-    request_id: Option<String>,
-    model: Option<String>,
-    status_code: Option<f64>,
-    exclude_status_200: bool,
-    upstream_risk_errors: bool,
-    upstream_400: bool,
-    model_mismatch: bool,
-    min_attempt_count: Option<f64>,
-    debug_only: bool,
-    errors_only: bool,
-    failed_only: bool,
-    start_time_ms: Option<i64>,
-    end_time_ms: Option<i64>,
-    q_needle: Option<String>,
-    error_class: Option<String>,
-    blocked_classes: Vec<String>,
+    built: Arc<Built>,
 }
 
-fn fstr(fl: &Map<String, Value>, k: &str) -> Option<String> {
-    fl.get(k)
-        .filter(|v| truthy(v))
-        .map(to_js_string)
-        .filter(|s| !s.is_empty())
-}
-
-fn clamp_filter_int(fl: &Map<String, Value>, k: &str, max: i64) -> Option<i64> {
-    let v = fl
-        .get(k)
-        .filter(|v| !v.is_null() && v.as_str() != Some(""))?;
-    let n = to_number(v).trunc();
-    n.is_finite().then(|| (n as i64).clamp(0, max))
-}
-
-fn muted_classes_for(fl: &Map<String, Value>, defaults: &[String]) -> Vec<String> {
-    if fl.get("error_class").is_some_and(truthy) || fl.get("include_muted").is_some_and(truthy) {
-        return Vec::new();
-    }
-    let raw = fstr(fl, "exclude_error_class").unwrap_or_default();
-    let mut explicit = Vec::new();
-    for p in raw.split(',').map(|s| js_trim(s).to_owned()) {
-        if !p.is_empty() && !explicit.contains(&p) {
-            explicit.push(p);
-        }
-    }
-    if explicit.is_empty() {
-        defaults.to_vec()
-    } else {
-        explicit
-    }
+/// How [`CompiledStreamFilter::matches`] evaluates `api_key_id` tenant ownership.
+///
+/// Never uses `Option` so callers cannot accidentally fall back to publish-time ownership when a
+/// PG lookup errors (fail-closed tenant isolation).
+#[derive(Clone, Copy, Debug)]
+pub enum KeyOwnerCheck<'a> {
+    /// Authoritative current owners from PG (`SELECT id, user_id FROM api_keys WHERE deleted_at IS NULL`).
+    /// NEVER falls back to publish-time `ev.api_key_owner`.
+    Authoritative(&'a HashMap<String, String>),
+    /// Trust `ev.api_key_owner` populated by the publisher from PG (which itself fails closed to
+    /// `None` whenever owner lookup fails or times out).
+    PublishTime,
+    /// Fail-closed: deny all rows that rely solely on `api_key_id` ownership.
+    FailClosed,
 }
 
 impl CompiledStreamFilter {
-    /// Compile `filters` (from `usage_log_filters`) with `default_muted`.
+    /// Compile `filters` (from `usage_log_filters`) with `default_muted` via `build_filter_with`.
     /// Explicitly ignores `limit`, `cursor_created_at`, and `cursor_id`.
     pub fn compile(fl: &Map<String, Value>, default_muted: &[String]) -> Self {
-        let owner_user_id = fstr(fl, "owner_user_id")
-            .map(|s| js_trim(&s).to_owned())
-            .filter(|s| !s.is_empty());
-        let key_id = fl
-            .get("key_id")
-            .filter(|v| !v.is_null())
-            .or_else(|| fl.get("api_key_id"))
-            .filter(|v| truthy(v))
-            .map(to_js_string)
-            .filter(|s| !s.is_empty());
-        let session_ids = fl
-            .get("session_id")
-            .filter(|v| !v.is_null())
-            .or_else(|| fl.get("session_key"))
-            .filter(|v| truthy(v))
-            .map(|v| {
-                let raw = to_js_string(v);
-                let mut ids = vec![raw.clone()];
-                ids.extend(raw.split(',').map(|x| js_trim(x).to_owned()));
-                ids.retain(|x| !x.is_empty());
-                ids.sort();
-                ids.dedup();
-                ids
-            })
-            .filter(|v| !v.is_empty());
-        let status_code = clamp_filter_int(fl, "status_code", 999).map(|n| n as f64);
-        let exclude_status_200 =
-            status_code.is_none() && fl.get("exclude_status_200").is_some_and(truthy);
-        let iso_ms = |k: &str| {
-            fl.get(k)
-                .filter(|v| truthy(v))
-                .and_then(|v| parse_date_ms(&to_js_string(v)))
-        };
-        let q_needle = fstr(fl, "q").map(|q| utf16_prefix(&q, 100).to_lowercase());
-        let error_class = fstr(fl, "error_class");
-        let blocked_classes = muted_classes_for(fl, default_muted);
-
+        let built = build_filter_with(fl, default_muted, false);
+        let owner_user_id = built.owner_user_id().map(str::to_owned);
         Self {
             owner_user_id,
-            user_id: fstr(fl, "user_id"),
-            key_id,
-            vm_id: fstr(fl, "vm_id"),
-            account_id: fstr(fl, "account_id"),
-            session_ids,
-            endpoint: fstr(fl, "endpoint"),
-            protocol: fstr(fl, "protocol"),
-            via: fstr(fl, "via"),
-            final_state: fstr(fl, "final_state"),
-            request_id: fstr(fl, "request_id"),
-            model: fstr(fl, "model"),
-            status_code,
-            exclude_status_200,
-            upstream_risk_errors: fl.get("upstream_risk_errors").is_some_and(truthy),
-            upstream_400: fl.get("upstream_400").is_some_and(truthy),
-            model_mismatch: fl.get("model_mismatch").is_some_and(truthy),
-            min_attempt_count: clamp_filter_int(fl, "min_attempt_count", 1000).map(|n| n as f64),
-            debug_only: fl.get("debug_only").is_some_and(truthy),
-            errors_only: fl.get("errors_only").is_some_and(truthy),
-            failed_only: fl.get("failed_only").is_some_and(truthy),
-            start_time_ms: iso_ms("start_time"),
-            end_time_ms: iso_ms("end_time"),
-            q_needle,
-            error_class,
-            blocked_classes,
+            built: Arc::new(built),
         }
     }
 
-    /// Evaluate whether `ev` is visible and matches all filters.
-    ///
-    /// When `override_api_key_owners` is `Some`, authoritative key ownership is resolved from that
-    /// map (used during replay so key transfers/deletions take effect immediately).
-    pub fn matches(
-        &self,
-        ev: &UsageLogStreamEvent,
-        override_api_key_owners: Option<&HashMap<String, String>>,
-    ) -> bool {
-        let row = ev.raw_row.as_ref();
-        let in_flight = ev.in_flight;
+    /// Returns `true` when `ev` belongs directly to `self.owner_user_id` via `user_id` or
+    /// `vm_owner_user_id` (without needing an `api_keys` ownership lookup).
+    pub fn is_directly_owned(&self, ev: &UsageLogStreamEvent) -> bool {
+        self.built
+            .is_directly_owned(ev.raw_row.as_ref(), ev.in_flight)
+    }
 
-        // 1. Tenant ownership isolation (`user_id = owner OR vm_owner_user_id = owner OR api_key owned by owner`).
-        if let Some(ref owner) = self.owner_user_id {
-            let field_matches = |k: &str| {
-                row.get(k)
-                    .filter(|v| !v.is_null())
-                    .is_some_and(|v| to_js_string(v) == *owner)
-            };
-            let direct = field_matches("user_id")
-                || field_matches("vm_owner_user_id")
-                || (in_flight && field_matches("owner_user_id"));
-            if !direct {
-                let key_owned = match row.get("api_key_id").filter(|v| truthy(v)) {
-                    Some(kid) => {
-                        let kid_s = to_js_string(kid);
-                        match override_api_key_owners {
-                            Some(map) => map.get(&kid_s).is_some_and(|u| u == owner),
-                            None => ev.api_key_owner.as_deref() == Some(owner.as_str()),
-                        }
-                    }
-                    None => false,
+    /// Evaluate whether `ev` is visible and matches all filters using `Built::matches_row`.
+    pub fn matches(&self, ev: &UsageLogStreamEvent, key_owners: KeyOwnerCheck<'_>) -> bool {
+        let owner = self.owner_user_id.as_deref();
+        self.built
+            .matches_row(ev.raw_row.as_ref(), ev.in_flight, |kid| {
+                let Some(want_owner) = owner else {
+                    return true;
                 };
-                if !key_owned {
-                    return false;
+                match key_owners {
+                    KeyOwnerCheck::Authoritative(map) => {
+                        map.get(kid).is_some_and(|u| u == want_owner)
+                    }
+                    KeyOwnerCheck::PublishTime => ev.api_key_owner.as_deref() == Some(want_owner),
+                    KeyOwnerCheck::FailClosed => false,
                 }
-            }
-        }
-
-        let s_of = |k: &str| -> String {
-            row.get(k)
-                .filter(|v| truthy(v))
-                .map(to_js_string)
-                .unwrap_or_default()
-        };
-        let eq = |want: &Option<String>, col: &str| want.as_ref().is_none_or(|w| s_of(col) == *w);
-
-        if !eq(&self.user_id, "user_id")
-            || !eq(&self.key_id, "api_key_id")
-            || !eq(&self.vm_id, "vm_id")
-            || !eq(&self.endpoint, "path")
-            || !eq(&self.protocol, "protocol")
-            || !eq(&self.via, "via")
-            || !eq(&self.request_id, "request_id")
-        {
-            return false;
-        }
-        if let Some(ref a) = self.account_id {
-            if s_of("account_id") != *a && s_of("final_account_id") != *a {
-                return false;
-            }
-        }
-        if let Some(ref ids) = self.session_ids {
-            let cands = [
-                row.get("outbound_session_id"),
-                row.get("session_id"),
-                row.get("session_key"),
-            ];
-            let hit = cands.iter().any(|c| {
-                c.filter(|v| truthy(v))
-                    .map(to_js_string)
-                    .is_some_and(|s| ids.iter().any(|want| want == &s))
-            });
-            if !hit {
-                return false;
-            }
-        }
-        if let Some(ref m) = self.model {
-            if s_of("model") != *m && s_of("requested_model") != *m {
-                return false;
-            }
-        }
-        if let Some(ref fs) = self.final_state {
-            if in_flight || s_of("final_state") != *fs {
-                return false;
-            }
-        }
-
-        let status_n = row.get("status").filter(|v| !v.is_null()).map(to_number);
-        if let Some(code) = self.status_code {
-            if in_flight || status_n != Some(code) {
-                return false;
-            }
-        } else if self.exclude_status_200 {
-            if in_flight {
-                return false;
-            }
-            if status_n.is_some_and(|s| (200.0..300.0).contains(&s)) {
-                return false;
-            }
-        }
-
-        let up = row
-            .get("upstream_status")
-            .filter(|v| !v.is_null())
-            .map(to_number)
-            .unwrap_or(f64::NAN);
-        if self.upstream_risk_errors {
-            if in_flight || !UPSTREAM_RISK_STATUSES.contains(&up) {
-                return false;
-            }
-        } else if self.upstream_400 && (in_flight || up != 400.0) {
-            return false;
-        }
-
-        if self.model_mismatch && (in_flight || logview::effective_model_mismatch(row) != json!(1))
-        {
-            return false;
-        }
-        if let Some(min) = self.min_attempt_count {
-            let a = row
-                .get("attempt_count")
-                .map(to_number)
-                .filter(|n| n.is_finite())
-                .unwrap_or(0.0);
-            if a < min {
-                return false;
-            }
-        }
-        if self.debug_only && row.get("log_mode").and_then(Value::as_str) != Some("debug") {
-            return false;
-        }
-        if self.errors_only && (in_flight || !ec::is_error_row(Some(row))) {
-            return false;
-        }
-        if self.failed_only {
-            if in_flight {
-                return false;
-            }
-            let non2xx = status_n.is_none_or(|s| !(200.0..300.0).contains(&s));
-            let fs = s_of("final_state");
-            let bad_final = !fs.is_empty() && !ec::is_ok_final_state(&fs);
-            if !non2xx && !bad_final && !ec::is_error_row(Some(row)) {
-                return false;
-            }
-        }
-
-        if self.start_time_ms.is_some() || self.end_time_ms.is_some() {
-            let Some(ms) = row
-                .get("created_at")
-                .and_then(|v| parse_date_ms(&to_js_string(v)))
-            else {
-                return false;
-            };
-            if self.start_time_ms.is_some_and(|s| ms < s)
-                || self.end_time_ms.is_some_and(|e| ms >= e)
-            {
-                return false;
-            }
-        }
-
-        if let Some(ref needle) = self.q_needle {
-            let hay = [
-                "path",
-                "error_code",
-                "error_message",
-                "request_id",
-                "upstream_type",
-            ];
-            let hit = hay.iter().any(|k| {
-                row.get(*k)
-                    .filter(|v| !v.is_null() && v.as_str() != Some(""))
-                    .is_some_and(|v| to_js_string(v).to_lowercase().contains(needle))
-            });
-            if !hit {
-                return false;
-            }
-        }
-
-        let class = row
-            .get("error_class")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        if let Some(ref ecf) = self.error_class {
-            if in_flight || class != Some(ecf.as_str()) {
-                return false;
-            }
-        } else if !in_flight && class.is_some_and(|c| self.blocked_classes.iter().any(|b| b == c)) {
-            return false;
-        }
-
-        true
+            })
     }
 }
 
@@ -670,9 +414,11 @@ impl RingState {
                 self.total_bytes = self.total_bytes.saturating_sub(ev.event.approx_bytes);
             }
         }
-        while self.total_bytes > cfg.ring_max_bytes && self.buffer.len() > 1 {
+        while self.total_bytes > cfg.ring_max_bytes {
             if let Some(ev) = self.buffer.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(ev.event.approx_bytes);
+            } else {
+                break;
             }
         }
         if cfg.ring_max_age_ms > 0 {
@@ -691,9 +437,32 @@ impl RingState {
 
 // ------------------------------------------------------------------------------ ingest worker
 
+/// Typed row locator separating `usage_logs.request_id` from primary-key `usage_logs.id`
+/// (used when a committed row has `request_id IS NULL`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum LogRowLocator {
+    RequestId(String),
+    RowId(String),
+}
+
+impl LogRowLocator {
+    fn key_len(&self) -> usize {
+        match self {
+            Self::RequestId(s) | Self::RowId(s) => s.len(),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::RequestId(s) | Self::RowId(s) => s.as_str(),
+        }
+    }
+}
+
 enum IngestMsg {
-    CommittedIds {
-        ids: Vec<String>,
+    CommittedLocators {
+        request_ids: Vec<String>,
+        row_ids: Vec<String>,
         from_remote: bool,
         live_recent_fallbacks: HashMap<String, Value>,
     },
@@ -710,10 +479,30 @@ enum IngestMsg {
     FlushNow(tokio::sync::oneshot::Sender<()>),
 }
 
+fn is_explicit_live_recent_only(val: &Value) -> bool {
+    val.get("_live_recent_only") == Some(&Value::Bool(true))
+}
+
+fn approx_value_bytes(val: &Value) -> usize {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 16,
+        Value::String(s) => s.len() + 24,
+        Value::Array(arr) => 24 + arr.iter().map(approx_value_bytes).sum::<usize>(),
+        Value::Object(map) => {
+            32 + map
+                .iter()
+                .map(|(k, v)| k.len() + 16 + approx_value_bytes(v))
+                .sum::<usize>()
+        }
+    }
+}
+
 struct PendingRecheck {
     attempts: u8,
     due_at: Instant,
+    /// `Some` ONLY for entries explicitly marked `_live_recent_only: true`.
     live_recent: Option<Value>,
+    approx_bytes: usize,
 }
 
 /// Active subscription guard; keeps `active_subscribers` accurate on drop.
@@ -735,6 +524,10 @@ impl Drop for SubscriberGuard {
 /// Result of [`UsageLogStreamHub::subscribe`].
 pub struct UsageLogSubscription {
     pub replay: Vec<PublishedLogEvent>,
+    /// In-flight events published at or before the resumed `?after=` cursor that had not yet
+    /// transitioned to a terminal event at `<= after_seq`, so the subscriber can initialize its
+    /// `sent_inflight_ids` set without cross-tenant leaks.
+    pub prior_inflight: Vec<PublishedLogEvent>,
     pub rx: broadcast::Receiver<BroadcastItem>,
     pub auth_rev_rx: watch::Receiver<u64>,
     pub guard: SubscriberGuard,
@@ -749,10 +542,22 @@ pub struct UsageLogStreamHub {
     auth_rev_tx: watch::Sender<u64>,
     metrics: Arc<UsageLogStreamMetrics>,
     last_subscriber_seen_ms: Arc<AtomicI64>,
+    last_key_mutation_seq: AtomicU64,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     ingest_tx: mpsc::Sender<IngestMsg>,
+    shutdown_tx: watch::Sender<bool>,
     worker_started: AtomicBool,
     worker_rx: Mutex<Option<mpsc::Receiver<IngestMsg>>>,
+    worker_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for UsageLogStreamHub {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.worker_handle.get_mut().take() {
+            handle.abort();
+        }
+    }
 }
 
 impl UsageLogStreamHub {
@@ -762,6 +567,7 @@ impl UsageLogStreamHub {
         let (tx, _) = broadcast::channel(cfg.broadcast_capacity.max(16));
         let (auth_rev_tx, _) = watch::channel(0u64);
         let (ingest_tx, ingest_rx) = mpsc::channel(cfg.ingest_queue_capacity.max(32));
+        let (shutdown_tx, _) = watch::channel(false);
         let hub = Arc::new(Self {
             ring: Mutex::new(RingState::new(generate_epoch(), cfg.ring_capacity.max(1))),
             dedup: Mutex::new(DedupState::default()),
@@ -769,14 +575,25 @@ impl UsageLogStreamHub {
             auth_rev_tx,
             metrics: Arc::new(UsageLogStreamMetrics::default()),
             last_subscriber_seen_ms: Arc::new(AtomicI64::new(0)),
+            last_key_mutation_seq: AtomicU64::new(0),
             clock,
             ingest_tx,
+            shutdown_tx,
             worker_started: AtomicBool::new(false),
             worker_rx: Mutex::new(Some(ingest_rx)),
+            worker_handle: Mutex::new(None),
             cfg,
         });
         hub.ensure_worker_started(store, live);
         hub
+    }
+
+    /// Explicitly cancel the background batching/hydration worker.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.worker_handle.lock().take() {
+            handle.abort();
+        }
     }
 
     /// Spawn the single background batching/hydration worker if a Tokio runtime is active and it
@@ -798,10 +615,12 @@ impl UsageLogStreamHub {
         {
             return;
         }
-        let hub = Arc::clone(self);
-        tokio::spawn(async move {
-            hub.run_worker(store, live, rx).await;
+        let weak_hub = Arc::downgrade(self);
+        let shutdown_rx = self.shutdown_tx.subscribe();
+        let handle = tokio::spawn(async move {
+            Self::run_worker(weak_hub, store, live, rx, shutdown_rx).await;
         });
+        *self.worker_handle.lock() = Some(handle);
     }
 
     pub fn config(&self) -> &UsageLogStreamConfig {
@@ -836,6 +655,18 @@ impl UsageLogStreamHub {
     /// `POST /api/panel/logout` or `/api/panel/users*` mutations).
     pub fn bump_auth_revision(&self) {
         self.auth_rev_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Record that an `api_keys` mutation occurred at the current ring sequence so any live
+    /// tenant subscriber delivering an event published at or before that seq re-verifies current
+    /// key ownership against PG (fail-closed on error).
+    pub fn notify_key_ownership_changed(&self) {
+        let seq = self.ring.lock().latest_seq;
+        self.last_key_mutation_seq.fetch_max(seq, Ordering::AcqRel);
+    }
+
+    pub fn last_key_mutation_seq(&self) -> u64 {
+        self.last_key_mutation_seq.load(Ordering::Acquire)
     }
 
     /// Rotate the hub epoch, clear the ring, and push `snapshot_required` to every currently
@@ -907,8 +738,8 @@ impl UsageLogStreamHub {
             }
         };
 
-        let replay = match after.map(js_trim).filter(|s| !s.is_empty()) {
-            None => Vec::new(),
+        let (replay, prior_inflight) = match after.map(js_trim).filter(|s| !s.is_empty()) {
+            None => (Vec::new(), Vec::new()),
             Some(cursor) => {
                 self.metrics.reconnects.fetch_add(1, Ordering::Relaxed);
                 let Some((epoch, seq_str)) = cursor.rsplit_once(':') else {
@@ -935,7 +766,16 @@ impl UsageLogStreamHub {
                         "cursor seq {seq} evicted from bounded ring (oldest={oldest}, latest={latest})"
                     )));
                 }
-                g.buffer.iter().filter(|e| e.seq > seq).cloned().collect()
+                let mut open_inflight: IndexMap<String, PublishedLogEvent> = IndexMap::new();
+                for e in g.buffer.iter().filter(|e| e.seq <= seq) {
+                    if e.event.in_flight {
+                        open_inflight.insert(e.event.request_id.clone(), e.clone());
+                    } else {
+                        open_inflight.shift_remove(&e.event.request_id);
+                    }
+                }
+                let replay = g.buffer.iter().filter(|e| e.seq > seq).cloned().collect();
+                (replay, open_inflight.into_values().collect())
             }
         };
 
@@ -952,6 +792,7 @@ impl UsageLogStreamHub {
         };
         Ok(UsageLogSubscription {
             replay,
+            prior_inflight,
             rx,
             auth_rev_rx: self.auth_rev_tx.subscribe(),
             guard,
@@ -974,10 +815,15 @@ impl UsageLogStreamHub {
         source_kind: PublishSource,
     ) -> Option<PublishedLogEvent> {
         let projected_json = projected_row.to_string();
+        let dedup_key = if !request_id.is_empty() {
+            format!("req:{request_id}")
+        } else {
+            format!("row:{row_id}")
+        };
         let version = match self
             .dedup
             .lock()
-            .accept(&request_id, in_flight, &projected_json)
+            .accept(&dedup_key, in_flight, &projected_json)
         {
             Some(v) => v,
             None => {
@@ -987,6 +833,11 @@ impl UsageLogStreamHub {
         };
         let approx_bytes =
             projected_json.len().saturating_mul(2) + request_id.len() + row_id.len() + 256;
+        if approx_bytes > self.cfg.ring_max_bytes {
+            self.metrics.missed_events.fetch_add(1, Ordering::Relaxed);
+            self.reset_epoch("ring_oversized_frame");
+            return None;
+        }
         let event = Arc::new(UsageLogStreamEvent {
             request_id,
             version,
@@ -1049,24 +900,37 @@ impl UsageLogStreamHub {
     }
 
     /// Non-blocking enqueue of committed request IDs (from local PG commit callback or remote
-    /// Redis Pub/Sub hint / ZSET backfill). NEVER blocks PG flush.
+    /// Redis Pub/Sub hint / journal backfill). NEVER blocks PG flush.
     pub fn notify_committed_ids(
         &self,
         ids: Vec<String>,
         from_remote: bool,
         live_recent_fallbacks: HashMap<String, Value>,
     ) {
-        if ids.is_empty() {
+        self.notify_committed_locators(ids, Vec::new(), from_remote, live_recent_fallbacks);
+    }
+
+    /// Non-blocking enqueue of committed `request_id` and primary-key `row_id` locators (for rows
+    /// written with `request_id IS NULL`). NEVER blocks PG flush.
+    pub fn notify_committed_locators(
+        &self,
+        request_ids: Vec<String>,
+        row_ids: Vec<String>,
+        from_remote: bool,
+        live_recent_fallbacks: HashMap<String, Value>,
+    ) {
+        let n = request_ids.len() + row_ids.len();
+        if n == 0 {
             return;
         }
-        let n = ids.len();
         self.metrics
             .backlog_pending_ids
             .fetch_add(n, Ordering::Relaxed);
         if self
             .ingest_tx
-            .try_send(IngestMsg::CommittedIds {
-                ids,
+            .try_send(IngestMsg::CommittedLocators {
+                request_ids,
+                row_ids,
                 from_remote,
                 live_recent_fallbacks,
             })
@@ -1097,6 +961,7 @@ impl UsageLogStreamHub {
             .is_err()
         {
             self.metrics.missed_events.fetch_add(1, Ordering::Relaxed);
+            self.reset_epoch("ingest_inflight_queue_overflow");
         }
     }
 
@@ -1115,6 +980,7 @@ impl UsageLogStreamHub {
             .is_err()
         {
             self.metrics.missed_events.fetch_add(1, Ordering::Relaxed);
+            self.reset_epoch("ingest_live_recent_queue_overflow");
         }
     }
 
@@ -1135,17 +1001,33 @@ impl UsageLogStreamHub {
     }
 
     async fn run_worker(
-        self: Arc<Self>,
+        weak_hub: Weak<Self>,
         store: Store,
         live: Arc<LiveLogs>,
         mut rx: mpsc::Receiver<IngestMsg>,
+        mut shutdown_rx: watch::Receiver<bool>,
     ) {
-        let mut pending_ids: IndexMap<String, (bool, Option<Value>)> = IndexMap::new();
-        let mut pending_live: IndexMap<String, (bool, Value, i64)> = IndexMap::new();
-        let mut rechecks: HashMap<String, PendingRecheck> = HashMap::new();
+        let mut pending_ids: IndexMap<LogRowLocator, (bool, Option<Value>, usize)> =
+            IndexMap::new();
+        let mut pending_ids_bytes: usize = 0;
+        let mut pending_inflight: IndexMap<String, (Value, i64, usize)> = IndexMap::new();
+        let mut pending_inflight_bytes: usize = 0;
+        let mut pending_recent: IndexMap<String, (Value, i64, usize)> = IndexMap::new();
+        let mut pending_recent_bytes: usize = 0;
+        let mut rechecks: HashMap<LogRowLocator, PendingRecheck> = HashMap::new();
+        let mut rechecks_bytes: usize = 0;
         let mut batch_deadline: Option<tokio::time::Instant> = None;
 
+        let has_pending = |ids: &IndexMap<LogRowLocator, (bool, Option<Value>, usize)>,
+                           inf: &IndexMap<String, (Value, i64, usize)>,
+                           rec: &IndexMap<String, (Value, i64, usize)>| {
+            !ids.is_empty() || !inf.is_empty() || !rec.is_empty()
+        };
+
         loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
             let next_recheck_deadline = rechecks
                 .values()
                 .map(|r| tokio::time::Instant::from_std(r.due_at))
@@ -1158,61 +1040,136 @@ impl UsageLogStreamHub {
             let maybe_msg = match sleep_until {
                 Some(deadline) => {
                     tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
                         msg = rx.recv() => Some(msg),
                         _ = tokio::time::sleep_until(deadline) => None,
                     }
                 }
-                None => Some(rx.recv().await),
+                None => {
+                    tokio::select! {
+                        biased;
+                        res = shutdown_rx.changed() => {
+                            if res.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        msg = rx.recv() => Some(msg),
+                    }
+                }
             };
+
+            let Some(hub) = weak_hub.upgrade() else {
+                break;
+            };
+            let this = hub.as_ref();
 
             match maybe_msg {
                 Some(None) => break, // channel closed
                 Some(Some(msg)) => match msg {
-                    IngestMsg::CommittedIds {
-                        ids,
+                    IngestMsg::CommittedLocators {
+                        request_ids,
+                        row_ids,
                         from_remote,
                         mut live_recent_fallbacks,
                     } => {
-                        let n = ids.len();
-                        self.metrics
+                        let n = request_ids.len() + row_ids.len();
+                        this.metrics
                             .backlog_pending_ids
                             .fetch_sub(n, Ordering::Relaxed);
-                        if pending_ids.is_empty() && pending_live.is_empty() && !ids.is_empty() {
+                        if !has_pending(&pending_ids, &pending_inflight, &pending_recent) && n > 0 {
                             batch_deadline =
-                                Some(tokio::time::Instant::now() + self.cfg.batch_window);
+                                Some(tokio::time::Instant::now() + this.cfg.batch_window);
                         }
-                        for id in ids {
-                            let trimmed = js_trim(&id).to_owned();
-                            if trimmed.is_empty() {
-                                continue;
+                        let mut overflowed = false;
+                        let locators = request_ids
+                            .into_iter()
+                            .filter_map(|id| {
+                                let t = js_trim(&id).to_owned();
+                                (!t.is_empty()).then_some(LogRowLocator::RequestId(t))
+                            })
+                            .chain(row_ids.into_iter().filter_map(|id| {
+                                let t = js_trim(&id).to_owned();
+                                (!t.is_empty()).then_some(LogRowLocator::RowId(t))
+                            }));
+                        for loc in locators {
+                            // Only accept fallbacks explicitly marked `_live_recent_only: true`.
+                            let fallback = live_recent_fallbacks
+                                .remove(loc.as_str())
+                                .filter(is_explicit_live_recent_only);
+                            let entry_bytes = loc.key_len()
+                                + fallback.as_ref().map_or(0, approx_value_bytes)
+                                + 64;
+                            if let Some((rem, fb, prev_bytes)) = pending_ids.get_mut(&loc) {
+                                *rem = *rem || from_remote;
+                                if fb.is_none() && fallback.is_some() {
+                                    let added = fallback.as_ref().map_or(0, approx_value_bytes);
+                                    *fb = fallback;
+                                    *prev_bytes = prev_bytes.saturating_add(added);
+                                    pending_ids_bytes = pending_ids_bytes.saturating_add(added);
+                                }
+                            } else {
+                                if pending_ids.len() >= this.cfg.pending_max_entries
+                                    || pending_ids_bytes.saturating_add(entry_bytes)
+                                        > this.cfg.pending_max_bytes
+                                {
+                                    overflowed = true;
+                                    break;
+                                }
+                                pending_ids_bytes = pending_ids_bytes.saturating_add(entry_bytes);
+                                pending_ids.insert(loc, (from_remote, fallback, entry_bytes));
                             }
-                            let fallback = live_recent_fallbacks.remove(&trimmed);
-                            pending_ids
-                                .entry(trimmed)
-                                .and_modify(|(rem, fb)| {
-                                    *rem = *rem || from_remote;
-                                    if fb.is_none() {
-                                        *fb = fallback.clone();
-                                    }
-                                })
-                                .or_insert((from_remote, fallback));
                         }
-                        if pending_ids.len() >= self.cfg.batch_max_ids {
-                            if !pending_live.is_empty() {
-                                self.drain_live_batch(&store, &mut pending_live).await;
+                        if overflowed {
+                            let dropped = pending_ids.len().max(1);
+                            pending_ids.clear();
+                            pending_ids_bytes = 0;
+                            this.metrics
+                                .missed_events
+                                .fetch_add(dropped as u64, Ordering::Relaxed);
+                            this.reset_epoch("pending_ids_queue_overflow");
+                            batch_deadline =
+                                has_pending(&pending_ids, &pending_inflight, &pending_recent)
+                                    .then(|| tokio::time::Instant::now() + this.cfg.batch_window);
+                            continue;
+                        }
+                        if pending_ids.len() >= this.cfg.batch_max_ids {
+                            if !pending_inflight.is_empty() {
+                                this.drain_live_phase(
+                                    &store,
+                                    &mut pending_inflight,
+                                    &mut pending_inflight_bytes,
+                                    true,
+                                )
+                                .await;
                             }
-                            self.drain_committed_batch(
+                            if !pending_recent.is_empty() {
+                                this.drain_live_phase(
+                                    &store,
+                                    &mut pending_recent,
+                                    &mut pending_recent_bytes,
+                                    false,
+                                )
+                                .await;
+                            }
+                            this.drain_committed_batch(
                                 &store,
                                 &live,
                                 &mut pending_ids,
+                                &mut pending_ids_bytes,
                                 &mut rechecks,
+                                &mut rechecks_bytes,
                             )
                             .await;
-                            batch_deadline = if pending_ids.is_empty() && pending_live.is_empty() {
-                                None
-                            } else {
-                                Some(tokio::time::Instant::now() + self.cfg.batch_window)
-                            };
+                            batch_deadline =
+                                has_pending(&pending_ids, &pending_inflight, &pending_recent)
+                                    .then(|| tokio::time::Instant::now() + this.cfg.batch_window);
                         }
                     }
                     IngestMsg::Inflight {
@@ -1220,18 +1177,46 @@ impl UsageLogStreamHub {
                         raw_entry,
                         now_ms,
                     } => {
-                        if pending_ids.is_empty() && pending_live.is_empty() {
-                            batch_deadline =
-                                Some(tokio::time::Instant::now() + self.cfg.batch_window);
+                        if pending_recent.contains_key(&request_id) {
+                            continue;
                         }
-                        pending_live.insert(request_id, (true, raw_entry, now_ms));
-                        if pending_live.len() >= self.cfg.batch_max_ids {
-                            self.drain_live_batch(&store, &mut pending_live).await;
-                            batch_deadline = if pending_ids.is_empty() && pending_live.is_empty() {
-                                None
-                            } else {
-                                Some(tokio::time::Instant::now() + self.cfg.batch_window)
-                            };
+                        if !has_pending(&pending_ids, &pending_inflight, &pending_recent) {
+                            batch_deadline =
+                                Some(tokio::time::Instant::now() + this.cfg.batch_window);
+                        }
+                        let entry_bytes = request_id.len() + approx_value_bytes(&raw_entry) + 64;
+                        if let Some((_, _, old_bytes)) = pending_inflight.get(&request_id) {
+                            pending_inflight_bytes =
+                                pending_inflight_bytes.saturating_sub(*old_bytes);
+                        }
+                        if (!pending_inflight.contains_key(&request_id)
+                            && pending_inflight.len() >= this.cfg.pending_max_entries)
+                            || pending_inflight_bytes.saturating_add(entry_bytes)
+                                > this.cfg.pending_max_bytes
+                        {
+                            let dropped = pending_inflight.len().max(1);
+                            pending_inflight.clear();
+                            pending_inflight_bytes = 0;
+                            this.metrics
+                                .missed_events
+                                .fetch_add(dropped as u64, Ordering::Relaxed);
+                            this.reset_epoch("pending_inflight_queue_overflow");
+                        } else {
+                            pending_inflight_bytes =
+                                pending_inflight_bytes.saturating_add(entry_bytes);
+                            pending_inflight.insert(request_id, (raw_entry, now_ms, entry_bytes));
+                        }
+                        if pending_inflight.len() >= this.cfg.batch_max_ids {
+                            this.drain_live_phase(
+                                &store,
+                                &mut pending_inflight,
+                                &mut pending_inflight_bytes,
+                                true,
+                            )
+                            .await;
+                            batch_deadline =
+                                has_pending(&pending_ids, &pending_inflight, &pending_recent)
+                                    .then(|| tokio::time::Instant::now() + this.cfg.batch_window);
                         }
                     }
                     IngestMsg::LiveRecent {
@@ -1239,30 +1224,79 @@ impl UsageLogStreamHub {
                         raw_entry,
                         now_ms,
                     } => {
-                        if pending_ids.is_empty() && pending_live.is_empty() {
+                        if !has_pending(&pending_ids, &pending_inflight, &pending_recent) {
                             batch_deadline =
-                                Some(tokio::time::Instant::now() + self.cfg.batch_window);
+                                Some(tokio::time::Instant::now() + this.cfg.batch_window);
                         }
-                        pending_live.insert(request_id, (false, raw_entry, now_ms));
-                        if pending_live.len() >= self.cfg.batch_max_ids {
-                            self.drain_live_batch(&store, &mut pending_live).await;
-                            batch_deadline = if pending_ids.is_empty() && pending_live.is_empty() {
-                                None
-                            } else {
-                                Some(tokio::time::Instant::now() + self.cfg.batch_window)
-                            };
+                        let entry_bytes = request_id.len() + approx_value_bytes(&raw_entry) + 64;
+                        if let Some((_, _, old_bytes)) = pending_recent.get(&request_id) {
+                            pending_recent_bytes = pending_recent_bytes.saturating_sub(*old_bytes);
+                        }
+                        if (!pending_recent.contains_key(&request_id)
+                            && pending_recent.len() >= this.cfg.pending_max_entries)
+                            || pending_recent_bytes.saturating_add(entry_bytes)
+                                > this.cfg.pending_max_bytes
+                        {
+                            let dropped = pending_recent.len().max(1);
+                            pending_recent.clear();
+                            pending_recent_bytes = 0;
+                            this.metrics
+                                .missed_events
+                                .fetch_add(dropped as u64, Ordering::Relaxed);
+                            this.reset_epoch("pending_recent_queue_overflow");
+                        } else {
+                            pending_recent_bytes = pending_recent_bytes.saturating_add(entry_bytes);
+                            pending_recent.insert(request_id, (raw_entry, now_ms, entry_bytes));
+                        }
+                        if pending_recent.len() >= this.cfg.batch_max_ids {
+                            if !pending_inflight.is_empty() {
+                                this.drain_live_phase(
+                                    &store,
+                                    &mut pending_inflight,
+                                    &mut pending_inflight_bytes,
+                                    true,
+                                )
+                                .await;
+                            }
+                            this.drain_live_phase(
+                                &store,
+                                &mut pending_recent,
+                                &mut pending_recent_bytes,
+                                false,
+                            )
+                            .await;
+                            batch_deadline =
+                                has_pending(&pending_ids, &pending_inflight, &pending_recent)
+                                    .then(|| tokio::time::Instant::now() + this.cfg.batch_window);
                         }
                     }
                     IngestMsg::FlushNow(done) => {
-                        while !pending_live.is_empty() {
-                            self.drain_live_batch(&store, &mut pending_live).await;
+                        while !pending_inflight.is_empty() {
+                            this.drain_live_phase(
+                                &store,
+                                &mut pending_inflight,
+                                &mut pending_inflight_bytes,
+                                true,
+                            )
+                            .await;
+                        }
+                        while !pending_recent.is_empty() {
+                            this.drain_live_phase(
+                                &store,
+                                &mut pending_recent,
+                                &mut pending_recent_bytes,
+                                false,
+                            )
+                            .await;
                         }
                         while !pending_ids.is_empty() {
-                            self.drain_committed_batch(
+                            this.drain_committed_batch(
                                 &store,
                                 &live,
                                 &mut pending_ids,
+                                &mut pending_ids_bytes,
                                 &mut rechecks,
+                                &mut rechecks_bytes,
                             )
                             .await;
                         }
@@ -1271,54 +1305,79 @@ impl UsageLogStreamHub {
                     }
                 },
                 None => {
-                    // Deadline fired: flush pending live + committed batches and/or due rechecks.
+                    // Deadline fired: flush in two-phase order (inflight -> recent -> committed),
+                    // then process any due PG rechecks.
                     let now_inst = Instant::now();
                     if batch_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
-                        if !pending_live.is_empty() {
-                            self.drain_live_batch(&store, &mut pending_live).await;
-                        }
-                        if !pending_ids.is_empty() {
-                            self.drain_committed_batch(
+                        if !pending_inflight.is_empty() {
+                            this.drain_live_phase(
                                 &store,
-                                &live,
-                                &mut pending_ids,
-                                &mut rechecks,
+                                &mut pending_inflight,
+                                &mut pending_inflight_bytes,
+                                true,
                             )
                             .await;
                         }
-                        batch_deadline = if pending_ids.is_empty() && pending_live.is_empty() {
-                            None
-                        } else {
-                            Some(tokio::time::Instant::now() + self.cfg.batch_window)
-                        };
+                        if !pending_recent.is_empty() {
+                            this.drain_live_phase(
+                                &store,
+                                &mut pending_recent,
+                                &mut pending_recent_bytes,
+                                false,
+                            )
+                            .await;
+                        }
+                        if !pending_ids.is_empty() {
+                            this.drain_committed_batch(
+                                &store,
+                                &live,
+                                &mut pending_ids,
+                                &mut pending_ids_bytes,
+                                &mut rechecks,
+                                &mut rechecks_bytes,
+                            )
+                            .await;
+                        }
+                        batch_deadline =
+                            has_pending(&pending_ids, &pending_inflight, &pending_recent)
+                                .then(|| tokio::time::Instant::now() + this.cfg.batch_window);
                     }
-                    let due_ids: Vec<String> = rechecks
+                    let due_ids: Vec<LogRowLocator> = rechecks
                         .iter()
                         .filter(|(_, r)| r.due_at <= now_inst)
                         .map(|(k, _)| k.clone())
-                        .take(self.cfg.batch_max_ids)
+                        .take(this.cfg.batch_max_ids)
                         .collect();
                     if !due_ids.is_empty() {
-                        self.process_rechecks(&store, &live, &due_ids, &mut rechecks)
-                            .await;
+                        this.process_rechecks(
+                            &store,
+                            &live,
+                            &due_ids,
+                            &mut rechecks,
+                            &mut rechecks_bytes,
+                        )
+                        .await;
                     }
                 }
             }
         }
     }
 
-    async fn drain_live_batch(
+    async fn drain_live_phase(
         &self,
         store: &Store,
-        pending_live: &mut IndexMap<String, (bool, Value, i64)>,
+        pending: &mut IndexMap<String, (Value, i64, usize)>,
+        pending_bytes: &mut usize,
+        in_flight: bool,
     ) {
-        let take = pending_live.len().min(self.cfg.batch_max_ids);
+        let take = pending.len().min(self.cfg.batch_max_ids);
         if take == 0 {
             return;
         }
         let mut batch: Vec<(String, bool, Value, i64)> = Vec::with_capacity(take);
         for _ in 0..take {
-            if let Some((id, (in_flight, raw, ts))) = pending_live.shift_remove_index(0) {
+            if let Some((id, (raw, ts, b))) = pending.shift_remove_index(0) {
+                *pending_bytes = pending_bytes.saturating_sub(b);
                 batch.push((id, in_flight, raw, ts));
             }
         }
@@ -1387,11 +1446,31 @@ impl UsageLogStreamHub {
         })
         .await
         {
-            Ok((names_res, owners_res)) => (
-                names_res.unwrap_or_default(),
-                owners_res.unwrap_or_default(),
-            ),
-            Err(_) => (logview::Names::default(), HashMap::new()),
+            Ok((names_res, owners_res)) => {
+                let owners = match owners_res {
+                    Ok(map) => map,
+                    Err(e) => {
+                        if !ids.key_ids.is_empty() {
+                            tracing::warn!(
+                                error = %e,
+                                keys = ids.key_ids.len(),
+                                "usage-logs SSE live batch key-owner lookup failed; failing closed"
+                            );
+                        }
+                        HashMap::new()
+                    }
+                };
+                (names_res.unwrap_or_default(), owners)
+            }
+            Err(_) => {
+                if !ids.key_ids.is_empty() {
+                    tracing::warn!(
+                        keys = ids.key_ids.len(),
+                        "usage-logs SSE live batch key-owner lookup timed out; failing closed"
+                    );
+                }
+                (logview::Names::default(), HashMap::new())
+            }
         };
 
         for (request_id, in_flight, raw_entry, now_ms) in batch {
@@ -1434,17 +1513,20 @@ impl UsageLogStreamHub {
         &self,
         store: &Store,
         live: &LiveLogs,
-        pending_ids: &mut IndexMap<String, (bool, Option<Value>)>,
-        rechecks: &mut HashMap<String, PendingRecheck>,
+        pending_ids: &mut IndexMap<LogRowLocator, (bool, Option<Value>, usize)>,
+        pending_ids_bytes: &mut usize,
+        rechecks: &mut HashMap<LogRowLocator, PendingRecheck>,
+        rechecks_bytes: &mut usize,
     ) {
         let take = pending_ids.len().min(self.cfg.batch_max_ids);
         if take == 0 {
             return;
         }
-        let mut batch: Vec<(String, bool, Option<Value>)> = Vec::with_capacity(take);
+        let mut batch: Vec<(LogRowLocator, bool, Option<Value>)> = Vec::with_capacity(take);
         for _ in 0..take {
-            if let Some((id, (from_remote, fb))) = pending_ids.shift_remove_index(0) {
-                batch.push((id, from_remote, fb));
+            if let Some((loc, (from_remote, fb, b))) = pending_ids.shift_remove_index(0) {
+                *pending_ids_bytes = pending_ids_bytes.saturating_sub(b);
+                batch.push((loc, from_remote, fb));
             }
         }
         let now_ms = (self.clock)();
@@ -1452,106 +1534,199 @@ impl UsageLogStreamHub {
             self.ring.lock().idle_gap = true;
             return;
         }
-        let ids: Vec<String> = batch.iter().map(|(id, _, _)| id.clone()).collect();
+        let locs: Vec<LogRowLocator> = batch.iter().map(|(loc, _, _)| loc.clone()).collect();
         match self
-            .hydrate_and_publish_pg_ids(store, live, &ids, now_ms)
+            .hydrate_and_publish_pg_locators(store, live, &locs, now_ms)
             .await
         {
-            Ok(found_ids) => {
-                for (id, from_remote, fb) in batch {
-                    if found_ids.contains(&id) {
-                        rechecks.remove(&id);
+            Ok(found_locs) => {
+                let mut overflowed = false;
+                for (loc, from_remote, fb) in batch {
+                    if found_locs.contains(&loc) {
+                        if let Some(old) = rechecks.remove(&loc) {
+                            *rechecks_bytes = rechecks_bytes.saturating_sub(old.approx_bytes);
+                        }
                         continue;
                     }
-                    if from_remote {
-                        self.enqueue_recheck(rechecks, id, fb);
-                    } else if let Some(raw) = fb {
-                        self.hydrate_and_publish_live_entry(store, &id, &raw, false, now_ms)
+                    let explicit_fb = fb.filter(is_explicit_live_recent_only);
+                    if !from_remote {
+                        if let Some(raw) = explicit_fb {
+                            self.hydrate_and_publish_live_entry(
+                                store,
+                                loc.as_str(),
+                                &raw,
+                                false,
+                                now_ms,
+                            )
                             .await;
+                            continue;
+                        }
                     }
+                    if !self.enqueue_recheck(rechecks, rechecks_bytes, loc, explicit_fb) {
+                        overflowed = true;
+                    }
+                }
+                if overflowed {
+                    rechecks.clear();
+                    *rechecks_bytes = 0;
+                    self.reset_epoch("pg_recheck_queue_overflow");
                 }
             }
             Err(err) => {
-                tracing::warn!(error = %err, count = ids.len(), "usage-logs SSE PG batch fetch failed");
-                self.metrics
-                    .missed_events
-                    .fetch_add(ids.len() as u64, Ordering::Relaxed);
+                tracing::warn!(error = %err, count = locs.len(), "usage-logs SSE PG batch fetch failed; re-enqueuing with bounded backoff");
+                let mut overflowed = false;
+                for (loc, _from_remote, fb) in batch {
+                    let explicit_fb = fb.filter(is_explicit_live_recent_only);
+                    if !self.enqueue_recheck(rechecks, rechecks_bytes, loc, explicit_fb) {
+                        overflowed = true;
+                    }
+                }
+                if overflowed {
+                    rechecks.clear();
+                    *rechecks_bytes = 0;
+                    self.reset_epoch("pg_recheck_queue_overflow");
+                }
             }
         }
     }
 
     fn enqueue_recheck(
         &self,
-        rechecks: &mut HashMap<String, PendingRecheck>,
-        id: String,
+        rechecks: &mut HashMap<LogRowLocator, PendingRecheck>,
+        rechecks_bytes: &mut usize,
+        loc: LogRowLocator,
         live_recent: Option<Value>,
-    ) {
-        if rechecks.contains_key(&id) || rechecks.len() >= self.cfg.recheck_max_entries {
-            if rechecks.len() >= self.cfg.recheck_max_entries {
-                self.metrics.missed_events.fetch_add(1, Ordering::Relaxed);
-            }
-            return;
+    ) -> bool {
+        if rechecks.contains_key(&loc) {
+            return true;
+        }
+        let approx_bytes = loc.key_len() + live_recent.as_ref().map_or(0, approx_value_bytes) + 64;
+        if rechecks.len() >= self.cfg.recheck_max_entries
+            || rechecks_bytes.saturating_add(approx_bytes) > self.cfg.recheck_max_bytes
+        {
+            self.metrics.missed_events.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
         self.metrics
             .pg_recheck_enqueued
             .fetch_add(1, Ordering::Relaxed);
+        *rechecks_bytes = rechecks_bytes.saturating_add(approx_bytes);
         rechecks.insert(
-            id,
+            loc,
             PendingRecheck {
                 attempts: 1,
                 due_at: Instant::now() + self.cfg.recheck_base_delay,
                 live_recent,
+                approx_bytes,
             },
         );
+        true
+    }
+
+    fn recheck_backoff(&self, attempts: u8) -> Duration {
+        let shift = u32::from(attempts.min(5));
+        let max_delay =
+            Duration::from_millis(DEFAULT_RECHECK_MAX_DELAY_MS).max(self.cfg.recheck_base_delay);
+        self.cfg
+            .recheck_base_delay
+            .saturating_mul(1 << shift)
+            .min(max_delay)
     }
 
     async fn process_rechecks(
         &self,
         store: &Store,
         live: &LiveLogs,
-        due_ids: &[String],
-        rechecks: &mut HashMap<String, PendingRecheck>,
+        due_locs: &[LogRowLocator],
+        rechecks: &mut HashMap<LogRowLocator, PendingRecheck>,
+        rechecks_bytes: &mut usize,
     ) {
         let now_ms = (self.clock)();
         if !self.has_recent_subscribers(now_ms) {
             rechecks.clear();
+            *rechecks_bytes = 0;
             self.ring.lock().idle_gap = true;
             return;
         }
-        let Ok(found) = self
-            .hydrate_and_publish_pg_ids(store, live, due_ids, now_ms)
+        match self
+            .hydrate_and_publish_pg_locators(store, live, due_locs, now_ms)
             .await
-        else {
-            self.metrics
-                .missed_events
-                .fetch_add(due_ids.len() as u64, Ordering::Relaxed);
-            return;
-        };
-        for id in due_ids {
-            if found.contains(id) {
-                rechecks.remove(id);
-                self.metrics
-                    .pg_recheck_resolved
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let Some(entry) = rechecks.get_mut(id) else {
-                continue;
-            };
-            if entry.attempts >= self.cfg.recheck_max_attempts {
-                let expired = rechecks.remove(id);
-                self.metrics
-                    .pg_recheck_expired
-                    .fetch_add(1, Ordering::Relaxed);
-                if let Some(raw) = expired.and_then(|e| e.live_recent) {
-                    self.hydrate_and_publish_live_entry(store, id, &raw, false, now_ms)
-                        .await;
+        {
+            Ok(found) => {
+                let mut need_reset = false;
+                for loc in due_locs {
+                    if found.contains(loc) {
+                        if let Some(old) = rechecks.remove(loc) {
+                            *rechecks_bytes = rechecks_bytes.saturating_sub(old.approx_bytes);
+                        }
+                        self.metrics
+                            .pg_recheck_resolved
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let Some(entry) = rechecks.get_mut(loc) else {
+                        continue;
+                    };
+                    if entry.attempts >= self.cfg.recheck_max_attempts {
+                        let expired = rechecks.remove(loc);
+                        if let Some(ref e) = expired {
+                            *rechecks_bytes = rechecks_bytes.saturating_sub(e.approx_bytes);
+                        }
+                        self.metrics
+                            .pg_recheck_expired
+                            .fetch_add(1, Ordering::Relaxed);
+                        if let Some(raw) = expired
+                            .and_then(|e| e.live_recent)
+                            .filter(is_explicit_live_recent_only)
+                        {
+                            self.hydrate_and_publish_live_entry(
+                                store,
+                                loc.as_str(),
+                                &raw,
+                                false,
+                                now_ms,
+                            )
+                            .await;
+                        } else {
+                            // Never emit a fake terminal frame for normal PG-bound rows!
+                            self.metrics.missed_events.fetch_add(1, Ordering::Relaxed);
+                            need_reset = true;
+                        }
+                    } else {
+                        let backoff = self.recheck_backoff(entry.attempts);
+                        entry.attempts += 1;
+                        entry.due_at = Instant::now() + backoff;
+                    }
                 }
-            } else {
-                let shift = u32::from(entry.attempts.min(4));
-                entry.attempts += 1;
-                entry.due_at =
-                    Instant::now() + self.cfg.recheck_base_delay.saturating_mul(1 << shift);
+                if need_reset {
+                    self.reset_epoch("pg_recheck_exhausted");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, count = due_locs.len(), "usage-logs SSE PG recheck failed; backing off");
+                let mut need_reset = false;
+                for loc in due_locs {
+                    let Some(entry) = rechecks.get_mut(loc) else {
+                        continue;
+                    };
+                    if entry.attempts >= self.cfg.recheck_max_attempts {
+                        if let Some(old) = rechecks.remove(loc) {
+                            *rechecks_bytes = rechecks_bytes.saturating_sub(old.approx_bytes);
+                        }
+                        self.metrics
+                            .pg_recheck_expired
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.metrics.missed_events.fetch_add(1, Ordering::Relaxed);
+                        need_reset = true;
+                    } else {
+                        let backoff = self.recheck_backoff(entry.attempts);
+                        entry.attempts += 1;
+                        entry.due_at = Instant::now() + backoff;
+                    }
+                }
+                if need_reset {
+                    self.reset_epoch("pg_read_retries_exhausted");
+                }
             }
         }
     }
@@ -1565,11 +1740,43 @@ impl UsageLogStreamHub {
         request_ids: &[String],
         now_ms: i64,
     ) -> vm2_store::Result<HashSet<String>> {
+        let locs: Vec<LogRowLocator> = request_ids
+            .iter()
+            .cloned()
+            .map(LogRowLocator::RequestId)
+            .collect();
+        let found = self
+            .hydrate_and_publish_pg_locators(store, live, &locs, now_ms)
+            .await?;
+        Ok(found
+            .into_iter()
+            .filter_map(|l| match l {
+                LogRowLocator::RequestId(id) => Some(id),
+                LogRowLocator::RowId(_) => None,
+            })
+            .collect())
+    }
+
+    async fn hydrate_and_publish_pg_locators(
+        &self,
+        store: &Store,
+        live: &LiveLogs,
+        locators: &[LogRowLocator],
+        now_ms: i64,
+    ) -> vm2_store::Result<HashSet<LogRowLocator>> {
+        let mut req_ids: Vec<String> = Vec::new();
+        let mut row_ids: Vec<String> = Vec::new();
+        for loc in locators {
+            match loc {
+                LogRowLocator::RequestId(id) => req_ids.push(id.clone()),
+                LogRowLocator::RowId(id) => row_ids.push(id.clone()),
+            }
+        }
         self.metrics
             .pg_batch_queries
             .fetch_add(1, Ordering::Relaxed);
         let view = store.usage_logs_view(None);
-        let batch = view.fetch_by_request_ids(request_ids).await?;
+        let batch = view.fetch_by_locators(&req_ids, &row_ids).await?;
         if batch.rows.is_empty() {
             return Ok(HashSet::new());
         }
@@ -1592,29 +1799,34 @@ impl UsageLogStreamHub {
             }
         }
 
-        let mut found = HashSet::with_capacity(batch.rows.len());
+        let mut found = HashSet::with_capacity(batch.rows.len() * 2);
         for (raw_row, projected) in batch.rows.into_iter().zip(hydrated.into_iter()) {
             let req_id = raw_row
                 .get("request_id")
                 .filter(|v| truthy(v))
                 .map(to_js_string)
                 .unwrap_or_default();
-            if req_id.is_empty() {
-                continue;
-            }
-            found.insert(req_id.clone());
-            if let Some(m) = raw_row.as_object() {
-                live.finish(&req_id, Some(m), now_ms);
-            }
-            let created_at_ms = raw_row
-                .get("created_at")
-                .and_then(|v| parse_date_ms(&to_js_string(v)))
-                .unwrap_or(now_ms);
             let row_id = raw_row
                 .get("id")
                 .filter(|v| truthy(v))
                 .map(to_js_string)
                 .unwrap_or_else(|| req_id.clone());
+            if req_id.is_empty() && row_id.is_empty() {
+                continue;
+            }
+            if !req_id.is_empty() {
+                found.insert(LogRowLocator::RequestId(req_id.clone()));
+                if let Some(m) = raw_row.as_object() {
+                    live.finish(&req_id, Some(m), now_ms);
+                }
+            }
+            if !row_id.is_empty() {
+                found.insert(LogRowLocator::RowId(row_id.clone()));
+            }
+            let created_at_ms = raw_row
+                .get("created_at")
+                .and_then(|v| parse_date_ms(&to_js_string(v)))
+                .unwrap_or(now_ms);
             let api_key_owner = raw_row
                 .get("api_key_id")
                 .filter(|v| truthy(v))
@@ -1683,7 +1895,19 @@ impl UsageLogStreamHub {
             view.lookup_api_key_owners(&ids.key_ids)
         );
         let names = names_res.unwrap_or_default();
-        let key_owners = key_owners_res.unwrap_or_default();
+        let key_owners = match key_owners_res {
+            Ok(map) => map,
+            Err(e) => {
+                if !ids.key_ids.is_empty() {
+                    tracing::warn!(
+                        error = %e,
+                        keys = ids.key_ids.len(),
+                        "usage-logs SSE live entry key-owner lookup failed; failing closed"
+                    );
+                }
+                HashMap::new()
+            }
+        };
         let projected = live_entry_to_row(raw_entry, &names, now_ms, &normalized);
         let created_at_ms = normalized
             .get("created_at")
