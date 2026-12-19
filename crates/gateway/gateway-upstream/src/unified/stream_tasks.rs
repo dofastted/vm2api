@@ -562,8 +562,14 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 .cli_final_headers = Some(cli_hdrs);
         }
     }
-    let response_capture = sse_resp_cap
-        .map(|cap| DebugResponseCapture::from_captured_sse(200, &resp_headers_for_debug, cap));
+    let response_capture = sse_resp_cap.map(|cap| {
+        DebugResponseCapture::from_captured_sse(
+            200,
+            &resp_headers_for_debug,
+            cap,
+            log_cfg.max_debug_body_chars,
+        )
+    });
     record_usage_and_billing_standalone(
         Some(log_engine.as_ref()),
         &auth_store,
