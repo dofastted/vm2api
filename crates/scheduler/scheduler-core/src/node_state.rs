@@ -319,6 +319,8 @@ pub struct CodexPanelSample {
     /// (value, ingress time) for the two independently sampled fields.
     pub used: Option<(f32, u64)>,
     pub reset: Option<(u64, u64)>,
+    pub used_pending: bool,
+    pub reset_pending: bool,
 }
 
 #[derive(Clone, Debug)]

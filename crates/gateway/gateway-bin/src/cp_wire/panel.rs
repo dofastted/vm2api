@@ -616,16 +616,21 @@ pub(crate) fn apply_codex_samples(
             .get("reset_at")
             .unwrap_or(&usage["quota"][format!("reset_{key}")])
             .clone();
-        let wins = |field, value: &Value, at: u64| {
+        let wins = |field, value: &Value, at: u64, pending: bool| {
             let held = stored
                 .get(field)
                 .and_then(|v| v.at)
                 .or_else(|| legacy_time.filter(|_| !value.is_null()));
-            SampleOrder::PassiveFrame.accepts(Some(at), held, now as u64)
+            let order = if pending {
+                SampleOrder::PassiveFrame
+            } else {
+                SampleOrder::Timestamp
+            };
+            order.accepts(Some(at), held, now as u64)
         };
         if let Some((ms, at)) = sample.reset
             && ms as f64 > now
-            && wins(QuotaField::RESETS[index], &reset, at)
+            && wins(QuotaField::RESETS[index], &reset, at, sample.reset_pending)
         {
             reset = json!(window::iso(ms as f64));
             changed = true;
@@ -633,7 +638,7 @@ pub(crate) fn apply_codex_samples(
         if let Some((used, at)) = sample.used
             && at as f64 + window::history_window_ms(key) > now
             && sample.reset.is_none_or(|(ms, _)| ms as f64 > now)
-            && wins(QuotaField::WINDOWS[index], &pct, at)
+            && wins(QuotaField::WINDOWS[index], &pct, at, sample.used_pending)
         {
             pct = json!(used);
             changed = true;
@@ -1556,6 +1561,8 @@ mod quota_tests {
         let sample = |at| CodexPanelSample {
             used: Some((1.0, at)),
             reset: Some((now as u64 + 3600000, at)),
+            used_pending: true,
+            reset_pending: true,
         };
         apply_codex_samples(
             &mut raw,

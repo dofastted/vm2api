@@ -128,6 +128,28 @@ async fn extra4703_rev_delete() {
 }
 
 #[tokio::test]
+async fn extra4703_panel_cache() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0).await;
+    let vm = codex_vm_with_account("fake-a");
+    let engine = boot_standby(&vm, None, CLOCK_T0).0;
+    let other = boot_standby(&vm, None, CLOCK_T0).0;
+    let mut row = None;
+    write_five(&engine, pg.as_ref(), &mut row, 30).await;
+    let saved = write_five(&other, pg.as_ref(), &mut row, 100).await;
+    seed_scheduler_from_codex_slots(
+        &engine,
+        [(vm.clone(), Some(saved.clone()))],
+        CLOCK_T0 as i64,
+    );
+    assert!(gate_reached(&engine));
+    assert_eq!(
+        round5::panel_windows(&engine, &vm, Some(&saved), CLOCK_T0).0,
+        Some(100.0)
+    );
+}
+
+#[tokio::test]
 async fn extra4703_panel_reset() {
     let _guard = PG_SLOT.lock().await;
     let now = CLOCK_T0 + 2000;

@@ -49,9 +49,19 @@ impl SchedulerEngine {
             return Default::default();
         }
         let resets = [st.quota_reset_5h_at_ms, st.quota_reset_7d_at_ms];
+        let used = [st.quota_util_5h_pct, st.quota_util_7d_pct];
+        let pending = |index| {
+            matches!(
+                st.quota_reading_origin[index],
+                scheduler_proto::codex_quota::QuotaOrigin::Local(_)
+            )
+        };
         std::array::from_fn(|i| CodexPanelSample {
-            used: st.quota_samples[i].map(|s| (s.used_pct, s.sampled_ms)),
+            // A promotion can replace a passive reading without adding a new traffic sample.
+            used: st.quota_reading_sampled_ms[i].map(|at| (used[i], at)),
             reset: resets[i].zip(st.quota_reading_sampled_ms[i + 3]),
+            used_pending: pending(i),
+            reset_pending: pending(i + 3),
         })
     }
 
