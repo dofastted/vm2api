@@ -1885,8 +1885,16 @@ pub(crate) fn merge_codex_runtime_event(
             .as_ref(),
         account.as_deref(),
         clock,
-        scheduler_proto::codex_quota::SampleOrder::PassiveFrame,
+        scheduler_proto::codex_quota::SampleOrder::PassiveCarried {
+            carried: incoming.carried,
+        },
     );
+    // A field keeps the carried flag of whichever event supplied the merged value.
+    for (i, applied) in merged.applied.into_iter().enumerate() {
+        if applied {
+            target.carried[i] = incoming.carried[i];
+        }
+    }
     let mut patch = merged.extra;
     if keep_metadata {
         // The earlier-observed event's other keys do not replace the later one's.
@@ -2066,7 +2074,9 @@ pub(crate) fn apply_codex_runtime_event_to_record(
         ev.credits.as_ref().map(passive_credits_value).as_ref(),
         passive_account(ev),
         writer_now_ms,
-        scheduler_proto::codex_quota::SampleOrder::PassiveFrame,
+        scheduler_proto::codex_quota::SampleOrder::PassiveCarried {
+            carried: ev.carried,
+        },
     );
     let [apply_5h, apply_7d, apply_credits, reset_5h, reset_7d] = merged.applied;
     let apply_window = apply_5h || apply_7d || reset_5h || reset_7d;
@@ -4239,6 +4249,7 @@ mod tests {
         let mut ev1 = CodexRuntimePersistEvent {
             vm_id: CompactString::const_new("vm-c1"),
             account_key: CompactString::default(),
+            carried: [false; 5],
             observed_at_ms: now_ms,
             extra_patch: {
                 let mut m = Map::new();
@@ -4256,6 +4267,7 @@ mod tests {
         let ev2 = CodexRuntimePersistEvent {
             vm_id: CompactString::const_new("vm-c1"),
             account_key: CompactString::default(),
+            carried: [false; 5],
             observed_at_ms: now_ms + 500,
             extra_patch: {
                 let mut m = Map::new();
@@ -4473,6 +4485,7 @@ mod tests {
         let mut target = CodexRuntimePersistEvent {
             vm_id: CompactString::const_new("vm-order"),
             account_key: CompactString::default(),
+            carried: [false; 5],
             observed_at_ms: t_new,
             extra_patch: {
                 let mut m = Map::new();
@@ -4500,6 +4513,7 @@ mod tests {
         let older_incoming = CodexRuntimePersistEvent {
             vm_id: CompactString::const_new("vm-order"),
             account_key: CompactString::default(),
+            carried: [false; 5],
             observed_at_ms: t_old,
             extra_patch: {
                 let mut m = Map::new();

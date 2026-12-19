@@ -1,11 +1,43 @@
 use super::*;
 use crate::cp_routes::vm_codex::persist_probe_answer_for_test;
 use crate::wiring::quota_pg_tests::flush_test_frames;
+use gateway_upstream::codex_rate_limits::CodexRateLimitTap;
+use gateway_upstream::quota_headers::CodexRuntimePersistEvent;
 use gateway_upstream::quota_headers::extract_codex_runtime_persist_event;
+use std::sync::Arc;
+use tokio::sync::mpsc::{Receiver, Sender};
 use vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord;
+
+// A real in-stream observer: SSE bytes through `observe`, the production tap callback and the
+// production write-behind hook, on the engine the test drives.
+fn stream_tap(
+    engine: &Arc<SchedulerEngine>,
+    tx: &Sender<CodexRuntimePersistEvent>,
+) -> CodexRateLimitTap {
+    gateway_upstream::FailoverRunner::codex_rate_limit_tap_on(
+        Arc::clone(engine),
+        Some(crate::wiring::build_codex_runtime_persist_hook(tx.clone())),
+        NodeKey::from(NODE_KEY),
+        "vm-test",
+    )
+    .0
+}
+
+fn stream_frame(tap: &mut CodexRateLimitTap, limits: Value) {
+    let frame = json!({"type": "codex.rate_limits", "rate_limits": limits});
+    tap.observe(format!("event: response\ndata: {frame}\n\n").as_bytes());
+}
+
+fn drain(rx: &mut Receiver<CodexRuntimePersistEvent>) -> Vec<CodexRuntimePersistEvent> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Event {
+    /// Two streams of the slot report the same 5h window at the same millisecond (30, then 100).
+    TwoStreams,
+    /// The first of those streams later reports only 7d; its event carries the stale 5h = 30.
+    StreamWeekly,
     Passive,
     Opening,
     TiedPassive,
@@ -120,7 +152,10 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
     let (root, store) = temp_vm_store(&format!("round5-{seed}"));
     let mut vm = codex_vm_with_account("fake-a");
     write_vm(&root, &vm);
-    let (mut engine, mut clock) = boot_codex_engine_from_records(&vm, None);
+    let (engine, mut clock) = boot_codex_engine_from_records(&vm, None);
+    let mut engine = Arc::new(engine);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let mut stream = None;
     let mut row: Option<CodexSlotRuntimeRecord> = None;
     let mut log = Vec::new();
     let mut disk_log = Vec::new();
@@ -142,6 +177,31 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         let mut values = [None; 5];
         let mut at = now;
         match event {
+            TwoStreams => {
+                let (mut first, mut second) = (stream_tap(&engine, &tx), stream_tap(&engine, &tx));
+                let reset = now / 1000 + 3600;
+                for (tap, pct) in [(&mut first, 30), (&mut second, 100)] {
+                    stream_frame(
+                        tap,
+                        json!({"primary": {"window_minutes": 300, "used_percent": pct, "reset_at": reset}}),
+                    );
+                }
+                values[0] = Some(100);
+                values[2] = Some(reset * 1000);
+                stream = Some(first);
+                flush_test_frames(&engine, pg, &mut row, drain(&mut rx)).await;
+            }
+            StreamWeekly => {
+                let reset = now / 1000 + 86_400;
+                let mut first = stream.take().expect("TwoStreams opened the stream");
+                stream_frame(
+                    &mut first,
+                    json!({"secondary": {"window_minutes": 10080, "used_percent": 42, "reset_at": reset}}),
+                );
+                values[1] = Some(42);
+                values[3] = Some(reset * 1000);
+                flush_test_frames(&engine, pg, &mut row, drain(&mut rx)).await;
+            }
             Passive | TiedPassive | TiedCreditFrame | Reset | Custom | Limited | OldFrame => {
                 let mut status = http::StatusCode::OK;
                 let headers = match event {
@@ -331,7 +391,7 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         }
         let passive = matches!(
             event,
-            Passive | TiedPassive | TiedCreditFrame | Reset | Custom
+            Passive | TiedPassive | TiedCreditFrame | Reset | Custom | TwoStreams | StreamWeekly
         );
         log.push((at, now, passive, values));
         let expected = replay(&log);
@@ -375,7 +435,8 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         }
         if matches!(event, Restart | Switch | SwitchParked | Promotion) {
             if !matches!(event, Promotion) {
-                (engine, clock) = boot_codex_engine_from_records(&vm, persisted.as_ref());
+                let (boot, boot_clock) = boot_codex_engine_from_records(&vm, persisted.as_ref());
+                (engine, clock) = (Arc::new(boot), boot_clock);
                 clock.set(now);
             }
             seed_scheduler_from_codex_slots(&engine, [(vm.clone(), persisted.clone())], now as i64);
@@ -488,6 +549,18 @@ async fn database() -> Option<vm2_store::Store> {
     } else {
         None
     }
+}
+
+/// #4663 review P1-1: a stream's later 7d-only event carries its stale same-ms 5h reading.
+#[tokio::test]
+async fn review_stream_tie() {
+    let _guard = PG_SLOT.lock().await;
+    run(
+        10007,
+        &[TwoStreams, StreamWeekly, Promotion, Restart],
+        database().await.as_ref(),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -745,6 +818,7 @@ async fn deterministic_quota_interleavings() {
             events.extend_from_slice(&block[..split]);
             events.extend([Opening, TiedPassive, Tick, TiedProbe]);
             events.extend([SwitchParked, Passive]);
+            events.extend([TwoStreams, StreamWeekly]);
             events.extend([
                 Gate,
                 FutureSample(0, true),

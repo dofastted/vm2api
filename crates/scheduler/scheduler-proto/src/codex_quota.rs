@@ -220,6 +220,13 @@ pub fn incoming_wins(incoming: Option<u64>, held: Option<u64>, now_ms: u64) -> b
 pub enum SampleOrder {
     Timestamp,
     PassiveFrame,
+    /// A stream's write-behind event: the fields sampled in its frame order as a
+    /// [`Self::PassiveFrame`]. A field marked `carried` repeats an earlier frame of the stream
+    /// (so a dropped event does not lose it); it had its turn in the arrival order then and only
+    /// replaces a strictly older value.
+    PassiveCarried {
+        carried: Applied,
+    },
 }
 
 impl SampleOrder {
@@ -228,6 +235,15 @@ impl SampleOrder {
         let Some(raw) = incoming else { return false };
         let at = clamp_sample_time(raw, now_ms);
         at > held_rank(old, now_ms) || (matches!(self, Self::PassiveFrame) && at == old)
+    }
+
+    /// The order field `i` of the incoming reading is compared under.
+    pub fn for_field(self, i: usize) -> Self {
+        match self {
+            Self::PassiveCarried { carried } if carried[i] => Self::Timestamp,
+            Self::PassiveCarried { .. } => Self::PassiveFrame,
+            order => order,
+        }
     }
 }
 
@@ -344,7 +360,7 @@ pub fn merge_fields<T>(
                 clamp_sample_time(at, now_ms)
             }
         });
-        if order.accepts(
+        if order.for_field(i).accepts(
             inc.at,
             out.fields[i].as_ref().map(|h| h.at.unwrap_or(0)),
             now_ms,
@@ -450,6 +466,27 @@ mod tests {
             minutes: i64,
             expect: Option<QuotaField>,
         },
+    }
+
+    /// #4663 review P1-1: a stream event repeats its earlier same-ms 5h reading next to a new
+    /// 7d one. The repeated field fills a gap but cannot retake the tie it already lost.
+    #[test]
+    fn carried_stream_field_does_not_win_a_tie() {
+        let held = rec(None, st(100.0, NOW), None, None);
+        let incoming = rec(None, st(30.0, NOW), st(42.0, NOW + 1000), None);
+        let mut carried = [false; 5];
+        carried[QuotaField::Window5h as usize] = true;
+        let order = SampleOrder::PassiveCarried { carried };
+        let (out, applied) = merge_fields(held, incoming.clone(), NOW + 1000, order);
+        assert_eq!(values(&out), [Some(100.0), Some(42.0), None]);
+        assert_eq!(applied[..2], [false, true]);
+        // Nothing held: the carried value fills the gap.
+        let (out, _) = merge_fields(QuotaFields::default(), incoming.clone(), NOW + 1000, order);
+        assert_eq!(values(&out), [Some(30.0), Some(42.0), None]);
+        // A strictly older held value is still replaced.
+        let older = rec(None, st(100.0, NOW - 1), None, None);
+        let (out, _) = merge_fields(older, incoming, NOW + 1000, order);
+        assert_eq!(values(&out), [Some(30.0), Some(42.0), None]);
     }
 
     #[test]
