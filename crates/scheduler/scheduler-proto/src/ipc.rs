@@ -33,6 +33,8 @@ pub struct HealthResponse {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StickyBindingDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_in_node: Option<NodeKey>,
     #[serde(default = "default_true")]
     pub is_primary: bool,
     /// Legacy bindings omit this field. Zero means no successful idle transition.

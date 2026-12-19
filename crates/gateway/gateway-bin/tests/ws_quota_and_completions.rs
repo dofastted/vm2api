@@ -331,7 +331,7 @@ async fn seed_minimal_pg(pool: &PgPool, raw_api_key: &str, quota_usd: f64) {
                 expires_at_ms BIGINT NOT NULL,
                 hits BIGINT NOT NULL DEFAULT 1,
                 generation BIGINT NOT NULL DEFAULT 1,
-                is_primary BOOLEAN NOT NULL DEFAULT TRUE, idle_since_ms BIGINT, api_key_id TEXT NOT NULL DEFAULT '',
+                is_primary BOOLEAN NOT NULL DEFAULT TRUE, idle_since_ms BIGINT, api_key_id TEXT NOT NULL DEFAULT '', stand_in_node TEXT,
                 PRIMARY KEY (scope_kind, pool_id, model_family, identity_id, api_key_id)
             );
             CREATE TABLE IF NOT EXISTS scheduler_node_penalties (

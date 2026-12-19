@@ -377,17 +377,16 @@ impl SchedulerEngine {
                             entry.pinned_node = lease_snapshot.node_key.clone();
                             entry.node_type = lease_snapshot.node_type;
                             entry.node_id = lease_snapshot.node_id.clone();
-                            entry.stand_in_node = None;
                         }
                         entry.generation = lease_snapshot
                             .target_generation
                             .max(entry.generation)
                             .max(1);
                         entry.machine_id = lease_snapshot.machine_id.clone();
-                        entry.stood_in = lease_snapshot.stood_in;
-                    } else if entry.pinned_node != lease_snapshot.node_key {
-                        entry.stand_in_node = Some(lease_snapshot.node_key.clone());
                     }
+                    entry.stand_in_node = (entry.pinned_node != lease_snapshot.node_key)
+                        .then(|| lease_snapshot.node_key.clone());
+                    entry.stood_in = entry.stand_in_node.is_some();
                     entry.last_seen_ms = now;
                     entry.expires_at_ms = now.saturating_add(sess_ttl_ms);
                     entry.hits = entry.hits.saturating_add(1);

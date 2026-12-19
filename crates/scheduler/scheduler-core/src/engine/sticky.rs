@@ -232,6 +232,8 @@ impl SchedulerEngine {
             if let Some(mut entry) = self.session_sticks.get_mut(&k) {
                 if entry.stand_in_node.as_ref() == Some(node_key) {
                     entry.stand_in_node = None;
+                    entry.stood_in = false;
+                    entry.idle_since_ms = Some(0);
                     cleared_dto = Some(entry.to_dto(&k));
                 }
             }

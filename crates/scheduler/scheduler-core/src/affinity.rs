@@ -33,6 +33,7 @@ pub struct SessionStick {
 impl SessionStick {
     pub fn to_dto(&self, key: &ScopedSessionKey) -> StickyBindingDto {
         StickyBindingDto {
+            stand_in_node: self.stand_in_node.clone(),
             is_primary: self.is_primary,
             idle_since_ms: self.idle_since_ms,
             api_key_id: key.api_key_id.clone(),
@@ -67,7 +68,7 @@ impl SessionStick {
             expires_at_ms: dto.expires_at_ms,
             hits: dto.hits,
             generation: dto.generation.max(1),
-            stand_in_node: None,
+            stand_in_node: dto.stand_in_node.clone(),
         }
     }
 }
@@ -87,6 +88,7 @@ pub struct MachineStick {
 impl MachineStick {
     pub fn to_dto(&self, key: &ScopedMachineKey) -> StickyBindingDto {
         StickyBindingDto {
+            stand_in_node: None,
             is_primary: false,
             idle_since_ms: None,
             api_key_id: CompactString::default(),

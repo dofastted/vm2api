@@ -45,4 +45,5 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("042_api_keys_image_policy.sql", include_str!("../../../../migrations/042_api_keys_image_policy.sql")),
     ("042_scheduler_session_seats.sql", include_str!("../../../../migrations/042_scheduler_session_seats.sql")),
     ("043_scheduler_sticky_callers.sql", include_str!("../../../../migrations/043_scheduler_sticky_callers.sql")),
+    ("044_scheduler_stand_in.sql", include_str!("../../../../migrations/044_scheduler_stand_in.sql")),
 ];

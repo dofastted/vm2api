@@ -325,6 +325,7 @@ async fn set_role_gates_persistence_drain_and_admin_mutations_wake_flusher() {
     let node_key = NodeKey::from("claude_vm:vm-wake");
     engine.hydrate_persisted_state(
         &[StickyBindingDto {
+            stand_in_node: None,
             is_primary: true,
             idle_since_ms: None,
             api_key_id: Default::default(),
@@ -1681,6 +1682,7 @@ async fn topology_rebuild_respects_sticky_enabled_and_session_ttl_cap() {
             ..Default::default()
         },
         active_sticky_bindings: vec![scheduler_proto::StickyBindingDto {
+            stand_in_node: None,
             is_primary: true,
             idle_since_ms: None,
             api_key_id: Default::default(),
@@ -1732,6 +1734,7 @@ async fn topology_rebuild_respects_sticky_enabled_and_session_ttl_cap() {
             ..Default::default()
         },
         active_sticky_bindings: vec![scheduler_proto::StickyBindingDto {
+            stand_in_node: None,
             is_primary: true,
             idle_since_ms: None,
             api_key_id: Default::default(),

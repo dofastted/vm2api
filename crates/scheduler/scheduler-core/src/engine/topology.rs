@@ -701,6 +701,7 @@ impl SchedulerEngine {
                         stick.last_seen_ms,
                         stick.expires_at_ms,
                     );
+                    let serving = binding.stand_in_node.as_ref().unwrap_or(&binding.node_key);
                     let idle_since = binding.idle_since_ms.unwrap_or(stick.last_seen_ms);
                     let hold_ms = self
                         .config
@@ -711,12 +712,21 @@ impl SchedulerEngine {
                         .unwrap_or(0)
                         .min(stick.expires_at_ms.saturating_sub(idle_since));
                     if binding.is_primary
-                        && !binding.stood_in
+                        && (!binding.stood_in || binding.stand_in_node.is_some())
+                        && self
+                            .config
+                            .load()
+                            .get_pool(&binding.pool_id)
+                            .is_some_and(|pool| {
+                                pool.members
+                                    .iter()
+                                    .any(|member| member.enabled && member.node_key == *serving)
+                            })
                         && idle_since > 0
                         && idle_since.saturating_add(hold_ms) > now
                     {
                         self.record_node_held_seat(
-                            &binding.node_key,
+                            serving,
                             key.clone(),
                             binding.is_primary,
                             idle_since,

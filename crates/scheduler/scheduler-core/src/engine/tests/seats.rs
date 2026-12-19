@@ -230,3 +230,67 @@ async fn disabled_then_restored_window_does_not_revive_a_seat() {
         0
     );
 }
+
+fn pair() -> BootstrapRequest {
+    let mut cfg = boot(3);
+    cfg.config_snapshot.nodes[0].capacity.max_concurrency = 1;
+    cfg.config_snapshot
+        .nodes
+        .push(seat_test_node("claude_vm:B", "B", 1, 3, Some(3), Some(3)));
+    let pool = &mut cfg.config_snapshot.pools[0];
+    pool.members.push(
+        seat_test_pool("p", "claude_vm:B", "B", 30, 60)
+            .members
+            .remove(0),
+    );
+    cfg
+}
+
+fn holds(engine: &SchedulerEngine) -> [u32; 2] {
+    let live = engine.live_snapshot();
+    ["A", "B"].map(|id| {
+        live.nodes
+            .iter()
+            .find(|node| node.node_id == id)
+            .unwrap()
+            .held_sessions
+    })
+}
+
+#[tokio::test]
+async fn stand_in_survives_restart_and_home_return_clears_it() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(pair());
+    let mut first = request("A", "P", None);
+    first.exclude_nodes.push("claude_vm:B".into());
+    assert_eq!(
+        turn(&engine, first, ReleaseOutcome::Ok).await,
+        "claude_vm:A"
+    );
+    let mut other = request("A", "other", None);
+    other.exclude_nodes.push("claude_vm:B".into());
+    let busy = engine.acquire(other).await.unwrap();
+    let mut second = request("A", "P", None);
+    second.request_id = "borrow".into();
+    assert_eq!(
+        turn(&engine, second, ReleaseOutcome::Ok).await,
+        "claude_vm:B"
+    );
+    engine.release(ReleaseRequest {
+        lease_id: busy.lease_id,
+        outcome: ReleaseOutcome::Aborted,
+        ..Default::default()
+    });
+    assert_eq!(holds(&engine), [0, 1]);
+    let restored = restart(&engine, pair());
+    assert_eq!(holds(&restored), [0, 1]);
+    for current in [&engine, &restored] {
+        let mut third = request("A", "P", None);
+        third.request_id = "return".into();
+        assert_eq!(
+            turn(current, third, ReleaseOutcome::Ok).await,
+            "claude_vm:A"
+        );
+        assert_eq!(holds(current), [1, 0]);
+    }
+}

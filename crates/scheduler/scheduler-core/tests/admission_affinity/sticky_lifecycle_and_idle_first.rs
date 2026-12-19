@@ -835,6 +835,7 @@ pub(crate) async fn sticky_session_disconnects_when_node_becomes_unschedulable_d
             ..Default::default()
         },
         active_sticky_bindings: vec![StickyBindingDto {
+            stand_in_node: None,
             is_primary: true,
             idle_since_ms: None,
             api_key_id: Default::default(),

@@ -4609,12 +4609,18 @@ async fn sticky_batch_preserves_callers_and_scopes_deletes() {
         ))
         .await
         .unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/044_scheduler_stand_in.sql"
+        ))
+        .await
+        .unwrap();
     let store = SchedulerPersistenceStore::new(pg.db());
     let row = |caller: &str| {
         serde_json::json!({
             "scope_kind":"session", "pool_id":"pool", "model_family":"claude", "identity_id":"P",
             "node_key":"claude_vm:A", "node_type":"claude_vm", "node_id":"A", "api_key_id":caller,
-            "bound_at_ms":1, "last_seen_ms":2, "idle_since_ms":3, "expires_at_ms":60003
+            "bound_at_ms":1, "last_seen_ms":2, "idle_since_ms":3, "stand_in_node":"claude_vm:B", "stood_in":true, "expires_at_ms":60003
         })
     };
     let batch = serde_json::from_value(
@@ -4634,6 +4640,7 @@ async fn sticky_batch_preserves_callers_and_scopes_deletes() {
     let rows = store.load_active_sticky_bindings(10).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].api_key_id, "A");
+    assert_eq!(rows[0].stand_in_node.as_deref(), Some("claude_vm:B"));
     drop(client);
     pg.cleanup().await;
 }
