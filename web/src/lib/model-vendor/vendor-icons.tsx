@@ -48,7 +48,7 @@ const loadTogetherColor: VendorIconLoader = () =>
  * 未覆盖的 slug 由 vendor-icon-files 的本地静态 SVG（public/model-icons）与
  * monogram 逐级兜底,视觉与云端价格表 providers 字典下发的 icon 一致。
  */
-const VENDOR_ICON_LOADERS: Record<string, VendorIconLoader> = {
+const VENDOR_ICON_LOADERS: Record<string, VendorIconLoader | null> = {
   // 主力厂商(与云端价格表 vendor slug 对齐)
   mistral: () => import('@lobehub/icons/es/Mistral/components/Color'),
   xai: () => import('@lobehub/icons/es/Grok/components/Mono'),
@@ -64,6 +64,8 @@ const VENDOR_ICON_LOADERS: Record<string, VendorIconLoader> = {
   ibm: () => import('@lobehub/icons/es/IBM/components/Mono'),
   liquid: () => import('@lobehub/icons/es/Liquid/components/Mono'),
   amazon: () => import('@lobehub/icons/es/Aws/components/Color'),
+  // amazon-bedrock 及其 dash 子项对应 bedrock-color.svg，显式阻断回退到短前缀 amazon (Aws/Color)
+  'amazon-bedrock': null,
   inception: () => import('@lobehub/icons/es/Inception/components/Mono'),
   morph: () => import('@lobehub/icons/es/Morph/components/Color'),
   microsoft: () => import('@lobehub/icons/es/Microsoft/components/Color'),

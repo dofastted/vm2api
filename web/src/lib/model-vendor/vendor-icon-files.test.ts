@@ -14,6 +14,7 @@ import {
   type VendorIconComponent,
   type VendorIconLoader,
 } from './vendor-icons'
+import * as vendorInference from './vendor-inference'
 
 // Vite glob keeps this check inside the browser tsconfig (no node typings).
 const VENDORED = Object.keys(
@@ -274,6 +275,49 @@ describe('vendor icon files', () => {
     expect(metaEntry.icon).toBeNull()
     expect(metaEntry.iconLoader).toBeNull()
     expect(metaEntry.iconFile?.file).toBe('meta-color.svg')
+
+    // amazon-bedrock 及其 dash 子项优先命中 bedrock-color.svg，不被短前缀 amazon (Aws/Color) 遮蔽
+    for (const bedrockSlug of [
+      'amazon-bedrock',
+      'amazon-bedrock-us',
+      'bedrock',
+    ]) {
+      const bedrockEntry = getVendorEntry(bedrockSlug)
+      expect(bedrockEntry.icon).toBeNull()
+      expect(bedrockEntry.iconLoader).toBeNull()
+      expect(bedrockEntry.lazyIcon).toBeNull()
+      expect(bedrockEntry.iconFile?.file).toBe('bedrock-color.svg')
+    }
+    const amazonEntry = getVendorEntry('amazon')
+    expect(amazonEntry.icon).toBeNull()
+    expect(typeof amazonEntry.iconLoader).toBe('function')
+    expect(amazonEntry.lazyIcon).not.toBeNull()
+    expect(amazonEntry.iconFile?.file).toBe('aws-color.svg')
+    expect(getVendorIconLoader('amazon-custom')).toBe(amazonEntry.iconLoader)
+    const { default: AwsIcon } = await loadVendorIcon(amazonEntry.iconLoader!)
+    expect(renderToStaticMarkup(createElement(AwsIcon))).toContain(
+      '<title>AWS</title>'
+    )
+
+    vi.spyOn(vendorInference, 'inferVendorFromModelName').mockImplementation(
+      (id) => id
+    )
+    expect(
+      renderToStaticMarkup(
+        createElement(ModelVendorIcon, { modelId: 'amazon-bedrock' })
+      )
+    ).toContain('bedrock-color.svg')
+    expect(
+      renderToStaticMarkup(
+        createElement(ModelVendorIcon, { modelId: 'amazon-bedrock-us' })
+      )
+    ).toContain('bedrock-color.svg')
+    // 普通 amazon 走 lazyIcon (Aws/Color)，SSR 阶段先渲染 MonogramIcon 占位而不回退 aws-color.svg
+    const amazonMarkup = renderToStaticMarkup(
+      createElement(ModelVendorIcon, { modelId: 'amazon' })
+    )
+    expect(amazonMarkup).toContain('<span')
+    expect(amazonMarkup).not.toContain('aws-color.svg')
 
     const StubIcon: VendorIconComponent = ({ className }) =>
       createElement('svg', { className, 'data-stub': '1' })
