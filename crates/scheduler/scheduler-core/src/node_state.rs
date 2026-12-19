@@ -1660,6 +1660,11 @@ impl NodeRuntimeState {
     ) -> bool {
         let mut st = self.inner.lock();
         let official = upd.quota_official_probe == Some(true);
+        // A sample time ahead of this node's clock (a skewed upstream or host clock) counts as
+        // now (#4635 review P2-2): stored as is, it would outrank every reading sampled before
+        // that future instant, a 100% would keep the gate shut for as long as the skew lasts. It
+        // still orders correctly against everything already installed (all at or before now).
+        let clamp = |at: u64| at.min(now_ms);
         // The DataPlane writer orders its quota readings per account (#4578 review): a traffic
         // reading at its ingress time, an official reading at its upstream sample time (one
         // without a sample time keeps the unconditional behaviour). A credential switch starts
@@ -1667,7 +1672,7 @@ impl NodeRuntimeState {
         let sampled_at = match account {
             Some(account) if source == TelemetrySource::DataPlane => {
                 let at = if official {
-                    upd.quota_sampled_at_ms
+                    upd.quota_sampled_at_ms.map(clamp)
                 } else {
                     Some(now_ms)
                 };

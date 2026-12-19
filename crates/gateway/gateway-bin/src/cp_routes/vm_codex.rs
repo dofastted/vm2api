@@ -1092,6 +1092,9 @@ struct QuotaRecordPatch<'a> {
     plan_type: Option<&'a str>,
     email: Option<&'a str>,
     sampled_at_ms: i64,
+    /// The wall clock at write time (the store's clock, the one stamping `updated_at`): an
+    /// on-disk sample time ahead of it counts as now.
+    wall_now_ms: i64,
 }
 
 /// Write a probe reading into vm.json unless the record already holds a newer window reading
@@ -1099,7 +1102,9 @@ struct QuotaRecordPatch<'a> {
 /// [`vm2_schedcfg::codex::codex_window_reading_sampled_ms`]): two probes can answer in reverse
 /// order, and the older answer must not replace the newer one on disk. The PG row is guarded by
 /// its `updated_at` (the same sample time) and the scheduler push by the node's own sample clock.
-/// Returns the record as it is on disk afterwards and whether this reading was written.
+/// An on-disk sample time ahead of the wall clock (a skewed clock, #4635 review P2-2) counts as
+/// now: kept as is, it would refuse every normal reading until that future instant. Returns the
+/// record as it is on disk afterwards and whether this reading was written.
 fn patch_vm_quota_record(
     vm_store: &vm2_slot::vm_file::VmStore,
     vm_id: &str,
@@ -1114,9 +1119,9 @@ fn patch_vm_quota_record(
                 _ => JsObject::new(),
             };
             let on_disk = codex.get("extra").map(to_serde).and_then(|e| {
-                vm2_schedcfg::codex::codex_window_reading_sampled_ms(&e, p.sampled_at_ms as f64)
+                vm2_schedcfg::codex::codex_window_reading_sampled_ms(&e, p.wall_now_ms as f64)
             });
-            if on_disk.is_some_and(|at| at > p.sampled_at_ms) {
+            if on_disk.is_some_and(|at| at.min(p.wall_now_ms) > p.sampled_at_ms) {
                 return Patch::Skip;
             }
             let mut merged_extra = match codex.get("extra") {
@@ -1171,6 +1176,7 @@ pub(crate) fn patch_vm_quota_record_for_test(
             plan_type: None,
             email: None,
             sampled_at_ms,
+            wall_now_ms: vm_store.now_ms(),
         },
     )
     .map(|(_, written)| written)
@@ -1189,7 +1195,7 @@ pub(crate) fn persist_probe_answer_for_test(
     wall_now_ms: i64,
     existing_row: Option<&CodexSlotRuntimeRecord>,
 ) -> (Option<Value>, CodexSlotRuntimeRecord, Value) {
-    let _ = (wall_now_ms, existing_row);
+    let _ = existing_row;
     let rate_limit = usage_payload
         .get("rate_limit")
         .cloned()
@@ -1208,6 +1214,7 @@ pub(crate) fn persist_probe_answer_for_test(
             plan_type: None,
             email: None,
             sampled_at_ms,
+            wall_now_ms,
         },
     );
     let vm_after = patched.map(|(vm, _)| vm);
@@ -1321,6 +1328,7 @@ async fn persist_quota_snapshot_and_runtime(
             plan_type,
             email,
             sampled_at_ms: now_ms,
+            wall_now_ms: cp.vm_store.now_ms(),
         },
     ) {
         if !written {
