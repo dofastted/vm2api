@@ -9,6 +9,8 @@ import {
   panelFetch,
 } from './api'
 import {
+  LS_TOKEN,
+  LS_USER,
   hasSession,
   onPanelSessionExpired,
   sessionToken,
@@ -95,6 +97,64 @@ describe('panelFetch 401', () => {
     expect(res.status).toBe(401)
     expect(hasSession()).toBe(true)
     expect(expired).not.toHaveBeenCalled()
+  })
+
+  it('returns 2xx write data when token rotates for the same account while POST is in flight', async () => {
+    const values = installBrowser()
+    setSession('token-a', 'alice')
+    let resolvePost!: (res: Response) => void
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvePost = resolve
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const inflight = api<{ id: string; key: string }>('/api/panel/api-keys', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'same-account-key' }),
+    })
+
+    // Another tab re-logs in as the same account and rotates localStorage token.
+    values.set(LS_TOKEN, 'token-b')
+    values.set(LS_USER, 'alice')
+
+    resolvePost(
+      Response.json({
+        ok: true,
+        data: { id: 'k-1', key: 'sk-vm-created' },
+      })
+    )
+
+    await expect(inflight).resolves.toEqual({
+      id: 'k-1',
+      key: 'sk-vm-created',
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('returns 2xx read data when token rotates for the same account while GET is in flight', async () => {
+    const values = installBrowser()
+    setSession('token-a', 'alice')
+    let resolveGet!: (res: Response) => void
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveGet = resolve
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const inflight = api<{ keys: Array<{ id: string }> }>('/api/panel/api-keys')
+
+    values.set(LS_TOKEN, 'token-b')
+    values.set(LS_USER, 'alice')
+
+    resolveGet(Response.json({ ok: true, data: { keys: [{ id: 'k-1' }] } }))
+
+    await expect(inflight).resolves.toEqual({ keys: [{ id: 'k-1' }] })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })
 
