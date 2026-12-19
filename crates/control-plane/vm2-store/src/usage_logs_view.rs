@@ -14,6 +14,7 @@ use crate::jscompat_local::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
 use tokio_postgres::types::ToSql;
 use vm2_core::errors::class as ec;
 
@@ -108,6 +109,112 @@ fn session_filter_ids(v: &Value) -> Vec<String> {
     let mut all = vec![raw.clone()];
     all.extend(raw.split(',').map(|s| js_trim(s).to_string()));
     uniq(all)
+}
+
+// Visibility (including VM owners) and the principal of a request are different.
+// Never join two users through a shared VM, even on an administrator's page.
+const SESSION_SCOPE_SQL: &str = "COALESCE('u:' || NULLIF(user_id, ''), 'k:' || NULLIF(api_key_id, ''), 'v:' || NULLIF(vm_owner_user_id, ''), 'platform')";
+
+fn session_scope(row: &Value) -> String {
+    for (field, prefix) in [
+        ("user_id", "u"),
+        ("api_key_id", "k"),
+        ("vm_owner_user_id", "v"),
+        ("owner_user_id", "u"),
+    ] {
+        if let Some(id) = row
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("{prefix}:{id}");
+        }
+    }
+    "platform".into()
+}
+
+type ScopedIds = HashMap<String, HashSet<String>>;
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionFilter {
+    direct: HashSet<String>,
+    clients: ScopedIds,
+    outbound: ScopedIds,
+}
+
+impl SessionFilter {
+    pub fn from_filters(fl: &Filters) -> Self {
+        Self {
+            direct: f(fl, "session_id")
+                .or_else(|| f(fl, "session_key"))
+                .map(session_filter_ids)
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        !self.direct.is_empty()
+    }
+
+    // Only explicit filter ids can introduce an alias. In particular, a client-supplied
+    // comma or a collision between the two namespaces cannot introduce another hop.
+    pub fn learn(&mut self, row: &Value) {
+        let (Some(client), Some(out)) = (
+            client_id(row),
+            row.get("outbound_session_id").and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        if client == out
+            || matches!(client.trim(), "" | "第三方")
+            || matches!(out.trim(), "" | "第三方")
+        {
+            return;
+        }
+        if self.direct.contains(out) {
+            self.clients
+                .entry(client.into())
+                .or_default()
+                .insert(session_scope(row));
+        }
+        if self.direct.contains(client) {
+            self.outbound
+                .entry(out.into())
+                .or_default()
+                .insert(session_scope(row));
+        }
+    }
+
+    pub fn matches(&self, row: &Value) -> bool {
+        if !self.active() {
+            return true;
+        }
+        let client = client_id(row);
+        let out = row.get("outbound_session_id").and_then(Value::as_str);
+        let key = row.get("session_key").and_then(Value::as_str);
+        [client, out, key]
+            .into_iter()
+            .flatten()
+            .any(|id| self.direct.contains(id))
+            || [(client, &self.clients), (out, &self.outbound)]
+                .into_iter()
+                .any(|(id, aliases)| {
+                    id.and_then(|id| aliases.get(id))
+                        .is_some_and(|scopes| scopes.contains(&session_scope(row)))
+                })
+    }
+}
+
+pub fn client_id(row: &Value) -> Option<&str> {
+    row.get("session_id").and_then(Value::as_str).or_else(|| {
+        let key = row.get("session_key")?.as_str()?;
+        (row.get("in_flight").and_then(Value::as_bool) == Some(true)
+            && Some(key) != row.get("outbound_session_id").and_then(Value::as_str))
+        .then_some(key)
+    })
 }
 
 /// `splitClasses(raw)`.
@@ -485,7 +592,7 @@ struct BuiltFilterSpec {
     user_id: Option<String>,
     key_id: Option<String>,
     vm_id: Option<String>,
-    session_ids: Option<Vec<String>>,
+    sessions: SessionFilter,
     endpoint: Option<String>,
     protocol: Option<String>,
     via: Option<String>,
@@ -541,6 +648,33 @@ impl Built {
             || (in_flight && !has_api_key && field_matches("owner_user_id"))
     }
 
+    /// Returns `true` when `row` belongs to `owner_user_id` either directly (`user_id` /
+    /// `vm_owner_user_id` / keyless in-flight `owner_user_id`) or via `api_key_id`.
+    pub fn matches_owner(
+        &self,
+        row: &Value,
+        in_flight: bool,
+        key_owner_matches: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        if self.spec.owner_user_id.is_none() || self.is_directly_owned(row, in_flight) {
+            return true;
+        }
+        row.get("api_key_id")
+            .filter(|v| truthy(v))
+            .map(to_js_string)
+            .is_some_and(|kid| key_owner_matches(&kid))
+    }
+
+    /// Whether this filter has an active dual-side session predicate.
+    pub fn session_filter_active(&self) -> bool {
+        self.spec.sessions.active()
+    }
+
+    /// Learn a tenant-scoped `(session_id, outbound_session_id)` alias pair from an owned row.
+    pub fn learn_session(&mut self, row: &Value) {
+        self.spec.sessions.learn(row);
+    }
+
     /// Evaluate every SQL WHERE clause + [`Self::keep`] in-memory against an enriched raw row,
     /// matching [`UsageLogsView::list_batch`] semantics 1-for-1 (including 2xx-with-error_code,
     /// PostgreSQL `LIKE` wildcards, `risk_events`, and muted classes).
@@ -551,15 +685,8 @@ impl Built {
         key_owner_matches: impl FnOnce(&str) -> bool,
     ) -> bool {
         let sp = &self.spec;
-        if sp.owner_user_id.is_some() && !self.is_directly_owned(row, in_flight) {
-            let key_ok = row
-                .get("api_key_id")
-                .filter(|v| truthy(v))
-                .map(to_js_string)
-                .is_some_and(|kid| key_owner_matches(&kid));
-            if !key_ok {
-                return false;
-            }
+        if !self.matches_owner(row, in_flight, key_owner_matches) {
+            return false;
         }
         if sp.risk_events && (in_flight || !matches_risk_event(row)) {
             return false;
@@ -586,20 +713,8 @@ impl Built {
                 return false;
             }
         }
-        if let Some(ref ids) = sp.session_ids {
-            let cands = [
-                row.get("outbound_session_id"),
-                row.get("session_id"),
-                row.get("session_key"),
-            ];
-            let hit = cands.iter().any(|c| {
-                c.filter(|v| truthy(v))
-                    .map(to_js_string)
-                    .is_some_and(|s| ids.iter().any(|want| want == &s))
-            });
-            if !hit {
-                return false;
-            }
+        if !sp.sessions.matches(row) {
+            return false;
         }
         if let Some(ref m) = sp.model {
             if s_of("model") != *m && s_of("requested_model") != *m {
@@ -754,13 +869,22 @@ impl Built {
     }
 }
 
-/// `buildFilter(filters, defaultMuted, { splitOr: true, pg: true })`.
-fn build_filter(fl: &Filters, default_muted: &[String]) -> Built {
-    build_filter_with(fl, default_muted, true)
-}
-
 /// `buildFilter(filters, defaultMuted, { splitOr, pg: true })` (summary / export use `splitOr: false`).
 pub fn build_filter_with(fl: &Filters, default_muted: &[String], split_or: bool) -> Built {
+    build_filter(
+        fl,
+        default_muted,
+        split_or,
+        &SessionFilter::from_filters(fl),
+    )
+}
+
+pub fn build_filter(
+    fl: &Filters,
+    default_muted: &[String],
+    split_or: bool,
+    sessions: &SessionFilter,
+) -> Built {
     let mut b = Built {
         where_: Vec::new(),
         params: Vec::new(),
@@ -806,21 +930,25 @@ pub fn build_filter_with(fl: &Filters, default_muted: &[String], split_or: bool)
             .map(to_js_string)
     });
     b.spec.vm_id = eq(&mut b, "vm_id", "vm_id");
-    if let Some(v) = f(fl, "session_id").or_else(|| f(fl, "session_key")) {
-        let ids = session_filter_ids(v);
-        b.spec.session_ids = Some(ids.clone());
-        if f(fl, "session_id").is_some() {
-            if ids.len() > 1 {
-                let p = b.bind(ids);
-                b.where_.push(format!(
-                    "(outbound_session_id = ANY({p}::text[]) OR session_id = ANY({p}::text[]))"
-                ));
-            } else {
-                let p = b.bind(ids.into_iter().next().unwrap_or_default());
-                b.where_
-                    .push(format!("(outbound_session_id = {p} OR session_id = {p})"));
+    b.spec.sessions = sessions.clone();
+    if sessions.active() {
+        let p = b.bind(sessions.direct.iter().cloned().collect::<Vec<_>>());
+        let mut terms = vec![format!(
+            "outbound_session_id = ANY({p}::text[]) OR session_id = ANY({p}::text[])"
+        )];
+        for (col, aliases) in [
+            ("session_id", &sessions.clients),
+            ("outbound_session_id", &sessions.outbound),
+        ] {
+            if aliases.is_empty() {
+                continue;
             }
+            // Keep the indexed column bare. The scope predicate only narrows those candidates.
+            let ids = b.bind(aliases.keys().cloned().collect::<Vec<_>>());
+            let scopes = b.bind(serde_json::json!(aliases));
+            terms.push(format!("({col} = ANY({ids}::text[]) AND jsonb_exists({scopes}::jsonb -> {col}, {SESSION_SCOPE_SQL}))"));
         }
+        b.where_.push(format!("({})", terms.join(" OR ")));
     }
     b.spec.endpoint = eq(&mut b, "path", "endpoint");
     b.spec.protocol = eq(&mut b, "protocol", "protocol");
@@ -952,9 +1080,36 @@ impl UsageLogsView {
         }
     }
 
-    /// `_listBatchPgAsync(pool, filters)`: one page of raw rows (enriched with the error class)
-    /// plus their attempts; refusal-evidence fallback for a single `request_id`.
+    /// Resolve independently of cursor, status, time window and other display filters.
+    pub async fn resolve_sessions(&self, fl: &Filters) -> Result<SessionFilter> {
+        let mut sessions = SessionFilter::from_filters(fl);
+        if sessions.active() {
+            let mut scope = Filters::new();
+            if let Some(owner) = f(fl, "owner_user_id") {
+                scope.insert("owner_user_id".into(), owner.clone());
+            }
+            let b = build_filter(&scope, &[], false, &sessions);
+            let sql = format!("SELECT DISTINCT user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
+                FROM usage_logs {} AND session_id IS NOT NULL AND outbound_session_id IS NOT NULL
+                AND session_id <> outbound_session_id", b.where_sql());
+            let c = self.store.db().heavy().await?;
+            for row in c.query(&sql, &b.param_refs()).await? {
+                sessions.learn(&Value::Object(crate::repos::row_json(&row)));
+            }
+        }
+        Ok(sessions)
+    }
+
     pub async fn list_batch(&self, fl: &Filters) -> Result<RawPage> {
+        let sessions = self.resolve_sessions(fl).await?;
+        self.list_batch_with_sessions(fl, &sessions).await
+    }
+
+    pub async fn list_batch_with_sessions(
+        &self,
+        fl: &Filters,
+        sessions: &SessionFilter,
+    ) -> Result<RawPage> {
         let limit =
             clamp_int(fl.get("limit"), 1, LIST_LIMIT_MAX).unwrap_or(LIST_LIMIT_DEFAULT) as usize;
         let mut cursor: Option<(String, String)> =
@@ -969,7 +1124,7 @@ impl UsageLogsView {
         let mut exhausted = false;
         let c = self.store.db().heavy().await?;
         while matches.len() <= limit {
-            let mut b = build_filter(fl, &self.muted_error_classes);
+            let mut b = build_filter(fl, &self.muted_error_classes, true, sessions);
             let want: i64 = if b.filters_in_rust() {
                 SCAN_CHUNK
             } else {
@@ -1049,12 +1204,13 @@ impl UsageLogsView {
                 .map(|v| js_trim(&to_js_string(v)).to_string())
                 .filter(|s| !s.is_empty())
             {
-                if let Some((summary, attempts)) = self.refusal_evidence(&req).await? {
-                    if self.evidence_belongs(&summary, fl).await?
+                if let Some((summary, attempts)) = Self::refusal_evidence(&c, &req).await? {
+                    if Self::evidence_belongs(&c, &summary, fl).await?
+                        && sessions.matches(&summary)
                         && self.evidence_matches(&summary, fl)
                     {
                         let row = ec::enrich_log_row(&summary);
-                        let b = build_filter(fl, &self.muted_error_classes);
+                        let b = build_filter(fl, &self.muted_error_classes, true, sessions);
                         if b.keep(&row) {
                             matches.push(row);
                             evidence_attempts = attempts;
@@ -1111,8 +1267,10 @@ impl UsageLogsView {
     }
 
     /// `getRefusalEvidencePgAsync(requestId)` → `(summary, attempts)`.
-    async fn refusal_evidence(&self, request_id: &str) -> Result<Option<(Value, Vec<Value>)>> {
-        let c = self.store.db().heavy().await?;
+    async fn refusal_evidence(
+        c: &tokio_postgres::Client,
+        request_id: &str,
+    ) -> Result<Option<(Value, Vec<Value>)>> {
         let Some(r) = c
             .query_opt(
                 "SELECT request_id, summary_json, attempts_json FROM refusal_evidence_logs WHERE request_id = $1",
@@ -1138,7 +1296,7 @@ impl UsageLogsView {
         Ok(Some((summary, attempts)))
     }
 
-    async fn evidence_belongs(&self, s: &Value, fl: &Filters) -> Result<bool> {
+    async fn evidence_belongs(c: &tokio_postgres::Client, s: &Value, fl: &Filters) -> Result<bool> {
         let owner = f(fl, "owner_user_id")
             .map(|v| js_trim(&to_js_string(v)).to_string())
             .unwrap_or_default();
@@ -1154,15 +1312,12 @@ impl UsageLogsView {
             return Ok(true);
         }
         if let Some(k) = s.get("api_key_id").filter(|v| truthy(v)) {
-            let c = self.store.db().hot().await?;
             return Ok(c
                 .query_opt(
                     "SELECT 1 AS ok FROM api_keys WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL LIMIT 1",
                     &[&to_js_string(k), &owner],
                 )
-                .await
-                .ok()
-                .flatten()
+                .await?
                 .is_some());
         }
         Ok(false)

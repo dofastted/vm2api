@@ -556,6 +556,32 @@ describe('Gemini quota window freshness', () => {
     expect(apiKeySlot.inflight).toBe(3)
   })
 
+  it('projects live queue_depth, rpm, active_sessions, health, and auto schedule_level onto Vm', () => {
+    const env = environment()
+    env.queue_depth = 2
+    env.rpm = 18
+    env.active_sessions = 4
+    env.schedule_level = 6
+    env.schedule_level_mode = 'auto'
+    env.health_mode = 'enforce'
+    env.model_cooldowns = [
+      {
+        model_scope: 'model:gemini-3-pro',
+        reason: 'rate_limit_429',
+        cooldown_until_ms: Date.parse(future),
+        cooldown_left_ms: 60_000,
+      },
+    ]
+    const mapped = geminiSlot(env)
+    expect(mapped.queue_depth).toBe(2)
+    expect(mapped.rpm).toBe(18)
+    expect(mapped.session_active).toBe(4)
+    expect(mapped.schedule_level).toBe(6)
+    expect(mapped.schedule_level_mode).toBe('auto')
+    expect(mapped.health_mode).toBe('enforce')
+    expect(mapped.model_cooldowns).toHaveLength(1)
+  })
+
   it('resolves proxies via pre-built Map in O(1) with the same fallback behavior as array lookup', () => {
     const env = environment()
     env.proxy_id = 'px-42'

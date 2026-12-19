@@ -2097,6 +2097,27 @@ pub fn format_live_recent_from_usage_log_with_mode(
     completed_at_ms: u64,
     live_recent_only: bool,
 ) -> LiveRecentEntry {
+    let (request_id, completed_at_ms, summary) =
+        live_recent_row_with_mode(row, completed_at_ms, live_recent_only);
+    LiveRecentEntry {
+        request_id,
+        completed_at_ms,
+        payload_json: Value::Object(summary).to_string(),
+    }
+}
+
+pub(crate) fn live_recent_row(
+    row: &UsageLogRow,
+    completed_at_ms: u64,
+) -> (String, u64, Map<String, Value>) {
+    live_recent_row_with_mode(row, completed_at_ms, false)
+}
+
+pub(crate) fn live_recent_row_with_mode(
+    row: &UsageLogRow,
+    completed_at_ms: u64,
+    live_recent_only: bool,
+) -> (String, u64, Map<String, Value>) {
     let req_id = if row.request_id.trim().is_empty() {
         row.id.clone()
     } else {
@@ -2264,11 +2285,7 @@ pub fn format_live_recent_from_usage_log_with_mode(
         m.insert("jev_state".to_string(), Value::String(bounded));
     }
 
-    LiveRecentEntry {
-        request_id: req_id,
-        completed_at_ms: completed_ms,
-        payload_json: Value::Object(m).to_string(),
-    }
+    (req_id, completed_ms, m)
 }
 
 #[cfg(test)]

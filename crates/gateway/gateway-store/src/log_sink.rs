@@ -8,8 +8,7 @@ use crate::models::{
 };
 use crate::observability::{
     LIVE_RECENT_MAX_ENTRIES, LIVE_RECENT_REQ_PREFIX, LIVE_RECENT_TRIM_INTERVAL_MS,
-    LIVE_RECENT_TTL_MS, LIVE_RECENT_ZSET_KEY, LiveRecentEntry, format_live_recent_from_usage_log,
-    format_live_recent_from_usage_log_with_mode,
+    LIVE_RECENT_TTL_MS, LIVE_RECENT_ZSET_KEY, live_recent_row, live_recent_row_with_mode,
 };
 use crate::traits::LogSink;
 use async_trait::async_trait;
@@ -836,7 +835,7 @@ fn normalize_session_key(raw: Option<&str>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u64) -> String {
+fn live_inflight_row(req_id: &str, meta: &InflightMeta, started_at_ms: u64) -> serde_json::Value {
     let created_at = ms_to_iso(started_at_ms);
     let phase = if meta.phase.is_empty() {
         "routing"
@@ -893,7 +892,10 @@ fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u
             "active_provider": serde_json::Value::Null,
         }
     })
-    .to_string()
+}
+
+fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u64) -> String {
+    live_inflight_row(req_id, meta, started_at_ms).to_string()
 }
 
 fn schedule_stale_finishes(
@@ -975,6 +977,7 @@ pub struct GatewayLogSink {
     max_debug_bytes: usize,
     queues: Mutex<Queues>,
     inflight: DashMap<CompactString, InflightMeta>,
+    pub panel_recent: OnceLock<PanelRecent>,
     live_sync: Mutex<LiveSyncState>,
     live_wake: Arc<Notify>,
     live_flush_lock: tokio::sync::Mutex<()>,
@@ -993,6 +996,9 @@ pub struct GatewayLogSink {
 }
 
 type RedisHintMessage = (Vec<String>, Vec<String>, u64, bool);
+
+pub type PanelRecent =
+    Box<dyn Fn(&str, &serde_json::Map<String, serde_json::Value>, u64) + Send + Sync>;
 
 impl Drop for GatewayLogSink {
     fn drop(&mut self) {
@@ -1042,6 +1048,7 @@ impl GatewayLogSink {
                 merges: VecDeque::new(),
             }),
             inflight: DashMap::new(),
+            panel_recent: OnceLock::new(),
             live_sync: Mutex::new(LiveSyncState::default()),
             live_wake: Arc::new(Notify::new()),
             live_flush_lock: tokio::sync::Mutex::new(()),
@@ -1928,6 +1935,13 @@ impl GatewayLogSink {
         self.inflight.iter().map(|e| e.value().clone()).collect()
     }
 
+    pub fn panel_inflight(&self) -> Vec<serde_json::Value> {
+        self.inflight
+            .iter()
+            .map(|entry| live_inflight_row(entry.key(), entry.value(), entry.started_at_ms))
+            .collect()
+    }
+
     async fn run_flush_loop(
         weak_sink: std::sync::Weak<Self>,
         wake: Arc<Notify>,
@@ -2166,16 +2180,28 @@ impl GatewayLogSink {
         self.counters.live_recent_enqueued.load(Ordering::Relaxed)
     }
 
-    fn enqueue_live_recent_entry(&self, entry: LiveRecentEntry, notify_hint: bool) {
-        let req_id = entry.request_id;
-        if req_id.trim().is_empty() || entry.payload_json.is_empty() {
+    fn enqueue_live_recent_entry(
+        &self,
+        (req_id, completed_at_ms, summary): (
+            String,
+            u64,
+            serde_json::Map<String, serde_json::Value>,
+        ),
+        notify_hint: bool,
+    ) {
+        if req_id.trim().is_empty() {
+            return;
+        }
+        if let Some(publish) = self.panel_recent.get() {
+            publish(&req_id, &summary, completed_at_ms);
+        }
+        if self.cache.is_none() {
             return;
         }
         self.counters
             .live_recent_enqueued
             .fetch_add(1, Ordering::Relaxed);
-        let completed_at_ms = entry.completed_at_ms;
-        let payload_json = entry.payload_json;
+        let payload_json = serde_json::Value::Object(summary).to_string();
         let should_wake_live = {
             let mut state = self.live_sync.lock();
             if let Some(LiveInflightOp::Finish { recent, .. }) = state.pending.get_mut(&req_id) {
@@ -2211,10 +2237,10 @@ impl LogSink for GatewayLogSink {
             self.counters.dropped_usage.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let recent_bridge = if self.cache.is_some()
+        let recent_bridge = if (self.cache.is_some() || self.panel_recent.get().is_some())
             && (!row.request_id.trim().is_empty() || !row.id.trim().is_empty())
         {
-            Some(format_live_recent_from_usage_log(&row, current_time_ms()))
+            Some(live_recent_row(&row, current_time_ms()))
         } else {
             None
         };
@@ -2249,14 +2275,12 @@ impl LogSink for GatewayLogSink {
         if row.request_id.trim().is_empty() && row.id.trim().is_empty() {
             return;
         }
-        let entry = format_live_recent_from_usage_log_with_mode(row, completed_at_ms, true);
-        let req_id = entry.request_id.clone();
-        let entry_ts = entry.completed_at_ms;
-        let payload_json = entry.payload_json.clone();
-        if self.cache.is_some() {
+        let (req_id, entry_ts, summary) = live_recent_row_with_mode(row, completed_at_ms, true);
+        let payload_json = serde_json::Value::Object(summary.clone()).to_string();
+        if self.cache.is_some() || self.panel_recent.get().is_some() {
             // Two-phase ordering: publish Redis Pub/Sub hint ONLY after `flush_live_inflight`
             // successfully commits `live:recent:req:{id}` to Redis.
-            self.enqueue_live_recent_entry(entry, true);
+            self.enqueue_live_recent_entry((req_id.clone(), entry_ts, summary), true);
         }
         self.emit_lifecycle_event(LocalLogLifecycleEvent::LiveRecentOnly {
             request_id: req_id,

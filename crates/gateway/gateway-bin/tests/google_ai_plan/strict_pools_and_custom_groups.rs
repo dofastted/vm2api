@@ -388,7 +388,7 @@ pub(crate) async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint
             proxy_id: None,
             proxy_url: None,
             schedulable: true,
-            schedule_level: 5,
+            schedule_level: Some(5),
             weight: 10,
             pool_ids: vec![],
             created_at_ms: 0,
@@ -751,7 +751,7 @@ pub(crate) async fn standalone_accounts_join_custom_gemini_pools() {
             proxy_id: None,
             proxy_url: None,
             schedulable: true,
-            schedule_level: 5,
+            schedule_level: Some(5),
             weight: 10,
             // Explicit membership; the bogus id exercises the skip-unknown-pool guard.
             pool_ids: vec!["team-gemini".to_owned(), "no-such-pool".to_owned()],

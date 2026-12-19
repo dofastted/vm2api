@@ -275,3 +275,18 @@ fn cc_native_converts_gemini_enum_response_format_to_directive_without_invalid_o
 fn message_delta_safeguard_results_survive_the_flat_ir_path() {
     decoder::message_delta_safeguard_results_survive_the_flat_ir_path();
 }
+
+#[test]
+fn cc_native_merges_stripped_env_output_config_into_sibling_tool_addition_without_empty_message() {
+    system_and_messages::cc_native_merges_stripped_env_output_config_into_sibling_tool_addition_without_empty_message();
+}
+
+#[test]
+fn cc_native_normalizes_between_tools_thinking_and_dotted_claude_model_aliases() {
+    headers_betas_and_thinking::cc_native_normalizes_between_tools_thinking_and_dotted_claude_model_aliases();
+}
+
+#[test]
+fn cc_native_all_cc_families_zero_leak_and_mixed_env_preserves_mcp_skills_and_claude_md() {
+    system_and_messages::cc_native_all_cc_families_zero_leak_and_mixed_env_preserves_mcp_skills_and_claude_md();
+}

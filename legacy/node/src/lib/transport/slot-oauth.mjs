@@ -238,8 +238,8 @@ export function resolvePanelOauthEgress(vm, { proxyUrl, existingConfig } = {}) {
   return { ok: false, code: 'proxy_required', message: 'slot SOCKS5 is required' }
 }
 
-const CURRENT_OAUTH_CLI_VERSION = '2.1.337'
-const STALE_OAUTH_CLI_VERSION_RE = /\b2\.1\.(?:293|296|303|321)\b/g
+const CURRENT_OAUTH_CLI_VERSION = '2.1.348'
+const STALE_OAUTH_CLI_VERSION_RE = /\b2\.1\.(?:293|296|303|321|337)\b/g
 
 function normalizePanelCliVersion(raw) {
   const version = String(raw || '').trim()

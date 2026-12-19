@@ -349,6 +349,9 @@ pub struct NodeMutable {
     /// The last future sample time clamped per field (`codex_quota::FutureClamp`): the same
     /// skewed reading re-sent keeps the time it got the first time.
     pub quota_future_clamps: [Option<FutureClamp>; 5],
+    /// Whether the field's `quota_reading_sampled_ms` came from a passive traffic frame this node
+    /// observed itself (a persisted seed does not replace it on a tie).
+    pub quota_reading_passive: [bool; 5],
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
     pub daily_sessions_used: u32,
@@ -372,6 +375,9 @@ pub struct NodeMutable {
     pub model_allowlist_live_authoritative: bool,
     pub model_group_quotas: BTreeMap<CompactString, ModelGroupQuotaTelemetry>,
     pub dataplane_reported_model_group_quotas: bool,
+    pub dataplane_reported_quota_5h: bool,
+    pub dataplane_reported_quota_7d: bool,
+    pub dataplane_reported_quota_fable: bool,
     pub has_spendable_credits_live: Option<bool>,
     pub codex_credits_expires_at_ms: Option<u64>,
     pub codex_credits_balance: Option<CompactString>,
@@ -403,6 +409,9 @@ pub struct NodeMutable {
     pub rpm_ring: VecDeque<u64>,
     /// Bounded top-4 most recent distinct sticky sessions on this node (for O(1) idle-first check).
     pub recent_sessions: SmallVec<[RecentStickSlot; 4]>,
+    /// Bounded per-node read-only index of recently served OpenAI (`codex_vm`) conversations
+    /// (`session_id -> held_until_ms`), avoiding O(|session_sticks|) scans in `live_snapshot()`.
+    pub codex_recent_sessions: HashMap<CompactString, u64>,
 
     // Health / cooldown / sink state
     pub sink_seq: u64,
@@ -438,6 +447,13 @@ pub struct NodeMutable {
     /// `None` inside the original 30s window.
     pub transient_ban_wait: Option<&'static str>,
 }
+
+/// Idle conversation retention window for OpenAI (`codex_vm`) session occupancy visibility
+/// (matches `sessions.idle_min = 5` on the VM panel). Strictly read-only observability: does not
+/// alter admission or `unbound_idle_first_window_seconds` routing behavior.
+pub const CODEX_RECENT_SESSION_WINDOW_MS: u64 = 5 * 60 * 1_000;
+/// Cap on per-node retained OpenAI recent session entries for observability.
+const CODEX_RECENT_SESSION_MAX_ENTRIES: usize = 256;
 
 /// Fixed transient ban for Timeout / Server5xx (ted, design §13.2: "ban 30秒").
 pub const TRANSIENT_BAN_MS: u64 = 30_000;
@@ -492,6 +508,7 @@ impl Default for NodeMutable {
             quota_samples: [None; 2],
             quota_reading_sampled_ms: [None; 5],
             quota_future_clamps: [None; 5],
+            quota_reading_passive: [false; 5],
             host_memory_pressure: false,
             new_sessions_blocked: false,
             daily_sessions_used: 0,
@@ -511,6 +528,9 @@ impl Default for NodeMutable {
             model_allowlist_live_authoritative: false,
             model_group_quotas: BTreeMap::new(),
             dataplane_reported_model_group_quotas: false,
+            dataplane_reported_quota_5h: false,
+            dataplane_reported_quota_7d: false,
+            dataplane_reported_quota_fable: false,
             has_spendable_credits_live: None,
             codex_credits_expires_at_ms: None,
             codex_credits_balance: None,
@@ -534,6 +554,7 @@ impl Default for NodeMutable {
             held_seats: HashMap::new(),
             rpm_ring: VecDeque::new(),
             recent_sessions: SmallVec::new(),
+            codex_recent_sessions: HashMap::new(),
             sink_seq: 0,
             sink_is_rate_limit: false,
             sink_expires_at_ms: 0,
@@ -886,6 +907,47 @@ impl NodeMutable {
             fast.last_recent_session_ms
                 .store(max_recent, Ordering::Release);
         }
+        self.codex_recent_sessions.remove(session_id);
+    }
+
+    pub fn record_codex_recent_session(
+        &mut self,
+        session_id: &str,
+        held_until_ms: u64,
+        now_ms: u64,
+    ) {
+        let session_id = session_id.trim();
+        if session_id.is_empty() || held_until_ms <= now_ms {
+            return;
+        }
+        if self.codex_recent_sessions.len() >= 32 {
+            self.codex_recent_sessions
+                .retain(|_, until| *until > now_ms);
+        }
+        if let Some(prev) = self.codex_recent_sessions.get_mut(session_id) {
+            *prev = (*prev).max(held_until_ms);
+            return;
+        }
+        if self.codex_recent_sessions.len() >= CODEX_RECENT_SESSION_MAX_ENTRIES {
+            if let Some(oldest_key) = self
+                .codex_recent_sessions
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(k, _)| k.clone())
+            {
+                self.codex_recent_sessions.remove(&oldest_key);
+            }
+        }
+        self.codex_recent_sessions
+            .insert(CompactString::from(session_id), held_until_ms);
+    }
+
+    pub fn remove_codex_recent_session(&mut self, session_id: &str) {
+        self.codex_recent_sessions.remove(session_id);
+    }
+
+    pub fn clear_codex_recent_sessions(&mut self) {
+        self.codex_recent_sessions.clear();
     }
 
     pub fn apply_telemetry(&mut self, upd: &NodeTelemetryUpdate) -> bool {
@@ -992,7 +1054,32 @@ impl NodeMutable {
             }
             self.active_hours_ok = v;
         }
-        if !control_plane_only {
+        let has_5h_quota_upd = upd.quota_util_5h_pct.is_some()
+            || upd.quota_reset_5h_at_ms.is_some()
+            || upd.quota_5h_fallback_expires_at_ms.is_some();
+        let has_7d_quota_upd = upd.quota_util_7d_pct.is_some()
+            || upd.quota_reset_7d_at_ms.is_some()
+            || upd.quota_7d_fallback_expires_at_ms.is_some();
+        let has_fable_quota_upd = upd.quota_fable_util_7d_pct.is_some()
+            || upd.quota_reset_fable_7d_at_ms.is_some()
+            || upd.quota_fable_7d_fallback_expires_at_ms.is_some();
+        if source == TelemetrySource::DataPlane {
+            if has_5h_quota_upd {
+                self.dataplane_reported_quota_5h = true;
+            }
+            if has_7d_quota_upd {
+                self.dataplane_reported_quota_7d = true;
+            }
+            if has_fable_quota_upd {
+                self.dataplane_reported_quota_fable = true;
+            }
+        }
+        let is_gemini = upd.node_key.starts_with("gemini_env:");
+        let allow_5h = !control_plane_only || (is_gemini && !self.dataplane_reported_quota_5h);
+        let allow_7d = !control_plane_only || (is_gemini && !self.dataplane_reported_quota_7d);
+        let allow_fable =
+            !control_plane_only || (is_gemini && !self.dataplane_reported_quota_fable);
+        if allow_5h {
             if let Some(v) = upd.quota_util_5h_pct {
                 if v < self.quota_util_5h_pct {
                     became_freer = true;
@@ -1000,36 +1087,10 @@ impl NodeMutable {
                 self.quota_util_5h_pct = v.clamp(0.0, 100.0);
                 self.quota_5h_fallback_expires_at_ms = None;
             }
-            if let Some(v) = upd.quota_util_7d_pct {
-                if v < self.quota_util_7d_pct {
-                    became_freer = true;
-                }
-                self.quota_util_7d_pct = v.clamp(0.0, 100.0);
-                self.quota_7d_fallback_expires_at_ms = None;
-            }
-            if let Some(v) = upd.quota_fable_util_7d_pct {
-                if v < self.quota_fable_util_7d_pct {
-                    became_freer = true;
-                }
-                self.quota_fable_util_7d_pct = v.clamp(0.0, 100.0);
-                self.quota_fable_7d_fallback_expires_at_ms = None;
-            }
             if let Some(v) = &upd.quota_reset_5h_at_ms {
                 self.quota_reset_5h_at_ms = *v;
                 if v.is_some() {
                     self.quota_5h_fallback_expires_at_ms = None;
-                }
-            }
-            if let Some(v) = &upd.quota_reset_7d_at_ms {
-                self.quota_reset_7d_at_ms = *v;
-                if v.is_some() {
-                    self.quota_7d_fallback_expires_at_ms = None;
-                }
-            }
-            if let Some(v) = &upd.quota_reset_fable_7d_at_ms {
-                self.quota_reset_fable_7d_at_ms = *v;
-                if v.is_some() {
-                    self.quota_fable_7d_fallback_expires_at_ms = None;
                 }
             }
             if let Some(exp) = upd.quota_5h_fallback_expires_at_ms.filter(|&e| e > 0)
@@ -1038,11 +1099,41 @@ impl NodeMutable {
                 self.quota_reset_5h_at_ms = None;
                 self.quota_5h_fallback_expires_at_ms = Some(exp);
             }
+        }
+        if allow_7d {
+            if let Some(v) = upd.quota_util_7d_pct {
+                if v < self.quota_util_7d_pct {
+                    became_freer = true;
+                }
+                self.quota_util_7d_pct = v.clamp(0.0, 100.0);
+                self.quota_7d_fallback_expires_at_ms = None;
+            }
+            if let Some(v) = &upd.quota_reset_7d_at_ms {
+                self.quota_reset_7d_at_ms = *v;
+                if v.is_some() {
+                    self.quota_7d_fallback_expires_at_ms = None;
+                }
+            }
             if let Some(exp) = upd.quota_7d_fallback_expires_at_ms.filter(|&e| e > 0)
                 && !self.quota_reset_7d_at_ms.is_some_and(|r| r > now_ms)
             {
                 self.quota_reset_7d_at_ms = None;
                 self.quota_7d_fallback_expires_at_ms = Some(exp);
+            }
+        }
+        if allow_fable {
+            if let Some(v) = upd.quota_fable_util_7d_pct {
+                if v < self.quota_fable_util_7d_pct {
+                    became_freer = true;
+                }
+                self.quota_fable_util_7d_pct = v.clamp(0.0, 100.0);
+                self.quota_fable_7d_fallback_expires_at_ms = None;
+            }
+            if let Some(v) = &upd.quota_reset_fable_7d_at_ms {
+                self.quota_reset_fable_7d_at_ms = *v;
+                if v.is_some() {
+                    self.quota_fable_7d_fallback_expires_at_ms = None;
+                }
             }
             if let Some(exp) = upd.quota_fable_7d_fallback_expires_at_ms.filter(|&e| e > 0)
                 && !self.quota_reset_fable_7d_at_ms.is_some_and(|r| r > now_ms)
@@ -1209,6 +1300,7 @@ impl NodeMutable {
                 }
                 if let Some(at) = cp_credits_at {
                     self.quota_reading_sampled_ms[2] = Some(at);
+                    self.quota_reading_passive[2] = false;
                     if self.codex_credits_expires_at_ms.is_some() {
                         self.codex_credits_expires_at_ms =
                             Some(at.saturating_add(scheduler_proto::CODEX_CREDITS_TTL_MS));
@@ -1700,6 +1792,7 @@ impl NodeRuntimeState {
                 st.quota_samples = [None; 2];
                 st.quota_reading_sampled_ms = [None; 5];
                 st.quota_future_clamps = [None; 5];
+                st.quota_reading_passive = [false; 5];
             }
             if switched {
                 st.quota_util_5h_pct = 0.0;
@@ -1744,7 +1837,13 @@ impl NodeRuntimeState {
             scheduler_proto::codex_quota::SampleOrder::Timestamp
         };
         if codex && official {
-            FutureClamp::restore(&mut st.quota_future_clamps[2], upd.codex_credits_future);
+            for (memo, stored) in st
+                .quota_future_clamps
+                .iter_mut()
+                .zip(upd.codex_quota_future)
+            {
+                FutureClamp::restore(memo, stored);
+            }
         }
         let mut skip = [false; 5];
         for (i, stamp) in stamps.iter_mut().enumerate() {
@@ -1763,12 +1862,20 @@ impl NodeRuntimeState {
             } else {
                 FutureClamp::apply(&mut st.quota_future_clamps[i], raw, now_ms)
             };
-            if codex && !order.accepts(Some(at), st.quota_reading_sampled_ms[i], now_ms) {
+            // A cold start picks the committed reading on a tie, so the seed replaces a held
+            // official copy of the same time; it never replaces this node's own passive frame.
+            let field_order = if upd.codex_persisted_seed && !st.quota_reading_passive[i] {
+                scheduler_proto::codex_quota::SampleOrder::PassiveFrame
+            } else {
+                order
+            };
+            if codex && !field_order.accepts(Some(at), st.quota_reading_sampled_ms[i], now_ms) {
                 skip[i] = true;
                 continue;
             }
             *stamp = Some(at);
             st.quota_reading_sampled_ms[i] = Some(at);
+            st.quota_reading_passive[i] = passive;
         }
         let mut trimmed;
         let upd = if skip.contains(&true) {

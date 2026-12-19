@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 DEFAULT_TOKEN_REFRESH_SKEW_SECONDS = 60
 _PROFILE_REFRESH_LOCKS_GUARD = threading.Lock()
@@ -310,7 +311,65 @@ def _redact_proxy_error(raw, proxy_url=None):
     return text_val[:200]
 
 
-def get_json(proxy_url, url, header=None, body=None, *, timeout=10):
+_MAX_ERROR_PAYLOAD_BYTES = 65536
+_MAX_RAW_ERROR_CHARS = 16384
+
+
+def _unwrap_error_payload_dict(parsed):
+    if isinstance(parsed, dict):
+        return parsed
+    if isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, dict) and isinstance(item.get("error"), dict):
+                return item
+        for item in parsed:
+            if isinstance(item, dict):
+                return item
+    return None
+
+
+def _parse_non200_error_payload(raw_bytes):
+    if not raw_bytes:
+        return {}
+    chunk = raw_bytes[:_MAX_ERROR_PAYLOAD_BYTES]
+    try:
+        parsed = json.loads(chunk)
+        unwrapped = _unwrap_error_payload_dict(parsed)
+        if unwrapped is not None:
+            return unwrapped
+    except ValueError:
+        pass
+
+    text_val = chunk.decode("utf-8", errors="replace").strip()
+    if not text_val:
+        return {}
+
+    if "data:" in text_val:
+        sse_fallback = None
+        for line in text_val.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("data:"):
+                continue
+            data_str = stripped[5:].strip()
+            if not data_str or data_str == "[DONE]":
+                continue
+            try:
+                parsed = json.loads(data_str)
+            except ValueError:
+                continue
+            unwrapped = _unwrap_error_payload_dict(parsed)
+            if unwrapped is not None:
+                if isinstance(unwrapped.get("error"), dict):
+                    return unwrapped
+                if sse_fallback is None:
+                    sse_fallback = unwrapped
+        if sse_fallback is not None:
+            return sse_fallback
+
+    return {"_raw_error": text_val[:_MAX_RAW_ERROR_CHARS]}
+
+
+def get_json(proxy_url, url, header=None, body=None, *, timeout=10, stream_probe=False):
     strict_proxy = _normalize_strict_proxy_url(proxy_url)
     if not strict_proxy:
         return 0, {"_transport_error": "bound proxy_url is required (direct connection disabled)"}
@@ -351,6 +410,9 @@ def get_json(proxy_url, url, header=None, body=None, *, timeout=10):
         "\n%{http_code}",
         url,
     ]
+    if stream_probe:
+        config_lines.append('header = "Accept: text/event-stream"\n')
+        args.append("--no-buffer")
     if body is not None:
         config_lines.append(
             f"data-binary = {json.dumps(json.dumps(body, ensure_ascii=True))}\n"
@@ -371,20 +433,24 @@ def get_json(proxy_url, url, header=None, body=None, *, timeout=10):
         raw, _, status = output.stdout.rpartition(b"\n")
         status = int(status)
         if status != 200:
-            err_data = {}
-            try:
-                parsed = json.loads(raw[:16384])
-                if isinstance(parsed, dict):
-                    err_data = parsed
-            except ValueError:
-                snippet = raw[:240].decode("utf-8", errors="replace").strip()
-                if snippet:
-                    err_data = {"_raw_error": snippet}
-            return status, err_data
+            return status, _parse_non200_error_payload(raw)
+        if stream_probe:
+            return (status, {"_stream_ok": True})
         data = json.loads(raw)
         return (status, data) if isinstance(data, dict) else (0, {})
     except (OSError, subprocess.SubprocessError, ValueError):
         return 0, {"_transport_error": "request failed or timed out"}
+
+
+def _post_code_assist_probe(proxy_url, url, headers, body, *, timeout=6, stream_probe=True):
+    return get_json(
+        proxy_url,
+        url,
+        headers,
+        body,
+        timeout=timeout,
+        stream_probe=stream_probe,
+    )
 
 
 def _sanitize_error_message(raw, limit=220):
@@ -499,6 +565,25 @@ def classify_http_error(status, payload, *, default_code="gemini_inference_faile
                 f"Google 判定该账号不符合 Antigravity 资格或可能已被停用 ({suffix})；"
                 "若上游为 TOS_VIOLATION 请在 Google 侧申诉或更换账号"
             )
+        if not validation_url and not appeal_url:
+            raw_scan = "\n".join(
+                part
+                for part in (
+                    raw_msg if isinstance(raw_msg, str) else None,
+                    payload.get("_raw_error") if isinstance(payload, dict) else None,
+                )
+                if isinstance(part, str) and part
+            )
+            scanned_validation, scanned_appeal = _scan_action_urls_from_text(raw_scan)
+            if scanned_validation:
+                validation_url = scanned_validation
+            if scanned_appeal:
+                appeal_url = scanned_appeal
+            if validation_url and code == "gemini_account_ineligible" and not is_tos and not is_suspended:
+                eligibility = "verification_required"
+                code = "gemini_account_verification_required"
+                upstream_reason = upstream_reason or "VALIDATION_REQUIRED"
+                fallback_msg = "Google 要求完成账号身份验证 (403 VALIDATION_REQUIRED)"
         out = {
             "error_code": code,
             "error_message": msg or fallback_msg,
@@ -1039,6 +1124,43 @@ _GOOGLE_VALIDATION_URL = re.compile(
 _GOOGLE_APPEAL_URL = re.compile(
     r"https://(?:forms\.gle/[A-Za-z0-9_-]{6,64}|support\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,1800})\Z"
 )
+_ACTION_URL_TEXT_RE = re.compile(
+    r"https://(?:accounts\.google\.com|support\.google\.com|forms\.gle)/(?:\\u00[0-9a-fA-F]{2}|\\/|[^\s\"'<>\\])+"
+)
+_SAFE_URL_SECRET_RE = re.compile(
+    r"(?:Bearer\s+\S+|(?:ya29\.|1//|4/0|AIza|eyJ[\w-]+\.)[^\s\"'<>]*|postgres(?:ql)?://[^\s\"'<>]+|[a-z][a-z0-9+.-]*://[^\s/\"'<>]*@[^\s\"'<>]*)",
+    re.IGNORECASE,
+)
+_UNICODE_ESCAPE_RE = re.compile(r"\\u[0-9a-fA-F]{4}")
+_FORBIDDEN_ACTION_QUERY_KEYS = frozenset(
+    {
+        "code",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "client_secret",
+        "password",
+        "token",
+        "oauth_token",
+        "redirect_uri",
+        "redirect",
+        "redirect_url",
+        "return_to",
+        "next",
+        "dest",
+        "destination",
+        "url",
+        "target",
+        "callback",
+        "post_logout_redirect_uri",
+    }
+)
+_SAFE_QUERY_KEY_RAW_RE = re.compile(r"[A-Za-z0-9._~+%-]+\Z")
+_SAFE_QUERY_VAL_RAW_RE = re.compile(r"[A-Za-z0-9._~:/?@!$'()*+,;=%-]+\Z")
+_SAFE_QUERY_KEY_DECODED_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}\Z")
+_SAFE_ACTION_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]+\Z")
+_SAFE_CONTINUE_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]*\Z")
+_SAFE_FORMS_PATH_RE = re.compile(r"/[A-Za-z0-9_-]{6,64}\Z")
 _TOS_DISABLED_TEXT_RE = re.compile(
     r"terms of service|service has been disabled in this account", re.IGNORECASE
 )
@@ -1065,25 +1187,239 @@ def _is_proxy_edge_response(status, payload):
     return isinstance(raw, str) and bool(_PROXY_EDGE_PAGE_RE.search(raw))
 
 
-def safe_google_validation_url(value):
+def _percent_decode_once_strict(text_val):
+    out = bytearray()
+    raw = text_val.encode("utf-8", errors="surrogatepass")
+    i = 0
+    while i < len(raw):
+        b = raw[i]
+        if b == 0x25:  # %
+            if i + 2 >= len(raw):
+                return None
+            hex_bytes = raw[i + 1 : i + 3]
+            try:
+                val = int(hex_bytes.decode("ascii"), 16)
+            except (UnicodeDecodeError, ValueError):
+                return None
+            if len(hex_bytes) != 2 or not all(
+                0x30 <= h <= 0x39 or 0x41 <= h <= 0x46 or 0x61 <= h <= 0x66 for h in hex_bytes
+            ):
+                return None
+            if val <= 0x1F or val == 0x7F:
+                return None
+            out.append(val)
+            i += 3
+        else:
+            out.append(b)
+            i += 1
+    try:
+        decoded = out.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if any(ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in decoded):
+        return None
+    return decoded
+
+
+def _has_url_secret_or_bad_encoding(value):
+    cur = value
+    for _ in range(3):
+        if _SAFE_URL_SECRET_RE.search(cur):
+            return True
+        nxt = _percent_decode_once_strict(cur)
+        if nxt is None:
+            return True
+        if nxt == cur:
+            break
+        cur = nxt
+    return bool(_SAFE_URL_SECRET_RE.search(cur))
+
+
+def _is_google_continue_host(host):
+    h = (host or "").lower()
+    return h == "google.com" or h.endswith(".google.com") or h.endswith(".google")
+
+
+def _validate_google_action_query(query, depth):
+    if not query:
+        return True
+    for segment in query.split("&"):
+        if "=" not in segment:
+            if segment.lower() == "authuser":
+                continue
+            return False
+        raw_key, raw_val = segment.split("=", 1)
+        if not raw_val:
+            if raw_key.lower() == "authuser":
+                continue
+            return False
+        if (
+            not raw_key
+            or not _SAFE_QUERY_KEY_RAW_RE.fullmatch(raw_key)
+            or not _SAFE_QUERY_VAL_RAW_RE.fullmatch(raw_val)
+        ):
+            return False
+        decoded_key = raw_key
+        for _ in range(3):
+            nxt = _percent_decode_once_strict(decoded_key)
+            if nxt is None:
+                return False
+            if nxt == decoded_key:
+                break
+            decoded_key = nxt
+        if not _SAFE_QUERY_KEY_DECODED_RE.fullmatch(decoded_key):
+            return False
+        lower_key = decoded_key.lower()
+        if lower_key in _FORBIDDEN_ACTION_QUERY_KEYS:
+            return False
+        if lower_key in ("continue", "followup"):
+            if depth >= 2:
+                return False
+            target = _percent_decode_once_strict(raw_val)
+            if (
+                target is None
+                or not target
+                or "#" in target
+                or any(ch.isspace() or ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in target)
+                or _UNICODE_ESCAPE_RE.search(target)
+            ):
+                return False
+            try:
+                sub = urlsplit(target)
+            except ValueError:
+                return False
+            if (
+                sub.scheme != "https"
+                or not sub.netloc
+                or "@" in sub.netloc
+                or ":" in sub.netloc
+                or sub.username
+                or sub.password
+                or sub.port is not None
+                or sub.fragment
+                or not _is_google_continue_host(sub.hostname)
+            ):
+                return False
+            sub_path = sub.path or ""
+            if sub_path and (
+                not _SAFE_CONTINUE_PATH_RE.fullmatch(sub_path)
+                or "//" in sub_path
+                or "\\" in sub_path
+                or ".." in sub_path.split("/")
+            ):
+                return False
+            if _has_url_secret_or_bad_encoding(target):
+                return False
+            if not _validate_google_action_query(sub.query, depth + 1):
+                return False
+        else:
+            rounds = [raw_val]
+            cur = raw_val
+            for _ in range(3):
+                nxt = _percent_decode_once_strict(cur)
+                if nxt is None:
+                    return False
+                rounds.append(nxt)
+                if nxt == cur:
+                    break
+                cur = nxt
+            for item in rounds:
+                lower_item = item.lower()
+                if (
+                    "http://" in lower_item
+                    or "https://" in lower_item
+                    or "//" in lower_item
+                    or "javascript:" in lower_item
+                    or "data:" in lower_item
+                    or _SAFE_URL_SECRET_RE.search(item)
+                ):
+                    return False
+    return True
+
+
+def _validate_action_url_common(value):
     if not isinstance(value, str) or len(value) > 2048:
         return None
     candidate = value.strip()
-    if "#" in candidate:
+    if (
+        not candidate
+        or "#" in candidate
+        or any(ch.isspace() or ord(ch) <= 0x1F or ord(ch) == 0x7F for ch in candidate)
+        or _UNICODE_ESCAPE_RE.search(candidate)
+    ):
         return None
-    if _GOOGLE_VALIDATION_URL.fullmatch(candidate):
-        return candidate
-    return None
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return None
+    if (
+        parts.scheme != "https"
+        or not parts.netloc
+        or "@" in parts.netloc
+        or ":" in parts.netloc
+        or parts.username
+        or parts.password
+        or parts.port is not None
+        or parts.fragment
+        or parts.path.lower().startswith("/o/oauth2/")
+        or not _SAFE_ACTION_PATH_RE.fullmatch(parts.path or "")
+        or "//" in parts.path
+        or "\\" in parts.path
+        or ".." in parts.path.split("/")
+        or _has_url_secret_or_bad_encoding(candidate)
+        or not _validate_google_action_query(parts.query, 0)
+    ):
+        return None
+    return candidate, parts
+
+
+def _scan_action_urls_from_text(raw_text):
+    if not isinstance(raw_text, str) or not raw_text:
+        return None, None
+    best_validation = None
+    best_appeal = None
+    for match in _ACTION_URL_TEXT_RE.finditer(raw_text):
+        candidate = (
+            match.group(0)
+            .replace(r"\u0026", "&")
+            .replace(r"\u003d", "=")
+            .replace(r"\/", "/")
+            .replace(r"\"", '"')
+            .rstrip("\\")
+            .strip()
+        )
+        v_url = safe_google_validation_url(candidate)
+        if v_url:
+            best_validation = v_url
+            continue
+        a_url = safe_google_appeal_url(candidate)
+        if a_url and best_appeal is None:
+            best_appeal = a_url
+    return best_validation, best_appeal
+
+
+def safe_google_validation_url(value):
+    validated = _validate_action_url_common(value)
+    if validated is None:
+        return None
+    candidate, parts = validated
+    if parts.netloc.lower() != "accounts.google.com":
+        return None
+    return candidate if _GOOGLE_VALIDATION_URL.fullmatch(candidate) else None
 
 
 def safe_google_appeal_url(value):
-    if not isinstance(value, str) or len(value) > 2048:
+    validated = _validate_action_url_common(value)
+    if validated is None:
         return None
-    candidate = value.strip()
-    if "#" in candidate:
-        return None
-    if _GOOGLE_APPEAL_URL.fullmatch(candidate):
-        return candidate
+    candidate, parts = validated
+    origin_host = parts.netloc.lower()
+    if origin_host == "forms.gle":
+        if not _SAFE_FORMS_PATH_RE.fullmatch(parts.path or "") or parts.query:
+            return None
+        return candidate if _GOOGLE_APPEAL_URL.fullmatch(candidate) else None
+    if origin_host == "support.google.com":
+        return candidate if _GOOGLE_APPEAL_URL.fullmatch(candidate) else None
     return None
 
 
@@ -1877,6 +2213,325 @@ def fetch_oauth_models(proxy_url, profile, *, project_id=None, oauth_clients=Non
     )
 
 
+_PROBE_NON_TEXT_MODEL_RE = re.compile(
+    r"(?:image|imagen|tts|embedding|embed|banana|veo|audio|live|tab_)",
+    re.IGNORECASE,
+)
+_PROBE_BARE_CODENAME_RE = re.compile(
+    r"gemini-(?:4-(?:hydrogen|neon|argon|carbon|helium)|helium)\Z",
+    re.IGNORECASE,
+)
+_PROBE_NUM_PLACEHOLDER_RE = re.compile(r"M[0-9]+")
+
+
+def _select_probe_generation_models(available_models, model_hint=None):
+    clean_hint = model_hint.strip() if isinstance(model_hint, str) else ""
+    if clean_hint.startswith("models/"):
+        clean_hint = clean_hint[len("models/") :]
+    if not MODEL.fullmatch(clean_hint):
+        clean_hint = ""
+
+    raw_models = (
+        available_models.get("models")
+        if isinstance(available_models, dict) and isinstance(available_models.get("models"), dict)
+        else {}
+    )
+    entries = []
+    for name, info in list(raw_models.items())[:128]:
+        if not MODEL.fullmatch(name) or not isinstance(info, dict):
+            continue
+        provider = classify_model_provider(name, info.get("modelProvider"))
+        if provider != "google" or _PROBE_NON_TEXT_MODEL_RE.search(name):
+            continue
+        entries.append((name, info))
+    available_set = {name for name, _ in entries}
+
+    def sort_key(item):
+        name, info = item
+        lower = name.lower()
+        placeholder = str(info.get("model") or "")
+        is_alias_placeholder = bool(
+            placeholder and not _PROBE_NUM_PLACEHOLDER_RE.search(placeholder)
+        )
+        recommended_rank = 0 if info.get("recommended") is not False else 1
+        flash_low_rank = 0 if ("flash" in lower and "low" in lower) else 1
+        flash_lite_rank = 0 if "flash-lite" in lower else 1
+        flash_rank = 0 if "flash" in lower else 1
+        low_rank = 0 if lower.endswith("-low") else 1
+        return (
+            1 if (is_alias_placeholder and len(entries) > 1) else 0,
+            recommended_rank,
+            flash_low_rank,
+            flash_lite_rank,
+            flash_rank,
+            low_rank,
+            lower,
+        )
+
+    ranked_available = [name for name, _ in sorted(entries, key=sort_key)]
+    candidates = []
+
+    def add_candidate(m):
+        if isinstance(m, str) and MODEL.fullmatch(m) and m not in candidates:
+            candidates.append(m)
+
+    for m in ranked_available[:2]:
+        add_candidate(m)
+    if clean_hint:
+        if _PROBE_BARE_CODENAME_RE.fullmatch(clean_hint):
+            suffixed = f"{clean_hint}-low"
+            if suffixed in available_set or not ranked_available:
+                add_candidate(suffixed)
+        if clean_hint in available_set:
+            add_candidate(clean_hint)
+    add_candidate("gemini-3.8-flash-low")
+    add_candidate("gemini-3.5-flash-lite")
+    if clean_hint:
+        add_candidate(clean_hint)
+    return candidates[:3]
+
+
+def _resolve_probe_user_agent(token):
+    candidates = []
+    if isinstance(token, dict):
+        for key in ("principal_email", "email", "id_token_email"):
+            if isinstance(token.get(key), str) and token[key].strip():
+                candidates.append(token[key].strip())
+        cred = token.get("token") if isinstance(token.get("token"), dict) else {}
+        if isinstance(cred.get("id_token"), str):
+            em = _email_from_id_token(cred["id_token"])
+            if em:
+                candidates.append(em)
+    for email in candidates:
+        if "@" in email:
+            domain = email.rsplit("@", 1)[-1].lower()
+            if domain not in ("gmail.com", "googlemail.com"):
+                return "jetski"
+            return "antigravity"
+    return "antigravity"
+
+
+def _build_probe_v1internal_envelope(project_id, model, user_agent):
+    conv_id = secrets.token_hex(8)
+    traj_id = secrets.token_hex(4)
+    ts_ms = int(time.time() * 1000)
+    return {
+        "project": project_id,
+        "requestId": f"agent/{conv_id}/{ts_ms}/{traj_id}/1",
+        "request": {
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "systemInstruction": {
+                "role": "user",
+                "parts": [{"text": "You are Antigravity, a helpful assistant."}],
+            },
+            "generationConfig": {"maxOutputTokens": 10, "temperature": 0.0},
+            "sessionId": f"probe-{conv_id}",
+        },
+        "model": model,
+        "userAgent": user_agent,
+    }
+
+
+def _url_probe_outcome_from_http(status, data):
+    if status != 403 or _is_proxy_edge_response(status, data):
+        return None
+    err_info = classify_http_error(status, data)
+    v_url = err_info.get("validation_url")
+    a_url = err_info.get("appeal_url")
+    if not v_url and not a_url:
+        return None
+    out = {"ok": True}
+    if v_url:
+        out["validation_url"] = v_url
+    if a_url:
+        out["appeal_url"] = a_url
+    if err_info.get("upstream_reason"):
+        out["upstream_reason"] = err_info["upstream_reason"]
+    return out
+
+
+def probe_oauth_validation_url(
+    proxy_url,
+    profile,
+    *,
+    model=None,
+    project_id=None,
+    oauth_clients=None,
+    platform=None,
+):
+    """Best-effort bound-proxy Code Assist probe to extract a 403 VALIDATION_REQUIRED URL."""
+    token = read_token(profile)
+    if token is None:
+        return {"ok": False}
+    refreshed_already = False
+    if _token_needs_refresh(token):
+        if _resolve_oauth_clients(oauth_clients) and _token_has_refresh(token):
+            res_token, _, _ = _refresh_profile_token_locked(
+                proxy_url, profile, token, oauth_clients=oauth_clients
+            )
+            if res_token is not None:
+                token = res_token
+                refreshed_already = True
+
+    access_token = _token_access_value(token)
+    if not isinstance(access_token, str) or not ACCESS_TOKEN_RE.fullmatch(access_token):
+        return {"ok": False}
+
+    effective_project = (
+        text(project_id)
+        or text(token.get("project_id"))
+        or _read_cached_project_id(profile)
+        or "aicode-consumers"
+    )
+    os_type = _normalize_platform(platform)
+    hub_ua = build_hub_user_agent(os_type)
+    headers = _code_assist_headers(f"Authorization: Bearer {access_token}", hub_ua)
+    oa_user_agent = _resolve_probe_user_agent(token)
+
+    def _try_force_refresh_once():
+        nonlocal token, access_token, headers, refreshed_already
+        if refreshed_already or not (_resolve_oauth_clients(oauth_clients) and _token_has_refresh(token)):
+            return False
+        refreshed_already = True
+        res_token, _, _ = _refresh_profile_token_locked(
+            proxy_url,
+            profile,
+            token,
+            oauth_clients=oauth_clients,
+            force=True,
+            stale_access_token=access_token,
+        )
+        new_access = _token_access_value(res_token)
+        if not isinstance(new_access, str) or not ACCESS_TOKEN_RE.fullmatch(new_access):
+            return False
+        token = res_token
+        access_token = new_access
+        headers = _code_assist_headers(f"Authorization: Bearer {access_token}", hub_ua)
+        return True
+
+    models_status, models_data = _fetch_available_models_request(
+        proxy_url,
+        headers,
+        project_id=effective_project,
+        prefer_empty_body=False,
+        timeout=5,
+        bases=(CODE_ASSIST_DAILY, CODE_ASSIST_SANDBOX, CODE_ASSIST),
+    )
+    if models_status == 401 and _try_force_refresh_once():
+        models_status, models_data = _fetch_available_models_request(
+            proxy_url,
+            headers,
+            project_id=effective_project,
+            prefer_empty_body=False,
+            timeout=5,
+            bases=(CODE_ASSIST_DAILY, CODE_ASSIST_SANDBOX, CODE_ASSIST),
+        )
+    hit = _url_probe_outcome_from_http(models_status, models_data)
+    if hit is not None:
+        return hit
+
+    candidate_models = _select_probe_generation_models(models_data, model_hint=model)
+    probe_endpoints = (
+        (CODE_ASSIST_DAILY, "streamGenerateContent?alt=sse", True),
+        (CODE_ASSIST_SANDBOX, "streamGenerateContent?alt=sse", True),
+        (CODE_ASSIST, "streamGenerateContent?alt=sse", True),
+        (CODE_ASSIST_DAILY, "generateContent", False),
+    )
+    stop_generation_probe = False
+    for candidate_model in candidate_models:
+        if stop_generation_probe:
+            break
+        gen_body = _build_probe_v1internal_envelope(
+            effective_project, candidate_model, oa_user_agent
+        )
+        for base_url, action_suffix, is_stream in probe_endpoints:
+            status, data = _post_code_assist_probe(
+                proxy_url,
+                base_url + action_suffix,
+                headers,
+                gen_body,
+                timeout=6,
+                stream_probe=is_stream,
+            )
+            if status == 401 and _try_force_refresh_once():
+                status, data = _post_code_assist_probe(
+                    proxy_url,
+                    base_url + action_suffix,
+                    headers,
+                    gen_body,
+                    timeout=6,
+                    stream_probe=is_stream,
+                )
+            hit = _url_probe_outcome_from_http(status, data)
+            if hit is not None:
+                return hit
+            if status == 200:
+                stop_generation_probe = True
+                break
+            if status in (400, 404):
+                if is_stream and base_url == CODE_ASSIST_DAILY:
+                    # Try non-streaming generateContent on daily once for model/endpoint parity.
+                    fallback_st, fallback_data = _post_code_assist_probe(
+                        proxy_url,
+                        CODE_ASSIST_DAILY + "generateContent",
+                        headers,
+                        gen_body,
+                        timeout=6,
+                        stream_probe=False,
+                    )
+                    hit = _url_probe_outcome_from_http(fallback_st, fallback_data)
+                    if hit is not None:
+                        return hit
+                break
+            if status == 403 and not _is_proxy_edge_response(status, data):
+                # Upstream returned a definitive 403 without any action URL; no need to hammer prod/sandbox.
+                stop_generation_probe = True
+                break
+
+    project_body = {"project": effective_project} if effective_project else {}
+    summary_status, summary_data = _fetch_quota_summary_request(
+        proxy_url,
+        headers,
+        project_body,
+        timeout=5,
+        bases=(CODE_ASSIST_DAILY, CODE_ASSIST_SANDBOX),
+    )
+    hit = _url_probe_outcome_from_http(summary_status, summary_data)
+    if hit is not None:
+        return hit
+
+    metadata = {
+        "metadata": {
+            "ideName": "antigravity",
+            "ideType": "ANTIGRAVITY",
+            "ideVersion": ANTIGRAVITY_VERSION,
+            "platform": "WINDOWS_AMD64" if os_type == "windows" else "LINUX_AMD64",
+            "pluginType": "GEMINI",
+        }
+    }
+    assist_status, assist_data = get_json(
+        proxy_url,
+        CODE_ASSIST_DAILY + "loadCodeAssist",
+        headers,
+        metadata,
+        timeout=5,
+    )
+    if assist_status == 200 and isinstance(assist_data, dict):
+        _, v_url = parse_ineligibility(assist_data)
+        v_url = v_url or verification_url(assist_data)
+        if v_url:
+            return {
+                "ok": True,
+                "validation_url": v_url,
+                "upstream_reason": "VALIDATION_REQUIRED",
+            }
+    else:
+        hit = _url_probe_outcome_from_http(assist_status, assist_data)
+        if hit is not None:
+            return hit
+    return {"ok": False}
+
+
 def _code_assist_headers(auth_header, user_agent):
     headers = [auth_header, f"User-Agent: {user_agent}"]
     if "google-api-nodejs-client/" in user_agent:
@@ -2590,6 +3245,15 @@ if __name__ == "__main__":
             request["proxy_url"],
             sys.argv[2],
             project_id=project_hint,
+            oauth_clients=request.get("oauth_clients"),
+            platform=request.get("platform"),
+        )
+    elif sys.argv[1] == "oauth-validation-url":
+        result = probe_oauth_validation_url(
+            request["proxy_url"],
+            sys.argv[2],
+            model=request.get("model"),
+            project_id=request.get("project_id"),
             oauth_clients=request.get("oauth_clients"),
             platform=request.get("platform"),
         )

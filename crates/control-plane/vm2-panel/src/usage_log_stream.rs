@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
 use vm2_store::Store;
 use vm2_store::jscompat_local::{js_trim, parse_date_ms, to_js_string, truthy};
-use vm2_store::usage_logs_view::{Built, build_filter_with};
+use vm2_store::usage_logs_view::{Built, SessionFilter, build_filter};
 
 pub const DEFAULT_RING_CAPACITY: usize = 2_000;
 pub const DEFAULT_RING_MAX_AGE_MS: i64 = 120_000;
@@ -295,10 +295,9 @@ pub fn usage_logs_stream_after(search: &str, last_event_id: &str) -> Option<Stri
 
 /// Compiled stream filter delegating directly to `vm2_store::usage_logs_view::Built` so SSE
 /// filtering shares one single source of truth with `GET /api/panel/usage-logs` SQL + `keep()`.
-#[derive(Clone)]
 pub struct CompiledStreamFilter {
     pub owner_user_id: Option<String>,
-    built: Arc<Built>,
+    built: Built,
 }
 
 /// How [`CompiledStreamFilter::matches`] evaluates `api_key_id` tenant ownership.
@@ -318,15 +317,32 @@ pub enum KeyOwnerCheck<'a> {
 }
 
 impl CompiledStreamFilter {
-    /// Compile `filters` (from `usage_log_filters`) with `default_muted` via `build_filter_with`.
+    /// Compile `filters` (from `usage_log_filters`) with `default_muted` via `build_filter`.
     /// Explicitly ignores `limit`, `cursor_created_at`, and `cursor_id`.
     pub fn compile(fl: &Map<String, Value>, default_muted: &[String]) -> Self {
-        let built = build_filter_with(fl, default_muted, false);
+        let sessions = SessionFilter::from_filters(fl);
+        Self::compile_with_sessions(fl, default_muted, &sessions)
+    }
+
+    /// Compile `filters` with a pre-resolved tenant-scoped [`SessionFilter`] (matching
+    /// `handlers/logs.rs::session_context` so SSE and `GET /api/panel/usage-logs` share identical
+    /// dual-side session correlation).
+    pub fn compile_with_sessions(
+        fl: &Map<String, Value>,
+        default_muted: &[String],
+        sessions: &SessionFilter,
+    ) -> Self {
+        let built = build_filter(fl, default_muted, false, sessions);
         let owner_user_id = built.owner_user_id().map(str::to_owned);
         Self {
             owner_user_id,
-            built: Arc::new(built),
+            built,
         }
+    }
+
+    /// Whether this filter has an active dual-side session predicate.
+    pub fn session_filter_active(&self) -> bool {
+        self.built.session_filter_active()
     }
 
     /// Returns `true` when `ev` belongs directly to `self.owner_user_id` via `user_id` or
@@ -334,6 +350,36 @@ impl CompiledStreamFilter {
     pub fn is_directly_owned(&self, ev: &UsageLogStreamEvent) -> bool {
         self.built
             .is_directly_owned(ev.raw_row.as_ref(), ev.in_flight)
+    }
+
+    /// Learn a tenant-scoped `(session_id, outbound_session_id)` alias pair when `ev` belongs to
+    /// the subscriber's owner scope.
+    pub fn learn_session_if_owned(
+        &mut self,
+        ev: &UsageLogStreamEvent,
+        key_owners: KeyOwnerCheck<'_>,
+    ) {
+        if !self.built.session_filter_active() {
+            return;
+        }
+        let owner = self.owner_user_id.as_deref();
+        let owned = self
+            .built
+            .matches_owner(ev.raw_row.as_ref(), ev.in_flight, |kid| {
+                let Some(want_owner) = owner else {
+                    return true;
+                };
+                match key_owners {
+                    KeyOwnerCheck::Authoritative(map) => {
+                        map.get(kid).is_some_and(|u| u == want_owner)
+                    }
+                    KeyOwnerCheck::PublishTime => ev.api_key_owner.as_deref() == Some(want_owner),
+                    KeyOwnerCheck::FailClosed => false,
+                }
+            });
+        if owned {
+            self.built.learn_session(ev.raw_row.as_ref());
+        }
     }
 
     /// Evaluate whether `ev` is visible and matches all filters using `Built::matches_row`.

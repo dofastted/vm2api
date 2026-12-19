@@ -355,11 +355,14 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         if id.is_empty() {
             continue;
         }
-        gemini_turn_bindings.insert(
-            claude::format_node_key("gemini_env", &id),
-            gemini::gemini_turn_binding(env),
-        );
-        if let Some(out) = gemini::build_gemini_node(env, i, &gctx, allowlist_of(&id)) {
+        let key = claude::format_node_key("gemini_env", &id);
+        gemini_turn_bindings.insert(key.clone(), gemini::gemini_turn_binding(env));
+        let live_reset = input
+            .live_reset_7d_ms
+            .get(&key)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        if let Some(out) = gemini::build_gemini_node(env, i, &gctx, allowlist_of(&id), live_reset) {
             if let Some(p) = out.auto_tier_part {
                 auto_parts.push(p);
             }

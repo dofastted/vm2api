@@ -441,7 +441,15 @@ impl GeminiPanel {
             catalog: self.deps.catalog.as_ref(),
             profiles: self.deps.profiles.as_ref(),
         };
-        environment_view(value, &input)
+        let mut patched_env_storage = None;
+        if !id.is_empty() && self.resolved_action_urls.lock().contains_key(id) {
+            let mut cloned = value.clone();
+            if self.apply_cached_action_urls(id, &mut cloned, None) {
+                patched_env_storage = Some(cloned);
+            }
+        }
+        let effective_value = patched_env_storage.as_ref().unwrap_or(value);
+        environment_view(effective_value, &input)
     }
 
     /// `indexGeminiBillingAccountsAsync(requestLog, { bypass, envIds })`.
@@ -455,11 +463,14 @@ impl GeminiPanel {
     }
 
     fn compute_overlay(&self, raw_envs: &Value, ctx: &InvCtx) -> Overlay {
-        let global = Value::Bool(
-            ctx.prefs.get_config()["telemetry_enabled"]
-                .as_bool()
-                .unwrap_or(false),
-        );
+        let global = Value::Array(vec![
+            Value::Bool(
+                ctx.prefs.get_config()["telemetry_enabled"]
+                    .as_bool()
+                    .unwrap_or(false),
+            ),
+            Value::Bool(self.deps.scheduler.reset_priority()),
+        ]);
         let mut items = vec![global.clone()];
         let mut rows = HashMap::new();
         let pool: Option<&dyn ProxyPoolView> = ctx.proxies.as_ref().map(|p| p as _);
@@ -474,6 +485,7 @@ impl GeminiPanel {
                 .as_ref()
                 .and_then(|s| s.get(trim(&id)).cloned())
                 .unwrap_or(Value::Null);
+            let (cached_run_id, cached_v_url, cached_a_url) = self.cached_action_urls_stamp(&id);
             let runtime = ctx.runtime.get(&id);
             let rf = |k: &str| {
                 runtime
@@ -500,6 +512,9 @@ impl GeminiPanel {
                 rf("circuit"),
                 rf("liveUnschedulable"),
                 stamp_live_node(rf("liveNode")),
+                cached_run_id.map_or(Value::Null, Value::from),
+                cached_v_url.map_or(Value::Null, Value::from),
+                cached_a_url.map_or(Value::Null, Value::from),
             ]);
             rows.insert(id, row.to_string());
             items.push(row);
@@ -942,6 +957,9 @@ impl GeminiPanel {
             .host
             .call("get", crate::answer::obj([("id", Value::from(id))]))
             .await?;
+        let mut heal_wrap = crate::answer::obj([("environment", host_env)]);
+        self.heal_environment_action_urls(id, &mut heal_wrap).await;
+        let host_env = heal_wrap.get("environment").cloned().unwrap_or(Value::Null);
         let billing = self.billing_index(bypass, &[id.to_owned()]).await;
         self.deps
             .slot_sync

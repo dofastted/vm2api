@@ -500,9 +500,22 @@ impl FailoverRunner {
         node_key: NodeKey,
         vm_id: &str,
     ) -> (CodexRateLimitTap, FrameQuotaCell) {
+        Self::codex_rate_limit_tap_on(
+            Arc::clone(&self.engine),
+            self.codex_runtime_persist_hook.clone(),
+            node_key,
+            vm_id,
+        )
+    }
+
+    /// [`Self::codex_rate_limit_tap`] on an explicit engine and write-behind hook.
+    pub fn codex_rate_limit_tap_on(
+        engine: Arc<SchedulerEngine>,
+        hook: Option<CodexRuntimePersistHook>,
+        node_key: NodeKey,
+        vm_id: &str,
+    ) -> (CodexRateLimitTap, FrameQuotaCell) {
         let cell: FrameQuotaCell = Arc::default();
-        let engine = Arc::clone(&self.engine);
-        let hook = self.codex_runtime_persist_hook.clone();
         let vm_id = vm_id.to_owned();
         let sink = Arc::clone(&cell);
         let account = codex_node_account_key(&engine, &vm_id);
@@ -529,9 +542,11 @@ impl FailoverRunner {
                 )
             {
                 // The write-behind event includes the whole turn so a dropped earlier event
-                // does not lose a window. Only the delta advances its sampling clock.
+                // does not lose a window. Only the delta advances its sampling clock, and only
+                // the delta's fields (what the node just took) can win a same-ms tie in PG.
                 let delta = crate::quota_headers::parse_codex_ratelimit_headers(headers, now_ms)
                     .unwrap_or_default();
+                let mut fresh = [false; 5];
                 for (i, (id, present)) in [
                     (
                         "5h",
@@ -547,6 +562,9 @@ impl FailoverRunner {
                 {
                     if present {
                         sampled[i] = Some(now_ms);
+                        // A window's reset is dated by the window's own time here.
+                        fresh[i] = true;
+                        fresh[i + 3] = true;
                     }
                     if let Some(at) = sampled[i] {
                         ev.extra_patch
@@ -555,7 +573,9 @@ impl FailoverRunner {
                 }
                 if crate::quota_headers::parse_codex_credits_headers(headers, now_ms).is_some() {
                     sampled[2] = Some(now_ms);
+                    fresh[2] = true;
                 }
+                ev.carried = fresh.map(|f| !f);
                 if let (Some(c), Some(at)) = (&mut ev.credits, sampled[2]) {
                     c.fetched_at_ms = at;
                 }

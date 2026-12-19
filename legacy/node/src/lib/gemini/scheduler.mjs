@@ -6035,6 +6035,7 @@ export function createGeminiScheduler({
             requestId,
             {
               phase: attempts > 1 ? 'retrying' : 'upstream',
+              outbound_session_id: null,
               attempt_count: attempts,
               vm_id: vmId,
               account_id: id,
@@ -6624,6 +6625,9 @@ export function createGeminiScheduler({
               ) {
                 outboundBody = { ...outboundBody, conversation_id: outboundConversationId }
               }
+            }
+            if (outboundConversationId) {
+              emitLivePhase(requestId, { outbound_session_id: outboundConversationId }, callRequestLog)
             }
             if (outboundBodyMeta) {
               onOutboundBody?.(outboundBody, {

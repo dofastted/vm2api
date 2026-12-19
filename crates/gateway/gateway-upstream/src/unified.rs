@@ -230,13 +230,14 @@ pub use request_prep::{
 use request_prep::{
     apply_persona_hide_to_flat_usage, apply_pool_prompt_policy_to_draft, build_health_probe_target,
     draft_has_video, eager_tool_streaming_enabled, effective_api_direct_cache_ttl,
-    estimate_anthropic_large_cold, estimate_value_tokens, extract_inbound_parent_session_id,
-    gemini_attempt_is_zero_mode, inbound_body_has_tools, populate_acp_extra_fields,
-    proto_to_ir_cache_ttl, resolve_continuing_node_keys_for_family,
-    resolve_effective_prompt_mask_enabled, resolve_gemini_target_channel_plan,
-    resolve_pinned_node_key, resolve_proto_cache_ttl, resolve_risk_session_id,
-    resolve_slot_prompt_flags, resolve_target_channel, resolve_unified_scheduler_identity,
-    run_sanitizer_with_prefix_cache, third_party_request_has_zero_cache_signals,
+    effective_target_model_family, estimate_anthropic_large_cold, estimate_value_tokens,
+    extract_inbound_parent_session_id, gemini_attempt_is_zero_mode, inbound_body_has_tools,
+    pool_chain_supports_model_family, populate_acp_extra_fields, proto_to_ir_cache_ttl,
+    resolve_continuing_node_keys_for_family, resolve_effective_prompt_mask_enabled,
+    resolve_gemini_target_channel_plan, resolve_pinned_node_key, resolve_proto_cache_ttl,
+    resolve_risk_session_id, resolve_slot_prompt_flags, resolve_target_channel,
+    resolve_unified_scheduler_identity, run_sanitizer_with_prefix_cache,
+    third_party_request_has_zero_cache_signals,
 };
 pub(crate) use request_prep::{
     codex_kernel_options_from_routing, collect_model_gated_nodes_for_request,
@@ -415,12 +416,8 @@ impl FailoverRunner {
                 group_id: group_id_for_log(&ctx.api_key),
                 protocol: CompactString::from(ctx.endpoint_kind.log_protocol()),
                 model: CompactString::from(facts.requested_model.as_str()),
-                session_id: facts
-                    .session_key
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(CompactString::from)
-                    .or_else(|| effective_pre_session_id.clone()),
+                session_id: session_id_for_log(effective_client_session_id.as_deref())
+                    .map(CompactString::from),
                 vm_id: None,
                 started_at_ms: self.engine().now_ms(),
                 phase: CompactString::const_new("routing"),
@@ -550,10 +547,11 @@ impl FailoverRunner {
             Ok(policy) => policy,
             Err(outcome) => return Ok(outcome),
         };
+        let sched_model_owned = sched_model;
         let sched_model = jev_downgrade_model
             .as_deref()
             .filter(|m| ctx.api_key.allows_model(m))
-            .unwrap_or(sched_model);
+            .unwrap_or(sched_model_owned.as_ref());
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
         let can_switch_next = |distinct_count: usize| -> bool {
             pinned_node_key.is_none()
@@ -1021,6 +1019,7 @@ impl FailoverRunner {
                     CompactString::const_new("upstream")
                 };
                 m.vm_id = Some(CompactString::from(logged_vm_id.as_str()));
+                m.outbound_session_id = None;
                 m.account_id = Some(account_id.clone());
                 m.vm_owner_user_id = self
                     .engine()
@@ -1044,7 +1043,7 @@ impl FailoverRunner {
                 ActiveLeaseHeartbeatGuard::spawn(
                     Arc::clone(self.engine()),
                     guard.lease_id().clone(),
-                    inflight_guard.snapshot_meta(),
+                    Some(&inflight_guard),
                 )
             });
             let attempt_prep::AssembledAttemptSlotContext {
@@ -1168,6 +1167,7 @@ impl FailoverRunner {
                 if hop_in_slot > 1 {
                     inflight_guard.update_phase(|m| {
                         m.phase = CompactString::const_new("retrying");
+                        m.outbound_session_id = None;
                         m.attempt_count = total_hops as u32;
                     });
                 }
@@ -1406,6 +1406,7 @@ impl FailoverRunner {
                         turn_binding,
                         turn_session.as_deref(),
                         Some(deadline),
+                        Some(&mut inflight_guard),
                     ),
                 )
                 .await
@@ -4521,7 +4522,7 @@ impl FailoverRunner {
                     let outbound_epoch_str = attempt_outbound_epoch.clone();
                     let jev_state_clone = jev_state.clone();
                     let intercept_clone = attempt_intercept.clone();
-                    let client_session_clone = facts.session_key.clone();
+                    let client_session_clone = effective_client_session_id.clone();
                     let resume_session_key_clone = (!is_official_aux
                         && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens)
                         .then(|| facts.session_key.clone())

@@ -124,6 +124,8 @@ struct Inner {
 #[derive(Default)]
 pub struct LiveLogs {
     inner: Mutex<Inner>,
+    /// The gateway's RAII guards own these entries until completion, even on long streams.
+    pub gateway_inflight: std::sync::OnceLock<Box<dyn Fn() -> Vec<Value> + Send + Sync>>,
 }
 
 fn n_or(v: Option<&Value>) -> Option<f64> {
@@ -456,10 +458,17 @@ impl LiveLogs {
 
     /// `listLiveAndRecent({ limit, includeRecent, now })` (unscoped, as every panel caller asks).
     pub fn list_live_and_recent(&self, limit: usize, include_recent: bool, now: i64) -> Vec<Value> {
-        let cap = limit.clamp(1, 500);
+        let cap = limit.max(1);
+        let mut by_id: IndexMap<String, Value> = IndexMap::new();
+        if let Some(snapshot) = self.gateway_inflight.get() {
+            for entry in snapshot() {
+                if let Some(id) = entry.get("request_id").and_then(Value::as_str) {
+                    by_id.insert(id.to_owned(), entry);
+                }
+            }
+        }
         let mut g = self.inner.lock();
         prune_inflight(&mut g, REQ_TTL_MS, now);
-        let mut by_id: IndexMap<String, Value> = IndexMap::new();
         for e in g.inflight.values() {
             let started = e.get("started_at").map(to_number).unwrap_or(0.0);
             if (now as f64) - started <= REQ_TTL_MS as f64 {
@@ -504,9 +513,13 @@ impl LiveLogs {
 
     /// `getInflightCount({ now })`.
     pub fn inflight_count(&self, now: i64) -> usize {
+        let gateway = self
+            .gateway_inflight
+            .get()
+            .map_or(0, |snapshot| snapshot().len());
         let mut g = self.inner.lock();
         prune_inflight(&mut g, REQ_TTL_MS, now);
-        g.inflight.len()
+        g.inflight.len() + gateway
     }
 
     /// `getActiveSessionCounts(keys)`.
@@ -705,15 +718,7 @@ pub fn normalize_live_raw_entry(e: &Value, now: i64) -> Value {
         .or_else(|| nn(e.get("ip")))
         .or_else(|| nn(e.get("client_ip")))
         .unwrap_or(Value::Null);
-    let session = nn(e.get("session_id"))
-        .or_else(|| {
-            if in_flight {
-                nn(e.get("session_key"))
-            } else {
-                None
-            }
-        })
-        .unwrap_or(Value::Null);
+    let session = json!(vm2_store::usage_logs_view::client_id(e));
     let mut base = e.as_object().cloned().unwrap_or_default();
     let id = e
         .get("id")
@@ -791,12 +796,30 @@ pub fn match_and_normalize(
     now: i64,
     owner_keys: &HashSet<String>,
 ) -> Option<Value> {
+    match_with_sessions(
+        raw,
+        fl,
+        muted_default,
+        now,
+        owner_keys,
+        &vm2_store::usage_logs_view::SessionFilter::from_filters(fl),
+    )
+}
+
+pub(crate) fn match_with_sessions(
+    raw: &Value,
+    fl: &Map<String, Value>,
+    muted_default: &[String],
+    now: i64,
+    owner_keys: &HashSet<String>,
+    sessions: &vm2_store::usage_logs_view::SessionFilter,
+) -> Option<Value> {
     if !raw.get("request_id").is_some_and(truthy) {
         return None;
     }
     let in_flight = raw.get("in_flight") == Some(&Value::Bool(true));
     let row = normalize_live_raw_entry(raw, now);
-    let built = vm2_store::usage_logs_view::build_filter_with(fl, muted_default, false);
+    let built = vm2_store::usage_logs_view::build_filter(fl, muted_default, false, sessions);
     built
         .matches_row(&row, in_flight, |kid| owner_keys.contains(kid))
         .then_some(row)

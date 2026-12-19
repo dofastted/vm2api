@@ -7,9 +7,9 @@ use dashmap::DashMap;
 use scheduler_proto::{
     CredentialHealthMode, LiveModelCooldownEntry, LiveNodeSnapshot, LivePoolRankEntry,
     LivePoolSnapshot, LiveSessionEntry, LiveSnapshotResponse, MainPoolKind, MainPoolLiveSummary,
-    MemberRole, NodeKey, PoolAvailabilityState, PoolConfig, PoolMemberConfig,
+    MemberRole, NodeKey, NodeType, PoolAvailabilityState, PoolConfig, PoolMemberConfig,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 impl SchedulerEngine {
     /// `GET /internal/v1/live`: Strictly read-only two-state SSOT snapshot of live node metrics,
@@ -103,6 +103,20 @@ impl SchedulerEngine {
                             });
                         }
                     }
+                    if cfg.node_type == NodeType::CodexVm && !st.codex_recent_sessions.is_empty() {
+                        let seen: HashSet<CompactString> =
+                            sessions.iter().map(|s| s.session_id.clone()).collect();
+                        for (sid, &until_ms) in &st.codex_recent_sessions {
+                            if until_ms > now && !seen.contains(sid) {
+                                sessions.push(LiveSessionEntry {
+                                    session_id: sid.clone(),
+                                    inflight: 0,
+                                    is_primary: true,
+                                    held_until_ms: Some(until_ms),
+                                });
+                            }
+                        }
+                    }
                     sessions.sort_by(|a, b| {
                         b.inflight
                             .cmp(&a.inflight)
@@ -161,6 +175,7 @@ impl SchedulerEngine {
                             .get(&cfg.node_key)
                             .map(|v| *v)
                             .unwrap_or(0),
+                        recent_rpm: st.recent_rpm_at(now),
                         weight_tier,
                         sub_weight,
                         quota_util_5h_pct: st.effective_quota_5h_pct(now),
@@ -202,6 +217,8 @@ impl SchedulerEngine {
                         Some(&self.account_caps),
                         now,
                     );
+                    let sessions: Vec<LiveSessionEntry> = Vec::new();
+                    let active_sessions = 0u32;
                     LiveNodeSnapshot {
                         node_key: cfg.node_key.clone(),
                         node_type: cfg.node_type,
@@ -216,12 +233,13 @@ impl SchedulerEngine {
                         effective_max_concurrency: cap.max_concurrency,
                         kernel_busy: false,
                         kernel_ready_slots: None,
-                        active_sessions: 0,
+                        active_sessions,
                         max_sessions: cap.max_sessions,
-                        active_primary_sessions: 0,
+                        active_primary_sessions: active_sessions,
                         max_primary_sessions: max_primary,
-                        sessions: Vec::new(),
+                        sessions,
                         session_queue_depth: 0,
+                        recent_rpm: 0,
                         weight_tier,
                         sub_weight,
                         quota_util_5h_pct: 0.0,

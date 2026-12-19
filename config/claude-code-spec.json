@@ -1,18 +1,18 @@
 {
   "schema_version": 1,
-  "spec_revision": "2026-12-19.1",
-  "claude_version": "2.1.337",
+  "spec_revision": "2026-12-19.2",
+  "claude_version": "2.1.348",
   "version_policy": {
     "min_supported_version": "2.1.296",
     "max_supported_version": "2.1.348",
     "clamp_above_ceiling": true
   },
   "source": {
-    "elf_sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282",
-    "build_date": "2026-12-04T05:05:48Z",
-    "commit": "880a43ce831a9c306f0191847d8afc895dd017e8",
+    "elf_sha256": "4b9d91c439fe61367d06c797a894a59838b82b8b381425660361cf04cfcc5257",
+    "build_date": "2026-12-15T04:08:40Z",
+    "commit": "e8a32e25ef370755723875a64d0e9df27b102102",
     "platform": "linux-x64",
-    "bunfs_modules": 4486,
+    "bunfs_modules": 162,
     "skills_count": 19
   },
   "wire_defaults": {
@@ -222,7 +222,7 @@
         "max_tokens": 128000,
         "effort": "medium",
         "beta_count": 15,
-        "cc_version": "2.1.337.946",
+        "cc_version": "2.1.348.b98",
         "cch": "64b7d"
       },
       "opus": {
@@ -230,7 +230,7 @@
         "max_tokens": 128000,
         "effort": "medium",
         "beta_count": 15,
-        "cc_version": "2.1.337.946",
+        "cc_version": "2.1.348.b98",
         "cch": "d68b8"
       },
       "sonnet": {
@@ -238,7 +238,7 @@
         "max_tokens": 128000,
         "effort": "medium",
         "beta_count": 15,
-        "cc_version": "2.1.337.946",
+        "cc_version": "2.1.348.b98",
         "cch": "08053"
       },
       "haiku": {
@@ -246,7 +246,7 @@
         "max_tokens": 128000,
         "effort": "medium",
         "beta_count": 15,
-        "cc_version": "2.1.337.946",
+        "cc_version": "2.1.348.b98",
         "cch": "37107"
       },
       "auto": {
@@ -254,7 +254,7 @@
         "max_tokens": 32000,
         "effort": "high",
         "beta_count": 14,
-        "cc_version": "2.1.337.946",
+        "cc_version": "2.1.348.b98",
         "cch": "85042"
       }
     }
@@ -468,7 +468,8 @@
       "text_editor_code_execution_tool_result",
       "tool_search_tool_result",
       "container_upload",
-      "advisor_tool_result"
+      "advisor_tool_result",
+      "advisor_redacted_result"
     ],
     "block_keys_by_type": {
       "text": [

@@ -24,12 +24,12 @@ use crate::wire::anthropic::{
     AnthropicWireParser, BoundedPreviewBuffers, detect_non_cc_client_origin,
     extract_header_session_key, is_agy_cli_identity_text, is_prefill_fake_clearance_text,
     is_pure_agy_cli_header_block, push_anthropic_text_segments, push_classified_directive,
-    synth_prefixed_id,
 };
 use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::openai_chat::OpenAiChatWireParser;
 use crate::wire::{
-    ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse, WireError,
+    ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
+    ResponseIds, WireError,
 };
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
@@ -2697,7 +2697,7 @@ impl GeminiStreamEncoder {
 
     fn effective_response_id(&mut self) -> String {
         if self.response_id.is_empty() {
-            self.response_id = synth_prefixed_id("resp_", &self.model, 0);
+            self.response_id = ResponseIds::default().synth("resp_", 0);
         }
         self.response_id.clone()
     }
@@ -2842,7 +2842,7 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
             FlatStreamEvent::MessageStart {
                 message_id, model, ..
             } => {
-                if !message_id.is_empty() {
+                if self.response_id.is_empty() && !message_id.trim().is_empty() {
                     self.response_id = message_id;
                 }
                 if !model.is_empty() {
@@ -3220,8 +3220,8 @@ impl ClientResponseRenderer for GeminiResponseRenderer {
         &self,
         response: &CollectedFlatResponse,
     ) -> Result<RenderedClientResponse, WireError> {
-        let resp_id = if response.message_id.is_empty() {
-            synth_prefixed_id("resp_", &response.model, response.blocks.len() as u64)
+        let resp_id = if response.message_id.trim().is_empty() {
+            ResponseIds::default().synth("resp_", 0)
         } else {
             response.message_id.clone()
         };

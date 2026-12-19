@@ -1322,7 +1322,9 @@ impl GatewaySlotCredRuntime {
         let reap_cfg = vm2_oauth::revocation::normalize_dead_slot_reap_config(
             routing_cur.get("dead_slot_reap"),
         );
+        let mut account = None;
         let _ = self.vm_store.patch(vm_id, |rec| {
+            account = crate::cp_routes::vm_codex::codex_record_account(rec);
             rec.set("refresh_error", JsValue::String("oauth_revoked".into()));
             let mut codex = match rec.get("codex") {
                 Some(JsValue::Object(o)) => o.clone(),
@@ -1398,7 +1400,12 @@ impl GatewaySlotCredRuntime {
             handle.spawn(async move {
                 match store
                     .codex_slot_runtime()
-                    .set_refresh_error(&vm_id_owned, "oauth_revoked", &now_iso_owned)
+                    .set_refresh_error(
+                        &vm_id_owned,
+                        "oauth_revoked",
+                        &now_iso_owned,
+                        account.as_deref(),
+                    )
                     .await
                 {
                     Ok(c) => {

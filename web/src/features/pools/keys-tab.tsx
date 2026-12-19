@@ -137,6 +137,9 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
           vm_pool_id: nextDefault,
           allowed_pool_ids: nextAllowed,
           pool_binding_mode: bindingMode,
+          ...(bindingMode === 'strict_pool'
+            ? { group_type: 'all', allowed_vms: [] }
+            : {}),
         }),
       })
     },
@@ -159,6 +162,10 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
         key && (key.default_pool_id || key.vm_pool_id) !== pool.id
           ? (key.default_pool_id ?? key.vm_pool_id ?? null)
           : (remaining[0] ?? null)
+      const needsGroupReset =
+        remaining.length === 0 &&
+        (key?.group_type === 'openai' || key?.group_type === 'anthropic') &&
+        !(key.allowed_vms && key.allowed_vms.length > 0)
       return api(`/api/panel/api-keys/${encodeURIComponent(keyId)}`, {
         method: 'PATCH',
         body: JSON.stringify({
@@ -168,6 +175,7 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
           pool_binding_mode: remaining.length
             ? (key?.pool_binding_mode ?? 'strict_pool')
             : 'legacy_scope',
+          ...(needsGroupReset ? { group_type: 'all' } : {}),
         }),
       })
     },

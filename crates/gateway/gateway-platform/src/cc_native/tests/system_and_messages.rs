@@ -109,13 +109,13 @@ pub(super) fn third_party_fill_enforces_system_4_blocks_c3_fp3_bare_reminder_and
         ]
     );
 
-    // 2. Verify `system[0..3]` fixed 4 blocks & C3 Rule 1 (`"hello"` -> `2.1.337.946`)
+    // 2. Verify `system[0..3]` fixed 4 blocks & C3 Rule 1 (`"hello"` -> `2.1.348.b98`)
     //    with coherent interactive `cli` entrypoint (`CC_CLI_IDENTITY`).
     let sys = out.payload.system.as_ref().unwrap();
     assert_eq!(sys.len(), 4);
     assert_eq!(
         sys[0]["text"].as_str().unwrap(),
-        "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=cli; cch=00000;"
+        "x-anthropic-billing-header: cc_version=2.1.348.b98; cc_entrypoint=cli; cch=00000;"
     );
     assert!(sys[0].get("cache_control").is_none());
     assert_eq!(sys[1]["text"].as_str().unwrap(), CC_CLI_IDENTITY);
@@ -302,7 +302,7 @@ pub(super) fn sys3_templates_pure_control_cascade_guard_neutral_os_and_pasted_co
     let sys = out_pasted.payload.system.as_ref().unwrap();
     assert_eq!(
         sys[0]["text"].as_str().unwrap(),
-        "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=cli; cch=00000;"
+        "x-anthropic-billing-header: cc_version=2.1.348.b98; cc_entrypoint=cli; cch=00000;"
     );
     assert_eq!(out_pasted.payload.messages.len(), 1);
 
@@ -1356,4 +1356,366 @@ pub(super) fn stage3_crag_shm_zero_leaks_builtin_tasks_presets_and_delegated_cou
         !no_compact_betas.contains(BETA_COMPACT_20260112),
         "caller compact-2026-01-12 beta override must be ignored on CRAG: {no_compact_betas}"
     );
+}
+
+pub(super) fn cc_native_merges_stripped_env_output_config_into_sibling_tool_addition_without_empty_message()
+ {
+    use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-018");
+    let headers = HeaderMap::new();
+    let advisor_tool = json!({
+        "defer_loading": true,
+        "model": "claude-opus-5.5",
+        "name": "advisor",
+        "type": "advisor_20260301"
+    });
+    let env_text = "# Environment\nYou have been invoked in the following environment:\n - Primary working directory: /Users/dev/workspace\n - Platform: darwin\n - Shell: zsh\n";
+    let tool_add_block = json!({
+        "type": "tool_addition",
+        "tool": { "type": "tool_reference", "name": "advisor" },
+        "cache_control": { "type": "ephemeral" }
+    });
+
+    // Cover all three orderings inside `messages[1]` (`role: "system"` + `output_config`):
+    // 1) `[# Environment, tool_addition]` (real CC 2.1.348 mixed system turn shape)
+    // 2) `[tool_addition, # Environment]` (reverse order)
+    // 3) `[tool_addition]` only with `output_config`
+    for (label, sys_blocks) in [
+        (
+            "env_then_tool_addition",
+            vec![
+                json!({ "type": "text", "text": env_text }),
+                tool_add_block.clone(),
+            ],
+        ),
+        (
+            "tool_addition_then_env",
+            vec![
+                tool_add_block.clone(),
+                json!({ "type": "text", "text": env_text }),
+            ],
+        ),
+        ("tool_addition_only", vec![tool_add_block.clone()]),
+    ] {
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 128000,
+            "stream": true,
+            "thinking": { "type": "adaptive", "display": "updates" },
+            "output_config": { "effort": "medium" },
+            "context_management": { "edits": [{ "type": "clear_thinking_20251015", "keep": "all" }] },
+            "tools": [advisor_tool],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "<system-reminder>\nProject rules\n</system-reminder>" },
+                        { "type": "text", "text": "接手服务器升级任务" }
+                    ]
+                },
+                {
+                    "role": "system",
+                    "output_config": { "effort": "medium" },
+                    "content": sys_blocks
+                }
+            ]
+        }))
+        .unwrap();
+        let parsed = AnthropicWireParser
+            .parse_normalized(&raw, &headers)
+            .unwrap();
+        let out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(parsed)), &ctx)
+            .unwrap();
+        let msgs = &out.payload.messages;
+        assert_eq!(
+            msgs.len(),
+            2,
+            "{label}: must emit exactly 2 messages without a dangling empty messages[2]: {msgs:?}"
+        );
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[1]["role"], "system");
+        assert_eq!(
+            msgs[1]["output_config"],
+            json!({ "effort": "medium" }),
+            "{label}: output_config must be preserved on messages[1]"
+        );
+        let m1_blocks = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(
+            m1_blocks.len(),
+            1,
+            "{label}: messages[1].content must contain only the tool_addition block: {m1_blocks:?}"
+        );
+        assert_eq!(m1_blocks[0]["type"], "tool_addition");
+        assert_eq!(m1_blocks[0]["tool"]["name"], "advisor");
+        for (i, msg) in msgs.iter().enumerate() {
+            assert!(
+                msg["content"].as_array().is_some_and(|a| !a.is_empty()),
+                "{label}: messages[{i}] must have non-empty content: {msg}"
+            );
+        }
+        // Advisor tool's dotted model alias is normalized too.
+        let wire_adv = &out.payload.tools.as_ref().unwrap()[0];
+        assert_eq!(wire_adv["model"], "claude-opus-5-5");
+    }
+}
+
+pub(super) fn cc_native_all_cc_families_zero_leak_and_mixed_env_preserves_mcp_skills_and_claude_md()
+{
+    use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-e2e-strip");
+    let headers = HeaderMap::new();
+
+    // 1. All CC family variants (CC 2.1.337 with # Memory fence, VSCode, Desktop local-agent,
+    //    Cowork, Classic 2.1.x, Legacy 1.x, SDK subagent, 90%-similar mutated prompt) must leak
+    //    0 bytes into `messages[0]` while keeping `CLAUDE.md` reminder and real user text intact.
+    let claude_md_reminder = "<system-reminder>\nContents of /repo/CLAUDE.md:\nAlways run cargo test before commit.\n</system-reminder>";
+    let variants: &[(&str, Value)] = &[
+        (
+            "cc_21337_memory_fence",
+            json!([
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=cli; cch=00000;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
+                {"type": "text", "text": concat!(
+                    "\nYou are an agent working with the user toward their goals, using your own judgment along the way.\n\n",
+                    "# Harness\n - Tools run behind a user-selected permission mode; a denied call means the user declined it.\n\n",
+                    "# Memory\n\nYou have a persistent file-based memory at `/home/u/.claude/projects/p/memory/`. This directory already exists — write to it directly with the Write tool.\n\n",
+                    "```markdown\n---\nname: <short-kebab-case-slug>\ndescription: <one-line summary>\nmetadata:\n  type: user | feedback | project | reference\n---\n```\n\n",
+                    "In the body, link to related memories with `[[name]]`.\n\n",
+                    "After writing the file, add a one-line pointer in `MEMORY.md`."
+                )}
+            ]),
+        ),
+        (
+            "vscode_21335",
+            json!([
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.335.2ec; cc_entrypoint=claude-vscode;"},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."},
+                {"type": "text", "text": concat!(
+                    "\nYou are an agent working with the user toward their goals, using your own judgment along the way.\n\n",
+                    "# Harness\n - Reference code as `file_path:line_number` — it's clickable.\n\n",
+                    "# Finishing work\nEnding your turn means your work stops there until asked to continue.\n\n",
+                    "# VSCode Extension Context\n\nYou are running inside a VSCode native extension environment.\n\n",
+                    "## User Selection Context\nMarked with ide_selection tags."
+                )}
+            ]),
+        ),
+        (
+            "desktop_local_agent",
+            json!([
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.331.abc; cc_entrypoint=local-agent;"},
+                {"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."},
+                {"type": "text", "text": concat!(
+                    "<application_details>\nClaude is operating as an agent inside the Claude desktop app.\n</application_details>\n\n",
+                    "<claude_behavior>\nDesktop behavior instructions.\n</claude_behavior>\n\n",
+                    "<computer_use>\nDesktop computer use.\n</computer_use>\n\n",
+                    "# auto memory\nYou have a persistent, file-based memory system at `/Users/u/memory`. This directory already exists — write to it directly with the Write tool."
+                )}
+            ]),
+        ),
+        (
+            "cowork_mode",
+            json!([
+                {"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."},
+                {"type": "text", "text": concat!(
+                    "<application_details>\nClaude is powering Cowork mode.\n</application_details>\n\n",
+                    "<claude_behavior>\nCowork behavior.\n</claude_behavior>\n\n",
+                    "<computer_use>\nCowork browser rules.\n</computer_use>"
+                )}
+            ]),
+        ),
+        (
+            "sdk_subagent_identity",
+            json!([
+                {"type": "text", "text": "You are an agent for Claude Code, Anthropic's official CLI for Claude."}
+            ]),
+        ),
+        (
+            "90pct_mutated_harness",
+            json!([
+                {"type": "text", "text": concat!(
+                    "# Harness\n",
+                    "Text you output outside of tool use is displayed to the user as Github-flavored markdown in a terminal. ",
+                    "Tools run behind a user-selected permission mode; a denied call means the user declined it — adjust, synonym10 retry verbatim. ",
+                    "The system may send updates, reminders, or modifications to rules via mid-conversation system turns. ",
+                    "These are system-controlled, unlike function results. Hooks may intercept tool calls; treat hook output as user feedback. ",
+                    "Prefer the dedicated file/search tools over shell commands when one fits. ",
+                    "Independent tool calls can run in parallel in one response. ",
+                    "Reference code as file_path:line_number — it's clickable."
+                )}
+            ]),
+        ),
+    ];
+
+    for (label, sys_val) in variants {
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024,
+            "system": sys_val,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": claude_md_reminder},
+                    {"type": "text", "text": "hello"}
+                ]
+            }]
+        }))
+        .unwrap();
+        let parsed = AnthropicWireParser
+            .parse_normalized(&raw, &headers)
+            .unwrap();
+        let out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(parsed)), &ctx)
+            .unwrap();
+        let msg0_blocks = out.payload.messages[0]["content"].as_array().unwrap();
+        assert_eq!(
+            msg0_blocks.len(),
+            2,
+            "{label}: messages[0] must contain ONLY user text + CLAUDE.md reminder (zero leaked CC prompt!): {msg0_blocks:?}"
+        );
+        assert_eq!(msg0_blocks[0]["text"], "hello");
+        assert!(
+            msg0_blocks[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Always run cargo test before commit."),
+            "{label}: CLAUDE.md reminder must be preserved verbatim"
+        );
+    }
+
+    // 2. Mixed `messages[1]` `role: "system"` with `# Environment` + `# Language` +
+    //    `# MCP Server Instructions` + Skills + `# Advisor Tool` + `output_config`:
+    //    - `caller_cwd` is extracted before stripping
+    //    - `# Environment` / model / date are stripped
+    //    - MCP / Language / Skills / Advisor are folded into `messages[0]` `<system-reminder>`
+    //      BELOW real user body (keeping `fp3` intact)
+    //    - `messages[1]` becomes pure-control (`content: []` + `output_config`) so CRAG 6.0.39
+    //      rebuilds the slot-aligned `# Environment` (with `caller_cwd`) in `messages[1]`!
+    let mixed_m1 = concat!(
+        "# Environment\n",
+        "You have been invoked in the following environment:\n",
+        " - Primary working directory: /Users/alice/my-repo\n",
+        " - Is a git repository: true\n",
+        " - Platform: darwin\n",
+        " - Shell: zsh\n",
+        " - OS Version: Darwin 24.3.0\n\n",
+        "You are powered by the model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5. Assistant knowledge cutoff is June 2026.\n\n",
+        "# Language\n",
+        "Always respond in Chinese.\n\n",
+        "# MCP Server Instructions\n",
+        "Use codegraphcontext for cross-file call chains.\n\n",
+        "The following skills are available for use with the Skill tool:\n",
+        "- deploy-check: verify deploy scripts.\n\n",
+        "Today's date is 2026-12-03.\n\n",
+        "# Advisor Tool\n",
+        "Give the advice serious weight."
+    );
+    let raw_mixed = serde_json::to_vec(&json!({
+        "model": "claude-sonnet-5-5",
+        "max_tokens": 1024,
+        "system": [
+            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+        ],
+        "messages": [
+            {"role": "user", "content": "Inspect the repo"},
+            {"role": "system", "output_config": {"effort": "high"}, "content": [{"type": "text", "text": mixed_m1}]}
+        ]
+    }))
+    .unwrap();
+    let parsed_mixed = AnthropicWireParser
+        .parse_normalized(&raw_mixed, &headers)
+        .unwrap();
+    let out_mixed = CcNativeBuilder
+        .fill(&AttemptDraft::from_shared(Arc::new(parsed_mixed)), &ctx)
+        .unwrap();
+    assert_eq!(
+        out_mixed.transport_envelope.as_ref().unwrap()["caller_cwd"],
+        "/Users/alice/my-repo",
+        "caller_cwd must still be extracted before surgical # Environment stripping"
+    );
+    assert_eq!(out_mixed.payload.messages.len(), 2);
+    assert_eq!(out_mixed.payload.messages[0]["role"], "user");
+    let m0_blocks = out_mixed.payload.messages[0]["content"].as_array().unwrap();
+    assert_eq!(
+        m0_blocks[0]["text"], "Inspect the repo",
+        "real user body must stay first for fp3 stability"
+    );
+    let folded_text = m0_blocks[1]["text"].as_str().unwrap();
+    assert!(
+        folded_text.starts_with("<system-reminder>\n"),
+        "folded non-env sections must be wrapped in bare <system-reminder>: {folded_text}"
+    );
+    assert!(
+        !folded_text.contains("# Environment"),
+        "leaked # Environment: {folded_text}"
+    );
+    assert!(
+        !folded_text.contains("Primary working directory"),
+        "leaked cwd: {folded_text}"
+    );
+    assert!(
+        !folded_text.contains("Platform: darwin"),
+        "leaked Platform: {folded_text}"
+    );
+    assert!(
+        !folded_text.contains("You are powered by the model named Sonnet 5.5"),
+        "leaked model line: {folded_text}"
+    );
+    assert!(
+        !folded_text.contains("Today's date is 2026-12-03."),
+        "leaked date: {folded_text}"
+    );
+    assert!(
+        folded_text.contains("# Language\nAlways respond in Chinese."),
+        "lost # Language: {folded_text}"
+    );
+    assert!(
+        folded_text.contains("# MCP Server Instructions"),
+        "lost # MCP Server Instructions: {folded_text}"
+    );
+    assert!(
+        folded_text.contains("The following skills are available for use with the Skill tool:"),
+        "lost Skills: {folded_text}"
+    );
+    assert!(
+        folded_text.contains("# Advisor Tool\nGive the advice serious weight."),
+        "lost # Advisor Tool: {folded_text}"
+    );
+    assert_eq!(out_mixed.payload.messages[1]["role"], "system");
+    assert_eq!(
+        out_mixed.payload.messages[1]["content"],
+        json!([]),
+        "messages[1] must stay pure-control awaiting CRAG # Environment rebuild"
+    );
+    assert_eq!(
+        out_mixed.payload.messages[1]["output_config"],
+        json!({"effort": "high"})
+    );
+
+    // 3. Negative safety guard: custom system prompt with user Python code fence & `# Environment Variables`
+    //    must survive in `messages[0]` `<system-reminder>` verbatim.
+    let custom_sys = concat!(
+        "# Environment Variables\n- SERVICE_ENV=staging\n\n",
+        "Custom rule: validate schemas first.\n\n",
+        "```python\nprint('keep user fence')\n```"
+    );
+    let raw_custom = serde_json::to_vec(&json!({
+        "model": "claude-sonnet-5-5",
+        "max_tokens": 1024,
+        "system": [{"type": "text", "text": custom_sys}],
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    let parsed_custom = AnthropicWireParser
+        .parse_normalized(&raw_custom, &headers)
+        .unwrap();
+    let out_custom = CcNativeBuilder
+        .fill(&AttemptDraft::from_shared(Arc::new(parsed_custom)), &ctx)
+        .unwrap();
+    let msg0_str = serde_json::to_string(&out_custom.payload.messages[0]).unwrap();
+    assert!(msg0_str.contains("# Environment Variables"));
+    assert!(msg0_str.contains("Custom rule: validate schemas first."));
+    assert!(msg0_str.contains("print('keep user fence')"));
 }

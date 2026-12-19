@@ -816,7 +816,58 @@ function sessionFilterIds(value) {
   return uniq([raw, ...raw.split(',').map((id) => id.trim())])
 }
 
-function buildFilter(filters, defaultMuted, { splitOr = false, pg = false } = {}) {
+// A VM owner can see multiple users. Keep learned aliases scoped to the request
+// principal even when the caller is an admin or owns the shared VM.
+const SESSION_SCOPE_SQL = `COALESCE('u:' || NULLIF(user_id, ''), 'k:' || NULLIF(api_key_id, ''), 'v:' || NULLIF(vm_owner_user_id, ''), 'platform')`
+
+function sessionScope(row) {
+  if (row.user_id) return `u:${row.user_id}`
+  if (row.api_key_id) return `k:${row.api_key_id}`
+  if (row.vm_owner_user_id) return `v:${row.vm_owner_user_id}`
+  if (row.owner_user_id) return `u:${row.owner_user_id}`
+  return 'platform'
+}
+
+function liveClientId(row) {
+  return row.session_id ?? (row.in_flight && row.session_key !== row.outbound_session_id ? row.session_key : null)
+}
+
+function resolveSessions(filters, history, live = [], getOwnerKeyIds = null) {
+  const direct = new Set(sessionFilterIds(filters.session_id || filters.session_key))
+  const clients = new Map()
+  const outbound = new Map()
+  const learn = (aliases, id, row) => {
+    if (!aliases.has(id)) aliases.set(id, new Set())
+    aliases.get(id).add(sessionScope(row))
+  }
+  for (const rows of [history, live]) {
+    for (const row of rows) {
+      if (rows === live && (!row?.request_id || !entryBelongsToOwner(row, filters.owner_user_id, getOwnerKeyIds)))
+        continue
+      const client = liveClientId(row)
+      const out = row.outbound_session_id
+      if (!clientSessionIdOf(client) || !clientSessionIdOf(out) || client === out) continue
+      // Never re-parse a learned id as a comma-separated list or expand it transitively.
+      if (direct.has(out)) learn(clients, client, row)
+      if (direct.has(client)) learn(outbound, out, row)
+    }
+  }
+  return { direct, clients, outbound }
+}
+
+function sessionLookup(filters, pg) {
+  const { where, params } = buildFilter(
+    { owner_user_id: filters.owner_user_id, session_id: filters.session_id || filters.session_key },
+    [],
+    { pg },
+  )
+  const sql = `SELECT DISTINCT user_id, api_key_id, vm_owner_user_id, session_id, outbound_session_id
+    FROM usage_logs ${whereSql(where)} AND session_id IS NOT NULL AND outbound_session_id IS NOT NULL
+    AND session_id <> outbound_session_id`
+  return { sql, params }
+}
+
+function buildFilter(filters, defaultMuted, { splitOr = false, pg = false, sessions = null } = {}) {
   const where = []
   const params = []
   const bind = (val) => {
@@ -836,22 +887,29 @@ function buildFilter(filters, defaultMuted, { splitOr = false, pg = false } = {}
   eq('user_id', filters.user_id)
   eq('api_key_id', filters.key_id)
   eq('vm_id', filters.vm_id)
-  if (filters.session_id) {
-    // Either side of the mapping finds the conversation.
-    const ids = sessionFilterIds(filters.session_id)
+  if (filters.session_id || filters.session_key) {
+    const ids = sessionFilterIds(filters.session_id || filters.session_key)
+    const terms = []
     if (pg) {
-      if (ids.length > 1) {
-        const p = bind(ids)
-        where.push(`(outbound_session_id = ANY(${p}::text[]) OR session_id = ANY(${p}::text[]))`)
-      } else {
-        const p = bind(ids[0])
-        where.push(`(outbound_session_id = ${p} OR session_id = ${p})`)
-      }
+      const p = bind(ids)
+      terms.push(`outbound_session_id = ANY(${p}::text[]) OR session_id = ANY(${p}::text[])`)
     } else {
       const match = ids.length > 1 ? `IN (${placeholders(ids)})` : '= ?'
-      where.push(`(outbound_session_id ${match} OR session_id ${match})`)
+      terms.push(`outbound_session_id ${match} OR session_id ${match}`)
       params.push(...ids, ...ids)
     }
+    for (const [column, aliases] of [
+      ['session_id', sessions?.clients],
+      ['outbound_session_id', sessions?.outbound],
+    ]) {
+      if (!aliases?.size) continue
+      const keys = [...aliases.keys()]
+      const match = pg ? `= ANY(${bind(keys)}::text[])` : `IN (${keys.map(bind).join(',')})`
+      const scopes = Object.fromEntries([...aliases].map(([key, values]) => [key, [...values]]))
+      const pairs = bind(JSON.stringify(scopes))
+      terms.push(`(${column} ${match} AND jsonb_exists(${pairs}::jsonb -> ${column}, ${SESSION_SCOPE_SQL}))`)
+    }
+    where.push(`(${terms.join(' OR ')})`)
   }
   eq('path', filters.endpoint)
   eq('protocol', filters.protocol)
@@ -1092,8 +1150,7 @@ function normalizeLiveRawEntry(entry, now) {
   const firstTokenMs = live?.ttft_ms !== undefined ? live.ttft_ms : (entry?.first_token_ms ?? entry?.ttft_ms ?? null)
   const pathVal = entry?.path ?? entry?.endpoint ?? null
   const ipVal = entry?.ip_address ?? entry?.ip ?? entry?.client_ip ?? null
-  // A finished entry's session_key may be the outbound id, which is not what the caller sent.
-  const sessionId = entry?.session_id ?? (inFlight ? entry?.session_key : null) ?? null
+  const sessionId = liveClientId(entry)
   const outboundSessionId = entry?.outbound_session_id ?? null
 
   const base = {
@@ -1121,7 +1178,12 @@ function normalizeLiveRawEntry(entry, now) {
  * Returns the normalized (and enriched) row on match so callers can reuse it without
  * running `normalizeLiveRawEntry` / `enrichLogRow` twice, or `null` when filtered out.
  */
-function matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now = Date.now(), getOwnerKeyIds = null } = {}) {
+function matchAndNormalizeLiveEntry(
+  rawEntry,
+  filters,
+  defaultMuted,
+  { now = Date.now(), getOwnerKeyIds = null, sessions = null } = {},
+) {
   if (!rawEntry || typeof rawEntry !== 'object' || !rawEntry.request_id) return null
   if (!entryBelongsToOwner(rawEntry, filters.owner_user_id, getOwnerKeyIds)) return null
 
@@ -1136,12 +1198,15 @@ function matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now = Dat
     const targetAcc = String(filters.account_id)
     if (String(row.account_id || '') !== targetAcc && String(row.final_account_id || '') !== targetAcc) return null
   }
-  const sessionFilter = filters.session_id ?? filters.session_key
-  if (sessionFilter) {
-    const ids = sessionFilterIds(sessionFilter)
-    if (![row.outbound_session_id, row.session_id, rawEntry.session_key].some((id) => ids.includes(String(id || '')))) {
+  if (sessions) {
+    const direct = [row.outbound_session_id, row.session_id, rawEntry.session_key].some((id) => sessions.direct.has(id))
+    const scope = sessionScope(row)
+    if (
+      !direct &&
+      !sessions.clients.get(row.session_id)?.has(scope) &&
+      !sessions.outbound.get(row.outbound_session_id)?.has(scope)
+    )
       return null
-    }
   }
   if (filters.endpoint && String(row.path || '') !== String(filters.endpoint)) return null
   if (filters.protocol && String(row.protocol || '') !== String(filters.protocol)) return null
@@ -1458,6 +1523,52 @@ export class UsageLogsView {
     return resolveRepoPgPool(this.db, explicitPgPool ?? this._pgPool)
   }
 
+  _sessionHistory(filters, pool) {
+    const { sql, params } = sessionLookup(filters, Boolean(pool))
+    if (pool) return pool.query(sql, params).then((res) => res.rows)
+    return this.db.prepare(sql).all(...params)
+  }
+
+  _storedSessions(filters) {
+    if (!filters.session_id && !filters.session_key) return null
+    return filters._sessions ?? resolveSessions(filters, this._sessionHistory(filters, null))
+  }
+
+  async withSessionMappings(filters) {
+    if (!filters.session_id && !filters.session_key) return filters
+    const { sessions } = await this._liveContext(filters, this._resolvePgPool(), this._cache, Date.now(), 0)
+    return { ...filters, _sessions: sessions }
+  }
+
+  async _liveContext(filters, pool, cache, now, limit) {
+    const owner = filters.owner_user_id
+    const filtered = Boolean(filters.session_id || filters.session_key)
+    const liveLogs = resolveCacheRuntime(cache)?.liveLogs
+    const fetchLimit = owner ? Math.min(500, Math.max(limit * 4, 200)) : Math.min(500, Math.max(limit * 2, 50))
+    const loadLive = async () => {
+      if ((!limit && !filtered) || !liveLogs?.listLiveAndRecent) return []
+      try {
+        const entries = await liveLogs.listLiveAndRecent({
+          limit: fetchLimit,
+          sessionScan: filtered,
+          includeRecent: true,
+          now,
+        })
+        return Array.isArray(entries) ? entries : []
+      } catch {
+        return []
+      }
+    }
+    const [live, keys, history] = await Promise.all([
+      loadLive(),
+      owner && (limit || filtered) ? loadOwnerKeyIdsAsync(this.db, owner, { cache, pgPool: pool }) : null,
+      filtered ? this._sessionHistory(filters, pool) : [],
+    ])
+    const getOwnerKeyIds = () => keys
+    const sessions = filtered ? resolveSessions(filters, history, live, getOwnerKeyIds) : null
+    return { live, getOwnerKeyIds, sessions }
+  }
+
   /**
    * One page, newest first, keyset on `(created_at DESC, id DESC)`.
    * When classes are filtered in JS the scan reads at most SCAN_CAP rows; if
@@ -1466,7 +1577,8 @@ export class UsageLogsView {
    */
   listBatch(filters = {}) {
     const limit = clampInt(filters.limit, 1, LIST_LIMIT_MAX, LIST_LIMIT_DEFAULT)
-    const { where, params, orSplit, keep } = buildFilter(filters, this.mutedErrorClasses, { splitOr: true })
+    const sessions = this._storedSessions(filters)
+    const { where, params, orSplit, keep } = buildFilter(filters, this.mutedErrorClasses, { splitOr: true, sessions })
     let cursor =
       filters.cursor_created_at && filters.cursor_id
         ? { createdAt: String(filters.cursor_created_at), id: String(filters.cursor_id) }
@@ -1534,6 +1646,7 @@ export class UsageLogsView {
               evidence.summary,
               { ...filters, owner_user_id: null },
               this.mutedErrorClasses,
+              { sessions },
             )
             if (matched) {
               const row = enrichLogRow(evidence.summary)
@@ -1577,7 +1690,15 @@ export class UsageLogsView {
 
   async _listBatchPgAsync(pgPool, filters = {}) {
     const limit = clampInt(filters.limit, 1, LIST_LIMIT_MAX, LIST_LIMIT_DEFAULT)
-    const { where, params, orSplit, keep } = buildFilter(filters, this.mutedErrorClasses, { splitOr: true, pg: true })
+    const sessions =
+      filters._sessions === undefined
+        ? (await this._liveContext(filters, pgPool, this._cache, Date.now(), 0)).sessions
+        : filters._sessions
+    const { where, params, orSplit, keep } = buildFilter(filters, this.mutedErrorClasses, {
+      splitOr: true,
+      pg: true,
+      sessions,
+    })
     let cursor =
       filters.cursor_created_at && filters.cursor_id
         ? { createdAt: String(filters.cursor_created_at), id: String(filters.cursor_id) }
@@ -1649,6 +1770,7 @@ export class UsageLogsView {
               evidence.summary,
               { ...filters, owner_user_id: null },
               this.mutedErrorClasses,
+              { sessions },
             )
             if (matched) {
               const row = enrichLogRow(evidence.summary)
@@ -1699,56 +1821,21 @@ export class UsageLogsView {
   ) {
     const limit = clampInt(filters.limit, 1, LIST_LIMIT_MAX, LIST_LIMIT_DEFAULT)
     const hasCursor = Boolean(filters.cursor_created_at && filters.cursor_id)
-    const ownerUserId = filters.owner_user_id ? String(filters.owner_user_id).trim() : null
-    const runtime = resolveCacheRuntime(cache)
-    const liveLogs = runtime?.liveLogs
     const pool = this._resolvePgPool(pgPool)
 
-    const loadBase = async () => {
-      const rawFilters = { ...filters, _rawRows: true }
+    const loadBase = async (sessions) => {
+      const rawFilters = { ...filters, _rawRows: true, _sessions: sessions }
       if (typeof baseLoader === 'function') return baseLoader(rawFilters)
       if (pool) return this._listBatchPgAsync(pool, rawFilters)
       return this.listBatch(rawFilters)
     }
 
-    const loadLive = async () => {
-      if (hasCursor || !liveLogs || typeof liveLogs.listLiveAndRecent !== 'function') return []
-      try {
-        // Fetch unscoped live/recent rows and apply authoritative 4-way tenant isolation
-        // (`user_id` / `owner_user_id` / `vm_owner_user_id` / `ownerKeyIds`) below so
-        // tenant VM-owner and key-owner entries are never dropped by Redis pre-filtering.
-        const fetchLimit = ownerUserId
-          ? Math.min(500, Math.max(limit * 4, 200))
-          : Math.min(500, Math.max(limit * 2, 50))
-        const entries = await liveLogs.listLiveAndRecent({
-          limit: fetchLimit,
-          ownerUserId: null,
-          includeRecent: true,
-          now,
-        })
-        return Array.isArray(entries) ? entries : []
-      } catch {
-        return []
-      }
-    }
-
-    const [baseRes, rawLiveEntries, preloadedOwnerKeys] = await Promise.all([
-      loadBase(),
-      loadLive(),
-      ownerUserId && !hasCursor
-        ? loadOwnerKeyIdsAsync(this.db, ownerUserId, { cache, pgPool: pool })
-        : Promise.resolve(null),
+    // Only a session query needs mappings before it can fetch its PG page.
+    const context = this._liveContext(filters, pool, cache, now, hasCursor ? 0 : limit)
+    const [baseRes, { live: rawLiveEntries, getOwnerKeyIds, sessions }] = await Promise.all([
+      filters.session_id || filters.session_key ? context.then(({ sessions }) => loadBase(sessions)) : loadBase(null),
+      context,
     ])
-
-    let ownerKeyIdsLoaded = preloadedOwnerKeys != null
-    let ownerKeyIds = preloadedOwnerKeys
-    const getOwnerKeyIds = () => {
-      if (!ownerKeyIdsLoaded) {
-        ownerKeyIdsLoaded = true
-        ownerKeyIds = loadOwnerKeyIds(this.db, ownerUserId, { cache })
-      }
-      return ownerKeyIds
-    }
 
     // Deduplicate against persisted PG page request_ids BEFORE filtering/normalizing live
     // entries, and keep each normalized row so `_mergeFirstPageWithLive` never enriches twice.
@@ -1774,6 +1861,7 @@ export class UsageLogsView {
         const normalizedRow = matchAndNormalizeLiveEntry(entry, filters, this.mutedErrorClasses, {
           now,
           getOwnerKeyIds,
+          sessions,
         })
         if (!normalizedRow) continue
         seenLive.add(reqId)
@@ -1979,7 +2067,9 @@ export class UsageLogsView {
    * SUMMARY_SCAN_CAP rows after JS classification.
    */
   summary(filters = {}) {
-    const { where, params, keep, sqlOnlySummary } = buildFilter(filters, this.mutedErrorClasses)
+    const { where, params, keep, sqlOnlySummary } = buildFilter(filters, this.mutedErrorClasses, {
+      sessions: this._storedSessions(filters),
+    })
     const cond = whereSql(where)
     if (sqlOnlySummary) {
       const row = this.db.prepare(`${SUMMARY_SELECT_COLUMNS}\n        FROM usage_logs ${cond}\n      `).get(...params)
@@ -1994,7 +2084,8 @@ export class UsageLogsView {
   }
 
   async _summaryPgAsync(pgPool, filters = {}) {
-    const { where, params, keep, sqlOnlySummary } = buildFilter(filters, this.mutedErrorClasses, { pg: true })
+    const { sessions } = await this._liveContext(filters, pgPool, this._cache, Date.now(), 0)
+    const { where, params, keep, sqlOnlySummary } = buildFilter(filters, this.mutedErrorClasses, { pg: true, sessions })
     const cond = whereSql(where)
     if (sqlOnlySummary) {
       const res = await pgPool.query(`${SUMMARY_SELECT_COLUMNS}\n        FROM usage_logs ${cond}\n      `, params)
@@ -2009,10 +2100,10 @@ export class UsageLogsView {
   }
 
   async summaryAsync(filters = {}, { baseLoader = null, pgPool = this._pgPool } = {}) {
-    if (typeof baseLoader === 'function') return baseLoader(filters)
+    if (typeof baseLoader === 'function') return baseLoader(await this.withSessionMappings(filters))
     const pool = this._resolvePgPool(pgPool)
     if (pool) return this._summaryPgAsync(pool, filters)
-    return this.summary(filters)
+    return this.summary(await this.withSessionMappings(filters))
   }
 
   /**
@@ -2023,7 +2114,9 @@ export class UsageLogsView {
    */
   exportRows(filters = {}) {
     const limit = clampInt(filters.limit, 1, EXPORT_LIMIT_MAX, EXPORT_LIMIT_DEFAULT)
-    const { where, params, keep, sqlOnlySummary } = buildFilter(filters, this.mutedErrorClasses)
+    const { where, params, keep, sqlOnlySummary } = buildFilter(filters, this.mutedErrorClasses, {
+      sessions: this._storedSessions(filters),
+    })
     const cond = whereSql(where)
     const select = `SELECT * FROM usage_logs ${cond} ORDER BY created_at DESC, id DESC LIMIT ?`
     if (!keep || sqlOnlySummary) {

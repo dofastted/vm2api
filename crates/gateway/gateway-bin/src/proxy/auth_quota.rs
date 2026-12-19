@@ -177,13 +177,12 @@ pub(crate) fn extract_api_key_token_with_uri(
         .and_then(|v| v.to_str().ok())
     {
         let trimmed = auth.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("Bearer ")
-            .or_else(|| trimmed.strip_prefix("bearer "))
-        {
-            let token = rest.trim();
-            if !token.is_empty() {
-                return Some(token.to_owned());
+        if let Some((scheme, rest)) = trimmed.split_once(char::is_whitespace) {
+            if scheme.eq_ignore_ascii_case("bearer") {
+                let token = rest.trim();
+                if !token.is_empty() {
+                    return Some(token.to_owned());
+                }
             }
         }
     }

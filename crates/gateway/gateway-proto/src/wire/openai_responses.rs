@@ -26,12 +26,13 @@ use crate::wire::anthropic::{
     BoundedPreviewBuffers, av_media_from_reference, classify_file_attachment,
     detect_non_cc_client_origin, extract_header_session_key, guess_image_media_type,
     is_agy_cli_identity_text, push_anthropic_text_segments, push_classified_directive,
-    split_data_url, synth_prefixed_id,
+    split_data_url,
 };
 use crate::wire::error_localize::{is_context_length_exceeded_message, write_error_as};
 use crate::wire::gemini::is_mock_thought_signature;
 use crate::wire::{
-    ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse, WireError,
+    ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
+    ResponseIds, WireError,
 };
 use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
@@ -342,15 +343,21 @@ fn resolve_responses_wire_tool_name(
     (qualified_name.to_owned(), None)
 }
 
-fn ensure_resp_prefix(raw_id: &str, model: &str, salt: u64) -> String {
+/// Use the same ID for client-visible Responses frames and previous_response_id lookup.
+pub fn responses_wire_id(raw_id: &str) -> String {
     let trimmed = raw_id.trim();
-    if trimmed.is_empty() {
-        synth_prefixed_id("resp_", model, salt)
-    } else if trimmed.starts_with("resp_") {
+    if trimmed.is_empty() || trimmed.starts_with("resp_") {
         trimmed.to_owned()
     } else {
         format!("resp_{trimmed}")
     }
+}
+
+fn ensure_resp_prefix(raw_id: &str, ids: &ResponseIds) -> String {
+    if raw_id.trim().is_empty() {
+        return ids.synth("resp_", 0);
+    }
+    responses_wire_id(raw_id)
 }
 
 /// Renders `POST /v1/responses/input_tokens` response (`{"object":"response.input_tokens","input_tokens":N}`).
@@ -369,7 +376,7 @@ pub fn render_responses_input_tokens(input_tokens: u64) -> RenderedClientRespons
 /// `response.completed`) for a Codex WebSocket `"generate": false` connection warmup turn.
 pub fn render_ws_warmup_events(model: &str, response_id: Option<&str>) -> Vec<String> {
     let created_at = unix_timestamp_secs();
-    let id = ensure_resp_prefix(response_id.unwrap_or(""), model, created_at);
+    let id = ensure_resp_prefix(response_id.unwrap_or(""), &ResponseIds::default());
     let in_prog = json!({
         "id": id,
         "object": "response",
@@ -2382,6 +2389,7 @@ struct ActiveToolCallItem {
 
 #[derive(Debug, Default)]
 pub struct OpenAiResponsesStreamEncoder {
+    ids: ResponseIds,
     response_tier: Option<CompactString>,
     /// When `true`, writes newline-delimited bare JSON event objects (1 line = 1 WebSocket message)
     /// without `event:` / `data:` SSE wrappers.
@@ -2475,11 +2483,8 @@ impl OpenAiResponsesStreamEncoder {
     }
 
     fn effective_response_id(&mut self) -> String {
-        let ts = self.created_ts();
-        if self.response_id.is_empty() {
-            self.response_id = ensure_resp_prefix("", &self.model, ts);
-        } else if !self.response_id.starts_with("resp_") {
-            self.response_id = format!("resp_{}", self.response_id);
+        if !self.response_id.starts_with("resp_") {
+            self.response_id = ensure_resp_prefix(&self.response_id, &self.ids);
         }
         self.response_id.clone()
     }
@@ -2823,7 +2828,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
             FlatStreamEvent::MessageStart {
                 message_id, model, ..
             } => {
-                if !message_id.is_empty() {
+                if !self.emitted_preamble && !message_id.trim().is_empty() {
                     self.response_id = message_id;
                 }
                 if !model.is_empty() {
@@ -2867,7 +2872,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
 
                         let output_index = self.next_output_index;
                         self.next_output_index += 1;
-                        let item_id = synth_prefixed_id("ig_", &self.model, output_index as u64);
+                        let item_id = self.ids.synth("ig_", output_index);
 
                         let mut added = Map::new();
                         added.insert(
@@ -2931,7 +2936,10 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 self.close_active_item(out);
                 let output_index = self.next_output_index;
                 self.next_output_index += 1;
-                let resolved_id = synth_prefixed_id("rs_", &self.model, output_index as u64);
+                let resolved_id = self
+                    .pending_reasoning_item_ids
+                    .remove(&index)
+                    .unwrap_or_else(|| self.ids.synth("rs_", output_index));
                 let mut added = Map::new();
                 added.insert(
                     "output_index".to_owned(),
@@ -2979,7 +2987,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 self.close_active_item(out);
                 let output_index = self.next_output_index;
                 self.next_output_index += 1;
-                let resolved_id = synth_prefixed_id("rs_", &self.model, output_index as u64);
+                let resolved_id = self.ids.synth("rs_", output_index);
                 let mut added = Map::new();
                 added.insert(
                     "output_index".to_owned(),
@@ -3026,9 +3034,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     let item_id = self
                         .pending_reasoning_item_ids
                         .remove(&index)
-                        .unwrap_or_else(|| {
-                            synth_prefixed_id("rs_", &self.model, output_index as u64)
-                        });
+                        .unwrap_or_else(|| self.ids.synth("rs_", output_index));
 
                     let mut added = Map::new();
                     added.insert(
@@ -3142,10 +3148,8 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         self.next_output_index += 1;
                         let resolved_id = item_id
                             .filter(|s| !s.trim().is_empty())
-                            .or_else(|| self.pending_reasoning_item_ids.remove(&index))
-                            .unwrap_or_else(|| {
-                                synth_prefixed_id("rs_", &self.model, output_index as u64)
-                            });
+                            .or(self.pending_reasoning_item_ids.remove(&index))
+                            .unwrap_or_else(|| self.ids.synth("rs_", output_index));
                         let mut added = Map::new();
                         added.insert(
                             "output_index".to_owned(),
@@ -3240,7 +3244,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     self.close_active_item(out);
                     let output_index = self.next_output_index;
                     self.next_output_index += 1;
-                    let item_id = synth_prefixed_id("msg_", &self.model, output_index as u64);
+                    let item_id = self.ids.synth("msg_", output_index);
 
                     let mut added_item = Map::new();
                     added_item.insert("type".to_owned(), Value::String("message".to_owned()));
@@ -3353,15 +3357,13 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 let output_index = self.next_output_index;
                 self.next_output_index += 1;
                 let resolved_call_id = if call_id.trim().is_empty() {
-                    synth_prefixed_id("call_", &wire_name, output_index as u64)
+                    self.ids.synth("call_", output_index)
                 } else {
                     call_id
                 };
-                let item_id = if effective_custom {
-                    synth_prefixed_id("ctc_", &resolved_call_id, output_index as u64)
-                } else {
-                    synth_prefixed_id("fc_", &resolved_call_id, output_index as u64)
-                };
+                let item_id = self
+                    .ids
+                    .synth(if effective_custom { "ctc_" } else { "fc_" }, output_index);
 
                 let mut added = Map::new();
                 added.insert(
@@ -3724,7 +3726,8 @@ impl OpenAiResponsesResponseRenderer {
         namespaced_tools: &BTreeMap<String, (CompactString, String)>,
     ) -> Result<RenderedClientResponse, WireError> {
         let created_at = unix_timestamp_secs();
-        let id = ensure_resp_prefix(&response.message_id, &response.model, created_at);
+        let ids = ResponseIds::default();
+        let id = ensure_resp_prefix(&response.message_id, &ids);
 
         let mut output_items: Vec<Value> = Vec::with_capacity(response.blocks.len());
         let mut pending_text = String::new();
@@ -3736,12 +3739,11 @@ impl OpenAiResponsesResponseRenderer {
                           pending_text: &mut String,
                           pending_phase: &mut Option<CompactString>,
                           pending_annotations: &mut Vec<Value>,
-                          output_items: &mut Vec<Value>,
-                          model: &str| {
+                          output_items: &mut Vec<Value>| {
             if !*text_open {
                 return;
             }
-            let msg_id = synth_prefixed_id("msg_", model, output_items.len() as u64);
+            let msg_id = ids.synth("msg_", output_items.len());
             let txt = std::mem::take(pending_text);
             *text_open = false;
             let mut msg = json!({
@@ -3781,7 +3783,6 @@ impl OpenAiResponsesResponseRenderer {
                             &mut pending_phase,
                             &mut pending_annotations,
                             &mut output_items,
-                            &response.model,
                         );
                         output_items.push(payload.clone());
                         continue;
@@ -3818,10 +3819,11 @@ impl OpenAiResponsesResponseRenderer {
                         &mut pending_phase,
                         &mut pending_annotations,
                         &mut output_items,
-                        &response.model,
                     );
                     let rs_id = item_id
-                        .unwrap_or_else(|| synth_prefixed_id("rs_", &response.model, idx as u64));
+                        .filter(|id| !id.trim().is_empty())
+                        .or_else(|| response.reasoning_item_ids.get(&idx).cloned())
+                        .unwrap_or_else(|| ids.synth("rs_", output_items.len()));
                     let summary_arr: Vec<Value> = if !thought_txt.is_empty() {
                         vec![json!({ "type": "summary_text", "text": thought_txt })]
                     } else {
@@ -3861,7 +3863,6 @@ impl OpenAiResponsesResponseRenderer {
                                 &mut pending_phase,
                                 &mut pending_annotations,
                                 &mut output_items,
-                                &response.model,
                             );
                         }
                         if !text_open {
@@ -3905,7 +3906,6 @@ impl OpenAiResponsesResponseRenderer {
                         &mut pending_phase,
                         &mut pending_annotations,
                         &mut output_items,
-                        &response.model,
                     );
                     let (wire_name, wire_namespace) = resolve_responses_wire_tool_name(
                         name,
@@ -3916,14 +3916,14 @@ impl OpenAiResponsesResponseRenderer {
                         namespaced_tools,
                     );
                     let cid = if call_id.trim().is_empty() {
-                        synth_prefixed_id("call_", &wire_name, idx as u64)
+                        ids.synth("call_", output_items.len())
                     } else {
                         call_id.clone()
                     };
                     let is_custom = response.custom_tool_blocks.contains(&idx)
                         || custom_tool_names.contains(name.as_str());
                     if is_custom {
-                        let ctc_id = synth_prefixed_id("ctc_", &cid, idx as u64);
+                        let ctc_id = ids.synth("ctc_", output_items.len());
                         let raw_input = extract_custom_tool_raw_input(args_json);
                         let mut ctc_obj = Map::new();
                         ctc_obj.insert(
@@ -3940,7 +3940,7 @@ impl OpenAiResponsesResponseRenderer {
                         ctc_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
                         output_items.push(Value::Object(ctc_obj));
                     } else {
-                        let fc_id = synth_prefixed_id("fc_", &cid, idx as u64);
+                        let fc_id = ids.synth("fc_", output_items.len());
                         let args = if args_json.trim().is_empty() {
                             "{}"
                         } else {
@@ -3969,13 +3969,8 @@ impl OpenAiResponsesResponseRenderer {
                                 &mut pending_phase,
                                 &mut pending_annotations,
                                 &mut output_items,
-                                &response.model,
                             );
-                            let ig_id = synth_prefixed_id(
-                                "ig_",
-                                &response.model,
-                                output_items.len() as u64,
-                            );
+                            let ig_id = ids.synth("ig_", output_items.len());
                             output_items.push(json!({
                                 "id": ig_id,
                                 "type": "image_generation_call",
@@ -3994,7 +3989,6 @@ impl OpenAiResponsesResponseRenderer {
             &mut pending_phase,
             &mut pending_annotations,
             &mut output_items,
-            &response.model,
         );
         if let Some(fallback_sig) = fallback_gemini_sig {
             let has_enc = output_items.iter().any(|item| {
@@ -4014,8 +4008,7 @@ impl OpenAiResponsesResponseRenderer {
                         obj.insert("encrypted_content".to_owned(), Value::String(fallback_sig));
                     }
                 } else {
-                    let rs_id =
-                        synth_prefixed_id("rs_", &response.model, output_items.len() as u64);
+                    let rs_id = ids.synth("rs_", 0);
                     output_items.insert(
                         0,
                         json!({
@@ -4343,8 +4336,9 @@ pub fn render_responses_compaction(
         return Ok(write_error_as(WireProtocol::OpenAiResponses, &err));
     }
     let created_at = unix_timestamp_secs();
-    let id = ensure_resp_prefix(&response.message_id, &response.model, created_at);
-    let cmp_id = synth_prefixed_id("cmp_", &id, created_at);
+    let ids = ResponseIds::default();
+    let id = ensure_resp_prefix(&response.message_id, &ids);
+    let cmp_id = ids.synth("cmp_", 0);
     let body_val = json!({
         "id": id,
         "object": "response.compaction",
