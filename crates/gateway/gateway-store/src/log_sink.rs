@@ -985,6 +985,7 @@ pub struct GatewayLogSink {
     lifecycle_observers: RwLock<Vec<LogLifecycleObserver>>,
     redis_hint_tx: Option<tokio::sync::mpsc::Sender<RedisHintMessage>>,
     redis_hint_gap_pending: AtomicBool,
+    redis_hint_gap_wake: Arc<Notify>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     worker_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     counters: Counters,
@@ -1006,6 +1007,7 @@ impl Drop for GatewayLogSink {
         let _ = self.shutdown_tx.send(true);
         self.wake.notify_waiters();
         self.live_wake.notify_waiters();
+        self.redis_hint_gap_wake.notify_waiters();
         for h in self.worker_handles.get_mut().drain(..) {
             h.abort();
         }
@@ -1056,6 +1058,7 @@ impl GatewayLogSink {
             lifecycle_observers: RwLock::new(Vec::new()),
             redis_hint_tx,
             redis_hint_gap_pending: AtomicBool::new(false),
+            redis_hint_gap_wake: Arc::new(Notify::new()),
             shutdown_tx,
             worker_handles: Mutex::new(Vec::new()),
             counters: Counters::default(),
@@ -1084,9 +1087,10 @@ impl GatewayLogSink {
                 }));
                 if let Some(rx) = redis_hint_rx {
                     let weak_hint = Arc::downgrade(&sink);
+                    let gap_wake = Arc::clone(&sink.redis_hint_gap_wake);
                     let hint_shutdown = sink.shutdown_tx.subscribe();
                     handles.push(tokio::spawn(async move {
-                        Self::run_redis_hint_loop(weak_hint, rx, hint_shutdown).await;
+                        Self::run_redis_hint_loop(weak_hint, rx, gap_wake, hint_shutdown).await;
                     }));
                 }
             }
@@ -1138,6 +1142,11 @@ impl GatewayLogSink {
         }
     }
 
+    fn mark_redis_hint_gap(&self) {
+        self.redis_hint_gap_pending.store(true, Ordering::Release);
+        self.redis_hint_gap_wake.notify_one();
+    }
+
     fn enqueue_redis_hint(
         &self,
         ids: Vec<String>,
@@ -1158,33 +1167,73 @@ impl GatewayLogSink {
             self.counters
                 .redis_hint_dropped
                 .fetch_add(1, Ordering::Relaxed);
-            self.redis_hint_gap_pending.store(true, Ordering::Release);
+            self.mark_redis_hint_gap();
         }
     }
 
     async fn run_redis_hint_loop(
         weak_sink: std::sync::Weak<Self>,
         mut rx: tokio::sync::mpsc::Receiver<RedisHintMessage>,
+        gap_wake: Arc<Notify>,
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) {
         const HINT_CHUNK_MAX_IDS: usize = 128;
+        const GAP_RETRY_BASE_MS: u64 = 200;
+        const GAP_RETRY_MAX_MS: u64 = 5_000;
+        let mut gap_retry_failures: u32 = 0;
+
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
-            let item = tokio::select! {
-                biased;
-                res = shutdown_rx.changed() => {
-                    if res.is_err() || *shutdown_rx.borrow() {
-                        break;
-                    }
-                    continue;
+            let gap_pending = {
+                let Some(sink) = weak_sink.upgrade() else {
+                    break;
+                };
+                if sink.closed.load(Ordering::Acquire) || sink.cache.is_none() {
+                    break;
                 }
-                msg = rx.recv() => msg,
+                sink.redis_hint_gap_pending.load(Ordering::Acquire)
             };
-            let Some((ids, row_ids, ts_ms, live_recent_only)) = item else {
-                break;
+
+            let item: Option<RedisHintMessage> = if gap_pending {
+                let delay_ms =
+                    (GAP_RETRY_BASE_MS << gap_retry_failures.min(5)).min(GAP_RETRY_MAX_MS);
+                tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    msg = rx.recv() => {
+                        match msg {
+                            Some(m) => Some(m),
+                            None => break,
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => None,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    msg = rx.recv() => {
+                        match msg {
+                            Some(m) => Some(m),
+                            None => break,
+                        }
+                    }
+                    _ = gap_wake.notified() => None,
+                }
             };
+
             let Some(sink) = weak_sink.upgrade() else {
                 break;
             };
@@ -1194,38 +1243,62 @@ impl GatewayLogSink {
             let Some(ref cache) = sink.cache else {
                 break;
             };
+
             let mut gap_flag = sink.redis_hint_gap_pending.swap(false, Ordering::AcqRel);
-            let mut id_chunks = ids.chunks(HINT_CHUNK_MAX_IDS).peekable();
-            let mut row_chunks = row_ids.chunks(HINT_CHUNK_MAX_IDS).peekable();
-            let mut published_any = false;
-            while id_chunks.peek().is_some() || row_chunks.peek().is_some() {
-                let id_slice = id_chunks.next().unwrap_or(&[]);
-                let row_slice = row_chunks.next().unwrap_or(&[]);
-                let ok = cache
-                    .publish_usage_logs_event(
-                        id_slice,
-                        row_slice,
-                        ts_ms as i64,
-                        live_recent_only,
-                        gap_flag,
-                    )
+            if let Some((ids, row_ids, ts_ms, live_recent_only)) = item {
+                let mut id_chunks = ids.chunks(HINT_CHUNK_MAX_IDS).peekable();
+                let mut row_chunks = row_ids.chunks(HINT_CHUNK_MAX_IDS).peekable();
+                let mut published_any = false;
+                let mut failed = false;
+                while id_chunks.peek().is_some() || row_chunks.peek().is_some() {
+                    let id_slice = id_chunks.next().unwrap_or(&[]);
+                    let row_slice = row_chunks.next().unwrap_or(&[]);
+                    let ok = cache
+                        .publish_usage_logs_event(
+                            id_slice,
+                            row_slice,
+                            ts_ms as i64,
+                            live_recent_only,
+                            gap_flag,
+                        )
+                        .await
+                        .is_some();
+                    published_any = true;
+                    if ok {
+                        gap_flag = false;
+                    } else {
+                        sink.redis_hint_gap_pending.store(true, Ordering::Release);
+                        failed = true;
+                        break;
+                    }
+                }
+                if !published_any && gap_flag {
+                    if cache
+                        .publish_usage_logs_event(&[], &[], ts_ms as i64, false, true)
+                        .await
+                        .is_none()
+                    {
+                        sink.redis_hint_gap_pending.store(true, Ordering::Release);
+                        failed = true;
+                    }
+                }
+                if failed {
+                    gap_retry_failures = gap_retry_failures.saturating_add(1);
+                } else {
+                    gap_retry_failures = 0;
+                }
+            } else if gap_flag {
+                // Independent gap retry backoff: notify remote subscribers without waiting for
+                // subsequent traffic after a failed last-batch publish.
+                if cache
+                    .publish_usage_logs_event(&[], &[], current_time_ms() as i64, false, true)
                     .await
-                    .is_some();
-                published_any = true;
-                if ok {
-                    gap_flag = false;
+                    .is_some()
+                {
+                    gap_retry_failures = 0;
                 } else {
                     sink.redis_hint_gap_pending.store(true, Ordering::Release);
-                    break;
-                }
-            }
-            if !published_any && gap_flag {
-                if cache
-                    .publish_usage_logs_event(&[], &[], ts_ms as i64, false, true)
-                    .await
-                    .is_none()
-                {
-                    sink.redis_hint_gap_pending.store(true, Ordering::Release);
+                    gap_retry_failures = gap_retry_failures.saturating_add(1);
                 }
             }
         }
@@ -1282,8 +1355,25 @@ impl GatewayLogSink {
             // memory growth during an outage, but preserve `flushed_in_redis` + `flushed_sessions`
             // so any request that ALREADY succeeded `ZADD` gets atomic `ZREM`+`DEL`+`DECR` on recovery.
             let mut state = self.live_sync.lock();
+            let dropped_notify_hint =
+                state.pending.values().any(|op| {
+                    matches!(
+                        op,
+                        LiveInflightOp::Finish {
+                            recent: Some((_, _, true)),
+                            ..
+                        } | LiveInflightOp::RecentOnly {
+                            notify_hint: true,
+                            ..
+                        }
+                    )
+                }) || state.pending_recent.values().any(|(_, _, notify)| *notify);
             state.pending.clear();
             state.pending_recent.clear();
+            drop(state);
+            if dropped_notify_hint {
+                self.mark_redis_hint_gap();
+            }
             return 0;
         };
         let now_ms = current_time_ms();
@@ -1532,7 +1622,7 @@ impl GatewayLogSink {
             count
         } else {
             if !notify_recent_ids.is_empty() {
-                self.redis_hint_gap_pending.store(true, Ordering::Release);
+                self.mark_redis_hint_gap();
             }
             // Pipeline failed (e.g. Redis mid-restart): preserve `flushed_in_redis` and record
             // uncertain `started_ids` (bounded by circuit-breaker threshold) so idempotent
@@ -1904,7 +1994,7 @@ impl GatewayLogSink {
         if cache_res == Some(true) && !notify_recent_ids.is_empty() {
             self.enqueue_redis_hint(notify_recent_ids, Vec::new(), now_ms, true);
         } else if cache_res == Some(false) && !notify_recent_ids.is_empty() {
-            self.redis_hint_gap_pending.store(true, Ordering::Release);
+            self.mark_redis_hint_gap();
         }
 
         if cache_res == Some(true) || state_res == Some(true) {
@@ -2611,6 +2701,7 @@ impl LogSink for GatewayLogSink {
         let _ = self.shutdown_tx.send(true);
         self.wake.notify_waiters();
         self.live_wake.notify_waiters();
+        self.redis_hint_gap_wake.notify_waiters();
         Ok(stats)
     }
 

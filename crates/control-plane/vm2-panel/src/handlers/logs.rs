@@ -3941,6 +3941,943 @@ mod stream_tests {
             .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
             .await;
     }
+
+    #[tokio::test]
+    async fn r3_p0_deleted_at_empty_and_whitespace_must_not_leak_on_replay() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+
+        let schema = format!(
+            "usage_logs_r3_p0_{}_{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        );
+        let (admin_client, admin_conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect pg");
+        tokio::spawn(async move {
+            let _ = admin_conn.await;
+        });
+        admin_client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(scoped_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run migrations");
+
+        let pool = gateway_store::build_pg_pool(&scoped_url, 4).expect("pg pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let c = pool.get().await.expect("conn");
+        c.batch_execute(
+            "INSERT INTO users (id, email, username, password_hash, role, status, created_at, updated_at) VALUES
+                ('u-a', 'alice@example.com', 'alice', 'h', 'user', 'active', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z'),
+                ('u-b', 'bob@example.com',   'bob',   'h', 'user', 'active', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z');
+             INSERT INTO api_keys (id, key, name, user_id, created_at, deleted_at) VALUES
+                ('k-empty', 'sk-e', 'Key Empty', 'u-b', '2026-12-19T00:00:00.000Z', ''),
+                ('k-space', 'sk-s', 'Key Space', 'u-b', '2026-12-19T00:00:00.000Z', '  '),
+                ('k-ts',    'sk-t', 'Key TS',    'u-b', '2026-12-19T00:00:00.000Z', '2026-12-19T01:00:00.000Z'),
+                ('k-null',  'sk-n', 'Key Null',  'u-b', '2026-12-19T00:00:00.000Z', NULL);
+             INSERT INTO usage_logs (id, request_id, created_at, user_id, vm_owner_user_id, api_key_id, path, status, model) VALUES
+                ('row-e', 'req-empty', '2026-12-19T10:00:01.000Z', 'u-a', NULL, 'k-empty', '/v1/messages', 200, 'claude-sonnet-4-6'),
+                ('row-s', 'req-space', '2026-12-19T10:00:02.000Z', 'u-a', NULL, 'k-space', '/v1/messages', 200, 'claude-sonnet-4-6'),
+                ('row-t', 'req-ts',    '2026-12-19T10:00:03.000Z', 'u-a', NULL, 'k-ts',    '/v1/messages', 200, 'claude-sonnet-4-6'),
+                ('row-n', 'req-null',  '2026-12-19T10:00:04.000Z', 'u-a', NULL, 'k-null',  '/v1/messages', 200, 'claude-sonnet-4-6');",
+        )
+        .await
+        .expect("seed pg");
+
+        let users = Arc::new(MemoryUsers::new());
+        users.upsert(PanelUserRecord {
+            id: "u-a".to_owned(),
+            username: "alice".to_owned(),
+            password_hash: crate::password::hash_password("pass-a"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        users.upsert(PanelUserRecord {
+            id: "u-b".to_owned(),
+            username: "bob".to_owned(),
+            password_hash: crate::password::hash_password("pass-b"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("VM2API_API_KEY", "test-master-key"),
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+        ]));
+        let usage = Arc::new(UsageDeps::new(store));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            users,
+            Arc::new(MemorySessions::new()),
+        )
+        .usage(Arc::clone(&usage))
+        .build();
+        let now = state.now();
+        let tok_a = state
+            .sessions
+            .create(
+                "alice",
+                None,
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-a")),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await;
+        let tok_b = state
+            .sessions
+            .create(
+                "bob",
+                None,
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-b")),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await;
+
+        // Publish all 4 committed rows from PG into the stream hub.
+        let batch = usage
+            .store
+            .usage_logs_view(None)
+            .fetch_by_request_ids(&[
+                "req-empty".to_owned(),
+                "req-space".to_owned(),
+                "req-ts".to_owned(),
+                "req-null".to_owned(),
+            ])
+            .await
+            .expect("fetch_by_request_ids");
+        assert_eq!(batch.rows.len(), 4);
+        assert_eq!(
+            batch.api_key_owners.keys().collect::<Vec<_>>(),
+            vec![&"k-null".to_owned()],
+            "only deleted_at IS NULL key must be treated as active owner"
+        );
+        let ids = logview::page_name_ids(&batch.rows, &batch.attempts);
+        let names = logview::lookup_names(&usage.store, &ids)
+            .await
+            .expect("lookup names");
+        let hydrated = logview::hydrate_with_names(
+            &batch.rows,
+            &batch.attempts,
+            &names,
+            &std::collections::HashMap::new(),
+        );
+        let epoch = usage.log_stream.current_epoch();
+        for (raw, mut proj) in batch.rows.into_iter().zip(hydrated.into_iter()) {
+            if let Some(o) = proj.as_object_mut() {
+                o.insert("in_flight".into(), json!(false));
+                o.insert("inFlight".into(), json!(false));
+            }
+            let req_id = raw["request_id"].as_str().unwrap().to_owned();
+            let row_id = raw["id"].as_str().unwrap().to_owned();
+            let owner = raw["api_key_id"]
+                .as_str()
+                .and_then(|k| batch.api_key_owners.get(k))
+                .cloned();
+            usage
+                .log_stream
+                .publish_event(
+                    req_id,
+                    false,
+                    now,
+                    row_id,
+                    raw,
+                    owner,
+                    &proj,
+                    now,
+                    PublishSource::Committed,
+                )
+                .expect("publish");
+        }
+
+        // Ground truth: B's list_batch sees ONLY req-null (k-empty, k-space, k-ts have non-NULL deleted_at).
+        let mut fl_b = serde_json::Map::new();
+        fl_b.insert("owner_user_id".into(), json!("u-b"));
+        let list_b = super::list_batch(&usage, &fl_b)
+            .await
+            .expect("list_batch b");
+        let list_b_rows = list_b["logs"].as_array().unwrap();
+        assert_eq!(list_b_rows.len(), 1);
+        assert_eq!(list_b_rows[0]["requestId"], "req-null");
+
+        // Replay as B from `<epoch>:0` MUST return ONLY req-null (ZERO leaks from k-empty/k-space/k-ts)
+        // and match list_batch field-for-field!
+        let res_b = open_stream(
+            &state,
+            &format!("/api/panel/usage-logs/stream?after={epoch}:0"),
+            Some(&tok_b),
+            None,
+        )
+        .await;
+        assert_eq!(res_b.status(), StatusCode::OK);
+        let mut body_b = res_b.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_b).await.unwrap().raw,
+            ": connected\n\n"
+        );
+        let mut replayed_b: Vec<Value> = Vec::new();
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(250), body_b.frame()).await
+        {
+            let bytes = frame.expect("ok frame").into_data().expect("data");
+            let raw = std::str::from_utf8(&bytes).unwrap();
+            if let Some(data_line) = raw.lines().find_map(|l| l.strip_prefix("data: ")) {
+                replayed_b.push(serde_json::from_str(data_line).unwrap());
+            }
+        }
+        assert_eq!(
+            replayed_b, *list_b_rows,
+            "tenant B SSE replay MUST NOT leak rows whose api_key has deleted_at='' or '  ', and must match list field-for-field"
+        );
+
+        // Also check A sees all 4 rows matching A's list_batch field-for-field.
+        let mut fl_a = serde_json::Map::new();
+        fl_a.insert("owner_user_id".into(), json!("u-a"));
+        let list_a = super::list_batch(&usage, &fl_a)
+            .await
+            .expect("list_batch a");
+        let list_a_by_req: HashMap<String, Value> = list_a["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["requestId"].as_str().unwrap().to_owned(), r.clone()))
+            .collect();
+        assert_eq!(list_a_by_req.len(), 4);
+
+        let res_a = open_stream(
+            &state,
+            &format!("/api/panel/usage-logs/stream?after={epoch}:0"),
+            Some(&tok_a),
+            None,
+        )
+        .await;
+        assert_eq!(res_a.status(), StatusCode::OK);
+        let mut body_a = res_a.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_a).await.unwrap().raw,
+            ": connected\n\n"
+        );
+        let mut replayed_a: HashMap<String, Value> = HashMap::new();
+        for _ in 0..4 {
+            let f = read_sse_frame(&mut body_a).await.expect("a frame");
+            let row: Value = serde_json::from_str(f.data.as_deref().unwrap()).unwrap();
+            replayed_a.insert(row["requestId"].as_str().unwrap().to_owned(), row);
+        }
+        assert_eq!(
+            replayed_a, list_a_by_req,
+            "tenant A SSE replay must match list field-for-field"
+        );
+
+        let _ = admin_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn r3_p1_2_intermediate_inflight_version_match_emits_log_remove_on_resume() {
+        let h = make_harness(UsageLogStreamConfig {
+            ring_capacity: 32,
+            ..UsageLogStreamConfig::default()
+        });
+        let now = h.state.now();
+        let _keepalive = h.usage.log_stream.subscribe(None, now).expect("keepalive");
+        let epoch = h.usage.log_stream.current_epoch();
+
+        let publish_inflight = |req_id: &str, model: &str, phase: &str, offset_ms: i64| {
+            let raw = crate::live_logs::normalize_live_raw_entry(
+                &json!({
+                    "request_id": req_id,
+                    "in_flight": true,
+                    "created_at": "2026-12-19T10:10:00.000Z",
+                    "path": "/v1/messages",
+                    "model": model,
+                    "phase": phase,
+                }),
+                now + offset_ms,
+            );
+            let proj = crate::live_logs::live_entry_to_row(
+                &raw,
+                &logview::Names::default(),
+                now + offset_ms,
+                &raw,
+            );
+            h.usage
+                .log_stream
+                .publish_event(
+                    req_id.to_owned(),
+                    true,
+                    now + offset_ms,
+                    format!("live_{req_id}"),
+                    raw,
+                    None,
+                    &proj,
+                    now + offset_ms,
+                    PublishSource::Inflight,
+                )
+                .expect("publish inflight")
+        };
+
+        // Sequence:
+        // seq 1: req-mid in-flight model="other" (does NOT match model=ok)
+        // seq 2: req-mid in-flight model="ok"    (MATCHES model=ok -> subscriber at after=:2 saw it!)
+        // seq 3: req-mid in-flight model="changed" (does NOT match model=ok; overwrites latest_event)
+        // seq 4: req-mid committed muted (status 401 unauthorized -> does NOT match!)
+        // seq 5: req-next committed model="ok" status 200 (MATCHES!)
+        let ev1 = publish_inflight("req-mid", "other", "routing", 1);
+        let ev2 = publish_inflight("req-mid", "ok", "streaming", 2);
+        let ev3 = publish_inflight("req-mid", "changed", "finalizing", 3);
+        assert_eq!(ev1.seq, 1);
+        assert_eq!(ev2.seq, 2);
+        assert_eq!(ev3.seq, 3);
+
+        let raw4 = ec::enrich_log_row(&json!({
+            "id": "row-mid",
+            "request_id": "req-mid",
+            "created_at": "2026-12-19T10:10:00.000Z",
+            "path": "/v1/messages",
+            "model": "ok",
+            "status": 401,
+            "error_code": "invalid_api_key",
+        }));
+        let mut proj4 =
+            logview::to_usage_log_row(&raw4, &logview::Names::default(), vec![], &[], &[]);
+        proj4["in_flight"] = json!(false);
+        proj4["inFlight"] = json!(false);
+        let ev4 = h
+            .usage
+            .log_stream
+            .publish_event(
+                "req-mid".to_owned(),
+                false,
+                now + 4,
+                "row-mid".to_owned(),
+                raw4,
+                None,
+                &proj4,
+                now + 4,
+                PublishSource::Committed,
+            )
+            .expect("publish muted final");
+        assert_eq!(ev4.seq, 4);
+
+        let raw5 = ec::enrich_log_row(&json!({
+            "id": "row-next",
+            "request_id": "req-next",
+            "created_at": "2026-12-19T10:10:01.000Z",
+            "path": "/v1/messages",
+            "model": "ok",
+            "status": 200,
+        }));
+        let mut proj5 =
+            logview::to_usage_log_row(&raw5, &logview::Names::default(), vec![], &[], &[]);
+        proj5["in_flight"] = json!(false);
+        proj5["inFlight"] = json!(false);
+        let ev5 = h
+            .usage
+            .log_stream
+            .publish_event(
+                "req-next".to_owned(),
+                false,
+                now + 5,
+                "row-next".to_owned(),
+                raw5,
+                None,
+                &proj5,
+                now + 5,
+                PublishSource::Committed,
+            )
+            .expect("publish next");
+        assert_eq!(ev5.seq, 5);
+
+        // Resume at after=<epoch>:2 with filter model=ok.
+        // Subscriber already saw seq 2 (model=ok), so seq 4 MUST emit `log_remove` before seq 5 `log`!
+        let res = open_stream(
+            &h.state,
+            &format!("/api/panel/usage-logs/stream?model=ok&after={epoch}:2"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let mut body = res.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body).await.unwrap().raw,
+            ": connected\n\n"
+        );
+        let f_remove = read_sse_frame(&mut body).await.expect("log_remove frame");
+        assert_eq!(
+            f_remove.event.as_deref(),
+            Some("log_remove"),
+            "resume after intermediate matching in-flight version MUST emit log_remove, got: {f_remove:?}"
+        );
+        assert_eq!(f_remove.id.as_deref(), Some(ev4.cursor.as_str()));
+        let remove_data: Value = serde_json::from_str(f_remove.data.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            remove_data,
+            json!({ "requestId": "req-mid", "request_id": "req-mid" })
+        );
+
+        let f_next = read_sse_frame(&mut body).await.expect("next log frame");
+        assert_eq!(f_next.event.as_deref(), Some("log"));
+        assert_eq!(f_next.id.as_deref(), Some(ev5.cursor.as_str()));
+    }
+
+    #[tokio::test]
+    async fn r3_p2_1_inflight_tracker_recovers_after_overflowed_requests_finish() {
+        let h = make_harness(UsageLogStreamConfig {
+            ring_capacity: 8,
+            inflight_tracker_max_entries: 2,
+            ..UsageLogStreamConfig::default()
+        });
+        let now = h.state.now();
+        let _keepalive = h.usage.log_stream.subscribe(None, now).expect("keepalive");
+        let epoch = h.usage.log_stream.current_epoch();
+
+        // 1. Overflow in-flight tracker (3 concurrent > max_entries = 2).
+        for i in 1..=3u64 {
+            let raw = crate::live_logs::normalize_live_raw_entry(
+                &json!({
+                    "request_id": format!("req-ovf-{i}"),
+                    "in_flight": true,
+                    "created_at": format!("2026-12-19T10:20:{i:02}.000Z"),
+                    "path": "/v1/messages",
+                    "model": "claude-sonnet-4-6"
+                }),
+                now + i as i64,
+            );
+            let proj = crate::live_logs::live_entry_to_row(
+                &raw,
+                &logview::Names::default(),
+                now + i as i64,
+                &raw,
+            );
+            h.usage
+                .log_stream
+                .publish_event(
+                    format!("req-ovf-{i}"),
+                    true,
+                    now + i as i64,
+                    format!("live_req-ovf-{i}"),
+                    raw,
+                    None,
+                    &proj,
+                    now + i as i64,
+                    PublishSource::Inflight,
+                )
+                .expect("publish inflight");
+        }
+        // While overflowed request is still in-flight, resume at :3 MUST return 409.
+        let res_409_active = open_stream(
+            &h.state,
+            &format!("/api/panel/usage-logs/stream?after={epoch}:3"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(res_409_active.status(), StatusCode::CONFLICT);
+
+        // 2. Finish all 3 requests (seqs 4..=6).
+        let mut last_finish_seq = 0u64;
+        for i in 1..=3u64 {
+            let raw = ec::enrich_log_row(&json!({
+                "id": format!("row-ovf-{i}"),
+                "request_id": format!("req-ovf-{i}"),
+                "created_at": format!("2026-12-19T10:20:{i:02}.000Z"),
+                "path": "/v1/messages",
+                "model": "claude-sonnet-4-6",
+                "status": 200,
+            }));
+            let mut proj =
+                logview::to_usage_log_row(&raw, &logview::Names::default(), vec![], &[], &[]);
+            proj["in_flight"] = json!(false);
+            proj["inFlight"] = json!(false);
+            let ev = h
+                .usage
+                .log_stream
+                .publish_event(
+                    format!("req-ovf-{i}"),
+                    false,
+                    now + 10 + i as i64,
+                    format!("row-ovf-{i}"),
+                    raw,
+                    None,
+                    &proj,
+                    now + 10 + i as i64,
+                    PublishSource::Committed,
+                )
+                .expect("finish");
+            last_finish_seq = ev.seq;
+        }
+        assert_eq!(last_finish_seq, 6);
+
+        // Publish a post-recovery event (seq 7).
+        let raw7 = ec::enrich_log_row(&json!({
+            "id": "row-after-rec",
+            "request_id": "req-after-rec",
+            "created_at": "2026-12-19T10:20:30.000Z",
+            "path": "/v1/messages",
+            "model": "claude-sonnet-4-6",
+            "status": 200,
+        }));
+        let mut proj7 =
+            logview::to_usage_log_row(&raw7, &logview::Names::default(), vec![], &[], &[]);
+        proj7["in_flight"] = json!(false);
+        proj7["inFlight"] = json!(false);
+        let ev7 = h
+            .usage
+            .log_stream
+            .publish_event(
+                "req-after-rec".to_owned(),
+                false,
+                now + 30,
+                "row-after-rec".to_owned(),
+                raw7,
+                None,
+                &proj7,
+                now + 30,
+                PublishSource::Committed,
+            )
+            .expect("publish 7");
+        assert_eq!(ev7.seq, 7);
+
+        // Old cursor before the evicted request finished (seq 3 < finish_seq 4) MUST still return 409.
+        let res_409_old = open_stream(
+            &h.state,
+            &format!("/api/panel/usage-logs/stream?after={epoch}:3"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            res_409_old.status(),
+            StatusCode::CONFLICT,
+            "cursor predating evicted request completion must still fail closed with 409"
+        );
+
+        // New cursor AFTER all overflowed requests finished (seq 6) MUST recover and return 200 OK!
+        let res_ok = open_stream(
+            &h.state,
+            &format!("/api/panel/usage-logs/stream?after={epoch}:6"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            res_ok.status(),
+            StatusCode::OK,
+            "new cursor after overflowed requests finish must recover to 200 OK instead of permanent 409"
+        );
+        let mut body = res_ok.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body).await.unwrap().raw,
+            ": connected\n\n"
+        );
+        let f7 = read_sse_frame(&mut body).await.expect("seq 7 frame");
+        assert_eq!(f7.event.as_deref(), Some("log"));
+        assert_eq!(f7.id.as_deref(), Some(ev7.cursor.as_str()));
+
+        // Advance past the replay window (ring_capacity = 8) so finished overflow records are pruned.
+        for i in 8..=18u64 {
+            let raw = ec::enrich_log_row(&json!({
+                "id": format!("row-adv-{i}"),
+                "request_id": format!("req-adv-{i}"),
+                "created_at": format!("2026-12-19T10:21:{i:02}.000Z"),
+                "path": "/v1/messages",
+                "model": "claude-sonnet-4-6",
+                "status": 200,
+            }));
+            let mut proj =
+                logview::to_usage_log_row(&raw, &logview::Names::default(), vec![], &[], &[]);
+            proj["in_flight"] = json!(false);
+            proj["inFlight"] = json!(false);
+            h.usage
+                .log_stream
+                .publish_event(
+                    format!("req-adv-{i}"),
+                    false,
+                    now + 100 + i as i64,
+                    format!("row-adv-{i}"),
+                    raw,
+                    None,
+                    &proj,
+                    now + 100 + i as i64,
+                    PublishSource::Committed,
+                )
+                .expect("publish adv");
+        }
+        let res_after_window = open_stream(
+            &h.state,
+            &format!("/api/panel/usage-logs/stream?after={epoch}:17"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            res_after_window.status(),
+            StatusCode::OK,
+            "cursor after overflowed requests exit replay window must succeed with 200 OK"
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_4686_sse_inflight_and_replay_match_list_dual_side_session_filter() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+
+        let schema = format!(
+            "usage_logs_r3_4686_{}_{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        );
+        let (admin_client, admin_conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect pg");
+        tokio::spawn(async move {
+            let _ = admin_conn.await;
+        });
+        admin_client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(scoped_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run migrations");
+
+        let pool = gateway_store::build_pg_pool(&scoped_url, 4).expect("pg pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let c = pool.get().await.expect("conn");
+        c.batch_execute(
+            "INSERT INTO users (id, email, username, password_hash, role, status, created_at, updated_at) VALUES
+                ('u-a', 'alice@example.com', 'alice', 'h', 'user', 'active', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z'),
+                ('u-b', 'bob@example.com',   'bob',   'h', 'user', 'active', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z');
+             INSERT INTO usage_logs (id, request_id, created_at, user_id, session_id, outbound_session_id, status, path, model) VALUES
+                ('row-h', 'req-H',       '2026-12-19T10:30:01.000Z', 'u-a', 'sess-C', 'out-S',       200, '/v1/messages', 'claude-sonnet-4-6'),
+                ('row-o', 'req-other',   '2026-12-19T10:30:02.000Z', 'u-b', 'sess-C', 'out-private', 200, '/v1/messages', 'claude-sonnet-4-6');",
+        )
+        .await
+        .expect("seed pg");
+
+        let users = Arc::new(MemoryUsers::new());
+        users.upsert(PanelUserRecord {
+            id: "u-a".to_owned(),
+            username: "alice".to_owned(),
+            password_hash: crate::password::hash_password("pass-a"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        users.upsert(PanelUserRecord {
+            id: "u-b".to_owned(),
+            username: "bob".to_owned(),
+            password_hash: crate::password::hash_password("pass-b"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("VM2API_API_KEY", "test-master-key"),
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+        ]));
+        let usage = Arc::new(UsageDeps::new(store));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            users,
+            Arc::new(MemorySessions::new()),
+        )
+        .usage(Arc::clone(&usage))
+        .build();
+        let now = state.now();
+        let tok_a = state
+            .sessions
+            .create(
+                "alice",
+                None,
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-a")),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await;
+
+        // Publish PG committed rows + in-flight rows (L for u-a, foreign for u-b) into both live store and log_stream.
+        let batch = usage
+            .store
+            .usage_logs_view(None)
+            .fetch_by_request_ids(&["req-H".to_owned(), "req-other".to_owned()])
+            .await
+            .expect("fetch");
+        let ids = logview::page_name_ids(&batch.rows, &batch.attempts);
+        let names = logview::lookup_names(&usage.store, &ids)
+            .await
+            .expect("names");
+        let hydrated = logview::hydrate_with_names(
+            &batch.rows,
+            &batch.attempts,
+            &names,
+            &std::collections::HashMap::new(),
+        );
+        let epoch = usage.log_stream.current_epoch();
+        for (raw, mut proj) in batch.rows.into_iter().zip(hydrated.into_iter()) {
+            if let Some(o) = proj.as_object_mut() {
+                o.insert("in_flight".into(), json!(false));
+                o.insert("inFlight".into(), json!(false));
+            }
+            let req_id = raw["request_id"].as_str().unwrap().to_owned();
+            let row_id = raw["id"].as_str().unwrap().to_owned();
+            usage
+                .log_stream
+                .publish_event(
+                    req_id,
+                    false,
+                    now,
+                    row_id,
+                    raw,
+                    None,
+                    &proj,
+                    now,
+                    PublishSource::Committed,
+                )
+                .expect("publish committed");
+        }
+        for (req_id, uid) in [("req-L", "u-a"), ("req-foreign", "u-b")] {
+            let mut m = serde_json::Map::new();
+            m.insert("request_id".into(), json!(req_id));
+            m.insert("user_id".into(), json!(uid));
+            m.insert("owner_user_id".into(), json!(uid));
+            m.insert("session_id".into(), json!("sess-C"));
+            m.insert("started_at".into(), json!(now));
+            m.insert("created_at".into(), json!("2026-12-19T10:30:05.000Z"));
+            m.insert("path".into(), json!("/v1/messages"));
+            m.insert("model".into(), json!("claude-sonnet-4-6"));
+            m.insert("in_flight".into(), json!(true));
+            usage.live.upsert_inflight(req_id, m.clone(), now);
+            let raw = crate::live_logs::normalize_live_raw_entry(&Value::Object(m), now);
+            let proj = crate::live_logs::live_entry_to_row(&raw, &names, now, &raw);
+            usage
+                .log_stream
+                .publish_event(
+                    req_id.to_owned(),
+                    true,
+                    now,
+                    format!("live_{req_id}"),
+                    raw,
+                    None,
+                    &proj,
+                    now,
+                    PublishSource::Inflight,
+                )
+                .expect("publish inflight");
+        }
+
+        // Ground truth from list_batch: filtering by outbound session `out-S` returns ONLY u-a's
+        // history `req-H` and u-a's in-flight `req-L` (NOT u-b's `req-other` or `req-foreign`).
+        let mut fl = serde_json::Map::new();
+        fl.insert("session_id".into(), json!("out-S"));
+        let list_s = super::list_batch(&usage, &fl).await.expect("list_batch");
+        let list_s_by_req: HashMap<String, Value> = list_s["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["requestId"].as_str().unwrap().to_owned(), r.clone()))
+            .collect();
+        assert_eq!(list_s_by_req.len(), 2);
+        assert!(list_s_by_req.contains_key("req-H"));
+        assert!(list_s_by_req.contains_key("req-L"));
+
+        // 1. Admin replay SSE with ?session_id=out-S&after=<epoch>:0 MUST match list_batch field-for-field!
+        let res_replay = open_stream(
+            &state,
+            &format!("/api/panel/usage-logs/stream?session_id=out-S&after={epoch}:0"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(res_replay.status(), StatusCode::OK);
+        let mut body_replay = res_replay.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_replay).await.unwrap().raw,
+            ": connected\n\n"
+        );
+        let mut replayed: HashMap<String, Value> = HashMap::new();
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(250), body_replay.frame()).await
+        {
+            let bytes = frame.expect("ok frame").into_data().expect("data");
+            let raw = std::str::from_utf8(&bytes).unwrap();
+            if let Some(data_line) = raw.lines().find_map(|l| l.strip_prefix("data: ")) {
+                let row: Value = serde_json::from_str(data_line).unwrap();
+                replayed.insert(row["requestId"].as_str().unwrap().to_owned(), row);
+            }
+        }
+        assert_eq!(
+            replayed.get("req-H"),
+            list_s_by_req.get("req-H"),
+            "SSE replay committed row with dual-side session_id filter must match list_batch field-for-field"
+        );
+        let mut rep_l = replayed.get("req-L").expect("req-L in replay").clone();
+        let mut list_l = list_s_by_req.get("req-L").expect("req-L in list").clone();
+        // In-flight `durationMs` advances with wall-clock time between publish and list_batch.
+        rep_l.as_object_mut().unwrap().remove("durationMs");
+        list_l.as_object_mut().unwrap().remove("durationMs");
+        assert_eq!(
+            rep_l, list_l,
+            "SSE replay in-flight row with dual-side session_id filter must match list_batch without cross-tenant leak"
+        );
+        assert_eq!(
+            replayed.len(),
+            2,
+            "SSE replay must contain only req-H and req-L (no cross-tenant rows)"
+        );
+
+        // 2. Live SSE for tenant A with ?session_id=out-S: receives live u-a in-flight with session_id=sess-C
+        //    and MUST NOT receive u-b's in-flight with session_id=sess-C.
+        let res_live = open_stream(
+            &state,
+            "/api/panel/usage-logs/stream?session_id=out-S",
+            Some(&tok_a),
+            None,
+        )
+        .await;
+        assert_eq!(res_live.status(), StatusCode::OK);
+        let mut body_live = res_live.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_live).await.unwrap().raw,
+            ": connected\n\n"
+        );
+
+        for (req_id, uid) in [("req-live-foreign", "u-b"), ("req-live-own", "u-a")] {
+            let raw = crate::live_logs::normalize_live_raw_entry(
+                &json!({
+                    "request_id": req_id,
+                    "user_id": uid,
+                    "owner_user_id": uid,
+                    "session_id": "sess-C",
+                    "created_at": "2026-12-19T10:30:10.000Z",
+                    "path": "/v1/messages",
+                    "model": "claude-sonnet-4-6",
+                    "in_flight": true,
+                }),
+                now + 10,
+            );
+            let proj = crate::live_logs::live_entry_to_row(&raw, &names, now + 10, &raw);
+            usage
+                .log_stream
+                .publish_event(
+                    req_id.to_owned(),
+                    true,
+                    now + 10,
+                    format!("live_{req_id}"),
+                    raw,
+                    None,
+                    &proj,
+                    now + 10,
+                    PublishSource::Inflight,
+                )
+                .expect("publish live");
+        }
+        let f_live = read_sse_frame(&mut body_live)
+            .await
+            .expect("live matched frame");
+        let live_row: Value = serde_json::from_str(f_live.data.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            live_row["requestId"], "req-live-own",
+            "tenant A live SSE must match u-a's dual-side session row and skip u-b's foreign row"
+        );
+
+        // 3. Tenant A filtering by u-b's private outbound session receives 0 rows (same as list_batch).
+        let res_priv = open_stream(
+            &state,
+            &format!("/api/panel/usage-logs/stream?session_id=out-private&after={epoch}:0"),
+            Some(&tok_a),
+            None,
+        )
+        .await;
+        assert_eq!(res_priv.status(), StatusCode::OK);
+        let mut body_priv = res_priv.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_priv).await.unwrap().raw,
+            ": connected\n\n"
+        );
+        let leaked = tokio::time::timeout(Duration::from_millis(250), body_priv.frame()).await;
+        assert!(
+            leaked.is_err(),
+            "tenant A filtering by tenant B's outbound session must receive 0 frames"
+        );
+
+        let _ = admin_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
+    }
 }
 
 #[cfg(test)]

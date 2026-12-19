@@ -84,6 +84,31 @@ fn clamp_int(v: Option<&Value>, min: i64, max: i64) -> Option<i64> {
     }
 }
 
+/// Parse a row's `created_at` value into epoch milliseconds, supporting JSON numbers,
+/// numeric millisecond strings (e.g. `"1700000000000"`), and ISO-8601 date strings.
+fn parse_row_timestamp_ms(val: &Value) -> Option<i64> {
+    match val {
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)),
+        Value::String(s) => {
+            let t = js_trim(s);
+            if t.is_empty() {
+                return None;
+            }
+            let is_int = t.bytes().all(|b| b.is_ascii_digit())
+                || t.strip_prefix('-')
+                    .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));
+            if is_int {
+                t.parse::<i64>().ok()
+            } else {
+                parse_date_ms(t)
+            }
+        }
+        _ => None,
+    }
+}
+
 /// `isoOrNull(v)`.
 fn iso_or_null(v: Option<&Value>) -> Option<String> {
     match v {
@@ -609,7 +634,9 @@ struct BuiltFilterSpec {
     errors_only: bool,
     failed_only: bool,
     start_time_iso: Option<String>,
+    start_time_ms: Option<i64>,
     end_time_iso: Option<String>,
+    end_time_ms: Option<i64>,
     q_like_pattern: Option<String>,
 }
 
@@ -771,16 +798,13 @@ impl Built {
             return false;
         }
         if sp.start_time_iso.is_some() || sp.end_time_iso.is_some() {
-            let Some(created_iso) = row
-                .get("created_at")
-                .filter(|v| truthy(v))
-                .map(to_js_string)
-            else {
+            let Some(created_val) = row.get("created_at").filter(|v| truthy(v)) else {
                 return false;
             };
-            let created_ms = parse_date_ms(&created_iso);
+            let created_ms = parse_row_timestamp_ms(created_val);
+            let created_iso = to_js_string(created_val);
             if let Some(ref s) = sp.start_time_iso {
-                let too_early = match (created_ms, parse_date_ms(s)) {
+                let too_early = match (created_ms, sp.start_time_ms) {
                     (Some(cm), Some(sm)) => cm < sm,
                     _ => created_iso < *s,
                 };
@@ -789,7 +813,7 @@ impl Built {
                 }
             }
             if let Some(ref e) = sp.end_time_iso {
-                let too_late = match (created_ms, parse_date_ms(e)) {
+                let too_late = match (created_ms, sp.end_time_ms) {
                     (Some(cm), Some(em)) => cm >= em,
                     _ => created_iso >= *e,
                 };
@@ -1021,11 +1045,13 @@ pub fn build_filter(
         b.where_.push(failed_only_pred());
     }
     if let Some(s) = iso_or_null(fl.get("start_time")) {
+        b.spec.start_time_ms = parse_date_ms(&s);
         b.spec.start_time_iso = Some(s.clone());
         let p = b.bind(s);
         b.where_.push(format!("created_at >= {p}"));
     }
     if let Some(e) = iso_or_null(fl.get("end_time")) {
+        b.spec.end_time_ms = parse_date_ms(&e);
         b.spec.end_time_iso = Some(e.clone());
         let p = b.bind(e);
         b.where_.push(format!("created_at < {p}"));
@@ -1435,7 +1461,6 @@ impl UsageLogsView {
                 if let (Ok(id), Ok(Some(uid))) =
                     (r.try_get::<_, String>(0), r.try_get::<_, Option<String>>(1))
                 {
-                    let uid = js_trim(&uid).to_owned();
                     if !uid.is_empty() {
                         api_key_owners.insert(id, uid);
                     }
@@ -1477,7 +1502,6 @@ impl UsageLogsView {
             if let (Ok(id), Ok(Some(uid))) =
                 (r.try_get::<_, String>(0), r.try_get::<_, Option<String>>(1))
             {
-                let uid = js_trim(&uid).to_owned();
                 if !uid.is_empty() {
                     out.insert(id, uid);
                 }
@@ -1487,8 +1511,8 @@ impl UsageLogsView {
     }
 
     /// Batch-lookup current `api_keys` ownership AND display names in ONE SQL query for SSE
-    /// replay (authoritative ownership where `deleted_at IS NULL`, display name matching
-    /// `logview::load_entity_names("api_keys")`).
+    /// replay (authoritative ownership strictly matching list SQL `deleted_at IS NULL`, display
+    /// name matching `logview::load_entity_names("api_keys")`).
     pub async fn lookup_api_key_states(&self, key_ids: &[String]) -> Result<ApiKeyStates> {
         let ids = uniq(
             key_ids
@@ -1504,7 +1528,7 @@ impl UsageLogsView {
         let c = self.store.db().heavy().await?;
         let rows = c
             .query(
-                "SELECT id, user_id, name, deleted_at FROM api_keys WHERE id = ANY($1::text[])",
+                "SELECT id, CASE WHEN deleted_at IS NULL THEN user_id END, name FROM api_keys WHERE id = ANY($1::text[])",
                 &[&ids],
             )
             .await?;
@@ -1512,19 +1536,10 @@ impl UsageLogsView {
             let Ok(id) = r.try_get::<_, String>(0) else {
                 continue;
             };
-            let user_id: Option<String> = r.try_get(1).ok().flatten();
+            let active_user_id: Option<String> = r.try_get(1).ok().flatten();
             let name: Option<String> = r.try_get(2).ok().flatten();
-            let deleted_at: Option<String> = r.try_get(3).ok().flatten();
-            let is_deleted = deleted_at
-                .as_deref()
-                .is_some_and(|s| !js_trim(s).is_empty());
-            if !is_deleted {
-                if let Some(uid) = user_id
-                    .map(|u| js_trim(&u).to_owned())
-                    .filter(|u| !u.is_empty())
-                {
-                    out.owners.insert(id.clone(), uid);
-                }
+            if let Some(uid) = active_user_id.filter(|u| !u.is_empty()) {
+                out.owners.insert(id.clone(), uid);
             }
             let display_name = name.filter(|s| !s.is_empty()).unwrap_or_else(|| id.clone());
             out.names.insert(id, display_name);
@@ -1581,6 +1596,56 @@ mod tests {
         assert!(pred.contains("final_state NOT IN ("));
         for s in ec::OK_FINAL_STATES {
             assert!(pred.contains(&format!("'{s}'")), "missing {s} in {pred}");
+        }
+    }
+
+    #[test]
+    fn r3_p2_2_numeric_ms_created_at_matches_iso_time_boundaries() {
+        let start_ms: i64 = 1_700_000_000_000;
+        let end_ms: i64 = 1_700_000_060_000;
+        let mut fl = Filters::new();
+        fl.insert("start_time".into(), Value::String(iso_from_ms(start_ms)));
+        fl.insert("end_time".into(), Value::String(iso_from_ms(end_ms)));
+        let built = build_filter_with(&fl, &[], false);
+
+        for (label, ts_ms, expected) in [
+            ("start - 1ms", start_ms - 1, false),
+            ("exact start (inclusive)", start_ms, true),
+            ("mid window", start_ms + 30_000, true),
+            ("end - 1ms", end_ms - 1, true),
+            ("exact end (exclusive)", end_ms, false),
+            ("end + 1ms", end_ms + 1, false),
+        ] {
+            let row_num = serde_json::json!({
+                "request_id": "req-num",
+                "created_at": ts_ms,
+                "status": 200,
+            });
+            assert_eq!(
+                built.matches_row(&row_num, false, |_| true),
+                expected,
+                "numeric JSON created_at ({label}, {ts_ms})"
+            );
+            let row_str = serde_json::json!({
+                "request_id": "req-num-str",
+                "created_at": ts_ms.to_string(),
+                "status": 200,
+            });
+            assert_eq!(
+                built.matches_row(&row_str, false, |_| true),
+                expected,
+                "numeric string created_at ({label}, {ts_ms})"
+            );
+            let row_iso = serde_json::json!({
+                "request_id": "req-iso",
+                "created_at": iso_from_ms(ts_ms),
+                "status": 200,
+            });
+            assert_eq!(
+                built.matches_row(&row_iso, false, |_| true),
+                expected,
+                "ISO string created_at ({label}, {ts_ms})"
+            );
         }
     }
 }

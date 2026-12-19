@@ -477,11 +477,17 @@ impl DedupState {
     }
 }
 
+/// Maximum distinct in-flight versions retained per active request before falling back to an
+/// evicted tombstone (prevents unbounded per-request memory growth while keeping exact
+/// intermediate filter-match reconstruction for normal requests).
+const MAX_VERSIONS_PER_INFLIGHT: usize = 32;
+/// Hard safety cap on lightweight evicted-active tombstones (`request_id -> first_seq`).
+const MAX_EVICTED_ACTIVE_TOMBSTONES: usize = 65_536;
+
 #[derive(Clone)]
 struct TrackedInflight {
     first_seq: u64,
-    first_event: PublishedLogEvent,
-    latest_event: PublishedLogEvent,
+    versions: Vec<PublishedLogEvent>,
     approx_bytes: usize,
 }
 
@@ -489,8 +495,7 @@ struct TrackedInflight {
 struct FinishedInflight {
     finish_seq: u64,
     start_seq: u64,
-    first_event: PublishedLogEvent,
-    latest_event: PublishedLogEvent,
+    versions: Vec<PublishedLogEvent>,
     approx_bytes: usize,
 }
 
@@ -507,11 +512,16 @@ struct RingState {
     /// ring window (pruned once `finish_seq < oldest_ring_seq`).
     finished_inflight: VecDeque<FinishedInflight>,
     finished_inflight_bytes: usize,
-    /// Set if an unfinished in-flight entry had to be evicted from `active_inflight` due to cap;
-    /// causes cursor resume in this epoch to fail closed with HTTP 409 `snapshot_required`.
-    inflight_tracker_incomplete: bool,
-    /// Highest `finish_seq` evicted from `finished_inflight` due to cap while still replayable;
-    /// any cursor resume with `seq < inflight_incomplete_until_seq` fails closed with HTTP 409.
+    /// Lightweight tombstones (`request_id -> first_seq`) for in-flight requests evicted from
+    /// `active_inflight` due to capacity or per-request version limit. Removed as soon as each
+    /// request finishes (`in_flight == false`), advancing `inflight_incomplete_until_seq` so
+    /// subsequent cursors recover cleanly instead of returning HTTP 409 forever.
+    evicted_active_inflight: IndexMap<String, u64>,
+    /// True only if `evicted_active_inflight` itself exceeded `MAX_EVICTED_ACTIVE_TOMBSTONES`.
+    evicted_active_overflowed: bool,
+    /// Highest `finish_seq` of an evicted/untracked in-flight request whose completion is still
+    /// inside the replayable ring window; any cursor with `seq < inflight_incomplete_until_seq`
+    /// fails closed with HTTP 409, while cursors `>= inflight_incomplete_until_seq` succeed.
     inflight_incomplete_until_seq: u64,
     /// Per-epoch key mutation watermark; zeroed on every epoch reset so new-epoch events do not
     /// trigger spurious `api_keys` owner SELECTs.
@@ -535,7 +545,8 @@ impl RingState {
             active_inflight_bytes: 0,
             finished_inflight: VecDeque::new(),
             finished_inflight_bytes: 0,
-            inflight_tracker_incomplete: false,
+            evicted_active_inflight: IndexMap::new(),
+            evicted_active_overflowed: false,
             inflight_incomplete_until_seq: 0,
             last_key_mutation_seq: 0,
             reset_coalesce_active: false,
@@ -552,11 +563,24 @@ impl RingState {
         self.active_inflight_bytes = 0;
         self.finished_inflight.clear();
         self.finished_inflight_bytes = 0;
-        self.inflight_tracker_incomplete = false;
+        self.evicted_active_inflight.clear();
+        self.evicted_active_overflowed = false;
         self.inflight_incomplete_until_seq = 0;
         self.last_key_mutation_seq = 0;
         self.reset_coalesce_active = coalesce_active;
         self.idle_gap = false;
+    }
+
+    fn mark_evicted_active(&mut self, req_id: String, first_seq: u64) {
+        if let Some(prev) = self.evicted_active_inflight.get_mut(&req_id) {
+            *prev = (*prev).min(first_seq);
+            return;
+        }
+        if self.evicted_active_inflight.len() >= MAX_EVICTED_ACTIVE_TOMBSTONES {
+            self.evicted_active_overflowed = true;
+            return;
+        }
+        self.evicted_active_inflight.insert(req_id, first_seq);
     }
 
     fn record_inflight_transition(&mut self, ev: &PublishedLogEvent, cfg: &UsageLogStreamConfig) {
@@ -567,25 +591,32 @@ impl RingState {
         let max_entries = cfg.inflight_tracker_max_entries.max(1);
         let max_bytes = cfg.inflight_tracker_max_bytes.max(1024);
         if ev.event.in_flight {
+            if self.evicted_active_inflight.contains_key(req_id) {
+                // Already tombstoned as evicted; wait for terminal `!in_flight` to reclaim.
+                return;
+            }
             let ev_bytes = ev.event.approx_bytes;
+            let version_cap_hit = self
+                .active_inflight
+                .get(req_id)
+                .is_some_and(|existing| existing.versions.len() >= MAX_VERSIONS_PER_INFLIGHT);
+            if version_cap_hit {
+                if let Some(dropped) = self.active_inflight.shift_remove(req_id) {
+                    self.active_inflight_bytes = self
+                        .active_inflight_bytes
+                        .saturating_sub(dropped.approx_bytes);
+                    self.mark_evicted_active(req_id.clone(), dropped.first_seq);
+                }
+                return;
+            }
             if let Some(existing) = self.active_inflight.get_mut(req_id) {
-                let old_bytes = existing.approx_bytes;
-                let new_bytes = existing
-                    .first_event
-                    .event
-                    .approx_bytes
-                    .saturating_add(ev_bytes);
-                existing.latest_event = ev.clone();
-                existing.approx_bytes = new_bytes;
-                self.active_inflight_bytes = self
-                    .active_inflight_bytes
-                    .saturating_sub(old_bytes)
-                    .saturating_add(new_bytes);
+                existing.versions.push(ev.clone());
+                existing.approx_bytes = existing.approx_bytes.saturating_add(ev_bytes);
+                self.active_inflight_bytes = self.active_inflight_bytes.saturating_add(ev_bytes);
             } else {
                 let entry = TrackedInflight {
                     first_seq: ev.seq,
-                    first_event: ev.clone(),
-                    latest_event: ev.clone(),
+                    versions: vec![ev.clone()],
                     approx_bytes: ev_bytes,
                 };
                 self.active_inflight_bytes = self.active_inflight_bytes.saturating_add(ev_bytes);
@@ -593,15 +624,19 @@ impl RingState {
             }
             while self.active_inflight.len() > max_entries || self.active_inflight_bytes > max_bytes
             {
-                if let Some((_, dropped)) = self.active_inflight.shift_remove_index(0) {
+                if let Some((dropped_id, dropped)) = self.active_inflight.shift_remove_index(0) {
                     self.active_inflight_bytes = self
                         .active_inflight_bytes
                         .saturating_sub(dropped.approx_bytes);
-                    self.inflight_tracker_incomplete = true;
+                    self.mark_evicted_active(dropped_id, dropped.first_seq);
                 } else {
                     break;
                 }
             }
+        } else if self.evicted_active_inflight.shift_remove(req_id).is_some() {
+            // The previously evicted in-flight request has now completed: cursors `< ev.seq`
+            // cannot prove whether they saw it in-flight, while cursors `>= ev.seq` are clean.
+            self.inflight_incomplete_until_seq = self.inflight_incomplete_until_seq.max(ev.seq);
         } else if let Some(tracked) = self.active_inflight.shift_remove(req_id) {
             self.active_inflight_bytes = self
                 .active_inflight_bytes
@@ -609,8 +644,7 @@ impl RingState {
             let fin = FinishedInflight {
                 finish_seq: ev.seq,
                 start_seq: tracked.first_seq,
-                first_event: tracked.first_event,
-                latest_event: tracked.latest_event,
+                versions: tracked.versions,
                 approx_bytes: tracked.approx_bytes,
             };
             self.finished_inflight_bytes = self
@@ -670,35 +704,40 @@ impl RingState {
                     break;
                 }
             }
+            if self.inflight_incomplete_until_seq > 0 && self.inflight_incomplete_until_seq < oldest
+            {
+                self.inflight_incomplete_until_seq = 0;
+            }
         } else {
             self.finished_inflight.clear();
             self.finished_inflight_bytes = 0;
+            if self.inflight_incomplete_until_seq <= self.latest_seq {
+                self.inflight_incomplete_until_seq = 0;
+            }
         }
     }
 
     fn prior_inflight_at(&self, seq: u64) -> Vec<PublishedLogEvent> {
-        let mut out: IndexMap<String, PublishedLogEvent> = IndexMap::new();
-        for (req_id, t) in &self.active_inflight {
+        let mut out: Vec<PublishedLogEvent> = Vec::new();
+        for t in self.active_inflight.values() {
             if t.first_seq <= seq {
-                let ev = if t.latest_event.seq <= seq {
-                    t.latest_event.clone()
-                } else {
-                    t.first_event.clone()
-                };
-                out.insert(req_id.clone(), ev);
+                for v in &t.versions {
+                    if v.seq <= seq {
+                        out.push(v.clone());
+                    }
+                }
             }
         }
         for f in &self.finished_inflight {
             if f.start_seq <= seq && f.finish_seq > seq {
-                let ev = if f.latest_event.seq <= seq {
-                    f.latest_event.clone()
-                } else {
-                    f.first_event.clone()
-                };
-                out.insert(ev.event.request_id.clone(), ev);
+                for v in &f.versions {
+                    if v.seq <= seq {
+                        out.push(v.clone());
+                    }
+                }
             }
         }
-        out.into_values().collect()
+        out
     }
 }
 
@@ -1049,7 +1088,11 @@ impl UsageLogStreamHub {
                         "cursor seq {seq} evicted from bounded ring (oldest={oldest}, latest={latest})"
                     )));
                 }
-                if g.inflight_tracker_incomplete || seq < g.inflight_incomplete_until_seq {
+                let has_evicted_active_at_or_before_seq = g.evicted_active_overflowed
+                    || g.evicted_active_inflight
+                        .values()
+                        .any(|&first_seq| first_seq <= seq);
+                if has_evicted_active_at_or_before_seq || seq < g.inflight_incomplete_until_seq {
                     return Err(err(format!(
                         "in-flight tracking state incomplete for cursor seq {seq}; snapshot required"
                     )));

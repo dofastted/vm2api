@@ -1013,4 +1013,207 @@ mod tests {
             .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
             .await;
     }
+
+    #[tokio::test]
+    async fn r3_p1_1_failed_last_batch_publish_retries_gap_without_new_traffic() {
+        use gateway_store::LogSink;
+        let Some(pg_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let Some(redis_url) = ["VM2API_TEST_REDIS_URL", "TEST_REDIS_URL"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        else {
+            eprintln!("skip: VM2API_TEST_REDIS_URL not set");
+            return;
+        };
+
+        let schema = format!("bridge_r3_p1_1_{}_{}", std::process::id(), now_ms());
+        let admin_pool = gateway_store::build_pg_pool(&pg_url, 1).expect("admin pg pool");
+        let admin_client = admin_pool.get().await.expect("admin pg client");
+        admin_client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if pg_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{pg_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(scoped_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run migrations");
+
+        let prefix = format!("test-r3-p1-1-{}-{}:", std::process::id(), now_ms());
+        let cache_pub = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                key_prefix: prefix.clone(),
+                redis_url: Some(redis_url.clone()),
+                circuit_failure_threshold: 1,
+                circuit_cooldowns_ms: vec![1_000],
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+        let cache_sub = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                key_prefix: prefix,
+                redis_url: Some(redis_url.clone()),
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+
+        let pool = gateway_store::build_pg_pool(&scoped_url, 4).expect("pg pool");
+        let sink = GatewayLogSink::new_with_cache(
+            gateway_store::StoreDatabase::Postgres(pool.clone()),
+            Some(Arc::clone(&cache_pub)),
+            gateway_store::LogSinkConfig {
+                auto_spawn_worker: true,
+                flush_interval: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let usage = Arc::new(UsageDeps::with_stream_config(
+            store,
+            UsageLogStreamConfig {
+                batch_window: Duration::from_millis(15),
+                ..UsageLogStreamConfig::default()
+            },
+        ));
+        usage
+            .log_stream
+            .ensure_worker_started(usage.store.clone(), usage.live.clone());
+        let mut sub = usage
+            .log_stream
+            .subscribe(None, now_ms())
+            .expect("subscribe");
+
+        let (ev_tx, ev_rx) = mpsc::channel(128);
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let overflow_flag = Arc::new(AtomicBool::new(false));
+        let sub_handle = spawn_redis_usage_logs_subscriber(
+            redis_url,
+            Arc::clone(&cache_sub),
+            Arc::new(move |ev| {
+                let _ = ev_tx.try_send(ev);
+            }),
+            shut_rx.clone(),
+        );
+        let coord = tokio::spawn(run_redis_coordinator(
+            Arc::clone(&cache_sub),
+            Arc::clone(&usage),
+            ev_rx,
+            overflow_flag,
+            shut_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // 1. Baseline committed row succeeds and delivers normally.
+        let row1 = gateway_store::UsageLogRow {
+            id: "row-r3-base".to_owned(),
+            request_id: "req-r3-base".to_owned(),
+            created_at: "2026-12-19T10:40:01.000Z".to_owned(),
+            path: Some("/v1/messages".to_owned()),
+            status: Some(200),
+            model: Some("claude-sonnet-4-6".to_owned()),
+            ..Default::default()
+        };
+        sink.enqueue_usage(row1);
+        let (flushed1, _, _, errs1) = sink.flush_one_batch().await;
+        assert_eq!((flushed1, errs1), (1, 0));
+
+        let mut saw_base = false;
+        let dl1 = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !saw_base && tokio::time::Instant::now() < dl1 {
+            if let Ok(Ok(BroadcastItem::Event(ev))) =
+                tokio::time::timeout(Duration::from_millis(200), sub.rx.recv()).await
+            {
+                if ev.event.request_id == "req-r3-base" {
+                    saw_base = true;
+                }
+            }
+        }
+        assert!(saw_base, "baseline committed row must arrive via Redis");
+        let epoch_before = usage.log_stream.current_epoch();
+
+        // 2. Open publisher Redis circuit so the final committed batch's hint publish FAILS.
+        cache_pub.record_l2_error();
+        assert!(
+            cache_pub.is_redis_circuit_open(),
+            "publisher circuit must be open before committing final batch"
+        );
+
+        let row2 = gateway_store::UsageLogRow {
+            id: "row-r3-final".to_owned(),
+            request_id: "req-r3-final".to_owned(),
+            created_at: "2026-12-19T10:40:02.000Z".to_owned(),
+            path: Some("/v1/messages".to_owned()),
+            status: Some(200),
+            model: Some("claude-sonnet-4-6".to_owned()),
+            ..Default::default()
+        };
+        sink.enqueue_usage(row2);
+        let (flushed2, _, _, errs2) = sink.flush_one_batch().await;
+        assert_eq!((flushed2, errs2), (1, 0));
+
+        // Give run_redis_hint_loop time to attempt publish and observe failure while circuit is open.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // 3. Recover Redis on publisher side and send ZERO new traffic!
+        cache_pub.record_l2_success();
+        assert!(!cache_pub.is_redis_circuit_open());
+
+        // 4. Independent gap retry backoff MUST emit gap -> SnapshotRequired WITHOUT any new traffic!
+        let mut saw_snapshot = false;
+        let dl2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < dl2 {
+            match tokio::time::timeout(Duration::from_millis(200), sub.rx.recv()).await {
+                Ok(Ok(BroadcastItem::SnapshotRequired)) => {
+                    saw_snapshot = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Err(_) => continue,
+                Ok(Err(_)) => break,
+            }
+        }
+        assert!(
+            saw_snapshot,
+            "failed last-batch Redis publish MUST retry gap independently after Redis recovers, without waiting for new traffic"
+        );
+        assert_ne!(
+            usage.log_stream.current_epoch(),
+            epoch_before,
+            "subscriber epoch must rotate once retried gap arrives"
+        );
+
+        let _ = shut_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), sub_handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), coord).await;
+        let _ = sink.drain(Duration::from_millis(200)).await;
+        let _ = admin_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
+    }
 }
