@@ -311,11 +311,11 @@ pub fn kernel_error_code(resp: &CodexUdsJsonResponse) -> Option<String> {
 }
 
 /// A short machine code (`account_not_found`, `invalid_grant`, `kernel.busy`): ASCII letters,
-/// digits and `_` `-` `.` `:` only.
+/// digits and `_` `-` `.` only. A colon can introduce a credential value.
 fn is_error_code(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 /// The kernel's error text with credential-shaped substrings masked: it reaches logs and the
@@ -629,7 +629,10 @@ mod kernel_error_redaction_tests {
     /// identifier check (`:` is allowed) and reaches `code` and `Display` unmasked.
     #[test]
     fn a_short_field_colon_value_error_is_not_taken_as_a_code() {
-        for raw in ["rt:fake-refresh-value-0311", "token:fake-refresh-value-0311"] {
+        for raw in [
+            "rt:fake-refresh-value-0311",
+            "token:fake-refresh-value-0311",
+        ] {
             let resp = CodexUdsJsonResponse {
                 status: 502,
                 ok: false,
@@ -639,8 +642,15 @@ mod kernel_error_redaction_tests {
             };
             let err = CodexKernelOpError::from_resp(&resp, "refresh_failed");
             let shown = err.to_string();
-            assert!(!err.code.contains("fake-refresh-value-0311"), "code leaks: {}", err.code);
-            assert!(!shown.contains("fake-refresh-value-0311"), "display leaks: {shown}");
+            assert!(
+                !err.code.contains("fake-refresh-value-0311"),
+                "code leaks: {}",
+                err.code
+            );
+            assert!(
+                !shown.contains("fake-refresh-value-0311"),
+                "display leaks: {shown}"
+            );
         }
     }
     use super::*;

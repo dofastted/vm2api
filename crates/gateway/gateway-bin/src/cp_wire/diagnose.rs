@@ -127,14 +127,14 @@ static RE_COOKIE_KEY: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(?i)\\?["']?(?:set-)?cookie\\?["']?\s*[:=]\s*"#).expect("re")
 });
 // A cookie value without an enclosing quote: plain octets and quoted pair values (`="…"`, or
-// `=\"…\"` inside an escaped JSON string), up to a quote, a backslash or the end of the line.
+// `=\"…\"` inside an escaped JSON string). An apostrophe is a valid cookie octet.
 static RE_COOKIE_BARE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r#"^(?:=\\*"[^"\\\r\n]*\\*"|[^"'\r\n\\])+"#).expect("re"));
+    LazyLock::new(|| regex::Regex::new(r#"^(?:=\\*"[^"\\\r\n]*\\*"|[^"\r\n\\])+"#).expect("re"));
 // `\\?` before each quote: kernel and upstream errors often embed a body as an escaped JSON
 // string (`\"refresh_token\":\"…\"`); the value stops at the escaping backslash.
 static RE_SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r#"(?i)(\\?["']?(?:[a-z_]*token|api[_-]?key|secret|password|passwd|authorization|cookie|session[_-]?key)\\?["']?\s*[:=]\s*\\?["']?)[^"'\s,;&}\\]+"#,
+        r#"(?i)(\\?["']?(?:[a-z_]*token|\brt|api[_-]?key|secret|password|passwd|authorization|cookie|session[_-]?key)\\?["']?\s*[:=]\s*\\?["']?)[^"'\s,;&}\\]+"#,
     )
     .expect("re")
 });
