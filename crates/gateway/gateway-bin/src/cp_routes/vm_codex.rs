@@ -911,9 +911,11 @@ fn mirror_refreshed_codex_metadata_to(
                 ] {
                     codex.remove(key);
                 }
+                // The summary falls back to the top-level email: it is the old account's too.
                 for key in [
                     "codex_extra", "codex_usage", "codex_credits", "reset_credits",
-                    "temp_unschedulable_until", "temp_unschedulable_reason",
+                    "temp_unschedulable_until", "temp_unschedulable_reason", "email",
+                    "plan_type", "chatgpt_plan_type",
                 ] {
                     rec.remove(key);
                 }
@@ -3632,6 +3634,57 @@ mod tests {
             Some(("refresh_failed".to_owned(), 502))
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #4663 review P2-2: a refresh that switches the account and carries only the new account
+    /// ID leaves neither the nested nor the top-level email (or plan) of the old account.
+    #[test]
+    fn switch_mirror_drops_the_old_top_level_identity() {
+        use base64::Engine as _;
+        let root = std::env::temp_dir().join(format!("codex-mirror-switch-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        let store = vm2_slot::vm_file::VmStore::new(
+            root.to_string_lossy().into_owned(),
+            std::sync::Arc::new(vm2_slot::util::FixedClock(1_800_000_000_000)),
+        );
+        let old = json!({
+            "id": "vm-test", "platform": "openai", "status": "running",
+            "email": "fake-b@example.invalid", "plan_type": "fake-plan",
+            "codex": {"chatgpt_account_id": "fake-b", "email": "fake-b@example.invalid",
+                      "chatgpt_plan_type": "fake-plan"}
+        });
+        std::fs::write(
+            root.join("vms/vm-test.json"),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        let claims = json!({"https://api.openai.com/auth": {"chatgpt_account_id": "fake-a"}});
+        let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&claims).unwrap());
+        let outcome = RefreshOutcome {
+            access_token: format!("h.{b}.s"),
+            refresh_token: String::new(),
+            id_token: String::new(),
+            expires_at: 0,
+        };
+        mirror_refreshed_codex_metadata_to(&store, None, "vm-test", &outcome);
+        let vm = to_serde(&JsValue::Object(store.read("vm-test").unwrap().unwrap()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(vm["codex"]["chatgpt_account_id"], "fake-a");
+        for path in [
+            "/email",
+            "/plan_type",
+            "/codex/email",
+            "/codex/chatgpt_plan_type",
+        ] {
+            assert!(vm.pointer(path).is_none(), "{path} kept: {vm}");
+        }
+        let summary = vm2_schedcfg::list_vms(std::slice::from_ref(&vm), &json!({}), 0.0);
+        assert!(
+            summary[0]["email"].is_null(),
+            "summary email {}",
+            summary[0]["email"]
+        );
     }
 
     #[test]

@@ -42,6 +42,22 @@ fn str_field(v: &Value, k: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The email and plan of the slot's current account: the runtime row's metadata only when it
+/// belongs to that account, through the same overlay every other reader uses (#4663 review P2-2).
+fn slot_identity(vm: &Value, runtime: Option<&Value>) -> (Option<String>, Option<String>) {
+    let view = vm2_schedcfg::codex::merge_codex_runtime_into_vm(
+        vm,
+        runtime,
+        crate::cp_routes::CpRoutesState::now_ms() as f64,
+    );
+    let codex = view.get("codex").cloned().unwrap_or(Value::Null);
+    let email = str_field(&codex, "email").or_else(|| str_field(&view, "email"));
+    let plan = ["plan_type", "chatgpt_plan_type"]
+        .into_iter()
+        .find_map(|k| str_field(&codex, k));
+    (email, plan)
+}
+
 fn schedule_level_of(v: &Value) -> Option<u8> {
     v.pointer("/policy/priority")
         .or_else(|| v.get("schedule_level"))
@@ -96,28 +112,9 @@ impl OpenAiDegradedWorld for GatewayOpenAiDegradedWorld {
                     .get(&id)
                     .await
                     .ok()
-                    .flatten();
-                let email = runtime
-                    .as_ref()
-                    .and_then(|r| r.email.clone())
-                    .or_else(|| {
-                        val.pointer("/codex/email")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    })
-                    .or_else(|| str_field(&val, "email"));
-                let plan_type = runtime
-                    .as_ref()
-                    .and_then(|r| r.plan_type.clone().or_else(|| r.chatgpt_plan_type.clone()))
-                    .or_else(|| {
-                        val.pointer("/codex/plan_type")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    });
+                    .flatten()
+                    .and_then(|r| serde_json::to_value(r).ok());
+                let (email, plan_type) = slot_identity(&val, runtime.as_ref());
                 let status = str_field(&val, "status").unwrap_or_else(|| "stopped".to_owned());
                 let schedulable = val.get("schedulable") != Some(&Value::Bool(false));
                 let proxy_id = val
@@ -609,4 +606,35 @@ pub fn register_jobs(runner: &Arc<JobRunner>, plugins: Arc<GatewayPlugins>) {
             }
         }),
     );
+}
+
+#[cfg(test)]
+mod slot_identity_tests {
+    use super::*;
+
+    /// #4663 review P2-2: after a switch to A the row still holds B's email and plan; the plugin
+    /// must not report them for A. The row of the current account is used as before.
+    #[test]
+    fn plugin_identity_follows_the_current_account() {
+        let vm = |id: &str| {
+            json!({"id": "vm-test", "platform": "openai", "status": "running",
+            "codex": {"chatgpt_account_id": id}})
+        };
+        let b_key = vm2_schedcfg::codex::codex_chatgpt_account_session_key(&vm("fake-b"));
+        let row = json!({
+            "vm_id": "vm-test", "chatgpt_account_id": "fake-b",
+            "email": "fake-b@example.invalid", "plan_type": "fake-plan",
+            "extra": {"codex_quota_account": b_key, "codex_primary_used_percent": 30,
+                      "codex_primary_window_minutes": 300},
+            "updated_at": "2027-01-15T08:00:00.000Z"
+        });
+        assert_eq!(slot_identity(&vm("fake-a"), Some(&row)), (None, None));
+        assert_eq!(
+            slot_identity(&vm("fake-b"), Some(&row)),
+            (
+                Some("fake-b@example.invalid".to_owned()),
+                Some("fake-plan".to_owned())
+            )
+        );
+    }
 }
