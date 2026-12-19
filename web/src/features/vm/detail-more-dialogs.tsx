@@ -65,6 +65,7 @@ import { CodexKernelHealthFields } from './codex-kernel-health-card'
 import { CircuitField } from './detail-circuit-field'
 import { restoreDialogFocus } from './dialog-focus'
 import { probeOutcome, probeSourceLabel } from './probe-status'
+import { useSessionPanel } from './use-session-panel'
 
 export type VmDetailModalKind =
   | 'test'
@@ -315,6 +316,17 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
 
   const gpt = isCodexVm(vm)
   const until = restrictionUntilOf(vm)
+  // 两个入口共享当前槽位的计划草稿和在途保存，弹窗关闭只拆掉挂载点。
+  const schedule = useSessionPanel(
+    perms.test ? (
+      <VmTestSchedule
+        key={vm.id}
+        vm={vm}
+        models={testChat.models}
+        active={modal === 'test' || modal === 'schedule-test'}
+      />
+    ) : null
+  )
 
   return (
     <>
@@ -322,8 +334,10 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
         vm={modal === 'test' ? vm : null}
         onOpenChange={(open) => !open && onClose()}
         chat={testChat}
+        schedule={schedule.outlet}
         returnFocusRef={returnFocusRef}
       />
+      {schedule.panel}
 
       <ModalShell
         open={modal === 'quota'}
@@ -497,7 +511,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
         description={`${vm.name || vm.id} · 自动测活与续热计划`}
         returnFocusRef={returnFocusRef}
       >
-        <VmTestSchedule key={vm.id} vm={vm} models={testChat.models} />
+        {schedule.outlet}
       </ModalShell>
 
       <ModalShell

@@ -97,6 +97,12 @@ type PlanParams = Pick<
   'model' | 'prompt' | 'max_tokens' | 'reasoning_effort'
 >
 
+const DEFAULT_PARAMS = {
+  prompt: 'hello',
+  max_tokens: 8192,
+  reasoning_effort: 'medium',
+}
+
 const WEEKDAY_OPTIONS = [
   { value: 1, label: '周一' },
   { value: 2, label: '周二' },
@@ -226,9 +232,11 @@ function structureEqual(a: ScheduleStructure, b: ScheduleStructure) {
 export function VmTestSchedule({
   vm,
   models,
+  active = true,
 }: {
   vm: Vm
   models: { id: string }[]
+  active?: boolean
 }) {
   const codex = isCodexVm(vm)
   const qc = useQueryClient()
@@ -253,6 +261,7 @@ export function VmTestSchedule({
   const idBase = useId()
   const scheduleQuery = useQuery({
     queryKey,
+    enabled: active,
     queryFn: ({ queryKey: key, signal }) =>
       api<SchedulePayload>(
         `/api/panel/vms/${encodeURIComponent(key[2])}/test-schedule`,
@@ -260,21 +269,23 @@ export function VmTestSchedule({
       ),
     retry: false,
     // Another tab, another admin or "sync to all" may change this plan while it is open.
-    refetchInterval: 30_000,
+    refetchInterval: active ? 30_000 : false,
   })
   const defaultQuery = useQuery({
     queryKey: ['panel', 'test-schedule', 'default'] as const,
+    enabled: active,
     queryFn: ({ signal }) =>
       api<DefaultPayload>('/api/panel/test-schedule/default', { signal }),
     retry: false,
   })
   const saved = scheduleQuery.data?.schedule || null
 
+  const defaultModel = models[0]?.id || ''
   const {
-    model: selectedModel = models[0]?.id || '',
-    prompt = 'hello',
-    max_tokens: maxTokens = 8192,
-    reasoning_effort: reasoningEffort = 'medium',
+    model: selectedModel = defaultModel,
+    prompt = DEFAULT_PARAMS.prompt,
+    max_tokens: maxTokens = DEFAULT_PARAMS.max_tokens,
+    reasoning_effort: reasoningEffort = DEFAULT_PARAMS.reasoning_effort,
   } = draft
   const form: FormState = {
     enabled,
@@ -288,6 +299,17 @@ export function VmTestSchedule({
     codex,
   }
   const modeFields = scheduleModePayload(scheduleMode, autoRenew)
+  const newPlanEdited =
+    enabled ||
+    scheduleMode !== 'test' ||
+    autoRenew ||
+    selectedModel !== defaultModel ||
+    prompt !== DEFAULT_PARAMS.prompt ||
+    (codex
+      ? reasoningEffort !== DEFAULT_PARAMS.reasoning_effort
+      : maxTokens !== DEFAULT_PARAMS.max_tokens) ||
+    !structureEqual(structure, defaultStructure())
+  const dirty = saved ? !formShows(form, saved) : newPlanEdited
   const adopt = (schedule: TestSchedule) => {
     base.current = schedule
     setStale(false)
@@ -316,7 +338,11 @@ export function VmTestSchedule({
       base.current = null
       return
     }
-    const action = reconcileSchedule(form, base.current, schedule)
+    // 新计划还没有服务端基线，重开时也要保护本地编辑。
+    const action =
+      !base.current && newPlanEdited && dirty
+        ? 'stale'
+        : reconcileSchedule(form, base.current, schedule)
     if (action === 'track') {
       base.current = schedule
       setStale(false)
@@ -324,13 +350,6 @@ export function VmTestSchedule({
     else if (action === 'stale') setStale(true)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- re-run on new data, not on each keystroke
   }, [defaultQuery.data?.schedule, scheduleQuery.data])
-
-  const dirty = saved
-    ? !formShows(form, saved)
-    : enabled ||
-      scheduleMode !== 'test' ||
-      autoRenew ||
-      !structureEqual(structure, defaultStructure())
 
   const save = useMutation({
     onMutate: () => qc.cancelQueries({ queryKey }),
@@ -349,8 +368,9 @@ export function VmTestSchedule({
         }),
       }),
     onSuccess: (data) => {
+      base.current = data.schedule
+      setStale(false)
       qc.setQueryData(queryKey, data)
-      if (data.schedule) adopt(data.schedule)
       toast.success(
         data.schedule?.enabled ? '定时测试已启用' : '测试计划已保存'
       )
@@ -474,6 +494,7 @@ export function VmTestSchedule({
           <Button
             size='sm'
             variant='ghost'
+            disabled={busy}
             onClick={() =>
               scheduleQuery.data?.schedule && adopt(scheduleQuery.data.schedule)
             }
@@ -507,6 +528,7 @@ export function VmTestSchedule({
             <div className='space-y-1.5 sm:col-span-2'>
               <Label htmlFor={`vm-test-frequency-${vm.id}`}>频率</Label>
               <Select
+                disabled={busy}
                 value={structure.frequency}
                 onValueChange={(value: ScheduleFrequency) =>
                   setStructure((prev) => ({
@@ -533,6 +555,7 @@ export function VmTestSchedule({
               <div className='space-y-1.5'>
                 <Label htmlFor={`vm-test-minute-${vm.id}`}>分钟</Label>
                 <Select
+                  disabled={busy}
                   value={String(structure.minute ?? 0)}
                   onValueChange={(value) =>
                     setStructure((prev) => ({ ...prev, minute: Number(value) }))
@@ -554,6 +577,7 @@ export function VmTestSchedule({
               <div className='space-y-1.5'>
                 <Label htmlFor={`vm-test-time-${vm.id}`}>时刻</Label>
                 <Input
+                  disabled={busy}
                   id={`vm-test-time-${vm.id}`}
                   type='time'
                   value={structure.time || '09:00'}
@@ -570,6 +594,7 @@ export function VmTestSchedule({
             <div className='space-y-1.5'>
               <Label htmlFor={`${idBase}-tz`}>时区</Label>
               <TimezonePicker
+                disabled={busy}
                 id={`${idBase}-tz`}
                 value={structure.timezone}
                 onChange={(timezone) =>
@@ -598,6 +623,7 @@ export function VmTestSchedule({
                         className='flex items-center gap-2 text-sm'
                       >
                         <Checkbox
+                          disabled={busy}
                           id={dayId}
                           checked={checked}
                           onCheckedChange={(next) =>
@@ -615,6 +641,7 @@ export function VmTestSchedule({
             <div className='space-y-1.5 sm:col-span-2'>
               <Label htmlFor={`${idBase}-mode`}>运行模式</Label>
               <Select
+                disabled={busy}
                 value={scheduleMode}
                 onValueChange={(value: ScheduleMode) => {
                   setScheduleMode(value)
@@ -642,7 +669,7 @@ export function VmTestSchedule({
                 <Checkbox
                   id={`${idBase}-ar`}
                   checked={autoRenew}
-                  disabled={scheduleMode !== 'preheat'}
+                  disabled={busy || scheduleMode !== 'preheat'}
                   onCheckedChange={(next) => setAutoRenew(next === true)}
                 />
                 5 小时窗口结束后自动续热
@@ -658,12 +685,15 @@ export function VmTestSchedule({
               计划参数 · {selectedModel || '选择模型'}
             </summary>
             <VmTestParameters
+              disabled={busy}
               models={models}
               isCodex={codex}
               model={selectedModel}
               prompt={prompt}
-              maxTokens={maxTokens ?? 8192}
-              reasoningEffort={reasoningEffort ?? 'medium'}
+              maxTokens={maxTokens ?? DEFAULT_PARAMS.max_tokens}
+              reasoningEffort={
+                reasoningEffort ?? DEFAULT_PARAMS.reasoning_effort
+              }
               onModelChange={(model) =>
                 setDraft((prev) => ({ ...prev, model }))
               }

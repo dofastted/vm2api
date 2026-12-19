@@ -21,6 +21,7 @@ import { TestChatResultCard } from '@/features/vm/test-chat-result-card'
 import type { TestChatResult } from '@/features/vm/test-chat-types'
 
 type TestParameterProps = {
+  disabled?: boolean
   models: { id: string; label?: string; display_name?: string }[]
   model: string
   prompt: string
@@ -58,6 +59,7 @@ const CODEX_EFFORTS = [
 ] as const
 
 export function VmTestParameters({
+  disabled,
   models,
   model,
   prompt,
@@ -74,6 +76,7 @@ export function VmTestParameters({
       <div className='space-y-1.5'>
         <Label>模型</Label>
         <Select
+          disabled={disabled}
           value={model || models[0]?.id || ''}
           onValueChange={onModelChange}
         >
@@ -95,6 +98,7 @@ export function VmTestParameters({
       <div className='space-y-1.5'>
         <Label>Prompt</Label>
         <Textarea
+          disabled={disabled}
           value={prompt}
           onChange={(event) => onPromptChange(event.target.value)}
         />
@@ -103,6 +107,7 @@ export function VmTestParameters({
         <Label>{isCodex ? '思考档位' : '思考预算'}</Label>
         {isCodex ? (
           <Select
+            disabled={disabled}
             value={reasoningEffort}
             onValueChange={onReasoningEffortChange}
           >
@@ -119,6 +124,7 @@ export function VmTestParameters({
           </Select>
         ) : (
           <Input
+            disabled={disabled}
             type='number'
             min={1}
             max={128000}

@@ -509,6 +509,14 @@ describe('VM today sort wording and query convergence', () => {
       recordedQueries.find(
         (q) => JSON.stringify(q.queryKey) === JSON.stringify(key)
       )
+    const desktopKey = ['panel', 'vm', 'vm-01', 'desktop']
+    const expectDesktopInactive = () => {
+      for (const query of recordedQueries) {
+        if (JSON.stringify(query.queryKey) === JSON.stringify(desktopKey)) {
+          expect(query.enabled).toBe(false)
+        }
+      }
+    }
 
     recordedQueries.length = 0
     renderToStaticMarkup(
@@ -522,9 +530,7 @@ describe('VM today sort wording and query convergence', () => {
     expect(findQuery(['panel', 'model-policy', 'anthropic'])?.enabled).toBe(
       false
     )
-    expect(
-      findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled ?? false
-    ).toBe(false)
+    expectDesktopInactive()
 
     recordedQueries.length = 0
     renderToStaticMarkup(
@@ -538,19 +544,52 @@ describe('VM today sort wording and query convergence', () => {
     expect(findQuery(['panel', 'model-policy', 'anthropic'])?.enabled).toBe(
       true
     )
-    expect(
-      findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled ?? false
-    ).toBe(false)
+    expectDesktopInactive()
 
     const { VmDesktopCard } = await import('./vm-desktop-card')
-    recordedQueries.length = 0
-    renderToStaticMarkup(
-      <QueryClientProvider client={client}>
-        <VmDesktopCard vm={{ id: 'vm-01' } as never} active />
-      </QueryClientProvider>
+    const panels = vi.spyOn(
+      await import('./use-session-panel'),
+      'useSessionPanel'
     )
-    expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(true)
-    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])).toBeUndefined()
+    detailHarness.hooks = { values: [], cursor: 0 }
+    const renderOverview = () => {
+      detailHarness.hooks!.cursor = 0
+      detailHarness.menuItems.length = 0
+      panels.mockClear()
+      recordedQueries.length = 0
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
+        </QueryClientProvider>
+      )
+      // SSR 没有 portal 宿主，直接渲染详情传给会话面板的真实元素。
+      const desktop = panels.mock.calls.find(
+        ([child]) => (child as ReactElement | null)?.type === VmDesktopCard
+      )?.[0]
+      expect(desktop).toBeDefined()
+      expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
+        false
+      )
+      recordedQueries.length = 0
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>{desktop}</QueryClientProvider>
+      )
+      expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])).toBeUndefined()
+    }
+    try {
+      renderOverview()
+      expect(findQuery(desktopKey)?.enabled).toBe(false)
+      const item = detailHarness.menuItems.find(
+        ({ label }) => label === '浏览器桌面'
+      )
+      expect(item?.onSelect).toBeDefined()
+      item?.onSelect?.()
+      renderOverview()
+      expect(findQuery(desktopKey)?.enabled).toBe(true)
+    } finally {
+      detailHarness.hooks = null
+      panels.mockRestore()
+    }
   })
 
   it('gates /api/panel/proxies in useCreateExit to admin users only', () => {
@@ -1876,6 +1915,145 @@ describe('VM destructive action confirmations', () => {
     walk(node)
     return out
   }
+
+  it.each([
+    ['anthropic', 'onModelChange', 'another', 'first'],
+    ['anthropic', 'onPromptChange', 'Z', 'hello'],
+    ['anthropic', 'onMaxTokensChange', 128, 8192],
+    ['openai', 'onReasoningEffortChange', 'high', 'medium'],
+  ] as const)(
+    'tracks new schedule edits across visibility changes: %s %s',
+    async (platform, field, value, initial) => {
+      const h = await setupStatefulQueryHarness()
+      const { VmTestSchedule } = await import('./vm-test-schedule')
+      const { VmTestParameters } = await import('./detail-test-tab')
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      h.client.setQueryData(['panel', 'vm', 'vm-01', 'test-schedule'], {
+        schedule: null,
+      })
+      h.client.setQueryData(['panel', 'test-schedule', 'default'], {
+        schedule: null,
+      })
+      h.apiMock.mockResolvedValue({ schedule: null })
+      const renderPlan = (active: boolean) =>
+        h.render(VmTestSchedule, {
+          vm: { id: 'vm-01', platform } as never,
+          models: [{ id: 'first' }, { id: 'another' }],
+          active,
+        })
+      const dirty = (tree: ReactNode) =>
+        findScheduleNodes(tree, (el) => el.props.children === '未保存').length >
+        0
+      try {
+        const tree = renderPlan(true)
+        expect(dirty(tree)).toBe(false)
+        const [params] = findScheduleNodes(
+          tree,
+          (el) => el.type === VmTestParameters
+        )
+        const edit = params.props[field] as (next: string | number) => void
+        edit(value)
+        expect(dirty(renderPlan(true))).toBe(true)
+        renderPlan(false)
+        expect(h.seenQueryOpts.slice(-2)).toMatchObject([
+          { enabled: false, refetchInterval: false },
+          { enabled: false },
+        ])
+        expect(dirty(renderPlan(true))).toBe(true)
+        edit(initial)
+        expect(dirty(renderPlan(true))).toBe(false)
+      } finally {
+        h.unmount()
+      }
+    }
+  )
+
+  it('locks a pending plan across reopen and only advances the saved baseline on success', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { VmTestSchedule } = await import('./vm-test-schedule')
+    const { VmTestParameters } = await import('./detail-test-tab')
+    const { Button } = await import('@/components/ui/button')
+    const key = ['panel', 'vm', 'vm-01', 'test-schedule']
+    const schedule = {
+      enabled: true,
+      frequency: 'daily',
+      time: '09:00',
+      timezone: 'Asia/Shanghai',
+      model: 'first',
+      prompt: 'E',
+      max_tokens: 128,
+    }
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    h.client.setQueryData(key, { schedule })
+    h.client.setQueryData(['panel', 'test-schedule', 'default'], {
+      schedule: null,
+    })
+    let finish!: () => void
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    let saved = schedule
+    h.apiMock.mockImplementation(async (_path, options) => {
+      if (options?.method === 'PUT') {
+        await pending
+        saved = JSON.parse(options.body)
+      }
+      return { schedule: saved }
+    })
+    const renderPlan = (active = true) => {
+      const tree = h.render(VmTestSchedule, {
+        vm: { id: 'vm-01' } as never,
+        models: [{ id: 'first' }],
+        active,
+      })
+      const [params] = findScheduleNodes(
+        tree,
+        (el) => el.type === VmTestParameters
+      )
+      const [save] = findScheduleNodes(
+        tree,
+        (el) =>
+          el.type === Button &&
+          JSON.stringify(el.props.children).includes('保存计划')
+      )
+      return {
+        params: params.props,
+        save: save.props.onClick as () => void,
+        dirty:
+          findScheduleNodes(tree, (el) => el.props.children === '未保存')
+            .length > 0,
+      }
+    }
+    try {
+      renderPlan()
+      const edit = renderPlan().params.onPromptChange as (value: string) => void
+      edit('V')
+      renderPlan().save()
+      await vi.waitFor(() =>
+        expect(h.apiMock).toHaveBeenCalledWith(
+          '/api/panel/vms/vm-01/test-schedule',
+          expect.objectContaining({ method: 'PUT' })
+        )
+      )
+      renderPlan(false)
+      expect(renderPlan().params.disabled).toBe(true)
+      // A queued input event can still reach the previous handler after the UI locks.
+      edit('W')
+      finish()
+      await vi.waitFor(() => expect(renderPlan().params.disabled).toBe(false))
+      expect(h.client.getQueryData(key)).toMatchObject({
+        schedule: { prompt: 'V' },
+      })
+      expect(renderPlan()).toMatchObject({
+        params: { prompt: 'W' },
+        dirty: true,
+      })
+    } finally {
+      finish()
+      h.unmount()
+    }
+  })
+
   it.each(['anthropic', 'openai'])(
     'saves only the timezone change after a temporary %s chat',
     async (platform) => {

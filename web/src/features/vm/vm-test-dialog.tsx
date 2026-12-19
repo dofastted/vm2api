@@ -1,4 +1,4 @@
-import type { RefObject } from 'react'
+import type { ReactNode, RefObject } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { credTypeOf } from '@/lib/cred-type'
 import { isCodexVm } from '@/lib/vm-kind'
@@ -21,7 +21,15 @@ function ListTestBody({ vm }: { vm: Vm }) {
   return <TestBody vm={vm} chat={chat} />
 }
 
-function TestBody({ vm, chat }: { vm: Vm; chat: TestChat }) {
+function TestBody({
+  vm,
+  chat,
+  schedule,
+}: {
+  vm: Vm
+  chat: TestChat
+  schedule?: ReactNode
+}) {
   return (
     <VmTestPanel
       {...chat}
@@ -30,7 +38,9 @@ function TestBody({ vm, chat }: { vm: Vm; chat: TestChat }) {
       isCodex={isCodexVm(vm)}
       dataplane={vm.resolved_dataplane}
       cragKernelVersion={vm.resolved_crag_kernel_version}
-      schedule={<VmTestSchedule key={vm.id} vm={vm} models={chat.models} />}
+      schedule={
+        schedule ?? <VmTestSchedule key={vm.id} vm={vm} models={chat.models} />
+      }
     />
   )
 }
@@ -40,11 +50,13 @@ export function VmTestDialog({
   vm,
   onOpenChange,
   chat,
+  schedule,
   returnFocusRef,
 }: {
   vm: Vm | null
   onOpenChange: (open: boolean) => void
   chat?: TestChat
+  schedule?: ReactNode
   returnFocusRef?: RefObject<HTMLElement | null>
 }) {
   return (
@@ -72,7 +84,7 @@ export function VmTestDialog({
           <div className='space-y-3 pb-1'>
             {vm &&
               (chat ? (
-                <TestBody vm={vm} chat={chat} />
+                <TestBody vm={vm} chat={chat} schedule={schedule} />
               ) : (
                 <ListTestBody key={vm.id} vm={vm} />
               ))}
