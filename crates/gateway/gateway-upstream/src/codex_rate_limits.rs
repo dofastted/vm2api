@@ -51,6 +51,7 @@ pub type FrameQuotaCell = Arc<parking_lot::Mutex<Option<FrameQuotaObservation>>>
 
 /// Callback receiving the merged reading of the turn as synthesized `x-codex-*` headers.
 pub type CodexRateLimitCallback = Box<dyn FnMut(&HeaderMap) + Send + Sync>;
+type FrameCallback = Box<dyn FnMut(&HeaderMap, &HeaderMap) + Send + Sync>;
 
 /// `x-codex-*` headers that carry an account quota reading (windows, credits, limit state),
 /// including named metered-limit families such as `x-codex-other-primary-used-percent`.
@@ -153,6 +154,16 @@ impl CodexRateLimitSnapshot {
                 (Some(o), Some(n)) => Some(o.merge(n)),
                 (o, n) => n.or(o),
             }
+        }
+        // A role change moves the other window too. Otherwise a 7d-only frame switching
+        // to primary would evict 5h and leave two different 7d readings in the turn.
+        let moves = |new: Option<CodexRateLimitWindow>, other: Option<CodexRateLimitWindow>| {
+            new.and_then(|w| w.window_minutes)
+                .zip(other.and_then(|w| w.window_minutes))
+                .is_some_and(|(a, b)| a == b)
+        };
+        if moves(newer.primary, self.secondary) || moves(newer.secondary, self.primary) {
+            std::mem::swap(&mut self.primary, &mut self.secondary);
         }
         self.primary = merge_window(self.primary, newer.primary);
         self.secondary = merge_window(self.secondary, newer.secondary);
@@ -322,11 +333,15 @@ pub fn parse_codex_rate_limit_frame(
 pub struct CodexRateLimitTap {
     framer: Option<Utf8SseFrameDecoder>,
     merged: CodexRateLimitSnapshot,
-    on_update: CodexRateLimitCallback,
+    on_update: FrameCallback,
 }
 
 impl CodexRateLimitTap {
-    pub fn new(on_update: CodexRateLimitCallback) -> Self {
+    pub fn new(mut on_update: CodexRateLimitCallback) -> Self {
+        Self::with_delta(Box::new(move |_, merged| on_update(merged)))
+    }
+
+    pub(crate) fn with_delta(on_update: FrameCallback) -> Self {
         Self {
             framer: Some(Utf8SseFrameDecoder::new(MAX_TAP_FRAME_BYTES)),
             merged: CodexRateLimitSnapshot::default(),
@@ -373,8 +388,17 @@ impl CodexRateLimitTap {
         let Some(snapshot) = parse_codex_rate_limit_frame(event.as_deref(), &data) else {
             return;
         };
+        let mut delta = snapshot.clone();
         self.merged.merge(snapshot);
-        (self.on_update)(&self.merged.to_headers());
+        // Only the fields in this frame were sampled now. Recover a partial window's
+        // identity and reset without re-dating its sibling or an earlier credits reading.
+        if delta.primary.is_some() {
+            delta.primary = self.merged.primary;
+        }
+        if delta.secondary.is_some() {
+            delta.secondary = self.merged.secondary;
+        }
+        (self.on_update)(&delta.to_headers(), &self.merged.to_headers());
     }
 }
 
