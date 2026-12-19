@@ -386,3 +386,44 @@ async fn release_waits_for_commit_to_publish_sticky() {
     });
     assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 1);
 }
+
+#[tokio::test]
+async fn unscoped_legacy_rows_never_create_a_primary_seat() {
+    let old = SchedulerEngine::new(EngineOptions::default());
+    old.bootstrap(boot(3));
+    turn(&old, request("A", "P", None), ReleaseOutcome::Ok).await;
+    let mut cfg = boot(3);
+    let mut legacy = old
+        .drain_persistence(DrainRequest::default())
+        .unwrap()
+        .sticky_upserts
+        .remove(0);
+    legacy.api_key_id.clear();
+    legacy.idle_since_ms = None;
+    cfg.active_sticky_bindings.push(legacy.clone());
+    legacy.identity_id = "historical-child".into();
+    cfg.active_sticky_bindings.push(legacy);
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(cfg);
+    assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 0);
+    let lease = engine.acquire(request("A", "P", None)).await.unwrap();
+    engine.commit(scheduler_proto::CommitRequest {
+        lease_id: lease.lease_id.clone(),
+    });
+    let live = &engine.live_snapshot().nodes[0];
+    assert_eq!((live.online_sessions, live.held_sessions), (1, 0));
+    engine.release(ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    let live = &engine.live_snapshot().nodes[0];
+    assert_eq!(
+        (
+            live.online_sessions,
+            live.held_sessions,
+            live.sessions.len()
+        ),
+        (0, 1, 1)
+    );
+}

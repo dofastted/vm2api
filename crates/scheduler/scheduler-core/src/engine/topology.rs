@@ -711,7 +711,10 @@ impl SchedulerEngine {
                         .map(PoolConfig::idle_window_ms)
                         .unwrap_or(0)
                         .min(stick.expires_at_ms.saturating_sub(idle_since));
-                    if binding.is_primary
+                    // Legacy rows cannot establish caller ownership or distinguish children.
+                    // Keep the read-only routing hint, but never grant it a reserved seat.
+                    if !binding.api_key_id.is_empty()
+                        && binding.is_primary
                         && (!binding.stood_in || binding.stand_in_node.is_some())
                         && self
                             .config
