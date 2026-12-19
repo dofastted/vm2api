@@ -370,9 +370,25 @@ fn verified_archive_dir(id: &str, vm: &Value) -> Result<(PathBuf, Value), String
         .map_err(|e| format!("archive_unreadable_package {}: {e}", pkg_path.display()))?;
     let pkg_doc: Value = serde_json::from_slice(&pkg_bytes)
         .map_err(|e| format!("archive_corrupt_package {}: {e}", pkg_path.display()))?;
-    if !pkg_doc.as_object().is_some_and(|m| !m.is_empty()) {
+    let pkg_obj = pkg_doc.as_object().ok_or_else(|| {
+        format!(
+            "archive_corrupt_package: {} must be a non-empty JSON object",
+            pkg_path.display()
+        )
+    })?;
+    if pkg_obj.is_empty() {
         return Err(format!(
             "archive_corrupt_package: {} must be a non-empty JSON object",
+            pkg_path.display()
+        ));
+    }
+    // P1-1: Verify portable package structure (`type == "vm2api-vm-package"` or `vm.id == id`)
+    // rather than accepting an arbitrary unrelated non-empty JSON object.
+    let pkg_type_ok = nonempty_str(pkg_obj.get("type")) == Some("vm2api-vm-package");
+    let pkg_vm_id_ok = nonempty_str(pkg_doc.pointer("/vm/id")) == Some(id);
+    if !pkg_type_ok && !pkg_vm_id_ok {
+        return Err(format!(
+            "archive_unverified_package: {} is not a verified slot package for {id}",
             pkg_path.display()
         ));
     }
@@ -380,14 +396,18 @@ fn verified_archive_dir(id: &str, vm: &Value) -> Result<(PathBuf, Value), String
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(&pkg_bytes))
     };
-    let doc_sha = nonempty_str(doc.get("package_sha256"));
-    if let Some(expected_sha) = doc_sha
-        && actual_sha != expected_sha
-    {
+    let Some(doc_sha) = nonempty_str(doc.get("package_sha256")) else {
         return Err(format!(
-            "archive_package_sha_mismatch: expected {expected_sha}, got {actual_sha}"
+            "archive_missing_package_sha256: {} lacks package_sha256 digest",
+            rec_path.display()
+        ));
+    };
+    if actual_sha != doc_sha {
+        return Err(format!(
+            "archive_package_sha_mismatch: expected {doc_sha}, got {actual_sha}"
         ));
     }
+    let mut matched_retire_identity = false;
     // P1-1: Validate package against persisted archive step digest whenever the VM recorded one!
     if let Some(step_sha) = first_nonempty_str(&[
         vm.pointer("/lifecycle/retire/steps/archive/sha256"),
@@ -398,14 +418,17 @@ fn verified_archive_dir(id: &str, vm: &Value) -> Result<(PathBuf, Value), String
                 "archive_step_sha_mismatch: step sha256={step_sha} != actual {actual_sha}"
             ));
         }
-        if doc_sha != Some(step_sha) {
+        if doc_sha != step_sha {
             return Err(format!(
-                "archive_record_missing_or_mismatched_sha: expected {step_sha}, got {doc_sha:?}"
+                "archive_record_missing_or_mismatched_sha: expected {step_sha}, got {doc_sha}"
             ));
         }
+        matched_retire_identity = true;
     }
-    // Validate affirmative retirement identity: require archive timestamp AND require archive
-    // `run_id` / `started_at` to affirmatively match whenever the VM specifies them!
+    // Validate affirmative retirement identity: require archive timestamp AND require AT LEAST ONE
+    // positive retirement-identity binding (`run_id`, `started_at`, or persisted step `sha256`) so
+    // a sparse legacy retiring row (`only archive.dir`, no expected run/start/digest) cannot sweep
+    // an unrelated older archive!
     let archive_ts_ms = doc
         .get("retired_at_ms")
         .and_then(Value::as_i64)
@@ -420,12 +443,13 @@ fn verified_archive_dir(id: &str, vm: &Value) -> Result<(PathBuf, Value), String
     };
     let vm_run_id = nonempty_str(vm.pointer("/lifecycle/retire/run_id"));
     let doc_run_id = nonempty_str(doc.pointer("/retire/run_id"));
-    if let Some(vr) = vm_run_id
-        && doc_run_id != Some(vr)
-    {
-        return Err(format!(
-            "archive_retire_run_id_mismatch: archive run_id={doc_run_id:?} != current run_id={vr}"
-        ));
+    if let Some(vr) = vm_run_id {
+        if doc_run_id != Some(vr) {
+            return Err(format!(
+                "archive_retire_run_id_mismatch: archive run_id={doc_run_id:?} != current run_id={vr}"
+            ));
+        }
+        matched_retire_identity = true;
     }
     let vm_started = nonempty_str(vm.pointer("/lifecycle/retire/started_at"));
     let doc_started = nonempty_str(doc.pointer("/retire/started_at"));
@@ -442,6 +466,13 @@ fn verified_archive_dir(id: &str, vm: &Value) -> Result<(PathBuf, Value), String
                 "archive_timestamp_predates_retire: archive_ts_ms={archive_ts_ms} < started_at={vs}"
             ));
         }
+        matched_retire_identity = true;
+    }
+    if !matched_retire_identity {
+        return Err(format!(
+            "archive_missing_affirmative_retire_identity: retiring slot {id} lacks run_id, started_at, or archive sha256 to prove archive {} belongs to this retirement",
+            rec_path.display()
+        ));
     }
     Ok((dir, doc))
 }
@@ -2895,6 +2926,115 @@ mod tests {
         assert_eq!(built["slot_generation"], json!("2026-01-01T10:00:00Z"));
         assert_eq!(built["slot_created_at"], json!("2026-01-01T10:00:00Z"));
         assert_eq!(built["run_id"], json!("run-r8-n3"));
+
+        // (d) Round 9 P1-1: Sparse legacy retiring row (`done=["lock","drain","archive","destroy"]`
+        // with ONLY `archive.dir` and NO `run_id`, `started_at`, or `sha256`) paired with an old
+        // same-ID archive (`retired_at_ms = 1`, non-empty unrelated package, node-only marker)
+        // MUST be rejected/deferred instead of swept!
+        let r9_sparse_id = "vm-r9-sparse-legacy";
+        let r9_old_dir = tmp.join("data/retired-slots/1970-01-01/vm-r9-sparse-legacy-1");
+        std::fs::create_dir_all(&r9_old_dir).unwrap();
+        let unrelated_pkg = br#"{"unrelated":"data"}"#;
+        let unrelated_sha = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(unrelated_pkg))
+        };
+        std::fs::write(r9_old_dir.join("credential.pkg.json"), unrelated_pkg).unwrap();
+        std::fs::write(
+            r9_old_dir.join("record.json"),
+            serde_json::to_string(&json!({
+                "slot_id": r9_sparse_id,
+                "retired_at_ms": 1i64,
+                "package_sha256": unrelated_sha,
+                "deferred_remote": { "node_id": "node-offline-9" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join(format!("vms/{r9_sparse_id}.json")),
+            serde_json::to_string(&json!({
+                "id": r9_sparse_id,
+                "node_id": "node-offline-9",
+                "runtime_type": "remote",
+                "lifecycle": {
+                    "state": "retiring",
+                    "retire": {
+                        "force": true,
+                        "opts": { "force": true, "skip_drain": true, "drain_timeout_sec": 10 },
+                        "done": ["lock", "drain", "archive", "destroy"],
+                        "archive": { "dir": r9_old_dir.display().to_string() }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rel_before_r9 = rt.release_calls.lock().len();
+        let r9_res = retirer
+            .advance(
+                r9_sparse_id,
+                &RetireOptions {
+                    force: true,
+                    skip_drain: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            !r9_res.finished,
+            "Round 9 P1-1: sparse legacy retiring row without affirmative identity must be deferred"
+        );
+        assert_eq!(
+            r9_res.code.as_deref(),
+            Some("archive_missing_before_teardown")
+        );
+        assert_eq!(rt.release_calls.lock().len(), rel_before_r9);
+        assert!(
+            tmp.join(format!("vms/{r9_sparse_id}.json")).exists(),
+            "Round 9 P1-1: live slot must NOT be swept on sparse unverified archive"
+        );
+        // Even with a valid portable package & sha256, sparse legacy row lacking run/start/step-sha
+        // STILL defers fail-closed (`archive_missing_affirmative_retire_identity`)!
+        let valid_pkg = serde_json::to_vec(
+            &json!({ "type": "vm2api-vm-package", "vm": { "id": r9_sparse_id } }),
+        )
+        .unwrap();
+        let valid_sha = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(&valid_pkg))
+        };
+        std::fs::write(r9_old_dir.join("credential.pkg.json"), &valid_pkg).unwrap();
+        std::fs::write(
+            r9_old_dir.join("record.json"),
+            serde_json::to_string(&json!({
+                "slot_id": r9_sparse_id,
+                "retired_at_ms": 1i64,
+                "package_sha256": valid_sha,
+                "deferred_remote": { "node_id": "node-offline-9" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let r9_res2 = retirer
+            .advance(
+                r9_sparse_id,
+                &RetireOptions {
+                    force: true,
+                    skip_drain: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(!r9_res2.finished);
+        assert!(
+            r9_res2
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("archive_missing_affirmative_retire_identity")),
+            "Round 9 P1-1: sparse row must fail closed with archive_missing_affirmative_retire_identity, got: {r9_res2:?}"
+        );
+        assert!(tmp.join(format!("vms/{r9_sparse_id}.json")).exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

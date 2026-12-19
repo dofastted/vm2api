@@ -635,7 +635,7 @@ const MEMBERS_BY_POOL: &str = "SELECT * FROM scheduler_pool_members WHERE pool_i
 const BOUND_KEY_SUMMARY_SELECT: &str = "SELECT b.api_key_id, b.pool_id, b.is_default, b.created_at, k.name, k.key_prefix, \
      k.status, k.pool_binding_mode, k.max_concurrency, k.rpm, k.requests \
      FROM api_key_pool_bindings b INNER JOIN api_keys k ON k.id = b.api_key_id";
-const UPDATE_KEY_DEFAULT_AND_VM_POOL: &str = "UPDATE api_keys SET default_pool_id = $1, vm_pool_id = CASE WHEN group_type = 'gemini' THEN vm_pool_id ELSE $2 END WHERE id = $3";
+const UPDATE_KEY_DEFAULT_AND_VM_POOL: &str = "UPDATE api_keys SET default_pool_id = $1, vm_pool_id = CASE WHEN LOWER(TRIM(COALESCE(group_type, ''))) = 'gemini' THEN vm_pool_id ELSE $2 END WHERE id = $3";
 const POOL_TABLES: &[&str] = &["scheduler_pools", "scheduler_pool_members"];
 
 /// `mapConstraint(error, { op })`.
@@ -1570,7 +1570,7 @@ impl SchedulerPoolsRepo {
                         // while leaving any unrelated Gemini `vm_pool_id` untouched.
                         tx.execute(
                             "UPDATE api_keys SET vm_pool_id = NULL \
-                             WHERE id = $1 AND LOWER(COALESCE(group_type, '')) = 'gemini' AND vm_pool_id = $2",
+                             WHERE id = $1 AND LOWER(TRIM(COALESCE(group_type, ''))) = 'gemini' AND vm_pool_id = $2",
                             &[&b.api_key_id, &id],
                         )
                         .await?;
@@ -1692,7 +1692,7 @@ impl SchedulerPoolsRepo {
                     .await?;
                     tx.execute(
                         "UPDATE api_keys SET vm_pool_id = NULL \
-                         WHERE id = $1 AND LOWER(COALESCE(group_type, '')) = 'gemini' AND vm_pool_id = $2",
+                         WHERE id = $1 AND LOWER(TRIM(COALESCE(group_type, ''))) = 'gemini' AND vm_pool_id = $2",
                         &[&b.api_key_id, &id],
                     )
                     .await?;

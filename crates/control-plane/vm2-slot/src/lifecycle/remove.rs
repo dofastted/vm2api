@@ -919,15 +919,17 @@ impl SlotLifecycle {
         self.deps.scheduler.mark_slot_inactive(id, provider);
         self.deps.panel.supplier_tag_remove(id);
         self.deps.panel.test_schedule_remove(id);
-        // P1-5: Serialize `active.json` clear through the shared pointer lock, rechecking the
-        // live pointer inside the lock so concurrent activation/recreation is never lost.
+        // P1-5 + P2-2 (N3): Serialize `active.json` clear through the shared pointer lock,
+        // emit `active_cleared()` ONLY after confirmed removal on disk, and record any lock/unlink
+        // error in the response metadata so disk and runtime never silently disagree!
         let active_path = jspath::join(&[&self.deps.project_root, "vms", "active.json"]);
-        let _ = crate::vm_file::with_active_pointer_lock(&active_path, |locked_path| {
-            if self.active_vm_id().as_deref() == Some(id) {
-                let _ = fs::remove_file(locked_path);
-                self.deps.panel.active_cleared();
-            }
-        });
+        let active_pointer_error = crate::vm_file::clear_active_pointer_if_matches(
+            &active_path,
+            id,
+            || self.active_vm_id(),
+            || self.deps.panel.active_cleared(),
+        )
+        .err();
         // Second half of the double delete: the PG mirror row. A failure is
         // queued by the mirror (persistent) and reported, never ignored.
         let pg = self.deps.mirror.delete(id).await;
@@ -941,6 +943,9 @@ impl SlotLifecycle {
         extra.set("deleted", id);
         extra.set("trash_entry", entry.entry.clone());
         extra.set("trash_expires_at_ms", entry.expires_at_ms as f64);
+        if let Some(err) = active_pointer_error {
+            extra.set("active_pointer_error", err);
+        }
         if gone.reclaim_pending {
             extra.set("reclaim_pending", true);
         }

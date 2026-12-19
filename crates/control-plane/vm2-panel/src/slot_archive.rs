@@ -554,13 +554,57 @@ pub fn archive_slot(
 }
 
 /// One parsed entry from `<data_dir>/archive/slots/`.
+const ARCHIVE_LOCK_STRIPES: usize = 64;
+
+fn archive_dir_lock(dir: &Path) -> std::sync::MutexGuard<'static, ()> {
+    static LOCKS: std::sync::OnceLock<Vec<std::sync::Mutex<()>>> = std::sync::OnceLock::new();
+    let table = LOCKS.get_or_init(|| {
+        (0..ARCHIVE_LOCK_STRIPES)
+            .map(|_| std::sync::Mutex::new(()))
+            .collect()
+    });
+    let key = dir.to_string_lossy();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in key.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    table[(h as usize) % ARCHIVE_LOCK_STRIPES]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_archive_record_strict(rec_path: &Path) -> Result<Value, String> {
+    let raw = fs::read_to_string(rec_path)
+        .map_err(|e| format!("read {} failed: {e}", rec_path.display()))?;
+    let doc: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse {} failed: {e}", rec_path.display()))?;
+    if !doc.is_object() {
+        return Err(format!(
+            "archive record {} is not a JSON object",
+            rec_path.display()
+        ));
+    }
+    Ok(doc)
+}
+
 #[derive(Clone, Debug)]
 pub struct ArchiveEntry {
     pub slot_id: String,
     pub at_ms: i64,
     pub dir: PathBuf,
     pub record: Value,
+    /// Non-`None` when `record.json` could not be read or parsed as a JSON object (`P1-6 / N2`).
+    pub record_error: Option<String>,
     pub bytes: u64,
+}
+
+/// Structured outcome of [`prune_slot_archives_checked`] (`P1-6 / N2`).
+#[derive(Clone, Debug, Default)]
+pub struct PruneReport {
+    pub removed: usize,
+    pub freed: u64,
+    pub skipped_errors: Vec<String>,
 }
 
 fn dir_size_bytes(dir: &Path) -> u64 {
@@ -612,16 +656,17 @@ pub fn list_slot_archive_records(
                 continue;
             };
             let rec_path = path.join("record.json");
-            let record = fs::read_to_string(&rec_path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .unwrap_or_else(|| json!({ "slot_id": slot_id }));
+            let (record, record_error) = match read_archive_record_strict(&rec_path) {
+                Ok(doc) => (doc, None),
+                Err(err) => (json!({ "slot_id": slot_id }), Some(err)),
+            };
             let bytes = dir_size_bytes(&path);
             entries.push(ArchiveEntry {
                 slot_id,
                 at_ms,
                 dir: path,
                 record,
+                record_error,
                 bytes,
             });
         }
@@ -671,32 +716,78 @@ pub fn has_pending_deferred_remote(record: &Value) -> bool {
     false
 }
 
+/// Prune archive directories older than `max_age_days` or exceeding `max_bytes`, returning a
+/// full [`PruneReport`] including any unreadable/corrupt archive errors (`P1-6 / N2`).
+///
+/// Safety invariants:
+/// - Archives with pending B4 `deferred_remote` cleanup work are NEVER pruned until cleared.
+/// - Archives whose `record.json` cannot be read or parsed as a JSON object are kept untouched
+///   (fail-closed) and their error is surfaced in `skipped_errors` + logged!
+/// - Re-reads `record.json` strictly under the shared per-archive lock (`archive_dir_lock`)
+///   coordinating with [`update_slot_archive_record`] and [`mark_deferred_remote_cleared`]
+///   immediately before removing any directory!
+pub fn prune_slot_archives_checked(
+    root: &Path,
+    now_ms: i64,
+    max_age_days: u64,
+    max_bytes: u64,
+) -> PruneReport {
+    let cutoff = now_ms.saturating_sub((max_age_days as i64) * 86_400 * 1000);
+    let mut entries = list_slot_archive_records(root, false, 0); // oldest first
+    let mut report = PruneReport::default();
+    let mut remaining_bytes: u64 = entries.iter().map(|e| e.bytes).sum();
+    for entry in entries.drain(..) {
+        if let Some(err) = entry.record_error {
+            tracing::warn!(
+                dir = %entry.dir.display(),
+                error = %err,
+                "[slot-archive] keeping unreadable/corrupt archive fail-closed during retention pruning"
+            );
+            report.skipped_errors.push(err);
+            continue;
+        }
+        if has_pending_deferred_remote(&entry.record) {
+            continue;
+        }
+        if entry.at_ms < cutoff || remaining_bytes > max_bytes {
+            let _guard = archive_dir_lock(&entry.dir);
+            if !entry.dir.exists() {
+                continue;
+            }
+            let fresh_doc = match read_archive_record_strict(&entry.dir.join("record.json")) {
+                Ok(doc) => doc,
+                Err(err) => {
+                    tracing::warn!(
+                        dir = %entry.dir.display(),
+                        error = %err,
+                        "[slot-archive] keeping archive fail-closed: recheck read/parse failed before prune"
+                    );
+                    report.skipped_errors.push(err);
+                    continue;
+                }
+            };
+            if has_pending_deferred_remote(&fresh_doc) {
+                continue;
+            }
+            if fs::remove_dir_all(&entry.dir).is_ok() {
+                report.removed += 1;
+                report.freed += entry.bytes;
+                remaining_bytes = remaining_bytes.saturating_sub(entry.bytes);
+            }
+        }
+    }
+    report
+}
+
 /// Prune archive directories older than `max_age_days` or exceeding `max_bytes`.
-/// P1-4: Archives with pending B4 `deferred_remote` cleanup work are NEVER pruned until cleared.
 pub fn prune_slot_archives(
     root: &Path,
     now_ms: i64,
     max_age_days: u64,
     max_bytes: u64,
 ) -> (usize, u64) {
-    let cutoff = now_ms.saturating_sub((max_age_days as i64) * 86_400 * 1000);
-    let mut entries = list_slot_archive_records(root, false, 0); // oldest first
-    let mut removed = 0usize;
-    let mut freed = 0u64;
-    let mut remaining_bytes: u64 = entries.iter().map(|e| e.bytes).sum();
-    for entry in entries.drain(..) {
-        if has_pending_deferred_remote(&entry.record) {
-            continue;
-        }
-        if entry.at_ms < cutoff || remaining_bytes > max_bytes {
-            if fs::remove_dir_all(&entry.dir).is_ok() {
-                removed += 1;
-                freed += entry.bytes;
-                remaining_bytes = remaining_bytes.saturating_sub(entry.bytes);
-            }
-        }
-    }
-    (removed, freed)
+    let rep = prune_slot_archives_checked(root, now_ms, max_age_days, max_bytes);
+    (rep.removed, rep.freed)
 }
 
 /// List archived slots that still have an uncleared `deferred_remote` marker (`B4` reconciler).
@@ -736,6 +827,7 @@ pub fn list_deferred_remote_records(archive_root: &Path) -> Vec<Value> {
 
 /// Mark an archive directory's `deferred_remote` entry cleared once B4 destroys the remote slot.
 pub fn mark_deferred_remote_cleared(archive_dir: &Path, now_ms: i64) -> Result<bool, String> {
+    let _guard = archive_dir_lock(archive_dir);
     let rec_path = archive_dir.join("record.json");
     let raw = fs::read_to_string(&rec_path)
         .map_err(|e| format!("read {} failed: {e}", rec_path.display()))?;
@@ -772,6 +864,7 @@ pub fn update_slot_archive_record(
     final_meta: Option<&Value>,
     deferred_remote: Option<&Value>,
 ) -> Result<(), String> {
+    let _guard = archive_dir_lock(archive_dir);
     let rec_path = archive_dir.join("record.json");
     let raw = fs::read_to_string(&rec_path)
         .map_err(|e| format!("read {} failed: {e}", rec_path.display()))?;
@@ -985,12 +1078,37 @@ mod tests {
         .unwrap();
 
         let root = slot_archive_root(&tmp);
+        // Round 9 P1-6 (N2): Corrupt/unreadable archive record MUST be preserved fail-closed even
+        // when over-age AND over-budget, and the error MUST be surfaced!
+        let corrupt = archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-corrupt-rec", "node_id": "node-1" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-corrupt-rec" } }),
+            None,
+            &json!({ "run_id": "run-corrupt" }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+        fs::write(corrupt.dir.join("record.json"), b"{corrupt json").unwrap();
+
         let now_ms = 1_800_000_000_000i64;
-        let (removed, _) = prune_slot_archives(&root, now_ms, 1, 0);
-        assert_eq!(removed, 1, "only cleared archive may be pruned");
+        let report = prune_slot_archives_checked(&root, now_ms, 1, 0);
+        assert_eq!(
+            report.removed, 1,
+            "only cleared readable archive may be pruned"
+        );
+        assert!(
+            !report.skipped_errors.is_empty(),
+            "P1-6/N2: corrupt archive read/parse error must be surfaced in PruneReport"
+        );
         assert!(
             pending.dir.exists(),
             "P1-4: pending B4 archive must be retained through age & size pruning"
+        );
+        assert!(
+            corrupt.dir.exists(),
+            "P1-6/N2: corrupt/unreadable archive must be preserved fail-closed through pruning"
         );
         assert!(
             !cleared.dir.exists(),

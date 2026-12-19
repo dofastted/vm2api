@@ -19,8 +19,7 @@ use std::time::Duration;
 use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
 use vm2_panel::handlers::slots::slot_lifecycle_routes::SlotLifecycleBundle;
 use vm2_panel::slot_archive::{
-    DEFAULT_ARCHIVE_MAX_AGE_DAYS, DEFAULT_ARCHIVE_MAX_BYTES, prune_slot_archives,
-    slot_archive_root, slot_archive_usage,
+    DEFAULT_ARCHIVE_MAX_AGE_DAYS, DEFAULT_ARCHIVE_MAX_BYTES, slot_archive_root, slot_archive_usage,
 };
 use vm2_panel::slot_judge::{SlotJudge, SlotJudgeRuntime};
 use vm2_panel::slot_reconciler::{SlotReconcileRuntime, SlotReconciler};
@@ -662,18 +661,22 @@ impl SlotRetireRuntime for GatewaySlotRetireRuntime {
                 model_scope: None,
             });
         }
-        // P1-5: Serialize `active.json` clear through the shared pointer lock, rechecking the
-        // live pointer inside the lock so concurrent activation/recreation is never lost.
+        // P1-5 + P2-2 (N3): Serialize `active.json` clear through the shared pointer lock, emit
+        // `active_cleared()` ONLY after confirmed removal on disk, and surface lock/unlink errors.
         let active_path = self.slots.project_root.join("vms").join("active.json");
         let active_str = active_path.to_string_lossy().into_owned();
-        let _ = vm2_slot::vm_file::with_active_pointer_lock(&active_str, |locked_path| {
-            if crate::cp_wire::panel::active_vm_id(&self.slots.project_root).as_deref()
-                == Some(vm_id)
-            {
-                let _ = std::fs::remove_file(locked_path);
-                self.slots.lifecycle.deps.panel.active_cleared();
-            }
-        });
+        if let Err(err) = vm2_slot::vm_file::clear_active_pointer_if_matches(
+            &active_str,
+            vm_id,
+            || crate::cp_wire::panel::active_vm_id(&self.slots.project_root),
+            || self.slots.lifecycle.deps.panel.active_cleared(),
+        ) {
+            tracing::warn!(
+                vm_id,
+                error = %err,
+                "[slot-retire] failed to clear active.json pointer; leaving runtime state unchanged for retry"
+            );
+        }
         let chat = self
             .slots
             .project_root
@@ -1220,23 +1223,40 @@ async fn d3_delete_pg_setting_if_matches(
     Ok(true)
 }
 
-/// Atomically re-compare and remove file-backed `vms/active.json` for D3 repair (`P1-4` + `P1-5`):
+/// Read `vms/active.json` in ONE single atomic file read (`P2-1`), returning `(active_vm_id, raw)`
+/// only when the read succeeds and parses a non-empty `active_vm` string.
+fn read_active_vm_file_snapshot(project_root: &std::path::Path) -> Option<(String, String)> {
+    let raw = std::fs::read_to_string(project_root.join("vms").join("active.json")).ok()?;
+    let doc: Value = serde_json::from_str(&raw).ok()?;
+    let id = doc
+        .get("active_vm")
+        .or_else(|| doc.get("vm_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some((id.to_owned(), raw))
+}
+
+/// Atomically re-compare and remove file-backed `vms/active.json` for D3 repair (`P1-4` + `P1-5` + `P2-1`):
 /// holds the shared `active.json` pointer lock (`vm2_slot::vm_file::with_active_pointer_lock`)
 /// shared with ALL `active.json` writers/clearers (`create`, `remove`, `retire`, `activate`,
 /// `deactivate`), and INSIDE that lock rechecks:
 /// 1. slot absence (`slot_exists()` must be `Ok(false)` — rejects same-ID recreation!),
-/// 2. exact scanned pointer raw content (`expected_raw_value` when provided — rejects pointer
-///    version/timestamp updates from create/recreate!), AND
+/// 2. exact scanned pointer raw content (`expected_raw_value` is REQUIRED — never skips version
+///    comparison!), AND
 /// 3. parsed `active_vm_id == Some(expected_vm_id)`,
 ///
 /// propagating any non-`NotFound` unlink error and invoking `on_cleared` while holding the lock!
 fn d3_remove_active_vm_file_if_matches(
     project_root: &std::path::Path,
     expected_vm_id: &str,
-    expected_raw_value: Option<&str>,
+    expected_raw_value: &str,
     slot_exists: impl FnOnce() -> Result<bool, String>,
     on_cleared: impl FnOnce(),
 ) -> Result<bool, String> {
+    if expected_raw_value.is_empty() {
+        return Err("d3_missing_raw_value_for_active_file".to_owned());
+    }
     let active_path = project_root.join("vms").join("active.json");
     let active_str = active_path.to_string_lossy().into_owned();
     vm2_slot::vm_file::with_active_pointer_lock(&active_str, |locked_path| {
@@ -1253,9 +1273,7 @@ fn d3_remove_active_vm_file_if_matches(
                 ));
             }
         };
-        if let Some(exp_raw) = expected_raw_value
-            && live_raw != exp_raw
-        {
+        if live_raw != expected_raw_value {
             return Ok(false);
         }
         if crate::cp_wire::panel::active_vm_id(project_root).as_deref() != Some(expected_vm_id) {
@@ -1481,29 +1499,21 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                 }));
             }
         }
-        if let Some(active) = crate::cp_wire::panel::active_vm_id(&self.slots.project_root)
+        // P2-1: Parse BOTH active slot ID AND exact raw content from ONE single read of
+        // `vms/active.json`; if that read fails, emit NO repairable D3 item!
+        if let Some((active, active_raw)) = read_active_vm_file_snapshot(&self.slots.project_root)
             && !disk_ids.contains(&active)
             && !active.starts_with("gemini-")
             && !active.starts_with("gemini:")
         {
-            let active_raw =
-                std::fs::read_to_string(self.slots.project_root.join("vms").join("active.json"))
-                    .ok();
-            // P1-9 (N5) + P1-5: Explicitly tag file-backed `vms/active.json` with `source: "file"`
-            // and exact scanned `raw_value` so D3 repair compares pointer version inside lock!
-            let mut item = json!({
+            items.push(json!({
                 "check": "D3",
                 "id": active,
                 "source": "file",
                 "kind": "active_vm_file",
+                "raw_value": active_raw,
                 "detail": "active.json points to non-existent slot",
-            });
-            if let Some(raw) = active_raw
-                && let Some(obj) = item.as_object_mut()
-            {
-                obj.insert("raw_value".into(), json!(raw));
-            }
-            items.push(item);
+            }));
         }
         if let Ok(c) = self.store.db().heavy().await
             && let Ok(rows) = c
@@ -2011,7 +2021,13 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                 }
                 if source == Some("file") || kind == "active_vm_file" || kind == "active_vm:default"
                 {
-                    let expected_raw = item.get("raw_value").and_then(Value::as_str);
+                    // P2-1: Require the exact scanned `raw_value` for file-backed D3 repair
+                    // (never skip pointer version comparison!).
+                    let expected_raw = item
+                        .get("raw_value")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "d3_missing_raw_value_for_active_file".to_owned())?;
                     let removed = d3_remove_active_vm_file_if_matches(
                         &self.slots.project_root,
                         vm_id,
@@ -2040,13 +2056,18 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
             }
             "H1" => {
                 let root = slot_archive_root(&self.data_dir);
-                let pruned = prune_slot_archives(
+                let rep = vm2_panel::slot_archive::prune_slot_archives_checked(
                     &root,
                     now_ms(),
                     DEFAULT_ARCHIVE_MAX_AGE_DAYS,
                     DEFAULT_ARCHIVE_MAX_BYTES,
                 );
-                Ok(json!({ "fixed": true, "check": "H1", "pruned": pruned }))
+                Ok(json!({
+                    "fixed": true,
+                    "check": "H1",
+                    "pruned": [rep.removed, rep.freed],
+                    "skipped_errors": rep.skipped_errors,
+                }))
             }
             // E1 is strictly report-only — NEVER delete PG rows for E1.
             "E1" => Err("E1 is strictly report-only and cannot be repaired".into()),
@@ -2190,12 +2211,18 @@ pub fn register_jobs(runner: &Arc<JobRunner>, bundle: Arc<SlotLifecycleBundle>) 
             async move {
                 let _ = r.sweep_in_flight().await;
                 let root = slot_archive_root(&dir);
-                let _ = prune_slot_archives(
+                let rep = vm2_panel::slot_archive::prune_slot_archives_checked(
                     &root,
                     now_ms(),
                     DEFAULT_ARCHIVE_MAX_AGE_DAYS,
                     DEFAULT_ARCHIVE_MAX_BYTES,
                 );
+                if !rep.skipped_errors.is_empty() {
+                    tracing::warn!(
+                        skipped_errors = ?rep.skipped_errors,
+                        "[slot-retire-sweep] kept unreadable/corrupt archive(s) fail-closed during retention pruning"
+                    );
+                }
                 Ok(JobOutcome::Done)
             }
         }),
@@ -3400,6 +3427,86 @@ mod tests {
                 "P1-8/N4: Gemini explicitly-bound key must include B in allowed_pool_ids"
             );
 
+            // 4d6. Round 9 P2-3 (N4): Mixed-case `group_type = 'Gemini'` with explicit default
+            // binding `A`, UNRELATED legacy pointer `C` (`pool_cccccccc`), migrating to a
+            // legacy-shaped destination `B` (`pool_bbbbbbbb`) MUST preserve `vm_pool_id = C`!
+            let gem_mc_src = "pool_aa991111";
+            let gem_mc_dst = "pool_bb992222";
+            let gem_mc_unrelated = "pool_cc993333";
+            c.execute(
+                "INSERT INTO scheduler_pools (id, slug, name, created_at, updated_at) \
+                 VALUES ($1, 'gem-mc-src', 'Gem MC Src', $3, $3), ($2, 'gem-mc-dst', 'Gem MC Dst', $3, $3)",
+                &[&gem_mc_src, &gem_mc_dst, &now_iso],
+            )
+            .await
+            .unwrap();
+            let raw_gem_mc = "sk-r9-gemini-mixed-case-test";
+            let hash_gem_mc = gw.auth.hash_api_key(raw_gem_mc);
+            let gem_mc_kid = "ak-r9-gem-mixed-case";
+            c.execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, key_prefix, status, group_type, vm_pool_id, default_pool_id, created_at) \
+                 VALUES ($1, 'gem-mixed-case', $2, $3, 'sk-r9-gm', 'active', 'Gemini', $4, $5, $6)",
+                &[
+                    &gem_mc_kid,
+                    &raw_gem_mc,
+                    &hash_gem_mc,
+                    &gem_mc_unrelated,
+                    &gem_mc_src,
+                    &now_iso,
+                ],
+            )
+            .await
+            .unwrap();
+            c.execute(
+                "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at) \
+                 VALUES ($1, $2, 1, $3)",
+                &[&gem_mc_kid, &gem_mc_src, &now_iso],
+            )
+            .await
+            .unwrap();
+            let req_gem_mc = axum::http::Request::builder()
+                .method("DELETE")
+                .uri(format!(
+                    "/api/panel/pools/{gem_mc_src}?migrate_to_pool_id={gem_mc_dst}"
+                ))
+                .header("authorization", "Bearer test-master-secret")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp_gem_mc = app1.clone().oneshot(req_gem_mc).await.unwrap();
+            assert_eq!(resp_gem_mc.status(), axum::http::StatusCode::OK);
+            let gmc_row = c
+                .query_one(
+                    "SELECT default_pool_id, vm_pool_id FROM api_keys WHERE id = $1",
+                    &[&gem_mc_kid],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                gmc_row.get::<_, Option<String>>("default_pool_id").as_deref(),
+                Some(gem_mc_dst),
+                "P2-3/N4: mixed-case 'Gemini' default_pool_id must migrate to B"
+            );
+            assert_eq!(
+                gmc_row.get::<_, Option<String>>("vm_pool_id").as_deref(),
+                Some(gem_mc_unrelated),
+                "P2-3/N4: mixed-case 'Gemini' unrelated legacy vm_pool_id=C must NOT be rewritten to B!"
+            );
+            let gmc_auth = gateway_store::AuthStore::authenticate_api_key(
+                gw2.auth.as_ref(),
+                raw_gem_mc,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                gmc_auth
+                    .tier_policy
+                    .as_ref()
+                    .and_then(|tp| tp.get("default_pool_id"))
+                    .and_then(Value::as_str),
+                Some(gem_mc_dst)
+            );
+
             // 4e. P1-4 (P1-9 / N5): D3 producer-consumer alignment + exact scanned raw_value
             // compare-and-delete + file removal error propagation!
             let d3_file_item = json!({
@@ -3562,7 +3669,7 @@ mod tests {
                 d3_remove_active_vm_file_if_matches(
                     &root_for_d3,
                     "vm-orphan-old",
-                    Some(r#"{"active_vm":"vm-orphan-old"}"#),
+                    r#"{"active_vm":"vm-orphan-old"}"#,
                     || Ok(false),
                     move || {
                         cleared_ref.store(true, std::sync::atomic::Ordering::Release);
@@ -3591,17 +3698,31 @@ mod tests {
                 "P1-6/N2: newly activated live slot pointer must remain intact"
             );
 
-            // Round 8 P1-5: Same-ID recreation racing D3 — BOTH updated pointer version (new
-            // `updated_at`) AND slot presence recheck inside lock MUST preserve the live pointer!
-            std::fs::write(
-                &active_json,
-                r#"{"active_vm":"vm-recreated","updated_at":"2026-01-01T12:00:05Z"}"#,
-            )
-            .unwrap();
+            // Round 8 P1-5 + Round 9 P2-1: Same-ID recreation racing D3 — single-read snapshot,
+            // required `raw_value` (empty rejected!), updated pointer version, and slot presence
+            // recheck inside lock ALL preserve the live pointer!
+            let rec_raw = r#"{"active_vm":"vm-recreated","updated_at":"2026-01-01T12:00:05Z"}"#;
+            std::fs::write(&active_json, rec_raw).unwrap();
+            assert_eq!(
+                read_active_vm_file_snapshot(&d3_err_root),
+                Some(("vm-recreated".to_owned(), rec_raw.to_owned())),
+                "P2-1: single atomic read must return both active_vm ID and exact raw content"
+            );
+            assert!(
+                d3_remove_active_vm_file_if_matches(
+                    &d3_err_root,
+                    "vm-recreated",
+                    "",
+                    || Ok(false),
+                    || panic!("must not clear without raw_value"),
+                )
+                .is_err(),
+                "P2-1: missing/empty raw_value must fail closed"
+            );
             let same_id_ver_mismatch = d3_remove_active_vm_file_if_matches(
                 &d3_err_root,
                 "vm-recreated",
-                Some(r#"{"active_vm":"vm-recreated","updated_at":"2026-01-01T11:00:00Z"}"#),
+                r#"{"active_vm":"vm-recreated","updated_at":"2026-01-01T11:00:00Z"}"#,
                 || Ok(false),
                 || panic!("must not clear when pointer version changed"),
             )
@@ -3613,7 +3734,7 @@ mod tests {
             let same_id_recreated = d3_remove_active_vm_file_if_matches(
                 &d3_err_root,
                 "vm-recreated",
-                Some(r#"{"active_vm":"vm-recreated","updated_at":"2026-01-01T12:00:05Z"}"#),
+                rec_raw,
                 || Ok(true),
                 || panic!("must not clear when slot exists inside lock"),
             )

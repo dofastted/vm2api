@@ -274,8 +274,19 @@ pub fn build_verify_remote_dir_generation_script(
     )
 }
 
+/// Outcome of [`build_verify_remote_dir_generation_script`] (`P1-2`): strictly distinguishes a
+/// verified on-disk generation match from an absent directory so an absent directory is NEVER
+/// treated as a generation match when a live container exists without an archived container ID!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteDirGenerationCheck {
+    Matched,
+    Absent,
+}
+
 /// Interpret the output of [`build_verify_remote_dir_generation_script`] fail-closed.
-pub fn parse_verify_remote_dir_generation_outcome(stdout: &str) -> ClusterResult<()> {
+pub fn parse_verify_remote_dir_generation_outcome(
+    stdout: &str,
+) -> ClusterResult<RemoteDirGenerationCheck> {
     let token = stdout
         .lines()
         .rev()
@@ -283,18 +294,22 @@ pub fn parse_verify_remote_dir_generation_outcome(stdout: &str) -> ClusterResult
         .find(|l| !l.is_empty())
         .unwrap_or("");
     match token {
-        "ABSENT" | "MATCH" => Ok(()),
-        other => parse_atomic_b4_dir_cleanup_outcome(other).map(|_| ()),
+        "MATCH" => Ok(RemoteDirGenerationCheck::Matched),
+        "ABSENT" => Ok(RemoteDirGenerationCheck::Absent),
+        other => {
+            parse_atomic_b4_dir_cleanup_outcome(other).map(|_| RemoteDirGenerationCheck::Matched)
+        }
     }
 }
 
-/// Build ONE single atomic remote shell script (`P1-3`) that:
+/// Build ONE single atomic remote shell script (`P1-2` + `P1-3`) that:
 /// 1. **Requires** acquiring the shared per-slot `flock` (`remote_slot_lock_path`) — NEVER
 ///    proceeds if `flock` is unavailable or held by a concurrent creator;
 /// 2. When `container_name` is given, **requires** Docker inspect to unambiguously confirm
-///    container absence naming the exact target container — NEVER treats generic errors like
-///    `dial unix /var/run/docker.sock: connect: no such file or directory` or `context not found`
-///    as container absence;
+///    container absence naming the exact target container (end-anchored — prefix-sharing names
+///    like `No such object: kin-A2` or `No such container: kin-A-egress` NEVER match `kin-A`, and
+///    generic errors like `dial unix /var/run/docker.sock: connect: no such file or directory` or
+///    `context not found` always defer!);
 /// 3. **Requires** a regular, readable durable generation marker (`REMOTE_SLOT_GEN_FILE`) matching
 ///    `expected_generation` byte-for-byte — NEVER falls back to directory `mtime` or accepts a
 ///    missing/unreadable marker!
@@ -321,10 +336,16 @@ pub fn build_atomic_b4_dir_cleanup_script(
              INSPECT_RC=$?; \
              set -e; \
              if [ \"$INSPECT_RC\" -eq 0 ]; then echo CONTAINER_LIVE; exit 0; fi; \
-             case \"$INSPECT_OUT\" in \
-               *\"No such container: $CNAME\"*|*\"No such object: $CNAME\"*|*\"no such container: $CNAME\"*|*\"no such object: $CNAME\"*) ;; \
-               *) echo DOCKER_INSPECT_FAILED; exit 0 ;; \
-             esac; ",
+             MATCHED_MISSING=0; \
+             OLD_IFS=\"$IFS\"; IFS='\n'; \
+             for LINE in $INSPECT_OUT; do \
+               LINE=$(printf '%s' \"$LINE\" | tr -d '\\r'); \
+               case \"$LINE\" in \
+                 *\"No such container: $CNAME\"|*\"No such object: $CNAME\"|*\"no such container: $CNAME\"|*\"no such object: $CNAME\") MATCHED_MISSING=1 ;; \
+               esac; \
+             done; \
+             IFS=\"$OLD_IFS\"; \
+             if [ \"$MATCHED_MISSING\" -ne 1 ]; then echo DOCKER_INSPECT_FAILED; exit 0; fi; ",
             c = shell_quote(cn)
         )
     } else {
@@ -410,7 +431,7 @@ async fn verify_remote_slot_dir_generation(
     s: &NodeSession,
     vm_id: &str,
     expected_generation: Option<&str>,
-) -> ClusterResult<()> {
+) -> ClusterResult<RemoteDirGenerationCheck> {
     let dir = remote_slot_dir(&s.host, vm_id);
     let lock_path = remote_slot_lock_path(&dir, vm_id);
     let script = build_verify_remote_dir_generation_script(&dir, &lock_path, expected_generation);
@@ -543,7 +564,7 @@ pub trait DeferredRemoteBackend: Send + Sync {
         &self,
         vm_id: &str,
         expected_generation: Option<&str>,
-    ) -> ClusterResult<()>;
+    ) -> ClusterResult<RemoteDirGenerationCheck>;
     async fn remove_container_by_id(&self, live_cid: &str) -> ClusterResult<()>;
     async fn release_remote_egress_verified(
         &self,
@@ -596,8 +617,12 @@ fn build_verified_pending_network(
         .map(str::to_owned);
     if let Some(ref owner) = owner_vm {
         if owner != vm_id {
-            // Owned by another slot; do not touch.
-            return Ok(None);
+            // P1-5 (N1): NEVER collapse a conflicting owner into `Ok(None)` — defer fail-closed!
+            return Err(ClusterError::new(
+                409,
+                "remote_network_owner_mismatch",
+                format!("远端网络 {name} 归属槽位 {owner} 与待清理槽位 {vm_id} 冲突，延迟清理"),
+            ));
         }
         return Ok(Some(PendingRemoteNetwork {
             id: id.to_owned(),
@@ -683,11 +708,23 @@ pub async fn destroy_deferred_remote_slot_with_backend<B: DeferredRemoteBackend>
                         "远端容器缺少不可变容器 ID，拒绝按名称删除",
                     )
                 })?;
-            // P1-3: Verify the remote directory generation marker under shared flock BEFORE
-            // mutating any container or network!
-            backend
+            // P1-2 / P1-3: Verify the remote directory generation marker under shared flock BEFORE
+            // mutating any container or network! Strictly distinguish `Absent` from `Matched`:
+            // NEVER treat an absent directory as a generation match when a live container exists
+            // without a verified archived container ID!
+            let dir_check = backend
                 .verify_remote_slot_dir_generation(vm_id, dir_generation.as_deref())
                 .await?;
+            let has_archived_cid = expected_container_id
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if dir_check == RemoteDirGenerationCheck::Absent && !has_archived_cid {
+                return Err(ClusterError::new(
+                    409,
+                    "remote_slot_live_container_dir_absent_unverifiable",
+                    "远端容器仍存在但槽目录已消失且归档缺少容器 ID，无法确认世代归属，拒绝清理",
+                ));
+            }
             let net = i
                 .pointer("/HostConfig/NetworkMode")
                 .and_then(Value::as_str)
@@ -769,7 +806,7 @@ where
         &self,
         vm_id: &str,
         expected_generation: Option<&str>,
-    ) -> ClusterResult<()> {
+    ) -> ClusterResult<RemoteDirGenerationCheck> {
         verify_remote_slot_dir_generation(self.session, vm_id, expected_generation).await
     }
     async fn remove_container_by_id(&self, live_cid: &str) -> ClusterResult<()> {
@@ -853,11 +890,20 @@ where
     .await
 }
 
-/// `P1-4`: Release a verified remote egress network strictly by its immutable network ID,
-/// rechecking ID & slot ownership before removal and distinguishing confirmed absence or
-/// intentional shared-network occupancy from a blocked per-slot release.
-pub async fn release_remote_egress_by_id(
-    s: &NodeSession,
+/// `P1-3` + `P1-5 (N1)`: Release a verified remote egress network strictly by its immutable
+/// network ID using any [`vm2_slot::docker_engine::Engine`], enforcing:
+/// 1. For private networks, BOTH the persisted `owner_vm_id` AND the live network's
+///    `Labels["kin.egress.vm"]` MUST equal the requested `vm_id` (deferring any cross-owner or
+///    conflicting record fail-closed!).
+/// 2. Any per-slot egress helper container MUST pass ownership label verification
+///    (`kin.egress == "1"` and `kin.egress.vm == vm_id`) and is removed strictly by its verified
+///    **immutable container ID** (never by reusable name!).
+/// 3. Network deletion uses [`vm2_slot::docker_engine::Engine::remove_network_strict`] so HTTP
+///    403 and 409 are NEVER silently mapped to `released: true`!
+pub async fn release_remote_egress_by_id_with_engine<
+    C: vm2_slot::docker_engine::DockerConnector,
+>(
+    docker: &vm2_slot::docker_engine::Engine<C>,
     vm_id: &str,
     net: &PendingRemoteNetwork,
 ) -> ClusterResult<Value> {
@@ -868,12 +914,24 @@ pub async fn release_remote_egress_by_id(
             "远端网络缺少不可变网络 ID，拒绝按名称删除",
         ));
     }
-    let Some(info) = s
-        .docker
-        .inspect_network(&net.id)
-        .await
-        .map_err(engine_err)?
-    else {
+    // P1-5 (N1): Persisted owner on a private network MUST match the requested `vm_id`!
+    if let Some(ref exp_owner) = net.owner_vm_id
+        && exp_owner != vm_id
+    {
+        return Err(ClusterError::new(
+            409,
+            "remote_network_owner_mismatch",
+            format!("持久化远端网络归属槽位 {exp_owner} 与当前待清理槽位 {vm_id} 不一致，拒绝删除"),
+        ));
+    }
+    if !net.shared && net.owner_vm_id.as_deref() != Some(vm_id) {
+        return Err(ClusterError::new(
+            409,
+            "remote_network_owner_mismatch",
+            format!("私有远端网络缺少匹配的归属槽位 {vm_id}，拒绝删除"),
+        ));
+    }
+    let Some(info) = docker.inspect_network(&net.id).await.map_err(engine_err)? else {
         return Ok(json!({"released": false, "absent": true, "network_id": net.id}));
     };
     let info = crate::js::to_serde(&info);
@@ -891,24 +949,25 @@ pub async fn release_remote_egress_by_id(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|x| !x.is_empty());
-    if let Some(ref exp_owner) = net.owner_vm_id {
-        if label_owner != Some(exp_owner.as_str()) {
-            return Err(ClusterError::new(
-                409,
-                "remote_network_owner_mismatch",
-                "远端网络归属槽标签与归档记录不一致，拒绝删除",
-            ));
-        }
-    } else if let Some(actual_owner) = label_owner
+    // P1-5 (N1): Live owner label MUST match requested `vm_id` whenever present OR on any private
+    // network!
+    if let Some(actual_owner) = label_owner
         && actual_owner != vm_id
     {
         return Err(ClusterError::new(
             409,
             "remote_network_owner_mismatch",
-            "远端网络归属其他槽位，拒绝删除",
+            format!("远端网络归属槽标签 {actual_owner} 与当前待清理槽位 {vm_id} 不一致，拒绝删除"),
         ));
     }
-    let owned = label_owner.is_some() || live_name.starts_with("kin-eg-");
+    if !net.shared && label_owner != Some(vm_id) {
+        return Err(ClusterError::new(
+            409,
+            "remote_network_owner_mismatch",
+            format!("私有远端网络缺少归属槽标签 {vm_id}，拒绝删除"),
+        ));
+    }
+    let owned = label_owner == Some(vm_id) || (net.shared && live_name.starts_with("kin-eg-"));
     if !owned {
         return Ok(json!({"released": false, "reason": "not_owned"}));
     }
@@ -930,22 +989,137 @@ pub async fn release_remote_egress_by_id(
             "network_id": net.id,
         }));
     }
-    if let Some(owner) = label_owner {
-        let helper = format!("{}-egress", container_name(owner));
-        if s.docker
+    // P1-5 (N1): Inspect the per-slot egress helper container's labels & immutable ID first, and
+    // remove strictly by its verified immutable container ID (NEVER by reusable name!).
+    if label_owner == Some(vm_id) {
+        let helper = format!("{}-egress", container_name(vm_id));
+        if let Some(hinfo) = docker
             .inspect_container(&helper)
             .await
             .map_err(engine_err)?
-            .is_some()
         {
-            s.docker
-                .remove_container(&helper, true, true)
+            let hdoc = crate::js::to_serde(&hinfo);
+            let helper_id = hdoc
+                .get("Id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ClusterError::new(
+                        409,
+                        "remote_helper_id_missing",
+                        "远端出口辅助容器缺少不可变容器 ID，拒绝按名称删除",
+                    )
+                })?;
+            let helper_vm = hdoc
+                .pointer("/Config/Labels/kin.egress.vm")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            let helper_marker = hdoc
+                .pointer("/Config/Labels/kin.egress")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if helper_vm != Some(vm_id) || helper_marker != Some("1") {
+                return Err(ClusterError::new(
+                    409,
+                    "remote_helper_owner_mismatch",
+                    format!(
+                        "远端出口辅助容器 {helper} 标签不匹配当前槽位 {vm_id}，疑似已被替换，拒绝删除"
+                    ),
+                ));
+            }
+            docker
+                .remove_container(helper_id, true, true)
                 .await
-                .map_err(engine_err)?;
+                .map_err(|e| {
+                    if e.is_missing(Missing::Container) {
+                        ClusterError::new(
+                            409,
+                            "remote_helper_replaced",
+                            "远端出口辅助容器在删除时消失或已被替换",
+                        )
+                    } else {
+                        engine_err(e)
+                    }
+                })?;
         }
     }
-    s.docker.remove_network(&net.id).await.map_err(engine_err)?;
-    Ok(json!({"released": true, "network": net.name, "network_id": net.id}))
+    // P1-3: Strictly distinguish 204/404 from 403/409 so B4 NEVER clears when Docker refuses DELETE!
+    match docker
+        .remove_network_strict(&net.id)
+        .await
+        .map_err(engine_err)?
+    {
+        vm2_slot::docker_engine::NetworkDeleteOutcome::Removed => Ok(json!({
+            "released": true,
+            "network": net.name,
+            "network_id": net.id,
+        })),
+        vm2_slot::docker_engine::NetworkDeleteOutcome::NotFound => Ok(json!({
+            "released": false,
+            "absent": true,
+            "network_id": net.id,
+        })),
+        vm2_slot::docker_engine::NetworkDeleteOutcome::InUseOrForbidden(status) => {
+            // Re-inspect by immutable ID to distinguish a concurrent disappearance or an
+            // intentional shared network from a blocked release (403/409 on private or forbidden).
+            if status == 409 && net.shared && label_owner.is_none() {
+                let recheck = docker.inspect_network(&net.id).await.map_err(engine_err)?;
+                match recheck {
+                    None => {
+                        return Ok(json!({
+                            "released": false,
+                            "absent": true,
+                            "network_id": net.id,
+                        }));
+                    }
+                    Some(live) => {
+                        let live_val = crate::js::to_serde(&live);
+                        let target_cname = container_name(vm_id);
+                        let self_attached = live_val
+                            .get("Containers")
+                            .and_then(Value::as_object)
+                            .is_some_and(|cs| {
+                                cs.values().any(|c| {
+                                    c.get("Name")
+                                        .and_then(Value::as_str)
+                                        .map(|n| n.trim_start_matches('/'))
+                                        == Some(target_cname.as_str())
+                                })
+                            });
+                        let other_attached = live_val
+                            .get("Containers")
+                            .and_then(Value::as_object)
+                            .is_some_and(|cs| !cs.is_empty());
+                        if other_attached && !self_attached {
+                            return Ok(json!({
+                                "released": false,
+                                "reason": "in_use",
+                                "shared": true,
+                                "network_id": net.id,
+                            }));
+                        }
+                    }
+                }
+            }
+            Ok(json!({
+                "released": false,
+                "reason": "in_use",
+                "shared": false,
+                "http_status": status,
+                "network_id": net.id,
+            }))
+        }
+    }
+}
+
+/// `P1-4`: Release a verified remote egress network strictly by its immutable network ID.
+pub async fn release_remote_egress_by_id(
+    s: &NodeSession,
+    vm_id: &str,
+    net: &PendingRemoteNetwork,
+) -> ClusterResult<Value> {
+    release_remote_egress_by_id_with_engine(&s.docker, vm_id, net).await
 }
 
 /// `removeRemoteSlotDir(vm, session)`.
@@ -1091,6 +1265,8 @@ mod p1_c_tests {
         let docker_err = tmp.join("fake-docker-err");
         let docker_sock_enoent = tmp.join("fake-docker-sock-enoent");
         let docker_ctx_not_found = tmp.join("fake-docker-ctx-not-found");
+        let docker_prefix_2 = tmp.join("fake-docker-prefix-2");
+        let docker_prefix_egress = tmp.join("fake-docker-prefix-egress");
         let docker_absent = tmp.join("fake-docker-absent");
         std::fs::write(
             &docker_err,
@@ -1108,6 +1284,16 @@ mod p1_c_tests {
         )
         .unwrap();
         std::fs::write(
+            &docker_prefix_2,
+            "#!/bin/sh\necho 'Error: No such object: kin-vm-b4-r72' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &docker_prefix_egress,
+            "#!/bin/sh\necho 'Error response from daemon: No such container: kin-vm-b4-r7-egress' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::write(
             &docker_absent,
             "#!/bin/sh\necho 'Error: No such object: kin-vm-b4-r7' >&2\nexit 1\n",
         )
@@ -1119,6 +1305,8 @@ mod p1_c_tests {
                 &docker_err,
                 &docker_sock_enoent,
                 &docker_ctx_not_found,
+                &docker_prefix_2,
+                &docker_prefix_egress,
                 &docker_absent,
             ] {
                 std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1242,9 +1430,15 @@ mod p1_c_tests {
         );
         assert!(slot_dir.exists(), "locked dir must NOT be deleted");
 
-        // 4. Failed Docker inspect — INCLUDING `dial unix /var/run/docker.sock: connect: no such file or directory`
-        // AND `context not found` (P1-3) — MUST defer (`remote_docker_inspect_failed`), NEVER treated as absent!
-        for fake_docker in [&docker_err, &docker_sock_enoent, &docker_ctx_not_found] {
+        // 4. Failed Docker inspect — INCLUDING socket ENOENT, `context not found`, AND prefix-sharing
+        // non-target container names (`kin-vm-b4-r72`, `kin-vm-b4-r7-egress`, P1-2) — MUST defer!
+        for fake_docker in [
+            &docker_err,
+            &docker_sock_enoent,
+            &docker_ctx_not_found,
+            &docker_prefix_2,
+            &docker_prefix_egress,
+        ] {
             let script_docker_err = build_atomic_b4_dir_cleanup_script(
                 slot_dir.to_str().unwrap(),
                 &lock_path,
@@ -1318,6 +1512,7 @@ mod p1_c_tests {
             fail_network_release: AtomicBool,
             return_blocked_in_use: AtomicBool,
             generation_mismatch: AtomicBool,
+            dir_absent: AtomicBool,
             live_network_id: SyncMutex<String>,
             persisted_network: SyncMutex<Option<PendingRemoteNetwork>>,
             events: SyncMutex<Vec<String>>,
@@ -1352,7 +1547,7 @@ mod p1_c_tests {
                 &self,
                 vm_id: &str,
                 _expected_generation: Option<&str>,
-            ) -> ClusterResult<()> {
+            ) -> ClusterResult<RemoteDirGenerationCheck> {
                 self.events.lock().push(format!("verify_gen:{vm_id}"));
                 if self.generation_mismatch.load(Ordering::Acquire) {
                     return Err(ClusterError::new(
@@ -1361,7 +1556,10 @@ mod p1_c_tests {
                         "simulated mismatched generation",
                     ));
                 }
-                Ok(())
+                if self.dir_absent.load(Ordering::Acquire) {
+                    return Ok(RemoteDirGenerationCheck::Absent);
+                }
+                Ok(RemoteDirGenerationCheck::Matched)
             }
             async fn remove_container_by_id(&self, live_cid: &str) -> ClusterResult<()> {
                 self.events
@@ -1437,6 +1635,7 @@ mod p1_c_tests {
             fail_network_release: AtomicBool::new(true),
             return_blocked_in_use: AtomicBool::new(false),
             generation_mismatch: AtomicBool::new(true),
+            dir_absent: AtomicBool::new(false),
             live_network_id: SyncMutex::new("net-id-orig-111".into()),
             persisted_network: SyncMutex::new(None),
             events: SyncMutex::new(Vec::new()),
@@ -1465,9 +1664,34 @@ mod p1_c_tests {
             "P1-3: zero destructive actions allowed before generation verification"
         );
 
+        // Attempt 0b (Round 9 P1-2): `ABSENT` directory + live container with NO archived
+        // container ID MUST defer (`remote_slot_live_container_dir_absent_unverifiable`), NOT
+        // treat `ABSENT` as a generation match and remove on timestamp alone!
+        backend.generation_mismatch.store(false, Ordering::Release);
+        backend.dir_absent.store(true, Ordering::Release);
+        backend.events.lock().clear();
+        let r0b = destroy_deferred_remote_slot_with_backend(
+            &backend,
+            "vm-b4-net-retry",
+            None,
+            Some("gen-b4-1"),
+            Some(arch_ms),
+            None,
+        )
+        .await;
+        assert_eq!(r0b["ok"], json!(false));
+        assert_eq!(
+            r0b["code"],
+            json!("remote_slot_live_container_dir_absent_unverifiable")
+        );
+        assert!(
+            backend.container_present.load(Ordering::Acquire),
+            "P1-2: live container with ABSENT dir and no archived container ID must NOT be removed"
+        );
+        backend.dir_absent.store(false, Ordering::Release);
+
         // Attempt 1: generation matches; immutable network ID persisted BEFORE container removal;
         // network removal fails!
-        backend.generation_mismatch.store(false, Ordering::Release);
         backend.events.lock().clear();
         let r1 = destroy_deferred_remote_slot_with_backend(
             &backend,
@@ -1592,5 +1816,210 @@ mod p1_c_tests {
                 .code,
             "remote_network_identity_unverifiable"
         );
+    }
+
+    #[tokio::test]
+    async fn p1_3_and_p1_5_real_engine_strict_delete_403_409_cross_owner_and_immutable_helper_id() {
+        use parking_lot::Mutex as SyncMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+        use vm2_slot::docker_engine::{Engine, UnixConnector};
+
+        // 1. First-pass conflicting owner MUST defer (`remote_network_owner_mismatch`), NOT `Ok(None)`!
+        let conflict_err = build_verified_pending_network(
+            "slot-A",
+            "kin-slot-b-net",
+            &json!({
+                "Id": "net-b-1",
+                "Name": "kin-slot-b-net",
+                "Labels": { "kin.egress.vm": "slot-B" }
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(conflict_err.code, "remote_network_owner_mismatch");
+
+        let sock = std::env::temp_dir().join(format!(
+            "vm2-b4-real-eng-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        #[derive(Clone)]
+        struct MockState {
+            net_delete_status: u16,
+            helper_owner: String,
+            helper_id: String,
+            delete_paths: Vec<String>,
+        }
+        let state = Arc::new(SyncMutex::new(MockState {
+            net_delete_status: 409,
+            helper_owner: "slot-A".into(),
+            helper_id: "helper-immut-id-777".into(),
+            delete_paths: Vec::new(),
+        }));
+        let state_srv = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = Arc::clone(&state_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let parts: Vec<&str> = first.split_whitespace().collect();
+                    let method = parts.first().copied().unwrap_or("");
+                    let path = parts.get(1).copied().unwrap_or("");
+                    let (status, body) = if method == "GET" && path == "/networks/net-a-1" {
+                        (
+                            200u16,
+                            json!({
+                                "Id": "net-a-1",
+                                "Name": "kin-slot-a-net",
+                                "Driver": "bridge",
+                                "Labels": { "kin.egress.vm": "slot-A" },
+                                "Containers": {}
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "GET" && path == "/networks/net-b-1" {
+                        (
+                            200u16,
+                            json!({
+                                "Id": "net-b-1",
+                                "Name": "kin-slot-b-net",
+                                "Driver": "bridge",
+                                "Labels": { "kin.egress.vm": "slot-B" },
+                                "Containers": {}
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "GET" && path.contains("/containers/kin-slot-A-egress/json")
+                    {
+                        let g = st.lock();
+                        (
+                            200u16,
+                            json!({
+                                "Id": g.helper_id,
+                                "Config": {
+                                    "Labels": {
+                                        "kin.egress": "1",
+                                        "kin.egress.vm": g.helper_owner,
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "DELETE" && path.starts_with("/containers/") {
+                        st.lock().delete_paths.push(path.to_owned());
+                        (204u16, String::new())
+                    } else if method == "DELETE" && path.starts_with("/networks/") {
+                        let mut g = st.lock();
+                        g.delete_paths.push(path.to_owned());
+                        let code = g.net_delete_status;
+                        let body = if code == 204 {
+                            String::new()
+                        } else {
+                            json!({ "message": format!("status-{code}") }).to_string()
+                        };
+                        (code, body)
+                    } else {
+                        (404u16, r#"{"message":"not found"}"#.to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let eng = Engine::new(UnixConnector::new(&sock), "");
+
+        // 2. P1-5 (N1): Cross-owner retry — pending record for slot-A listing owner_vm_id="slot-B"
+        // while live network also says "slot-B" MUST defer and send ZERO DELETEs!
+        let cross_net = PendingRemoteNetwork {
+            id: "net-b-1".into(),
+            name: "kin-slot-b-net".into(),
+            owner_vm_id: Some("slot-B".into()),
+            shared: false,
+        };
+        let err_cross = release_remote_egress_by_id_with_engine(&eng, "slot-A", &cross_net)
+            .await
+            .unwrap_err();
+        assert_eq!(err_cross.code, "remote_network_owner_mismatch");
+        assert!(
+            state.lock().delete_paths.is_empty(),
+            "P1-5: cross-owner retry must not delete B's helper or network"
+        );
+
+        // 3. P1-5 (N1): Replaced helper container with mismatched owner ("slot-other") -> deferred,
+        // ZERO DELETE calls sent!
+        state.lock().helper_owner = "slot-other".into();
+        let net_a = PendingRemoteNetwork {
+            id: "net-a-1".into(),
+            name: "kin-slot-a-net".into(),
+            owner_vm_id: Some("slot-A".into()),
+            shared: false,
+        };
+        let err_helper = release_remote_egress_by_id_with_engine(&eng, "slot-A", &net_a)
+            .await
+            .unwrap_err();
+        assert_eq!(err_helper.code, "remote_helper_owner_mismatch");
+        assert!(
+            state.lock().delete_paths.is_empty(),
+            "P1-5: mismatched helper must NOT be deleted"
+        );
+
+        // 4. P1-3: Real Engine HTTP 409 and HTTP 403 DELETE responses MUST NOT settle/clear B4!
+        state.lock().helper_owner = "slot-A".into();
+        for status in [409u16, 403u16] {
+            state.lock().net_delete_status = status;
+            state.lock().delete_paths.clear();
+            let res = release_remote_egress_by_id_with_engine(&eng, "slot-A", &net_a)
+                .await
+                .unwrap();
+            assert_eq!(res["released"], json!(false));
+            assert_eq!(res["http_status"], json!(status));
+            let settled_err = ensure_remote_network_release_settled(&res).unwrap_err();
+            assert_eq!(
+                settled_err.code, "remote_network_release_blocked",
+                "P1-3: HTTP {status} DELETE must keep B4 pending"
+            );
+            let dels = state.lock().delete_paths.clone();
+            assert!(
+                dels.iter()
+                    .any(|p| p.starts_with("/containers/helper-immut-id-777")),
+                "P1-5: helper MUST be deleted by verified immutable ID, got {dels:?}"
+            );
+            assert!(
+                !dels.iter().any(|p| p.contains("kin-slot-A-egress")),
+                "P1-5: helper MUST NOT be deleted by reusable name, got {dels:?}"
+            );
+            assert!(
+                dels.iter().any(|p| p == "/networks/net-a-1"),
+                "P1-3: network MUST be deleted by immutable ID, got {dels:?}"
+            );
+        }
+
+        // 5. P1-3: HTTP 404 DELETE confirms absence and settles cleanly!
+        state.lock().net_delete_status = 404;
+        state.lock().delete_paths.clear();
+        let res_404 = release_remote_egress_by_id_with_engine(&eng, "slot-A", &net_a)
+            .await
+            .unwrap();
+        assert_eq!(res_404["absent"], json!(true));
+        ensure_remote_network_release_settled(&res_404).unwrap();
+
+        srv.abort();
+        let _ = std::fs::remove_file(&sock);
     }
 }

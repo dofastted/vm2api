@@ -1691,23 +1691,21 @@ impl SlotLifecycle {
         }
         if start_error.is_none() && spec.activate {
             // `setActiveVm` (vms/active.json, mirrored to settings.active_vm) + the panel's reload.
-            // P1-5: Serialize through the shared `active.json` pointer lock so concurrent D3
-            // stale-pointer cleanup cannot lose a newly created active slot!
+            // P1-5 + P2-2 (N3): Serialize through the shared `active.json` pointer lock and record
+            // any lock/write failure instead of silently dropping a requested activation!
             let mut a = JsObject::new();
             a.set("active_vm", id);
             a.set("updated_at", self.iso_now());
             let file =
                 crate::jscompat_local::path::join(&[&self.deps.store.vms_dir(), "active.json"]);
-            let _ = crate::vm_file::with_active_pointer_lock(&file, |_| {
-                if self
-                    .deps
-                    .store
-                    .atomic_write_json(&file, &JsValue::Object(a), None)
-                    .is_ok()
-                {
-                    self.deps.panel.activate(id);
-                }
-            });
+            if let Err(err) = crate::vm_file::write_active_pointer_locked(
+                &file,
+                &self.deps.store,
+                &JsValue::Object(a),
+                || self.deps.panel.activate(id),
+            ) {
+                start_error = Some(err);
+            }
         }
         let vm = self.read(id).unwrap_or(vm);
         if start_error.is_none() && spec.start_now && has_exit(&vm) {

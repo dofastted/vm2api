@@ -661,6 +661,15 @@ impl Engine<UnixConnector> {
     }
 }
 
+/// Strict Docker network delete result (`P1-3`): distinguishes `204` (removed) and `404`
+/// (confirmed absent) from `403` / `409` (in-use / forbidden — NEVER reported as removed!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkDeleteOutcome {
+    Removed,
+    NotFound,
+    InUseOrForbidden(u16),
+}
+
 impl<C: DockerConnector> Engine<C> {
     pub fn new(connector: C, public_ip: &str) -> Self {
         Self {
@@ -1626,6 +1635,29 @@ impl<C: DockerConnector> Engine<C> {
         Ok(())
     }
 
+    /// Strict network delete (`P1-3`) for B4 deferred remote cleanup: never collapses HTTP 403 or
+    /// 409 into `Ok(())`.
+    pub async fn remove_network_strict(
+        &self,
+        id_or_name: &str,
+    ) -> Result<NetworkDeleteOutcome, EngineError> {
+        let path = format!("/networks/{}", encode_uri_component(id_or_name));
+        let res = self
+            .request("DELETE", &path, None, Duration::from_secs(30))
+            .await?;
+        match res.status {
+            204 => Ok(NetworkDeleteOutcome::Removed),
+            404 => Ok(NetworkDeleteOutcome::NotFound),
+            403 | 409 => Ok(NetworkDeleteOutcome::InUseOrForbidden(res.status)),
+            _ => Err(EngineError {
+                status: 502,
+                code: "docker_network_failed",
+                message: docker_message(&res),
+                http_status: Some(res.status),
+            }),
+        }
+    }
+
     /// `removeNetwork` (404 gone; 403/409 still in use — kept).
     pub async fn remove_network(&self, name: &str) -> Result<(), EngineError> {
         let path = format!("/networks/{}", encode_uri_component(name));
@@ -1990,6 +2022,65 @@ mod p1_2_network_json_tests {
             .await
             .expect("404 inspect returns Ok(None)");
         assert!(ok_404.is_none());
+
+        srv.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn p1_3_remove_network_strict_distinguishes_204_404_from_403_and_409() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let sock = std::env::temp_dir().join(format!(
+            "vm2-docker-del-strict-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = tokio::spawn(async move {
+            let responses = [
+                (403u16, r#"{"message":"network forbidden"}"#),
+                (409u16, r#"{"message":"network has active endpoints"}"#),
+                (404u16, r#"{"message":"no such network"}"#),
+                (204u16, ""),
+            ];
+            for (status, body) in responses {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status} TEST\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let eng = Engine::new(UnixConnector::new(sock.to_string_lossy().as_ref()), "");
+        assert_eq!(
+            eng.remove_network_strict("net-id-1").await.unwrap(),
+            NetworkDeleteOutcome::InUseOrForbidden(403)
+        );
+        assert_eq!(
+            eng.remove_network_strict("net-id-1").await.unwrap(),
+            NetworkDeleteOutcome::InUseOrForbidden(409)
+        );
+        assert_eq!(
+            eng.remove_network_strict("net-id-1").await.unwrap(),
+            NetworkDeleteOutcome::NotFound
+        );
+        assert_eq!(
+            eng.remove_network_strict("net-id-1").await.unwrap(),
+            NetworkDeleteOutcome::Removed
+        );
 
         srv.abort();
         let _ = std::fs::remove_file(&sock);
