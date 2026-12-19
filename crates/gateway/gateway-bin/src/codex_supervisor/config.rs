@@ -692,6 +692,29 @@ mod kernel_error_redaction_tests {
     /// The kernel often embeds the upstream body as an escaped JSON string, and a Cookie header
     /// carries several `name=value` pairs: every credential value is masked, not only the first.
     #[test]
+    fn round5_kernel_display_masks_compound_values() {
+        let mut leaked = Vec::new();
+        for (kind, message) in [
+            ("basic", "Authorization: Basic FakeRoundFive=="),
+            ("password", r#"{"password":"fake word FakeRoundFive"}"#),
+            ("cookie", "Cookie: 'session=part'FakeRoundFive; next=fake"),
+        ] {
+            let resp = CodexUdsJsonResponse {
+                status: 502,
+                ok: false,
+                json: Some(json!({ "error": { "message": message } })),
+                raw: String::new(),
+                error: None,
+            };
+            let shown = CodexKernelOpError::from_resp(&resp, "refresh_failed").to_string();
+            if shown.contains("FakeRoundFive") {
+                leaked.push(kind);
+            }
+        }
+        assert!(leaked.is_empty(), "unmasked fields: {leaked:?}");
+    }
+
+    #[test]
     fn kernel_error_message_masks_escaped_json_and_every_cookie_pair() {
         let resp = CodexUdsJsonResponse {
             status: 502,
