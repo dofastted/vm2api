@@ -875,7 +875,9 @@ impl SchedulerEngine {
                     now.saturating_add(window),
                     now,
                 );
-            } else {
+            } else if !retain {
+                // An uncommitted OK turn did not publish a new binding. Leave a
+                // previous successful turn's original deadline in force.
                 self.clear_held_seat_if_last_turn(
                     &lease.node_key,
                     &lease.session_key,

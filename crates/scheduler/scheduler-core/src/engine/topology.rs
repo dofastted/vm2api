@@ -1016,7 +1016,7 @@ impl SchedulerEngine {
             for (key, start, deadline) in shortened {
                 if let Some(mut stick) = self.session_sticks.get_mut(&key)
                     && stick.idle_since_ms == Some(start)
-                    && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == &nk
+                    && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == nk
                     && stick.held_until_ms.is_none_or(|old| deadline < old)
                 {
                     stick.held_until_ms = Some(deadline);
