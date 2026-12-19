@@ -295,6 +295,14 @@ async fn authenticate_ws_turn(
             ));
         }
     };
+    if !super::authorize_key_operation(&api_key, super::KeyOperation::Other) {
+        return Err((
+            403,
+            "permission_error",
+            "image_only_key_forbidden",
+            "WebSocket access denied".into(),
+        ));
+    }
     if let Some(limiter) = rate_limiter {
         if limiter.check_authenticated(&api_key).is_err() {
             return Err((

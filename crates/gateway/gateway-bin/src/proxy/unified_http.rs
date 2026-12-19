@@ -206,8 +206,16 @@ pub(crate) async fn handle_unified_http(
 ) -> Response {
     let proto = endpoint_kind.wire_protocol();
     let req_id = resolve_request_id(req.headers());
-    let resp =
-        handle_unified_http_inner(state, endpoint_kind, proto, req_id.clone(), req, inflight).await;
+    // Keep the large inference future off the router stack, including internal rewrites.
+    let resp = Box::pin(handle_unified_http_inner(
+        state,
+        endpoint_kind,
+        proto,
+        req_id.clone(),
+        req,
+        inflight,
+    ))
+    .await;
     stamp_dataplane_response(resp, Some(proto), req_id.as_str()).await
 }
 
@@ -262,8 +270,14 @@ async fn handle_unified_http_inner(
         gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, false);
     let diag_deadline_ms =
         gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, true);
-    let ingress_started_at = std::time::Instant::now();
-    let ingress_started_tokio = tokio::time::Instant::now();
+    // Credential inspection is part of the existing shared pre-commit budget.
+    let super::IngressStart(ingress_started_at, ingress_started_tokio) = req
+        .extensions()
+        .get::<super::IngressStart>()
+        .copied()
+        .unwrap_or_else(|| {
+            super::IngressStart(std::time::Instant::now(), tokio::time::Instant::now())
+        });
     let ordinary_deadline =
         ingress_started_tokio + std::time::Duration::from_millis(ordinary_deadline_ms);
 
@@ -284,11 +298,13 @@ async fn handle_unified_http_inner(
     // while unauthenticated or non-master pin requests remain strictly capped at 55s.
     let mut pre_auth_deadline_ms = ordinary_deadline_ms;
     let mut pre_auth_deadline = ordinary_deadline;
-    let mut pre_verified_api_key: Option<ApiKeyAuthRecord> = None;
+    let mut pre_verified_api_key = parts.extensions.get::<ApiKeyAuthRecord>().cloned();
     if diag_deadline_ms > ordinary_deadline_ms
         && gateway_upstream::extract_pinned_vm_id(&parts.headers).is_some()
     {
-        if let Some(raw_key) = extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri)) {
+        if pre_verified_api_key.is_none()
+            && let Some(raw_key) = extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
+        {
             match tokio::time::timeout_at(
                 ordinary_deadline,
                 dp.auth_store.authenticate_api_key(&raw_key),
@@ -296,11 +312,6 @@ async fn handle_unified_http_inner(
             .await
             {
                 Ok(Ok(Some(rec))) => {
-                    if gateway_upstream::is_panel_diagnostics_request(&rec, &parts.headers) {
-                        pre_auth_deadline_ms = diag_deadline_ms;
-                        pre_auth_deadline = ingress_started_tokio
-                            + std::time::Duration::from_millis(diag_deadline_ms);
-                    }
                     pre_verified_api_key = Some(rec);
                 }
                 Ok(_) => {}
@@ -315,6 +326,14 @@ async fn handle_unified_http_inner(
                     );
                 }
             }
+        }
+        if pre_verified_api_key
+            .as_ref()
+            .is_some_and(|rec| gateway_upstream::is_panel_diagnostics_request(rec, &parts.headers))
+        {
+            pre_auth_deadline_ms = diag_deadline_ms;
+            pre_auth_deadline =
+                ingress_started_tokio + std::time::Duration::from_millis(diag_deadline_ms);
         }
     }
 
@@ -406,6 +425,7 @@ async fn handle_unified_http_inner(
             ),
         )),
         pre_verified_api_key,
+        super::KeyOperation::Other,
     )
     .await
     {
@@ -579,10 +599,10 @@ async fn handle_unified_http_inner(
     let inflight_token: Arc<dyn std::any::Any + Send + Sync> =
         Arc::clone(&inflight) as Arc<dyn std::any::Any + Send + Sync>;
     let failover = Arc::clone(&dp.failover);
-    let pre_commit_keepalive = keepalive_plan.is_some();
+    let pre_commit_keepalive = keepalive_plan.as_ref().map(|plan| plan.committed.clone());
     let exec = async move {
         failover
-            .execute_unified_with_options(
+            .execute_unified_with_keepalive(
                 u_ctx,
                 Some(ingress_started_at),
                 Some(req_deadline_std),
@@ -927,6 +947,8 @@ where
         _ = tokio::time::sleep(plan.delay) => {}
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(32);
+    plan.committed
+        .store(true, std::sync::atomic::Ordering::Release);
     let _ = tx.try_send(plan.frame.clone());
     tokio::spawn(async move {
         let interval = plan.interval.max(std::time::Duration::from_millis(1));

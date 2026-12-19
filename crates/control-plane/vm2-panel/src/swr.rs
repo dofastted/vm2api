@@ -138,8 +138,14 @@ struct Counters {
 #[derive(Default)]
 struct Inner {
     map: HashMap<String, Stored>,
+    /// Key -> unique monotonic refresh_id of the currently running background refresh.
     refreshing: HashMap<String, u64>,
     generation: u64,
+    /// Per-key monotonic epoch bumped on `bypass` (`refresh=1`) so an older background refresh
+    /// or older miss cannot overwrite a forced refresh.
+    key_epochs: HashMap<String, u64>,
+    /// Monotonic counter for unique background refresh IDs and per-key bypass epochs.
+    next_seq: u64,
 }
 
 /// SWR + snapshot cache.
@@ -228,7 +234,8 @@ impl PanelCache {
         let mut g = self.inner.lock();
         g.map.clear();
         g.refreshing.clear();
-        g.generation += 1;
+        g.key_epochs.clear();
+        g.generation = g.generation.wrapping_add(1);
     }
 
     /// Drop one namespace (`invalidateNamespaces([ns])`).
@@ -239,7 +246,9 @@ impl PanelCache {
         let prefix = format!("{ns}:");
         let mut g = self.inner.lock();
         g.map.retain(|k, _| !k.starts_with(&prefix));
-        g.generation += 1;
+        g.refreshing.retain(|k, _| !k.starts_with(&prefix));
+        g.key_epochs.retain(|k, _| !k.starts_with(&prefix));
+        g.generation = g.generation.wrapping_add(1);
     }
 
     fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -250,10 +259,21 @@ impl PanelCache {
         locks.entry(key.to_owned()).or_default().clone()
     }
 
-    fn store(&self, key: &str, value: Arc<Value>, etag: String, ttl_ms: i64, generation: u64) {
+    fn store(
+        &self,
+        key: &str,
+        value: Arc<Value>,
+        etag: String,
+        ttl_ms: i64,
+        generation: u64,
+        key_epoch: u64,
+    ) {
         let now = (self.clock)();
         let mut g = self.inner.lock();
         if g.generation != generation {
+            return;
+        }
+        if g.key_epochs.get(key).copied().unwrap_or(0) != key_epoch {
             return;
         }
         if g.map.len() >= self.max_entries {
@@ -293,10 +313,35 @@ impl PanelCache {
         self.counters
             .misses
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let generation = self.inner.lock().generation;
+        let (generation, key_epoch) = {
+            let mut g = self.inner.lock();
+            let generation = g.generation;
+            let key_epoch = if bypass {
+                g.next_seq = g.next_seq.wrapping_add(1).max(1);
+                let seq = g.next_seq;
+                if g.key_epochs.len() > self.max_entries * 4 {
+                    let active_map: std::collections::HashSet<String> =
+                        g.map.keys().chain(g.refreshing.keys()).cloned().collect();
+                    g.key_epochs.retain(|k, _| active_map.contains(k));
+                }
+                g.key_epochs.insert(key.to_owned(), seq);
+                g.refreshing.remove(key);
+                seq
+            } else {
+                g.key_epochs.get(key).copied().unwrap_or(0)
+            };
+            (generation, key_epoch)
+        };
         let value = Arc::new(loader().await?);
         let etag = compute_etag(&value);
-        self.store(key, value.clone(), etag.clone(), ttl_ms, generation);
+        self.store(
+            key,
+            value.clone(),
+            etag.clone(),
+            ttl_ms,
+            generation,
+            key_epoch,
+        );
         Ok(Entry {
             value,
             etag,
@@ -371,7 +416,10 @@ impl PanelCache {
                 .refreshes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let generation = g.generation;
-            g.refreshing.insert(key.to_owned(), generation);
+            let key_epoch = g.key_epochs.get(key).copied().unwrap_or(0);
+            g.next_seq = g.next_seq.wrapping_add(1).max(1);
+            let refresh_id = g.next_seq;
+            g.refreshing.insert(key.to_owned(), refresh_id);
             let me = self.clone();
             let key = key.to_owned();
             let loader = loader.clone();
@@ -379,9 +427,12 @@ impl PanelCache {
                 if let Ok(v) = loader().await {
                     let v = Arc::new(v);
                     let etag = compute_etag(&v);
-                    me.store(&key, v, etag, hard, generation);
+                    me.store(&key, v, etag, hard, generation, key_epoch);
                 }
-                me.inner.lock().refreshing.remove(&key);
+                let mut g = me.inner.lock();
+                if g.refreshing.get(&key).copied() == Some(refresh_id) {
+                    g.refreshing.remove(&key);
+                }
             });
         }
         Some(entry)

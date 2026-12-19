@@ -130,7 +130,7 @@ fn seed_gpt_entry(
     })
 }
 
-/// 1:1 port of `legacy/node/src/lib/protocol/image-tool-models.mjs` (`IMAGE_TOOL_MODELS`).
+/// Keep the ordinary GPT catalog scoped to the OpenAI projection of the image registry.
 pub use gateway_ir::{
     IMAGE_TOOL_MODELS, ImageToolModelSpec, canonical_image_tool_model, extract_image_tool_enabled,
 };

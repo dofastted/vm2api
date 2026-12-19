@@ -269,6 +269,18 @@ impl ModelPolicy {
                     default_effort: Some("off"),
                 },
             ),
+            entry(
+                "gemini-nano-banana-3",
+                &Extra {
+                    enabled: false,
+                    aliases: &["nano-banana-3"],
+                    supports_thinking: Some(false),
+                    supports_effort: Some(false),
+                    thinking_mode: Some("none"),
+                    supported_efforts: &[],
+                    default_effort: Some("off"),
+                },
+            ),
             entry("anti-claude-opus-4-6", &base(lmhx)),
             entry("anti-claude-sonnet-4-6", &base(lmh)),
             entry(
@@ -616,6 +628,9 @@ pub fn canonical_gemini_policy_id(raw_id: &str) -> String {
     let lower = bare.to_lowercase();
     if lower == "gemini-3.1-flash-image" || lower == "nano-banana-2" {
         return "gemini-3.1-flash-image".into();
+    }
+    if lower == "nano-banana-3" || lower == "gemini-nano-banana-3" {
+        return "gemini-nano-banana-3".into();
     }
     if is_gemini_series_id(&bare) {
         return bare;

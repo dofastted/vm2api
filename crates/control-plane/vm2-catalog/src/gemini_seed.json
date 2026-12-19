@@ -613,6 +613,64 @@
    ],
    "effort_overrides": {}
   },
+  "gemini-nano-banana-3": {
+   "id": "gemini-nano-banana-3",
+   "display_name": "Nano Banana 3",
+   "family": "gemini",
+   "enabled": false,
+   "sort": 31,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "none",
+    "supports_thinking": false,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": false,
+    "supports_context_management": false,
+    "supported_efforts": [],
+    "min_effort": "",
+    "thinking": {
+     "supported": false,
+     "types": {
+      "adaptive": {
+       "supported": false
+      },
+      "enabled": {
+       "supported": false
+      }
+     }
+    },
+    "effort": {
+     "supported": false,
+     "low": {
+      "supported": false
+     },
+     "medium": {
+      "supported": false
+     },
+     "high": {
+      "supported": false
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "off"
+   },
+   "aliases": [
+    "nano-banana-3"
+   ],
+   "effort_overrides": {}
+  },
   "anti-claude-opus-4-6": {
    "id": "anti-claude-opus-4-6",
    "display_name": "Claude Opus 4.6",

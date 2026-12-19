@@ -66,6 +66,9 @@ pub(crate) async fn handle_image_model_bridge(
     started_at: Instant,
     action_deadline: tokio::time::Instant,
 ) -> Response {
+    if !crate::proxy::authorize_key_operation(&api_key, crate::proxy::KeyOperation::Other) {
+        return crate::proxy::image_forbidden();
+    }
     let turn = match images_request_from_turn(proto, &inbound_body) {
         Ok(t) => t,
         Err(err) => {
@@ -245,6 +248,12 @@ async fn handle_images_inner(
                 .await
                 {
                     Ok(Ok(Some(rec))) => {
+                        if !crate::proxy::authorize_key_operation(
+                            &rec,
+                            crate::proxy::KeyOperation::Other,
+                        ) {
+                            return crate::proxy::image_forbidden();
+                        }
                         is_gemini_image_key_peek =
                             !rec.is_master_session() && rec.effective_group_type() == "gemini";
                     }

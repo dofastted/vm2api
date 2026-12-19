@@ -530,6 +530,22 @@ pub fn apply_failure(
     // 1. Classify non-node faults that MUST NOT penalize or cool down the node.
     //    Infer first so callers that omit `error_class` (e.g. plain 400/404/413/422) are exempt too.
     let effective_class = infer_error_class(failure);
+    // Keep this a request fault for quality, credential health and sticky bindings.
+    // A successful text request on the same model cannot prove audio recovered.
+    if lease.node_type == NodeType::CodexVm
+        && lease.input_audio
+        && !lease.committed
+        && failure.http_status == 400
+        && failure.error_signature.as_deref() == Some(CODEX_AUDIO_UNSUPPORTED_SIGNATURE)
+        && let Some(node) = nodes.get(&lease.node_key)
+    {
+        let mut state = node.inner.lock();
+        let marks = &mut state.codex_audio_unsupported_until;
+        marks.retain(|_, until| *until > now_ms);
+        let until = marks.entry(lease.model.clone()).or_default();
+        *until = (*until).max(now_ms.saturating_add(CODEX_AUDIO_UNSUPPORTED_TTL_MS));
+        return FailureVerdict::Recorded;
+    }
     if is_request_scoped_failure(lease.node_type, failure) {
         return FailureVerdict::Recorded;
     }
@@ -1701,6 +1717,8 @@ const ACCOUNT_MODEL_UNSUPPORTED_TEXT: &str =
 /// Signature the gateway stamps on that failure and the cooldown reason the scheduler stores
 /// for it, so operators can tell it apart from a generic 400.
 pub const ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE: &str = "account_model_unsupported";
+pub const CODEX_AUDIO_UNSUPPORTED_SIGNATURE: &str = "codex_audio_unsupported";
+const CODEX_AUDIO_UNSUPPORTED_TTL_MS: u64 = 5 * 60_000;
 
 /// `true` when `text` carries the Codex account-model-unsupported wording (case-insensitive).
 pub fn is_account_model_unsupported_text(text: &str) -> bool {
@@ -2056,6 +2074,7 @@ mod tests {
             resolved_pool_id: CompactString::const_new("p1"),
             model: CompactString::const_new("m"),
             model_group: None,
+            input_audio: false,
             model_family: ModelFamily::Claude,
             quota_group: None,
             provider: Provider::Anthropic,
@@ -2180,6 +2199,7 @@ mod tests {
             resolved_pool_id: CompactString::const_new("p1"),
             model: CompactString::const_new("gpt-6.2-sol"),
             model_group: None,
+            input_audio: false,
             model_family: ModelFamily::Openai,
             quota_group: None,
             provider: Provider::Openai,
@@ -2406,6 +2426,7 @@ mod tests {
             provider: Provider::Anthropic,
             model: CompactString::const_new("claude-sonnet-4"),
             model_group: None,
+            input_audio: false,
             model_family: ModelFamily::Claude,
             quota_group: None,
             session_key: ScopedSessionKey::new("pool_1", ModelFamily::Claude, "sess_1"),
@@ -2616,6 +2637,7 @@ mod tests {
             resolved_pool_id: CompactString::const_new("p1"),
             model: CompactString::const_new("gemini-2.5-pro"),
             model_group: None,
+            input_audio: false,
             model_family: ModelFamily::Gemini,
             quota_group: Some(CompactString::const_new("pro")),
             provider: Provider::Google,
@@ -2751,6 +2773,7 @@ mod tests {
             resolved_pool_id: CompactString::const_new("p1"),
             model: CompactString::const_new("gemini-4-carbon"),
             model_group: Some(CompactString::const_new("carbon_group")),
+            input_audio: false,
             model_family: ModelFamily::Gemini,
             quota_group: Some(CompactString::const_new("pro")),
             provider: Provider::Google,
@@ -2915,6 +2938,7 @@ mod tests {
             resolved_pool_id: CompactString::const_new("pool_anth"),
             model: CompactString::const_new("claude-sonnet-4-6"),
             model_group: None,
+            input_audio: false,
             model_family: ModelFamily::Claude,
             quota_group: None,
             provider: Provider::Anthropic,
