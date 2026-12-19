@@ -3426,25 +3426,32 @@ impl UnifiedPreDispatchGate {
                 }
             }
 
-            // ⑥ Duplicate request flood check (60s sliding window, max 5 repeats -> 6th blocks)
-            let dup_text = input
-                .refusal_text
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&input.messages_tail_text);
-            let model_family = normalized_model_family(&input.model, &input.protocol);
-            if let Err(rej) = self.traffic_guard.check_duplicate_at(
-                &principal,
-                model_family,
-                dup_text,
-                &hard_policy,
-                now_u64,
-            ) {
-                return Ok(PreDispatchDecision::Block {
-                    http_status: rej.http_status,
-                    code: rej.code,
-                    message: rej.message,
-                });
+            // ⑥ Duplicate request flood check (60s sliding window, max 5 repeats -> 6th blocks).
+            // Fingerprints the full canonical conversation state (`inbound_json`) so agentic
+            // multi-step tool loops (`tool_use`/`tool_result`, `function_call`/`function_call_output`,
+            // `previous_response_id`, Gemini `functionResponse`), multi-turn history growth, and
+            // distinct multimodal attachments never collide on the initial user prompt.
+            if !is_master_key && !bypass_api_key {
+                let dup_fallback = input
+                    .refusal_text
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&input.messages_tail_text);
+                let model_family = normalized_model_family(&input.model, &input.protocol);
+                if let Err(rej) = self.traffic_guard.check_duplicate_request_at(
+                    &principal,
+                    model_family,
+                    body_ctx.and_then(|c| c.inbound_json),
+                    dup_fallback,
+                    &hard_policy,
+                    now_u64,
+                ) {
+                    return Ok(PreDispatchDecision::Block {
+                        http_status: rej.http_status,
+                        code: rej.code,
+                        message: rej.message,
+                    });
+                }
             }
 
             // ⑦ Option A Stage 4 auto-synthesized Tier-2 dynamic rules (`O(N)` Aho-Corasick)
