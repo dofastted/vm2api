@@ -61,17 +61,41 @@ pub(super) fn resolve_ws_turn_replay(
 ) -> Result<WsTurnReplayResolution, serde_json::Value> {
     // Fall back only on a connection miss. A rejected snapshot must never
     // resolve to a different process-wide turn with the same response ID.
+    if body_map
+        .get("previous_response_id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| {
+            id.trim()
+                .starts_with(PreviousResponseStore::WS_WARMUP_PREFIX)
+                && !prev_store.contains_fresh(id)
+        })
+    {
+        return Err(ws_previous_not_found());
+    }
+    let implicit = replay.implicit_global(body_map, is_warmup);
     if let Some(id) = body_map
         .get("previous_response_id")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty() && !replay.contains(id))
+        .or_else(|| implicit.map(|(id, _)| id))
     {
         let metadata = prev_store.metadata(id).ok_or_else(ws_previous_not_found)?;
-        if !metadata.matches_owner(api_key_id, account_for_vm)
-            || ((is_warmup || metadata.codex_owner.is_none()) && !prev_store.contains_fresh(id))
+        // The store derives input_audio from expanded items, including new warmup audio.
+        if implicit.is_some_and(|(_, expected)| {
+            expected.api_key_id != metadata.api_key_id
+                || expected.root_session_id != metadata.root_session_id
+                || expected.codex_owner != metadata.codex_owner
+        }) || !metadata.matches_owner(api_key_id, account_for_vm)
+            || ((is_warmup
+                || metadata.codex_owner.is_none()
+                || id.starts_with(PreviousResponseStore::WS_WARMUP_PREFIX))
+                && !prev_store.contains_fresh(id))
         {
             return Err(ws_previous_not_found());
+        }
+        if implicit.is_some() {
+            body_map.insert("previous_response_id".into(), json!(id));
         }
         return Ok(WsTurnReplayResolution {
             ws_chain_session_id: metadata.root_session_id.as_ref().map(ToString::to_string),
@@ -96,7 +120,7 @@ pub(super) fn resolve_ws_turn_replay(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Forwards WS replay snapshot fields while skipping unexpanded process-store fallback turns"
+    reason = "Forwards WS replay snapshot fields or records a process-store reference"
 )]
 pub(super) fn remember_ws_turn_replay(
     replay: &mut WsConnectionReplay,
@@ -114,8 +138,9 @@ pub(super) fn remember_ws_turn_replay(
     // omits prior defaults (`tools`, etc.) in `body_map` because `execute_unified` expands them
     // in Flat IR. Recording that unexpanded delta into `WsConnectionReplay` would cause Turn 3
     // to hit the truncated connection snapshot, strip `previous_response_id`, and silently drop
-    // Turn 1 history/defaults. Leave subsequent turns on `PreviousResponseStore` instead.
+    // Turn 1 history/defaults. Advance the implicit chain using only the global reference.
     if used_prev_store_fallback {
+        replay.remember_global(id.into(), metadata);
         return;
     }
     replay.remember(
@@ -725,7 +750,10 @@ async fn run_responses_ws_session(
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let warmup_id = format!("resp_warmup_{now_ns:x}_{turn_counter}");
+            let warmup_id = format!(
+                "{}{now_ns:x}_{turn_counter}",
+                PreviousResponseStore::WS_WARMUP_PREFIX
+            );
             let frames = render_ws_warmup_events(&parsed.facts.requested_model, Some(&warmup_id));
             let custom_names = parsed.effective_custom_tool_names();
             let namespaced_tools = parsed.effective_namespaced_tools();

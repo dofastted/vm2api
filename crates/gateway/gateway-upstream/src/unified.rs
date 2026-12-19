@@ -1273,7 +1273,13 @@ impl FailoverRunner {
                     || (codex_response_owner.is_none() && !single_slot)
                     || raw_previous.is_none()
                     || changed);
-            if unsafe_raw {
+            // Warmup IDs exist only in this process. History can expire during admission.
+            if unsafe_raw
+                || raw_previous.is_some_and(|id| {
+                    id.trim()
+                        .starts_with(PreviousResponseStore::WS_WARMUP_PREFIX)
+                })
+            {
                 if let Some(hb) = lease_heartbeat_guard.as_mut() {
                     hb.stop();
                 }
@@ -1282,17 +1288,6 @@ impl FailoverRunner {
                 }
                 return Ok(previous_response_not_found(inbound_proto));
             }
-            let response_metadata = |channel| session_stores::ResponseMetadata {
-                api_key_id: ctx.api_key.id.clone(),
-                root_session_id: effective_pre_session_id.clone(),
-                input_audio,
-                codex_owner: (channel == TargetChannel::CodexOAuth).then(|| {
-                    session_stores::CodexResponseOwner {
-                        node_key: node.node_key.clone(),
-                        account_id: codex_account.map(CompactString::from),
-                    }
-                }),
-            };
 
             // Inner same-slot loop supporting Codex `Unsatisfiable schema` -> `strict: false`
             // self-heal, Anthropic Sticky Rejected Betas 400 strip-and-retry, AND intra-endpoint
@@ -1568,6 +1563,7 @@ impl FailoverRunner {
                         &draft,
                         &slot_ctx,
                         vm_rec.as_deref(),
+                        codex_response_owner,
                         ep_rec.as_deref(),
                         chosen_sub_key.as_ref(),
                         &eff_cfg,
@@ -2041,6 +2037,18 @@ impl FailoverRunner {
                 {
                     dec.set_cc_identity(Arc::clone(identity));
                 }
+                let response_metadata = |channel| ResponseMetadata {
+                    api_key_id: ctx.api_key.id.clone(),
+                    root_session_id: effective_pre_session_id.clone(),
+                    input_audio,
+                    codex_owner: (channel == TargetChannel::CodexOAuth).then(|| {
+                        CodexResponseOwner {
+                            node_key: node.node_key.clone(),
+                            account_id: codex_account.map(CompactString::from),
+                            kernel_account: attempt_meta.codex_kernel_account.clone(),
+                        }
+                    }),
+                };
                 let upstream_model = attempt_meta.upstream_model;
                 let attempt_outbound_session_id = attempt_meta.outbound_session_id;
                 diagnostics.observe_headers(&up_headers);

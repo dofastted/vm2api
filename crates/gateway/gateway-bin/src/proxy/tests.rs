@@ -951,6 +951,7 @@ fn ws_replay_checks_workspace_and_reconnect_warmup_key_before_expansion() {
         codex_owner: Some(CodexResponseOwner {
             node_key: "codex_vm:b".into(),
             account_id: Some("workspace-one".into()),
+            kernel_account: None,
         }),
         input_audio: true,
     };
@@ -1014,6 +1015,86 @@ fn ws_replay_checks_workspace_and_reconnect_warmup_key_before_expansion() {
         )
         .unwrap();
         assert_eq!(resolved.metadata.as_ref(), Some(&metadata));
+    }
+}
+
+#[test]
+fn ws_global_restore_replaces_local_chain_and_never_forwards_evicted_warmup() {
+    use gateway_upstream::{CodexResponseOwner, PreviousResponseStore, ResponseMetadata};
+    let store = PreviousResponseStore::new();
+    let owner = |slot: &str| ResponseMetadata {
+        api_key_id: "key".into(),
+        root_session_id: Some(slot.into()),
+        codex_owner: Some(CodexResponseOwner {
+            node_key: format!("codex_vm:{slot}").into(),
+            account_id: Some(slot.into()),
+            kernel_account: None,
+        }),
+        ..Default::default()
+    };
+    let record = |id: &str, complete| {
+        store.record_turn_with_metadata(
+            id,
+            vec![],
+            vec![],
+            vec![],
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            owner("b"),
+            complete,
+        )
+    };
+    let resolve = |replay: &WsConnectionReplay, body: &mut serde_json::Value, warmup| {
+        resolve_ws_turn_replay(
+            replay,
+            &store,
+            body.as_object_mut().unwrap(),
+            warmup,
+            "key",
+            |vm| Some(vm.into()),
+        )
+    };
+    for (id, warmup) in [("resp_b2", false), ("resp_warmup_b2", true)] {
+        let mut replay = WsConnectionReplay::new(4, 65536);
+        replay.remember(
+            "resp_a",
+            json!("private A"),
+            vec![],
+            None,
+            None,
+            None,
+            false,
+            owner("a"),
+        );
+        record("resp_b", true);
+        let mut body = json!({"previous_response_id":"resp_b", "input":"delta"});
+        let restored = resolve(&replay, &mut body, warmup).unwrap();
+        record(id, true);
+        remember_ws_turn_replay(
+            &mut replay,
+            restored.used_prev_store_fallback,
+            id,
+            json!("delta"),
+            vec![],
+            None,
+            None,
+            restored.ws_chain_session_id,
+            warmup,
+            restored.metadata.unwrap(),
+        );
+        let mut next = json!({"input":"next"});
+        let resolved = resolve(&replay, &mut next, false).unwrap();
+        assert_eq!(resolved.metadata, Some(owner("b")));
+        assert_eq!(next, json!({"previous_response_id":id, "input":"next"}));
+        if warmup {
+            record(id, false);
+            for mut missing in [next, json!({"input":"next"})] {
+                let error = resolve(&replay, &mut missing, false).unwrap_err();
+                assert_eq!(error["status"], 400);
+                assert_eq!(error["error"]["code"], "previous_response_not_found");
+            }
+        }
     }
 }
 

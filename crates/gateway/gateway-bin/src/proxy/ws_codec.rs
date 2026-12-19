@@ -575,7 +575,7 @@ pub(crate) struct WsConnectionReplay {
     max_bytes: usize,
     items: HashMap<String, WsReplaySnapshot>,
     order: VecDeque<String>,
-    last_id: Option<String>,
+    latest_global: Option<(String, gateway_upstream::ResponseMetadata)>,
     total_bytes: usize,
 }
 
@@ -586,7 +586,7 @@ impl WsConnectionReplay {
             max_bytes,
             items: HashMap::new(),
             order: VecDeque::new(),
-            last_id: None,
+            latest_global: None,
             total_bytes: 0,
         }
     }
@@ -596,9 +596,6 @@ impl WsConnectionReplay {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
             if let Some(pos) = self.order.iter().position(|x| x == id) {
                 self.order.remove(pos);
-            }
-            if self.last_id.as_deref() == Some(id) {
-                self.last_id = self.order.back().cloned();
             }
         }
     }
@@ -612,9 +609,6 @@ impl WsConnectionReplay {
             if let Some(oldest) = self.order.pop_front() {
                 if let Some(prev) = self.items.remove(&oldest) {
                     self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
-                }
-                if self.last_id.as_deref() == Some(oldest.as_str()) {
-                    self.last_id = self.order.back().cloned();
                 }
             }
         }
@@ -664,8 +658,8 @@ impl WsConnectionReplay {
             bytes: entry_bytes,
         };
         self.items.insert(id.clone(), snap);
-        self.order.push_back(id.clone());
-        self.last_id = Some(id);
+        self.order.push_back(id);
+        self.latest_global = None;
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.evict();
     }
@@ -683,9 +677,37 @@ impl WsConnectionReplay {
             .ok_or_else(ws_previous_not_found)
     }
 
+    pub(super) fn remember_global(
+        &mut self,
+        id: String,
+        metadata: gateway_upstream::ResponseMetadata,
+    ) {
+        self.forget(&id);
+        self.latest_global = Some((id, metadata));
+    }
+
+    pub(super) fn implicit_global(
+        &self,
+        body: &serde_json::Map<String, serde_json::Value>,
+        is_warmup: bool,
+    ) -> Option<(&str, &gateway_upstream::ResponseMetadata)> {
+        let (id, metadata) = self.latest_global.as_ref()?;
+        if is_warmup
+            || body.contains_key("previous_response_id")
+            || ws_input_contains_prior_assistant_turn(&normalize_ws_responses_input(
+                body.get("input"),
+            ))
+        {
+            return None;
+        }
+        Some((id, metadata))
+    }
+
     pub(crate) fn latest(&self) -> Option<&WsReplaySnapshot> {
-        let id = self.last_id.as_deref()?;
-        self.items.get(id)
+        if self.latest_global.is_some() {
+            return None;
+        }
+        self.items.get(self.order.back()?)
     }
 
     /// Expands `body` using either explicit `previous_response_id` (400 if unknown on this

@@ -227,6 +227,7 @@ pub(super) struct DispatchedAttemptMeta {
     pub(super) persona_hide: Option<PersonaHideConfig>,
     pub(super) persona_mask: Option<PersonaResponseMaskConfig>,
     pub(super) codex_interrupt_transport: Option<super::stream_tasks::CodexInterruptTransport>,
+    pub(super) codex_kernel_account: Option<gateway_platform::codex_oauth::CodexKernelAccount>,
 }
 
 #[derive(Clone, Debug, Default)]

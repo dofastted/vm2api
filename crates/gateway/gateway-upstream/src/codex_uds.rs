@@ -7,6 +7,7 @@ use crate::cluster_direct::{
 };
 use crate::crag_uds::{HEADER_INTERNAL_TOKEN, HEADER_KIN_INTERNAL_TOKEN};
 use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
+use crate::unified::CodexResponseOwner;
 use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -929,7 +930,7 @@ fn header_upstream_sent_is_zero(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-fn body_is_account_generation_mismatch(body: &[u8]) -> bool {
+fn body_has_account_error(body: &[u8], codes: &[&str]) -> bool {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
@@ -939,20 +940,23 @@ fn body_is_account_generation_mismatch(body: &[u8]) -> bool {
         .or_else(|| val.get("code"))
         .and_then(|v| v.as_str())
         .map(str::trim);
-    code == Some("account_generation_mismatch")
+    code.is_some_and(|code| codes.contains(&code))
+}
+
+fn body_is_account_generation_mismatch(body: &[u8]) -> bool {
+    body_has_account_error(body, &["account_generation_mismatch"])
 }
 
 fn body_is_shared_account_unregistered(body: &[u8]) -> bool {
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return false;
-    };
-    let code = val
-        .get("error")
-        .and_then(|e| e.get("code"))
-        .or_else(|| val.get("code"))
-        .and_then(|v| v.as_str())
-        .map(str::trim);
-    matches!(code, Some("account_not_found" | "account_unknown"))
+    body_has_account_error(body, &["account_not_found", "account_unknown"])
+}
+
+fn stale_response_owner() -> GatewayError {
+    GatewayError::Blocked {
+        http_status: 400,
+        code: "previous_response_not_found".into(),
+        message: "Cannot resume the previous response on this slot.".into(),
+    }
 }
 
 struct PooledUdsSender {
@@ -1227,7 +1231,8 @@ impl CodexUdsClient {
             let _ = tokio::time::timeout(wait_timeout, notify.notified()).await;
             if let Some(entry) = self.shared_account_gens.get(&cache_key) {
                 let (env_gen, binding_gen, fetched_at) = *entry.value();
-                if Instant::now().duration_since(fetched_at) <= SHARED_ACCOUNT_GEN_TTL
+                if (!force_refresh || fetched_at >= now)
+                    && Instant::now().duration_since(fetched_at) <= SHARED_ACCOUNT_GEN_TTL
                     && env_gen >= 1
                 {
                     return Some((env_gen, binding_gen));
@@ -1463,6 +1468,7 @@ impl CodexUdsClient {
         self.dispatch_responses_in_place(
             vm,
             &mut envelope.clone(),
+            None,
             use_packed,
             first_byte_timeout,
             stream_idle_timeout,
@@ -1471,11 +1477,39 @@ impl CodexUdsClient {
         .await
     }
 
-    /// Keep the final slot identity visible to the caller's outbound debug capture.
+    fn verify_response_owner(
+        &self,
+        vm: &VmRuntimeRecord,
+        owner: Option<&CodexResponseOwner>,
+        account: Option<&CodexKernelAccount>,
+    ) -> Result<(), GatewayError> {
+        let Some(owner) = owner else { return Ok(()) };
+        let active = self
+            .fleet_store
+            .get_vm(&vm.vm_id)
+            .ok_or_else(stale_response_owner)?;
+        let workspace = active
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if active.node_key != owner.node_key
+            || workspace.is_none()
+            || workspace != owner.account_id.as_deref()
+            || account != owner.kernel_account.as_ref()
+        {
+            return Err(stale_response_owner());
+        }
+        Ok(())
+    }
+
+    /// Keep the actual account generation visible to the caller, including after a safe retry.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn dispatch_responses_in_place(
         &self,
         vm: &VmRuntimeRecord,
         prepared_envelope: &mut CodexKernelEnvelope,
+        owner: Option<&CodexResponseOwner>,
         use_packed: bool,
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
@@ -1497,6 +1531,7 @@ impl CodexUdsClient {
         // uses WS-first with 800ms fast-path budget, pre-send HTTP SSE fallback, 5m cooldown, and
         // `CancelToken` propagation.
         if let Some(mock_base) = self.resolve_http_mock_url(vm) {
+            self.verify_response_owner(vm, owner, None)?;
             if vm.dataplane.eq_ignore_ascii_case("http_mock")
                 && prepared_envelope
                     .options
@@ -1530,187 +1565,119 @@ impl CodexUdsClient {
         };
         let target = self.resolve_codex_target(vm);
 
-        let (payload_bytes, sent_gen) =
-            if target.is_shared && prepared_envelope.account.is_none() && !account_ref.is_empty() {
-                let env_gen = self
-                    .resolve_shared_account_generation(
-                        &target.socket_path,
-                        target.token.as_deref(),
-                        &account_ref,
-                        false,
-                    )
-                    .await
-                    .unwrap_or(1);
-                let mut patched = prepared_envelope.clone();
-                patched.account = Some(CodexKernelAccount {
-                    account_ref: account_ref.clone(),
-                    env_generation: env_gen,
-                    binding_generation: None,
-                });
-                let bytes = Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
-                    GatewayError::Upstream(format!("serialize codex envelope: {e}"))
-                })?);
-                (bytes, Some(env_gen))
-            } else {
-                let env_gen = prepared_envelope.account.as_ref().map(|a| a.env_generation);
-                let bytes = Bytes::from(serde_json::to_vec(prepared_envelope).map_err(|e| {
-                    GatewayError::Upstream(format!("serialize codex envelope: {e}"))
-                })?);
-                (bytes, env_gen)
-            };
-
-        let mut resp = self
-            .send_uds_post_bytes_resolved(
-                vm,
-                &target,
-                path,
-                payload_bytes,
-                first_byte_timeout,
-                stream_idle_timeout,
-            )
-            .await?;
-
-        // Parity with `src/lib/transport/codex-kernel-client.mjs` (`isSafeGenerationMismatch`):
-        // strictly retry once ONLY when status == 409, `x-kin-upstream-sent: 0`, and error code is
-        // `account_generation_mismatch` (guarantees zero upstream submission).
-        if target.is_shared
-            && resp.status == StatusCode::CONFLICT
-            && header_upstream_sent_is_zero(&resp.headers)
-            && !account_ref.is_empty()
-        {
-            let err_bytes = resp
-                .body
-                .collect_bounded(MAX_MISMATCH_BODY_BYTES)
-                .await
-                .unwrap_or_default();
-            if body_is_account_generation_mismatch(&err_bytes) {
-                if let Some(next_gen) = self
-                    .resolve_shared_account_generation(
-                        &target.socket_path,
-                        target.token.as_deref(),
-                        &account_ref,
-                        true,
-                    )
-                    .await
-                {
-                    if next_gen >= 1 && Some(next_gen) != sent_gen {
-                        let mut patched = prepared_envelope.clone();
-                        patched.account = Some(CodexKernelAccount {
-                            account_ref,
-                            env_generation: next_gen,
-                            binding_generation: None,
-                        });
-                        let retry_bytes =
-                            Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
-                                GatewayError::Upstream(format!("serialize codex envelope: {e}"))
-                            })?);
-                        return self
-                            .send_uds_post_bytes_resolved(
-                                vm,
-                                &target,
-                                path,
-                                retry_bytes,
-                                first_byte_timeout,
-                                stream_idle_timeout,
-                            )
-                            .await;
-                    }
-                }
-            }
-            return Ok(CodexUpstreamResponse {
-                status: resp.status,
-                headers: resp.headers,
-                body: CodexBodyStream::Buffered(Some(err_bytes)),
-            });
+        let shared = target.is_shared && !account_ref.is_empty();
+        if owner.is_some_and(|o| {
+            shared != o.kernel_account.is_some() || account_ref != vm.vm_id.as_str()
+        }) {
+            return Err(stale_response_owner());
         }
-
-        // Shared ABI2 startup / partial-reconcile race: if the shared kernel has not registered
-        // `account_ref` yet (`404 account_not_found` / `account_unknown` with `x-kin-upstream-sent: 0`,
-        // guaranteeing zero upstream submission), re-probe `/internal/v1/accounts` once after a short
-        // backoff and otherwise surface a pre-commit transport error (`Connect`) so `FailoverRunner`
-        // switches to a registered slot instead of returning a fatal client 404.
-        if target.is_shared
-            && resp.status == StatusCode::NOT_FOUND
-            && header_upstream_sent_is_zero(&resp.headers)
-            && !account_ref.is_empty()
-        {
+        let lookup_account = async |refresh| {
+            let (env_generation, binding_generation) = self
+                .resolve_shared_account_generations(
+                    &target.socket_path,
+                    target.token.as_deref(),
+                    &account_ref,
+                    refresh,
+                )
+                .await?;
+            Some(CodexKernelAccount {
+                account_ref: account_ref.clone(),
+                env_generation,
+                binding_generation,
+            })
+        };
+        if shared && (owner.is_some() || prepared_envelope.account.is_none()) {
+            prepared_envelope.account = match lookup_account(owner.is_some()).await {
+                Some(account) => Some(account),
+                None if owner.is_some() => return Err(stale_response_owner()),
+                None => Some(CodexKernelAccount {
+                    account_ref: account_ref.clone(),
+                    env_generation: 1,
+                    binding_generation: None,
+                }),
+            };
+        }
+        let mut retried = false;
+        loop {
+            // Never rebase a continuation onto a newly discovered generation. Verify both
+            // the live fleet workspace and ABI2 binding after the asynchronous lookup.
+            let payload = serde_json::to_vec(prepared_envelope)
+                .map_err(|e| GatewayError::Upstream(format!("serialize codex envelope: {e}")))?;
+            self.verify_response_owner(vm, owner, prepared_envelope.account.as_ref())?;
+            let mut resp = self
+                .send_uds_post_bytes_resolved(
+                    vm,
+                    &target,
+                    path,
+                    Bytes::from(payload),
+                    first_byte_timeout,
+                    stream_idle_timeout,
+                )
+                .await?;
+            if !shared
+                || !header_upstream_sent_is_zero(&resp.headers)
+                || !matches!(resp.status, StatusCode::CONFLICT | StatusCode::NOT_FOUND)
+            {
+                return Ok(resp);
+            }
             let err_bytes = resp
                 .body
                 .collect_bounded(MAX_MISMATCH_BODY_BYTES)
                 .await
                 .unwrap_or_default();
-            if body_is_shared_account_unregistered(&err_bytes) {
+            // A kernel rejection invalidates the pinned generation even if the fleet
+            // snapshot has not yet observed the account swap.
+            if owner.is_some()
+                && resp.status == StatusCode::CONFLICT
+                && body_has_account_error(
+                    &err_bytes,
+                    &["account_generation_mismatch", "account_binding_changed"],
+                )
+            {
+                return Err(stale_response_owner());
+            }
+            let mismatch = resp.status == StatusCode::CONFLICT
+                && body_is_account_generation_mismatch(&err_bytes);
+            let unregistered = resp.status == StatusCode::NOT_FOUND
+                && body_is_shared_account_unregistered(&err_bytes);
+            resp.body = CodexBodyStream::Buffered(Some(err_bytes));
+            if !mismatch && !unregistered {
+                return Ok(resp);
+            }
+            if unregistered {
+                if retried {
+                    break;
+                }
                 self.shared_account_gens
                     .remove(&(target.socket_path.clone(), account_ref.clone()));
-                let wait_dur = Duration::from_millis(150).min(first_byte_timeout / 4);
-                if !wait_dur.is_zero() {
-                    tokio::time::sleep(wait_dur).await;
-                }
-                if let Some(next_gen) = self
-                    .resolve_shared_account_generation(
-                        &target.socket_path,
-                        target.token.as_deref(),
-                        &account_ref,
-                        true,
-                    )
-                    .await
-                {
-                    if next_gen >= 1 {
-                        let mut patched = prepared_envelope.clone();
-                        patched.account = Some(CodexKernelAccount {
-                            account_ref: account_ref.clone(),
-                            env_generation: next_gen,
-                            binding_generation: None,
-                        });
-                        let retry_bytes =
-                            Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
-                                GatewayError::Upstream(format!("serialize codex envelope: {e}"))
-                            })?);
-                        let mut retry_resp = self
-                            .send_uds_post_bytes_resolved(
-                                vm,
-                                &target,
-                                path,
-                                retry_bytes,
-                                first_byte_timeout,
-                                stream_idle_timeout,
-                            )
-                            .await?;
-                        if retry_resp.status == StatusCode::NOT_FOUND
-                            && header_upstream_sent_is_zero(&retry_resp.headers)
-                        {
-                            let retry_err_bytes = retry_resp
-                                .body
-                                .collect_bounded(MAX_MISMATCH_BODY_BYTES)
-                                .await
-                                .unwrap_or_default();
-                            if !body_is_shared_account_unregistered(&retry_err_bytes) {
-                                return Ok(CodexUpstreamResponse {
-                                    status: retry_resp.status,
-                                    headers: retry_resp.headers,
-                                    body: CodexBodyStream::Buffered(Some(retry_err_bytes)),
-                                });
-                            }
-                        } else {
-                            return Ok(retry_resp);
-                        }
-                    }
-                }
-                return Err(GatewayError::from(UpstreamStreamError::new(
-                    UpstreamTransportKind::Connect,
-                    format!(
-                        "shared codex kernel account '{account_ref}' not registered yet (pre-send)"
-                    ),
-                )));
+                tokio::time::sleep(Duration::from_millis(150).min(first_byte_timeout / 4)).await;
+            } else if retried {
+                return Ok(resp);
             }
-            return Ok(CodexUpstreamResponse {
-                status: resp.status,
-                headers: resp.headers,
-                body: CodexBodyStream::Buffered(Some(err_bytes)),
-            });
+            let Some(next) = lookup_account(true).await else {
+                if mismatch {
+                    return Ok(resp);
+                }
+                break;
+            };
+            if mismatch
+                && prepared_envelope
+                    .account
+                    .as_ref()
+                    .is_some_and(|a| a.env_generation == next.env_generation)
+            {
+                return Ok(resp);
+            }
+            prepared_envelope.account = Some(next);
+            retried = true;
         }
-
-        Ok(resp)
+        if owner.is_some() {
+            return Err(stale_response_owner());
+        }
+        Err(GatewayError::from(UpstreamStreamError::new(
+            UpstreamTransportKind::Connect,
+            format!("shared codex kernel account '{account_ref}' not registered yet (pre-send)"),
+        )))
     }
 
     /// Dispatch a Codex shared account operation (`POST /internal/v1/accounts/<ref>/ops/<op>`,

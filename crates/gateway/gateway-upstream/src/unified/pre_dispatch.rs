@@ -574,6 +574,10 @@ impl FailoverRunner {
             && !panel_diagnostics
             && ctx.api_key.allowed_vms.len() != 1;
         if unpinned_miss
+            || previous_id.is_some_and(|id| {
+                id.starts_with(super::PreviousResponseStore::WS_WARMUP_PREFIX)
+                    && !self.previous_responses().contains_fresh(id)
+            })
             || previous_metadata.as_ref().is_some_and(|meta| {
                 !meta.matches_owner(&ctx.api_key.id, |id| {
                     self.fleet_store().get_vm(id)?.account_id.clone()

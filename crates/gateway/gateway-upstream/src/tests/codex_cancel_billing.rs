@@ -256,6 +256,7 @@ fn codex_uds_runner(
             node_key: CompactString::const_new("codex_vm:cvm-cancel-1"),
             status: CompactString::const_new("running"),
             dataplane: CompactString::const_new("codex_uds"),
+            account_id: Some("workspace-one".into()),
             kernel_socket: Some(sock_path.to_path_buf()),
             schedulable: true,
             ..Default::default()
@@ -311,6 +312,82 @@ fn responses_sse_request(request_id: &str) -> UnifiedRequestContext {
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: None,
         enabled_platforms: EnabledTargetPlatforms::all(),
+    }
+}
+
+#[tokio::test]
+async fn codex_uds_continuation_rejects_workspace_swap_before_generation_retry() {
+    use serde_json::{Value, json};
+    for (status, code) in [
+        (409, "account_generation_mismatch"),
+        (404, "account_not_found"),
+    ] {
+        let root = PathBuf::from("/tmp").join(uuid::Uuid::new_v4().simple().to_string());
+        let run = root.join("vms/run");
+        std::fs::create_dir_all(&run).unwrap();
+        let sock = run.join("codex-shared-kernel.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let captured = posts.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let captured = captured.clone();
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let captured = captured.clone();
+                    async move {
+                        let accounts = req.uri().path() == "/internal/v1/accounts";
+                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        let mut posts = captured.lock().unwrap();
+                        let mut response = Response::builder();
+                        let body = if accounts {
+                            // The kernel swaps to W2 while the fleet still reports W1.
+                            let generation = if posts.len() < 2 { 1 } else { 2 };
+                            json!({"accounts":[{"ref":"cvm-cancel-1", "env_generation":generation, "binding_generation":generation}]}).to_string()
+                        } else {
+                            posts.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+                            if posts.len() == 1 {
+                                response = response.header("content-type", "text/event-stream");
+                                let event = json!({"type":"response.completed", "response":{"id":"resp_w1", "status":"completed"}});
+                                format!("event: response.completed\ndata: {event}\n\n")
+                            } else {
+                                response =
+                                    response.status(status).header("x-kin-upstream-sent", "0");
+                                json!({"error":{"code":code}}).to_string()
+                            }
+                        };
+                        Ok::<_, Infallible>(response.body(Full::new(Bytes::from(body))).unwrap())
+                    }
+                });
+                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+            }
+        });
+        let (runner, _, _, _) = codex_uds_runner(&root, &sock, json!({}));
+        let first = runner
+            .execute_unified(responses_sse_request("first"))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut first) = first else {
+            panic!("{first:?}")
+        };
+        while first.body_rx.recv().await.is_some() {}
+        assert!(runner.previous_responses().contains_fresh("resp_w1"));
+        for id in ["swap", "already-swapped"] {
+            let mut turn = responses_sse_request(id);
+            turn.raw_body = Bytes::from_static(br#"{"model":"gpt-5.4","input":"next","previous_response_id":"resp_w1","stream":true}"#);
+            let result = runner.execute_unified(turn).await.unwrap();
+            let UnifiedExecutionOutcome::Immediate(error) = result else {
+                panic!("{result:?}")
+            };
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert!(String::from_utf8_lossy(&error.body).contains("previous_response_not_found"));
+        }
+        let posts = posts.lock().unwrap();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[1]["account"]["env_generation"], 1);
+        assert_eq!(posts[1]["account"]["binding_generation"], 1);
+        assert!(posts[1]["body"]["input"].to_string().contains("hello"));
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

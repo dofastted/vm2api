@@ -58,6 +58,8 @@ fn estimate_turn_bytes(
 pub struct CodexResponseOwner {
     pub node_key: CompactString,
     pub account_id: Option<CompactString>,
+    /// The exact ABI2 generation sent on the successful hop. Dedicated slots have no ABI2 account.
+    pub kernel_account: Option<gateway_platform::codex_oauth::CodexKernelAccount>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -231,6 +233,8 @@ pub struct PreviousResponseStore {
 }
 
 impl PreviousResponseStore {
+    pub const WS_WARMUP_PREFIX: &'static str = "resp_warmup_";
+
     pub fn new() -> Self {
         Self::default()
     }
