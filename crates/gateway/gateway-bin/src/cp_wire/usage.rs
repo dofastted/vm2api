@@ -1213,6 +1213,27 @@ mod codex_monitor_tests {
         ));
     }
 
+    /// P2-4 (#4635 review): `refresh_token_reused` is only a dead-grant marker on Codex slots (the
+    /// data plane's per-slot refresh writes it). Node's `isUsageProbeTarget` does not know the
+    /// code, so a Claude slot whose refresh failed with an error of that name stays a target.
+    #[test]
+    fn claude_slot_with_a_refresh_token_reused_error_stays_a_usage_probe_target() {
+        let claude = json!({
+            "id": "vm-cl",
+            "status": "running",
+            "proxy": { "id": "px-local" },
+            "claude": { "has_refresh": true, "refresh_error": "refresh_token_reused" },
+        });
+        assert!(vm2_oauth::usage_monitor::is_usage_probe_target(
+            &claude, false
+        ));
+        let mut revoked = claude.clone();
+        revoked["claude"]["refresh_error"] = json!("invalid_grant");
+        assert!(!vm2_oauth::usage_monitor::is_usage_probe_target(
+            &revoked, false
+        ));
+    }
+
     /// A healthy runtime row (the shape `codex_slot_runtime().get` decodes to) keeps the slot a
     /// usage-probe target: merging the row must not drop what `isUsageProbeTarget` reads.
     #[test]

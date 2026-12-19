@@ -1163,9 +1163,21 @@ impl NodeMutable {
             || upd.codex_credits_expires_at_ms.is_some()
             || upd.codex_credits_balance.is_some()
         {
+            // A control-plane reading that carries its credits' fetch time (#4635 review P1-2),
+            // clamped to now like every sample time (P2-2).
+            let cp_credits_at = upd
+                .codex_credits_sampled_at_ms
+                .filter(|_| control_plane_only && source != TelemetrySource::DataPlane)
+                .map(|at| at.min(now_ms));
             let allow_credits = if source == TelemetrySource::DataPlane {
                 self.dataplane_reported_codex_credits = true;
                 true
+            } else if let Some(at) = cp_credits_at {
+                // Ordered by fetch time against the credits reading the node holds, the same
+                // clock official and traffic readings stamp: a newer "none spendable" reading
+                // has no expiry and still wins, a late older official `true` cannot replace it,
+                // and sending the same reading again keeps it.
+                at >= self.quota_reading_sampled_ms[2].unwrap_or(0)
             } else if !control_plane_only || !self.dataplane_reported_codex_credits {
                 true
             } else {
@@ -1192,6 +1204,9 @@ impl NodeMutable {
                 }
                 if let Some(v) = &upd.codex_credits_balance {
                     self.codex_credits_balance = v.clone();
+                }
+                if let Some(at) = cp_credits_at {
+                    self.quota_reading_sampled_ms[2] = Some(at);
                 }
                 if !prev_spendable
                     && self.has_spendable_credits_live == Some(true)
@@ -1660,6 +1675,11 @@ impl NodeRuntimeState {
     ) -> bool {
         let mut st = self.inner.lock();
         let official = upd.quota_official_probe == Some(true);
+        // A sample time ahead of this node's clock (a skewed upstream or host clock) counts as
+        // now (#4635 review P2-2): stored as is, it would outrank every reading sampled before
+        // that future instant, a 100% would keep the gate shut for as long as the skew lasts. It
+        // still orders correctly against everything already installed (all at or before now).
+        let clamp = |at: u64| at.min(now_ms);
         // The DataPlane writer orders its quota readings per account (#4578 review): a traffic
         // reading at its ingress time, an official reading at its upstream sample time (one
         // without a sample time keeps the unconditional behaviour). A credential switch starts
@@ -1667,7 +1687,7 @@ impl NodeRuntimeState {
         let sampled_at = match account {
             Some(account) if source == TelemetrySource::DataPlane => {
                 let at = if official {
-                    upd.quota_sampled_at_ms
+                    upd.quota_sampled_at_ms.map(clamp)
                 } else {
                     Some(now_ms)
                 };
@@ -1680,14 +1700,38 @@ impl NodeRuntimeState {
             }
             _ => None,
         };
+        // A control-plane tick that carries its credits' fetch time (#4635 review P1-2) stamps
+        // the credits history of the same account (`apply_telemetry_scoped_at` orders and stamps
+        // it), so a credential switch first starts a fresh history here too.
+        if let Some(account) = account
+            && control_plane_only
+            && source != TelemetrySource::DataPlane
+            && upd.codex_credits_sampled_at_ms.is_some()
+            && st.quota_sample_account.as_ref() != Some(account)
+        {
+            st.quota_samples = [None; 2];
+            st.quota_reading_sampled_ms = [None; 3];
+            st.quota_sample_account = Some(account.clone());
+        }
+        // An official reading's credits are ordered by their own fetch time when it has one,
+        // else by the reading's sample time.
+        let credits_sampled_at = sampled_at.map(|at| {
+            if official {
+                upd.codex_credits_sampled_at_ms.map_or(at, clamp)
+            } else {
+                at
+            }
+        });
         // An official reading sampled before the 5h / 7d / credits reading the node already
         // holds (a newer traffic response, or an official reading pushed out of order) leaves
         // that field alone, under the node lock.
         let trimmed;
         let upd = match sampled_at {
             Some(at) if official => {
-                let newer = |i: usize| st.quota_reading_sampled_ms[i].is_some_and(|t| t > at);
-                let keep = [newer(0), newer(1), newer(2)];
+                let newer =
+                    |i: usize, at: u64| st.quota_reading_sampled_ms[i].is_some_and(|t| t > at);
+                let credits_newer = credits_sampled_at.is_some_and(|c| newer(2, c));
+                let keep = [newer(0, at), newer(1, at), credits_newer];
                 if keep.contains(&true) {
                     let mut u = upd.clone();
                     if keep[0] {
@@ -1720,7 +1764,13 @@ impl NodeRuntimeState {
                     || upd.codex_credits_expires_at_ms.is_some()
                     || upd.codex_credits_balance.is_some(),
             ];
-            for (slot, installed) in st.quota_reading_sampled_ms.iter_mut().zip(installed) {
+            let stamps = [at, at, credits_sampled_at.unwrap_or(at)];
+            for ((slot, installed), at) in st
+                .quota_reading_sampled_ms
+                .iter_mut()
+                .zip(installed)
+                .zip(stamps)
+            {
                 if installed {
                     *slot = Some(at);
                 }
@@ -2230,6 +2280,125 @@ mod official_probe_ordering_tests {
         apply(&rt, &traffic, T0 + 5_000, "acct");
 
         apply_control_plane(&rt, &credits(true, T0 + 10_000), T0 + 12_000);
+
+        assert_eq!(spendable(&rt), Some(true));
+    }
+
+    /// The credits fields one control-plane tick writes for a slot whose vm.json / runtime row
+    /// credits were fetched at `fetched_at_ms`, decoded from the tick's JSON (the shape
+    /// `vm2_schedcfg::codex::codex_telemetry_update` emits).
+    fn control_plane_credits(
+        spendable: bool,
+        fetched_at_ms: u64,
+        sampled: bool,
+    ) -> NodeTelemetryUpdate {
+        let mut upd = credits(spendable, fetched_at_ms);
+        if sampled {
+            upd.codex_credits_sampled_at_ms = Some(fetched_at_ms);
+        }
+        upd
+    }
+
+    /// P1-2 (#4635 review): the control plane read a newer `credits=false` (fetched at t2) and
+    /// installed it first; the official `credits=true` sampled at t1 < t2 lands afterwards and
+    /// must not replace it. Sending the control-plane reading again keeps it.
+    #[test]
+    fn a_late_official_credits_reading_does_not_overwrite_newer_control_plane_credits() {
+        let rt = NodeRuntimeState::new();
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 5_000, true),
+            T0 + 6_000,
+        );
+        assert_eq!(spendable(&rt), Some(false));
+        let mut late = probe(30.0, 12.0, T0);
+        let c = credits(true, T0);
+        late.has_spendable_credits = c.has_spendable_credits;
+        late.codex_credits_expires_at_ms = c.codex_credits_expires_at_ms;
+        late.codex_credits_sampled_at_ms = Some(T0);
+
+        apply(&rt, &late, T0 + 9_000, "acct");
+
+        assert_eq!(
+            spendable(&rt),
+            Some(false),
+            "the older official credits reading must not replace the newer control-plane one"
+        );
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 5_000, true),
+            T0 + 12_000,
+        );
+        assert_eq!(spendable(&rt), Some(false));
+    }
+
+    /// P1-2: the official `credits=true` (t1) is installed first; a control-plane tick then reads
+    /// the newer `credits=false` (t2 > t1). It has no expiry, but its fetch time is newer: it
+    /// replaces the official reading, and the next tick that sends it again keeps it.
+    #[test]
+    fn a_newer_control_plane_credits_false_replaces_an_older_official_true() {
+        let rt = NodeRuntimeState::new();
+        let mut official = probe(30.0, 12.0, T0);
+        let c = credits(true, T0);
+        official.has_spendable_credits = c.has_spendable_credits;
+        official.codex_credits_expires_at_ms = c.codex_credits_expires_at_ms;
+        official.codex_credits_sampled_at_ms = Some(T0);
+        apply(&rt, &official, T0 + 1_000, "acct");
+        assert_eq!(spendable(&rt), Some(true));
+
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 5_000, true),
+            T0 + 6_000,
+        );
+        assert_eq!(
+            spendable(&rt),
+            Some(false),
+            "newer control-plane false wins"
+        );
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 5_000, true),
+            T0 + 12_000,
+        );
+        assert_eq!(spendable(&rt), Some(false), "a repeated send keeps it");
+    }
+
+    /// P2-2 (#4635 review): an official reading stamped a day ahead (skewed clock) must not keep
+    /// outranking the normal readings sampled after it.
+    #[test]
+    fn a_future_stamped_official_reading_does_not_block_later_readings() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &probe(100.0, 40.0, T0 + 86_400_000), T0, "acct");
+        assert_eq!(reading(&rt).0, 100.0);
+
+        apply(&rt, &probe(30.0, 12.0, T0 + 60_000), T0 + 61_000, "acct");
+
+        let (u5, u7, _) = reading(&rt);
+        assert_eq!(
+            (u5, u7),
+            (30.0, 12.0),
+            "a reading sampled after the skewed one replaces it"
+        );
+    }
+
+    /// P2-2: a control-plane credits reading stamped a day ahead must not block the official
+    /// reading sampled after it either.
+    #[test]
+    fn a_future_stamped_control_plane_credits_reading_does_not_block_later_ones() {
+        let rt = NodeRuntimeState::new();
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 86_400_000, true),
+            T0,
+        );
+        let mut later = probe(30.0, 12.0, T0 + 60_000);
+        let c = credits(true, T0 + 60_000);
+        later.has_spendable_credits = c.has_spendable_credits;
+        later.codex_credits_expires_at_ms = c.codex_credits_expires_at_ms;
+        later.codex_credits_sampled_at_ms = Some(T0 + 60_000);
+
+        apply(&rt, &later, T0 + 61_000, "acct");
 
         assert_eq!(spendable(&rt), Some(true));
     }
