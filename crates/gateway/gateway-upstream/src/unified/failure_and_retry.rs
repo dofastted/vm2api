@@ -145,12 +145,10 @@ pub(super) fn codex_audio_failover(payload: &Value) -> Option<bool> {
         && error["code"] == "invalid_value"
         && error["param"] == "input"
         && error["message"].as_str().is_some_and(|msg| {
-            let lower = msg.to_ascii_lowercase();
-            lower.contains("audio input is not supported by this model")
-                || lower
-                    .trim()
-                    .trim_end_matches('.')
-                    .ends_with("this model does not support audio input")
+            let msg = msg.trim();
+            let msg = msg.strip_suffix(['.', '!', '?']).unwrap_or(msg);
+            msg.eq_ignore_ascii_case("audio input is not supported by this model")
+                || msg.eq_ignore_ascii_case("this model does not support audio input")
         });
     unsupported.then_some(retry)
 }

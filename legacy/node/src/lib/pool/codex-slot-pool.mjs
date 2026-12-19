@@ -245,7 +245,9 @@ function codexAudioFailover(body) {
     error.code === 'invalid_value' &&
     error.param === 'input' &&
     typeof error.message === 'string' &&
-    /audio input is not supported by this model|this model does not support audio input\.?$/i.test(error.message.trim())
+    /^(?:audio input is not supported by this model|this model does not support audio input)[.!?]?$/i.test(
+      error.message.trim(),
+    )
   return unsupported ? retry : null
 }
 

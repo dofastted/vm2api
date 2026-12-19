@@ -602,6 +602,11 @@ impl FailoverRunner {
             gateway_proto::session_identity::unwrap_ws_response_envelope(inbound_body_json);
         let input_audio = model_family == ModelFamily::Openai
             && attempt_prep::request_contains_input_audio(input_body, inbound_proto);
+        let bound_audio = input_audio
+            && (has_previous_response_id
+                || effective_parent_session_id.is_some()
+                || !crate::codex_uds::extract_referenced_file_ids(input_body).is_empty()
+                || extract_trailing_tool_result_call_ids(inbound_proto, input_body).1 > 0);
         let acq_req_ctx = attempt_prep::AcquireRequestBuildCtx {
             ctx: &ctx,
             facts: &facts,
@@ -636,7 +641,9 @@ impl FailoverRunner {
             gemini_model_group: gemini_model_group.as_ref(),
             anthropic_prompt_risk,
             quota_turn: quota_turn.as_ref(),
-            has_trailing_tool_results,
+            is_tool_continuation: has_trailing_tool_results
+                || has_previous_response_id
+                || bound_audio,
             deadline,
         };
         let build_acq_req = |attempt_no: u32,
@@ -1181,6 +1188,28 @@ impl FailoverRunner {
                 }
             }
             let shared_flat = Arc::clone(shared_flat_opt.as_ref().unwrap());
+            // Codex strips a previous ID on a purified session. Without expanded
+            // history that would silently start a different conversation.
+            if target_channel == TargetChannel::CodexOAuth
+                && input_audio
+                && has_previous_response_id
+                && session_purified
+                && !shared_flat.passthrough.responses_prev_expanded
+            {
+                if let Some((guard, _)) = active_lease.take() {
+                    let _ = guard.release_aborted(None);
+                }
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &CanonicalStreamError {
+                        code: "previous_response_not_found".into(),
+                        status: 400,
+                        message: "Cannot resume the previous response on this slot.".into(),
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    },
+                )));
+            }
 
             // Inner same-slot loop supporting Codex `Unsatisfiable schema` -> `strict: false`
             // self-heal, Anthropic Sticky Rejected Betas 400 strip-and-retry, AND intra-endpoint
@@ -2709,15 +2738,11 @@ impl FailoverRunner {
                     if let Some(allow_retry) = audio_failover {
                         canonical.retryable = allow_retry
                             && !failover_veto
-                            && !has_previous_response_id
+                            && !bound_audio
                             && active_lease
                                 .as_ref()
                                 .is_some_and(|(guard, _)| !guard.is_committed())
                             && !heartbeat_sent()
-                            && effective_parent_session_id.is_none()
-                            && crate::codex_uds::extract_referenced_file_ids(input_body).is_empty()
-                            && extract_trailing_tool_result_call_ids(inbound_proto, input_body).1
-                                == 0
                             && can_switch_next(distinct_nodes.len())
                             && total_hops < max_attempts;
                         canonical.message = "Audio input is not supported by this model.".into();

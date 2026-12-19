@@ -1106,17 +1106,16 @@ export async function handleCodexProtocol({
     [part?.audio_url, part?.image_url, part?.file_url].some(
       (url) => typeof url === 'string' && url.startsWith('sediment://'),
     )
-  const audioReplayAllowed =
+  const boundAudio =
     inputAudio &&
-    !hasPreviousResponseId &&
-    !effectiveIdentity?.parentSessionId &&
-    !converted.body?.previous_response_id &&
-    !input.some(
-      (item) =>
-        (typeof item?.type === 'string' && item.type.endsWith('_call_output')) ||
-        boundFile(item) ||
-        (Array.isArray(item?.content) && item.content.some(boundFile)),
-    )
+    (hasPreviousResponseId ||
+      Boolean(effectiveIdentity?.parentSessionId) ||
+      input.some(
+        (item) =>
+          (typeof item?.type === 'string' && item.type.endsWith('_call_output')) ||
+          boundFile(item) ||
+          (Array.isArray(item?.content) && item.content.some(boundFile)),
+      ))
   const baseAcquireParams = {
     requestId: crypto.randomUUID(),
     originPoolId: resolvedOriginPoolId,
@@ -1129,6 +1128,7 @@ export async function handleCodexProtocol({
     nodeTypes: ['codex_vm'],
     model: String(converted.body?.model || ''),
     inputAudio,
+    isToolContinuation: boundAudio,
     modelFamily: 'openai',
     protocol: protocol || 'openai.responses',
     machineId: effectiveIdentity?.machineId || null,
@@ -1151,6 +1151,7 @@ export async function handleCodexProtocol({
   logBag.scheduler_session_id = baseAcquireParams.sessionId
 
   const excludedNodeKeys = new Set()
+  const modelGatedNodeKeys = new Set()
   const gone = clientGoneSignal(req, res)
   const codexTimingAttempts = []
   const failoverBudget = codexFailoverBudget(routing)
@@ -1243,6 +1244,19 @@ export async function handleCodexProtocol({
         acquired.sticky_rebound === true ||
         (priorNodeKey && selectedNodeKey && priorNodeKey !== selectedNodeKey),
     )
+    if (boundAudio && activeSlotSwitched) {
+      await releaseActiveLeaseNow({ outcome: 'aborted' })
+      stats.errors++
+      logBag.error_code = hasPreviousResponseId ? 'previous_response_not_found' : 'state_reference_invalid'
+      logBag.final_state = 'failed'
+      return json(res, 400, {
+        error: {
+          type: 'invalid_request_error',
+          code: logBag.error_code,
+          message: 'Cannot resume the conversation on this slot.',
+        },
+      })
+    }
     if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
 
     const switchCodexNode = async (failureReport) => {
@@ -1252,9 +1266,16 @@ export async function handleCodexProtocol({
         await releaseActiveLeaseNow({ outcome: 'aborted' })
         return { ok: false, aborted: true }
       }
-      excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
+      const failedNodeKey = formatNodeKey('codex_vm', failedVmId)
+      excludedNodeKeys.add(failedNodeKey)
+      if (failureReport.error_signature === CODEX_AUDIO_UNSUPPORTED) modelGatedNodeKeys.add(failedNodeKey)
       switches += 1
-      if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || preCheck.pin) {
+      if (
+        switches > failoverBudget.maxSwitches ||
+        attempts >= failoverBudget.maxAttempts ||
+        preCheck.pin ||
+        boundAudio
+      ) {
         await releaseActiveLeaseNow({
           outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
           http_status: failureReport.http_status || undefined,
@@ -1275,6 +1296,7 @@ export async function handleCodexProtocol({
               ...baseAcquireParams,
               attemptNo: attempts + 1,
               excludeNodes: [...excludedNodeKeys],
+              modelGatedNodeKeys: [...modelGatedNodeKeys],
             },
           },
           { signal: gone.signal },
@@ -1926,7 +1948,7 @@ export async function handleCodexProtocol({
         !policyRefusal &&
         failureCls?.failoverable &&
         upstreamSentOf(result) !== 'unknown' &&
-        (!lastAudioRejection || (audioReplayAllowed && !activeCommitted && !result.committed))
+        (!lastAudioRejection || (!activeCommitted && !result.committed))
       ) {
         const sw = await switchCodexNode(failureReport)
         if (sw.ok) continue

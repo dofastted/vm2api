@@ -2020,7 +2020,10 @@ fn codex_two_slot_runner(
         ..Default::default()
     });
     let fleet = Arc::new(VmFleetStore {
-        routing: json!({ "failover": { "max_account_switches": 3 } }),
+        routing: json!({
+            "failover": { "max_account_switches": 3 },
+            "pool": { "keep_pin_on_model_gate": true }
+        }),
         vms: vec![
             gateway_store::VmRuntimeRecord {
                 vm_id: CompactString::const_new("cvm-a"),
@@ -2074,7 +2077,10 @@ fn codex_audio_request(
     model: &str,
     audio: bool,
 ) -> UnifiedRequestContext {
-    let mut content = vec![json!({"type": "input_text", "text": "Reply OK"})];
+    // Text turns must establish a sticky session, not a short ephemeral probe.
+    let mut content = vec![
+        json!({"type": "input_text", "text": "Keep this conversation open for the next audio turn and reply with OK."}),
+    ];
     if audio {
         content.push(json!({"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="}));
     }
@@ -2126,49 +2132,63 @@ async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry()
     let (b, server_b) = server("b").await;
     let clock = Arc::new(scheduler_core::ManualClock::new(1_800_000_000_000));
     let (runner, api_key, bans) = codex_two_slot_runner(a, b, clock.clone());
-    for (turn, audio) in [true, false, true, true, true, true]
-        .into_iter()
-        .enumerate()
-    {
-        if turn == 3 {
-            clock.advance_ms(300_001);
-        }
-        let model = if turn == 5 {
-            "gpt-5.4"
-        } else {
-            "gpt-6.3-astra"
-        };
-        let mut request =
-            codex_audio_request(&api_key, &format!("audio-turn-{turn}"), model, audio);
-        // After expiry, pin A to verify recovery, cached rejection and model isolation.
-        if turn >= 3 {
-            request.api_key.role = "master".into();
-            request
-                .headers
-                .insert("x-kin-vm", HeaderValue::from_static("cvm-a"));
-        }
+    let run = async |request, expected| {
         let outcome = runner.execute_unified(request).await.unwrap();
-        if turn >= 3 {
-            let UnifiedExecutionOutcome::Immediate(response) = outcome else {
-                panic!("{outcome:?}")
-            };
-            assert_eq!(response.status, StatusCode::BAD_REQUEST);
-            assert!(
-                String::from_utf8_lossy(&response.body)
-                    .to_ascii_lowercase()
-                    .contains("audio")
-            );
-            continue;
+        match outcome {
+            UnifiedExecutionOutcome::Stream(mut response) => {
+                assert_eq!(response.status, expected);
+                while response.body_rx.recv().await.is_some() {}
+            }
+            UnifiedExecutionOutcome::Immediate(response) => {
+                assert_eq!(response.status, expected);
+                assert!(
+                    String::from_utf8_lossy(&response.body)
+                        .to_ascii_lowercase()
+                        .contains("audio")
+                );
+            }
+            other => panic!("{other:?}"),
         }
-        let UnifiedExecutionOutcome::Stream(mut response) = outcome else {
-            panic!("{outcome:?}")
-        };
-        assert_eq!(response.status, StatusCode::OK);
-        while response.body_rx.recv().await.is_some() {}
+    };
+    let model = "gpt-6.3-astra";
+    let home_turn = |id: &str, audio| {
+        let mut request = codex_audio_request(&api_key, id, model, audio);
+        request
+            .headers
+            .insert("session-id", HeaderValue::from_static("audio-home"));
+        request
+    };
+    run(home_turn("bind-a", false), StatusCode::OK).await;
+    run(home_turn("borrow-b", true), StatusCode::OK).await;
+    run(home_turn("text-on-a", false), StatusCode::OK).await;
+    let mut continuation = home_turn("continue-a", true);
+    let mut body: Value = serde_json::from_slice(&continuation.raw_body).unwrap();
+    body["previous_response_id"] = json!("resp_uncached");
+    continuation.raw_body = Bytes::from(body.to_string());
+    run(continuation, StatusCode::BAD_REQUEST).await;
+    run(
+        codex_audio_request(&api_key, "fresh", model, true),
+        StatusCode::OK,
+    )
+    .await;
+
+    clock.advance_ms(300_001);
+    for (id, pin, model) in [
+        ("expired", "x-kin-pin-vm", model),
+        ("cached", "x-kin-vm", model),
+        ("other-model", "x-kin-vm", "gpt-5.4"),
+    ] {
+        let mut request = codex_audio_request(&api_key, id, model, true);
+        request.api_key.role = "master".into();
+        request
+            .headers
+            .insert(pin, HeaderValue::from_static("cvm-a"));
+        run(request, StatusCode::BAD_REQUEST).await;
     }
     assert_eq!(
         *hits.lock().unwrap(),
         [
+            ("a", false),
             ("a", true),
             ("b", true),
             ("a", false),
@@ -2190,7 +2210,11 @@ async fn codex_audio_format_400_stops_and_exhausted_audio_pool_keeps_capability_
     let (url, server) = spawn_qa_mock_server(move |_| {
         let call = count.fetch_add(1, Ordering::SeqCst);
         async move {
-            let message = if call == 0 { "Audio input format is not supported by this model." } else { "Audio input is not supported by this model." };
+            let message = match call {
+                0 => "Audio input format is not supported by this model.",
+                1 => "Stereo audio input is not supported by this model.",
+                _ => "Audio input is not supported by this model.",
+            };
             let upstream = json!({"error":{"message":message,"type":"invalid_request_error","param":"input","code":"invalid_value"}});
             let body = json!({"error":{"code":"upstream_status","type":"api_error", "message":format!("upstream status 400: {upstream}")}});
             http::Response::builder().status(400).header("x-kin-upstream-sent", "1")
@@ -2200,7 +2224,7 @@ async fn codex_audio_format_400_stops_and_exhausted_audio_pool_keeps_capability_
     }).await;
     let (runner, api_key, _) =
         codex_two_slot_runner(url.clone(), url, Arc::new(scheduler_core::SystemClock));
-    for (turn, expected_calls) in [1, 3, 3].into_iter().enumerate() {
+    for (turn, expected_calls) in [1, 2, 4, 4].into_iter().enumerate() {
         let request = codex_audio_request(
             &api_key,
             &format!("audio-error-{turn}"),
@@ -2213,7 +2237,7 @@ async fn codex_audio_format_400_stops_and_exhausted_audio_pool_keeps_capability_
         };
         assert_eq!(response.status, StatusCode::BAD_REQUEST);
         assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
-        if turn > 0 {
+        if turn >= 2 {
             assert!(
                 String::from_utf8_lossy(&response.body)
                     .to_ascii_lowercase()

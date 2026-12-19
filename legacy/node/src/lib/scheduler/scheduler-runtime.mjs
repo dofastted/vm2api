@@ -5236,6 +5236,7 @@ export class SchedulerRuntime {
       api_key_scope,
       model: dispatchModel,
       ...(params.inputAudio === true || params.input_audio === true ? { input_audio: true } : {}),
+      ...(params.isToolContinuation || params.is_tool_continuation ? { is_tool_continuation: true } : {}),
       ...(quotaGroup ? { quota_group: quotaGroup } : {}),
       model_family: modelFamily,
       protocol: resolvedProtocol,
@@ -5267,7 +5268,7 @@ export class SchedulerRuntime {
     // this model, so a session whose home is among them borrows and keeps its pin.
     if (this.#getRoutingConfig()?.pool?.keep_pin_on_model_gate === true) {
       req.keep_pin_on_model_gate = true
-      const gated = new Set()
+      const gated = new Set(params.modelGatedNodeKeys ?? params.model_gated_node_keys ?? [])
       for (const [reason, nodes] of Object.entries(gate.denied || {})) {
         if (MODEL_GATE_REASONS.has(reason) || MODEL_WAIT_REASONS.has(reason)) for (const k of nodes) gated.add(k)
       }
