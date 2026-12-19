@@ -27,6 +27,47 @@ impl SchedulerEngine {
         st.quota_samples
     }
 
+    /// The node's passive Codex frame counter and per-field reading origins. Read right after a
+    /// frame was applied (under the caller's per-slot ordering lock), they name the fields that
+    /// frame installed: those whose origin is `Local` above the counter read before it.
+    pub fn codex_quota_origins(
+        &self,
+        node_key: &str,
+    ) -> (u64, [scheduler_proto::codex_quota::QuotaOrigin; 5]) {
+        self.nodes.get(node_key).map_or(Default::default(), |rt| {
+            let st = rt.inner.lock();
+            (st.quota_passive_gen, st.quota_reading_origin)
+        })
+    }
+
+    /// The write-behind committed, at row revision `rev`, the `applied` fields of an event whose
+    /// fields came from the node's passive frames `gens` (`0` = not from a frame of this node).
+    /// A field the node still holds from exactly that frame is now the committed row value: a
+    /// seed of the same or a newer revision may replace it on a tie (#4680 review P1-2). A later
+    /// frame keeps its own protection.
+    pub fn ack_codex_passive(
+        &self,
+        node_key: &str,
+        account: &str,
+        gens: [u64; 5],
+        applied: [bool; 5],
+        rev: u64,
+    ) {
+        use scheduler_proto::codex_quota::QuotaOrigin;
+        let Some(rt) = self.nodes.get(node_key) else {
+            return;
+        };
+        let mut st = rt.inner.lock();
+        if st.quota_sample_account.as_deref() != Some(account) {
+            return;
+        }
+        for (i, origin) in st.quota_reading_origin.iter_mut().enumerate() {
+            if applied[i] && gens[i] > 0 && *origin == QuotaOrigin::Local(gens[i]) {
+                *origin = QuotaOrigin::Row(rev);
+            }
+        }
+    }
+
     /// Helper for tests & observability to inspect current in-flight count on a node.
     pub fn node_inflight(&self, node_key: &str) -> u32 {
         self.nodes

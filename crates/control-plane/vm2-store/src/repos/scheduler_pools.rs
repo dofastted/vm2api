@@ -660,6 +660,55 @@ fn map_constraint(e: StoreError, op_remove: bool) -> StoreError {
     e
 }
 
+fn image_binding_conflict() -> StoreError {
+    StoreError::rejected(
+        "image_key_binding_conflict",
+        "生图专属密钥的账号池绑定请在密钥编辑中修改",
+    )
+}
+
+async fn lock_standard_key(tx: &tokio_postgres::Transaction<'_>, id: &str) -> Result<()> {
+    if tx
+        .query_opt(
+            "SELECT to_jsonb(k)->>'key_mode' FROM api_keys k WHERE id=$1 FOR UPDATE",
+            &[&id],
+        )
+        .await?
+        .is_some_and(|r| r.get::<_, Option<String>>(0).as_deref() == Some("image_only"))
+    {
+        return Err(image_binding_conflict());
+    }
+    Ok(())
+}
+
+/// The caller holds the pool row FOR UPDATE so a concurrent binding cannot appear
+/// between the reference check and deletion (including the legacy VM pool mirror).
+pub async fn check_image_pool_delete(tx: &tokio_postgres::Transaction<'_>, id: &str) -> Result<()> {
+    if tx.query_opt("SELECT 1 FROM api_keys k WHERE to_jsonb(k)->>'key_mode'='image_only' AND (k.default_pool_id=$1 OR EXISTS (SELECT 1 FROM api_key_pool_bindings b WHERE b.api_key_id=k.id AND b.pool_id=$1)) LIMIT 1", &[&id]).await?.is_some() {
+        return Err(image_binding_conflict());
+    }
+    Ok(())
+}
+
+pub(super) async fn replace_bindings(
+    tx: &tokio_postgres::Transaction<'_>,
+    id: &str,
+    pools: &[String],
+    default: Option<&str>,
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM api_key_pool_bindings WHERE api_key_id = $1",
+        &[&id],
+    )
+    .await?;
+    for pid in pools {
+        let is_default = i32::from(Some(pid.as_str()) == default);
+        tx.execute("INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at) VALUES ($1, $2, $3, $4)", &[&id, pid, &is_default, &now]).await?;
+    }
+    Ok(())
+}
+
 /// `/^pool_[a-f0-9]{8}$/`: a legacy vm_pools id mirrored into `api_keys.vm_pool_id`.
 fn legacy_pool_id(pid: Option<&str>) -> Option<String> {
     let p = pid?;
@@ -684,6 +733,34 @@ pub struct SchedulerPoolsRepo {
 }
 
 impl SchedulerPoolsRepo {
+    pub(super) async fn lock_image_pools(
+        tx: &tokio_postgres::Transaction<'_>,
+        pools: &[String],
+    ) -> Result<Vec<SchedulerPool>> {
+        let rows = tx
+            .query(
+                "SELECT * FROM scheduler_pools WHERE id=ANY($1) ORDER BY id FOR UPDATE",
+                &[&pools],
+            )
+            .await?;
+        if rows.len() != pools.len() {
+            return Err(StoreError::rejected(
+                "invalid_image_pool_binding",
+                "生图池不存在或重复",
+            ));
+        }
+        let mut locked = Vec::with_capacity(rows.len());
+        for row in rows {
+            let pool_id: &str = row.get("id");
+            let members = tx.query(MEMBERS_BY_POOL, &[&pool_id]).await?;
+            locked.push(SchedulerPool::from_row(
+                &row,
+                members.iter().map(PoolMember::from_row).collect(),
+            ));
+        }
+        Ok(locked)
+    }
+
     pub fn new(store: Store) -> Self {
         Self { store }
     }
@@ -1048,11 +1125,19 @@ impl SchedulerPoolsRepo {
 
     /// `remove(id)` (FK RESTRICT on bindings → `scheduler_pool_in_use`).
     pub async fn remove(&self, id: &str) -> Result<Committed<bool>> {
-        let c = self.store.db().write().await?;
-        let n = c
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        tx.query_opt(
+            "SELECT id FROM scheduler_pools WHERE id=$1 FOR UPDATE",
+            &[&id],
+        )
+        .await?;
+        check_image_pool_delete(&tx, id).await?;
+        let n = tx
             .execute("DELETE FROM scheduler_pools WHERE id = $1", &[&id])
             .await
             .map_err(|e| map_constraint(e.into(), true))?;
+        tx.commit().await?;
         Ok(committed_if(n > 0, n > 0, POOL_TABLES))
     }
 
@@ -1238,13 +1323,16 @@ impl SchedulerPoolsRepo {
     }
 
     pub async fn delete_bindings_for_key(&self, api_key_id: &str) -> Result<Committed<u64>> {
-        let c = self.store.db().write().await?;
-        let n = c
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        lock_standard_key(&tx, api_key_id).await?;
+        let n = tx
             .execute(
                 "DELETE FROM api_key_pool_bindings WHERE api_key_id = $1",
                 &[&api_key_id],
             )
             .await?;
+        tx.commit().await?;
         Ok(committed_if(n, n > 0, &["api_key_pool_bindings"]))
     }
 
@@ -1271,19 +1359,8 @@ impl SchedulerPoolsRepo {
         {
             let mut conn = self.store.db().write().await?;
             let tx = conn.transaction().await?;
-            tx.execute(
-                "DELETE FROM api_key_pool_bindings WHERE api_key_id = $1",
-                &[&api_key_id],
-            )
-            .await?;
-            for pid in &unique {
-                let is_default = (Some(pid) == resolved.as_ref()) as i32;
-                tx.execute(
-                    "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at) VALUES ($1, $2, $3, $4)",
-                    &[&api_key_id, pid, &is_default, &now],
-                )
-                .await?;
-            }
+            lock_standard_key(&tx, api_key_id).await?;
+            replace_bindings(&tx, api_key_id, &unique, resolved.as_deref(), &now).await?;
             match binding_mode {
                 Some(mode) => {
                     tx.execute(
@@ -1320,21 +1397,18 @@ impl SchedulerPoolsRepo {
         let now = self.store.now_iso();
         let mut conn = self.store.db().write().await?;
         let tx = conn.transaction().await?;
-        let exists = |pid: String| {
-            let tx = &tx;
-            async move {
-                Ok::<bool, StoreError>(
-                    tx.query_opt("SELECT id FROM scheduler_pools WHERE id = $1", &[&pid])
-                        .await?
-                        .is_some(),
-                )
-            }
-        };
-        if !exists(id.to_string()).await? {
+        let locked = tx
+            .query(
+                "SELECT id FROM scheduler_pools WHERE id=$1 OR id=$2 ORDER BY id FOR UPDATE",
+                &[&id, &target],
+            )
+            .await?;
+        if !locked.iter().any(|row| row.get::<_, &str>(0) == id) {
             return Ok(Committed::new(false, super::Invalidation::none()));
         }
+        check_image_pool_delete(&tx, id).await?;
         if let Some(t) = &target {
-            if t == id || !exists(t.clone()).await? {
+            if t == id || locked.len() != 2 {
                 return Err(StoreError::rejected(
                     "invalid_migrate_target",
                     "迁移目标分组池不存在或无效",

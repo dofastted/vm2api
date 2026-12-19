@@ -717,6 +717,7 @@ pub async fn handle_user_usage(
             Vec::new()
         };
         let scope = ApiKeyScope {
+            image_model_ids: None,
             api_key_id: api_key.id.clone(),
             pool_binding_mode,
             default_pool_id: default_pool_id.clone(),
