@@ -903,19 +903,25 @@ fn mirror_refreshed_codex_metadata_to(
         if outcome.expires_at > 0 {
             codex.set("expires_at", JsValue::Number(outcome.expires_at as f64));
         }
-        if let Some(ref e) = email {
-            codex.set("email", JsValue::String(e.clone()));
-        }
         if let Some(ref a) = account_id {
             if !matches!(codex.get("chatgpt_account_id"), Some(JsValue::String(old)) if old.trim() == a.trim()) {
-                for key in ["extra", "usage", "credits", "reset_credits", "window_history"] {
+                for key in [
+                    "extra", "usage", "credits", "reset_credits", "window_history",
+                    "email", "plan_type", "chatgpt_plan_type", "chatgpt_subscription_active_until",
+                ] {
                     codex.remove(key);
                 }
-                for key in ["codex_extra", "codex_usage", "codex_credits", "reset_credits"] {
+                for key in [
+                    "codex_extra", "codex_usage", "codex_credits", "reset_credits",
+                    "temp_unschedulable_until", "temp_unschedulable_reason",
+                ] {
                     rec.remove(key);
                 }
             }
             codex.set("chatgpt_account_id", JsValue::String(a.clone()));
+        }
+        if let Some(ref e) = email {
+            codex.set("email", JsValue::String(e.clone()));
         }
         if let Some(ref p) = plan_type {
             codex.set("chatgpt_plan_type", JsValue::String(p.clone()));
@@ -1270,7 +1276,20 @@ fn patch_vm_quota_record(
             );
             written = merged.applied.contains(&true);
             if !written {
-                return Patch::Skip;
+                if !merged.credits_clock_changed {
+                    return Patch::Skip;
+                }
+                // A higher producer stamp can tie the held field after clamping. Record only
+                // its ordering information, without refreshing usage or clearing an error.
+                let key = vm2_schedcfg::codex_quota_record::CREDITS_FUTURE_KEY;
+                let mut extra = match codex.get("extra") {
+                    Some(JsValue::Object(o)) => o.clone(),
+                    _ => JsObject::new(),
+                };
+                extra.set(key, from_serde(&merged.extra[key]));
+                codex.set("extra", JsValue::Object(extra));
+                rec.set("codex", JsValue::Object(codex));
+                return Patch::Mutated;
             }
             let merged_extra = Value::Object(merged.extra);
             let usage = merged_usage_view(&merged_extra, p.usage, p.sampled_at_ms);
@@ -1385,7 +1404,7 @@ pub(crate) fn persist_probe_answer_for_test(
     let rec = probe_runtime_record(
         vm_id,
         vm_after.as_ref(),
-        existing_row,
+        existing_row.cloned(),
         &extra,
         &usage,
         &reset_credits,
@@ -1398,13 +1417,48 @@ pub(crate) fn persist_probe_answer_for_test(
     (vm_after, rec, usage)
 }
 
+/// Called under the runtime row lock. Passive events carry only an account hash, so a new
+/// account's raw ID stays empty until a probe supplies it. Salvage explicitly marked quota
+/// from older mixed rows without transferring the previous owner's limits or errors.
+pub(crate) fn prepare_codex_runtime_row(row: &mut CodexSlotRuntimeRecord, owner: Option<&str>) {
+    use vm2_schedcfg::codex_quota_record::{
+        ACCOUNT_KEY, identify_runtime_extra, is_window_key, runtime_metadata_matches,
+    };
+    if !row.extra.is_object() {
+        row.extra = json!({});
+    }
+    let id = row.chatgpt_account_id.as_deref();
+    identify_runtime_extra(&mut row.extra, id);
+    if owner.is_none() || runtime_metadata_matches(owner, Some(&row.extra), id) {
+        return;
+    }
+    let mut clean = CodexSlotRuntimeRecord {
+        vm_id: std::mem::take(&mut row.vm_id),
+        updated_at: std::mem::take(&mut row.updated_at),
+        extra: json!({}),
+        ..Default::default()
+    };
+    if row.extra[ACCOUNT_KEY].as_str() == owner {
+        if let Some(extra) = row.extra.as_object_mut() {
+            extra.retain(|key, _| is_window_key(key));
+        }
+        clean.extra = row.extra.take();
+        clean.credits = row.credits.take();
+        clean.used_5h_pct = row.used_5h_pct;
+        clean.used_7d_pct = row.used_7d_pct;
+        clean.reset_5h_at = row.reset_5h_at.take();
+        clean.reset_7d_at = row.reset_7d_at.take();
+    }
+    *row = clean;
+}
+
 /// The `codex_slot_runtime` row one probe answer upserts: the answer merged onto the row read
 /// just before (`existing`) under the one rule, keyed by the slot's ChatGPT account.
 #[allow(clippy::too_many_arguments)]
 fn probe_runtime_record(
     vm_id: &str,
     vm_after: Option<&Value>,
-    existing: Option<&CodexSlotRuntimeRecord>,
+    mut existing: Option<CodexSlotRuntimeRecord>,
     extra: &Map<String, Value>,
     usage: &Value,
     reset_credits: &Value,
@@ -1416,28 +1470,28 @@ fn probe_runtime_record(
 ) -> CodexSlotRuntimeRecord {
     let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms.min(wall_now_ms));
     let account = vm_after.and_then(vm2_schedcfg::codex::codex_chatgpt_account_session_key);
-    let held_extra = existing.map(|r| {
-        let mut extra = r.extra.clone();
-        vm2_schedcfg::codex_quota_record::identify_runtime_extra(
-            &mut extra,
-            r.chatgpt_account_id.as_deref(),
-        );
-        extra
-    });
+    if let Some(row) = &mut existing {
+        prepare_codex_runtime_row(row, account.as_deref());
+    }
     let merged = vm2_schedcfg::codex_quota_record::merge_codex_reading(
-        held_extra.as_ref(),
-        existing.and_then(|r| r.credits.as_ref()),
+        existing.as_ref().map(|r| &r.extra),
+        existing.as_ref().and_then(|r| r.credits.as_ref()),
         extra,
         credits,
         account.as_deref(),
         u64::try_from(wall_now_ms).unwrap_or(0),
         scheduler_proto::codex_quota::SampleOrder::Timestamp,
     );
-    if let Some(row) = existing
-        && !merged.applied.contains(&true)
+    if !merged.applied.contains(&true)
+        && let Some(mut row) = existing
     {
-        return row.clone();
+        if merged.credits_clock_changed {
+            let key = vm2_schedcfg::codex_quota_record::CREDITS_FUTURE_KEY;
+            row.extra[key] = merged.extra[key].clone();
+        }
+        return row;
     }
+    let existing = existing.as_ref();
     let extra_val = Value::Object(merged.extra);
     let merged_usage = merged_usage_view(&extra_val, usage, now_ms);
     let usage = &merged_usage;
@@ -1448,10 +1502,9 @@ fn probe_runtime_record(
     let updated_at = existing
         .map_or(now_iso.as_str(), |r| r.updated_at.as_str().max(&now_iso))
         .to_owned();
-    let same_account = existing.filter(|_| {
-        held_extra
-            .as_ref()
-            .and_then(|e| e.get(vm2_schedcfg::codex_quota_record::ACCOUNT_KEY))
+    let same_account = existing.filter(|row| {
+        row.extra
+            .get(vm2_schedcfg::codex_quota_record::ACCOUNT_KEY)
             .and_then(Value::as_str)
             == account.as_deref()
     });
@@ -1572,7 +1625,7 @@ async fn persist_quota_snapshot_and_runtime(
             Some(probe_runtime_record(
                 vm_id,
                 Some(updated_vm_opt.as_ref().unwrap_or(&slot.vm)),
-                existing.as_ref(),
+                existing,
                 extra,
                 usage,
                 reset_credits,
