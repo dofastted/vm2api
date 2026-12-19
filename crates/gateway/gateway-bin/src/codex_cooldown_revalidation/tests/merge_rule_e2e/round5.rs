@@ -10,7 +10,7 @@ use vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord;
 
 // A real in-stream observer: SSE bytes through `observe`, the production tap callback and the
 // production write-behind hook, on the engine the test drives.
-fn stream_tap(
+pub(super) fn stream_tap(
     engine: &Arc<SchedulerEngine>,
     tx: &Sender<CodexRuntimePersistEvent>,
 ) -> CodexRateLimitTap {
@@ -23,13 +23,13 @@ fn stream_tap(
     .0
 }
 
-fn stream_frame(tap: &mut CodexRateLimitTap, limits: Value) {
+pub(super) fn stream_frame(tap: &mut CodexRateLimitTap, limits: Value) {
     let frame = json!({"type": "codex.rate_limits", "rate_limits": limits});
     tap.observe(format!("event: response\ndata: {frame}\n\n").as_bytes());
 }
 
 /// A standby: booted from the records committed at that moment and seeded like a restart.
-fn boot_standby(
+pub(super) fn boot_standby(
     vm: &Value,
     persisted: Option<&Value>,
     now: u64,
@@ -40,7 +40,7 @@ fn boot_standby(
     (Arc::new(engine), clock)
 }
 
-fn drain(rx: &mut Receiver<CodexRuntimePersistEvent>) -> Vec<CodexRuntimePersistEvent> {
+pub(super) fn drain(rx: &mut Receiver<CodexRuntimePersistEvent>) -> Vec<CodexRuntimePersistEvent> {
     std::iter::from_fn(|| rx.try_recv().ok()).collect()
 }
 
@@ -136,11 +136,11 @@ fn check_node(engine: &SchedulerEngine, expected: Values, context: &str) {
     );
 }
 
-type Row = Option<CodexSlotRuntimeRecord>;
+pub(super) type Row = Option<CodexSlotRuntimeRecord>;
 
 // CI uses the existing in-memory row fixture. On PG the same closure receives the
 // locked row, and the assertions read the committed data through a fresh query.
-async fn merge_row(pg: Option<&vm2_store::Store>, row: &mut Row, merge: impl FnOnce(Row) -> Row) {
+pub(super) async fn merge_row(pg: Option<&vm2_store::Store>, row: &mut Row, merge: impl FnOnce(Row) -> Row) {
     if let Some(store) = pg {
         let _ = store
             .codex_slot_runtime()
@@ -666,9 +666,9 @@ fn check_view(vm: &Value, persisted: Option<&Value>, now: u64, expected: Values,
 }
 
 // The PG fixture and the production test slot both use vm-test.
-static PG_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static PG_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn database() -> Option<vm2_store::Store> {
+pub(super) async fn database() -> Option<vm2_store::Store> {
     if std::env::var_os("QUOTA_TEST_DATABASE_URL").is_some() {
         Some(crate::wiring::quota_pg_tests::isolated_store().await)
     } else {

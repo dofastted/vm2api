@@ -2920,6 +2920,7 @@ mod tests {
         use super::*;
 
         mod round5;
+        mod round8;
 
         fn header_map(pairs: &[(&str, &str)]) -> http::HeaderMap {
             let mut headers = http::HeaderMap::new();
