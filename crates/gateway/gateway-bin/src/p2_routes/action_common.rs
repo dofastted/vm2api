@@ -1,6 +1,7 @@
 //! Shared P2 action-route helpers: decompression, pre-dispatch gate, acquire, failure
 //! classification, redaction, concurrency recheck, and billing/observability logging.
 
+use super::image_routes::{ImageRoute, ImageRouteError};
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
@@ -280,17 +281,21 @@ pub(super) fn extract_action_pre_dispatch_text(body: &Value) -> (String, bool) {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_pre_dispatch_gate(
+pub(super) async fn run_pre_dispatch_gate(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
     headers: &HeaderMap,
     request_id: &CompactString,
     protocol: &'static str,
     model: &str,
-    default_pool: &'static str,
+    default_pool: &str,
     body: &Value,
+    image: Option<&ImageRoute>,
 ) -> Result<(Option<CompactString>, Option<String>), Response> {
-    let device_id = if default_pool == "__virtual_codex__" {
+    let codex = image.map_or(default_pool == "__virtual_codex__", |route| {
+        route.family == ModelFamily::Openai
+    });
+    let device_id = if codex {
         CodexInboundIdentity::resolve(headers, body, None).device_id
     } else {
         extract_device_id(headers, None)
@@ -299,10 +304,15 @@ async fn run_pre_dispatch_gate(
     let session_id = header_trimmed(headers, "x-session-id")
         .or_else(|| header_trimmed(headers, "session_id"))
         .map(CompactString::from);
-    let requested_pool_hdr = header_trimmed(headers, "x-vm2api-pool");
-    let resolved_pool_id = api_key
-        .resolve_requested_pool_id(requested_pool_hdr.as_deref())
-        .unwrap_or_else(|| CompactString::from(default_pool));
+    let resolved_pool_id = match (api_key.key_mode, image) {
+        (gateway_store::KeyMode::ImageOnly, Some(route)) if model == route.canonical_id => {
+            route.chosen_pool_id.clone()
+        }
+        (gateway_store::KeyMode::Standard, None) => api_key
+            .resolve_requested_pool_id(header_trimmed(headers, "x-vm2api-pool").as_deref())
+            .unwrap_or_else(|| CompactString::from(default_pool)),
+        _ => return Err(ImageRouteError::PolicyConflict.into_response()),
+    };
     let pool_jev_profile = dp
         .engine
         .config_snapshot()
@@ -333,12 +343,22 @@ async fn run_pre_dispatch_gate(
         Ok(PreDispatchDecision::Allow) => Ok((None, None)),
         Ok(PreDispatchDecision::Downgrade {
             pool_id,
-            model: _,
+            model: downgrade_model,
             reason,
-        }) => Ok((
-            pool_id.map(|p| p.as_pool_id().clone()),
-            Some(reason.to_string()),
-        )),
+        }) => {
+            if let Some(route) = image {
+                route
+                    .check_downgrade(
+                        pool_id.as_ref().map(|p| p.as_pool_id().as_str()),
+                        downgrade_model.as_deref(),
+                    )
+                    .map_err(IntoResponse::into_response)?;
+            }
+            Ok((
+                pool_id.map(|p| p.as_pool_id().clone()),
+                Some(reason.to_string()),
+            ))
+        }
         Ok(PreDispatchDecision::Block {
             http_status,
             code,
@@ -372,12 +392,13 @@ async fn run_pre_dispatch_gate(
 
 pub(crate) struct ActionAcquireSpec<'a> {
     pub(crate) request_id: CompactString,
+    pub(crate) image_route: Option<&'a ImageRoute>,
     pub(crate) codex_body: Option<&'a Value>,
     pub(crate) attempt_no: u32,
     pub(crate) model_family: ModelFamily,
     pub(crate) protocol: &'static str,
     pub(crate) model: &'a str,
-    pub(crate) default_pool: &'static str,
+    pub(crate) default_pool: &'a str,
     pub(crate) jev_downgrade_pool_id: Option<CompactString>,
     pub(crate) exclude_nodes: Vec<NodeKey>,
     pub(crate) transient_tried_nodes: Vec<NodeKey>,
@@ -409,8 +430,9 @@ pub(crate) fn build_action_acquire_request(
     api_key: &ApiKeyAuthRecord,
     headers: &HeaderMap,
     spec: ActionAcquireSpec<'_>,
-) -> AcquireRequest {
+) -> Result<AcquireRequest, ImageRouteError> {
     let ActionAcquireSpec {
+        image_route,
         request_id,
         codex_body,
         attempt_no,
@@ -425,6 +447,98 @@ pub(crate) fn build_action_acquire_request(
         session_id_override,
         max_wait_ms,
     } = spec;
+    let mut min_config_version = dp.failover.config().min_config_version;
+    let (origin_pool_id, api_key_scope) = match (api_key.key_mode, image_route) {
+        (gateway_store::KeyMode::Standard, None) => {
+            standard_action_scope(dp, api_key, headers, default_pool, model_family)
+        }
+        (gateway_store::KeyMode::ImageOnly, Some(route))
+            if !route.eligible_node_keys.is_empty()
+                && model == route.canonical_id
+                && model_family == route.family =>
+        {
+            route.check_downgrade(jev_downgrade_pool_id.as_deref(), None)?;
+            if dp.engine.config_snapshot().config_version() != route.config_version {
+                return Err(ImageRouteError::Unavailable);
+            }
+            min_config_version = min_config_version.max(route.config_version);
+            let pool = &route.chosen_pool_id;
+            (
+                pool.clone(),
+                ApiKeyScope {
+                    api_key_id: api_key.id.clone(),
+                    pool_binding_mode: PoolBindingMode::StrictPool,
+                    default_pool_id: Some(pool.clone()),
+                    allowed_pool_ids: vec![pool.clone()],
+                    allowed_models: vec![model.into()],
+                    image_model_ids: Some(route.model_ids.clone()),
+                    owner_id: Some(route.owner.clone()),
+                    strict_tenant_only: true,
+                    allowed_node_keys: route.eligible_node_keys.clone(),
+                },
+            )
+        }
+        _ => return Err(ImageRouteError::PolicyConflict),
+    };
+    let no_queue = force_no_queue
+        || header_trimmed(headers, "x-no-queue")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || header_trimmed(headers, "x-vm2api-queue")
+            .or_else(|| header_trimmed(headers, "x-allow-queue"))
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+    let (session_id, is_ephemeral_probe) =
+        resolve_action_session_identity(headers, session_id_override, &request_id);
+
+    Ok(AcquireRequest {
+        request_id,
+        attempt_no,
+        controller_epoch: dp.failover.config().controller_epoch.clone(),
+        min_config_version,
+        origin_pool_id,
+        jev_downgrade_pool_id,
+        api_key_scope,
+        model: CompactString::from(model),
+        model_family,
+        protocol: CompactString::from(protocol),
+        machine_id: if model_family == ModelFamily::Openai && attempt_no == 1 {
+            CodexInboundIdentity::resolve(headers, codex_body.unwrap_or(&Value::Null), None)
+                .machine_id
+        } else {
+            None
+        },
+        session_id,
+        legacy_session_id: None,
+        session_id_source: None,
+        parent_session_id: None,
+        is_ephemeral_probe,
+        no_queue,
+        is_admin_diagnostic: false,
+        pin_node_key: None,
+        exclude_nodes,
+        transient_tried_nodes,
+        keep_pin_on_model_gate: false,
+        model_gated_node_keys: Vec::new(),
+        skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: Vec::new(),
+        quota_group: None,
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: false,
+        model_group: None,
+        bypass_model_group_quota: false,
+        max_wait_ms,
+        ..Default::default()
+    })
+}
+
+fn standard_action_scope(
+    dp: &GatewayDataPlane,
+    api_key: &ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    default_pool: &str,
+    model_family: ModelFamily,
+) -> (CompactString, ApiKeyScope) {
     let (owner_id_opt, owner_strict) = api_key.resolve_scheduler_owner_scope(false);
     let default_pool_cs = CompactString::from(default_pool);
     let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
@@ -487,23 +601,10 @@ pub(crate) fn build_action_acquire_request(
     } else {
         Vec::new()
     };
-    let no_queue = force_no_queue
-        || header_trimmed(headers, "x-no-queue")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        || header_trimmed(headers, "x-vm2api-queue")
-            .or_else(|| header_trimmed(headers, "x-allow-queue"))
-            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
-    let (session_id, is_ephemeral_probe) =
-        resolve_action_session_identity(headers, session_id_override, &request_id);
-
-    AcquireRequest {
-        request_id,
-        attempt_no,
-        controller_epoch: dp.failover.config().controller_epoch.clone(),
-        min_config_version: dp.failover.config().min_config_version,
+    (
         origin_pool_id,
-        jev_downgrade_pool_id,
-        api_key_scope: ApiKeyScope {
+        ApiKeyScope {
+            image_model_ids: None,
             api_key_id: api_key.id.clone(),
             pool_binding_mode,
             default_pool_id,
@@ -513,39 +614,7 @@ pub(crate) fn build_action_acquire_request(
             strict_tenant_only: owner_strict,
             allowed_node_keys,
         },
-        model: CompactString::from(model),
-        model_family,
-        protocol: CompactString::from(protocol),
-        machine_id: if model_family == ModelFamily::Openai && attempt_no == 1 {
-            CodexInboundIdentity::resolve(headers, codex_body.unwrap_or(&Value::Null), None)
-                .machine_id
-        } else {
-            None
-        },
-        session_id,
-        legacy_session_id: None,
-        session_id_source: None,
-        parent_session_id: None,
-        is_ephemeral_probe,
-        no_queue,
-        is_admin_diagnostic: false,
-        pin_node_key: None,
-        exclude_nodes,
-        transient_tried_nodes,
-        keep_pin_on_model_gate: false,
-        model_gated_node_keys: Vec::new(),
-        skip_session_gate: false,
-        session_affinity_first: true,
-        continuing_node_keys: Vec::new(),
-        quota_group: None,
-        is_large_cold: false,
-        estimated_uncached_tokens: None,
-        is_fable_model: false,
-        model_group: None,
-        bypass_model_group_quota: false,
-        max_wait_ms,
-        ..Default::default()
-    }
+    )
 }
 
 pub(crate) fn schedule_error_to_response(err: ScheduleError) -> Response {
@@ -861,6 +930,7 @@ pub(super) async fn run_action_pre_dispatch_with_deadline(
             model,
             default_pool,
             body,
+            None,
         ),
     )
     .await

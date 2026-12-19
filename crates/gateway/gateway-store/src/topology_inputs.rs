@@ -155,13 +155,18 @@ fn row_to_member(row: &Map<String, Value>) -> Value {
     })
 }
 
+pub(crate) fn valid_pool_model_rules(raw: &str) -> bool {
+    serde_json::from_str::<Vec<String>>(raw)
+        .is_ok_and(|ids| ids.iter().all(|id| !id.trim().is_empty()))
+}
+
 /// `rowToPool(row, members)` (scheduler-pools-repo.mjs:194): the fields `buildConfigSnapshot` reads.
 fn row_to_pool(row: &Map<String, Value>, members: Vec<Value>) -> Value {
     let idle = match row.get("unbound_idle_first_window_seconds") {
         None | Some(Value::Null) => Value::Null,
         _ => js_number(row, "unbound_idle_first_window_seconds"),
     };
-    json!({
+    let mut pool = json!({
         "id": raw(row, "id"),
         "slug": raw(row, "slug"),
         "name": raw(row, "name"),
@@ -194,7 +199,20 @@ fn row_to_pool(row: &Map<String, Value>, members: Vec<Value>) -> Value {
         "allowed_models": parse_json_array(row.get("allowed_models_json")),
         "prompt_mask_mode": normalize_prompt_mask_mode(row.get("prompt_mask_mode")),
         "members": members,
-    })
+    });
+    if let Some(raw) = row.get("allowed_models_json") {
+        let valid = match raw {
+            Value::String(s) => valid_pool_model_rules(s),
+            Value::Array(ids) => ids
+                .iter()
+                .all(|id| id.as_str().is_some_and(|s| !s.trim().is_empty())),
+            _ => false,
+        };
+        if !valid {
+            pool["image_model_rules_invalid"] = json!(true);
+        }
+    }
+    pool
 }
 
 /// `{ '5h': {...}, '7d': {...}, ... }` (`DEFAULT_UNIFIED`, accounts-repo.mjs:25).
@@ -761,6 +779,15 @@ const TOPOLOGY_DAILY_SESSIONS_USED_SQL: &str =
 #[cfg(test)]
 mod daily_sessions_sql_tests {
     use super::TOPOLOGY_DAILY_SESSIONS_USED_SQL;
+
+    #[test]
+    fn image_pool_malformed_json_is_never_an_unlimited_grant() {
+        for value in ["{", "null", "{}", "[false]", "[\"\"]", "[1,\"*\"]"] {
+            assert!(!super::valid_pool_model_rules(value));
+        }
+        assert!(super::valid_pool_model_rules("[]"));
+        assert!(super::valid_pool_model_rules("[\"*\"]"));
+    }
 
     #[test]
     fn topology_daily_sessions_sql_covers_both_anthropic_and_openai() {

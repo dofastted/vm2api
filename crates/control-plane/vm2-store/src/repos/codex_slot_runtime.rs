@@ -239,6 +239,41 @@ ON CONFLICT (vm_id) DO UPDATE SET \
   updated_at = EXCLUDED.updated_at \
 WHERE codex_slot_runtime.updated_at <= EXCLUDED.updated_at";
 
+/// The `extra_json` key of a row's commit revision: each locked quota merge ([`CodexSlotRuntimeRepo::merge_with`])
+/// writes the revision it read plus one, so two committed readings of the same sample time are
+/// ordered (#4680 review P1-2 / P1-3). Same literal as
+/// `vm2_schedcfg::codex_quota_record::ROW_REVISION_KEY`.
+pub const ROW_REVISION_KEY: &str = "codex_row_rev";
+
+/// The commit revision of `row` (`0` without a row or for a row written before revisions).
+pub fn row_revision(row: Option<&CodexSlotRuntimeRecord>) -> u64 {
+    row.and_then(|r| r.extra.get(ROW_REVISION_KEY))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// Stamp the revision a merge commits.
+pub fn set_row_revision(row: &mut CodexSlotRuntimeRecord, revision: u64) {
+    // A metadata-only row has no reading to order. Preserve its legacy extra verbatim,
+    // but never lose the high-water mark of a slot that already had a revision.
+    if revision == 1
+        && row.used_5h_pct.is_none()
+        && row.used_7d_pct.is_none()
+        && row.reset_5h_at.is_none()
+        && row.reset_7d_at.is_none()
+        && row.credits.is_none()
+        && row.usage_updated_at.is_none()
+    {
+        return;
+    }
+    if !row.extra.is_object() {
+        row.extra = Value::Object(Map::new());
+    }
+    if let Some(extra) = row.extra.as_object_mut() {
+        extra.insert(ROW_REVISION_KEY.to_owned(), Value::from(revision));
+    }
+}
+
 fn resolve_refresh_error_at_iso(at_iso: &str, fallback: impl FnOnce() -> String) -> String {
     let trimmed = at_iso.trim();
     if trimmed.is_empty() {
@@ -375,6 +410,16 @@ pub struct CodexSlotRuntimeRepo {
     store: Store,
 }
 
+// FOR UPDATE cannot lock a missing row. Both paths that can create it must take this lock first.
+async fn lock_slot(tx: &deadpool_postgres::Transaction<'_>, id: &str) -> Result<()> {
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtext('codex_slot_runtime'), hashtext($1))",
+        &[&id],
+    )
+    .await?;
+    Ok(())
+}
+
 impl CodexSlotRuntimeRepo {
     pub fn new(store: Store) -> Self {
         Self { store }
@@ -457,13 +502,7 @@ impl CodexSlotRuntimeRepo {
         }
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        // FOR UPDATE cannot lock a missing row. Serialize the first probe and first passive
-        // write as well, so the second transaction reads the fields the first one inserted.
-        tx.query_one(
-            "SELECT pg_advisory_xact_lock(hashtext('codex_slot_runtime'), hashtext($1))",
-            &[&id],
-        )
-        .await?;
+        lock_slot(&tx, id).await?;
         let row = tx
             .query_opt(
                 "SELECT vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type, \
@@ -475,11 +514,14 @@ impl CodexSlotRuntimeRepo {
                 &[&id],
             )
             .await?;
-        let Some(mut next) = merge(row.as_ref().map(decode_row)) else {
+        let held = row.as_ref().map(decode_row);
+        let revision = row_revision(held.as_ref());
+        let Some(mut next) = merge(held) else {
             tx.rollback().await?;
             return Ok(Committed::new(None, super::Invalidation::none()));
         };
         next.vm_id = id.to_owned();
+        set_row_revision(&mut next, revision.saturating_add(1));
         let saved = write_row(&tx, UPSERT_LOCKED_SQL, &next, || self.store.now_iso()).await?;
         tx.commit().await?;
         Ok(committed(Some(saved), &["codex_slot_runtime"]))
@@ -525,10 +567,13 @@ impl CodexSlotRuntimeRepo {
             return Ok(Committed::new(false, super::Invalidation::none()));
         }
         let at_val = resolve_refresh_error_at_iso(at_iso, || self.store.now_iso());
-        let c = self.store.db().write().await?;
-        let n = c
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        lock_slot(&tx, id).await?;
+        let n = tx
             .execute(SET_REFRESH_ERROR_SQL, &[&id, &err_code, &at_val, &account])
             .await?;
+        tx.commit().await?;
         Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
     }
 

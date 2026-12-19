@@ -1470,17 +1470,14 @@ fn record_codex_extra_route_telemetry(
     headers: &HeaderMap,
     raw_resp: &[u8],
 ) -> Option<scheduler_proto::QuotaHeaders> {
-    let body_snippet =
-        (!status.is_success()).then(|| String::from_utf8_lossy(raw_resp).into_owned());
-    let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
-        &dp.engine,
+    let body_snippet = (!status.is_success()).then(|| String::from_utf8_lossy(raw_resp));
+    dp.failover.apply_codex_response(
         node_key.clone(),
+        vm_id,
         status,
         headers,
         body_snippet.as_deref(),
     );
-    dp.failover
-        .record_codex_runtime_response(vm_id, status, headers, body_snippet.as_deref());
     gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
         headers,
         body_snippet.as_deref(),
@@ -2019,11 +2016,12 @@ async fn handle_codex_files_upload_inner(
                 "Codex file upload deadline exceeded",
             );
         }
-        let acq_req = crate::p2_routes::build_action_acquire_request(
+        let acq_req = match crate::p2_routes::build_action_acquire_request(
             dp,
             &api_key,
             &parts.headers,
             crate::p2_routes::ActionAcquireSpec {
+                image_route: None,
                 request_id: req_id.clone(),
                 codex_body: None,
                 attempt_no: attempt_idx as u32,
@@ -2040,7 +2038,10 @@ async fn handle_codex_files_upload_inner(
                     .map(CompactString::from),
                 max_wait_ms: Some(rem_ms),
             },
-        );
+        ) {
+            Ok(req) => req,
+            Err(err) => return err.into_response(),
+        };
         let acquired = if let Some(prev_guard) = active_lease.take() {
             let fail = FailureReport {
                 http_status: 503,
@@ -2447,11 +2448,12 @@ async fn handle_codex_realtime_create_inner(
                 "Codex realtime call deadline exceeded",
             );
         }
-        let acq_req = crate::p2_routes::build_action_acquire_request(
+        let acq_req = match crate::p2_routes::build_action_acquire_request(
             dp,
             &api_key,
             &parts.headers,
             crate::p2_routes::ActionAcquireSpec {
+                image_route: None,
                 request_id: req_id.clone(),
                 codex_body: None,
                 attempt_no: attempt_idx as u32,
@@ -2468,7 +2470,10 @@ async fn handle_codex_realtime_create_inner(
                     .map(CompactString::from),
                 max_wait_ms: Some(rem_ms),
             },
-        );
+        ) {
+            Ok(req) => req,
+            Err(err) => return err.into_response(),
+        };
         let acquired = if let Some(prev_guard) = active_lease.take() {
             let fail = FailureReport {
                 http_status: 503,
@@ -3586,6 +3591,8 @@ mod tests {
         assert_eq!(events[0].vm_id, "vm-rt-1");
         assert_eq!(events[0].used_5h_pct, Some(64.0));
         assert_eq!(events[0].used_7d_pct, Some(28.0));
+        assert!(events[0].passive_gens[0] > 0);
+        assert!(events[0].passive_gens[1] > 0);
 
         let snap = engine.live_snapshot();
         let node = snap.nodes.iter().find(|n| n.node_key == nk).unwrap();

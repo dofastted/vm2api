@@ -411,10 +411,15 @@ async fn enrich_with_pools(
                 .get("vm_pool_id")
                 .filter(|v| truthy(Some(v)))
                 .map(|v| js_string(Some(v)));
-            let default_pool_id = raw_default
-                .or(from_binding)
-                .or(item_pool)
-                .or_else(|| allowed.first().cloned());
+            let image = raw.is_some_and(|r| r["key_mode"] == "image_only");
+            let default_pool_id = if image {
+                raw_default.filter(|id| from_binding.as_ref() == Some(id))
+            } else {
+                raw_default
+                    .or(from_binding)
+                    .or(item_pool)
+                    .or_else(|| allowed.first().cloned())
+            };
             if let Some(d) = &default_pool_id {
                 if !allowed.contains(d) {
                     allowed.insert(0, d.clone());
@@ -444,6 +449,7 @@ async fn enrich_with_pools(
             item.insert("default_pool_name".into(), default_pool_name.clone());
             item.insert("allowed_pool_ids".into(), json!(allowed));
             let vm_pool = match item.get("vm_pool_id") {
+                _ if image => Value::Null,
                 None | Some(Value::Null) => json!(default_pool_id),
                 Some(v) => v.clone(),
             };
@@ -477,6 +483,37 @@ fn forbidden(code: &str, message: &str) -> Response {
         StatusCode::FORBIDDEN,
         &json!({ "ok": false, "error": { "code": code, "message": message } }),
     )
+}
+
+/// Internal write port for the staged image key editor. HTTP issuance stays gated.
+pub async fn save_image_policy(
+    store: &vm2_store::Store,
+    record: &ApiKeyRecord,
+    pools: &[String],
+    create: bool,
+    validate: impl FnOnce(
+        &ApiKeyRecord,
+        &[vm2_store::repos::scheduler_pools::SchedulerPool],
+    ) -> Result<(), vm2_store::StoreError>,
+) -> Result<ApiKeyRecord, KeyError> {
+    let binding =
+        ks::image_pool_binding(record.default_pool_id.as_deref().unwrap_or_default(), pools)?;
+    store
+        .api_keys()
+        .write_image_policy(record, &binding.allowed_pool_ids, create, validate)
+        .await
+        .map_err(|err| {
+            let err = store_err(err);
+            match err.code.as_deref() {
+                Some("image_key_binding_conflict") => err.with_status(409),
+                Some(
+                    "invalid_image_pool_binding"
+                    | "image_model_unroutable"
+                    | "image_pool_model_mismatch",
+                ) => err.with_status(422),
+                _ => err,
+            }
+        })
 }
 
 fn image_key_issuance_blocked(input: &Value) -> bool {

@@ -1310,10 +1310,17 @@ fn patch_vm_quota_record(
                 codex.set("email", JsValue::String(v.to_owned()));
             }
             codex.set("reset_credits", from_serde(p.reset_credits));
-            codex.remove("refresh_error");
-            codex.remove("refresh_error_at");
-            rec.remove("refresh_error");
-            rec.remove("refresh_error_at");
+            let error_at = codex
+                .get("refresh_error_at")
+                .or_else(|| rec.get("refresh_error_at"))
+                .and_then(JsValue::as_str)
+                .and_then(vm2_store::jscompat_local::parse_date_ms);
+            if error_at.is_none_or(|at| at < p.sampled_at_ms.min(wall_now_ms)) {
+                codex.remove("refresh_error");
+                codex.remove("refresh_error_at");
+                rec.remove("refresh_error");
+                rec.remove("refresh_error_at");
+            }
             rec.set("codex", JsValue::Object(codex));
             rec.set("updated_at", JsValue::String(now_iso.clone()));
             Patch::Mutated
@@ -1521,8 +1528,13 @@ fn probe_runtime_record(
             .and_then(Value::as_str)
             == account.as_deref()
     });
-    let keep_error = same_account.filter(|row| {
-        row.refresh_error_at.as_deref().unwrap_or(&row.updated_at) >= now_iso.as_str()
+    // After a switch the first quota and the already recorded error can have different owners.
+    let keep_error = existing.filter(|row| {
+        vm2_schedcfg::codex_quota_record::refresh_error_owned(
+            account.as_deref(),
+            Some(&row.extra),
+            same_account.is_some(),
+        ) && row.refresh_error_at.as_deref().unwrap_or(&row.updated_at) >= now_iso.as_str()
     });
     let usage_updated_at = same_account
         .and_then(|r| r.usage_updated_at.clone())
@@ -1675,12 +1687,33 @@ pub(crate) fn codex_record_account(rec: &JsObject) -> Option<String> {
     }))
 }
 
-async fn mark_refresh_error(cp: &CpRoutesState, vm_id: &str, code: &str) {
+/// Check ownership under the same record lock as the mutation. A skipped patch returns the
+/// current record too, so explicitly distinguish it from a successful write.
+pub(crate) fn patch_refresh_for_owner(
+    store: &vm2_slot::vm_file::VmStore,
+    vm_id: &str,
+    requested: Option<&str>,
+    patch: impl FnOnce(&mut JsObject),
+) -> bool {
+    let mut matched = false;
+    let result = store.patch(vm_id, |rec| {
+        if codex_record_account(rec).as_deref() != requested {
+            return Patch::Skip;
+        }
+        matched = true;
+        patch(rec);
+        Patch::Mutated
+    });
+    if result.is_err() {
+        tracing::warn!(vm_id, "Codex refresh error VM record write failed");
+    }
+    matched
+}
+
+async fn mark_refresh_error(cp: &CpRoutesState, vm_id: &str, code: &str, account: Option<&str>) {
     let now_iso = CpRoutesState::now_iso();
     let is_revoked = code == "oauth_revoked";
-    let mut account = None;
-    let _ = cp.vm_store.patch(vm_id, |rec| {
-        account = codex_record_account(rec);
+    if !patch_refresh_for_owner(&cp.vm_store, vm_id, account, |rec| {
         rec.set("refresh_error", JsValue::String(code.to_owned()));
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),
@@ -1708,12 +1741,13 @@ async fn mark_refresh_error(cp: &CpRoutesState, vm_id: &str, code: &str) {
             }
         }
         rec.set("updated_at", JsValue::String(now_iso.clone()));
-        Patch::Mutated
-    });
+    }) {
+        return;
+    }
     match cp
         .vm2_store
         .codex_slot_runtime()
-        .set_refresh_error(vm_id, code, &now_iso, account.as_deref())
+        .set_refresh_error(vm_id, code, &now_iso, account)
         .await
     {
         Ok(committed) => {
@@ -1806,6 +1840,7 @@ async fn query_openai_quota_upstream(
         match fetch_pair(slot.access.clone(), slot.account_id.clone()).await {
             Ok(pair) => pair,
             Err(err) if err.code == "upstream_auth" && rotate && !slot.refresh.is_empty() => {
+                let requested = vm2_schedcfg::codex::chatgpt_id_key(Some(&slot.account_id));
                 match refresh_codex_slot_tokens(
                     cp,
                     vm_id,
@@ -1830,7 +1865,7 @@ async fn query_openai_quota_upstream(
                                 | "missing_refresh_token"
                                 | "oauth_revoked"
                         ) {
-                            mark_refresh_error(cp, vm_id, &code).await;
+                            mark_refresh_error(cp, vm_id, &code, requested.as_deref()).await;
                         }
                         let msg = if code == "oauth_revoked" {
                             "GPT OAuth 凭证已被吊销，需重新授权导入"
@@ -2010,6 +2045,7 @@ async fn openai_quota_reset(
             Err(e) => return e.into_response(),
         };
     if (status == 401 || status == 403) && !slot.refresh.is_empty() {
+        let requested = vm2_schedcfg::codex::chatgpt_id_key(Some(&slot.account_id));
         match refresh_codex_slot_tokens(
             &cp,
             &id,
@@ -2040,7 +2076,7 @@ async fn openai_quota_reset(
                         | "missing_refresh_token"
                         | "oauth_revoked"
                 ) {
-                    mark_refresh_error(&cp, &id, &code).await;
+                    mark_refresh_error(&cp, &id, &code, requested.as_deref()).await;
                 }
                 let msg = if code == "oauth_revoked" {
                     "GPT OAuth 凭证已被吊销，需重新授权导入"

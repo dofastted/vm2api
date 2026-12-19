@@ -443,6 +443,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             origin_pool_id,
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                image_model_ids: None,
                 api_key_id: api_key.id.clone(),
                 pool_binding_mode,
                 default_pool_id: default_pool_id.clone(),
@@ -529,6 +530,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             origin_pool_id: p_origin,
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                image_model_ids: None,
                 api_key_id: pool_key.id.clone(),
                 pool_binding_mode: p_mode,
                 default_pool_id: p_def_id,

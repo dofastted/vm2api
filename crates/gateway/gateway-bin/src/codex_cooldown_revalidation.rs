@@ -351,7 +351,7 @@ fn push_fresh_quota_sample(
     node_key: NodeKey,
     sample: &QuotaSample,
 ) -> bool {
-    push_quota_sample(engine, node_key, sample, [None; 5], false)
+    push_quota_sample(engine, node_key, sample, Default::default(), None)
 }
 
 fn push_quota_sample(
@@ -359,7 +359,7 @@ fn push_quota_sample(
     node_key: NodeKey,
     sample: &QuotaSample,
     future: [Option<scheduler_proto::codex_quota::FutureClamp>; 5],
-    persisted_seed: bool,
+    seed_origin: Option<scheduler_proto::codex_quota::QuotaOrigin>,
 ) -> bool {
     // Not owned by the Rust dataplane: the control-plane telemetry carries the dynamic Codex
     // quota itself, a second writer would only race it.
@@ -370,7 +370,7 @@ fn push_quota_sample(
         return false;
     };
     update.codex_quota_future = future;
-    update.codex_persisted_seed = persisted_seed;
+    update.codex_seed_origin = seed_origin;
     let source = TelemetrySource::DataPlane;
     engine
         .update_telemetry_from(
@@ -455,11 +455,35 @@ fn window_sample(
 /// `usage_updated_at` is not a window time: the data plane advances it on every event, a 429 that
 /// only left `codex_limited_until` included. `slots` yields `(vm record, runtime row)`; returns
 /// how many nodes accepted a reading.
+#[cfg(test)]
 pub(crate) fn seed_scheduler_from_codex_slots(
     engine: &SchedulerEngine,
     slots: impl IntoIterator<Item = (Value, Option<Value>)>,
     now_ms: i64,
 ) -> usize {
+    seed_scheduler_from_codex_slots_read(engine, slots, now_ms, RuntimeRows::Loaded)
+}
+
+/// Whether the seed's runtime rows were read. A `None` row of a [`Self::Loaded`] read means the
+/// slot has no row; after a [`Self::Failed`] read nothing is known about the row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeRows {
+    Loaded,
+    Failed,
+}
+
+/// [`seed_scheduler_from_codex_slots`] stating whether the runtime rows were read. Each field is
+/// pushed with its origin (`QuotaOrigin`): the row at its commit revision, or vm.json. vm.json
+/// read because the rows failed is not known to be the committed reading, so on a same-time tie
+/// it never replaces a held value (#4680 review P1-3).
+pub(crate) fn seed_scheduler_from_codex_slots_read(
+    engine: &SchedulerEngine,
+    slots: impl IntoIterator<Item = (Value, Option<Value>)>,
+    now_ms: i64,
+    rows: RuntimeRows,
+) -> usize {
+    use scheduler_proto::codex_quota::QuotaOrigin;
+    use vm2_schedcfg::codex_quota_record::ReadingSource;
     let mut seeded = 0;
     for (vm, runtime) in slots {
         if !vm2_schedcfg::codex::is_codex_vm(&vm) {
@@ -478,39 +502,65 @@ pub(crate) fn seed_scheduler_from_codex_slots(
         let Ok(now_ms) = u64::try_from(now_ms) else {
             continue;
         };
-        let picked =
-            vm2_schedcfg::codex_quota_record::newest_codex_reading(&vm, runtime.as_ref(), now_ms);
-        // Keep equal-time utilization and reset fields in the same telemetry update.
-        let mut by_time = std::collections::BTreeMap::<u64, Vec<_>>::new();
+        let (picked, from) = vm2_schedcfg::codex_quota_record::newest_codex_reading_sourced(
+            &vm,
+            runtime.as_ref(),
+            now_ms,
+        );
+        let revision = runtime
+            .as_ref()
+            .map_or(0, vm2_schedcfg::codex_quota_record::runtime_revision);
+        let origin = |f: QuotaField| match (from[f as usize], rows) {
+            (Some(ReadingSource::Row), _) => QuotaOrigin::Row(revision),
+            (_, RuntimeRows::Loaded) => QuotaOrigin::Disk,
+            (_, RuntimeRows::Failed) => QuotaOrigin::DiskFallback,
+        };
+        // Keep equal-time utilization and reset fields of one origin in the same update.
+        let mut by_time = std::collections::BTreeMap::<(u64, u8), (QuotaOrigin, Vec<_>)>::new();
         for f in QuotaField::WINDOWS.into_iter().chain(QuotaField::RESETS) {
             if let Some(Stamped {
                 value: FieldValue::Window(w),
                 at: Some(at),
             }) = picked.get(f)
             {
-                by_time.entry(*at).or_default().push((f.id(), w));
+                let origin = origin(f);
+                let group = u8::from(matches!(origin, QuotaOrigin::Row(_)));
+                by_time
+                    .entry((*at, group))
+                    .or_insert((origin, Vec::new()))
+                    .1
+                    .push((f.id(), w));
             }
         }
         let mut samples: Vec<_> = by_time
             .into_iter()
-            .map(|(at, windows)| window_sample(&windows, at))
+            .map(|((at, _), (origin, windows))| (window_sample(&windows, at), origin))
             .collect();
         if let Some(Stamped {
             value: FieldValue::Credits(credits),
             at: Some(at),
         }) = picked.get(QuotaField::Credits)
         {
-            samples.push(QuotaSample {
-                snapshot: None,
-                quota: None,
-                credits: Some(credits.clone()),
-                updated_at_ms: Some(*at as i64),
-            });
+            samples.push((
+                QuotaSample {
+                    snapshot: None,
+                    quota: None,
+                    credits: Some(credits.clone()),
+                    updated_at_ms: Some(*at as i64),
+                },
+                origin(QuotaField::Credits),
+            ));
         }
         let node_key = NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}"));
         let mut accepted = false;
-        for sample in &samples {
-            accepted |= push_quota_sample(engine, node_key.clone(), sample, picked.future, true);
+        for (sample, origin) in &samples {
+            accepted |= push_quota_sample(
+                engine,
+                node_key.clone(),
+                sample,
+                picked.future.clone(),
+                Some(*origin),
+            );
         }
         if accepted {
             seeded += 1;
@@ -2920,6 +2970,7 @@ mod tests {
         use super::*;
 
         mod round5;
+        mod round8;
 
         fn header_map(pairs: &[(&str, &str)]) -> http::HeaderMap {
             let mut headers = http::HeaderMap::new();
