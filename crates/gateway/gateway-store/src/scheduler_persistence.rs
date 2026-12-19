@@ -1538,7 +1538,6 @@ impl SchedulerPersistenceStore {
                 slot_switch_enqueue_buffer_ms:
                     scheduler_proto::default_slot_switch_enqueue_buffer_ms(),
                 sticky_max_waiting: scheduler_proto::default_sticky_max_waiting(),
-                sticky_wait_timeout_ms: scheduler_proto::default_sticky_wait_timeout_ms(),
                 sticky_escape_enabled: scheduler_proto::default_sticky_escape_enabled(),
                 sticky_escape_ttft_ms: scheduler_proto::default_sticky_escape_ttft_ms(),
                 sticky_escape_error_rate: scheduler_proto::default_sticky_escape_error_rate(),
@@ -1577,92 +1576,19 @@ impl SchedulerPersistenceStore {
             .cloned()
             .collect();
 
-        let make_virtual = |id: &str,
-                            name: &str,
-                            provider_scope: ProviderScope,
-                            intra_tier_strategy: IntraTierStrategy,
-                            prompt_mode: SystemPromptMode,
-                            idle_first_window: u64,
-                            machine_sticky_enabled: bool,
-                            session_ttl_seconds: u64,
-                            members: Vec<PoolMemberConfig>| PoolConfig {
-            id: PoolId::from(id),
-            slug: CompactString::from(id),
-            name: CompactString::from(name),
-            enabled: true,
-            exclusive_members: false,
-            provider_scope,
-            main_pool: MainPoolKind::from_provider_scope(provider_scope),
-            sort_order: 10_000,
-            intra_tier_strategy,
-            session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
-            unbound_idle_first_window_seconds: idle_first_window,
-            system_prompt_mode: prompt_mode,
-            machine_sticky_enabled,
-            session_sticky_enabled: true,
-            session_ttl_seconds,
-            members,
-            ..Default::default()
-        };
-
-        let virtual_pools = [
-            make_virtual(
-                "__virtual_claude__",
-                "Virtual Legacy Claude",
-                ProviderScope::Anthropic,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                routing_strategies.idle_first_window_seconds,
-                true,
-                86_400,
-                claude_members,
-            ),
-            make_virtual(
-                "__virtual_codex__",
-                "Virtual Legacy Codex",
-                ProviderScope::Openai,
-                routing_strategies.codex,
-                SystemPromptMode::Passthrough,
-                0,
-                true,
-                86_400,
-                codex_members,
-            ),
-            make_virtual(
-                "__virtual_gemini__",
-                "Virtual Legacy Gemini",
-                ProviderScope::Google,
-                routing_strategies.gemini,
-                SystemPromptMode::Passthrough,
-                routing_strategies.idle_first_window_seconds,
-                false,
-                1_800,
-                gemini_members,
-            ),
-            make_virtual(
-                "__virtual_api__",
-                "Virtual Legacy API",
-                ProviderScope::Api,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                0,
-                true,
-                86_400,
-                api_members,
-            ),
-            make_virtual(
-                "__virtual_all__",
-                "Virtual Legacy All",
-                ProviderScope::Mixed,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                routing_strategies.idle_first_window_seconds,
-                true,
-                86_400,
-                all_members,
-            ),
-        ];
-        for vp in virtual_pools {
+        // Use the same virtual pool policy during PG startup and control-plane refresh.
+        let virtual_pools = vm2_schedcfg::pools::VirtualCfg::from_routing(&routing_snap.raw)
+            .virtual_pools(vec![], vec![], vec![], vec![]);
+        for value in virtual_pools {
+            let mut vp: PoolConfig = serde_json::from_value(value)
+                .map_err(|e| StoreError::Database(format!("invalid virtual pool settings: {e}")))?;
+            vp.members = match vp.provider_scope {
+                ProviderScope::Anthropic => claude_members.clone(),
+                ProviderScope::Openai => codex_members.clone(),
+                ProviderScope::Google => gemini_members.clone(),
+                ProviderScope::Api => api_members.clone(),
+                ProviderScope::Mixed => all_members.clone(),
+            };
             if !pools_by_id.contains(vp.id.as_str()) {
                 pools_by_id.insert(vp.id.to_string());
                 pools.push(vp);

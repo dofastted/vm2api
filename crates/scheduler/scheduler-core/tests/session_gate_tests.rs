@@ -1924,7 +1924,7 @@ fn build_single_seat_engine() -> Arc<SchedulerEngine> {
                 queue_wait_ms: 300,
                 queue_max: 1,
                 sticky_max_waiting: 1,
-                sticky_wait_timeout_ms: 5_000,
+                session_busy_wait_ms: 5_000,
                 members: ids
                     .iter()
                     .enumerate()
@@ -2046,10 +2046,10 @@ async fn switch_queue_lane_caps_at_sticky_max_waiting_and_overflows_to_capacity_
 
 /// Decision 4: a switch ticket is looking for any servable node, not waiting for its old one,
 /// so in the switch lane it waits the regular queue wait (`queue_wait_ms` here), never the
-/// pool's `sticky_wait_timeout_ms`.
+/// pool's `session_busy_wait_ms`.
 #[tokio::test]
 async fn switch_lane_wait_never_exceeds_regular_queue_wait() {
-    // queue_wait_ms = 300, sticky_wait_timeout_ms = 5_000, sticky_max_waiting = 1.
+    // queue_wait_ms = 300, session_busy_wait_ms = 5_000, sticky_max_waiting = 1.
     let engine = build_single_seat_engine();
     let mut leases = Vec::new();
     for sid in ["sess-w-a", "sess-w-b", "sess-w-c", "sess-w-d"] {
@@ -2098,7 +2098,7 @@ async fn switch_lane_wait_never_exceeds_regular_queue_wait() {
     // No seat frees up: the switch ticket gives up after the regular wait, well before 5s.
     let res = tokio::time::timeout(Duration::from_secs(2), hs)
         .await
-        .expect("a switch-lane ticket must not wait sticky_wait_timeout_ms")
+        .expect("a switch-lane ticket must not wait session_busy_wait_ms")
         .unwrap();
     let elapsed = t0.elapsed();
     match res {

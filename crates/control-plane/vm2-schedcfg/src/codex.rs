@@ -1461,14 +1461,14 @@ pub fn build_codex_node(
         prop(v, "max_sessions_override"),
     ]) != Some(&Value::Bool(false));
     let explicit_max_sessions = if policy_sess_pinned {
-        positive_int_or_null(coalesce(&[
+        coalesce(&[
             prop(policy, "session_slots"),
             prop(policy, "sessionSlots"),
             prop(policy, "max_sessions"),
             prop(policy, "maxSessions"),
             prop(v, "session_slots"),
             prop(v, "max_sessions"),
-        ]))
+        ])
     } else {
         None
     };
@@ -1479,13 +1479,15 @@ pub fn build_codex_node(
         256.0,
         ctx.default_vm_conc,
     );
-    let fallback_max_sessions = positive_int_or_null(prop(v, "max_sessions")).unwrap_or(max_conc);
-    let max_sessions = clamp_int(
-        explicit_max_sessions.map(n).as_ref(),
-        1.0,
-        256.0,
-        fallback_max_sessions,
-    );
+    // The panel resolves inherited limits onto the VM summary. Zero is unlimited.
+    let session_limit = explicit_max_sessions.or_else(|| prop(v, "max_sessions"));
+    let max_sessions = if session_limit.and_then(Value::as_f64) == Some(0.0) {
+        0.0
+    } else {
+        positive_int_or_null(session_limit)
+            .unwrap_or(max_conc)
+            .min(256.0)
+    };
     let primary_ov_off = coalesce(&[
         prop(policy, "maxPrimarySessionsOverride"),
         prop(v, "max_primary_sessions_override"),
@@ -2378,5 +2380,9 @@ mod codex_credits_tests {
         let out = build_codex_node(&vm, None, 0, None, None, &ctx).expect("codex node");
         assert_eq!(out.node["capacity"]["max_primary_sessions"], json!(2));
         assert_eq!(out.node["capacity"]["max_subagents_per_session"], json!(3));
+        let mut unlimited = vm;
+        unlimited["max_sessions"] = json!(0);
+        let out = build_codex_node(&unlimited, None, 0, None, None, &ctx).unwrap();
+        assert_eq!(out.node["capacity"]["max_sessions"], 0);
     }
 }
