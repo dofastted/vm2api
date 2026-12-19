@@ -80,6 +80,7 @@ function Authenticated() {
   const isAdmin = meQuery.data?.role === 'admin'
   const setMe = useAuthStore((s) => s.setMe)
   const signOut = useAuthStore((s) => s.signOut)
+  const sessionVersion = useAuthStore((s) => s.sessionVersion ?? 0)
   useEffect(() => {
     if (meQuery.data) setMe(meQuery.data)
   }, [meQuery.data, setMe])
@@ -95,6 +96,7 @@ function Authenticated() {
   }
   return (
     <AuthenticatedLayout
+      key={sessionVersion}
       headerActions={
         onKernelPage ? null : (
           <FleetActions
