@@ -977,6 +977,57 @@ struct PgTopologyReads {
     cluster_nodes_res: Result<HashMap<String, String>, String>,
 }
 
+struct ValidatedPgTopologyReads {
+    db_pools: Vec<Value>,
+    account_snaps: Vec<AccountSnapshotRow>,
+    api_endpoints: Vec<Value>,
+    codex_runtime: HashMap<String, Value>,
+    gemini_owners: Vec<(String, String)>,
+    proxies: Vec<Value>,
+    risk_audit_policy: Option<Value>,
+    proxy_cfg: Option<Value>,
+    gemini_prefs: Option<Value>,
+    cred_health_setting: Option<Value>,
+    daily_sessions_used: HashMap<String, u32>,
+    cluster_node_statuses: HashMap<String, String>,
+}
+
+impl PgTopologyReads {
+    /// Exhaustively validate every PG topology query fail-closed (no `.ok()` / `.unwrap_or_default()`
+    /// fallback). Adding a new field to `PgTopologyReads` without handling it here is a compile error.
+    fn try_into_validated(self) -> Result<ValidatedPgTopologyReads, (&'static str, String)> {
+        let Self {
+            pools_res,
+            accounts_res,
+            endpoints_res,
+            codex_rt_res,
+            gemini_owners_res,
+            proxies_res,
+            risk_res,
+            proxy_cfg_res,
+            gemini_prefs_res,
+            cred_health_setting_res,
+            daily_used_res,
+            cluster_nodes_res,
+        } = self;
+        Ok(ValidatedPgTopologyReads {
+            db_pools: pools_res.map_err(|e| ("db_pools", e))?,
+            account_snaps: accounts_res.map_err(|e| ("account_snapshots", e))?,
+            api_endpoints: endpoints_res.map_err(|e| ("api_endpoints", e))?,
+            codex_runtime: codex_rt_res.map_err(|e| ("codex_runtime", e))?,
+            gemini_owners: gemini_owners_res.map_err(|e| ("gemini_owners", e))?,
+            proxies: proxies_res.map_err(|e| ("proxies", e))?,
+            risk_audit_policy: risk_res.map_err(|e| ("risk_audit_policy", e))?,
+            proxy_cfg: proxy_cfg_res.map_err(|e| ("proxy_pool_config", e))?,
+            gemini_prefs: gemini_prefs_res.map_err(|e| ("gemini_slot_prefs", e))?,
+            cred_health_setting: cred_health_setting_res
+                .map_err(|e| ("credential_health_policy", e))?,
+            daily_sessions_used: daily_used_res.map_err(|e| ("daily_sessions_used", e))?,
+            cluster_node_statuses: cluster_nodes_res.map_err(|e| ("cluster_node_statuses", e))?,
+        })
+    }
+}
+
 #[async_trait::async_trait]
 trait TopologyDataPort: Send + Sync {
     fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot>;
@@ -1059,8 +1110,6 @@ struct GatheredTopology {
     daily_gate_enabled: bool,
     codex_daily_gate_enabled: bool,
     cluster_node_statuses: HashMap<String, String>,
-    /// Non-`None` when ANY critical PG metadata query failed (`P1-1` fail-closed!).
-    pg_meta_error: Option<&'static str>,
     gemini_retry: Option<(u64, u64)>,
 }
 
@@ -1514,7 +1563,7 @@ impl RustTopologyController {
         &self,
         config_version: u64,
         gemini_policy: GeminiFetchPolicy,
-    ) -> GatheredTopology {
+    ) -> Result<GatheredTopology, (&'static str, u64)> {
         let now_u64 = current_epoch_ms();
         let now_instant = tokio::time::Instant::now();
         let now_f64 = now_u64 as f64;
@@ -1580,103 +1629,8 @@ impl RustTopologyController {
             external_in_flight: Map::new(),
         });
 
-        // P1-1: Never swallow critical PG metadata read failures into empty defaults (doing so
-        // would re-own tenant Gemini envs as `__platform__`, re-enable `schedulable:false` envs,
-        // or drop proxy readiness). Distinguish `Ok(empty/None)` from `Err(e)` strictly.
-        let pg_meta_error: Option<&'static str> = if let Err(ref e) = pg_reads.pools_res {
-            debug!(error = %e, "rust topology: load_topology_db_pools failed");
-            Some("db_pools")
-        } else if let Err(ref e) = pg_reads.gemini_owners_res {
-            debug!(error = %e, "rust topology: load_topology_gemini_owners failed");
-            Some("gemini_owners")
-        } else if let Err(ref e) = pg_reads.gemini_prefs_res {
-            debug!(error = %e, "rust topology: load gemini_slot_prefs failed");
-            Some("gemini_slot_prefs")
-        } else if let Err(ref e) = pg_reads.proxies_res {
-            debug!(error = %e, "rust topology: load_topology_proxies failed");
-            Some("proxies")
-        } else if let Err(ref e) = pg_reads.proxy_cfg_res {
-            debug!(error = %e, "rust topology: load proxy_pool_config failed");
-            Some("proxy_pool_config")
-        } else if let Err(ref e) = pg_reads.accounts_res {
-            debug!(error = %e, "rust topology: load_topology_account_snapshots failed");
-            Some("account_snapshots")
-        } else if let Err(ref e) = pg_reads.endpoints_res {
-            debug!(error = %e, "rust topology: load_topology_api_endpoints failed");
-            Some("api_endpoints")
-        } else if let Err(ref e) = pg_reads.codex_rt_res {
-            debug!(error = %e, "rust topology: load_topology_codex_runtime failed");
-            Some("codex_runtime")
-        } else if let Err(ref e) = pg_reads.risk_res {
-            debug!(error = %e, "rust topology: load risk_audit_policy failed");
-            Some("risk_audit_policy")
-        } else if let Err(ref e) = pg_reads.cred_health_setting_res {
-            debug!(error = %e, "rust topology: load credential_health_policy failed");
-            Some("credential_health_policy")
-        } else {
-            None
-        };
-
-        let db_pools = pg_reads.pools_res.unwrap_or_default();
-        let account_snaps = pg_reads.accounts_res.unwrap_or_default();
-        let mut accounts = Vec::with_capacity(account_snaps.len());
-        let mut by_account = Vec::with_capacity(account_snaps.len());
-        for (key, acc, state) in account_snaps {
-            if let Some(a) = &acc {
-                accounts.push(a.clone());
-            }
-            by_account.push((
-                key,
-                SnapEntry {
-                    account: acc,
-                    state,
-                },
-            ));
-        }
-        let api_endpoints = pg_reads.endpoints_res.unwrap_or_default();
-        let codex_runtime = pg_reads.codex_rt_res.unwrap_or_default();
-        let gemini_owners = pg_reads.gemini_owners_res.ok();
-        let proxy_vals = pg_reads.proxies_res.unwrap_or_default();
-        let proxy_rows = json_proxy_rows_to_js_objects(&proxy_vals);
-        let risk_audit_policy = pg_reads.risk_res.ok().flatten();
-        let ipv6_enabled = pg_reads
-            .proxy_cfg_res
-            .ok()
-            .flatten()
-            .and_then(|v| v.get("ipv6_enabled").and_then(Value::as_bool))
-            .unwrap_or(false);
-        let gemini_prefs: Map<String, Value> = pg_reads
-            .gemini_prefs_res
-            .ok()
-            .flatten()
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        if !routing
-            .get("credential_health")
-            .is_some_and(Value::is_object)
-        {
-            if let Some(setting @ Value::Object(_)) =
-                pg_reads.cred_health_setting_res.ok().flatten()
-            {
-                if let Value::Object(ref mut m) = routing {
-                    m.insert("credential_health".into(), setting);
-                }
-            }
-        }
-        let daily_sessions_used = pg_reads.daily_used_res.unwrap_or_default();
-        let cluster_node_statuses = pg_reads.cluster_nodes_res.unwrap_or_default();
-
-        // Collect engine live 7d resets for auto-tier fallback (in-process, zero IPC).
-        let live_snap = self.inner.engine.live_snapshot();
-        let mut live_reset_7d_ms = HashMap::new();
-        for node in &live_snap.nodes {
-            if let Some(ms) = node.quota_reset_7d_at_ms.filter(|&ms| ms > 0) {
-                live_reset_7d_ms.insert(node.node_key.to_string(), ms as f64);
-            }
-        }
-
-        // Resolve Gemini host snapshot: retain last authoritative view on transient `control.sock`
-        // failure (still re-projected against freshly loaded PG owners/prefs/proxies/routing!).
+        // Resolve Gemini host snapshot FIRST so any `/list` probe result (success or transient
+        // error) updates cache freshness and backoff even when PG metadata fails in the same cycle.
         let (gemini_host_opt, gemini_retry) = {
             let mut cache = self.inner.gemini_host.lock();
             match gemini_fetch_opt {
@@ -1700,20 +1654,83 @@ impl RustTopologyController {
             }
         };
 
-        // Project Gemini host environments through `vm2_schedcfg::gemini_envs::list_environments`
-        // ONLY when PG metadata reads succeeded (`pg_meta_error.is_none()`).
-        let gemini_envs = if pg_meta_error.is_none() {
-            project_gemini_envs_from_host(
-                gemini_host_opt.as_ref(),
-                &routing,
-                gemini_owners.as_deref(),
-                &gemini_prefs,
-                &proxy_rows,
-                ipv6_enabled,
-            )
-        } else {
-            Vec::new()
+        // Fail closed on ANY PG topology query error (including `daily_sessions_used` and
+        // `cluster_node_statuses`) so we never synthesize `daily_sessions_used = Some(0)` over an
+        // existing baseline, clear offline cluster node status, re-own Gemini envs to
+        // `__platform__`, or re-enable `schedulable:false` envs.
+        let pg = match pg_reads.try_into_validated() {
+            Ok(pg) => pg,
+            Err((failed_query, err)) => {
+                debug!(
+                    error = %err,
+                    failed_query,
+                    "rust topology: PG metadata query failed"
+                );
+                return Err((failed_query, now_u64));
+            }
         };
+
+        let db_pools = pg.db_pools;
+        let mut accounts = Vec::with_capacity(pg.account_snaps.len());
+        let mut by_account = Vec::with_capacity(pg.account_snaps.len());
+        for (key, acc, state) in pg.account_snaps {
+            if let Some(a) = &acc {
+                accounts.push(a.clone());
+            }
+            by_account.push((
+                key,
+                SnapEntry {
+                    account: acc,
+                    state,
+                },
+            ));
+        }
+        let api_endpoints = pg.api_endpoints;
+        let codex_runtime = pg.codex_runtime;
+        let gemini_owners = Some(pg.gemini_owners);
+        let proxy_rows = json_proxy_rows_to_js_objects(&pg.proxies);
+        let risk_audit_policy = pg.risk_audit_policy;
+        let ipv6_enabled = pg
+            .proxy_cfg
+            .as_ref()
+            .and_then(|v| v.get("ipv6_enabled").and_then(Value::as_bool))
+            .unwrap_or(false);
+        let gemini_prefs: Map<String, Value> = pg
+            .gemini_prefs
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if !routing
+            .get("credential_health")
+            .is_some_and(Value::is_object)
+        {
+            if let Some(setting @ Value::Object(_)) = pg.cred_health_setting {
+                if let Value::Object(ref mut m) = routing {
+                    m.insert("credential_health".into(), setting);
+                }
+            }
+        }
+        let daily_sessions_used = pg.daily_sessions_used;
+        let cluster_node_statuses = pg.cluster_node_statuses;
+
+        // Collect engine live 7d resets for auto-tier fallback (in-process, zero IPC).
+        let live_snap = self.inner.engine.live_snapshot();
+        let mut live_reset_7d_ms = HashMap::new();
+        for node in &live_snap.nodes {
+            if let Some(ms) = node.quota_reset_7d_at_ms.filter(|&ms| ms > 0) {
+                live_reset_7d_ms.insert(node.node_key.to_string(), ms as f64);
+            }
+        }
+
+        // Project Gemini host environments through `vm2_schedcfg::gemini_envs::list_environments`
+        // against the validated PG metadata.
+        let gemini_envs = project_gemini_envs_from_host(
+            gemini_host_opt.as_ref(),
+            &routing,
+            gemini_owners.as_deref(),
+            &gemini_prefs,
+            &proxy_rows,
+            ipv6_enabled,
+        );
 
         let vms = vm2_schedcfg::list_vms(&disk.raw_vms, &routing, now_f64);
         let daily_gate = Some(gate_cfg);
@@ -1743,7 +1760,7 @@ impl RustTopologyController {
             now_ms: now_f64,
         };
 
-        GatheredTopology {
+        Ok(GatheredTopology {
             input,
             records_fingerprint: disk.records_fingerprint,
             routing_version,
@@ -1758,9 +1775,8 @@ impl RustTopologyController {
             daily_gate_enabled,
             codex_daily_gate_enabled,
             cluster_node_statuses,
-            pg_meta_error,
             gemini_retry,
-        }
+        })
     }
 
     fn mark_config_dirty(&self, now_ms: u64) {
@@ -1979,17 +1995,19 @@ impl RustTopologyController {
             .load(Ordering::Acquire)
             .max(cur_engine_ver)
             .saturating_add(1);
-        let gathered = self.gather(next_ver, gemini_policy).await;
+        let gathered = match self.gather(next_ver, gemini_policy).await {
+            Ok(g) => g,
+            Err((failed_query, now_u64)) => {
+                warn!(
+                    reason,
+                    failed_query,
+                    "rust topology: PG metadata query failed; aborting snapshot rebuild fail-closed and scheduling config retry"
+                );
+                self.mark_config_dirty(now_u64);
+                return false;
+            }
+        };
         let now_u64 = gathered.input.now_ms as u64;
-        if let Some(failed_query) = gathered.pg_meta_error {
-            warn!(
-                reason,
-                failed_query,
-                "rust topology: PG metadata query failed; aborting snapshot rebuild fail-closed and scheduling config retry"
-            );
-            self.mark_config_dirty(now_u64);
-            return false;
-        }
         // P1-2: ONLY a pure Gemini host retry probe (when `!config_dirty`) may short-circuit
         // before `build_config_snapshot` when Gemini is still transiently failing and nothing
         // drifted. A pending `config_dirty` rebuild ALWAYS runs `build_config_snapshot`!
@@ -2093,16 +2111,18 @@ impl RustTopologyController {
             .get("config_version")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let gathered = self.gather(last_ver, GeminiFetchPolicy::Normal).await;
+        let gathered = match self.gather(last_ver, GeminiFetchPolicy::Normal).await {
+            Ok(g) => g,
+            Err((failed_query, now_u64)) => {
+                warn!(
+                    failed_query,
+                    "rust topology: PG metadata query failed during tick; preserving live snapshot and scheduling config retry"
+                );
+                self.mark_config_dirty(now_u64);
+                return;
+            }
+        };
         let now_u64 = gathered.input.now_ms as u64;
-        if let Some(failed_query) = gathered.pg_meta_error {
-            warn!(
-                failed_query,
-                "rust topology: PG metadata query failed during tick; preserving live snapshot and scheduling config retry"
-            );
-            self.mark_config_dirty(now_u64);
-            return;
-        }
         let prev_checked = self.inner.auto_tier_checked_at.load(Ordering::Acquire);
         let auto_tier_due = now_u64.saturating_sub(prev_checked) >= AUTO_TIER_CHECK_INTERVAL_MS;
         if auto_tier_due {
@@ -4961,10 +4981,13 @@ mod tests {
     }
 
     struct MockTopologyState {
+        routing_raw: Value,
         owners_res: Result<Vec<(String, String)>, String>,
         prefs_res: Result<Option<Value>, String>,
         pools_res: Result<Vec<Value>, String>,
         proxies_res: Result<Vec<Value>, String>,
+        daily_used_res: Result<HashMap<String, u32>, String>,
+        cluster_nodes_res: Result<HashMap<String, String>, String>,
         gemini_fetch: GeminiHostListFetch,
         gemini_delay: Duration,
         gemini_fetch_count: usize,
@@ -4978,6 +5001,7 @@ mod tests {
             prefs: Option<Value>,
         ) -> Self {
             Self {
+                routing_raw: Value::Object(Map::new()),
                 owners_res: Ok(owners),
                 prefs_res: Ok(prefs),
                 pools_res: Ok(Vec::new()),
@@ -4987,6 +5011,8 @@ mod tests {
                     "status": "ok",
                     "url": "socks5://127.0.0.1:1080"
                 })]),
+                daily_used_res: Ok(HashMap::new()),
+                cluster_nodes_res: Ok(HashMap::new()),
                 gemini_fetch: GeminiHostListFetch::Loaded(GeminiHostListView {
                     environments: envs,
                     payload_mode_subscription: false,
@@ -5006,7 +5032,12 @@ mod tests {
     #[async_trait::async_trait]
     impl TopologyDataPort for MockTopologyPort {
         fn routing_snapshot(&self) -> Arc<gateway_store::RoutingSnapshot> {
-            Arc::new(gateway_store::RoutingSnapshot::default())
+            let raw = self.state.lock().routing_raw.clone();
+            Arc::new(gateway_store::RoutingSnapshot {
+                version: 1,
+                loaded_at_ms: 0,
+                raw,
+            })
         }
 
         async fn load_pg(&self, _day_key: &str) -> PgTopologyReads {
@@ -5022,8 +5053,8 @@ mod tests {
                 proxy_cfg_res: Ok(None),
                 gemini_prefs_res: st.prefs_res.clone(),
                 cred_health_setting_res: Ok(None),
-                daily_used_res: Ok(HashMap::new()),
-                cluster_nodes_res: Ok(HashMap::new()),
+                daily_used_res: st.daily_used_res.clone(),
+                cluster_nodes_res: st.cluster_nodes_res.clone(),
             }
         }
 
@@ -5372,6 +5403,199 @@ mod tests {
         assert!(
             promo_timeout <= PROMOTION_GEMINI_HOST_LIST_TIMEOUT,
             "P2-1: promotion timeout {promo_timeout:?} must be <= {PROMOTION_GEMINI_HOST_LIST_TIMEOUT:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn round15_daily_used_err_preserves_baseline_and_recovers() {
+        let tmp = std::env::temp_dir().join(format!(
+            "kin-topo-r15-daily-{}-{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        std::fs::write(
+            tmp.join("vms").join("vm-daily.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "vm-daily",
+                "name": "vm-daily",
+                "platform": "claude",
+                "status": "running",
+                "enabled": true,
+                "proxy_cli_enabled": true,
+                "proxy": { "id": "px-1", "url": "socks5://127.0.0.1:1080", "enabled": true },
+                "claude": { "account_uuid": "acct-daily-1" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut initial_daily = HashMap::new();
+        initial_daily.insert("acct-daily-1".to_owned(), 2u32);
+        let mut st = MockTopologyState::healthy_with(Vec::new(), Vec::new(), None);
+        st.routing_raw = serde_json::json!({
+            "quota": {
+                "daily_session_gate": {
+                    "enabled": true,
+                    "reset_timezone": "UTC",
+                    "tier_limits": { "default": 2, "pro": 2, "max_5x": 2, "max_20x": 2 }
+                }
+            }
+        });
+        st.daily_used_res = Ok(initial_daily);
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(st),
+        });
+        let (ctrl, engine) = make_test_controller(&tmp, Arc::clone(&port), 20);
+
+        let is_daily_blocked = |eng: &SchedulerEngine| {
+            eng.live_snapshot()
+                .nodes
+                .into_iter()
+                .find(|n| n.node_key.as_str() == "claude_vm:vm-daily")
+                .map(|n| {
+                    n.restrict_reasons
+                        .contains(&scheduler_proto::RestrictReason::NewSessionsBlocked)
+                })
+        };
+
+        // 1. Initial sync establishes daily_sessions_used = 2 (at tier limit 2 -> NewSessionsBlocked).
+        assert!(ctrl.sync_topology("startup").await);
+        let ver1 = engine.config_snapshot().config_version();
+        assert_eq!(
+            is_daily_blocked(&engine),
+            Some(true),
+            "baseline daily_sessions_used=2 at limit=2 must restrict new sessions"
+        );
+
+        // 2. `daily_used_res` fails on both direct sync and periodic tick -> MUST fail closed:
+        //    NEVER synthesize `daily_sessions_used = Some(0)` over the live telemetry baseline,
+        //    preserve config version, and schedule independent config retry!
+        port.state.lock().daily_used_res = Err("pg daily_used timeout".into());
+        assert!(!ctrl.sync_topology("resync_wake").await);
+        assert!(ctrl.inner.config_retry.lock().dirty);
+        assert_eq!(engine.config_snapshot().config_version(), ver1);
+        assert_eq!(
+            is_daily_blocked(&engine),
+            Some(true),
+            "daily_used_res Err must NOT overwrite telemetry_baseline with 0"
+        );
+
+        // Clear dirty briefly to also prove `tick()` fails closed on `daily_used_res` Err.
+        ctrl.inner.config_retry.lock().clear();
+        ctrl.tick().await;
+        assert!(ctrl.inner.config_retry.lock().dirty);
+        assert_eq!(engine.config_snapshot().config_version(), ver1);
+        assert_eq!(
+            is_daily_blocked(&engine),
+            Some(true),
+            "tick() on daily_used_res Err must preserve existing daily baseline"
+        );
+
+        // 3. Recovery with updated usage (`1 < limit 2`) clears dirty via config retry and applies cleanly.
+        let mut recovered_daily = HashMap::new();
+        recovered_daily.insert("acct-daily-1".to_owned(), 1u32);
+        port.state.lock().daily_used_res = Ok(recovered_daily);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        ctrl.tick().await;
+        assert!(!ctrl.inner.config_retry.lock().dirty);
+        assert!(engine.config_snapshot().config_version() > ver1);
+        assert_eq!(
+            is_daily_blocked(&engine),
+            Some(false),
+            "recovery after daily_used_res Err must apply updated daily usage"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn round15_cluster_node_statuses_err_preserves_offline_and_recovers() {
+        let tmp = std::env::temp_dir().join(format!(
+            "kin-topo-r15-cluster-{}-{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        std::fs::write(
+            tmp.join("vms").join("vm-remote.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "vm-remote",
+                "name": "vm-remote",
+                "platform": "claude",
+                "status": "running",
+                "enabled": true,
+                "node_id": "node-remote-1",
+                "proxy_cli_enabled": true,
+                "proxy": { "id": "px-1", "url": "socks5://127.0.0.1:1080", "enabled": true },
+                "claude": { "account_uuid": "acct-remote-1" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut offline_nodes = HashMap::new();
+        offline_nodes.insert("node-remote-1".to_owned(), "offline".to_owned());
+        let mut st = MockTopologyState::healthy_with(Vec::new(), Vec::new(), None);
+        st.cluster_nodes_res = Ok(offline_nodes);
+        let port = Arc::new(MockTopologyPort {
+            state: Mutex::new(st),
+        });
+        let (ctrl, engine) = make_test_controller(&tmp, Arc::clone(&port), 20);
+
+        let remote_gate = |eng: &SchedulerEngine| {
+            eng.live_snapshot()
+                .nodes
+                .into_iter()
+                .find(|n| n.node_key.as_str() == "claude_vm:vm-remote")
+                .map(|n| (n.schedulable, n.unschedulable_reason.map(|s| s.to_string())))
+        };
+
+        // 1. Initial sync marks remote slot on offline cluster node as `node_offline`.
+        assert!(ctrl.sync_topology("startup").await);
+        let ver1 = engine.config_snapshot().config_version();
+        assert_eq!(
+            remote_gate(&engine),
+            Some((false, Some("node_offline".to_owned()))),
+            "remote slot on offline cluster node must start unschedulable (node_offline)"
+        );
+
+        // 2. `cluster_nodes_res` fails on both direct sync and tick -> MUST fail closed:
+        //    NEVER clear offline cluster status to reachable/online, and schedule config retry!
+        port.state.lock().cluster_nodes_res = Err("pg cluster_nodes timeout".into());
+        assert!(!ctrl.sync_topology("resync_wake").await);
+        assert!(ctrl.inner.config_retry.lock().dirty);
+        assert_eq!(engine.config_snapshot().config_version(), ver1);
+        assert_eq!(
+            remote_gate(&engine),
+            Some((false, Some("node_offline".to_owned()))),
+            "cluster_nodes_res Err must NOT clear offline remote node status"
+        );
+
+        ctrl.inner.config_retry.lock().clear();
+        ctrl.tick().await;
+        assert!(ctrl.inner.config_retry.lock().dirty);
+        assert_eq!(engine.config_snapshot().config_version(), ver1);
+        assert_eq!(
+            remote_gate(&engine),
+            Some((false, Some("node_offline".to_owned()))),
+            "tick() on cluster_nodes_res Err must preserve offline remote node status"
+        );
+
+        // 3. Recovery with `node-remote-1 = online` clears dirty via config retry and applies cleanly.
+        let mut online_nodes = HashMap::new();
+        online_nodes.insert("node-remote-1".to_owned(), "online".to_owned());
+        port.state.lock().cluster_nodes_res = Ok(online_nodes);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        ctrl.tick().await;
+        assert!(!ctrl.inner.config_retry.lock().dirty);
+        assert!(engine.config_snapshot().config_version() > ver1);
+        assert_eq!(
+            remote_gate(&engine),
+            Some((true, None)),
+            "recovery after cluster_nodes_res Err must apply online remote node status"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
