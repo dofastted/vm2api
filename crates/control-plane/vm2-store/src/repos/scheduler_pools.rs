@@ -1565,6 +1565,15 @@ impl SchedulerPoolsRepo {
                         tx.execute(promote, &[&b.api_key_id, t]).await?;
                         tx.execute(UPDATE_KEY_DEFAULT_AND_VM_POOL, &[t, &legacy, &b.api_key_id])
                             .await?;
+                        // P1-8 (N4): If a Gemini key explicitly bound to `id` also had legacy
+                        // `vm_pool_id = id`, clear the dangling pointer to the deleted source pool
+                        // while leaving any unrelated Gemini `vm_pool_id` untouched.
+                        tx.execute(
+                            "UPDATE api_keys SET vm_pool_id = NULL \
+                             WHERE id = $1 AND LOWER(COALESCE(group_type, '')) = 'gemini' AND vm_pool_id = $2",
+                            &[&b.api_key_id, &id],
+                        )
+                        .await?;
                         updated_keys.insert(b.api_key_id.clone());
                     }
                 }
@@ -1574,17 +1583,20 @@ impl SchedulerPoolsRepo {
                 )
                 .await?;
                 // P1-8 (N4): Migrate any locked key pointing directly to `id` via `default_pool_id`
-                // or legacy `vm_pool_id` (including legacy `vm_pool_id`-only rows with no bindings
-                // migrating to a scheduler-only target `t` outside `pool_[a-f0-9]{8}`!):
-                // materialize `(kid, t, is_default=1)` and set `default_pool_id = t` BEFORE
-                // updating/clearing `vm_pool_id` so effective pool resolution stays `t`, never NULL!
+                // or legacy `vm_pool_id` — respecting `group_type`!
+                // - Non-Gemini keys with legacy `vm_pool_id = id` only (no explicit binding)
+                //   materialize `(kid, t, is_default=1)` and set `default_pool_id = t` BEFORE
+                //   updating/clearing `vm_pool_id`.
+                // - Gemini keys (`group_type = 'gemini'`) ignore legacy `vm_pool_id` fallback in
+                //   both `bootstrap` and `auth/pg.rs`: NEVER promote a legacy-only Gemini key to
+                //   a spurious scheduler binding on `t`, and clear dangling `vm_pool_id = id`!
                 for kid in &affected_key_ids {
                     if updated_keys.contains(kid) {
                         continue;
                     }
                     let Some(krow) = tx
                         .query_opt(
-                            "SELECT default_pool_id, vm_pool_id FROM api_keys WHERE id = $1",
+                            "SELECT default_pool_id, vm_pool_id, group_type FROM api_keys WHERE id = $1",
                             &[kid],
                         )
                         .await?
@@ -1599,6 +1611,9 @@ impl SchedulerPoolsRepo {
                         .get::<_, Option<String>>("vm_pool_id")
                         .map(|s| js_trim(&s).to_owned())
                         .filter(|s| !s.is_empty());
+                    let is_gemini = krow
+                        .get::<_, Option<String>>("group_type")
+                        .is_some_and(|g| js_trim(&g).eq_ignore_ascii_case("gemini"));
                     let has_other_default_binding = tx
                         .query_opt(
                             "SELECT pool_id FROM api_key_pool_bindings \
@@ -1608,7 +1623,8 @@ impl SchedulerPoolsRepo {
                         .await?
                         .is_some();
                     let should_promote_target = cur_default.as_deref() == Some(id)
-                        || (cur_default.is_none()
+                        || (!is_gemini
+                            && cur_default.is_none()
                             && cur_vm_pool.as_deref() == Some(id)
                             && !has_other_default_binding);
                     if should_promote_target {
@@ -1626,13 +1642,28 @@ impl SchedulerPoolsRepo {
                         .await?;
                         tx.execute(UPDATE_KEY_DEFAULT_AND_VM_POOL, &[t, &legacy, kid])
                             .await?;
+                        if is_gemini && cur_vm_pool.as_deref() == Some(id) {
+                            tx.execute(
+                                "UPDATE api_keys SET vm_pool_id = NULL WHERE id = $1",
+                                &[kid],
+                            )
+                            .await?;
+                        }
                     } else if cur_vm_pool.as_deref() == Some(id) {
-                        let keep_legacy = legacy_pool_id(cur_default.as_deref());
-                        tx.execute(
-                            "UPDATE api_keys SET vm_pool_id = $1 WHERE id = $2",
-                            &[&keep_legacy, kid],
-                        )
-                        .await?;
+                        if is_gemini {
+                            tx.execute(
+                                "UPDATE api_keys SET vm_pool_id = NULL WHERE id = $1",
+                                &[kid],
+                            )
+                            .await?;
+                        } else {
+                            let keep_legacy = legacy_pool_id(cur_default.as_deref());
+                            tx.execute(
+                                "UPDATE api_keys SET vm_pool_id = $1 WHERE id = $2",
+                                &[&keep_legacy, kid],
+                            )
+                            .await?;
+                        }
                     }
                 }
             } else {
@@ -1657,6 +1688,12 @@ impl SchedulerPoolsRepo {
                     tx.execute(
                         UPDATE_KEY_DEFAULT_AND_VM_POOL,
                         &[&next, &legacy, &b.api_key_id],
+                    )
+                    .await?;
+                    tx.execute(
+                        "UPDATE api_keys SET vm_pool_id = NULL \
+                         WHERE id = $1 AND LOWER(COALESCE(group_type, '')) = 'gemini' AND vm_pool_id = $2",
+                        &[&b.api_key_id, &id],
                     )
                     .await?;
                     updated_keys.insert(b.api_key_id.clone());

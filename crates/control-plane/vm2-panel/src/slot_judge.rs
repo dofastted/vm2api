@@ -1173,7 +1173,11 @@ impl SlotJudge {
             Err(err) => {
                 let msg = format!("lifecycle_config_read_failed: {err}");
                 tracing::warn!(error = %err, "[slot-judge] skipping tick fail-closed on settings read failure");
-                self.inner.lock().last_error = Some(msg);
+                {
+                    let mut g = self.inner.lock();
+                    g.last_error = Some(msg);
+                    g.last_error_count = 1;
+                }
                 drop(running_guard);
                 return self.stats();
             }
@@ -1186,7 +1190,11 @@ impl SlotJudge {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         if !top_enabled || !judge_enabled {
-            self.inner.lock().last_error = None;
+            {
+                let mut g = self.inner.lock();
+                g.last_error = None;
+                g.last_error_count = 0;
+            }
             drop(running_guard);
             return self.stats();
         }
@@ -2768,6 +2776,49 @@ mod tests {
         );
         assert_eq!(wf_stats["last_error_count"], json!(1));
         let _ = std::fs::remove_file(tmp.join(format!("vms/{wf_id}.json")));
+
+        // 6. Round 8 P2-3 (N7): Consecutive tick snapshots keep `last_error` and
+        // `last_error_count` consistent across early returns!
+        // (a) Disabled tick after failed tick clears BOTH `last_error` AND `last_error_count`!
+        let _ = settings
+            .set(
+                "slot_lifecycle",
+                &json!({ "enabled": false }),
+                "2026-01-01T00:00:00Z",
+            )
+            .await;
+        let disabled_stats = judge.run_once().await;
+        assert_eq!(
+            disabled_stats["last_error"],
+            Value::Null,
+            "P2-3/N7: disabled tick must clear last_error: {disabled_stats}"
+        );
+        assert_eq!(
+            disabled_stats["last_error_count"],
+            json!(0),
+            "P2-3/N7: disabled tick must clear last_error_count to 0: {disabled_stats}"
+        );
+
+        // (b) Settings-read-error tick after clean/disabled tick sets BOTH `last_error` AND
+        // `last_error_count == 1`!
+        let err_judge = SlotJudge::new(
+            Arc::clone(&lc),
+            Arc::new(ErrSettings),
+            Arc::clone(&rt) as Arc<dyn SlotJudgeRuntime>,
+            None,
+        );
+        let err_stats = err_judge.run_once().await;
+        assert!(
+            err_stats["last_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("lifecycle_config_read_failed")),
+            "P2-3/N7: settings-read-error tick must set last_error: {err_stats}"
+        );
+        assert_eq!(
+            err_stats["last_error_count"],
+            json!(1),
+            "P2-3/N7: settings-read-error tick must set last_error_count to 1: {err_stats}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -360,22 +360,23 @@ pub async fn scan_residue<D: EgressDocker, H: HostNet>(
 ) -> Scan {
     let mut scan = Scan::default();
     let mut network_ok = false;
-    match docker.network_names().await {
-        Ok(names) => {
+    match docker.network_entries().await {
+        Ok(entries) => {
             let mut views = Vec::new();
-            let mut ok = !names.iter().any(|n| n.trim().is_empty());
-            for n in names.iter().filter(|n| network_owned(n)) {
+            let mut ok = !entries.iter().any(|(_, n)| n.trim().is_empty());
+            for (listed_id, n) in entries.iter().filter(|(_, n)| network_owned(n)) {
                 match docker.network_inspect(n).await {
                     Ok(Some(v))
                         if v.name == *n
-                            && (!v.name.starts_with("kin-eg-") || !v.bridge.trim().is_empty()) =>
+                            && (listed_id.is_empty() || v.id == *listed_id)
+                            && !v.bridge.trim().is_empty() =>
                     {
                         views.push(v);
                     }
-                    // P1-2 (P1-B): A listed owned network returning None, Err, a mismatched Name,
-                    // or an owned `kin-eg-*` view missing its bridge name leaves network inventory
-                    // incomplete; mark `ok = false` so dependent bridges/iptables/rundirs are
-                    // NEVER classified as orphaned!
+                    // P1-2 (P1-B): A listed owned network (`kin-eg-*` OR `kin-<id>-net`) returning
+                    // None, Err, a mismatched Name or immutable Id, or an empty bridge leaves
+                    // network inventory incomplete; mark `ok = false` so dependent bridges,
+                    // iptables chains, containers, and rundirs are NEVER classified as orphaned!
                     Ok(Some(_)) | Ok(None) | Err(_) => ok = false,
                 }
             }
@@ -946,6 +947,35 @@ mod p1_b_tests {
         );
         assert!(residue_items(&scan2f, true).is_empty());
         assert!(cleanup_plan(&scan2f, true).is_empty());
+
+        // 2g. P1-2: Owned per-slot `kin-<id>-net` network returning empty bridge MUST also mark
+        // `unavailable: ["network"]` so live `keglive123` bridge/chains are NOT classified as orphaned!
+        let d_slot_net_no_bridge = StubDocker {
+            inner: MemoryDocker::new(),
+            fail_names: false,
+            fail_inspect: false,
+            names: vec!["kin-vm-live-net".into()],
+            views: vec![NetworkView {
+                id: "net-slot-live-1".into(),
+                name: "kin-vm-live-net".into(),
+                bridge: String::new(),
+                label_vm: "vm-live".into(),
+                ..Default::default()
+            }],
+        };
+        let scan2g = scan_residue(
+            tmp.to_str().unwrap(),
+            &d_slot_net_no_bridge,
+            &StubHostNet,
+            &live,
+        )
+        .await;
+        assert!(
+            scan2g.unavailable.contains(&"network"),
+            "owned kin-<id>-net without bridge must mark network inventory unavailable"
+        );
+        assert!(residue_items(&scan2g, true).is_empty());
+        assert!(cleanup_plan(&scan2g, true).is_empty());
 
         // 3. Complete Docker scan with an unreferenced rundir under canonical `data/run/egress` DOES report it.
         let orphan_rundir = tmp.join("data/run/egress/px-orphan");

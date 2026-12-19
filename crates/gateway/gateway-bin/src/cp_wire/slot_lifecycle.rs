@@ -662,10 +662,18 @@ impl SlotRetireRuntime for GatewaySlotRetireRuntime {
                 model_scope: None,
             });
         }
-        if crate::cp_wire::panel::active_vm_id(&self.slots.project_root).as_deref() == Some(vm_id) {
-            let _ = std::fs::remove_file(self.slots.project_root.join("vms").join("active.json"));
-            self.slots.lifecycle.deps.panel.active_cleared();
-        }
+        // P1-5: Serialize `active.json` clear through the shared pointer lock, rechecking the
+        // live pointer inside the lock so concurrent activation/recreation is never lost.
+        let active_path = self.slots.project_root.join("vms").join("active.json");
+        let active_str = active_path.to_string_lossy().into_owned();
+        let _ = vm2_slot::vm_file::with_active_pointer_lock(&active_str, |locked_path| {
+            if crate::cp_wire::panel::active_vm_id(&self.slots.project_root).as_deref()
+                == Some(vm_id)
+            {
+                let _ = std::fs::remove_file(locked_path);
+                self.slots.lifecycle.deps.panel.active_cleared();
+            }
+        });
         let chat = self
             .slots
             .project_root
@@ -1059,21 +1067,87 @@ fn parse_active_vm_setting_target(raw_val: &str) -> String {
 /// Parse archive retirement timestamp from BOTH Rust `retired_at_ms` AND legacy Node ISO
 /// `retired_at` (`Node/slot-archive.mjs:93`, `P1-3 / P1-C`), preferring archive creation time
 /// over any later resume timestamp so a post-archive replacement dir can never slip inside the window.
+fn nonempty_str(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Extract non-empty B4 container ID & generation identities (`P1-7 / N3`) without letting
+/// explicit JSON `null` or blank top-level fields mask valid nested fallbacks, and fail closed
+/// when multiple sources specify conflicting identities.
+fn extract_verified_b4_identities(
+    doc: &Value,
+    dr: &serde_json::Map<String, Value>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let cid_candidates = [
+        nonempty_str(dr.get("container_id")),
+        nonempty_str(doc.pointer("/vm/runtime/container_id")),
+        nonempty_str(doc.pointer("/vm/container_id")),
+    ];
+    let mut cid: Option<String> = None;
+    for cand in cid_candidates.into_iter().flatten() {
+        if let Some(ref existing) = cid {
+            if existing != cand {
+                return Err(format!(
+                    "b4_archive_container_id_conflict: {existing} != {cand}"
+                ));
+            }
+        } else {
+            cid = Some(cand.to_owned());
+        }
+    }
+
+    let gen_candidates = [
+        nonempty_str(dr.get("slot_generation")),
+        nonempty_str(doc.pointer("/vm/slot_generation")),
+    ];
+    let mut slot_gen: Option<String> = None;
+    for cand in gen_candidates.into_iter().flatten() {
+        if let Some(ref existing) = slot_gen {
+            if existing != cand {
+                return Err(format!(
+                    "b4_archive_generation_conflict: {existing} != {cand}"
+                ));
+            }
+        } else {
+            slot_gen = Some(cand.to_owned());
+        }
+    }
+    if slot_gen.is_none() {
+        let created_candidates = [
+            nonempty_str(dr.get("slot_created_at")),
+            nonempty_str(doc.pointer("/vm/created_at")),
+        ];
+        for cand in created_candidates.into_iter().flatten() {
+            if let Some(ref existing) = slot_gen {
+                if existing != cand {
+                    return Err(format!(
+                        "b4_archive_created_at_conflict: {existing} != {cand}"
+                    ));
+                }
+            } else {
+                slot_gen = Some(cand.to_owned());
+            }
+        }
+    }
+    Ok((cid, slot_gen))
+}
+
 fn parse_archive_retired_at_ms(doc: &Value, dr: &serde_json::Map<String, Value>) -> Option<i64> {
     doc.get("retired_at_ms")
         .and_then(Value::as_i64)
         .or_else(|| doc.get("archived_at_ms").and_then(Value::as_i64))
         .or_else(|| {
-            doc.get("retired_at")
-                .or_else(|| doc.get("archived_at"))
-                .or_else(|| doc.get("at"))
-                .and_then(Value::as_str)
-                .and_then(vm2_slot::lifecycle::parse_iso_ms)
-        })
-        .or_else(|| {
-            dr.get("at")
-                .and_then(Value::as_str)
-                .and_then(vm2_slot::lifecycle::parse_iso_ms)
+            [
+                nonempty_str(doc.get("retired_at")),
+                nonempty_str(doc.get("archived_at")),
+                nonempty_str(doc.get("at")),
+                nonempty_str(dr.get("at")),
+            ]
+            .into_iter()
+            .flatten()
+            .find_map(vm2_slot::lifecycle::parse_iso_ms)
         })
 }
 
@@ -1146,19 +1220,44 @@ async fn d3_delete_pg_setting_if_matches(
     Ok(true)
 }
 
-/// Atomically re-compare and remove file-backed `vms/active.json` for D3 repair (`P1-4` + `P1-6`):
+/// Atomically re-compare and remove file-backed `vms/active.json` for D3 repair (`P1-4` + `P1-5`):
 /// holds the shared `active.json` pointer lock (`vm2_slot::vm_file::with_active_pointer_lock`)
-/// shared with `POST /activate` and `POST /deactivate`, re-reads `active.json` inside that lock,
-/// aborts cleanly (`Ok(false)`) if an activation switched `active.json` to another/live slot,
-/// propagates any non-`NotFound` unlink error, and invokes `on_cleared` while still holding the lock!
+/// shared with ALL `active.json` writers/clearers (`create`, `remove`, `retire`, `activate`,
+/// `deactivate`), and INSIDE that lock rechecks:
+/// 1. slot absence (`slot_exists()` must be `Ok(false)` — rejects same-ID recreation!),
+/// 2. exact scanned pointer raw content (`expected_raw_value` when provided — rejects pointer
+///    version/timestamp updates from create/recreate!), AND
+/// 3. parsed `active_vm_id == Some(expected_vm_id)`,
+///
+/// propagating any non-`NotFound` unlink error and invoking `on_cleared` while holding the lock!
 fn d3_remove_active_vm_file_if_matches(
     project_root: &std::path::Path,
     expected_vm_id: &str,
+    expected_raw_value: Option<&str>,
+    slot_exists: impl FnOnce() -> Result<bool, String>,
     on_cleared: impl FnOnce(),
 ) -> Result<bool, String> {
     let active_path = project_root.join("vms").join("active.json");
     let active_str = active_path.to_string_lossy().into_owned();
     vm2_slot::vm_file::with_active_pointer_lock(&active_str, |locked_path| {
+        if slot_exists()? {
+            return Ok(false);
+        }
+        let live_raw = match std::fs::read_to_string(locked_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(format!(
+                    "d3_active_file_read_failed: {}: {e}",
+                    locked_path.display()
+                ));
+            }
+        };
+        if let Some(exp_raw) = expected_raw_value
+            && live_raw != exp_raw
+        {
+            return Ok(false);
+        }
         if crate::cp_wire::panel::active_vm_id(project_root).as_deref() != Some(expected_vm_id) {
             return Ok(false);
         }
@@ -1387,15 +1486,24 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
             && !active.starts_with("gemini-")
             && !active.starts_with("gemini:")
         {
-            // P1-9 (N5): Explicitly tag file-backed `vms/active.json` with `source: "file"` so
-            // PG `settings['active_vm:default']` never collides with file cleanup.
-            items.push(json!({
+            let active_raw =
+                std::fs::read_to_string(self.slots.project_root.join("vms").join("active.json"))
+                    .ok();
+            // P1-9 (N5) + P1-5: Explicitly tag file-backed `vms/active.json` with `source: "file"`
+            // and exact scanned `raw_value` so D3 repair compares pointer version inside lock!
+            let mut item = json!({
                 "check": "D3",
                 "id": active,
                 "source": "file",
                 "kind": "active_vm_file",
                 "detail": "active.json points to non-existent slot",
-            }));
+            });
+            if let Some(raw) = active_raw
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("raw_value".into(), json!(raw));
+            }
+            items.push(item);
         }
         if let Ok(c) = self.store.db().heavy().await
             && let Ok(rows) = c
@@ -1664,26 +1772,13 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                         if dr.get("node_id").and_then(Value::as_str) != Some(node_id.as_str()) {
                             return Err("b4_archive_node_mismatch".to_owned());
                         }
-                        let expected_container_id = dr
-                            .get("container_id")
-                            .or_else(|| doc.pointer("/vm/runtime/container_id"))
-                            .or_else(|| doc.pointer("/vm/container_id"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
-                        let expected_generation = dr
-                            .get("slot_generation")
-                            .or_else(|| doc.pointer("/vm/slot_generation"))
-                            .or_else(|| dr.get("slot_created_at"))
-                            .or_else(|| doc.pointer("/vm/created_at"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
-                        let persisted_pending_network = dr
-                            .get("pending_network")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
+                        let (expected_container_id, expected_generation) =
+                            extract_verified_b4_identities(&doc, dr)?;
+                        let persisted_pending_network = match dr.get("pending_network") {
+                            Some(v) => vm2_cluster::remote_slot::PendingRemoteNetwork::from_json(v)
+                                .map_err(|e| format!("{}: {}", e.code, e.message))?,
+                            None => None,
+                        };
                         // P1-3 (P1-C): Parse BOTH `retired_at_ms` AND legacy Node ISO `retired_at`
                         // (plus `deferred_remote.at` fallback) so legacy archives are verifiable!
                         let archived_at_ms = parse_archive_retired_at_ms(&doc, dr);
@@ -1697,12 +1792,12 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                                 expected_container_id: expected_container_id.as_deref(),
                                 expected_generation: expected_generation.as_deref(),
                                 archived_at_ms,
-                                persisted_pending_network: persisted_pending_network.as_deref(),
+                                persisted_pending_network,
                             },
                             move |net| {
                                 let mut updated = dr_snapshot.clone();
                                 if let Some(obj) = updated.as_object_mut() {
-                                    obj.insert("pending_network".into(), json!(net));
+                                    obj.insert("pending_network".into(), net.to_json());
                                 }
                                 vm2_panel::slot_archive::update_slot_archive_record(
                                     &arch_dir_for_cb,
@@ -1916,9 +2011,18 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                 }
                 if source == Some("file") || kind == "active_vm_file" || kind == "active_vm:default"
                 {
+                    let expected_raw = item.get("raw_value").and_then(Value::as_str);
                     let removed = d3_remove_active_vm_file_if_matches(
                         &self.slots.project_root,
                         vm_id,
+                        expected_raw,
+                        || match self.slots.vm_store.read(vm_id) {
+                            Ok(Some(_)) => Ok(true),
+                            Ok(None) => Ok(false),
+                            Err(e) => Err(format!(
+                                "slot_record_unreadable: refusing D3 clear for {vm_id}: {e}"
+                            )),
+                        },
                         || self.slots.lifecycle.deps.panel.active_cleared(),
                     )?;
                     if !removed {
@@ -3134,6 +3238,168 @@ mod tests {
                 auth_rec.allowed_pool_ids
             );
 
+            // 4d5. Round 8 P1-8 (N4): Gemini pool migration MUST respect `group_type`:
+            // (a) Gemini key with ONLY legacy `vm_pool_id = A` (no explicit binding) must NOT
+            //     receive a spurious scheduler binding to `B`, must clear dangling `vm_pool_id`,
+            //     and must resolve to NO scheduler pool via real `auth/pg.rs`!
+            // (b) Gemini key WITH an explicit scheduler binding to `A` migrates its scheduler
+            //     binding + `default_pool_id` to `B`, clears dangling `vm_pool_id = A` (if set),
+            //     and resolves to `B` via real `auth/pg.rs`!
+            let gem_src_pool = "pool_2222bbbb";
+            let gem_dst_pool = "sched-pool-gem-b";
+            c.execute(
+                "INSERT INTO scheduler_pools (id, slug, name, created_at, updated_at) \
+                 VALUES ($1, 'gem-src', 'Gem Src A', $3, $3), ($2, 'gem-dst', 'Gem Dst B', $3, $3)",
+                &[&gem_src_pool, &gem_dst_pool, &now_iso],
+            )
+            .await
+            .unwrap();
+            let raw_gem_legacy = "sk-r8-gemini-legacy-only-test";
+            let hash_gem_legacy = gw.auth.hash_api_key(raw_gem_legacy);
+            let gem_legacy_kid = "ak-r8-gem-legacy-only";
+            c.execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, key_prefix, status, group_type, vm_pool_id, default_pool_id, created_at) \
+                 VALUES ($1, 'gem-legacy-only', $2, $3, 'sk-r8-gl', 'active', 'gemini', $4, NULL, $5)",
+                &[
+                    &gem_legacy_kid,
+                    &raw_gem_legacy,
+                    &hash_gem_legacy,
+                    &gem_src_pool,
+                    &now_iso,
+                ],
+            )
+            .await
+            .unwrap();
+            let raw_gem_bound = "sk-r8-gemini-explicit-bound-test";
+            let hash_gem_bound = gw.auth.hash_api_key(raw_gem_bound);
+            let gem_bound_kid = "ak-r8-gem-explicit-bound";
+            c.execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, key_prefix, status, group_type, vm_pool_id, default_pool_id, created_at) \
+                 VALUES ($1, 'gem-explicit-bound', $2, $3, 'sk-r8-gb', 'active', 'gemini', $4, $4, $5)",
+                &[
+                    &gem_bound_kid,
+                    &raw_gem_bound,
+                    &hash_gem_bound,
+                    &gem_src_pool,
+                    &now_iso,
+                ],
+            )
+            .await
+            .unwrap();
+            c.execute(
+                "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at) \
+                 VALUES ($1, $2, 1, $3)",
+                &[&gem_bound_kid, &gem_src_pool, &now_iso],
+            )
+            .await
+            .unwrap();
+
+            let req_gem_mig = axum::http::Request::builder()
+                .method("DELETE")
+                .uri(format!(
+                    "/api/panel/pools/{gem_src_pool}?migrate_to_pool_id={gem_dst_pool}"
+                ))
+                .header("authorization", "Bearer test-master-secret")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp_gem_mig = app1.clone().oneshot(req_gem_mig).await.unwrap();
+            assert_eq!(
+                resp_gem_mig.status(),
+                axum::http::StatusCode::OK,
+                "P1-8/N4: Gemini pool migration A->B must succeed"
+            );
+
+            // Verify (a) Gemini legacy-only row: NO binding to B, vm_pool_id cleared, default_pool_id NULL,
+            // and real `auth/pg.rs` resolves NO effective scheduler pool!
+            let gl_row = c
+                .query_one(
+                    "SELECT default_pool_id, vm_pool_id FROM api_keys WHERE id = $1",
+                    &[&gem_legacy_kid],
+                )
+                .await
+                .unwrap();
+            assert_eq!(gl_row.get::<_, Option<String>>("default_pool_id"), None);
+            assert_eq!(
+                gl_row.get::<_, Option<String>>("vm_pool_id"),
+                None,
+                "P1-8/N4: Gemini legacy-only vm_pool_id must not dangle at deleted source pool A"
+            );
+            let gl_binds: i64 = c
+                .query_one(
+                    "SELECT COUNT(*)::bigint FROM api_key_pool_bindings WHERE api_key_id = $1",
+                    &[&gem_legacy_kid],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(
+                gl_binds, 0,
+                "P1-8/N4: Gemini legacy-only key must NOT receive a spurious scheduler binding to B"
+            );
+            let gl_auth = gateway_store::AuthStore::authenticate_api_key(
+                gw2.auth.as_ref(),
+                raw_gem_legacy,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                gl_auth
+                    .tier_policy
+                    .as_ref()
+                    .and_then(|tp| tp.get("default_pool_id"))
+                    .and_then(Value::as_str),
+                None,
+                "P1-8/N4: Gemini legacy-only key must keep None effective default_pool_id"
+            );
+            assert!(
+                gl_auth.allowed_pool_ids.is_empty(),
+                "P1-8/N4: Gemini legacy-only key must keep empty allowed_pool_ids, got {:?}",
+                gl_auth.allowed_pool_ids
+            );
+
+            // Verify (b) Gemini explicitly-bound row: migrated binding to B, default_pool_id = B,
+            // dangling vm_pool_id = A cleared, and real `auth/pg.rs` resolves B!
+            let gb_row = c
+                .query_one(
+                    "SELECT default_pool_id, vm_pool_id FROM api_keys WHERE id = $1",
+                    &[&gem_bound_kid],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                gb_row.get::<_, Option<String>>("default_pool_id").as_deref(),
+                Some(gem_dst_pool)
+            );
+            assert_eq!(
+                gb_row.get::<_, Option<String>>("vm_pool_id"),
+                None,
+                "P1-8/N4: Gemini explicitly-bound key must not leave dangling vm_pool_id = A"
+            );
+            let gb_auth = gateway_store::AuthStore::authenticate_api_key(
+                gw2.auth.as_ref(),
+                raw_gem_bound,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                gb_auth
+                    .tier_policy
+                    .as_ref()
+                    .and_then(|tp| tp.get("default_pool_id"))
+                    .and_then(Value::as_str),
+                Some(gem_dst_pool),
+                "P1-8/N4: Gemini explicitly-bound key must resolve default_pool_id = B"
+            );
+            assert!(
+                gb_auth
+                    .allowed_pool_ids
+                    .iter()
+                    .any(|p| p.as_str() == gem_dst_pool),
+                "P1-8/N4: Gemini explicitly-bound key must include B in allowed_pool_ids"
+            );
+
             // 4e. P1-4 (P1-9 / N5): D3 producer-consumer alignment + exact scanned raw_value
             // compare-and-delete + file removal error propagation!
             let d3_file_item = json!({
@@ -3293,9 +3559,15 @@ mod tests {
             let cleared_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let cleared_ref = Arc::clone(&cleared_flag);
             let d3_thread = std::thread::spawn(move || {
-                d3_remove_active_vm_file_if_matches(&root_for_d3, "vm-orphan-old", move || {
-                    cleared_ref.store(true, std::sync::atomic::Ordering::Release);
-                })
+                d3_remove_active_vm_file_if_matches(
+                    &root_for_d3,
+                    "vm-orphan-old",
+                    Some(r#"{"active_vm":"vm-orphan-old"}"#),
+                    || Ok(false),
+                    move || {
+                        cleared_ref.store(true, std::sync::atomic::Ordering::Release);
+                    },
+                )
             });
             std::thread::sleep(std::time::Duration::from_millis(40));
             assert!(
@@ -3317,6 +3589,79 @@ mod tests {
                 crate::cp_wire::panel::active_vm_id(&d3_err_root).as_deref(),
                 Some("vm-live-activated"),
                 "P1-6/N2: newly activated live slot pointer must remain intact"
+            );
+
+            // Round 8 P1-5: Same-ID recreation racing D3 — BOTH updated pointer version (new
+            // `updated_at`) AND slot presence recheck inside lock MUST preserve the live pointer!
+            std::fs::write(
+                &active_json,
+                r#"{"active_vm":"vm-recreated","updated_at":"2026-01-01T12:00:05Z"}"#,
+            )
+            .unwrap();
+            let same_id_ver_mismatch = d3_remove_active_vm_file_if_matches(
+                &d3_err_root,
+                "vm-recreated",
+                Some(r#"{"active_vm":"vm-recreated","updated_at":"2026-01-01T11:00:00Z"}"#),
+                || Ok(false),
+                || panic!("must not clear when pointer version changed"),
+            )
+            .unwrap();
+            assert!(
+                !same_id_ver_mismatch,
+                "P1-5: same-ID recreation with newer pointer version must NOT be deleted by D3"
+            );
+            let same_id_recreated = d3_remove_active_vm_file_if_matches(
+                &d3_err_root,
+                "vm-recreated",
+                Some(r#"{"active_vm":"vm-recreated","updated_at":"2026-01-01T12:00:05Z"}"#),
+                || Ok(true),
+                || panic!("must not clear when slot exists inside lock"),
+            )
+            .unwrap();
+            assert!(
+                !same_id_recreated,
+                "P1-5: same-ID recreation existing inside lock must NOT be deleted by D3"
+            );
+            assert_eq!(
+                crate::cp_wire::panel::active_vm_id(&d3_err_root).as_deref(),
+                Some("vm-recreated")
+            );
+
+            // Round 8 P1-7 (N3): `extract_verified_b4_identities` ignores explicit JSON `null`
+            // top-level fields so nested `runtime.container_id` and `created_at` are preserved,
+            // and rejects conflicting non-empty identities!
+            let n3_doc = json!({
+                "vm": {
+                    "id": "vm-n3-b4",
+                    "container_id": null,
+                    "slot_generation": null,
+                    "created_at": "2026-01-01T10:00:00Z",
+                    "runtime": { "container_id": "ctr-nested-n3-xyz" }
+                }
+            });
+            let n3_dr = json!({
+                "node_id": "node-1",
+                "container_id": null,
+                "slot_generation": null
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            let (ext_cid, ext_gen) = extract_verified_b4_identities(&n3_doc, &n3_dr).unwrap();
+            assert_eq!(ext_cid.as_deref(), Some("ctr-nested-n3-xyz"));
+            assert_eq!(ext_gen.as_deref(), Some("2026-01-01T10:00:00Z"));
+
+            let conflict_dr = json!({
+                "node_id": "node-1",
+                "container_id": "ctr-other-conflict"
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            let conflict_err = extract_verified_b4_identities(&n3_doc, &conflict_dr).unwrap_err();
+            assert!(
+                conflict_err.contains("b4_archive_container_id_conflict"),
+                "P1-7/N3: conflicting container_id must be rejected: {conflict_err}"
             );
             // Also verify unlink error propagation when `active.json` is an unreadable/non-empty dir!
             let d3_dir_root = d3_err_root.join("errcase");

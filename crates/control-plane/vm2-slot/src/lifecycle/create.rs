@@ -966,6 +966,7 @@ impl BodyFactory<'_> {
         vm.set("stats", JsObject::new());
         vm.set("created_at", now_iso.as_str());
         vm.set("updated_at", now_iso.as_str());
+        vm.set("slot_generation", super::remove::fresh_slot_generation());
         vm.set("schedulable", false);
         vm.set("schedule_disabled_reason", "no_credential");
         let mut u = JsObject::new();
@@ -1690,16 +1691,23 @@ impl SlotLifecycle {
         }
         if start_error.is_none() && spec.activate {
             // `setActiveVm` (vms/active.json, mirrored to settings.active_vm) + the panel's reload.
+            // P1-5: Serialize through the shared `active.json` pointer lock so concurrent D3
+            // stale-pointer cleanup cannot lose a newly created active slot!
             let mut a = JsObject::new();
             a.set("active_vm", id);
             a.set("updated_at", self.iso_now());
             let file =
                 crate::jscompat_local::path::join(&[&self.deps.store.vms_dir(), "active.json"]);
-            let _ = self
-                .deps
-                .store
-                .atomic_write_json(&file, &JsValue::Object(a), None);
-            self.deps.panel.activate(id);
+            let _ = crate::vm_file::with_active_pointer_lock(&file, |_| {
+                if self
+                    .deps
+                    .store
+                    .atomic_write_json(&file, &JsValue::Object(a), None)
+                    .is_ok()
+                {
+                    self.deps.panel.activate(id);
+                }
+            });
         }
         let vm = self.read(id).unwrap_or(vm);
         if start_error.is_none() && spec.start_now && has_exit(&vm) {

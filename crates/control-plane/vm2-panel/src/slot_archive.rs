@@ -649,7 +649,30 @@ pub fn slot_archive_usage(root: &Path) -> Value {
     })
 }
 
+/// Whether an archive record still has pending (uncleared) B4 deferred remote teardown work.
+pub fn has_pending_deferred_remote(record: &Value) -> bool {
+    for ptr in ["/retire/deferred_remote", "/deferred_remote"] {
+        if let Some(obj) = record.pointer(ptr).and_then(Value::as_object) {
+            let cleared = obj
+                .get("cleared_at")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let has_node = obj
+                .get("node_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if has_node && !cleared {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Prune archive directories older than `max_age_days` or exceeding `max_bytes`.
+/// P1-4: Archives with pending B4 `deferred_remote` cleanup work are NEVER pruned until cleared.
 pub fn prune_slot_archives(
     root: &Path,
     now_ms: i64,
@@ -662,6 +685,9 @@ pub fn prune_slot_archives(
     let mut freed = 0u64;
     let mut remaining_bytes: u64 = entries.iter().map(|e| e.bytes).sum();
     for entry in entries.drain(..) {
+        if has_pending_deferred_remote(&entry.record) {
+            continue;
+        }
         if entry.at_ms < cutoff || remaining_bytes > max_bytes {
             if fs::remove_dir_all(&entry.dir).is_ok() {
                 removed += 1;
@@ -913,6 +939,63 @@ mod tests {
             "expected credential_file_unreadable for codex-credentials.json, got: {err}"
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p1_4_prune_slot_archives_retains_pending_b4_records() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-prune-b4-r8-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let old_ts = 1_577_836_800_000i64;
+        let pending = archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-pending", "node_id": "node-1" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-pending" } }),
+            None,
+            &json!({
+                "run_id": "run-pend",
+                "deferred_remote": { "node_id": "node-1", "at": "2020-01-01T00:00:00Z" }
+            }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+        let cleared = archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-cleared", "node_id": "node-1" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-cleared" } }),
+            None,
+            &json!({
+                "run_id": "run-clear",
+                "deferred_remote": {
+                    "node_id": "node-1",
+                    "at": "2020-01-01T00:00:00Z",
+                    "cleared_at": "2020-01-02T00:00:00Z"
+                }
+            }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+
+        let root = slot_archive_root(&tmp);
+        let now_ms = 1_800_000_000_000i64;
+        let (removed, _) = prune_slot_archives(&root, now_ms, 1, 0);
+        assert_eq!(removed, 1, "only cleared archive may be pruned");
+        assert!(
+            pending.dir.exists(),
+            "P1-4: pending B4 archive must be retained through age & size pruning"
+        );
+        assert!(
+            !cleared.dir.exists(),
+            "cleared old archive should be pruned"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

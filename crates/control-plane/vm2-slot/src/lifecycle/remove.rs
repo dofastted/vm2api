@@ -23,6 +23,17 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 
+/// Generate a strictly unique durable generation token for slot creation and reset (`N2`).
+pub fn fresh_slot_generation() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("gen-{nanos}-{}-{seq}", std::process::id())
+}
+
 use crate::exit_control::BootKind;
 use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 use crate::jscompat_local::path as jspath;
@@ -601,6 +612,9 @@ pub fn build_recreated_vm_record(
         truthy(prev.get("created_at")).unwrap_or_else(|| JsValue::from(now.clone())),
     );
     next.set("updated_at", now.clone());
+    // N2: Always rotate `slot_generation` on reset/recreation so B4 deferred cleanup can
+    // unambiguously distinguish the rebuilt remote directory from any prior archived slot.
+    next.set("slot_generation", fresh_slot_generation());
     next.set("proxy_cli_enabled", has_bound_exit(prev.get("proxy")));
     next.set(
         "seed_policy",
@@ -887,7 +901,6 @@ impl SlotLifecycle {
         let vm = vm.clone();
         let actor = entry.actor.clone();
         let actor = actor.as_str();
-        let active = self.active_vm_id();
         // Only this slot leaves its exit row (`unbindVm(id)`); other slots on the same SOCKS5
         // keep theirs. Done only now that the record is gone: no path re-binds a slot without
         // a record, so this cannot be undone by a failure further down.
@@ -906,14 +919,15 @@ impl SlotLifecycle {
         self.deps.scheduler.mark_slot_inactive(id, provider);
         self.deps.panel.supplier_tag_remove(id);
         self.deps.panel.test_schedule_remove(id);
-        if active.as_deref() == Some(id) {
-            let _ = fs::remove_file(jspath::join(&[
-                &self.deps.project_root,
-                "vms",
-                "active.json",
-            ]));
-            self.deps.panel.active_cleared();
-        }
+        // P1-5: Serialize `active.json` clear through the shared pointer lock, rechecking the
+        // live pointer inside the lock so concurrent activation/recreation is never lost.
+        let active_path = jspath::join(&[&self.deps.project_root, "vms", "active.json"]);
+        let _ = crate::vm_file::with_active_pointer_lock(&active_path, |locked_path| {
+            if self.active_vm_id().as_deref() == Some(id) {
+                let _ = fs::remove_file(locked_path);
+                self.deps.panel.active_cleared();
+            }
+        });
         // Second half of the double delete: the PG mirror row. A failure is
         // queued by the mirror (persistent) and reported, never ignored.
         let pg = self.deps.mirror.delete(id).await;
@@ -1882,6 +1896,11 @@ mod tests {
                 Err(other) => panic!("unexpected restore error for {sid}: {other:?}"),
             }
         }
+
+        // Round 8 P1-6 (N2): Verify `fresh_slot_generation` rotates strictly on every call!
+        let g1 = super::fresh_slot_generation();
+        let g2 = super::fresh_slot_generation();
+        assert!(!g1.is_empty() && !g2.is_empty() && g1 != g2);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -586,6 +586,14 @@ pub async fn activate(
     )
 }
 
+fn remove_active_pointer_locked(locked_path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(locked_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// `POST /api/panel/vms/:id/deactivate`.
 pub async fn deactivate(
     State(state): State<PanelState>,
@@ -600,17 +608,17 @@ pub async fn deactivate(
         return vm_not_found_make();
     }
     let path = active_path(&lc);
-    let cur = match vm2_slot::vm_file::with_active_pointer_lock(&path, |_| {
+    let cur = match vm2_slot::vm_file::with_active_pointer_lock(&path, |locked_path| {
         if active_id(&lc).as_deref() == Some(id.as_str()) {
-            let _ = std::fs::remove_file(&path);
+            remove_active_pointer_locked(locked_path)?;
             if let Some(r) = svc.sched_runtime.as_ref() {
                 r.active_changed(None);
             }
         }
-        active_id(&lc)
+        Ok::<_, std::io::Error>(active_id(&lc))
     }) {
-        Ok(v) => v,
-        Err(_) => return crate::response::internal_error(),
+        Ok(Ok(v)) => v,
+        Ok(Err(_)) | Err(_) => return crate::response::internal_error(),
     };
     json(
         StatusCode::OK,
@@ -770,4 +778,35 @@ pub async fn fleet_status(State(state): State<PanelState>) -> Response {
         StatusCode::OK,
         &json!({ "ok": true, "data": { "items": items } }),
     )
+}
+
+#[cfg(test)]
+mod p1_5_deactivate_tests {
+    use super::*;
+
+    #[test]
+    fn p1_5_deactivate_propagates_non_not_found_unlink_error() {
+        let tmp = std::env::temp_dir().join(format!(
+            "kin-p1-5-deact-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(tmp.join("active.json/nested")).unwrap();
+        // Unlinking a directory fails (EISDIR / EPERM) — MUST propagate as Err, never Ok!
+        assert!(
+            remove_active_pointer_locked(&tmp.join("active.json")).is_err(),
+            "P1-5: non-NotFound unlink error must propagate"
+        );
+        // Missing file succeeds idempotently.
+        assert!(remove_active_pointer_locked(&tmp.join("missing.json")).is_ok());
+        // Regular file is removed cleanly.
+        let regular = tmp.join("ok.json");
+        std::fs::write(&regular, b"{}").unwrap();
+        assert!(remove_active_pointer_locked(&regular).is_ok());
+        assert!(!regular.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
