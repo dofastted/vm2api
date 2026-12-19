@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import {
   useMutation,
   useMutationState,
@@ -39,7 +39,6 @@ import { cacheHitPct } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import {
   Select,
   SelectContent,
@@ -195,7 +194,6 @@ export function VmDetailBody({
   const [bindId, setBindId] = useState('')
   const [confirmDel, setConfirmDel] = useState(false)
   const [deleteInput, setDeleteInput] = useState('')
-  const deleteInputId = useId()
   const [forceDel, setForceDel] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
@@ -262,8 +260,12 @@ export function VmDetailBody({
     select: (m) => (m.state.variables as VmJob | undefined)?.key ?? '',
   })
   const busy = (key: string) => pendingKeys.includes(key)
-  const runJob = (j: VmJob) => {
-    if (!busy(j.key)) job.mutate(j)
+  const runJob = (j: VmJob): Promise<boolean> => {
+    if (busy(j.key)) return Promise.resolve(false)
+    return job.mutateAsync(j).then(
+      () => true,
+      () => false
+    )
   }
   const act = (path: string, body?: unknown) =>
     runJob({
@@ -434,6 +436,14 @@ export function VmDetailBody({
         ? '官方 Setup Token（无 refresh）不能刷新'
         : ''
 
+  const submitDelete = () =>
+    !remove.isPending &&
+    deletePlan.kind !== 'blocked' &&
+    deleteInput.trim() === id &&
+    remove.mutate(forceDel && !!nodeGone)
+  const submitReset = () =>
+    !resetVm.isPending && resetInput.trim() === id && resetVm.mutate(resetMode)
+
   return (
     <PageHeader title={slotDisplayTitle(vm)} fluid>
       <QueryGate
@@ -499,10 +509,10 @@ export function VmDetailBody({
           </div>
           {perms.power ? (
             <div className='flex flex-wrap gap-2 sm:ms-auto'>
-              {vmRunning(vm) ? (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span>
+                    {vmRunning(vm) ? (
                       <Button
                         size='sm'
                         variant='outline'
@@ -512,14 +522,7 @@ export function VmDetailBody({
                       >
                         关机
                       </Button>
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent>关机会同时关闭调度</TooltipContent>
-                </Tooltip>
-              ) : (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span>
+                    ) : (
                       <Button
                         size='sm'
                         loading={busy('/start')}
@@ -528,11 +531,15 @@ export function VmDetailBody({
                       >
                         开机
                       </Button>
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent>有凭证时开机会重新开启调度</TooltipContent>
-                </Tooltip>
-              )}
+                    )}
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {vmRunning(vm)
+                    ? '关机会同时关闭调度'
+                    : '有凭证时开机会重新开启调度'}
+                </TooltipContent>
+              </Tooltip>
               <Button
                 size='sm'
                 variant='outline'
@@ -767,14 +774,11 @@ export function VmDetailBody({
           title={confirmDel ? `删除 ${id}` : ''}
           desc={
             confirmDel ? (
-              <>
-                <p>删除槽位不可恢复。</p>
-                <DeleteActiveVmHint
-                  target={vm}
-                  vms={slotList}
-                  force={forceDel && !!nodeGone}
-                />
-              </>
+              <DeleteActiveVmHint
+                target={vm}
+                vms={slotList}
+                force={forceDel && !!nodeGone}
+              />
             ) : (
               ''
             )
@@ -782,19 +786,10 @@ export function VmDetailBody({
           confirmText={
             deletePlan.kind === 'switch' ? '切换活跃并删除' : '删除槽位'
           }
-          cancelBtnText='取消'
           destructive
           disabled={deletePlan.kind === 'blocked' || deleteInput.trim() !== id}
           isLoading={remove.isPending}
-          handleConfirm={() => {
-            if (
-              !remove.isPending &&
-              deletePlan.kind !== 'blocked' &&
-              deleteInput.trim() === id
-            ) {
-              remove.mutate(forceDel && !!nodeGone)
-            }
-          }}
+          handleConfirm={submitDelete}
         >
           {confirmDel ? (
             <>
@@ -803,35 +798,17 @@ export function VmDetailBody({
                 checked={forceDel}
                 onCheckedChange={setForceDel}
               />
-              <div className='space-y-1.5'>
-                <Label
-                  htmlFor={deleteInputId}
-                  className='text-xs text-muted-foreground'
-                >
-                  输入槽位 ID{' '}
-                  <code className='font-mono text-foreground'>{id}</code>{' '}
-                  确认删除
-                </Label>
-                <Input
-                  id={deleteInputId}
-                  autoComplete='off'
-                  spellCheck={false}
-                  placeholder={id}
-                  aria-label='确认 ID'
-                  value={deleteInput}
-                  onChange={(e) => setDeleteInput(e.target.value)}
-                  onKeyDown={(event) => {
-                    if (
-                      deleteInput.trim() === id &&
-                      !remove.isPending &&
-                      deletePlan.kind !== 'blocked' &&
-                      consumeSubmitEnter(event)
-                    ) {
-                      remove.mutate(forceDel && !!nodeGone)
-                    }
-                  }}
-                />
-              </div>
+              <Input
+                autoComplete='off'
+                spellCheck={false}
+                placeholder={id}
+                aria-label='确认 ID'
+                value={deleteInput}
+                onChange={(e) => setDeleteInput(e.target.value)}
+                onKeyDown={(event) => {
+                  if (consumeSubmitEnter(event)) submitDelete()
+                }}
+              />
             </>
           ) : null}
         </ConfirmDialog>
@@ -848,17 +825,14 @@ export function VmDetailBody({
                 {vm.name && vm.name !== id ? `${vm.name} · ` : ''}
                 {id}
               </p>
-              <p className='mt-2'>
-                本地槽和集群槽都换当前 kernel、cli-node 与 Go 遥测后的容器。
-              </p>
+              <p className='mt-2'>换用当前 kernel、cli-node 与 Go 遥测容器。</p>
             </>
           }
           confirmText={resetMode === 'keep' ? '保留原数据重建' : '重建新特征'}
-          cancelBtnText='取消'
           destructive={resetMode === 'traits'}
           disabled={resetInput.trim() !== id}
           isLoading={resetVm.isPending}
-          handleConfirm={() => resetVm.mutate(resetMode)}
+          handleConfirm={submitReset}
         >
           <ChoiceTiles
             label='重建方式'
@@ -879,7 +853,6 @@ export function VmDetailBody({
             ]}
           />
           <Input
-            autoFocus
             autoComplete='off'
             spellCheck={false}
             placeholder={id}
@@ -887,13 +860,7 @@ export function VmDetailBody({
             value={resetInput}
             onChange={(e) => setResetInput(e.target.value)}
             onKeyDown={(event) => {
-              if (
-                resetInput.trim() === id &&
-                !resetVm.isPending &&
-                consumeSubmitEnter(event)
-              ) {
-                resetVm.mutate(resetMode)
-              }
+              if (consumeSubmitEnter(event)) submitReset()
             }}
           />
         </ConfirmDialog>

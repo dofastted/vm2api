@@ -14,7 +14,7 @@ export type VmActions = {
   downloadGeminiJson?: (vm: Vm) => void
   disableGemini?: (vm: Vm) => void
   enableGemini?: (vm: Vm) => void
-  recover: (vm: Vm) => void
+  recover: (vm: Vm, trigger?: HTMLElement | null) => void
   /** 正在刷新令牌 / 恢复状态的槽位 id，用于禁用重复点击。 */
   refreshingId: string | null
   pullingModelsId?: string | null
@@ -23,8 +23,8 @@ export type VmActions = {
   enablingId?: string | null
   recoveringId: string | null
   /** 未提供时菜单不渲染对应项。 */
-  reset?: (vm: Vm) => void
-  remove?: (vm: Vm) => void
+  reset?: (vm: Vm, trigger?: HTMLElement | null) => void
+  remove?: (vm: Vm, trigger?: HTMLElement | null) => void
   /** 设为全局活跃槽（`POST …/activate`）。 */
   activate?: (vm: Vm) => void
   /** 取消全局活跃槽，不影响调度。 */

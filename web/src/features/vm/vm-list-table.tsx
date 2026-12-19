@@ -54,7 +54,6 @@ import {
   healthSummary,
   healthTone,
   SLOT_BG,
-  type SlotState,
 } from '@/lib/vm-health'
 import {
   isAutoSlotName,
@@ -116,7 +115,12 @@ import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
-import { HeatQuotaTile } from '@/features/vm/vm-heatmap-matrix'
+import {
+  compactGeminiPlanBadge,
+  HeatQuotaTile,
+  SLOT_HEIGHT,
+  useBoolFlag,
+} from '@/features/vm/vm-heatmap-matrix'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import {
@@ -254,18 +258,34 @@ export function writeDataColWidths(
   }
 }
 
+function nextColWidthForKey(
+  key: string,
+  currentWidth: number | null,
+  fallbackWidth: number,
+  step: number,
+  clamp: (w: number) => number
+): { handled: boolean; next: number | null } {
+  if (key === 'Home') return { handled: true, next: null }
+  if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    const base = currentWidth ?? fallbackWidth
+    const delta = key === 'ArrowRight' ? step : -step
+    return { handled: true, next: clamp(base + delta) }
+  }
+  return { handled: false, next: currentWidth }
+}
+
 export function nextDataColWidthForKey(
   key: string,
   currentWidth: number | null,
   fallbackWidth: number
 ): { handled: boolean; next: number | null } {
-  if (key === 'Home') return { handled: true, next: null }
-  if (key === 'ArrowLeft' || key === 'ArrowRight') {
-    const base = currentWidth ?? fallbackWidth
-    const delta = key === 'ArrowRight' ? DATA_COL_STEP : -DATA_COL_STEP
-    return { handled: true, next: clampDataColWidth(base + delta) }
-  }
-  return { handled: false, next: currentWidth }
+  return nextColWidthForKey(
+    key,
+    currentWidth,
+    fallbackWidth,
+    DATA_COL_STEP,
+    clampDataColWidth
+  )
 }
 
 export function clampFirstColWidth(width: number): number {
@@ -323,13 +343,13 @@ export function nextFirstColWidthForKey(
   currentWidth: number | null,
   measuredWidth = FIRST_COL_DEFAULT_MIN
 ): { handled: boolean; next: number | null } {
-  if (key === 'Home') return { handled: true, next: null }
-  if (key === 'ArrowLeft' || key === 'ArrowRight') {
-    const base = currentWidth ?? measuredWidth
-    const delta = key === 'ArrowRight' ? FIRST_COL_STEP : -FIRST_COL_STEP
-    return { handled: true, next: clampFirstColWidth(base + delta) }
-  }
-  return { handled: false, next: currentWidth }
+  return nextColWidthForKey(
+    key,
+    currentWidth,
+    measuredWidth,
+    FIRST_COL_STEP,
+    clampFirstColWidth
+  )
 }
 
 /**
@@ -371,18 +391,21 @@ export function buildVmTableGridTemplate(
   colWidths: Readonly<Record<string, number>> = {},
   accountCol = false,
   order: readonly string[] = DEFAULT_COL_ORDER,
-  mobile = false
+  mobile = false,
+  coarse = false
 ): string {
   const firstTrack = mobile
     ? `${FIRST_COL_MOBILE_WIDTH}px`
     : firstColWidth == null
       ? `minmax(${FIRST_COL_DEFAULT_MIN}px,max-content)`
       : `${clampFirstColWidth(firstColWidth)}px`
-  const prefix = selection ? '34px 34px' : '34px'
+  const pre = coarse ? '44px' : '34px'
+  const trail = coarse ? '96px' : '56px'
+  const prefix = selection ? `${pre} ${pre}` : pre
   const tracks = visibleColOrder(order, accountCol).map((id) =>
     colTrack(id, colWidths)
   )
-  return `${prefix} ${firstTrack} ${tracks.join(' ')} 56px`
+  return `${prefix} ${firstTrack} ${tracks.join(' ')} ${trail}`
 }
 
 export function buildVmTableMinWidth(
@@ -429,13 +452,6 @@ export function formatGeminiGeoChip(
     return `${head}·${city}`
   }
   return head || regionCode || region || city || null
-}
-
-function compactGeminiPlanBadge(plan: string | null): string | null {
-  const trimmed = String(plan || '').trim()
-  if (!trimmed || trimmed === '—') return null
-  const compact = trimmed.replace(/^Google AI\s+/i, '').trim()
-  return compact || trimmed
 }
 
 /** 悬停才出现的次要信息；触屏（pointer-coarse）常显以免操作入口不可达。 */
@@ -749,14 +765,6 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
       ) : null}
     </>
   )
-}
-
-/** 颜色 + 高度双重编码（越高越糟），不只靠颜色。 */
-const SLOT_HEIGHT: Record<SlotState, string> = {
-  ok: '55%',
-  slow: '78%',
-  down: '100%',
-  none: '2px',
 }
 
 function HealthCell({ vm }: { vm: Vm }) {
@@ -1245,6 +1253,11 @@ function ProdCell({
   split = false,
   showSlotCode = true,
   theme = 'default',
+  expanded = false,
+  detailId,
+  selectable = false,
+  onPrimaryAction,
+  onPrimaryShiftEnter,
 }: {
   vm: Vm
   now: number
@@ -1254,9 +1267,16 @@ function ProdCell({
   split?: boolean
   showSlotCode?: boolean
   theme?: VmPageTheme
+  expanded?: boolean
+  detailId?: string
+  selectable?: boolean
+  onPrimaryAction?: (e: MouseEvent<HTMLButtonElement>) => void
+  onPrimaryShiftEnter?: () => void
 }) {
   const truncatePrimary = customWidth || mobile
   const email = slotRawEmail(vm)
+  const growCls =
+    truncatePrimary && (email || mobile || vm.gemini) ? 'flex-1' : undefined
   const code = slotCodeOf(vm)
   const customName = slotCustomName(vm)
   const nonAutoId = !code && vm.id && !isAutoSlotName(vm.id) ? vm.id : ''
@@ -1291,53 +1311,61 @@ function ProdCell({
           {plan}
         </span>
       ) : null}
-      {email ? (
-        <>
-          <span
-            className={cn(
-              'font-semibold',
-              truncatePrimary ? 'min-w-0 flex-1 truncate' : 'shrink-0'
-            )}
-            title={vm.gemini ? primaryTitle || vm.id : primaryTitle}
-          >
-            {email}
-          </span>
-          {!mobile && customName ? (
-            <span
-              className={cn(
-                'text-[11px] text-muted-foreground',
-                customWidth ? 'min-w-0 shrink truncate' : 'shrink-0'
-              )}
-              title={vm.gemini ? `${customName} · ${vm.id}` : primaryTitle}
-            >
-              {customName}
-            </span>
-          ) : null}
-        </>
-      ) : (
+      <button
+        type='button'
+        data-vm-row-trigger
+        aria-expanded={selectable ? undefined : expanded}
+        aria-controls={selectable ? undefined : detailId}
+        onClick={onPrimaryAction}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && e.shiftKey && onPrimaryShiftEnter) {
+            e.preventDefault()
+            onPrimaryShiftEnter()
+          }
+        }}
+        className={cn(
+          'flex min-h-6 min-w-6 cursor-pointer items-center text-left hover:underline focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 pointer-coarse:min-w-11',
+          truncatePrimary ? 'min-w-0' : 'shrink-0',
+          growCls
+        )}
+        title={vm.gemini ? primaryTitle || vm.id : primaryTitle}
+      >
         <span
           className={cn(
-            isUnboundPrimary
+            !email && isUnboundPrimary
               ? 'font-medium text-muted-foreground'
               : 'font-semibold',
-            truncatePrimary
-              ? cn('min-w-0 truncate', (mobile || vm.gemini) && 'flex-1')
-              : 'shrink-0'
+            truncatePrimary ? 'min-w-0 truncate' : 'shrink-0',
+            growCls
           )}
-          title={vm.gemini ? primaryTitle || vm.id : primaryTitle}
         >
-          {fallbackPrimary}
+          {email || fallbackPrimary}
         </span>
-      )}
-      {/* 多枚次要徽章在浮层内横滚，避免被槽位格裁掉或撑宽首列；窄屏（<md）走展开明细或「次要信息常显」。 */}
+      </button>
+      {email && customName ? (
+        <span
+          className={cn(
+            'text-[11px] text-muted-foreground',
+            mobile
+              ? 'max-w-[3.5rem] shrink-0 truncate'
+              : customWidth
+                ? 'min-w-0 shrink truncate'
+                : 'shrink-0'
+          )}
+          title={vm.gemini ? `${customName} · ${vm.id}` : primaryTitle}
+        >
+          {customName}
+        </span>
+      ) : null}
+      {/* 多枚次要徽章在行尾流式预留空间并可横滚，避免压盖长邮箱或被裁切；窄屏（<md）走展开明细或「次要信息常显」。 */}
       {!split && !mobile ? (
         <span
           data-unpinned-exit-overlay
           className={cn(
-            'pointer-events-none absolute top-1/2 right-1.5 z-[3] flex max-w-[calc(100%-12px)] -translate-y-1/2 items-center gap-1.5 overflow-x-auto rounded-md bg-[var(--row-bg)] pl-2 shadow-[-10px_0_10px_-2px_var(--row-bg)]',
+            'ml-auto flex max-w-[55%] shrink-0 items-center gap-1.5 overflow-x-auto pl-2',
             'opacity-0 transition-opacity duration-150 motion-reduce:transition-none',
-            'group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-aria-expanded:pointer-events-auto group-aria-expanded:opacity-100',
-            'pointer-coarse:pointer-events-auto pointer-coarse:static pointer-coarse:shrink-0 pointer-coarse:translate-y-0 pointer-coarse:bg-transparent pointer-coarse:pl-1 pointer-coarse:opacity-100 pointer-coarse:shadow-none',
+            'group-focus-within:opacity-100 group-hover:opacity-100 group-aria-expanded:opacity-100',
+            'pointer-coarse:pl-1 pointer-coarse:opacity-100',
             !customWidth && 'pointer-coarse:max-w-none'
           )}
         >
@@ -1622,26 +1650,6 @@ function aggregate(rows: RowData[], accounts?: UsageAccountRow[]): Agg {
 
 const aggPct = (a: Agg) => (a.req ? (a.ok / a.req) * 100 : null)
 
-/** 本机记住的列表开关。 */
-function useFlag(key: string, initial: boolean) {
-  const [on, setOn] = useState(() => {
-    try {
-      const raw = localStorage.getItem(key)
-      return raw == null ? initial : raw === '1'
-    } catch {
-      return initial
-    }
-  })
-  useEffect(() => {
-    try {
-      localStorage.setItem(key, on ? '1' : '0')
-    } catch {
-      /* 隐私模式下写不进去，只影响下次默认值 */
-    }
-  }, [key, on])
-  return [on, setOn] as const
-}
-
 function Kpi({
   k,
   v,
@@ -1868,6 +1876,12 @@ function ColResizer({
   id,
   width,
   resizing,
+  min = DATA_COL_MIN_WIDTH,
+  max = DATA_COL_MAX_WIDTH,
+  valueNow,
+  label = '拖拽调整该列宽度，双击或按 Home 键恢复默认',
+  title = '拖拽调整列宽；双击或按 Home 恢复默认',
+  activeBar = width != null,
   onPointerDown,
   onReset,
   onKeyDown,
@@ -1875,6 +1889,12 @@ function ColResizer({
   id: string
   width?: number
   resizing: boolean
+  min?: number
+  max?: number
+  valueNow?: number
+  label?: string
+  title?: string
+  activeBar?: boolean
   onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => void
   onReset: () => void
   onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => void
@@ -1883,10 +1903,10 @@ function ColResizer({
     <div
       role='separator'
       aria-orientation='vertical'
-      aria-label='拖拽调整该列宽度，双击或按 Home 键恢复默认'
-      aria-valuemin={DATA_COL_MIN_WIDTH}
-      aria-valuemax={DATA_COL_MAX_WIDTH}
-      aria-valuenow={width}
+      aria-label={label}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={valueNow ?? width ?? min}
       tabIndex={0}
       data-col-resizer={id}
       draggable={false}
@@ -1894,13 +1914,14 @@ function ColResizer({
         e.preventDefault()
         e.stopPropagation()
       }}
-      title='拖拽调整列宽；双击或按 Home 恢复默认'
+      title={title}
       onPointerDown={onPointerDown}
       onDoubleClick={(e) => {
         e.preventDefault()
         e.stopPropagation()
         onReset()
       }}
+      onClick={(e) => e.stopPropagation()}
       onKeyDown={onKeyDown}
       className='group/resizer absolute top-0 right-0 z-[3] flex h-full w-2.5 cursor-col-resize touch-none items-center justify-center outline-none select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
     >
@@ -1910,7 +1931,7 @@ function ColResizer({
           'h-4 w-[2px] rounded-full transition-colors duration-150 motion-reduce:transition-none',
           resizing
             ? 'h-full bg-primary'
-            : width != null
+            : activeBar
               ? 'bg-primary/60 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
               : 'bg-border/70 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
         )}
@@ -1944,8 +1965,8 @@ export function VmTable({
   const now = useNow()
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 } | null>(null)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
-  const [grouped, setGrouped] = useFlag('kin.vm.list-group', false)
-  const [pinSec, setPinSec] = useFlag('kin.vm.list-pin-sec', false)
+  const [grouped, setGrouped] = useBoolFlag('kin.vm.list-group', false)
+  const [pinSec, setPinSec] = useBoolFlag('kin.vm.list-pin-sec', false)
   const [firstColWidth, setFirstColWidth] = useFirstColWidth()
   const [dataColWidths, setDataColWidth, resetDataColWidths] =
     useDataColWidths()
@@ -2046,22 +2067,20 @@ export function VmTable({
     return firstColWidth ?? FIRST_COL_DEFAULT_MIN
   }
 
-  const onResizePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+  const startColDrag = (
+    e: ReactPointerEvent<HTMLDivElement>,
+    startWidth: number,
+    applyWidth: (next: number) => void
+  ) => {
     e.preventDefault()
     e.stopPropagation()
     dragCleanupRef.current?.()
     const startX = e.clientX
-    const startWidth = measureFirstCol()
     const scale = zoom / 100 || 1
     setResizing(true)
     e.currentTarget.setPointerCapture?.(e.pointerId)
-
-    const onMove = (ev: PointerEvent) => {
-      const next = clampFirstColWidth(
-        startWidth + (ev.clientX - startX) / scale
-      )
-      setFirstColWidth(next)
-    }
+    const onMove = (ev: PointerEvent) =>
+      applyWidth(startWidth + (ev.clientX - startX) / scale)
     const finish = () => {
       setResizing(false)
       window.removeEventListener('pointermove', onMove)
@@ -2075,11 +2094,10 @@ export function VmTable({
     dragCleanupRef.current = finish
   }
 
-  const onResizeDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    e.stopPropagation()
-    setFirstColWidth(null)
-  }
+  const onResizePointerDown = (e: ReactPointerEvent<HTMLDivElement>) =>
+    startColDrag(e, measureFirstCol(), (w) =>
+      setFirstColWidth(clampFirstColWidth(w))
+    )
 
   const onResizeKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const result = nextFirstColWidthForKey(
@@ -2098,10 +2116,6 @@ export function VmTable({
     key: string,
     e: ReactPointerEvent<HTMLDivElement>
   ) => {
-    e.preventDefault()
-    e.stopPropagation()
-    dragCleanupRef.current?.()
-    const startX = e.clientX
     const headerCell = (e.currentTarget as HTMLElement).closest(
       '[role="columnheader"]'
     ) as HTMLElement | null
@@ -2109,26 +2123,9 @@ export function VmTable({
     const startWidth =
       dataColWidths[key] ??
       (rawWidth > 0 ? rawWidth / (zoom / 100) : DATA_COL_MIN_WIDTH)
-    const scale = zoom / 100 || 1
-    setResizing(true)
-    e.currentTarget.setPointerCapture?.(e.pointerId)
-    const onMove = (ev: PointerEvent) => {
-      setDataColWidth(
-        key,
-        clampDataColWidth(startWidth + (ev.clientX - startX) / scale)
-      )
-    }
-    const finish = () => {
-      setResizing(false)
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', finish)
-      window.removeEventListener('pointercancel', finish)
-      dragCleanupRef.current = null
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', finish)
-    window.addEventListener('pointercancel', finish)
-    dragCleanupRef.current = finish
+    startColDrag(e, startWidth, (w) =>
+      setDataColWidth(key, clampDataColWidth(w))
+    )
   }
 
   const onDataColResizeKeyDown = (
@@ -2159,36 +2156,47 @@ export function VmTable({
       return next
     })
   const toggle = (id: string) => setOpen(id, !expanded.has(id))
-  const onRowClick = (e: MouseEvent<HTMLDivElement>, vm: Vm) => {
-    if ((e.target as HTMLElement).closest(ROW_INTERACTIVE)) return
-    if (String(window.getSelection?.() ?? '')) return
+  const runRowAction = (e: { shiftKey?: boolean }, vm: Vm) => {
+    if (String(globalThis.getSelection?.() ?? '')) return
     if (selection) {
-      selection.onToggle(vm.id, e.shiftKey)
+      selection.onToggle(vm.id, Boolean(e.shiftKey))
       return
     }
     toggle(vm.id)
   }
-  const onRowKey = (e: KeyboardEvent<HTMLDivElement>, vm: Vm) => {
-    if (e.target !== e.currentTarget) return
-    if (e.key === 'Enter' && e.shiftKey) {
+  const onRowClick = (e: MouseEvent<HTMLElement>, vm: Vm) => {
+    if ((e.target as HTMLElement).closest(ROW_INTERACTIVE)) return
+    runRowAction(e, vm)
+  }
+  const onRowKeyDown = (e: KeyboardEvent<HTMLElement>, vm: Vm) => {
+    const target = e.target as HTMLElement
+    if (
+      target.closest(
+        '[role="menu"],[role="dialog"],[role="alertdialog"],[role="listbox"]'
+      )
+    ) {
+      return
+    }
+    if (e.key === 'Escape' && expanded.has(vm.id)) {
       e.preventDefault()
-      actions.openDetail(vm)
-    } else if (selection && e.key === ' ') {
-      e.preventDefault()
-      selection.onToggle(vm.id, e.shiftKey)
-    } else if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault()
-      toggle(vm.id)
-    } else if (e.key === 'Escape') {
       setOpen(vm.id, false)
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.currentTarget
+        .querySelector<HTMLElement>('[data-vm-row-trigger]')
+        ?.focus()
+      return
+    }
+    if (
+      (e.key === 'ArrowDown' || e.key === 'ArrowUp') &&
+      target.hasAttribute('data-vm-row-trigger')
+    ) {
       const list = [
         ...(e.currentTarget
-          .closest('[data-vm-table]')
-          ?.querySelectorAll<HTMLElement>('[data-vm-row]') ?? []),
+          .closest('[role="table"]')
+          ?.querySelectorAll<HTMLElement>('[data-vm-row-trigger]') ?? []),
       ]
+      const idx = list.indexOf(target)
       const next =
-        list[list.indexOf(e.currentTarget) + (e.key === 'ArrowDown' ? 1 : -1)]
+        idx >= 0 ? list[idx + (e.key === 'ArrowDown' ? 1 : -1)] : undefined
       if (next) {
         e.preventDefault()
         next.focus()
@@ -2196,7 +2204,23 @@ export function VmTable({
     }
   }
 
-  const stickyLeft = 'relative bg-[var(--row-bg)] md:sticky md:z-[2]'
+  const [coarse, setCoarse] = useState(false)
+  useEffect(() => {
+    const mq = window.matchMedia?.('(pointer: coarse)')
+    if (!mq) return
+    const sync = () => setCoarse(mq.matches)
+    sync()
+    mq.addEventListener?.('change', sync)
+    return () => mq.removeEventListener?.('change', sync)
+  }, [])
+
+  const detailLeft = selection
+    ? 'left-[34px] pointer-coarse:left-[44px]'
+    : 'left-0'
+  const firstLeft = selection
+    ? 'left-[68px] pointer-coarse:left-[88px]'
+    : 'left-[34px] pointer-coarse:left-[44px]'
+  const stickyLeft = 'sticky z-[2] bg-[var(--row-bg)]'
   // 账号、出口单独成列只在「次要信息常显」时；不常显时不占槽位格宽度。
   const accountCol = pinSec
   const visibleCols = visibleColOrder(colOrder, accountCol).map((id) =>
@@ -2208,7 +2232,8 @@ export function VmTable({
     dataColWidths,
     accountCol,
     colOrder,
-    isMobile
+    isMobile,
+    coarse
   )
   const tableMinWidth = buildVmTableMinWidth(
     Boolean(selection),
@@ -2337,7 +2362,7 @@ export function VmTable({
                 role='columnheader'
                 className={cn(
                   stickyLeft,
-                  'flex items-center justify-center md:left-0'
+                  'left-0 flex items-center justify-center'
                 )}
               >
                 <Checkbox
@@ -2353,13 +2378,7 @@ export function VmTable({
                 />
               </div>
             ) : null}
-            <div
-              role='columnheader'
-              className={cn(
-                stickyLeft,
-                selection ? 'md:left-[34px]' : 'md:left-0'
-              )}
-            >
+            <div role='columnheader' className={cn(stickyLeft, detailLeft)}>
               <span className='sr-only'>详情页</span>
             </div>
             <div
@@ -2367,41 +2386,27 @@ export function VmTable({
               role='columnheader'
               className={cn(
                 stickyLeft,
-                selection ? 'md:left-[68px]' : 'md:left-[34px]',
+                firstLeft,
                 'flex items-center justify-between border-r border-[color:var(--hairline)]',
                 isMobile ? 'px-1.5' : 'pr-3 pl-2'
               )}
             >
               <span className='truncate'>槽位</span>
               {!isMobile ? (
-                <div
-                  role='separator'
-                  aria-orientation='vertical'
-                  aria-label='拖拽调整首列宽度，双击或按 Home 键恢复完整显示'
-                  aria-valuemin={FIRST_COL_MIN_WIDTH}
-                  aria-valuemax={FIRST_COL_MAX_WIDTH}
-                  aria-valuenow={firstColWidth ?? undefined}
-                  tabIndex={0}
-                  data-col-resizer='first'
+                <ColResizer
+                  id='first'
+                  width={firstColWidth ?? undefined}
+                  resizing={resizing}
+                  min={FIRST_COL_MIN_WIDTH}
+                  max={FIRST_COL_MAX_WIDTH}
+                  valueNow={firstColWidth ?? FIRST_COL_DEFAULT_MIN}
+                  label='拖拽调整首列宽度，双击或按 Home 键恢复完整显示'
                   title='拖拽调整首列宽度；双击或按 Home 恢复完整显示'
+                  activeBar={customWidth}
                   onPointerDown={onResizePointerDown}
-                  onDoubleClick={onResizeDoubleClick}
+                  onReset={() => setFirstColWidth(null)}
                   onKeyDown={onResizeKeyDown}
-                  onClick={(e) => e.stopPropagation()}
-                  className='group/resizer absolute top-0 right-0 z-[3] flex h-full w-2.5 cursor-col-resize touch-none items-center justify-center outline-none select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
-                >
-                  <span
-                    aria-hidden
-                    className={cn(
-                      'h-4 w-[2px] rounded-full transition-colors duration-150 motion-reduce:transition-none',
-                      resizing
-                        ? 'h-full bg-primary'
-                        : customWidth
-                          ? 'bg-primary/60 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
-                          : 'bg-border/70 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
-                    )}
-                  />
-                </div>
+                />
               ) : null}
             </div>
             {visibleCols.map((c) => {
@@ -2548,12 +2553,16 @@ export function VmTable({
               <Fragment key={sec.key}>
                 {sec.head ? (
                   <div
+                    role='row'
                     className={cn(
-                      'col-span-full border-b',
+                      'col-span-full grid grid-cols-subgrid border-b',
                       isOps ? 'bg-[color:var(--ops-group-bg)]' : 'bg-muted/50'
                     )}
                   >
-                    <div className='sticky left-0 flex min-h-8 max-w-[calc(100vw-2rem)] flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1 text-[11.5px] text-muted-foreground md:h-8 md:w-max md:max-w-none md:flex-nowrap md:gap-4 md:py-0 md:whitespace-nowrap'>
+                    <div
+                      role='cell'
+                      className='sticky left-0 col-span-full flex min-h-8 max-w-[calc(100vw-2rem)] flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1 text-[11.5px] text-muted-foreground md:h-8 md:w-max md:max-w-none md:flex-nowrap md:gap-4 md:py-0 md:whitespace-nowrap'
+                    >
                       <button
                         type='button'
                         aria-expanded={!isCol}
@@ -2631,12 +2640,14 @@ export function VmTable({
                       const open = expanded.has(vm.id)
                       const selected =
                         selection?.selectedIds.has(vm.id) ?? false
-                      const label = vm.gemini
-                        ? poolStatus(vm).text
-                        : scheduleStateLabel(vm)
                       const dim = vmManuallyOff(vm)
                       const detailId = `vm-row-detail-${vm.id}`
                       const max = claudeTier(vm).key === 'max'
+                      const edgeShadow = cn(
+                        max && 'shadow-[inset_2px_0_0_var(--tier-max-border)]',
+                        vm.gemini &&
+                          'shadow-[inset_2px_0_0_var(--tier-gemini-border)]'
+                      )
                       return (
                         <div
                           key={vm.id}
@@ -2646,16 +2657,12 @@ export function VmTable({
                           <div
                             data-vm-row
                             role='row'
-                            tabIndex={0}
                             aria-expanded={open}
                             aria-selected={selection ? selected : undefined}
-                            aria-label={
-                              selection
-                                ? `${vm.id}，${label}。点击或按空格切换勾选`
-                                : `${vm.id}，${label}。Enter 展开明细，Shift+Enter 打开详情`
-                            }
+                            onClick={(e) => onRowClick(e, vm)}
+                            onKeyDown={(e) => onRowKeyDown(e, vm)}
                             className={cn(
-                              'group relative col-span-full grid cursor-pointer grid-cols-subgrid border-b border-[color:var(--hairline)] bg-[var(--row-bg)] outline-none [--row-bg:var(--card)] focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-[4] focus-visible:after:border-2 focus-visible:after:border-ring',
+                              'group relative col-span-full grid cursor-pointer grid-cols-subgrid border-b border-[color:var(--hairline)] bg-[var(--row-bg)] [--row-bg:var(--card)] pointer-coarse:h-12',
                               isOps ? 'h-[32px]' : 'h-[38px]',
                               isOps
                                 ? 'hover:[--row-bg:var(--ops-row-hover)]'
@@ -2667,29 +2674,19 @@ export function VmTable({
                               selected &&
                                 '[--row-bg:color-mix(in_oklab,var(--primary)_12%,var(--card))]'
                             )}
-                            onClick={(e) => onRowClick(e, vm)}
-                            onKeyDown={(e) => onRowKey(e, vm)}
                           >
                             {selection ? (
                               <div
                                 role='cell'
                                 className={cn(
                                   stickyLeft,
-                                  'flex items-center justify-center md:left-0',
-                                  max &&
-                                    'shadow-[inset_2px_0_0_var(--tier-max-border)]',
-                                  vm.gemini &&
-                                    'shadow-[inset_2px_0_0_var(--tier-gemini-border)]'
+                                  'left-0 flex items-center justify-center',
+                                  edgeShadow
                                 )}
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  selection.onToggle(vm.id, e.shiftKey)
-                                }}
                               >
                                 <Checkbox
                                   checked={selected}
                                   aria-label={`选择 ${vm.name || vm.id}`}
-                                  tabIndex={-1}
                                   onClick={(e) => {
                                     e.stopPropagation()
                                     selection.onToggle(vm.id, e.shiftKey)
@@ -2701,27 +2698,16 @@ export function VmTable({
                               role='cell'
                               className={cn(
                                 stickyLeft,
-                                selection
-                                  ? 'flex items-center justify-center md:left-[34px]'
-                                  : 'flex items-center justify-center md:left-0',
-                                !selection &&
-                                  max &&
-                                  'shadow-[inset_2px_0_0_var(--tier-max-border)]',
-                                !selection &&
-                                  vm.gemini &&
-                                  'shadow-[inset_2px_0_0_var(--tier-gemini-border)]'
+                                detailLeft,
+                                'flex items-center justify-center',
+                                !selection && edgeShadow
                               )}
                             >
                               <Button
                                 type='button'
                                 size='icon'
                                 variant='ghost'
-                                className={cn(
-                                  'size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-w-7',
-                                  isOps
-                                    ? 'pointer-coarse:after:min-h-8'
-                                    : 'pointer-coarse:after:min-h-9'
-                                )}
+                                className='size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
                                 title='打开详情页（Shift+Enter）'
                                 aria-label={`打开 ${vm.id} 详情页`}
                                 onClick={() => actions.openDetail(vm)}
@@ -2733,7 +2719,7 @@ export function VmTable({
                               role='cell'
                               className={cn(
                                 stickyLeft,
-                                selection ? 'md:left-[68px]' : 'md:left-[34px]',
+                                firstLeft,
                                 'flex min-w-0 items-center overflow-hidden border-r border-[color:var(--hairline)] whitespace-nowrap',
                                 isMobile ? 'gap-1 px-1.5' : 'gap-1.5 px-2',
                                 dim && 'opacity-50'
@@ -2747,6 +2733,13 @@ export function VmTable({
                                 split={accountCol}
                                 showSlotCode={showSlotCode}
                                 theme={theme}
+                                expanded={open}
+                                detailId={detailId}
+                                selectable={Boolean(selection)}
+                                onPrimaryAction={(e) => runRowAction(e, vm)}
+                                onPrimaryShiftEnter={() =>
+                                  actions.openDetail(vm)
+                                }
                               />
                             </div>
                             {visibleCols.map((c) => (
@@ -2771,18 +2764,13 @@ export function VmTable({
                             ))}
                             <div
                               role='cell'
-                              className='flex items-center justify-end gap-px pr-1'
+                              className='flex items-center justify-end gap-px pr-1 pointer-coarse:gap-1 pointer-coarse:pr-2'
                             >
                               <Button
                                 type='button'
                                 size='icon'
                                 variant='ghost'
-                                className={cn(
-                                  'size-6 text-muted-foreground pointer-coarse:after:min-w-7',
-                                  isOps
-                                    ? 'pointer-coarse:after:min-h-8'
-                                    : 'pointer-coarse:after:min-h-9'
-                                )}
+                                className='size-6 text-muted-foreground pointer-coarse:size-11 pointer-coarse:after:right-0 pointer-coarse:after:left-auto pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:translate-x-0'
                                 aria-expanded={open}
                                 aria-controls={detailId}
                                 aria-label={`${open ? '收起' : '展开'} ${vm.id} 明细`}
@@ -2799,18 +2787,14 @@ export function VmTable({
                               <span className={SEC}>
                                 <VmActionMenu
                                   vm={vm}
-                                  className={cn(
-                                    'pointer-coarse:size-7 pointer-coarse:after:min-w-7',
-                                    isOps
-                                      ? 'pointer-coarse:after:min-h-8'
-                                      : 'pointer-coarse:after:min-h-9'
-                                  )}
+                                  className='pointer-coarse:after:left-0 pointer-coarse:after:translate-x-0'
                                 />
                               </span>
                             </div>
                           </div>
                           {open ? (
                             <div
+                              role='row'
                               className={cn(
                                 'col-span-full',
                                 isOps
@@ -2818,7 +2802,10 @@ export function VmTable({
                                   : 'bg-muted/40'
                               )}
                             >
-                              <div className='sticky left-0 max-w-[calc(100vw-2rem)] md:static md:max-w-none'>
+                              <div
+                                role='cell'
+                                className='sticky left-0 max-w-[calc(100vw-2rem)] md:static md:max-w-none'
+                              >
                                 <VmRowDetail
                                   id={detailId}
                                   vm={vm}

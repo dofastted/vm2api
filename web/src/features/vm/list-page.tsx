@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -24,6 +25,13 @@ import { api } from '@/lib/api'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import {
   Select,
@@ -76,7 +84,7 @@ import { vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { VmActionsProvider } from '@/features/vm/vm-actions-provider'
 import { VmBatchBar } from '@/features/vm/vm-batch-bar'
-import { VmBatchDialog } from '@/features/vm/vm-batch-dialog'
+import { VmBatchDialog, VM_RESET_CHOICES } from '@/features/vm/vm-batch-dialog'
 import {
   batchActionPermissions,
   canUseVmBatch,
@@ -84,7 +92,7 @@ import {
   type VmBatchAction,
   type VmBatchSelection,
 } from '@/features/vm/vm-batch-model'
-import { VmHeatmapMatrix } from '@/features/vm/vm-heatmap-matrix'
+import { useBoolFlag, VmHeatmapMatrix } from '@/features/vm/vm-heatmap-matrix'
 import {
   readVmPageTheme,
   VM_PAGE_THEMES,
@@ -111,9 +119,9 @@ import {
 } from '@/features/vm/vm-table'
 import { resetNotice } from './reset-start-copy'
 
-const CreateVmDialog = lazy(() =>
+const LazyCreateVmBody = lazy(() =>
   import('@/features/vm/create-vm-dialog').then((m) => ({
-    default: m.CreateVmDialog,
+    default: m.CreateVmBody,
   }))
 )
 
@@ -140,16 +148,6 @@ const LS_ZOOM = 'vm-list-zoom'
 export const SHOW_SLOT_CODE_STORAGE_KEY = 'kin.vm.show-slot-code'
 const ZOOM_MIN = 100
 const ZOOM_MAX = 200
-
-function readBoolPref(key: string, fallback: boolean): boolean {
-  try {
-    const raw = localStorage.getItem(key)
-    if (raw == null) return fallback
-    return raw !== '0'
-  } catch {
-    return fallback
-  }
-}
 
 function readZoom(): number {
   try {
@@ -289,7 +287,7 @@ export function VmListEmptyState({
   hasSlots: boolean
   canCreate: boolean
   onClearFilters: () => void
-  onCreate: () => void
+  onCreate: (e?: { currentTarget?: EventTarget | null }) => void
 }) {
   if (hasSlots) {
     return (
@@ -348,13 +346,10 @@ export function VmListPage() {
     readPref(LS_SIZE, ['s', 'm', 'l'] as const, 'l')
   )
   const [zoom, setZoomState] = useState(readZoom)
-  const [showSlotCode, setShowSlotCodeState] = useState(() =>
-    readBoolPref(SHOW_SLOT_CODE_STORAGE_KEY, true)
+  const [showSlotCode, setShowSlotCode] = useBoolFlag(
+    SHOW_SLOT_CODE_STORAGE_KEY,
+    true
   )
-  const setShowSlotCode = (next: boolean) => {
-    setShowSlotCodeState(next)
-    writePref(SHOW_SLOT_CODE_STORAGE_KEY, next ? '1' : '0')
-  }
   const setView = (next: 'grid' | 'list') => {
     setViewState(next)
     writePref(LS_VIEW, next)
@@ -382,8 +377,16 @@ export function VmListPage() {
   const [forceDelete, setForceDelete] = useState(false)
   const nodeGone = useNodeGone(deleteTarget)
   const [createOpen, setCreateOpen] = useState(false)
-  const [createOpened, setCreateOpened] = useState(false)
-  if (createOpen && !createOpened) setCreateOpened(true)
+  const createTriggerRef = useRef<HTMLElement | null>(null)
+  const actionReturnRef = useRef<HTMLElement | null>(null)
+  const openCreate = (e?: { currentTarget?: EventTarget | null }) => {
+    if (createOpen) return
+    const active =
+      typeof document !== 'undefined' ? document.activeElement : null
+    const target = e?.currentTarget ?? active
+    createTriggerRef.current = target instanceof HTMLElement ? target : null
+    setCreateOpen(true)
+  }
   const [batchMode, setBatchMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
@@ -576,15 +579,23 @@ export function VmListPage() {
   const deleteSwitchId =
     deletePlan.kind === 'switch' ? deletePlan.replacement.id : undefined
 
-  const handleOpenReset = useCallback((vm: Vm) => {
-    setResetInput('')
-    setResetTarget(vm)
-  }, [])
-  const handleOpenDelete = useCallback((vm: Vm) => {
-    setDeleteInput('')
-    setForceDelete(false)
-    setDeleteTarget(vm)
-  }, [])
+  const handleOpenReset = useCallback(
+    (vm: Vm, trigger?: HTMLElement | null) => {
+      actionReturnRef.current = trigger ?? null
+      setResetInput('')
+      setResetTarget(vm)
+    },
+    []
+  )
+  const handleOpenDelete = useCallback(
+    (vm: Vm, trigger?: HTMLElement | null) => {
+      actionReturnRef.current = trigger ?? null
+      setDeleteInput('')
+      setForceDelete(false)
+      setDeleteTarget(vm)
+    },
+    []
+  )
 
   const headerExtra = (
     <div className='flex flex-wrap items-center gap-1.5 sm:gap-2.5'>
@@ -612,15 +623,29 @@ export function VmListPage() {
         <GeminiMaintenanceLink />
       ) : null}
       {canCreate ? (
-        <Button
-          size={isOpsTheme ? 'sm' : 'default'}
-          onClick={() => setCreateOpen(true)}
-        >
+        <Button size={isOpsTheme ? 'sm' : 'default'} onClick={openCreate}>
           创建
         </Button>
       ) : null}
     </div>
   )
+
+  const submitReset = () =>
+    resetTarget &&
+    !resetVm.isPending &&
+    resetInput.trim() === resetTarget.id &&
+    resetVm.mutate({ id: resetTarget.id, mode: resetMode })
+  const submitDelete = () =>
+    deleteTarget &&
+    !deleteVm.isPending &&
+    !deleteBlocked &&
+    deleteInput.trim() === deleteTarget.id &&
+    deleteVm.mutate({
+      id: deleteTarget.id,
+      gemini: Boolean(deleteTarget.gemini),
+      switchTo: deleteSwitchId,
+      force: forceDelete && !!nodeGone,
+    })
 
   const pageBody = (
     <>
@@ -658,7 +683,8 @@ export function VmListPage() {
             onFilter={setFilter}
           />
         )}
-        <div
+        <search
+          aria-label='筛选与视图工具栏'
           className={cn(
             'flex flex-wrap items-center gap-2',
             isOpsTheme ? 'mb-2.5' : 'mb-4'
@@ -682,6 +708,7 @@ export function VmListPage() {
             data-1p-ignore
             data-lpignore='true'
             data-bwignore
+            aria-label='搜索槽位'
             placeholder='搜索编号 / 邮箱 / 名称 / 供应商 / 代理'
             value={q}
             onChange={(e) => setQ(e.target.value)}
@@ -890,7 +917,7 @@ export function VmListPage() {
               </>
             )}
           </div>
-        </div>
+        </search>
         {canBatch && batchMode ? (
           <VmBatchBar
             visibleVms={list}
@@ -943,7 +970,7 @@ export function VmListPage() {
                   showSlotCode={showSlotCode}
                   theme={vmTheme}
                   selection={batchSelection}
-                  onCreate={canCreate ? () => setCreateOpen(true) : undefined}
+                  onCreate={canCreate ? openCreate : undefined}
                 />
               )
             ) : (
@@ -966,7 +993,7 @@ export function VmListPage() {
                 setKind('all')
                 setSupplierFilter('all')
               }}
-              onCreate={() => setCreateOpen(true)}
+              onCreate={openCreate}
             />
           )}
         </VmActionsProvider>
@@ -983,70 +1010,34 @@ export function VmListPage() {
         desc={
           resetTarget ? (
             <>
-              <p className='flex min-w-0 items-center gap-1.5'>
-                <SlotIdentity
-                  vm={resetTarget}
-                  compact
-                  showSlotCode={showSlotCode}
-                />
-                <span className='shrink-0 text-muted-foreground'>
-                  · {resetTarget.id}
-                </span>
-              </p>
-              <p className='mt-2'>
-                本地槽和集群槽都换当前 kernel、cli-node 与 Go 遥测后的容器。
-              </p>
+              <SlotTargetHead
+                target={resetTarget}
+                showSlotCode={showSlotCode}
+              />
+              <p className='mt-2'>换用当前 kernel、cli-node 与 Go 遥测容器。</p>
             </>
           ) : (
             ''
           )
         }
         confirmText={resetMode === 'keep' ? '保留原数据重建' : '重建新特征'}
-        cancelBtnText='取消'
         destructive={resetMode === 'traits'}
         disabled={resetInput.trim() !== resetTarget?.id}
         isLoading={resetVm.isPending}
-        handleConfirm={() => {
-          if (resetTarget)
-            resetVm.mutate({ id: resetTarget.id, mode: resetMode })
-        }}
+        returnFocusRef={actionReturnRef}
+        handleConfirm={submitReset}
       >
         <ChoiceTiles
           label='重建方式'
           value={resetMode}
           onChange={setResetMode}
-          choices={[
-            {
-              value: 'keep',
-              title: '保留原数据重建',
-              detail: '留下凭证、指纹、主机名和统计，只换容器里的服务。',
-            },
-            {
-              value: 'traits',
-              title: '重建新特征',
-              detail:
-                '清掉凭证和家目录，重新生成主机名、machine-id 和设备特征。',
-            },
-          ]}
+          choices={VM_RESET_CHOICES}
         />
-        <Input
-          autoFocus
-          autoComplete='off'
-          spellCheck={false}
+        <ConfirmIdInput
           placeholder={resetTarget?.id}
-          aria-label='确认 ID'
           value={resetInput}
-          onChange={(e) => setResetInput(e.target.value)}
-          onKeyDown={(event) => {
-            if (
-              resetInput.trim() === resetTarget?.id &&
-              !resetVm.isPending &&
-              resetTarget &&
-              consumeSubmitEnter(event)
-            ) {
-              resetVm.mutate({ id: resetTarget.id, mode: resetMode })
-            }
-          }}
+          onChange={setResetInput}
+          onSubmit={submitReset}
         />
       </ConfirmDialog>
       <ConfirmDialog
@@ -1062,16 +1053,10 @@ export function VmListPage() {
         desc={
           deleteTarget ? (
             <>
-              <p className='flex min-w-0 items-center gap-1.5'>
-                <SlotIdentity
-                  vm={deleteTarget}
-                  compact
-                  showSlotCode={showSlotCode}
-                />
-                <span className='shrink-0 text-muted-foreground'>
-                  · {deleteTarget.id}
-                </span>
-              </p>
+              <SlotTargetHead
+                target={deleteTarget}
+                showSlotCode={showSlotCode}
+              />
               <DeleteActiveVmHint
                 target={deleteTarget}
                 vms={vms}
@@ -1083,49 +1068,22 @@ export function VmListPage() {
           )
         }
         confirmText={deletePlan.kind === 'switch' ? '切换活跃并删除' : '删除'}
-        cancelBtnText='取消'
         destructive
         disabled={deleteBlocked || deleteInput.trim() !== deleteTarget?.id}
         isLoading={deleteVm.isPending}
-        handleConfirm={() => {
-          if (deleteTarget && !deleteBlocked) {
-            deleteVm.mutate({
-              id: deleteTarget.id,
-              gemini: Boolean(deleteTarget.gemini),
-              switchTo: deleteSwitchId,
-              force: forceDelete && !!nodeGone,
-            })
-          }
-        }}
+        returnFocusRef={actionReturnRef}
+        handleConfirm={submitDelete}
       >
         <NodeGoneDeleteOption
           gone={nodeGone}
           checked={forceDelete}
           onCheckedChange={setForceDelete}
         />
-        <Input
-          autoFocus
-          autoComplete='off'
-          spellCheck={false}
+        <ConfirmIdInput
           placeholder={deleteTarget?.id}
-          aria-label='确认 ID'
           value={deleteInput}
-          onChange={(e) => setDeleteInput(e.target.value)}
-          onKeyDown={(event) => {
-            if (
-              deleteInput.trim() === deleteTarget?.id &&
-              !deleteVm.isPending &&
-              !deleteBlocked &&
-              consumeSubmitEnter(event)
-            ) {
-              deleteVm.mutate({
-                id: deleteTarget.id,
-                gemini: Boolean(deleteTarget.gemini),
-                switchTo: deleteSwitchId,
-                force: forceDelete && !!nodeGone,
-              })
-            }
-          }}
+          onChange={setDeleteInput}
+          onSubmit={submitDelete}
         />
       </ConfirmDialog>
       <VmBatchDialog
@@ -1147,11 +1105,37 @@ export function VmListPage() {
           })
         }}
       />
-      {createOpened ? (
-        <Suspense fallback={null}>
-          <CreateVmDialog open={createOpen} onOpenChange={setCreateOpen} />
-        </Suspense>
-      ) : null}
+      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+        <DialogContent
+          className='max-h-[90vh] overflow-y-auto sm:max-w-2xl'
+          onCloseAutoFocus={(e) => {
+            if (!createTriggerRef.current) return
+            e.preventDefault()
+            createTriggerRef.current.focus()
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>创建槽位</DialogTitle>
+            <DialogDescription>
+              只建槽。完整导入请用「导入」页。
+            </DialogDescription>
+          </DialogHeader>
+          {createOpen ? (
+            <Suspense
+              fallback={
+                <p
+                  role='status'
+                  className='py-6 text-center text-sm text-muted-foreground'
+                >
+                  加载中…
+                </p>
+              }
+            >
+              <LazyCreateVmBody onDone={() => setCreateOpen(false)} />
+            </Suspense>
+          ) : null}
+        </DialogContent>
+      </Dialog>
     </>
   )
 
@@ -1187,5 +1171,46 @@ export function VmListPage() {
     >
       {pageBody}
     </PageHeader>
+  )
+}
+
+function SlotTargetHead({
+  target,
+  showSlotCode,
+}: {
+  target: Vm
+  showSlotCode: boolean
+}) {
+  return (
+    <p className='flex min-w-0 items-center gap-1.5'>
+      <SlotIdentity vm={target} compact showSlotCode={showSlotCode} />
+      <span className='shrink-0 text-muted-foreground'>· {target.id}</span>
+    </p>
+  )
+}
+
+function ConfirmIdInput({
+  placeholder,
+  value,
+  onChange,
+  onSubmit,
+}: {
+  placeholder?: string
+  value: string
+  onChange: (value: string) => void
+  onSubmit: () => void
+}) {
+  return (
+    <Input
+      autoComplete='off'
+      spellCheck={false}
+      placeholder={placeholder}
+      aria-label='确认 ID'
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(event) => {
+        if (consumeSubmitEnter(event)) onSubmit()
+      }}
+    />
   )
 }

@@ -2286,15 +2286,14 @@ describe('VM list secondary info columns', () => {
         expect(cells[2]).toContain('>oauth</span>')
         expect(html).not.toContain('data-unpinned-exit-overlay')
       } else {
-        expect(secondaryMarkup).toContain('absolute')
+        expect(secondaryMarkup).not.toContain('absolute')
+        expect(secondaryMarkup).toContain('shrink-0')
         expect(secondaryMarkup).toContain('overflow-x-auto')
-        expect(secondaryMarkup).toContain('pointer-events-none')
         for (const state of [
           'group-hover',
           'group-focus-within',
           'group-aria-expanded',
         ]) {
-          expect(secondaryMarkup).toContain(`${state}:pointer-events-auto`)
           expect(secondaryMarkup).toContain(`${state}:opacity-100`)
         }
       }
@@ -2382,14 +2381,14 @@ describe('VM list secondary info columns', () => {
       'vm-01 · account@example.com · slot-alpha\naccount@example.com · kvm'
     )
     expect(off).toContain('出口 · US-East-01 · 198.51.100.11:1080 · 42ms')
-    // 不常显时出口芯片以绝对定位悬浮层保留，不挤占槽位名宽度，悬停仍可查看并点击探测。
+    // 不常显时徽章在行尾流式预留空间，避免压盖长邮箱，悬停/聚焦/展开时显现。
     const overlayMatch = off.match(
       /<span data-unpinned-exit-overlay="true"[^>]*>[\s\S]*?<\/span><\/div>/
     )
     expect(overlayMatch).not.toBeNull()
-    expect(overlayMatch![0]).toContain('absolute')
-    expect(overlayMatch![0]).toContain('pointer-events-none')
-    expect(overlayMatch![0]).toContain('group-hover:pointer-events-auto')
+    expect(overlayMatch![0]).not.toContain('absolute')
+    expect(overlayMatch![0]).toContain('shrink-0')
+    expect(overlayMatch![0]).toContain('group-hover:opacity-100')
     expect(overlayMatch![0]).toContain('US-East-01')
     expect(overlayMatch![0]).toContain('42ms')
   })
@@ -3188,8 +3187,8 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
 
     const tableHtml = render({ has_token: true, schedule_state: 'on' })
     expect(tableHtml).toContain('overscroll-y-auto')
-    expect(tableHtml).toContain('md:sticky md:z-[2]')
-    expect(tableHtml).not.toMatch(/class="[^"]*\bsticky z-\[2\]/)
+    expect(tableHtml).toContain('sticky z-[2]')
+    expect(tableHtml).toContain('left-0')
     expect(tableHtml).toContain('pointer-coarse:opacity-100')
     expect(tableHtml).toContain('grid-cols-2')
 
@@ -3224,13 +3223,13 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     const tableHtml = render({ has_token: true, schedule_state: 'on' })
     expect(tableHtml).not.toContain('pointer-coarse:after:-inset-')
     expect(tableHtml).toMatch(
-      /class="[^"]*pointer-coarse:after:top-1\/2[^"]*pointer-coarse:after:left-1\/2[^"]*pointer-coarse:after:-translate-x-1\/2[^"]*pointer-coarse:after:-translate-y-1\/2[^"]*pointer-coarse:after:min-w-7[^"]*pointer-coarse:after:min-h-9[^"]*"[^>]*aria-label="打开 vm-01 详情页"/
+      /class="[^"]*pointer-coarse:after:top-1\/2[^"]*pointer-coarse:after:left-1\/2[^"]*pointer-coarse:after:-translate-x-1\/2[^"]*pointer-coarse:after:-translate-y-1\/2[^"]*pointer-coarse:after:min-h-11[^"]*pointer-coarse:after:min-w-11[^"]*"[^>]*aria-label="打开 vm-01 详情页"/
     )
     expect(tableHtml).toMatch(
-      /class="[^"]*pointer-coarse:after:top-1\/2[^"]*pointer-coarse:after:left-1\/2[^"]*pointer-coarse:after:-translate-x-1\/2[^"]*pointer-coarse:after:-translate-y-1\/2[^"]*pointer-coarse:after:min-w-7[^"]*pointer-coarse:after:min-h-9[^"]*"[^>]*aria-label="展开 vm-01 明细"/
+      /class="[^"]*pointer-coarse:after:right-0[^"]*pointer-coarse:after:left-auto[^"]*pointer-coarse:after:min-h-11[^"]*pointer-coarse:after:min-w-11[^"]*pointer-coarse:after:translate-x-0[^"]*"[^>]*aria-label="展开 vm-01 明细"/
     )
-    expect(tableHtml).not.toMatch(
-      /class="[^"]*pointer-coarse:after:min-h-11[^"]*"[^>]*aria-label="展开 vm-01 明细"/
+    expect(tableHtml).toMatch(
+      /data-vm-row-trigger="true"[^>]*class="[^"]*min-h-6[^"]*pointer-coarse:min-h-11[^"]*"/
     )
 
     const { VmActionMenu: RealVmActionMenu } =
@@ -3254,6 +3253,8 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       expect(menuHtml).toContain('pointer-coarse:after:left-1/2')
       expect(menuHtml).toContain('pointer-coarse:after:-translate-x-1/2')
       expect(menuHtml).toContain('pointer-coarse:after:-translate-y-1/2')
+      expect(menuHtml).toContain('pointer-coarse:after:min-h-11')
+      expect(menuHtml).toContain('pointer-coarse:after:min-w-11')
       expect(menuHtml).toContain('pointer-coarse:size-9')
     }
   })
@@ -3423,7 +3424,7 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       expect(mobileHtml).not.toContain('minmax(240px,max-content)')
       expect(mobileHtml).toContain('data-slot-code="vm-01"')
       expect(mobileHtml).toMatch(
-        /class="font-semibold min-w-0 flex-1 truncate"[^>]*>alpha\.very-long-account-name@example\.com<\/span>/
+        /class="font-semibold min-w-0 truncate flex-1"[^>]*>alpha\.very-long-account-name@example\.com<\/span>/
       )
       expect(mobileHtml).not.toContain('data-unpinned-exit-overlay')
       expect(mobileHtml).not.toContain('data-col-resizer="first"')
@@ -3623,5 +3624,259 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(heatHtml).toContain('data-openai-degradation="degraded"')
     expect(heatHtml).toContain('data-openai-degradation="normal"')
     expect(heatHtml.match(/data-openai-degradation=/g)?.length).toBe(2)
+  })
+
+  it('directly toggles expand/selection from named row primary buttons, supports Arrow/Esc/Shift+Enter, and leaves siblings uncovered', async () => {
+    const tableHtml = render({
+      id: 'vm-01',
+      email: 'alpha@example.com',
+      name: 'slot-alpha',
+    })
+    expect(tableHtml).not.toContain(
+      'aria-hidden="true" class="absolute inset-0'
+    )
+    expect(tableHtml).toContain('data-vm-row-trigger="true"')
+
+    mockIsMobile = true
+    try {
+      const mobileHtml = render({
+        id: 'vm-01',
+        email: 'alpha@example.com',
+        name: 'slot-alpha',
+      })
+      expect(mobileHtml).toContain('slot-alpha')
+      expect(mobileHtml).toContain('sticky z-[2]')
+    } finally {
+      mockIsMobile = false
+    }
+
+    vi.resetModules()
+    const states: unknown[] = []
+    const refs: Array<{ current: unknown }> = []
+    const memos: Array<{ value: unknown; deps?: readonly unknown[] }> = []
+    let cursor = { s: 0, r: 0, m: 0 }
+    const sameDeps = (prev?: readonly unknown[], next?: readonly unknown[]) =>
+      !!prev &&
+      !!next &&
+      prev.length === next.length &&
+      prev.every((v, i) => Object.is(v, next[i]))
+    const actualReact = await vi.importActual<typeof import('react')>('react')
+    vi.doMock('react', () => ({
+      ...actualReact,
+      useState: (initial: unknown) => {
+        const idx = cursor.s++
+        if (idx >= states.length) {
+          states[idx] =
+            typeof initial === 'function'
+              ? (initial as () => unknown)()
+              : initial
+        }
+        const setter = (next: unknown) => {
+          const prev = states[idx]
+          states[idx] =
+            typeof next === 'function'
+              ? (next as (p: unknown) => unknown)(prev)
+              : next
+        }
+        return [states[idx], setter] as const
+      },
+      useRef: <T,>(initial: T) => {
+        const idx = cursor.r++
+        if (idx >= refs.length) refs[idx] = { current: initial }
+        return refs[idx] as { current: T }
+      },
+      useMemo: (fn: () => unknown, deps?: readonly unknown[]) => {
+        const idx = cursor.m++
+        const prev = memos[idx]
+        if (prev && sameDeps(prev.deps, deps)) return prev.value
+        const value = fn()
+        memos[idx] = { value, deps }
+        return value
+      },
+      useCallback: (fn: unknown, deps?: readonly unknown[]) => {
+        const idx = cursor.m++
+        const prev = memos[idx]
+        if (prev && sameDeps(prev.deps, deps)) return prev.value
+        memos[idx] = { value: fn, deps }
+        return fn
+      },
+      useEffect: () => {},
+    }))
+
+    const actualRQ = await vi.importActual<
+      typeof import('@tanstack/react-query')
+    >('@tanstack/react-query')
+    vi.doMock('@tanstack/react-query', () => ({
+      ...actualRQ,
+      useQueryClient: () => ({}),
+      useQuery: () => ({ data: undefined }),
+      useMutation: () => ({ mutate: vi.fn(), isPending: false }),
+    }))
+
+    const openDetail = vi.fn()
+    vi.doMock('./vm-actions-context', () => ({
+      useVmActions: () => ({
+        openDetail,
+        openSupplierTag: vi.fn(),
+        openSubscriptionExpiry: vi.fn(),
+      }),
+    }))
+
+    try {
+      const { VmTable: InteractiveVmTable } = await import('./vm-list-table')
+      const { Button } = await import('@/components/ui/button')
+
+      type El = {
+        type: unknown
+        props: Record<string, unknown> & { children?: ReactNode }
+      }
+      const expandFn = (node: ReactNode): unknown => {
+        if (!node || typeof node !== 'object') return node
+        if (Array.isArray(node)) return node.map(expandFn)
+        const el = node as El
+        if (
+          typeof el.type === 'function' &&
+          (el.type as { name?: string }).name === 'ProdCell'
+        ) {
+          const out = (el.type as (p: Record<string, unknown>) => ReactNode)(
+            el.props
+          )
+          return expandFn(out)
+        }
+        if (el.props?.children) {
+          return {
+            ...el,
+            props: { ...el.props, children: expandFn(el.props.children) },
+          }
+        }
+        return el
+      }
+      const findEls = (node: unknown, pred: (el: El) => boolean): El[] => {
+        const out: El[] = []
+        const walk = (n: unknown) => {
+          if (!n || typeof n !== 'object') return
+          if (Array.isArray(n)) {
+            n.forEach(walk)
+            return
+          }
+          const el = n as El
+          if (pred(el)) out.push(el)
+          if (el.props?.children) walk(el.props.children)
+        }
+        walk(node)
+        return out
+      }
+
+      const vms = [
+        { id: 'vm-01', email: 'a@example.com' } as Vm,
+        { id: 'vm-02', email: 'b@example.com' } as Vm,
+      ]
+      const renderTree = (sel?: {
+        selectedIds: Set<string>
+        onToggle: (id: string, shift?: boolean) => void
+      }) => {
+        cursor = { s: 0, r: 0, m: 0 }
+        return expandFn(
+          InteractiveVmTable({
+            vms,
+            selection: sel,
+          })
+        )
+      }
+
+      // 1) Normal mode: clicking named primary button expands directly (no closest() block)
+      let tree = renderTree()
+      let rows = findEls(tree, (el) => 'data-vm-row' in el.props)
+      let triggers = findEls(tree, (el) => 'data-vm-row-trigger' in el.props)
+      expect(rows[0].props['aria-expanded']).toBe(false)
+      expect(triggers[0].props['aria-expanded']).toBe(false)
+      const closestSpy = vi.fn(() => triggers[0])
+      ;(triggers[0].props.onClick as (e: unknown) => void)({
+        target: { closest: closestSpy },
+        currentTarget: { closest: closestSpy },
+        shiftKey: false,
+      })
+      tree = renderTree()
+      rows = findEls(tree, (el) => 'data-vm-row' in el.props)
+      triggers = findEls(tree, (el) => 'data-vm-row-trigger' in el.props)
+      expect(rows[0].props['aria-expanded']).toBe(true)
+      expect(triggers[0].props['aria-expanded']).toBe(true)
+
+      // 2) ArrowDown/ArrowUp moves focus between row triggers; Esc collapses & focuses trigger; Shift+Enter opens detail
+      const f1 = vi.fn()
+      const f2 = vi.fn()
+      const triggerStub1 = {
+        focus: f1,
+        hasAttribute: (k: string) => k === 'data-vm-row-trigger',
+        closest: () => null,
+      }
+      const triggerStub2 = {
+        focus: f2,
+        hasAttribute: (k: string) => k === 'data-vm-row-trigger',
+        closest: () => null,
+      }
+      const tableStub = {
+        querySelectorAll: () => [triggerStub1, triggerStub2],
+      }
+      const rowCurrent = {
+        closest: () => tableStub,
+        querySelector: () => triggerStub1,
+      }
+      ;(rows[0].props.onKeyDown as (e: unknown) => void)({
+        key: 'ArrowDown',
+        target: triggerStub1,
+        currentTarget: rowCurrent,
+        preventDefault: vi.fn(),
+      })
+      expect(f2).toHaveBeenCalledTimes(1)
+      ;(rows[1].props.onKeyDown as (e: unknown) => void)({
+        key: 'ArrowUp',
+        target: triggerStub2,
+        currentTarget: rowCurrent,
+        preventDefault: vi.fn(),
+      })
+      expect(f1).toHaveBeenCalledTimes(1)
+
+      ;(rows[0].props.onKeyDown as (e: unknown) => void)({
+        key: 'Escape',
+        target: triggerStub1,
+        currentTarget: rowCurrent,
+        preventDefault: vi.fn(),
+      })
+      tree = renderTree()
+      rows = findEls(tree, (el) => 'data-vm-row' in el.props)
+      expect(rows[0].props['aria-expanded']).toBe(false)
+      expect(f1).toHaveBeenCalledTimes(2)
+      ;(triggers[0].props.onKeyDown as (e: unknown) => void)({
+        key: 'Enter',
+        shiftKey: true,
+        preventDefault: vi.fn(),
+      })
+      expect(openDetail).toHaveBeenCalledWith(vms[0])
+
+      // 3) Independent sibling controls ('展开明细', '打开详情页') still work without overlay interference
+      const detailBtn = findEls(
+        tree,
+        (el) =>
+          el.type === Button && el.props['aria-label'] === '打开 vm-01 详情页'
+      )[0]
+      ;(detailBtn.props.onClick as () => void)()
+      expect(openDetail).toHaveBeenCalledTimes(2)
+
+      // 4) Selection mode: primary button directly calls onToggle (with shiftKey range)
+      const onToggle = vi.fn()
+      const selTree = renderTree({ selectedIds: new Set(), onToggle })
+      const selTrigger = findEls(
+        selTree,
+        (el) => 'data-vm-row-trigger' in el.props
+      )[0]
+      ;(selTrigger.props.onClick as (e: unknown) => void)({ shiftKey: true })
+      expect(onToggle).toHaveBeenCalledWith('vm-01', true)
+    } finally {
+      vi.resetModules()
+      vi.doUnmock('react')
+      vi.doUnmock('@tanstack/react-query')
+      vi.doUnmock('./vm-actions-context')
+    }
   })
 })
