@@ -1200,6 +1200,18 @@ pub fn logging(body: &Value, current_logging: Js<'_>) -> VResult {
     if l.contains_key("max_mb") {
         strict(l.get("max_mb"), 0.0, 102_400.0, "logging.max_mb")?;
     }
+    if l.get("debug_body_chars")
+        .is_some_and(|v| !v.is_null() && gateway_store::debug_body_chars_override(v).is_none())
+    {
+        return Err(bad(
+            code,
+            format!(
+                "logging.debug_body_chars 必须是 {}–{} 的整数或 null（自动）",
+                gateway_store::MIN_DEBUG_BODY_CHARS,
+                gateway_store::MAX_DEBUG_BODY_CHARS
+            ),
+        ));
+    }
     Ok(())
 }
 

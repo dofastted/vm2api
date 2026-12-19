@@ -54,7 +54,7 @@ pub(crate) fn chatgpt_account_key(id: Option<&Value>) -> Option<String> {
     chatgpt_id_key(id.and_then(Value::as_str))
 }
 
-pub(crate) fn chatgpt_id_key(id: Option<&str>) -> Option<String> {
+pub fn chatgpt_id_key(id: Option<&str>) -> Option<String> {
     let id = id.map(str::trim).filter(|s| !s.is_empty())?;
     use sha2::{Digest, Sha256};
     Some(format!("openai:{:x}", Sha256::digest(id.as_bytes())))
@@ -799,8 +799,14 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
             row.get("chatgpt_account_id").and_then(Value::as_str),
         )
     });
+    let row_owner = chatgpt_account_key(prop(r, "chatgpt_account_id"));
+    let projected_owner = owner.as_deref().or(row_owner.as_deref()).or_else(|| {
+        prop(r, "extra")?
+            .get(codex_quota_record::ACCOUNT_KEY)?
+            .as_str()
+    });
     let own_error =
-        codex_quota_record::refresh_error_owned(owner.as_deref(), rt.get("extra"), r.is_some())
+        codex_quota_record::refresh_error_owned(projected_owner, rt.get("extra"), r.is_some())
             .then(|| prop(Some(rt), "refresh_error").filter(|x| truthy(Some(x))))
             .flatten()
             .map(|err| (err, prop(Some(rt), "refresh_error_at")));

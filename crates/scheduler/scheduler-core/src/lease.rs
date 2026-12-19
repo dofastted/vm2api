@@ -16,6 +16,7 @@ pub const IDEMPOTENCY_TTL_MS: u64 = 60_000;
 pub struct ActiveLease {
     /// Serialize sticky publication with release/switch without holding a DashMap shard.
     pub lifecycle: std::sync::Arc<parking_lot::Mutex<()>>,
+    pub image_scope: Option<Box<scheduler_proto::ApiKeyScope>>,
     pub lease_id: LeaseId,
     pub request_id: RequestId,
     pub attempt_no: u32,

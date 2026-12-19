@@ -157,6 +157,12 @@ impl SchedulerEngine {
         explain: Option<&mut DecisionExplain>,
         now: u64,
     ) -> Option<ReservedSlot> {
+        if req.api_key_scope.image_model_ids.is_some()
+            && (snap.config_version() != self.config_snapshot().config_version()
+                || !admission::request_matches_static_node(pool, member, node, req))
+        {
+            return None;
+        }
         let is_admin_pin =
             req.is_admin_diagnostic && req.pin_node_key.as_deref().is_some_and(|k| !k.is_empty());
         let cap = &node.capacity;

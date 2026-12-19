@@ -2067,6 +2067,7 @@ mod tests {
         let node_key = CompactString::const_new("claude_vm:n1");
         let lease = ActiveLease {
             lifecycle: Default::default(),
+            image_scope: None,
             lease_id: CompactString::const_new("lease_1"),
             request_id: CompactString::const_new("req_busy"),
             attempt_no: 1,
@@ -2193,6 +2194,7 @@ mod tests {
     fn codex_account_model_unsupported_400_cools_only_that_model() {
         let mk_lease = |node_key: &CompactString, node_type: NodeType| ActiveLease {
             lifecycle: Default::default(),
+            image_scope: None,
             lease_id: CompactString::const_new("lease_1"),
             request_id: CompactString::const_new("req_model_unsupported"),
             attempt_no: 1,
@@ -2417,6 +2419,7 @@ mod tests {
     fn poison_tracker_requires_distinct_exit_id_when_present_and_preserves_none_behavior() {
         let make_lease = |node_id: &str, req_id: &str| ActiveLease {
             lifecycle: Default::default(),
+            image_scope: None,
             lease_id: CompactString::from(format!("ls_{node_id}_{req_id}")),
             request_id: CompactString::from(req_id),
             attempt_no: 1,
@@ -2633,6 +2636,7 @@ mod tests {
 
         let make_gemini_lease = |id: &str, nk: &NodeKey| ActiveLease {
             lifecycle: Default::default(),
+            image_scope: None,
             lease_id: CompactString::from(format!("l_{id}")),
             request_id: CompactString::const_new("req_gem_timeout_poison"),
             attempt_no: 1,
@@ -2770,6 +2774,7 @@ mod tests {
         let node_key = CompactString::const_new("gemini_env:g_step");
         let mut lease = ActiveLease {
             lifecycle: Default::default(),
+            image_scope: None,
             lease_id: CompactString::const_new("lease_step"),
             request_id: CompactString::const_new("req_step"),
             attempt_no: 1,
@@ -2936,6 +2941,7 @@ mod tests {
         let node_key = CompactString::const_new("api_endpoint:anth-097");
         let lease = ActiveLease {
             lifecycle: Default::default(),
+            image_scope: None,
             lease_id: CompactString::const_new("lease_api_429"),
             request_id: CompactString::const_new("req_api_429"),
             attempt_no: 1,

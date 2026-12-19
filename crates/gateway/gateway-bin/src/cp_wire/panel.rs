@@ -557,14 +557,18 @@ pub(crate) fn apply_codex_samples(
     samples: [Option<scheduler_core::node_state::QuotaSample>; 2],
     now: f64,
 ) {
+    use scheduler_proto::codex_quota::{QuotaField, SampleOrder};
     use vm2_sched_helpers::dataplane::window;
+    use vm2_schedcfg::codex_quota_record::{codex_reading_fields, stored_windows};
     if samples.iter().all(Option::is_none) {
         return;
     }
     let usage = &vm["codex"]["usage"];
-    let updated = window::parse_timestamp_ms(usage.get("updated_at"))
+    let stored = codex_reading_fields(stored_windows(&vm["codex"]), None);
+    let legacy_time = window::parse_timestamp_ms(usage.get("updated_at"))
         .or_else(|| window::parse_timestamp_ms(usage["snapshot"].get("updated_at")))
-        .unwrap_or_default();
+        .filter(|ms| *ms > 0.0)
+        .map(|ms| ms as u64);
     let rows = usage["windows"]
         .as_array()
         .map(Vec::as_slice)
@@ -578,9 +582,11 @@ pub(crate) fn apply_codex_samples(
     }
     let mut snapshot = json!({"primary_used_percent":null});
     let mut changed = false;
-    for ((key, role, minutes), sample) in [("5h", "secondary", 300), ("7d", "primary", 10080)]
-        .into_iter()
-        .zip(samples)
+    for (index, ((key, role, minutes), sample)) in
+        [("5h", "secondary", 300), ("7d", "primary", 10080)]
+            .into_iter()
+            .zip(samples)
+            .enumerate()
     {
         let row = rows.iter().find(|w| w["id"] == key).unwrap_or(&Value::Null);
         let mut pct = row.get("used_percent").cloned().unwrap_or_else(|| {
@@ -597,20 +603,28 @@ pub(crate) fn apply_codex_samples(
         // A live sample is a passive frame: under the one merge rule it wins a same-ms tie
         // with the stored reading, as it did on the node (#4663 review P2-4).
         if let Some(s) = sample.filter(|s| {
-            scheduler_proto::codex_quota::SampleOrder::PassiveFrame.accepts(
-                Some(s.sampled_ms),
-                (updated > 0.0).then_some(updated as u64),
-                now as u64,
-            ) && s.sampled_ms as f64 + window::history_window_ms(key) > now
+            s.sampled_ms as f64 + window::history_window_ms(key) > now
                 && s.reset_ms.is_none_or(|ms| ms as f64 > now)
         }) {
-            pct = json!(s.used_pct);
-            if let Some(ms) = s.reset_ms {
-                reset = json!(window::iso(ms as f64));
-            } else if window::parse_reset_ms(Some(&reset)) <= now {
-                reset = Value::Null;
+            let wins = |field, value: &Value| {
+                let held = stored
+                    .get(field)
+                    .and_then(|v| v.at)
+                    .or_else(|| legacy_time.filter(|_| !value.is_null()));
+                SampleOrder::PassiveFrame.accepts(Some(s.sampled_ms), held, now as u64)
+            };
+            if wins(QuotaField::WINDOWS[index], &pct) {
+                pct = json!(s.used_pct);
+                changed = true;
             }
-            changed = true;
+            if wins(QuotaField::RESETS[index], &reset) {
+                if let Some(ms) = s.reset_ms {
+                    reset = json!(window::iso(ms as f64));
+                    changed = true;
+                } else if window::parse_reset_ms(Some(&reset)) <= now {
+                    reset = Value::Null;
+                }
+            }
         }
         snapshot[format!("{role}_window_minutes")] = json!(minutes);
         snapshot[format!("{role}_used_percent")] = pct;

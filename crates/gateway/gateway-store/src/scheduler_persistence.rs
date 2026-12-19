@@ -1519,7 +1519,7 @@ impl SchedulerPersistenceStore {
             let raw_client_policy: String = r.get(25);
             let raw_jev: String = r.get(26);
             let raw_caps: String = r.try_get(27).unwrap_or_else(|_| "[]".to_string());
-            let raw_allowed_models: String = r.try_get(28).unwrap_or_else(|_| "[]".to_string());
+            let raw_allowed_models: String = r.try_get(28).unwrap_or_default();
             let raw_prompt_mask_mode: String =
                 r.try_get(29).unwrap_or_else(|_| "inherit".to_string());
 
@@ -1590,6 +1590,9 @@ impl SchedulerPersistenceStore {
                 client_system_policy: parse_client_system_policy(&raw_client_policy),
                 jev_profile: parse_jev_profile(&raw_jev),
                 required_runtime_capabilities: parse_json_string_list(&raw_caps),
+                image_model_rules_invalid: !crate::topology_inputs::valid_pool_model_rules(
+                    &raw_allowed_models,
+                ),
                 allowed_models: parse_json_string_list(&raw_allowed_models)
                     .into_iter()
                     .map(CompactString::from)

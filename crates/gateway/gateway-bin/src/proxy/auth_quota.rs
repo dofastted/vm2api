@@ -293,9 +293,28 @@ pub(crate) async fn authenticate_and_peek_quota(
     uri: &Uri,
     proto: WireProtocol,
 ) -> Result<ApiKeyAuthRecord, Response> {
-    authenticate_and_gate_quota(dp, rate_limiter, headers, uri, proto, false)
-        .await
-        .map(|(rec, _)| rec)
+    let operation = if matches!(uri.path(), "/v1/models" | "/v1beta/models")
+        || ((uri.path().starts_with("/v1/models/") || uri.path().starts_with("/v1beta/models/"))
+            && !uri.path().contains('%')
+            && crate::p2_routes::parse_models_route(uri.path()).is_some())
+    {
+        KeyOperation::Models
+    } else {
+        KeyOperation::Other
+    };
+    authenticate_and_gate_quota_inner(
+        dp,
+        rate_limiter,
+        headers,
+        uri,
+        proto,
+        false,
+        None,
+        None,
+        operation,
+    )
+    .await
+    .map(|(rec, _)| rec)
 }
 
 pub(crate) async fn rollback_rpm_bounded(

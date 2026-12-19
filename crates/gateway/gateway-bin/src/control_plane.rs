@@ -54,6 +54,7 @@ use axum::Router;
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use gateway_store::FleetSnapshotStore;
 use reqwest::Client as ReqwestClient;
 use scheduler_core::SchedulerEngine;
 use serde_json::{Value, json};
@@ -249,13 +250,21 @@ async fn seed_scheduler_codex_quota(
     store: &gateway_store::SchedulerPersistenceStore,
     vms_dir: &str,
 ) -> usize {
-    let mut runtime = store
-        .load_topology_codex_runtime()
-        .await
-        .unwrap_or_else(|e| {
+    // A failed read is not "no rows": vm.json then only fills gaps or replaces strictly older
+    // values on the node (#4680 review P1-3).
+    let (mut runtime, rows) = match store.load_topology_codex_runtime().await {
+        Ok(rows) => (
+            Some(rows),
+            crate::codex_cooldown_revalidation::RuntimeRows::Loaded,
+        ),
+        Err(e) => {
             warn!(error = %e, "[quota] codex_slot_runtime read failed; seeding from vm.json");
-            Default::default()
-        });
+            (
+                None,
+                crate::codex_cooldown_revalidation::RuntimeRows::Failed,
+            )
+        }
+    };
     let slots = scan_vm_records(vms_dir)
         .0
         .into_iter()
@@ -266,13 +275,14 @@ async fn seed_scheduler_codex_quota(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(file_id.as_str());
-            let rt = runtime.remove(id);
+            let rt = runtime.as_mut().and_then(|rows| rows.remove(id));
             (vm, rt)
         });
-    let seeded = crate::codex_cooldown_revalidation::seed_scheduler_from_codex_slots(
+    let seeded = crate::codex_cooldown_revalidation::seed_scheduler_from_codex_slots_read(
         engine,
         slots,
         now_ms(),
+        rows,
     );
     info!(
         seeded,
@@ -518,8 +528,26 @@ impl ControlPlaneRuntime {
         let retention = Arc::new(Retention::new(&env_map, vm2_store.clone(), &cfg.data_dir));
         retention.set_config(&RetentionConfig::logging_patch(routing_doc.get("logging")));
         {
-            let u = Arc::clone(&usage_deps);
+            let runtime = Arc::clone(&wired.store.runtime_view);
+            let active = Arc::clone(&retention);
+            usage_deps.log_limits.get_or_init(|| {
+                Box::new(move || {
+                    let cfg = active.config();
+                    vm2_panel::usage::LogLimits {
+                        retain_days: cfg.retain_days,
+                        debug_retain_days: cfg.debug_retain_days,
+                        max_mb: cfg.max_mb,
+                        debug_body_chars: gateway_store::resolve_debug_body_chars(
+                            runtime.routing().raw.get("logging"),
+                        ),
+                    }
+                })
+            });
+            let usage = Arc::downgrade(&usage_deps);
             *retention.on_cleaned.write() = Some(Arc::new(move |res: &Value| {
+                let Some(u) = usage.upgrade() else {
+                    return;
+                };
                 if res.get("usage_logs").and_then(Value::as_i64).unwrap_or(0) > 0 {
                     for ns in vm2_panel::aggregator::INVALIDATE_NAMESPACES {
                         u.cache.invalidate_namespace(ns);
