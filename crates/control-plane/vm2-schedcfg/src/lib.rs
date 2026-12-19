@@ -23,6 +23,7 @@
 pub mod api;
 pub mod claude;
 pub mod codex;
+pub mod codex_quota_record;
 pub mod credential_weight;
 pub mod drift;
 pub mod gate;

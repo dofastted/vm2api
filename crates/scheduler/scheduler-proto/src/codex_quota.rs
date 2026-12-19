@@ -69,6 +69,14 @@ impl QuotaField {
     }
 }
 
+/// The account part of a node's `account_session_key` the merge keys on: `None` for an empty key
+/// or the per-slot fallback `codex_vm:<id>` (the slot's account is not known yet). Learning the
+/// account is not an account change.
+pub fn quota_account(session_key: &str) -> Option<&str> {
+    let k = session_key.trim();
+    (!k.is_empty() && !k.starts_with("codex_vm:")).then_some(k)
+}
+
 /// Below this a positive epoch number is seconds, at or above it milliseconds (1e12 ms is
 /// 2001-09-09; 1e12 s is the year 33658).
 const SECONDS_BELOW: f64 = 1e12;

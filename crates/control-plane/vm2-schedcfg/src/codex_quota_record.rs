@@ -1,0 +1,208 @@
+//! The persisted shape of a Codex quota reading (vm.json `codex.extra` + `codex.credits`, a
+//! `codex_slot_runtime` row's `extra` + `credits`) read into and written back from the one merge
+//! rule, [`scheduler_proto::codex_quota`]. Every writer of those records goes through
+//! [`merge_codex_reading`]; the restart / promotion seed reads them with [`codex_reading_fields`].
+//!
+//! Stored layout written by the merge (window by length, each with its own time):
+//! - `codex_primary_*` = the 5h window, `codex_secondary_*` = the 7d window, explicit
+//!   `codex_<role>_window_minutes`; the normalized `codex_5h_*` / `codex_7d_*` copies;
+//! - `codex_5h_sampled_at` / `codex_7d_sampled_at`: each window's own sample time (epoch ms);
+//! - `codex_usage_updated_at`: the newest window time (what Node and the usage view read);
+//! - `codex_quota_account`: the account key (`account_session_key`) the windows belong to;
+//! - credits: `fetched_at` as epoch ms, already clamped to the writer's clock.
+
+use crate::codex::{CodexWindowReading, codex_window_id_from_minutes, codex_window_reading};
+use crate::js::opt_num;
+use scheduler_proto::codex_quota::{
+    Applied, QuotaField, QuotaFields, Stamped, merge_fields, newest_fields, parse_sample_time,
+};
+use serde_json::{Map, Value, json};
+use vm2_core::jscompat_local::time::iso_millis;
+
+/// The extra key holding the account key of the stored windows.
+pub const ACCOUNT_KEY: &str = "codex_quota_account";
+
+/// A stored or incoming field value: a window reading, or the credits object.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldValue {
+    Window(CodexWindowReading),
+    Credits(Value),
+}
+
+/// The fields of one persisted reading (`extra`, `credits`).
+pub fn codex_reading_fields(extra: Option<&Value>, credits: Option<&Value>) -> QuotaFields<FieldValue> {
+    let mut out = QuotaFields {
+        account: extra
+            .and_then(|e| e.get(ACCOUNT_KEY))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        ..Default::default()
+    };
+    if let Some(extra) = extra.filter(|e| e.is_object()) {
+        for f in QuotaField::WINDOWS {
+            if let Some(w) = codex_window_reading(extra, f.id()) {
+                let at = w.sampled_ms.and_then(|ms| u64::try_from(ms).ok());
+                out.set(f, Some(Stamped { value: FieldValue::Window(w), at }));
+            }
+        }
+    }
+    if let Some(c) = credits.filter(|c| c.as_object().is_some_and(|m| !m.is_empty())) {
+        let at = c.get("fetched_at").and_then(parse_sample_time);
+        out.set(QuotaField::Credits, Some(Stamped { value: FieldValue::Credits(c.clone()), at }));
+    }
+    out
+}
+
+/// Whether `extra` files a window of a length other than 5h / 7d under a role.
+fn has_custom_window(extra: &Map<String, Value>) -> bool {
+    ["primary", "secondary"].iter().any(|role| {
+        extra
+            .get(&format!("codex_{role}_window_minutes"))
+            .and_then(Value::as_f64)
+            .and_then(|m| codex_window_id_from_minutes(Some(m)))
+            .is_some_and(|id| id != "5h" && id != "7d")
+    })
+}
+
+/// A key of the window data the merge rewrites (role or normalized window fields, a window's own
+/// sample time, the reading time, the account). Other `codex_*` keys of a patch overlay as is.
+fn is_window_key(k: &str) -> bool {
+    let window = ["codex_primary_", "codex_secondary_", "codex_5h_", "codex_7d_"]
+        .iter()
+        .find_map(|p| k.strip_prefix(p));
+    window.is_some_and(|rest| {
+        matches!(
+            rest,
+            "used_percent" | "window_minutes" | "reset_at" | "reset_after_seconds" | "sampled_at"
+        )
+    }) || k == "codex_usage_updated_at"
+        || k == ACCOUNT_KEY
+}
+
+/// The result of merging one incoming reading onto a stored one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergedReading {
+    pub extra: Map<String, Value>,
+    pub credits: Option<Value>,
+    /// Which of 5h / 7d / credits the incoming reading replaced.
+    pub applied: Applied,
+}
+
+/// Merge an incoming reading (`patch` in the role-keyed shape the probe parser and the passive
+/// parser write, `credits` the incoming credits object or `None`) onto the stored `held_extra` /
+/// `held_credits`, under the one rule. `account` is the slot's account key; `now_ms` the writer's
+/// clock. Keys of the patch that are not window data (`codex_limited_until`, the reached type, …)
+/// overlay as before.
+pub fn merge_codex_reading(
+    held_extra: Option<&Value>,
+    held_credits: Option<&Value>,
+    patch: &Map<String, Value>,
+    credits: Option<&Value>,
+    account: Option<&str>,
+    now_ms: u64,
+) -> MergedReading {
+    let held = codex_reading_fields(held_extra, held_credits);
+    let patch_value = Value::Object(patch.clone());
+    let mut incoming = codex_reading_fields(Some(&patch_value), credits);
+    incoming.account = account.filter(|a| !a.is_empty()).map(str::to_owned);
+    let switched = matches!(
+        (&held.account, &incoming.account),
+        (Some(a), Some(b)) if a != b
+    );
+    let (merged, applied) = merge_fields(held, incoming, now_ms);
+
+    let mut extra = held_extra
+        .filter(|_| !switched)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if has_custom_window(patch) {
+        // A non-standard window (24h, …) keeps Node's plain key overlay (DIFFERENCES CODEX-01).
+        for (k, v) in patch {
+            extra.insert(k.clone(), v.clone());
+        }
+    } else {
+        for (k, v) in patch {
+            if !is_window_key(k) {
+                extra.insert(k.clone(), v.clone());
+            }
+        }
+        write_windows(&mut extra, &merged, applied);
+    }
+    if let Some(a) = &merged.account {
+        extra.insert(ACCOUNT_KEY.into(), json!(a));
+    }
+    let credits = match merged.get(QuotaField::Credits) {
+        Some(Stamped { value: FieldValue::Credits(c), at }) => {
+            let mut c = c.clone();
+            // Stored clamped: a future `fetched_at` is rewritten to the time it was taken at.
+            let stored = c.get("fetched_at").and_then(parse_sample_time);
+            if let (Some(at), Some(m)) = (at, c.as_object_mut())
+                && stored != Some(*at)
+                && let Some(iso) = iso_millis(*at as f64)
+            {
+                m.insert("fetched_at".into(), json!(iso));
+            }
+            Some(c)
+        }
+        _ => None,
+    };
+    MergedReading {
+        extra,
+        credits,
+        applied,
+    }
+}
+
+fn write_windows(extra: &mut Map<String, Value>, merged: &QuotaFields<FieldValue>, applied: Applied) {
+    let mut newest: Option<u64> = None;
+    for (f, role) in [(QuotaField::Window5h, "primary"), (QuotaField::Window7d, "secondary")] {
+        let id = f.id();
+        let minutes = f.window_minutes().expect("a window");
+        let w = match merged.get(f) {
+            Some(Stamped { value: FieldValue::Window(w), at }) => Some((w, *at)),
+            _ => None,
+        };
+        let reset_after = w
+            .filter(|_| applied[f as usize])
+            .and_then(|(w, _)| w.reset_after_seconds);
+        let fields = [
+            ("used_percent", opt_num(w.and_then(|(w, _)| w.used_percent))),
+            ("window_minutes", if w.is_some() { json!(minutes) } else { Value::Null }),
+            ("reset_at", w.map_or(Value::Null, |(w, _)| w.absolute_reset())),
+            ("reset_after_seconds", opt_num(reset_after)),
+        ];
+        for (suffix, v) in fields {
+            extra.insert(format!("codex_{role}_{suffix}"), v.clone());
+            extra.insert(format!("codex_{id}_{suffix}"), v);
+        }
+        match w.and_then(|(_, at)| at) {
+            Some(at) => {
+                extra.insert(format!("codex_{id}_sampled_at"), json!(at));
+                newest = newest.max(Some(at));
+            }
+            None => {
+                extra.remove(&format!("codex_{id}_sampled_at"));
+            }
+        }
+    }
+    if let Some(at) = newest.and_then(|at| iso_millis(at as f64)) {
+        extra.insert("codex_usage_updated_at".into(), json!(at));
+    }
+}
+
+/// The seed's pick over a slot's stored readings (`(extra, credits)` pairs, vm.json first): each
+/// field from the reading that sampled it last, readings of another account skipped.
+pub fn newest_codex_reading(
+    sources: &[(Option<&Value>, Option<&Value>)],
+    account: Option<&str>,
+    now_ms: u64,
+) -> QuotaFields<FieldValue> {
+    let fields: Vec<QuotaFields<FieldValue>> = sources
+        .iter()
+        .map(|(e, c)| codex_reading_fields(*e, *c))
+        .collect();
+    let refs: Vec<&QuotaFields<FieldValue>> = fields.iter().collect();
+    newest_fields(&refs, account, now_ms)
+}

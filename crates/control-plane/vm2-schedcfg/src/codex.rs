@@ -44,7 +44,7 @@ fn codex_status_is_down(status: &str) -> bool {
     )
 }
 
-fn codex_chatgpt_account_session_key(vm: &Value) -> Option<String> {
+pub fn codex_chatgpt_account_session_key(vm: &Value) -> Option<String> {
     let id = vm
         .pointer("/codex/chatgpt_account_id")
         .and_then(Value::as_str)
@@ -420,15 +420,8 @@ fn snapshot_of(input: &Value) -> Value {
 /// stringify epoch ms, which the restart seed parsed before #4635), or a date string. `None` for
 /// anything else, non-finite or not positive.
 pub fn codex_sample_time_ms(v: Option<&Value>) -> Option<i64> {
-    let ms = match v? {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => {
-            let t = s.trim();
-            t.parse::<f64>().ok().or_else(|| date_parse(t))
-        }
-        _ => None,
-    }?;
-    (ms.is_finite() && ms > 0.0).then_some(ms as i64)
+    v.and_then(scheduler_proto::codex_quota::parse_sample_time)
+        .and_then(|ms| i64::try_from(ms).ok())
 }
 
 /// When the 5h / 7d windows of a persisted reading (`codex.extra`, a runtime row's `extra`, a
@@ -463,7 +456,7 @@ pub struct CodexWindowReading {
 impl CodexWindowReading {
     /// The absolute reset, resolving a relative one (`reset_after_seconds`) from the window's
     /// own sample time.
-    fn absolute_reset(&self) -> Value {
+    pub fn absolute_reset(&self) -> Value {
         if truthy(Some(&self.reset_at)) {
             return self.reset_at.clone();
         }
@@ -1155,11 +1148,9 @@ pub fn extract_codex_credits_status(vm: &Value, now: f64) -> Option<CodexCredits
     .unwrap_or(false);
     let unlimited = credit_flag(prop(Some(credits), "unlimited")).unwrap_or(false);
     let balance = credit_balance_str(prop(Some(credits), "balance"));
-    let fetched_at_ms = prop(Some(credits), "fetched_at").and_then(|f| match f {
-        Value::Number(x) => x.as_f64().filter(|v| v.is_finite() && *v > 0.0),
-        Value::String(s) if !s.trim().is_empty() => date_parse(s).filter(|v| v.is_finite()),
-        _ => None,
-    });
+    let fetched_at_ms = prop(Some(credits), "fetched_at")
+        .and_then(scheduler_proto::codex_quota::parse_sample_time)
+        .map(|ms| ms as f64);
     let (has_spendable_credits, expires_at_ms) = match fetched_at_ms {
         Some(fetched) => {
             let exp = (fetched + CODEX_CREDITS_TTL_MS).floor().max(0.0) as u64;
