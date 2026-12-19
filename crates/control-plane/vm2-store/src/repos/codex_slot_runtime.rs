@@ -205,10 +205,10 @@ fn resolve_refresh_error_at_iso(at_iso: &str, fallback: impl FnOnce() -> String)
 }
 
 async fn write_row<C: deadpool_postgres::GenericClient>(
-c: &C,
-sql: &str,
-rec: &CodexSlotRuntimeRecord,
-now_iso: impl FnOnce() -> String,
+    c: &C,
+    sql: &str,
+    rec: &CodexSlotRuntimeRecord,
+    now_iso: impl FnOnce() -> String,
 ) -> Result<CodexSlotRuntimeRecord> {
     let vm_id = rec.vm_id.trim().to_owned();
     let updated_at = if rec.updated_at.trim().is_empty() {
@@ -249,7 +249,8 @@ now_iso: impl FnOnce() -> String,
     let refresh_error_at = clean_opt_str(rec.refresh_error_at.as_deref());
     let usage_updated_at = clean_opt_str(rec.usage_updated_at.as_deref());
 
-    c.execute(sql,
+    c.execute(
+        sql,
         &[
             &vm_id,
             &chatgpt_account_id,
@@ -359,6 +360,13 @@ impl CodexSlotRuntimeRepo {
         }
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
+        // FOR UPDATE cannot lock a missing row. Serialize the first probe and first passive
+        // write as well, so the second transaction reads the fields the first one inserted.
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(hashtext('codex_slot_runtime'), hashtext($1))",
+            &[&id],
+        )
+        .await?;
         let row = tx
             .query_opt(
                 "SELECT vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type, \
