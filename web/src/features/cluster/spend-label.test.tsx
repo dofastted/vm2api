@@ -78,6 +78,15 @@ describe('cluster spend wording', () => {
         q.queryKey?.[1] === 'cluster' &&
         q.queryKey?.[2] === 'nodes'
     )
-    expect(nodesOpts?.refetchInterval).toBe(5000)
+    expect(nodesOpts?.refetchInterval).toBeTypeOf('function')
+    const intervalFn = nodesOpts!.refetchInterval as (query: {
+      state: { status: string; data?: unknown }
+    }) => number | false
+    expect(intervalFn({ state: { status: 'success', data: [] } })).toBe(20_000)
+    expect(
+      intervalFn({
+        state: { status: 'success', data: [{ link: { state: 'connecting' } }] },
+      })
+    ).toBe(5000)
   })
 })

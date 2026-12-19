@@ -691,7 +691,10 @@ pub fn load(stored: Option<&Value>, now_iso: &str) -> (Value, Option<Value>) {
                 if !row_has && seed_has {
                     row["aliases"] = seed_row["aliases"].clone();
                 }
-                if id == "gemini-3.1-flash-image" {
+                if matches!(
+                    id.as_str(),
+                    "gemini-3.1-flash-image" | "gemini-nano-banana-3"
+                ) {
                     if !truthy(row.get("display_name")) {
                         row["display_name"] = seed_row["display_name"].clone();
                     }
@@ -1385,6 +1388,26 @@ mod tests {
     };
     use crate::gemini_policy::model_ids::{quota_group_for_model, resolve_gemini_model_alias};
     use crate::gemini_policy::policy::{ModelPolicy, resolve_canonical_model_id, thinking_profile};
+
+    #[test]
+    fn banana_three_is_resolvable_but_not_published_by_default() {
+        let now = "2026-12-19T00:00:00Z";
+        let (doc, _) = load(None, now);
+        let id = "gemini-nano-banana-3";
+        let row = &doc["models"][id];
+        assert_eq!(row["enabled"], false);
+        assert_eq!(row["aliases"], json!(["nano-banana-3"]));
+        assert!(!is_default_supported(id));
+        let policy = ModelPolicy::seed();
+        assert_eq!(
+            resolve_canonical_model_id(&policy, "nano-banana-3").canonical_id,
+            id
+        );
+        let mut stored = doc;
+        stored["source"] = json!("panel");
+        stored["models"].as_object_mut().unwrap().remove(id);
+        assert!(load(Some(&stored), now).0["models"].get(id).is_none());
+    }
 
     #[test]
     fn seed_includes_gemini_helium_with_alias_and_five_thinking_levels() {

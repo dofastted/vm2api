@@ -42,6 +42,7 @@ import { ownerScopeFromRequest, vmMatchesOwnerScope } from '../admin/resource-ow
 import { isNativeNodeVm } from '../cluster/placement.mjs'
 import { applySseSocketTuning, corsHeaders } from '../http/respond.mjs'
 import { requestedPoolIdFromHeaders } from './pool-prompt-policy.mjs'
+import { sessionIdForLog } from './log-fields.mjs'
 import { modelMatchesAllowlist } from '../pool/slot-model-gate.mjs'
 import {
   SchedulerUnavailableError,
@@ -486,7 +487,8 @@ export function createHandleAgentSessions(deps = {}) {
       (typeof body.session_id === 'string' && body.session_id.trim()) ||
       String(req.headers?.['x-claude-code-session-id'] || req.headers?.['x-session-id'] || '').trim()
     const sessionId = rawSessionId || crypto.randomUUID()
-    logBag.session_id = sessionId
+    logBag.session_id = sessionIdForLog(sessionId)
+    requestLog?.updatePhase?.(logCtx.request_id, { session_id: logBag.session_id })
 
     const tenantPrincipal = resolveAgentTenantPrincipal(req)
     const kernelSessionId = deriveScopedKernelSessionId(tenantPrincipal, sessionId)
@@ -652,6 +654,12 @@ export function createHandleAgentSessions(deps = {}) {
       const accountId = selectedVm.claude?.account_uuid || selectedVm.account_uuid || selectedVm.id
       logBag.vm_id = selectedVm.id
       logBag.account_id = accountId
+      logBag.outbound_session_id = kernelSessionId
+      requestLog?.updatePhase?.(logCtx.request_id, {
+        vm_id: selectedVm.id,
+        account_id: accountId,
+        outbound_session_id: kernelSessionId,
+      })
 
       const exec = slotExec(projectRoot, selectedVm)
       const { body: _nestedBody, ...sanitizedBody } = body

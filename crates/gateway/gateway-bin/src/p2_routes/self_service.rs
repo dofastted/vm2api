@@ -485,7 +485,7 @@ pub(super) fn parse_query_params(query: Option<&str>) -> HashMap<String, String>
     map
 }
 
-pub(super) fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -781,6 +781,14 @@ async fn authorize_self_service(
         }
     };
 
+    let operation = match uri.path() {
+        "/v1/me/quota" => crate::proxy::KeyOperation::SelfQuota,
+        "/v1/me/usage" => crate::proxy::KeyOperation::SelfUsage,
+        _ => crate::proxy::KeyOperation::Other,
+    };
+    if !crate::proxy::authorize_key_operation(&api_key, operation) {
+        return Err(crate::proxy::image_forbidden());
+    }
     if api_key.is_master_session() || api_key.id.starts_with("__panel:") {
         return Err((
             StatusCode::BAD_REQUEST,

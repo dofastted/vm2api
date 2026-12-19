@@ -66,6 +66,9 @@ pub(crate) async fn handle_image_model_bridge(
     started_at: Instant,
     action_deadline: tokio::time::Instant,
 ) -> Response {
+    if !crate::proxy::authorize_key_operation(&api_key, crate::proxy::KeyOperation::Other) {
+        return crate::proxy::image_forbidden();
+    }
     let turn = match images_request_from_turn(proto, &inbound_body) {
         Ok(t) => t,
         Err(err) => {
@@ -235,7 +238,7 @@ async fn handle_images_inner(
     // BEFORE `authenticate_and_check_quota` / `check_and_incr_rpm` so falling back to Node never double-counts RPM.
     if !state.dataplane_platforms.gemini || !state.dataplane_platforms.codex {
         let mut is_gemini_image_key_peek = false;
-        if !is_gemini_image_model {
+        if raw_model.is_empty() {
             if let Some(raw_tok) = extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
             {
                 match tokio::time::timeout_at(
@@ -245,6 +248,12 @@ async fn handle_images_inner(
                 .await
                 {
                     Ok(Ok(Some(rec))) => {
+                        if !crate::proxy::authorize_key_operation(
+                            &rec,
+                            crate::proxy::KeyOperation::Other,
+                        ) {
+                            return crate::proxy::image_forbidden();
+                        }
                         is_gemini_image_key_peek =
                             !rec.is_master_session() && rec.effective_group_type() == "gemini";
                     }
@@ -491,6 +500,29 @@ async fn execute_images_authorized(
                     "API key group '{group_type}' cannot access Gemini image model '{raw_model}'."
                 ),
             ));
+        }
+        if !api_key.is_master_session() {
+            if let Some(pid) = resolved_explicit_pool.as_deref().filter(|pid| {
+                !scheduler_core::snapshot::IndexedSnapshot::is_builtin_virtual_pool_id(pid)
+            }) {
+                if let Some(pool) = snap
+                    .get_pool(pid)
+                    .filter(|p| p.enabled && p.members.iter().any(|m| m.enabled))
+                {
+                    let has_gemini_member = pool
+                        .members
+                        .iter()
+                        .any(|m| m.enabled && m.node_type == NodeType::GeminiEnv);
+                    if !has_gemini_member {
+                        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                            error_proto,
+                            403,
+                            "gemini_key_required",
+                            format!("Pool '{pid}' does not provide Gemini image access."),
+                        ));
+                    }
+                }
+            }
         }
         if routing
             .raw
@@ -1035,6 +1067,29 @@ async fn execute_images_authorized(
             "key_group_mismatch",
             format!("此密钥仅可调用 {group_type}"),
         ));
+    }
+    if !api_key.is_master_session() {
+        if let Some(pid) = resolved_explicit_pool.as_deref().filter(|pid| {
+            !scheduler_core::snapshot::IndexedSnapshot::is_builtin_virtual_pool_id(pid)
+        }) {
+            if let Some(pool) = snap
+                .get_pool(pid)
+                .filter(|p| p.enabled && p.members.iter().any(|m| m.enabled))
+            {
+                let has_codex_member = pool
+                    .members
+                    .iter()
+                    .any(|m| m.enabled && m.node_type == NodeType::CodexVm);
+                if !has_codex_member {
+                    return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                        error_proto,
+                        403,
+                        "pool_unavailable",
+                        format!("Pool '{pid}' has no enabled members for openai image models."),
+                    ));
+                }
+            }
+        }
     }
     if parsed_from_multipart && body_has_gif_data_url(&body) {
         return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(

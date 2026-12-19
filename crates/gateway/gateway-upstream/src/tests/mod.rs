@@ -699,6 +699,11 @@ async fn unified_enforces_pool_header_acl_group_type_resource_pins_and_api_categ
     routing_and_policy::unified_enforces_pool_header_acl_group_type_resource_pins_and_api_category_isolation().await;
 }
 
+#[tokio::test]
+async fn unified_cross_platform_group_type_and_strict_pool_isolation_matrix() {
+    routing_and_policy::unified_cross_platform_group_type_and_strict_pool_isolation_matrix().await;
+}
+
 #[test]
 fn failover_config_resolves_live_web_routing_overrides_and_clamps() {
     failover_lifecycle::failover_config_resolves_live_web_routing_overrides_and_clamps();

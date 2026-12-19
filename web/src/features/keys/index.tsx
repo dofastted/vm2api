@@ -84,8 +84,6 @@ export function KeysPage() {
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
   const pools = useQuery({ ...schedulerPoolsQueryOptions(), enabled: isAdmin })
-  const vms = useQuery(vmsListQueryOptions())
-  const vmItems = vms.data?.items || []
   const [createOpen, setCreateOpen] = useState(false)
   const [editId, setEditId] = useState('')
   const [statsId, setStatsId] = useState('')
@@ -127,6 +125,12 @@ export function KeysPage() {
       return next
     })
   const dialogOpen = createOpen || !!editId
+  // 密钥列表本身不展示单台 VM 名称，仅在打开创建/编辑绑定弹窗或密钥统计弹窗时按需拉取 VM 列表（§4.6 ⑤）。
+  const vms = useQuery({
+    ...vmsListQueryOptions(),
+    enabled: dialogOpen || !!statsId,
+  })
+  const vmItems = vms.data?.items || []
   const channels = useQuery({
     ...apiEndpointsQueryOptions(),
     enabled: isAdmin && dialogOpen,
@@ -454,6 +458,7 @@ export function KeysPage() {
           <KeyStatsDialog
             item={keys.find((k) => k.id === statsId) || null}
             vms={vmItems}
+            vmsLoading={Boolean(statsId) && vms.isPending && !vms.data}
             onOpenChange={(open) => {
               if (!open) {
                 statsReturnFocusRef.current.closing = true

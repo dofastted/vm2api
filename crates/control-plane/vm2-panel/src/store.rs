@@ -425,6 +425,43 @@ pub struct SessionRow {
     pub exp_ms: i64,
 }
 
+/// Minimal live `users` fields joined onto a `panel_sessions` lookup.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionSubjectRow {
+    pub id: String,
+    pub role: String,
+    pub enabled: bool,
+    pub vm_create_quota: f64,
+}
+
+impl From<&PanelUserRecord> for SessionSubjectRow {
+    fn from(r: &PanelUserRecord) -> Self {
+        Self {
+            id: r.id.clone(),
+            role: r.role.clone(),
+            enabled: r.enabled,
+            vm_create_quota: r.vm_create_quota,
+        }
+    }
+}
+
+/// Whether the session backend also resolved the active `users` row in the same round-trip.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionUserLookup {
+    /// Resolved atomically alongside the session (`Some` = live user, `None` = no live user).
+    Loaded(Option<SessionSubjectRow>),
+    /// Backend does not join `users` (e.g. in-memory backend or in-process fallback); caller
+    /// must query [`UserStore::get_by_username`].
+    NotLoaded,
+}
+
+/// A `panel_sessions` row paired with an optional joined user subject.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionWithSubject {
+    pub session: SessionRow,
+    pub subject: SessionUserLookup,
+}
+
 /// One storage operation, recorded by [`MemorySessions`] for golden comparisons.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionOp {
@@ -439,6 +476,20 @@ pub enum SessionOp {
 pub trait SessionBackend: Send + Sync {
     async fn upsert(&self, token_hash: &str, row: &SessionRow) -> Result<(), StoreError>;
     async fn read(&self, token_hash: &str) -> Result<Option<SessionRow>, StoreError>;
+    /// Read the session together with the live `users` subject in a single round-trip when
+    /// supported by the backend.
+    async fn read_with_subject(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<SessionWithSubject>, StoreError> {
+        Ok(self
+            .read(token_hash)
+            .await?
+            .map(|session| SessionWithSubject {
+                session,
+                subject: SessionUserLookup::NotLoaded,
+            }))
+    }
     /// Returns the deleted row's username.
     async fn delete(&self, token_hash: &str) -> Result<Option<String>, StoreError>;
     /// Returns the deleted token hashes.
@@ -606,6 +657,51 @@ impl SessionBackend for PgSessions {
             user_id: r.get(2),
             buyer_json: r.get(3),
             exp_ms: r.get(4),
+        }))
+    }
+
+    async fn read_with_subject(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<SessionWithSubject>, StoreError> {
+        let client = pg_client(&self.pool).await?;
+        let row = client
+            .query_opt(
+                "SELECT s.username, s.role, s.user_id, s.buyer_json,
+                        ROUND(EXTRACT(EPOCH FROM s.expires_at) * 1000)::BIGINT AS exp_ms,
+                        u.id, u.role, u.status, u.vm_create_quota
+                 FROM panel_sessions s
+                 LEFT JOIN users u
+                   ON LOWER(u.username) = LOWER(s.username)
+                  AND u.deleted_at IS NULL
+                 WHERE s.token_hash = $1",
+                &[&token_hash],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(row.map(|r| {
+            let session = SessionRow {
+                username: r.get(0),
+                role: r.get(1),
+                user_id: r.get(2),
+                buyer_json: r.get(3),
+                exp_ms: r.get(4),
+            };
+            let user_id: Option<String> = r.get(5);
+            let subject = user_id.map(|id| {
+                let status: Option<String> = r.get(7);
+                let quota: Option<i32> = r.get(8);
+                SessionSubjectRow {
+                    id,
+                    role: r.get::<_, Option<String>>(6).unwrap_or_default(),
+                    enabled: status.as_deref() == Some("active"),
+                    vm_create_quota: f64::from(quota.unwrap_or(0)),
+                }
+            });
+            SessionWithSubject {
+                session,
+                subject: SessionUserLookup::Loaded(subject),
+            }
         }))
     }
 

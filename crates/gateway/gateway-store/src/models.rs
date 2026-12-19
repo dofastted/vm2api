@@ -24,8 +24,74 @@ pub struct WindowQuotaState {
     pub window_start: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyMode {
+    #[default]
+    Standard,
+    ImageOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ImageBilling {
+    Actual,
+    PerRequest {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present_price"
+        )]
+        unit_price_usd: Option<f64>,
+        #[serde(default)]
+        model_prices_usd: BTreeMap<String, f64>,
+    },
+    PerImage {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present_price"
+        )]
+        unit_price_usd: Option<f64>,
+        #[serde(default)]
+        model_prices_usd: BTreeMap<String, f64>,
+    },
+}
+
+// Missing selects catalog pricing. An explicit null is a malformed override.
+fn present_price<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    f64::deserialize(d).map(Some)
+}
+
+impl ImageBilling {
+    fn valid_for(&self, models: &[CompactString]) -> bool {
+        let (unit, prices) = match self {
+            Self::Actual => return true,
+            Self::PerRequest {
+                unit_price_usd,
+                model_prices_usd,
+            }
+            | Self::PerImage {
+                unit_price_usd,
+                model_prices_usd,
+            } => (unit_price_usd, model_prices_usd),
+        };
+        let valid_price = |price: &f64| {
+            let scaled = (price * 1e8).round();
+            scaled >= 1.0 && scaled <= i64::MAX as f64 && scaled / 1e8 == *price
+        };
+        unit.iter().chain(prices.values()).all(valid_price)
+            && prices
+                .keys()
+                .all(|id| models.iter().any(|model| model.as_str() == id))
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ApiKeyAuthRecord {
+    // Required on the wire. A legacy cache entry cannot establish standard privileges.
+    pub key_mode: KeyMode,
+    pub image_billing: Option<ImageBilling>,
     pub id: CompactString,
     pub key_hash: CompactString,
     /// Creator/account `api_keys.user_id` (used for `usage_logs.user_id`, billing, and non-admin tenant fallback).
@@ -77,6 +143,27 @@ fn strip_cc_1m_suffix(raw: &str) -> &str {
 }
 
 impl ApiKeyAuthRecord {
+    pub(crate) fn valid_key_policy(&self) -> bool {
+        match self.key_mode {
+            KeyMode::Standard => self.image_billing.is_none(),
+            KeyMode::ImageOnly => {
+                self.policy_str("pool_binding_mode") == Some("strict_pool")
+                    && self
+                        .policy_str("default_pool_id")
+                        .is_some_and(|id| self.allowed_pool_ids.iter().any(|p| p.as_str() == id))
+                    && (1..=200).contains(&self.allowed_models.len())
+                    && self.allowed_models.iter().all(|id| {
+                        gateway_ir::resolve_image_model(id)
+                            .is_some_and(|spec| spec.id == id.as_str())
+                    })
+                    && self
+                        .image_billing
+                        .as_ref()
+                        .is_some_and(|billing| billing.valid_for(&self.allowed_models))
+            }
+        }
+    }
+
     pub fn is_master_or_admin_role(&self) -> bool {
         self.id.as_str() == "__master__"
             || self.role.eq_ignore_ascii_case("master")

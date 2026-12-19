@@ -25,6 +25,7 @@ use gateway_ir::{
     MediaKind, MediaSource, OfficialHarnessKind, SealedBlob, SlotContext, SystemDirective,
     ThinkingMode, ToolChoice, VendorProto, VendorSignature,
 };
+use gateway_proto::wire::ResponseIds;
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
 use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -2643,6 +2644,7 @@ const LEADING_THINK_TAGS: [(&str, &str); 3] = [
 
 #[derive(Debug, Default)]
 pub struct OpenAiChatUpstreamEventDecoder {
+    ids: ResponseIds,
     message_started: bool,
     terminated: bool,
     emitted_stop: bool,
@@ -2664,7 +2666,6 @@ pub struct OpenAiChatUpstreamEventDecoder {
     // Concurrent indexed `tool_calls` aggregation:
     active_tool: Option<ActiveChatToolCall>,
     held_tools: Vec<HeldChatToolCall>,
-    auto_call_seq: usize,
 }
 
 impl OpenAiChatUpstreamEventDecoder {
@@ -2688,11 +2689,7 @@ impl OpenAiChatUpstreamEventDecoder {
         }
         self.message_started = true;
         out.push(FlatStreamEvent::MessageStart {
-            message_id: if id.is_empty() {
-                "chatcmpl_direct".to_owned()
-            } else {
-                id.to_owned()
-            },
+            message_id: self.ids.resolve(id, "chatcmpl-", 0),
             model: model.to_owned(),
             role: FlatRole::Assistant,
         });
@@ -2845,11 +2842,6 @@ impl OpenAiChatUpstreamEventDecoder {
         }
     }
 
-    fn next_fallback_call_id(&mut self) -> String {
-        self.auto_call_seq += 1;
-        format!("call_chat_{}", self.auto_call_seq)
-    }
-
     fn handle_tool_call_delta(
         &mut self,
         chat_index: u32,
@@ -2857,7 +2849,11 @@ impl OpenAiChatUpstreamEventDecoder {
         out: &mut Vec<FlatStreamEvent>,
     ) {
         self.saw_tool_call = true;
-        let raw_id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+        let raw_id = tc
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or("");
         let fn_obj = tc.get("function");
         let raw_name = fn_obj
             .and_then(|f| f.get("name"))
@@ -2870,12 +2866,10 @@ impl OpenAiChatUpstreamEventDecoder {
         let google_sig = extract_google_extra_signature(tc.get("extra_content"));
 
         // 1) Check if this delta belongs to a tool call already held in `held_tools`.
-        if let Some(held) = self
-            .held_tools
-            .iter_mut()
-            .rev()
-            .find(|h| h.chat_index == chat_index && (raw_id.is_empty() || raw_id == h.call_id))
-        {
+        if let Some(held) = self.held_tools.iter_mut().rev().find(|h| {
+            h.chat_index == chat_index
+                && (raw_id.is_empty() || h.call_id.is_empty() || raw_id == h.call_id)
+        }) {
             if !raw_id.is_empty() && held.call_id.is_empty() {
                 held.call_id = raw_id.to_owned();
             }
@@ -2911,14 +2905,9 @@ impl OpenAiChatUpstreamEventDecoder {
             if !active.is_json_complete || !self.held_tools.is_empty() {
                 let mut held_args = String::new();
                 held_args.push_str(args_piece);
-                let cid = if raw_id.is_empty() {
-                    self.next_fallback_call_id()
-                } else {
-                    raw_id.to_owned()
-                };
                 self.held_tools.push(HeldChatToolCall {
                     chat_index,
-                    call_id: cid,
+                    call_id: raw_id.to_owned(),
                     name: raw_name.to_owned(),
                     signature: google_sig,
                     args_buf: held_args,
@@ -2932,11 +2921,7 @@ impl OpenAiChatUpstreamEventDecoder {
 
         // 3) Open this tool call immediately on the stream.
         let flat_index = self.alloc_index();
-        let call_id = if raw_id.is_empty() {
-            self.next_fallback_call_id()
-        } else {
-            raw_id.to_owned()
-        };
+        let call_id = self.ids.resolve(raw_id, "call_", flat_index as usize);
         let mut whole = JsonWholeTracker::default();
         let is_json_complete = if args_piece.is_empty() {
             false
@@ -2985,8 +2970,11 @@ impl OpenAiChatUpstreamEventDecoder {
         }
         let mut held = std::mem::take(&mut self.held_tools);
         held.sort_by_key(|h| h.chat_index);
-        for h in held {
+        for mut h in held {
             let flat_index = self.alloc_index();
+            if h.call_id.is_empty() {
+                h.call_id = self.ids.synth("call_", flat_index as usize);
+            }
             out.push(FlatStreamEvent::ToolCallStart {
                 index: flat_index,
                 call_id: h.call_id.clone(),
@@ -3268,7 +3256,7 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                         self.flush_held_text_lead(out);
                         let wrapped = json!({
                             "index": 0,
-                            "id": "call_legacy_0",
+                            "id": legacy_fc.get("id"),
                             "function": legacy_fc,
                         });
                         self.handle_tool_call_delta(0, &wrapped, out);
@@ -3332,18 +3320,15 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
         val: &Value,
         out: &mut Vec<FlatStreamEvent>,
     ) -> Result<(), DecodeError> {
-        let id = val
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("chatcmpl_direct")
-            .to_owned();
+        let ids = ResponseIds::default();
+        let id = val.get("id").and_then(Value::as_str).unwrap_or_default();
         let model = val
             .get("model")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
         out.push(FlatStreamEvent::MessageStart {
-            message_id: id,
+            message_id: ids.resolve(id, "chatcmpl-", 0),
             model,
             role: FlatRole::Assistant,
         });
@@ -3392,11 +3377,8 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                 }
                 if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
                     for tc in tcs {
-                        let cid = tc
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("call_auto")
-                            .to_owned();
+                        let raw_id = tc.get("id").and_then(Value::as_str).unwrap_or_default();
+                        let cid = ids.resolve(raw_id, "call_", next_idx as usize);
                         let fn_obj = tc
                             .get("function")
                             .and_then(Value::as_object)

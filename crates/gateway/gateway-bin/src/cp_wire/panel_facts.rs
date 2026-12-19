@@ -629,7 +629,9 @@ impl SchedulerControl for EngineSchedulerControl {
             .await
             .ok()
             .flatten()?;
-        if gateway_store::auth::is_synthetic_auth_key_id(&rec.id) {
+        if rec.key_mode == gateway_store::KeyMode::ImageOnly
+            || gateway_store::auth::is_synthetic_auth_key_id(&rec.id)
+        {
             return None;
         }
         self.api_key_by_id(&rec.id).await

@@ -49,6 +49,9 @@ pub(super) async fn execute_codex_account_op_with_failover(
     headers: &HeaderMap,
     spec: CodexAccountOpSpec<'_>,
 ) -> Result<(StatusCode, HeaderMap, Value, String, String, u32), Response> {
+    if !crate::proxy::authorize_key_operation(api_key, crate::proxy::KeyOperation::Other) {
+        return Err(crate::proxy::image_forbidden());
+    }
     let CodexAccountOpSpec {
         request_id,
         op,
@@ -611,6 +614,9 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
     headers: &HeaderMap,
     spec: CodexAccountOpSpec<'_>,
 ) -> Result<CodexImageStreamStart, Response> {
+    if !crate::proxy::authorize_key_operation(api_key, crate::proxy::KeyOperation::Other) {
+        return Err(crate::proxy::image_forbidden());
+    }
     let CodexAccountOpSpec {
         request_id,
         op,

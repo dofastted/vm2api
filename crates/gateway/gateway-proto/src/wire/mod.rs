@@ -14,6 +14,35 @@ use gateway_ir::{
 };
 use http::{HeaderMap, StatusCode};
 use thiserror::Error;
+use uuid::Uuid;
+
+/// Clients persist items by ID, even across responses with the same upstream ID.
+#[derive(Debug)]
+pub struct ResponseIds(Uuid);
+
+impl Default for ResponseIds {
+    fn default() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl ResponseIds {
+    /// Resolve missing IDs before the same event reaches both history and client encoding.
+    pub fn resolve(&self, upstream: &str, prefix: &str, index: usize) -> String {
+        if upstream.trim().is_empty() {
+            return self.synth(prefix, index);
+        }
+        upstream.to_owned()
+    }
+
+    pub fn synth(&self, prefix: &str, index: usize) -> String {
+        use crate::crypto_util::{hex_encode_lower, sha256};
+
+        let seed = format!("gw-wire-id:{prefix}:{}:{index}", self.0);
+        let digest = sha256(seed.as_bytes());
+        format!("{prefix}{}", hex_encode_lower(&digest[..12]))
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum WireError {
