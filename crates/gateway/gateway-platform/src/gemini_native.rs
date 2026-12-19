@@ -27,22 +27,156 @@ pub use acp_budget::{
     AcpPromptOverflowPolicy, DEFAULT_MAX_ACP_OOM_TEXT_BYTES, DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES,
 };
 
+use crate::google_interactions::{
+    GoogleAiPlanConfig, GoogleAiPlanSystemPromptMode, GoogleInteractionsPayload,
+};
 use crate::{BuildError, DecodeError, OutboundRequest, PlatformBuilder, UpstreamEventDecoder};
 use compact_str::CompactString;
 use gateway_ir::{
     AttemptDraft, AttemptIdMap, CanonicalStreamError, DirectiveOrigin, DirectivePos, FlatBlock,
     FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatUsage, MediaKind, MediaSource,
-    ReminderWrapper, SealedBlob, SlotContext, TargetChannel, ThinkingMode, ToolChoice, VendorProto,
-    VendorSignature,
+    ReminderWrapper, SealedBlob, SlotContext, SystemDirective, TargetChannel, ThinkingMode,
+    ToolChoice, VendorProto, VendorSignature,
 };
+use gateway_proto::{PersonaHideConfig, PersonaResponseMaskConfig};
 use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static GEMINI_RESPONSE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub enum GeminiPromptPayload<'a> {
+    Crag(&'a GeminiNativePayload),
+    Plan(&'a GoogleAiPlanConfig, &'a GoogleInteractionsPayload),
+}
+
+// Keep part numbering identical in the builder and audit even when the draft includes
+// empty envelopes, official harness blocks or mid-turn reminders.
+fn rendered_directives(
+    draft: &AttemptDraft,
+    is_crag: bool,
+) -> impl Iterator<Item = (usize, &SystemDirective)> {
+    draft
+        .directives()
+        .iter()
+        .enumerate()
+        .filter(move |(_, dir)| {
+            if is_crag && matches!(dir.origin, DirectiveOrigin::OfficialHarness(_)) {
+                return false;
+            }
+            let (_, inner) = ReminderWrapper::detect_and_unwrap(dir.text.trim());
+            !inner.trim().is_empty()
+        })
+}
+
+/// The shared request is the pre-pool, pre-WAF parse of all inbound wire formats. It retains
+/// caller directives even when placement has since moved them to contents or stripped them.
+pub fn build_gemini_persona_mask_audit(
+    draft: &AttemptDraft,
+    payload: GeminiPromptPayload<'_>,
+) -> (Option<PersonaHideConfig>, Option<PersonaResponseMaskConfig>) {
+    if draft.gateway_injected_system_indices.is_empty() {
+        return (None, None);
+    }
+    // An override replaces the entire source, even if its replacement happens to contain
+    // a copy of the previous prompt. Prepend/append retain the original instruction.
+    let mut crag_parts = match payload {
+        GeminiPromptPayload::Plan(cfg, _)
+            if cfg.system_prompt_mode == GoogleAiPlanSystemPromptMode::Override =>
+        {
+            return (None, None);
+        }
+        GeminiPromptPayload::Plan(..) => None,
+        GeminiPromptPayload::Crag(body) => Some(
+            body.system_instruction
+                .as_ref()
+                .and_then(|sys| sys.get("parts"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        ),
+    };
+    let mut caller_texts: HashSet<_> = draft
+        .shared_base()
+        .directives
+        .iter()
+        .map(|dir| {
+            draft
+                .id_map
+                .restore_mapped_text_cow(dir.text.trim())
+                .into_owned()
+        })
+        .collect();
+    let mut injected_texts = Vec::new();
+    let mut injected_chars = 0;
+    let mut caller_chars = 0;
+    for (index, dir) in rendered_directives(draft, crag_parts.is_some()) {
+        // ACP trimming rewrites parts in place. It can shorten multiple parts in one
+        // pass, so consume one final part for every emitted leading directive.
+        let wire = match (&mut crag_parts, dir.position) {
+            (Some(parts), DirectivePos::Leading) => parts
+                .next()
+                .and_then(|p| p.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim(),
+            _ => dir.text.trim(),
+        };
+        if wire.is_empty() {
+            continue;
+        }
+        // Responses have placeholders restored before masking. Usage, in contrast, is
+        // measured on the exact redacted text that reached the provider.
+        let restored = draft.id_map.restore_mapped_text_cow(wire).into_owned();
+        if draft.gateway_injected_system_indices.contains(&index) {
+            if let GeminiPromptPayload::Plan(_, body) = payload
+                && !body
+                    .system_instruction
+                    .as_deref()
+                    .is_some_and(|system| system.contains(wire))
+            {
+                continue;
+            }
+            injected_chars += wire.encode_utf16().count();
+            injected_texts.push(restored);
+        } else {
+            caller_chars += wire.encode_utf16().count();
+            caller_texts.insert(restored);
+        }
+    }
+    if injected_texts.is_empty() {
+        return (None, None);
+    }
+    // Placement wraps relocated caller system text in its own first-turn item.
+    for item in draft.items().iter().take_while(|item| item.turn_index == 0) {
+        if item.is_system_context
+            && let FlatBlock::Text { text, .. } = &item.block
+            && let Some((_, body)) = text.split_once('\n')
+            && let Some((body, _)) = body.rsplit_once('\n')
+        {
+            caller_chars += body.encode_utf16().count();
+            caller_texts.insert(draft.id_map.restore_mapped_text_cow(body).into_owned());
+        }
+    }
+    let estimate = |chars: usize| {
+        (chars as f64 / crate::cc_native::PERSONA_HIDE_TOKEN_CHAR_DIVISOR).floor() as u64
+    };
+    let tokens = estimate(injected_chars);
+    // Gemini implicitly caches the prefix. The shared deduction falls back to uncached
+    // input on cold turns and caps the deduction at the cache size on warm turns.
+    let hide = (tokens > 0).then(|| PersonaHideConfig {
+        official: tokens,
+        cache_hide: tokens,
+        cache_read_only: true,
+        min_input_tokens: estimate(caller_chars),
+        ..Default::default()
+    });
+    let mask = PersonaResponseMaskConfig::build(&injected_texts, &caller_texts, "", false);
+    (hide, mask)
+}
 
 /// Generates a unique opaque 22-char base64url Gemini `responseId` fallback
 /// (matching official Gemini `responseId` shape; never static `"msg_gemini"`).
@@ -285,20 +419,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
         let mut sys_parts: Vec<Value> = Vec::new();
         let mut mid_turn_reminders: HashMap<usize, Vec<String>> = HashMap::new();
 
-        for dir in draft.directives() {
-            // Defense-in-depth (`BUG-G1`): never forward or wrap inbound `OfficialHarness`
-            // directives (or WAF-stripped empty / empty-envelope directives) onto `GeminiCrag`.
-            if is_crag && matches!(dir.origin, DirectiveOrigin::OfficialHarness(_)) {
-                continue;
-            }
-            let trimmed = dir.text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let (_, unwrapped_inner) = ReminderWrapper::detect_and_unwrap(trimmed);
-            if unwrapped_inner.trim().is_empty() {
-                continue;
-            }
+        for (_, dir) in rendered_directives(draft, is_crag) {
             match dir.position {
                 DirectivePos::Leading => {
                     let rendered = if dir.wrapper == ReminderWrapper::Plain {

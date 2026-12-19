@@ -202,6 +202,7 @@ impl FailoverRunner {
             TargetChannel::CcNativeCrag
                 | TargetChannel::CcNativeShm
                 | TargetChannel::GeminiCrag
+                | TargetChannel::GoogleAiPlan
                 | TargetChannel::ApiDirect(WireProtocol::Anthropic)
         ) {
             apply_pool_prompt_policy_to_draft(
