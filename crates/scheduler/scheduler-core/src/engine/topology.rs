@@ -259,7 +259,7 @@ impl SchedulerEngine {
                 merged.overlay_added_models,
                 bypass_set.clone(),
             );
-            self.config.store(Arc::new(indexed));
+            self.publish_snapshot(indexed);
             self.bootstrapped.store(true, Ordering::Release);
             (node_meta, bypass_set)
         };
@@ -428,7 +428,7 @@ impl SchedulerEngine {
                 bypass_set.clone(),
             );
             let (evict_nodes, evict_pool_nodes) = compute_snapshot_evictions(&cur, &indexed);
-            self.config.store(Arc::new(indexed));
+            self.publish_snapshot(indexed);
             if has_nodes {
                 self.bootstrapped.store(true, Ordering::Release);
             }
@@ -514,7 +514,7 @@ impl SchedulerEngine {
                 .as_ref()
                 .map(|q| q.quota.daily_session_gate.reset_timezone.clone())
                 .unwrap_or_else(|| CompactString::const_new("UTC"));
-            self.config.store(Arc::new(indexed));
+            self.publish_snapshot(indexed);
             (daily_tz, node_meta, bypass_set)
         };
 
@@ -906,7 +906,7 @@ impl SchedulerEngine {
             );
             let cred_health_policy = indexed.raw.credential_health;
             let (evict_nodes, evict_pool_nodes) = compute_snapshot_evictions(&cur, &indexed);
-            self.config.store(Arc::new(indexed));
+            self.publish_snapshot(indexed);
             self.bootstrapped.store(true, Ordering::Release);
             self.control_plane_bootstrapped
                 .store(true, Ordering::Release);
@@ -994,6 +994,18 @@ impl SchedulerEngine {
         }
         self.dataplane_owned_node_types
             .store(mask, Ordering::Release);
+    }
+
+    fn publish_snapshot(&self, indexed: IndexedSnapshot) {
+        // Bind under each node lock before publishing. Old snapshots must pass both
+        // the node and snapshot checks during this interval.
+        for node in &indexed.raw.nodes {
+            if let Some(grant) = indexed.codex_grant(&node.node_key) {
+                self.get_or_ensure_node_state(&node.node_key)
+                    .bind_codex_grant(grant);
+            }
+        }
+        self.config.store(Arc::new(indexed));
     }
 
     #[inline]
@@ -1094,9 +1106,10 @@ impl SchedulerEngine {
                 source,
                 now,
                 node_cfg.and_then(|node| node.account_session_key.as_ref()),
-                || {
+                |state| {
                     grant.is_none_or(|expected| {
-                        snap.codex_grant(&upd.node_key).as_ref() == Some(expected)
+                        state.codex_grant.as_ref() == Some(expected)
+                            && snap.codex_grant(&upd.node_key).as_ref() == Some(expected)
                             && self.config.load().codex_grant(&upd.node_key).as_ref()
                                 == Some(expected)
                     })

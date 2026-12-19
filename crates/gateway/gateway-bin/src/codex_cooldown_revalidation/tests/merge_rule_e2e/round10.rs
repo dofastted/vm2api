@@ -220,3 +220,52 @@ async fn obs_role() {
     );
     assert!(gate_reached(&engine));
 }
+
+fn versioned(account: &str, version: u64) -> Value {
+    let mut vm = codex_vm_with_account(account);
+    vm["codex"]["_token_version"] = json!(version);
+    vm
+}
+
+async fn replace(pg: &vm2_store::Store, _vm: &Value) {
+    let _ = pg
+        .codex_slot_runtime()
+        .delete("vm-test")
+        .await
+        .unwrap()
+        .into_parts();
+}
+
+fn rotate(engine: &SchedulerEngine, vm: &Value, row: Option<Value>, now: u64) {
+    let next = boot_standby(vm, row.as_ref(), now).0;
+    assert!(
+        engine
+            .sync_config(scheduler_proto::ConfigSyncRequest {
+                config_version: engine.config_snapshot().config_version() + 1,
+                config_snapshot: next.config_snapshot().raw.clone()
+            })
+            .applied
+    );
+    seed_scheduler_from_codex_slots(engine, [(vm.clone(), row)], now as i64);
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn obs_grant_confirmed() {
+    let _guard = PG_SLOT.lock().await;
+    for account in ["fake-b", ""] {
+        let pg = fresh_database(CLOCK_T0 + 1).await.unwrap();
+        let (engine, clock) = boot_standby(&versioned(account, 2), None, CLOCK_T0);
+        write_five(&engine, Some(&pg), &mut None, 100).await;
+        assert!(gate_reached(&engine));
+        let vm = versioned(account, 3);
+        replace(&pg, &vm).await;
+        clock.set(CLOCK_T0 + 1);
+        rotate(&engine, &vm, None, CLOCK_T0 + 1);
+        assert!(!gate_reached(&engine));
+        assert_eq!(
+            round5::panel_windows(&engine, &vm, None, CLOCK_T0 + 1).0,
+            None
+        );
+    }
+}

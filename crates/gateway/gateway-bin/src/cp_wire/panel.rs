@@ -702,10 +702,10 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
                 let mut vm =
                     vm2_schedcfg::codex::merge_codex_runtime_into_vm(&val, rt.as_ref(), now);
                 if let Some(live) = &self.live {
-                    let account = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm);
+                    let grant = vm2_schedcfg::codex::quota_grant(&vm);
                     let samples = live
                         .engine
-                        .codex_panel_samples(&format!("codex_vm:{id}"), &account);
+                        .codex_panel_samples(&format!("codex_vm:{id}"), &grant);
                     apply_codex_samples(&mut vm, samples, now);
                 }
                 out.push(vm);

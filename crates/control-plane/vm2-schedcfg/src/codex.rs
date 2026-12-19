@@ -77,6 +77,13 @@ pub fn resolve_codex_account_session_key(vm: &Value) -> String {
     String::new()
 }
 
+pub fn quota_grant(vm: &Value) -> scheduler_proto::CodexGrant {
+    scheduler_proto::CodexGrant {
+        account_key: resolve_codex_account_session_key(vm).into(),
+        version: grant_version(vm),
+    }
+}
+
 pub fn grant_version(vm: &Value) -> Option<u64> {
     let version = vm.pointer("/codex/_token_version")?.as_f64()?;
     (version >= 0.0 && version.fract() == 0.0).then_some(version as u64)

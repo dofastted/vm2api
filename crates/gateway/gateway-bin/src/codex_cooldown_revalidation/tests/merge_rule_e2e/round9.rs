@@ -176,10 +176,10 @@ async fn extra4703_panel_reset() {
     }
     let saved = committed(pg.as_ref(), &mut row).await;
     let mut view = vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, Some(&saved), now as f64);
-    let account = vm2_schedcfg::codex::resolve_codex_account_session_key(&view);
+    let grant = vm2_schedcfg::codex::quota_grant(&view);
     crate::cp_wire::panel::apply_codex_samples(
         &mut view,
-        engine.codex_panel_samples(NODE_KEY, &account),
+        engine.codex_panel_samples(NODE_KEY, &grant),
         now as f64,
     );
     let win = view["codex"]["usage"]["windows"]
