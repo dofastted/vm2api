@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent } from 'react'
+import { useEffect, useState, type MouseEvent, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { HealthFinding, Vm } from '@/types/panel-vm'
 import { Activity, ExternalLink, RefreshCw, ShieldAlert } from 'lucide-react'
@@ -46,6 +46,7 @@ type HealthEvidenceDialogProps = {
   onOpenChange: (open: boolean) => void
   canRecover?: boolean
   canUnban?: boolean
+  extraActions?: ReactNode
 }
 
 const PILL_CLS =
@@ -187,6 +188,7 @@ export function HealthEvidenceDialog({
   onOpenChange,
   canRecover = false,
   canUnban = false,
+  extraActions,
 }: HealthEvidenceDialogProps) {
   const now = useNow()
   const qc = useQueryClient()
@@ -506,8 +508,9 @@ export function HealthEvidenceDialog({
 
           {errBanner}
 
-          {showRecover || showUnban ? (
+          {showRecover || showUnban || extraActions ? (
             <div className='mt-2 flex flex-wrap items-center justify-end gap-2 border-t pt-3'>
+              {extraActions}
               {showRecover ? (
                 <Button
                   size='sm'
