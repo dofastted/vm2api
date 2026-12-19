@@ -134,7 +134,7 @@ describe('API key limit payload', () => {
     ).toThrow('宿主机 OAuth')
   })
 
-  it('keeps request and USD quotas separate', () => {
+  it('keeps request and USD quotas separate and strips VM pins for api-only keys', () => {
     expect(keyLimitsPayload(draft, 'create')).toEqual({
       name: 'ops',
       category: 'api',
@@ -144,8 +144,15 @@ describe('API key limit payload', () => {
       rpm: 60,
       expires_in_days: 30,
       group_type: 'anthropic',
-      allowed_vms: ['vm-01'],
+      allowed_vms: [],
       allowed_models: [],
+    })
+    expect(
+      keyLimitsPayload({ ...draft, category: 'oauth' }, 'create')
+    ).toMatchObject({
+      category: 'oauth',
+      group_type: 'anthropic',
+      allowed_vms: ['vm-01'],
     })
   })
 
@@ -176,10 +183,12 @@ describe('API key limit payload', () => {
     ).toThrow('最多 200 个')
   })
 
-  it('sends category and permission fields only for admins', () => {
+  it('sends category and permission fields only for admins and strips cross-platform dirty pins', () => {
     const adminPayload = keyLimitsPayload(
       {
         ...draft,
+        category: 'all',
+        group_type: 'all',
         permission_tier: 'tenant',
         owner_id: 'u_alice',
         allowed_endpoints: ['ep_1', 'ep_1', ' ep_2 '],
@@ -189,11 +198,70 @@ describe('API key limit payload', () => {
       { isAdmin: true }
     )
     expect(adminPayload).toMatchObject({
-      category: 'api',
+      category: 'all',
       permission_tier: 'tenant',
       owner_id: 'u_alice',
       allowed_endpoints: ['ep_1', 'ep_2'],
       allowed_gemini_envs: ['gem_1'],
+    })
+
+    // Cross-platform dirty pins are stripped cleanly:
+    // - oauth + openai drops allowed_endpoints & allowed_gemini_envs
+    // - api drops allowed_vms & allowed_gemini_envs
+    // - resource + all preserves allowed_vms
+    expect(
+      keyLimitsPayload(
+        {
+          ...draft,
+          category: 'oauth',
+          group_type: 'openai',
+          allowed_vms: ['vm-codex-1'],
+          allowed_endpoints: ['ep_1'],
+          allowed_gemini_envs: ['gem_1'],
+        },
+        'create',
+        { isAdmin: true }
+      )
+    ).toMatchObject({
+      category: 'oauth',
+      group_type: 'openai',
+      allowed_vms: ['vm-codex-1'],
+      allowed_endpoints: [],
+      allowed_gemini_envs: [],
+    })
+    expect(
+      keyLimitsPayload(
+        {
+          ...draft,
+          category: 'api',
+          group_type: 'openai',
+          allowed_vms: ['vm-codex-1'],
+          allowed_gemini_envs: ['gem_1'],
+        },
+        'create',
+        { isAdmin: true }
+      )
+    ).toMatchObject({
+      category: 'api',
+      allowed_vms: [],
+      allowed_gemini_envs: [],
+    })
+    expect(
+      keyLimitsPayload(
+        {
+          ...draft,
+          category: 'oauth',
+          permission_tier: 'resource',
+          group_type: 'all',
+          allowed_vms: ['vm-claude-1', 'vm-codex-1'],
+        },
+        'create',
+        { isAdmin: true }
+      )
+    ).toMatchObject({
+      permission_tier: 'resource',
+      group_type: 'all',
+      allowed_vms: ['vm-claude-1', 'vm-codex-1'],
     })
 
     const nonAdmin = keyLimitsPayload(

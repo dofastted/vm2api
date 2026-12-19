@@ -613,13 +613,23 @@ pub fn normalize_multi_tier_key_config(
     } else {
         cur.allowed_endpoints.clone()
     };
-    let allowed_gemini_envs = if category == "api" {
-        Vec::new()
-    } else if has_gemini {
-        parse_allowed_vms(get(input, "allowed_gemini_envs"))
+    let eff_group_type = if has_own(input, "group_type") && !empty_or_null(get(input, "group_type"))
+    {
+        normalize_group_type(get(input, "group_type"), Some(&cur.group_type))
+            .unwrap_or_else(|| cur.group_type.clone())
+    } else if partial {
+        cur.group_type.clone()
     } else {
-        cur.allowed_gemini_envs.clone()
+        "all".to_owned()
     };
+    let allowed_gemini_envs =
+        if category == "api" || matches!(eff_group_type.as_str(), "openai" | "anthropic") {
+            Vec::new()
+        } else if has_gemini {
+            parse_allowed_vms(get(input, "allowed_gemini_envs"))
+        } else {
+            cur.allowed_gemini_envs.clone()
+        };
     Ok(TierConfig {
         permission_tier: tier,
         owner_id,
@@ -805,7 +815,7 @@ pub fn normalize_key_pool_binding_input(
     let mode = if has_mode {
         normalize_pool_binding_mode(get(obj, "pool_binding_mode"), None)
     } else if partial {
-        Some(cur_mode)
+        Some(cur_mode.clone())
     } else {
         Some("legacy_scope".into())
     };
@@ -816,7 +826,15 @@ pub fn normalize_key_pool_binding_input(
         )
         .with_status(400));
     };
-    let raw_default: Option<Value> = if has_default {
+    let switching_to_legacy = has_mode
+        && mode == "legacy_scope"
+        && cur_mode == "strict_pool"
+        && !has_default
+        && !has_allowed
+        && !has_legacy;
+    let raw_default: Option<Value> = if switching_to_legacy {
+        None
+    } else if has_default {
         get(obj, "default_pool_id").cloned()
     } else if has_legacy {
         get(obj, "vm_pool_id").cloned()
@@ -832,7 +850,9 @@ pub fn normalize_key_pool_binding_input(
             (!s.is_empty()).then_some(s)
         }
     };
-    let mut allowed = if has_allowed {
+    let mut allowed = if switching_to_legacy {
+        Vec::new()
+    } else if has_allowed {
         parse_allowed_vms(get(obj, "allowed_pool_ids"))
     } else if partial {
         cur_bindings.to_vec()
@@ -942,4 +962,68 @@ pub fn normalize_key_allowed_models(v: Option<&Value>) -> KResult<Vec<String>> {
         return Err(invalid("allowed_models 最多 200 个"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_multi_tier_clears_stale_gemini_envs_for_openai_and_anthropic() {
+        let current = json!({
+            "category": "oauth",
+            "group_type": "gemini",
+            "permission_tier": "platform",
+            "allowed_gemini_envs": ["gem-1", "gem-2"]
+        });
+        let patch = json!({
+            "group_type": "openai",
+            "allowed_gemini_envs": ["gem-1"]
+        });
+        let cfg = normalize_multi_tier_key_config(&patch, true, Some(&current))
+            .expect("openai switch should normalize");
+        assert!(cfg.allowed_gemini_envs.is_empty());
+
+        let create_in = json!({
+            "category": "oauth",
+            "group_type": "anthropic",
+            "allowed_gemini_envs": ["gem-1"]
+        });
+        let created = normalize_multi_tier_key_config(&create_in, false, None)
+            .expect("anthropic create should normalize");
+        assert!(created.allowed_gemini_envs.is_empty());
+
+        let gem_in = json!({
+            "category": "oauth",
+            "group_type": "gemini",
+            "allowed_gemini_envs": ["gem-1"]
+        });
+        let gem = normalize_multi_tier_key_config(&gem_in, false, None)
+            .expect("gemini create should keep gemini envs");
+        assert_eq!(gem.allowed_gemini_envs, vec!["gem-1"]);
+    }
+
+    #[test]
+    fn switching_strict_pool_to_legacy_scope_clears_stale_pool_bindings() {
+        let current = json!({
+            "pool_binding_mode": "strict_pool",
+            "default_pool_id": "pool_a1b2c3d4",
+            "vm_pool_id": "pool_a1b2c3d4"
+        });
+        let cur_bindings = vec!["pool_a1b2c3d4".to_owned()];
+        let patch = json!({
+            "pool_binding_mode": "legacy_scope",
+            "group_type": "openai",
+            "allowed_vms": ["vm-05"]
+        });
+        let binding =
+            normalize_key_pool_binding_input(&patch, Some(&current), &cur_bindings, true, &|pid| {
+                pid == "pool_a1b2c3d4"
+            })
+            .expect("switch to legacy_scope should succeed")
+            .expect("should produce binding update");
+        assert_eq!(binding.pool_binding_mode, "legacy_scope");
+        assert_eq!(binding.default_pool_id, None);
+        assert!(binding.allowed_pool_ids.is_empty());
+    }
 }
