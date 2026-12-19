@@ -115,7 +115,6 @@ import {
 } from '@/components/ui/tooltip'
 import { ChoiceTiles } from '@/components/choice-tiles'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { Main } from '@/components/layout/main'
 import { SlotIdentity } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
 import { StatusMark } from '@/components/status-mark'
@@ -780,7 +779,12 @@ export function VmDetailBody({
   }, [pageTitle])
 
   return (
-    <Main fluid className='mx-auto w-full max-w-[1160px] space-y-5'>
+    <main
+      id='main-content'
+      tabIndex={-1}
+      data-layout='auto'
+      className='mx-auto w-full max-w-[1160px] min-w-0 space-y-5 px-3 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] outline-none sm:px-4 sm:pt-6 sm:pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))]'
+    >
       <div className='flex flex-wrap items-center gap-2'>
         <Button variant='ghost' size='sm' className='h-8 gap-1.5 px-2' asChild>
           <Link to='/vm'>
@@ -1986,6 +1990,6 @@ export function VmDetailBody({
           />
         </ConfirmDialog>
       </QueryGate>
-    </Main>
+    </main>
   )
 }
