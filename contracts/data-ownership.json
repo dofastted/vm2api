@@ -261,6 +261,16 @@
     "rust"
    ]
   },
+  "scheduler_seat_bindings": {
+   "writers": [
+    "rust"
+   ]
+  },
+  "scheduler_seat_revisions": {
+   "writers": [
+    "rust"
+   ]
+  },
   "scheduler_sticky_bindings": {
    "writers": [
     "node",
