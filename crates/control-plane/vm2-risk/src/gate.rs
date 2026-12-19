@@ -465,6 +465,7 @@ pub async fn commit_protocol_block(
                     preview: decision.preview.clone().filter(|p| !p.is_empty()),
                     expires_at: None,
                     signature: decision.signature.clone().filter(|s| !s.is_empty()),
+                    chunk_signatures: None,
                 })
                 .await;
         }
@@ -683,6 +684,7 @@ pub async fn remember_refusal(
                 Some(iso_from_ms(now + ttl as i64))
             },
             signature: refusal_prompt_signature(req.inbound, req.body),
+            chunk_signatures: None,
         })
         .await;
     if remembered.is_err() || !content_refusal || !input.device_block_enabled {

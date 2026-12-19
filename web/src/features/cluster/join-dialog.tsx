@@ -159,6 +159,7 @@ export function JoinVpsDialog({
         </DialogHeader>
 
         <form
+          autoComplete='off'
           onSubmit={(e) => {
             e.preventDefault()
             if (probe) {

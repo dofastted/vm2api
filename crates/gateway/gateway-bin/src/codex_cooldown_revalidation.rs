@@ -1392,18 +1392,12 @@ mod tests {
     }
 
     /// A store whose PG is unreachable: every runtime row read fails.
-    fn unreachable_store() -> vm2_store::Store {
+    fn unreachable_scheduler_store() -> std::sync::Arc<gateway_store::SchedulerPersistenceStore> {
         let pool = gateway_store::build_pg_pool("postgres://127.0.0.1:1/nonexistent", 1)
             .expect("lazy deadpool");
-        vm2_store::Store::new(
-            vm2_store::pool::Db::from_pool(pool),
-            std::sync::Arc::new(vm2_store::time::SystemClock),
-            vm2_store::config::CacheConfig {
-                disabled: true,
-                ..vm2_store::config::CacheConfig::from_env()
-            },
-            vm2_store::secure::SecretBox::new(None),
-        )
+        std::sync::Arc::new(gateway_store::SchedulerPersistenceStore::new(
+            gateway_store::StoreDatabase::Postgres(pool),
+        ))
     }
 
     /// A vms dir holding one slot record; removed by the caller.
@@ -2079,7 +2073,7 @@ mod tests {
 
         let newer = persisted_codex_vm("vm-test", now - 60_000, 88.0, 41.0);
         let dir = vms_dir_with("promotion-reseed", &newer);
-        let store = unreachable_store();
+        let store = unreachable_scheduler_store();
         let dataplane = crate::config::DataplanePlatforms {
             codex: true,
             ..crate::config::DataplanePlatforms::off()
@@ -2149,7 +2143,7 @@ mod tests {
         let seed = tokio::spawn(
             crate::control_plane::seed_scheduler_codex_quota_when_topology_ready(
                 std::sync::Arc::clone(&engine),
-                unreachable_store(),
+                unreachable_scheduler_store(),
                 dir.to_str().unwrap().to_owned(),
             ),
         );

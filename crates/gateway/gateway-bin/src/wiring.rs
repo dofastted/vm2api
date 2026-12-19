@@ -1549,7 +1549,8 @@ impl RustTopologyController {
     }
 
     async fn sync_topology_locked(&self, reason: &str) -> bool {
-        let cur_engine_ver = self.inner.engine.config_snapshot().config_version();
+        let previous = self.inner.engine.config_snapshot();
+        let cur_engine_ver = previous.config_version();
         let next_ver = self
             .inner
             .version
@@ -1583,6 +1584,20 @@ impl RustTopologyController {
             config_snapshot: snap,
         });
         if res.ok && res.applied {
+            // Quota is omitted from regular telemetry. Seed only newly configured or
+            // account-switched Codex slots so a failed initial sync, a later import,
+            // or an account switch recovers persisted quota readings.
+            if self.inner.dataplane_platforms.codex {
+                let current = self.inner.engine.config_snapshot();
+                seed_newly_configured_codex_slots(
+                    &self.inner.engine,
+                    &previous,
+                    &current,
+                    &gathered.raw_by_id,
+                    &gathered.input.codex_runtime,
+                    now_u64 as i64,
+                );
+            }
             self.inner
                 .version
                 .store(res.config_version, Ordering::Release);
@@ -1695,11 +1710,44 @@ pub(crate) fn build_anthropic_quota_persist_hook(
     })
 }
 
+pub(crate) fn seed_newly_configured_codex_slots(
+    engine: &SchedulerEngine,
+    previous: &scheduler_core::snapshot::IndexedSnapshot,
+    current: &scheduler_core::snapshot::IndexedSnapshot,
+    raw_by_id: &HashMap<String, Value>,
+    codex_runtime: &HashMap<String, Value>,
+    now_ms: i64,
+) -> usize {
+    let slots = raw_by_id.iter().filter_map(|(id, vm)| {
+        let key = format!("codex_vm:{id}");
+        let node = current.get_node(&key)?;
+        if previous
+            .get_node(&key)
+            .is_some_and(|old| old.account_session_key == node.account_session_key)
+        {
+            return None;
+        }
+        Some((vm.clone(), codex_runtime.get(id).cloned()))
+    });
+    let seeded =
+        crate::codex_cooldown_revalidation::seed_scheduler_from_codex_slots(engine, slots, now_ms);
+    if seeded > 0 {
+        info!(
+            seeded,
+            "[quota] persisted Codex readings seeded into the scheduler"
+        );
+    }
+    seeded
+}
+
 pub(crate) fn merge_codex_runtime_event(
     target: &mut CodexRuntimePersistEvent,
-    incoming: CodexRuntimePersistEvent,
+    mut incoming: CodexRuntimePersistEvent,
 ) {
-    target.observed_at_ms = target.observed_at_ms.max(incoming.observed_at_ms);
+    if incoming.observed_at_ms < target.observed_at_ms {
+        std::mem::swap(target, &mut incoming);
+    }
+    target.observed_at_ms = incoming.observed_at_ms;
     for (k, v) in incoming.extra_patch {
         target.extra_patch.insert(k, v);
     }
@@ -1722,7 +1770,27 @@ pub(crate) fn merge_codex_runtime_event(
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
     };
+    if let Some(until) = target.limited_until_ms
+        && target.extra_patch.contains_key("codex_limited_until")
+    {
+        target.extra_patch.insert(
+            "codex_limited_until".to_owned(),
+            Value::String(vm2_store::jscompat_local::iso_from_ms(until as i64)),
+        );
+    }
     target.critical |= incoming.critical;
+}
+
+fn credits_value_fetched_at_ms(v: Option<&Value>) -> Option<i64> {
+    let raw = v?.as_object()?.get("fetched_at")?;
+    match raw {
+        Value::Number(n) => n
+            .as_f64()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| f as i64),
+        Value::String(s) => vm2_store::jscompat_local::parse_date_ms(s).filter(|ms| *ms > 0),
+        _ => None,
+    }
 }
 
 fn credits_value_is_spendable(v: Option<&Value>) -> Option<bool> {
@@ -1795,44 +1863,122 @@ pub(crate) fn apply_codex_runtime_event_to_record(
     if !rec.extra.is_object() {
         rec.extra = Value::Object(Map::new());
     }
-    // Window by window (#4635 review P1-3): a frame without one of the standard windows keeps
-    // the row's reading of it, with that reading's own sample time.
-    rec.extra = Value::Object(vm2_schedcfg::codex::merge_codex_extra(
-        Some(&rec.extra),
-        &ev.extra_patch,
-    ));
-    if let Some(pct) = ev.used_5h_pct {
-        rec.used_5h_pct = Some(pct);
-    }
-    if let Some(pct) = ev.used_7d_pct {
-        rec.used_7d_pct = Some(pct);
-    }
-    if let Some(ms) = ev.reset_5h_at_ms {
-        rec.reset_5h_at = Some(vm2_store::jscompat_local::iso_from_ms(ms as i64));
-    }
-    if let Some(ms) = ev.reset_7d_at_ms {
-        rec.reset_7d_at = Some(vm2_store::jscompat_local::iso_from_ms(ms as i64));
-    }
-    let mut credits_spendable_changed = false;
-    if let Some(ref credits) = ev.credits {
-        let prev_spendable = credits_value_is_spendable(rec.credits.as_ref());
-        let next_spendable = Some(credits.is_spendable());
-        if prev_spendable != next_spendable {
-            credits_spendable_changed = true;
+
+    // The write-behind queue can drain after a newer explicit refresh committed.
+    // Compare each domain by its own sample time (#4635) instead of the row-level
+    // `usage_updated_at`, so a `codex_limited_until`-only 429 cannot block a newer
+    // window reading and a stale window reading cannot overwrite a newer refresh.
+    let existing_window_ms =
+        vm2_schedcfg::codex::codex_window_reading_sampled_ms(&rec.extra, ev.observed_at_ms as f64)
+            .or_else(|| {
+                let rec_has_window = rec.used_5h_pct.is_some()
+                    || rec.used_7d_pct.is_some()
+                    || rec.reset_5h_at.is_some()
+                    || rec.reset_7d_at.is_some();
+                if !rec_has_window {
+                    return None;
+                }
+                rec.usage_updated_at
+                    .as_deref()
+                    .and_then(vm2_store::jscompat_local::parse_date_ms)
+            });
+    let ev_has_window = ev.used_5h_pct.is_some()
+        || ev.used_7d_pct.is_some()
+        || ev.reset_5h_at_ms.is_some()
+        || ev.reset_7d_at_ms.is_some()
+        || ev.extra_patch.keys().any(|k| k != "codex_limited_until");
+    let ev_window_ms = ev
+        .extra_patch
+        .get("codex_usage_updated_at")
+        .and_then(Value::as_str)
+        .and_then(vm2_store::jscompat_local::parse_date_ms)
+        .map_or(ev.observed_at_ms as i64, |ts| {
+            ts.min(ev.observed_at_ms as i64)
+        });
+    let apply_window =
+        ev_has_window && existing_window_ms.is_none_or(|existing_ms| ev_window_ms >= existing_ms);
+
+    if apply_window {
+        // Window by window (#4635 review P1-3): a frame without one of the standard windows
+        // keeps the row's reading of it, with that reading's own sample time.
+        let mut patch = ev.extra_patch.clone();
+        patch.remove("codex_limited_until");
+        rec.extra = Value::Object(vm2_schedcfg::codex::merge_codex_extra(
+            Some(&rec.extra),
+            &patch,
+        ));
+        if let Some(pct) = ev.used_5h_pct {
+            rec.used_5h_pct = Some(pct);
         }
-        rec.credits = Some(serde_json::json!({
-            "has_credits": credits.has_credits,
-            "unlimited": credits.unlimited,
-            "balance": credits.balance.as_deref(),
-            "fetched_at": credits.fetched_at_ms,
-        }));
+        if let Some(pct) = ev.used_7d_pct {
+            rec.used_7d_pct = Some(pct);
+        }
+        if let Some(ms) = ev.reset_5h_at_ms {
+            rec.reset_5h_at = Some(vm2_store::jscompat_local::iso_from_ms(ms as i64));
+        }
+        if let Some(ms) = ev.reset_7d_at_ms {
+            rec.reset_7d_at = Some(vm2_store::jscompat_local::iso_from_ms(ms as i64));
+        }
     }
-    if let Some(ms) = ev.limited_until_ms {
-        let ms_i64 = ms as i64;
-        rec.limited_until_ms = Some(rec.limited_until_ms.map_or(ms_i64, |prev| prev.max(ms_i64)));
+
+    let mut credits_spendable_changed = false;
+    let mut apply_credits = false;
+    if let Some(ref credits) = ev.credits {
+        let existing_credits_ms = credits_value_fetched_at_ms(rec.credits.as_ref())
+            .or_else(|| rec.credits.as_ref().and(existing_window_ms));
+        let ev_credits_ms = if credits.fetched_at_ms > 0 {
+            credits.fetched_at_ms as i64
+        } else {
+            ev.observed_at_ms as i64
+        };
+        if existing_credits_ms.is_none_or(|existing_ms| ev_credits_ms >= existing_ms) {
+            apply_credits = true;
+            let prev_spendable = credits_value_is_spendable(rec.credits.as_ref());
+            let next_spendable = Some(credits.is_spendable());
+            if prev_spendable != next_spendable {
+                credits_spendable_changed = true;
+            }
+            rec.credits = Some(serde_json::json!({
+                "has_credits": credits.has_credits,
+                "unlimited": credits.unlimited,
+                "balance": credits.balance.as_deref(),
+                "fetched_at": credits.fetched_at_ms,
+            }));
+        }
     }
+
+    let incoming_limited_ms = ev.limited_until_ms.map(|ms| ms as i64).or_else(|| {
+        ev.extra_patch
+            .get("codex_limited_until")
+            .and_then(Value::as_str)
+            .and_then(vm2_store::jscompat_local::parse_date_ms)
+    });
+    let apply_limited = incoming_limited_ms.is_some()
+        && existing_window_ms.is_none_or(|existing_ms| ev.observed_at_ms as i64 >= existing_ms);
+    if apply_limited && let Some(ms_i64) = incoming_limited_ms {
+        let existing_limited_ms = rec.limited_until_ms.or_else(|| {
+            rec.extra
+                .get("codex_limited_until")
+                .and_then(Value::as_str)
+                .and_then(vm2_store::jscompat_local::parse_date_ms)
+        });
+        let next_until = existing_limited_ms.map_or(ms_i64, |prev| prev.max(ms_i64));
+        if ev.limited_until_ms.is_some() {
+            rec.limited_until_ms = Some(next_until);
+        }
+        if ev.extra_patch.contains_key("codex_limited_until")
+            && let Some(obj) = rec.extra.as_object_mut()
+        {
+            obj.insert(
+                "codex_limited_until".to_owned(),
+                Value::String(vm2_store::jscompat_local::iso_from_ms(next_until)),
+            );
+        }
+    }
+
     let mut cleared_refresh_error = false;
-    if (rec.refresh_error.is_some() || rec.refresh_error_at.is_some())
+    if (apply_window || apply_credits)
+        && (rec.refresh_error.is_some() || rec.refresh_error_at.is_some())
         && codex_runtime_event_has_valid_quota_or_credits(ev)
         && codex_runtime_event_observed_after_refresh_error(&rec, ev.observed_at_ms)
     {
@@ -1840,8 +1986,19 @@ pub(crate) fn apply_codex_runtime_event_to_record(
         rec.refresh_error_at = None;
         cleared_refresh_error = true;
     }
+
+    if !apply_window && !apply_credits && !apply_limited && !cleared_refresh_error {
+        return (rec, false);
+    }
+
     let observed_iso = vm2_store::jscompat_local::iso_from_ms(ev.observed_at_ms as i64);
-    rec.usage_updated_at = Some(observed_iso.clone());
+    let existing_usage_ms = rec
+        .usage_updated_at
+        .as_deref()
+        .and_then(vm2_store::jscompat_local::parse_date_ms);
+    if existing_usage_ms.is_none_or(|existing_ms| ev.observed_at_ms as i64 >= existing_ms) {
+        rec.usage_updated_at = Some(observed_iso.clone());
+    }
     // Ensure `updated_at >= existing.updated_at` so `WHERE updated_at <= EXCLUDED.updated_at` never drops our write.
     if rec.updated_at.as_str() < observed_iso.as_str() {
         rec.updated_at = observed_iso;
@@ -2051,6 +2208,26 @@ impl CodexPerSlotRefresher {
         None
     }
 
+    pub(crate) fn token_url(&self) -> &str {
+        &self.token_url
+    }
+
+    pub(crate) fn slot_lock(&self, vm_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks
+            .entry(vm_id.trim().to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub(crate) fn record_rotation(&self, vm_id: &str, access_token: &str) {
+        let vm_id = vm_id.trim();
+        let access_token = access_token.trim();
+        if !vm_id.is_empty() && !access_token.is_empty() {
+            self.recent_rotations
+                .insert(vm_id.to_owned(), (access_token.to_owned(), Self::now_ms()));
+        }
+    }
+
     pub(crate) async fn refresh_per_slot(&self, vm_id: &str) -> CodexAccessRefreshOutcome {
         let vm_id = vm_id.trim();
         if vm_id.is_empty() {
@@ -2063,11 +2240,7 @@ impl CodexPerSlotRefresher {
         let (pre_lock_access, _) =
             Self::first_account_tokens(&read_codex_accounts(&self.project_root, vm_id));
 
-        let lock = self
-            .locks
-            .entry(vm_id.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
+        let lock = self.slot_lock(vm_id);
         let _guard = lock.lock().await;
 
         let mut accounts = read_codex_accounts(&self.project_root, vm_id);
@@ -2329,6 +2502,7 @@ pub struct WiredGatewayRuntime {
     pub price_catalog: Arc<PriceCatalog>,
     pub direct_dialer: Arc<ClusterDirectDialer>,
     pub agent_sessions: Arc<AgentSessionClient>,
+    pub(crate) codex_per_slot_refresher: Arc<CodexPerSlotRefresher>,
     engine: Arc<SchedulerEngine>,
     vm2_risk_engine: Arc<Vm2RiskEngine>,
     rust_topology_controller: Option<RustTopologyController>,
@@ -2506,7 +2680,7 @@ impl WiredGatewayRuntime {
         .with_observability(store.observability.clone())
         .with_codex_runtime_persist_hook(codex_runtime_persist_hook)
         .with_anthropic_quota_persist_hook(anthropic_quota_persist_hook)
-        .with_codex_per_slot_refresh_hook(codex_per_slot_refresher.as_hook());
+        .with_codex_per_slot_refresh_hook(Arc::clone(&codex_per_slot_refresher).as_hook());
         if let Some(ref gap_cli) = google_ai_plan_client {
             failover_builder = failover_builder.with_google_ai_plan_client(Arc::clone(gap_cli));
         }
@@ -2956,6 +3130,7 @@ impl WiredGatewayRuntime {
             price_catalog,
             direct_dialer,
             agent_sessions,
+            codex_per_slot_refresher,
             engine,
             vm2_risk_engine,
             rust_topology_controller,
@@ -4145,5 +4320,416 @@ mod tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn codex_runtime_merge_preserves_newer_event_when_older_arrives_later() {
+        let t0 = 1_900_000_000_000u64;
+        let t_old = t0;
+        let t_new = t0 + 5_000;
+
+        let mut target = CodexRuntimePersistEvent {
+            vm_id: CompactString::const_new("vm-order"),
+            observed_at_ms: t_new,
+            extra_patch: {
+                let mut m = Map::new();
+                m.insert("codex_primary_used_percent".into(), serde_json::json!(88.0));
+                m.insert(
+                    "codex_usage_updated_at".into(),
+                    serde_json::json!(vm2_store::jscompat_local::iso_from_ms(t_new as i64)),
+                );
+                m.insert(
+                    "codex_limited_until".into(),
+                    serde_json::json!(vm2_store::jscompat_local::iso_from_ms(
+                        (t_new + 60_000) as i64
+                    )),
+                );
+                m
+            },
+            used_5h_pct: Some(88.0),
+            used_7d_pct: None,
+            reset_5h_at_ms: Some(t_new + 18_000_000),
+            reset_7d_at_ms: None,
+            credits: None,
+            limited_until_ms: Some(t_new + 60_000),
+            critical: false,
+        };
+        let older_incoming = CodexRuntimePersistEvent {
+            vm_id: CompactString::const_new("vm-order"),
+            observed_at_ms: t_old,
+            extra_patch: {
+                let mut m = Map::new();
+                m.insert("codex_primary_used_percent".into(), serde_json::json!(12.0));
+                m.insert(
+                    "codex_secondary_used_percent".into(),
+                    serde_json::json!(33.0),
+                );
+                m.insert(
+                    "codex_usage_updated_at".into(),
+                    serde_json::json!(vm2_store::jscompat_local::iso_from_ms(t_old as i64)),
+                );
+                m.insert(
+                    "codex_limited_until".into(),
+                    serde_json::json!(vm2_store::jscompat_local::iso_from_ms(
+                        (t_old + 600_000) as i64
+                    )),
+                );
+                m
+            },
+            used_5h_pct: Some(12.0),
+            used_7d_pct: Some(33.0),
+            reset_5h_at_ms: Some(t_old + 18_000_000),
+            reset_7d_at_ms: Some(t_old + 604_800_000),
+            credits: None,
+            limited_until_ms: Some(t_old + 600_000),
+            critical: true,
+        };
+
+        merge_codex_runtime_event(&mut target, older_incoming);
+        assert_eq!(target.observed_at_ms, t_new);
+        assert_eq!(target.used_5h_pct, Some(88.0));
+        assert_eq!(target.used_7d_pct, Some(33.0));
+        assert_eq!(
+            target.extra_patch.get("codex_primary_used_percent"),
+            Some(&serde_json::json!(88.0))
+        );
+        assert_eq!(
+            target.extra_patch.get("codex_secondary_used_percent"),
+            Some(&serde_json::json!(33.0))
+        );
+        assert_eq!(
+            target.extra_patch.get("codex_usage_updated_at"),
+            Some(&serde_json::json!(vm2_store::jscompat_local::iso_from_ms(
+                t_new as i64
+            )))
+        );
+        // `limited_until_ms` and `codex_limited_until` keep the monotonic max.
+        assert_eq!(target.limited_until_ms, Some(t_old + 600_000));
+        assert_eq!(
+            target.extra_patch.get("codex_limited_until"),
+            Some(&serde_json::json!(vm2_store::jscompat_local::iso_from_ms(
+                (t_old + 600_000) as i64
+            )))
+        );
+        assert!(target.critical);
+    }
+
+    #[test]
+    fn codex_runtime_apply_guards_against_stale_drain_without_dropping_429_or_newer_windows() {
+        use gateway_upstream::quota_headers::extract_codex_runtime_persist_event;
+        use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+
+        let t_refresh = 1_900_000_100_000u64;
+        let t_stale = t_refresh - 10_000;
+        let t_mid_window = t_refresh + 5_000;
+        let t_429 = t_refresh + 10_000;
+        let refresh_iso = vm2_store::jscompat_local::iso_from_ms(t_refresh as i64);
+
+        let committed_refresh = vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
+            vm_id: "vm-guard".into(),
+            used_5h_pct: Some(40.0),
+            used_7d_pct: Some(15.0),
+            credits: Some(serde_json::json!({
+                "has_credits": false,
+                "unlimited": false,
+                "fetched_at": t_refresh,
+            })),
+            extra: serde_json::json!({
+                "codex_primary_used_percent": 40.0,
+                "codex_primary_window_minutes": 300,
+                "codex_secondary_used_percent": 15.0,
+                "codex_secondary_window_minutes": 10080,
+                "codex_usage_updated_at": refresh_iso,
+            }),
+            usage_updated_at: Some(refresh_iso.clone()),
+            updated_at: refresh_iso.clone(),
+            ..Default::default()
+        };
+
+        // 1. Delayed write-behind event from before the explicit refresh must not overwrite
+        //    committed window fields, credits, or limited_until.
+        let mut stale_headers = HeaderMap::new();
+        for (k, v) in [
+            ("x-codex-primary-used-percent", "95"),
+            ("x-codex-primary-window-minutes", "300"),
+            ("x-codex-credits-has-credits", "true"),
+            ("retry-after", "60"),
+        ] {
+            stale_headers.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+        let stale_ev = extract_codex_runtime_persist_event(
+            "vm-guard",
+            StatusCode::TOO_MANY_REQUESTS,
+            &stale_headers,
+            None,
+            t_stale,
+        )
+        .unwrap();
+        let (after_stale, critical_stale) =
+            apply_codex_runtime_event_to_record(Some(committed_refresh.clone()), &stale_ev);
+        assert!(!critical_stale);
+        assert_eq!(after_stale.used_5h_pct, Some(40.0));
+        assert_eq!(
+            after_stale.extra["codex_primary_used_percent"],
+            serde_json::json!(40.0)
+        );
+        assert_eq!(
+            after_stale.credits.as_ref().unwrap()["has_credits"],
+            serde_json::json!(false)
+        );
+        assert!(after_stale.limited_until_ms.is_none());
+        assert_eq!(
+            after_stale.usage_updated_at.as_deref(),
+            Some(refresh_iso.as_str())
+        );
+
+        // 2. A newer `codex_limited_until`-only 429 must apply `limited_until_ms` +
+        //    `codex_limited_until` while leaving the committed window reading intact (#4635).
+        let only_429 = extract_codex_runtime_persist_event(
+            "vm-guard",
+            StatusCode::TOO_MANY_REQUESTS,
+            &HeaderMap::new(),
+            Some(r#"{"error":{"type":"usage_limit_reached"}}"#),
+            t_429,
+        )
+        .unwrap();
+        let (after_429, _) = apply_codex_runtime_event_to_record(Some(after_stale), &only_429);
+        assert_eq!(after_429.used_5h_pct, Some(40.0));
+        assert!(after_429.limited_until_ms.is_some());
+        assert!(after_429.extra.get("codex_limited_until").is_some());
+        assert_eq!(
+            after_429.extra["codex_usage_updated_at"],
+            serde_json::json!(refresh_iso)
+        );
+        let t_429_iso = vm2_store::jscompat_local::iso_from_ms(t_429 as i64);
+        assert_eq!(
+            after_429.usage_updated_at.as_deref(),
+            Some(t_429_iso.as_str())
+        );
+
+        // 3. A window reading sampled AFTER the explicit refresh (`t_mid_window > t_refresh`)
+        //    but BEFORE the `codex_limited_until`-only 429 (`t_mid_window < t_429`) must NOT be
+        //    dropped just because the 429 advanced `usage_updated_at` (#4635 semantics).
+        let mut mid_headers = HeaderMap::new();
+        for (k, v) in [
+            ("x-codex-primary-used-percent", "77"),
+            ("x-codex-primary-window-minutes", "300"),
+        ] {
+            mid_headers.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+        let mid_window_ev = extract_codex_runtime_persist_event(
+            "vm-guard",
+            StatusCode::OK,
+            &mid_headers,
+            None,
+            t_mid_window,
+        )
+        .unwrap();
+        let (after_mid_window, _) =
+            apply_codex_runtime_event_to_record(Some(after_429), &mid_window_ev);
+        assert_eq!(after_mid_window.used_5h_pct, Some(77.0));
+        assert_eq!(
+            after_mid_window.extra["codex_primary_used_percent"],
+            serde_json::json!(77.0)
+        );
+        assert!(after_mid_window.limited_until_ms.is_some());
+        assert_eq!(
+            after_mid_window.usage_updated_at.as_deref(),
+            Some(t_429_iso.as_str()),
+            "usage_updated_at must not move backwards"
+        );
+
+        // 4. Merged `(stale window at t_stale + newer 429 at t_429)` against `committed_refresh`:
+        //    stale window must be rejected while the newer 429 cooldown still applies.
+        let mut stale_win_headers = HeaderMap::new();
+        stale_win_headers.insert(
+            HeaderName::from_static("x-codex-primary-used-percent"),
+            HeaderValue::from_static("5"),
+        );
+        stale_win_headers.insert(
+            HeaderName::from_static("x-codex-primary-window-minutes"),
+            HeaderValue::from_static("300"),
+        );
+        let mut merged_ev = extract_codex_runtime_persist_event(
+            "vm-guard",
+            StatusCode::OK,
+            &stale_win_headers,
+            None,
+            t_stale,
+        )
+        .unwrap();
+        merge_codex_runtime_event(&mut merged_ev, only_429);
+        let (after_merged, _) =
+            apply_codex_runtime_event_to_record(Some(committed_refresh), &merged_ev);
+        assert_eq!(after_merged.used_5h_pct, Some(40.0));
+        assert_eq!(
+            after_merged.extra["codex_primary_used_percent"],
+            serde_json::json!(40.0)
+        );
+        assert!(after_merged.limited_until_ms.is_some());
+        assert!(after_merged.extra.get("codex_limited_until").is_some());
+    }
+
+    #[test]
+    fn seed_newly_configured_codex_slots_handles_new_unchanged_and_account_switched_slots() {
+        use scheduler_core::Clock;
+        use scheduler_proto::{
+            ConfigSyncRequest, NodeKey, NodeTelemetryUpdate, NodeType, TelemetryBatchRequest,
+            TelemetrySource,
+        };
+
+        let clock = Arc::new(scheduler_core::ManualClock::new(1_900_000_000_000));
+        let engine = SchedulerEngine::with_clock(
+            scheduler_core::EngineOptions::default(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        engine.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
+
+        let now = clock.now_ms();
+        let make_vm = |id: &str, acct: &str, sampled_ms: u64, used_5h: f64| {
+            let now_s = (sampled_ms / 1000) as i64;
+            let (extra, usage) = crate::cp_routes::vm_codex::build_extra_and_usage(
+                &serde_json::json!({
+                    "primary_window": {
+                        "used_percent": used_5h,
+                        "limit_window_seconds": 18000,
+                        "reset_after_seconds": 3600,
+                        "reset_at": now_s + 3600,
+                    },
+                    "secondary_window": {
+                        "used_percent": 10.0,
+                        "limit_window_seconds": 604800,
+                        "reset_after_seconds": 86400,
+                        "reset_at": now_s + 86400,
+                    },
+                }),
+                sampled_ms as i64,
+            );
+            serde_json::json!({
+                "id": id,
+                "platform": "openai",
+                "status": "running",
+                "schedulable": true,
+                "codex": {
+                    "chatgpt_account_id": acct,
+                    "extra": extra,
+                    "usage": usage,
+                },
+            })
+        };
+        let build_snap = |ver: u64,
+                          raw: &HashMap<String, Value>,
+                          codex_runtime: &HashMap<String, Value>,
+                          now_ms: u64| {
+            let routing = serde_json::json!({});
+            let raw_vec: Vec<Value> = raw.values().cloned().collect();
+            let input = vm2_schedcfg::TopologyInput {
+                vms: vm2_schedcfg::list_vms(&raw_vec, &routing, now_ms as f64),
+                codex_runtime: codex_runtime.clone(),
+                routing,
+                config_version: ver,
+                now_ms: now_ms as f64,
+                ..Default::default()
+            };
+            vm2_schedcfg::build_config_snapshot(&input)
+                .config_snapshot()
+                .expect("built topology decodes")
+        };
+        let live_5h = |id: &str| {
+            let key = format!("codex_vm:{id}");
+            engine
+                .live_snapshot()
+                .nodes
+                .into_iter()
+                .find(|n| n.node_key.as_str() == key)
+                .unwrap()
+                .quota_util_5h_pct
+        };
+
+        // 1. Initial sync adds `vm-1` (account A) -> newly configured slot is seeded.
+        let mut raw = HashMap::new();
+        raw.insert("vm-1".into(), make_vm("vm-1", "acct-a", now - 60_000, 75.0));
+        let mut runtime = HashMap::new();
+        let prev0 = engine.config_snapshot();
+        engine.sync_config(ConfigSyncRequest {
+            config_version: 1,
+            config_snapshot: build_snap(1, &raw, &runtime, now),
+        });
+        let cur1 = engine.config_snapshot();
+        assert_eq!(
+            seed_newly_configured_codex_slots(&engine, &prev0, &cur1, &raw, &runtime, now as i64),
+            1
+        );
+        assert!((live_5h("vm-1") - 75.0).abs() < 0.01);
+
+        // Live data-plane traffic raises `vm-1` to 91%.
+        clock.advance_ms(1_000);
+        let now2 = clock.now_ms();
+        engine.update_telemetry_from(
+            TelemetrySource::DataPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::DataPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: NodeKey::from("codex_vm:vm-1"),
+                    quota_util_5h_pct: Some(91.0),
+                    ..Default::default()
+                }],
+            },
+        );
+        assert!((live_5h("vm-1") - 91.0).abs() < 0.01);
+
+        // 2. Routine resync with unchanged `account_session_key` skips `vm-1`; late import `vm-2`
+        //    (even with a newer `codex_limited_until`-only runtime row) IS seeded from vm.json.
+        raw.insert(
+            "vm-2".into(),
+            make_vm("vm-2", "acct-c", now2 - 60_000, 88.0),
+        );
+        runtime.insert(
+            "vm-2".into(),
+            serde_json::json!({
+                "vm_id": "vm-2",
+                "usage_updated_at": vm2_store::jscompat_local::iso_from_ms((now2 - 5_000) as i64),
+                "extra": {
+                    "codex_limited_until": vm2_store::jscompat_local::iso_from_ms((now2 + 60_000) as i64),
+                },
+            }),
+        );
+        let prev1 = engine.config_snapshot();
+        engine.sync_config(ConfigSyncRequest {
+            config_version: 2,
+            config_snapshot: build_snap(2, &raw, &runtime, now2),
+        });
+        let cur2 = engine.config_snapshot();
+        assert_eq!(
+            seed_newly_configured_codex_slots(&engine, &prev1, &cur2, &raw, &runtime, now2 as i64),
+            1
+        );
+        assert!((live_5h("vm-1") - 91.0).abs() < 0.01);
+        assert!((live_5h("vm-2") - 88.0).abs() < 0.01);
+
+        // 3. Account switch on `vm-1` (`acct-a` -> `acct-b`, changing `account_session_key` via
+        //    #4635's `codex_summary_overlay`) re-seeds `vm-1` with the new account's reading.
+        clock.advance_ms(1_000);
+        let now3 = clock.now_ms();
+        raw.insert(
+            "vm-1".into(),
+            make_vm("vm-1", "acct-b", now3 - 10_000, 25.0),
+        );
+        let prev2 = engine.config_snapshot();
+        engine.sync_config(ConfigSyncRequest {
+            config_version: 3,
+            config_snapshot: build_snap(3, &raw, &runtime, now3),
+        });
+        let cur3 = engine.config_snapshot();
+        assert_ne!(
+            prev2.get_node("codex_vm:vm-1").unwrap().account_session_key,
+            cur3.get_node("codex_vm:vm-1").unwrap().account_session_key
+        );
+        assert_eq!(
+            seed_newly_configured_codex_slots(&engine, &prev2, &cur3, &raw, &runtime, now3 as i64),
+            1
+        );
+        assert!((live_5h("vm-1") - 25.0).abs() < 0.01);
+        assert!((live_5h("vm-2") - 88.0).abs() < 0.01);
     }
 }

@@ -2,7 +2,7 @@
  * Mirrors `UPSTREAM_400_CATEGORIES` in `src/lib/core/refusal-guard.mjs`.
  */
 export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
-  // Cleaned / Excluded (do NOT block caller session)
+  // Cleaned / Excluded (do NOT block caller session or device)
   auto_mode_classifier: '自动模式分类器侧请求',
   gateway_local: '网关/内核本地前置拒绝',
   account_disabled: '上游账号/组织被禁用或受限',
@@ -10,18 +10,20 @@ export const UPSTREAM_400_CATEGORY_LABELS: Record<string, string> = {
   upstream_overloaded: '上游过载或瞬时容量抖动',
   billing_credit: '上游账号余额或额度不足',
   model_unavailable: '上游模型不可用或无权限',
+  context_too_long: '上下文或 Token 超限',
+  state_reference_invalid: '会话/响应引用 ID 已失效',
+  encrypted_content_invalid: '加密推理内容校验失败',
+  advisor_result_invalid: 'Advisor 工具结果不可回放',
 
-  // Blocked for 10m (prevent repeat upstream 400 loops)
+  // Blocked (escalates 10m -> 30m -> 1440m -> permanent for policy refusals, or 10m replay cooldown)
   policy_refusal: '上游内容/使用政策拒答',
   third_party_client: '第三方客户端计费拒绝',
-  context_too_long: '上下文或 Token 超限',
   tool_pair_broken: '工具调用历史配对损坏',
   thinking_history_broken: 'Thinking/推理签名或配置损坏',
   search_or_cache_invalid: '搜索加密块或缓存标记非法',
   media_invalid: '图片/文档附件超限或损坏',
   message_structure_invalid: '消息角色或空内容结构损坏',
   tool_schema_invalid: '工具 Schema 或参数校验失败',
-  state_reference_invalid: '会话/响应引用 ID 已失效',
   beta_or_header_invalid: 'Beta 请求头或采样参数非法',
   unknown: '其他上游 400 请求错误',
 }
@@ -39,6 +41,34 @@ export const GEMINI_UPSTREAM_UNSUPPORTED_CATEGORY_LABELS: Record<
 }
 
 export const DEFAULT_SESSION_BLOCK_MINUTES = 10
+export const DEFAULT_BAN_STEPS = [10, 30, 1440, 0] as const
+
+export function validateBanSteps(steps: readonly number[]): boolean {
+  if (!Array.isArray(steps) || steps.length === 0 || steps.length > 10) {
+    return false
+  }
+  return steps.every((minutes, index) => {
+    if (!Number.isInteger(minutes) || minutes < 0 || minutes > 525_600) {
+      return false
+    }
+    if (minutes === 0) {
+      return index === steps.length - 1
+    }
+    return index === 0 || minutes >= steps[index - 1]
+  })
+}
+
+export function formatBanStepLabel(
+  minutes: number,
+  isPermanent = minutes === 0
+): string {
+  if (isPermanent || minutes === 0) return '永久封禁'
+  if (minutes >= 1440 && minutes % 1440 === 0) {
+    return `${minutes / 1440} 天（${minutes} 分钟）`
+  }
+  if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60} 小时`
+  return `${minutes} 分钟`
+}
 
 export function resolveSessionBlockMinutes(minutes?: number | null) {
   const n = Number(minutes)

@@ -478,7 +478,15 @@ fn map_upstream_status(status: u16) -> u16 {
 }
 
 fn load_codex_slot(cp: &CpRoutesState, vm_id: &str) -> Result<LoadedCodexSlot, QuotaFail> {
-    let Some(vm_obj) = cp.vm_store.read(vm_id).ok().flatten() else {
+    load_codex_slot_from(&cp.project_root, &cp.vm_store, vm_id)
+}
+
+fn load_codex_slot_from(
+    project_root: &Path,
+    vm_store: &vm2_slot::vm_file::VmStore,
+    vm_id: &str,
+) -> Result<LoadedCodexSlot, QuotaFail> {
+    let Some(vm_obj) = vm_store.read(vm_id).ok().flatten() else {
         return Err(QuotaFail::new(404, "vm_not_found", "VM not found"));
     };
     let vm_js = JsValue::Object(vm_obj);
@@ -486,7 +494,7 @@ fn load_codex_slot(cp: &CpRoutesState, vm_id: &str) -> Result<LoadedCodexSlot, Q
         return Err(QuotaFail::new(400, "not_gpt_slot", "只有 GPT 槽支持重置券"));
     }
     let vm = to_serde(&vm_js);
-    let accounts = read_codex_accounts(&cp.project_root, vm_id);
+    let accounts = read_codex_accounts(project_root, vm_id);
     let first = accounts.first();
     let access = first_non_empty(&[
         first
@@ -546,12 +554,26 @@ pub async fn refresh_codex_access_token(
     proxy_url: Option<&str>,
     user_agent: Option<&str>,
 ) -> Result<RefreshOutcome, (String, u16)> {
+    refresh_codex_access_token_at(
+        cp.codex_per_slot_refresher.token_url(),
+        refresh_token,
+        proxy_url,
+        user_agent,
+    )
+    .await
+}
+
+async fn refresh_codex_access_token_at(
+    token_url: &str,
+    refresh_token: &str,
+    proxy_url: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<RefreshOutcome, (String, u16)> {
     let rt = refresh_token.trim();
     if rt.is_empty() {
         return Err(("missing_refresh_token".into(), 400));
     }
-    let client = cp
-        .build_http_client(proxy_url, OPENAI_QUOTA_TIMEOUT)
+    let client = CpRoutesState::build_http_client_with_proxy(proxy_url, OPENAI_QUOTA_TIMEOUT)
         .map_err(|_| ("fetch_failed".to_owned(), 502))?;
     let form = [
         ("grant_type", "refresh_token"),
@@ -560,7 +582,7 @@ pub async fn refresh_codex_access_token(
         ("scope", CODEX_OAUTH_SCOPE),
     ];
     let resp = client
-        .post(CODEX_OAUTH_TOKEN_URL)
+        .post(token_url)
         .header("accept", "application/json")
         .header("user-agent", user_agent.unwrap_or(CODEX_DEFAULT_USER_AGENT))
         .form(&form)
@@ -645,6 +667,7 @@ pub async fn refresh_codex_slot_tokens(
     cp: &CpRoutesState,
     vm_id: &str,
     vm: &Value,
+    rejected_access: &str,
     refresh_token: &str,
     proxy_url: Option<&str>,
     user_agent: Option<&str>,
@@ -663,8 +686,86 @@ pub async fn refresh_codex_slot_tokens(
         mirror_refreshed_codex_metadata(cp, vm_id, &outcome);
         return Ok(outcome);
     }
-    let outcome = refresh_codex_access_token(cp, refresh_token, proxy_url, user_agent).await?;
-    persist_refreshed_codex_tokens(cp, vm_id, &outcome);
+    // Share the data plane's per-slot refresh mutex so concurrent panel probes/catalog syncs
+    // and inference 401s cannot race on the same rotating refresh grant (#4635 P2-3).
+    refresh_codex_slot_tokens_per_slot(
+        &cp.project_root,
+        &cp.vm_store,
+        Some(&cp.vm2_store),
+        &cp.codex_per_slot_refresher,
+        vm_id,
+        vm,
+        rejected_access,
+        refresh_token,
+        proxy_url,
+        user_agent,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn refresh_codex_slot_tokens_per_slot(
+    project_root: &Path,
+    vm_store: &vm2_slot::vm_file::VmStore,
+    vm2_store: Option<&vm2_store::Store>,
+    refresher: &crate::wiring::CodexPerSlotRefresher,
+    vm_id: &str,
+    vm: &Value,
+    rejected_access: &str,
+    refresh_token: &str,
+    proxy_url: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<RefreshOutcome, (String, u16)> {
+    let lock = refresher.slot_lock(vm_id);
+    let _guard = lock.lock().await;
+    let current =
+        load_codex_slot_from(project_root, vm_store, vm_id).map_err(|e| (e.code, e.status))?;
+    let old_acct = vm
+        .pointer("/codex/chatgpt_account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cur_acct = (!current.account_id.is_empty())
+        .then_some(current.account_id.as_str())
+        .or_else(|| {
+            current
+                .vm
+                .pointer("/codex/chatgpt_account_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let (Some(old), Some(cur)) = (old_acct, cur_acct)
+        && old != cur
+    {
+        return Err(("account_changed".into(), 409));
+    }
+    let effective_refresh = if current.access != rejected_access || current.refresh != refresh_token
+    {
+        if let Ok(outcome) = shared_refresh_outcome(project_root, vm_id, None) {
+            return Ok(outcome);
+        }
+        if !current.access.is_empty() {
+            return Ok(RefreshOutcome {
+                access_token: current.access,
+                refresh_token: current.refresh,
+                id_token: String::new(),
+                expires_at: 0,
+            });
+        }
+        current.refresh.as_str()
+    } else {
+        refresh_token
+    };
+    let outcome = refresh_codex_access_token_at(
+        refresher.token_url(),
+        effective_refresh,
+        proxy_url,
+        user_agent,
+    )
+    .await?;
+    persist_refreshed_codex_tokens_to(project_root, vm_store, vm2_store, vm_id, &outcome);
+    refresher.record_rotation(vm_id, &outcome.access_token);
     Ok(outcome)
 }
 
@@ -712,8 +813,14 @@ fn shared_refresh_error(e: &crate::codex_supervisor::CodexKernelOpError) -> (Str
     (e.code.clone(), if e.status == 0 { 502 } else { e.status })
 }
 
-fn persist_refreshed_codex_tokens(cp: &CpRoutesState, vm_id: &str, outcome: &RefreshOutcome) {
-    let mut accounts = read_codex_accounts(&cp.project_root, vm_id);
+fn persist_refreshed_codex_tokens_to(
+    project_root: &Path,
+    vm_store: &vm2_slot::vm_file::VmStore,
+    vm2_store: Option<&vm2_store::Store>,
+    vm_id: &str,
+    outcome: &RefreshOutcome,
+) {
+    let mut accounts = read_codex_accounts(project_root, vm_id);
     let (jwt_acct, jwt_email, jwt_plan, jwt_until) =
         decode_openai_jwt_claims(&outcome.access_token);
     let (id_acct, id_email, id_plan, id_until) = if outcome.id_token.is_empty() {
@@ -757,16 +864,25 @@ fn persist_refreshed_codex_tokens(cp: &CpRoutesState, vm_id: &str, outcome: &Ref
     } else {
         accounts[0] = Value::Object(first);
     }
-    if let Err(e) = write_codex_accounts(&cp.project_root, vm_id, &accounts) {
+    if let Err(e) = write_codex_accounts(project_root, vm_id, &accounts) {
         tracing::error!(vm_id = %vm_id, error = %e, "persisting refreshed codex tokens failed");
         return;
     }
-    mirror_refreshed_codex_metadata(cp, vm_id, outcome);
+    mirror_refreshed_codex_metadata_to(vm_store, vm2_store, vm_id, outcome);
 }
 
 /// `vm.codex` mirror of a refreshed credential (expiry, email, account, plan) — the credential
 /// file stays the source of truth; the record is what the panel reads.
 fn mirror_refreshed_codex_metadata(cp: &CpRoutesState, vm_id: &str, outcome: &RefreshOutcome) {
+    mirror_refreshed_codex_metadata_to(&cp.vm_store, Some(&cp.vm2_store), vm_id, outcome);
+}
+
+fn mirror_refreshed_codex_metadata_to(
+    vm_store: &vm2_slot::vm_file::VmStore,
+    vm2_store: Option<&vm2_store::Store>,
+    vm_id: &str,
+    outcome: &RefreshOutcome,
+) {
     let (jwt_acct, jwt_email, jwt_plan, jwt_until) =
         decode_openai_jwt_claims(&outcome.access_token);
     let (id_acct, id_email, id_plan, id_until) = if outcome.id_token.is_empty() {
@@ -779,7 +895,7 @@ fn mirror_refreshed_codex_metadata(cp: &CpRoutesState, vm_id: &str, outcome: &Re
     let plan_type = jwt_plan.or(id_plan);
     let active_until = jwt_until.or(id_until);
     let now_iso = CpRoutesState::now_iso();
-    let _ = cp.vm_store.patch(vm_id, |rec| {
+    let _ = vm_store.patch(vm_id, |rec| {
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),
             _ => JsObject::new(),
@@ -810,8 +926,10 @@ fn mirror_refreshed_codex_metadata(cp: &CpRoutesState, vm_id: &str, outcome: &Re
         rec.set("updated_at", JsValue::String(now_iso.clone()));
         Patch::Mutated
     });
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let store = cp.vm2_store.clone();
+    if let Some(vm2_store) = vm2_store
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        let store = vm2_store.clone();
         let vm_id_owned = vm_id.to_owned();
         handle.spawn(async move {
             match store
@@ -1544,6 +1662,7 @@ async fn query_openai_quota_upstream(
                     cp,
                     vm_id,
                     &slot.vm,
+                    &slot.access,
                     &slot.refresh,
                     slot.proxy_url.as_deref(),
                     user_agent,
@@ -1746,6 +1865,7 @@ async fn openai_quota_reset(
             &cp,
             &id,
             &slot.vm,
+            &slot.access,
             &slot.refresh,
             slot.proxy_url.as_deref(),
             ua.as_deref(),
@@ -3514,6 +3634,182 @@ mod tests {
             "got {:?}",
             reqs
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_codex_slot_tokens_shares_per_slot_lock_with_dataplane_refresher() {
+        use axum::{Router, routing::post};
+        use gateway_store::{FleetSnapshotStore, StoreError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct EmptyFleet;
+        impl FleetSnapshotStore for EmptyFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                Vec::new()
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<gateway_store::ApiEndpointRecord>> {
+                None
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<gateway_store::ApiEndpointRecord>> {
+                Vec::new()
+            }
+            fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
+                Err(StoreError::NotFound("none".into()))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "vm2api-shared-lock-race-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        std::fs::create_dir_all(dir.join("vms")).unwrap();
+        let vm_store = vm2_slot::vm_file::VmStore::new(
+            dir.to_string_lossy().into_owned(),
+            Arc::new(vm2_slot::util::SystemClock),
+        );
+        let vm = json!({
+            "id": "vm-race",
+            "platform": "openai",
+            "codex": { "chatgpt_account_id": "acct-1" },
+        });
+        let JsValue::Object(vm_obj) = from_serde(&vm) else {
+            unreachable!();
+        };
+        vm_store.write("vm-race", &vm_obj).unwrap();
+        write_codex_accounts(
+            &dir,
+            "vm-race",
+            &[json!({
+                "access_token": "at-v1",
+                "refresh_token": "rt-v1",
+                "chatgpt_account_id": "acct-1",
+            })],
+        )
+        .unwrap();
+
+        // Single-use rotating OAuth mock: accepting `rt-v1` once, returning `refresh_token_reused`
+        // if a concurrent racer submits `rt-v1` a second time.
+        let oauth_hits = Arc::new(AtomicUsize::new(0));
+        let spent = Arc::new(std::sync::Mutex::new(
+            std::collections::HashSet::<String>::new(),
+        ));
+        let hits_srv = Arc::clone(&oauth_hits);
+        let spent_srv = Arc::clone(&spent);
+        let app = Router::new().route(
+            "/oauth/token",
+            post(move |body: String| {
+                let hits = Arc::clone(&hits_srv);
+                let spent = Arc::clone(&spent_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let rt = body
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("refresh_token="))
+                        .unwrap_or("")
+                        .to_owned();
+                    let already_spent = !spent.lock().unwrap().insert(rt);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    if already_spent {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({
+                                "error": "invalid_grant",
+                                "error_description": "refresh_token_reused",
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "access_token": "at-v2",
+                                "refresh_token": "rt-v2",
+                                "expires_in": 3600,
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let refresher = Arc::new(
+            crate::wiring::CodexPerSlotRefresher::new(dir.clone(), Arc::new(EmptyFleet), None)
+                .with_token_url(format!("http://{addr}/oauth/token")),
+        );
+
+        let (dp_res, cp_res) = tokio::join!(
+            refresher.refresh_per_slot("vm-race"),
+            refresh_codex_slot_tokens_per_slot(
+                &dir, &vm_store, None, &refresher, "vm-race", &vm, "at-v1", "rt-v1", None, None,
+            )
+        );
+
+        assert_eq!(
+            dp_res,
+            gateway_upstream::CodexAccessRefreshOutcome::Rotated,
+            "data-plane refresh must coalesce instead of hitting refresh_token_reused"
+        );
+        let cp_outcome = cp_res.expect("control-plane refresh must succeed");
+        assert_eq!(cp_outcome.access_token, "at-v2");
+        assert_eq!(cp_outcome.refresh_token, "rt-v2");
+        assert_eq!(
+            oauth_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent control-plane + data-plane refreshes must execute exactly 1 OAuth POST"
+        );
+
+        // Immediate follow-up data-plane 401 right after a control-plane rotation must also
+        // coalesce via `record_rotation` instead of rotating `rt-v2` unnecessarily.
+        let follow_up = refresher.refresh_per_slot("vm-race").await;
+        assert_eq!(
+            follow_up,
+            gateway_upstream::CodexAccessRefreshOutcome::Rotated
+        );
+        assert_eq!(oauth_hits.load(Ordering::SeqCst), 1);
+
+        // Account switch while waiting on the shared lock returns 409 account_changed without
+        // touching OAuth.
+        let guard = refresher.slot_lock("vm-race").lock_owned().await;
+        let switched_vm = json!({
+            "id": "vm-race",
+            "platform": "openai",
+            "codex": { "chatgpt_account_id": "acct-2" },
+        });
+        let JsValue::Object(switched_obj) = from_serde(&switched_vm) else {
+            unreachable!();
+        };
+        vm_store.write("vm-race", &switched_obj).unwrap();
+        write_codex_accounts(
+            &dir,
+            "vm-race",
+            &[json!({
+                "access_token": "at-acct2",
+                "refresh_token": "rt-acct2",
+                "chatgpt_account_id": "acct-2",
+            })],
+        )
+        .unwrap();
+        drop(guard);
+        let switch_err = refresh_codex_slot_tokens_per_slot(
+            &dir, &vm_store, None, &refresher, "vm-race", &vm, "at-v2", "rt-v2", None, None,
+        )
+        .await
+        .err();
+        assert_eq!(switch_err, Some(("account_changed".to_owned(), 409)));
+        assert_eq!(oauth_hits.load(Ordering::SeqCst), 1);
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

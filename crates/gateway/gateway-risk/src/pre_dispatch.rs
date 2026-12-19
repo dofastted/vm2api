@@ -1,13 +1,22 @@
+use crate::auto_backfill::{
+    AutoBackfillEngine, RefusalLearnEvent, extract_refusal_learning_slices, principal_hash_hex,
+};
 use crate::error::RiskError;
 use crate::minhash::{
     REFUSAL_SIMILARITY, RefusalGuardIndex, RefusalGuardMatch, find_refusal_guard_match,
+    normalized_turn_sha256, prompt_fingerprint, refusal_user_text,
 };
 use crate::rules::{
     CompiledRegexCache, DistillRulesConfig, detect_blocked_client, detect_blocked_risk_tool,
     is_jailbreak_force_ban_hard_rule, is_openai_platform_model, key_allows_model,
-    match_distill_rules, match_hard_policy, system_rewrite,
+    match_distill_rules, match_hard_policy_scoped, normalized_model_family, same_platform_model,
+    system_rewrite,
 };
-use crate::text_prepare::{PrepareOptions, prepare_intercept_text, slice_jev_state};
+use crate::text_prepare::{
+    JEV_MAX_READING_TOKENS, PrepareOptions, extract_jev_user_and_attachment_text,
+    prepare_intercept_text, truncate_first_tokens_utf8,
+};
+use crate::traffic_guard::{HardRulesPolicy, PreflightConcurrencyGuard, TrafficGuard};
 use crate::vm2_engine::{
     ClaudeAdmissionCheck, ClaudeAdmissionOutcome, PreDispatchBodyContext,
     UpstreamRefusalRememberInput, Vm2RiskEngine,
@@ -18,6 +27,7 @@ use compact_str::CompactString;
 use gateway_store::{ApiKeyAuthRecord, BanRecord, RiskDataStore, RiskPrincipal, ViolationEvent};
 use scheduler_proto::PoolId;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 mod gemini_fingerprint;
@@ -54,7 +64,8 @@ pub fn refusal_copy_for_protocol(message: String, protocol: &str, model: &str) -
     message
 }
 const DEFAULT_ROUTE_MARGIN: f64 = 0.15;
-const DEFAULT_MAX_STATE_CHARS: usize = 16_000;
+const DEFAULT_MODEL_MARGIN: f64 = 0.05;
+const TIER2_HARD_RULES_MAX_BYTES: usize = 256 * 1024;
 pub const DEFAULT_SESSION_BLOCK_MINUTES: u64 = 10;
 pub const MAX_SESSION_BLOCK_MINUTES: u64 = 525_600;
 pub const UPSTREAM_400_SESSION_BLOCK_MS: u64 = DEFAULT_SESSION_BLOCK_MINUTES * 60_000;
@@ -306,6 +317,7 @@ pub fn classify_upstream_400_error(
             | "classifier_invalid_cache"
             | "invalid_request_context"
             | "slot_oauth_unavailable"
+            | "native_handoff_conflict"
     ) || code.starts_with("license_")
     {
         return Some(Upstream400Verdict {
@@ -575,7 +587,8 @@ pub struct PreDispatchInput<'a> {
 pub enum PreDispatchDecision {
     Allow,
     Downgrade {
-        pool_id: TrustedDowngradePoolId,
+        pool_id: Option<TrustedDowngradePoolId>,
+        model: Option<CompactString>,
         reason: CompactString,
     },
     Block {
@@ -611,7 +624,8 @@ fn resolve_vm2_gate_decision(
                 let cat = decision.category.as_deref().unwrap_or("safety");
                 return (
                     PreDispatchDecision::Downgrade {
-                        pool_id: TrustedDowngradePoolId::new(PoolId::from(pool)),
+                        pool_id: Some(TrustedDowngradePoolId::new(PoolId::from(pool))),
+                        model: None,
                         reason: CompactString::new(format!("jev:{cat}")),
                     },
                     None,
@@ -680,6 +694,21 @@ pub trait PreDispatchGate: Send + Sync {
             account_review: None,
             intercept: None,
         })
+    }
+
+    async fn evaluate_for_selection_with_guard(
+        &self,
+        input: &PreDispatchInput<'_>,
+        context: &PreDispatchBodyContext<'_>,
+    ) -> Result<
+        (
+            PreDispatchSelectionOutcome,
+            Option<PreflightConcurrencyGuard>,
+        ),
+        RiskError,
+    > {
+        let outcome = self.evaluate_for_selection(input, context).await?;
+        Ok((outcome, None))
     }
 
     /// Evaluate inbound Claude client admission (`vm2-admission`: Sub2 HMAC+nonce relay,
@@ -1164,16 +1193,18 @@ fn is_outside_pre_dispatch_scope(
         || (is_gemini_scope_model(model) && !google_enabled)
 }
 
-/// Full pre-dispatch gate (`runUnifiedPreDispatch` parity) executing strictly in order:
-/// 1) Hard policy / blocked model / blocked client checks
-/// 2) Distill rule matching (compiled regex cache)
-/// 3) Refusal session/device ban check (async cached via `RiskDataStore`, zero blocking DB)
-/// 4) Refusal guards exact + MinHash nearest-neighbor check in `tokio::task::spawn_blocking`
-/// 5) JEV pre-screen / `TrustedDowngradePoolId` minting (never forgeable from client headers)
+/// Full pre-dispatch gate executing strictly in 3-tier priority order:
+/// Tier 1 (Highest): `refusal_guard` (session/device bans -> exact & MinHash refusal guards -> `replay400`)
+/// Tier 2: 6 preflight hard rules gated by `risk_audit_policy.hard_rules_enabled` (RPM, concurrency RAII,
+///         malicious/system-rewrite/blocked-tools, NSFW, distill, duplicate request flood)
+/// Tier 3: JEV routing (pure user+attachment text, pool + model downgrade, high-risk block)
 pub struct UnifiedPreDispatchGate {
     store: Arc<dyn RiskDataStore>,
     classifier: Arc<dyn JevClassifier>,
     vm2_engine: Option<Arc<Vm2RiskEngine>>,
+    auto_backfill: Arc<AutoBackfillEngine>,
+    backfill_snapshot_ts: AtomicU64,
+    traffic_guard: TrafficGuard,
     regex_cache: CompiledRegexCache,
     ban_cache: RwLock<BanCache>,
     gemini_429_session_bans: RwLock<HashMap<String, BanRecord>>,
@@ -1190,10 +1221,15 @@ impl UnifiedPreDispatchGate {
         store: Arc<dyn RiskDataStore>,
         classifier: Arc<dyn JevClassifier>,
     ) -> Self {
+        let initial_ts = store.refusal_policy_snapshot().loaded_at_ms;
+        let auto_backfill = AutoBackfillEngine::start(Arc::clone(&store), None);
         Self {
             store,
             classifier,
             vm2_engine: None,
+            auto_backfill,
+            backfill_snapshot_ts: AtomicU64::new(initial_ts),
+            traffic_guard: TrafficGuard::new(),
             regex_cache: CompiledRegexCache::new(),
             ban_cache: RwLock::new(BanCache::default()),
             gemini_429_session_bans: RwLock::new(HashMap::new()),
@@ -1202,10 +1238,112 @@ impl UnifiedPreDispatchGate {
         }
     }
 
+    pub fn traffic_guard(&self) -> &TrafficGuard {
+        &self.traffic_guard
+    }
+
+    pub fn auto_backfill(&self) -> &Arc<AutoBackfillEngine> {
+        &self.auto_backfill
+    }
+
     /// Attach the fused `vm2-admission` + `vm2-review` + `vm2-gate` + `vm2-risk` runtime.
     pub fn with_vm2_engine(mut self, engine: Arc<Vm2RiskEngine>) -> Self {
+        engine.set_chunk_index(self.auto_backfill.chunk_index_arc());
         self.vm2_engine = Some(engine);
         self
+    }
+
+    fn maybe_refresh_auto_backfill(&self, loaded_at_ms: u64) {
+        let prev = self.backfill_snapshot_ts.load(Ordering::Acquire);
+        if loaded_at_ms != prev
+            && self
+                .backfill_snapshot_ts
+                .compare_exchange(prev, loaded_at_ms, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.auto_backfill.refresh_from_snapshot();
+            self.clear_ban_cache();
+        }
+    }
+
+    fn maybe_submit_auto_backfill(&self, input: &UpstreamRefusalRememberInput<'_>) {
+        if input.is_auto_mode_classifier {
+            return;
+        }
+        let snapshot = self.store.refusal_policy_snapshot();
+        let auto_backfill_enabled = snapshot
+            .settings
+            .get("risk_audit_policy")
+            .and_then(|v| v.get("auto_backfill_enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if !auto_backfill_enabled {
+            return;
+        }
+
+        let is_policy_refusal = classify_upstream_400_error(
+            input.http_status,
+            input.error_code,
+            input.error_message,
+            input.stop_reason,
+        )
+        .is_some_and(|v| v.is_policy_refusal)
+            || (input.http_status == 200
+                && input
+                    .stop_reason
+                    .is_some_and(|sr| sr.to_ascii_lowercase().starts_with("refusal")));
+        if !is_policy_refusal {
+            return;
+        }
+
+        let slices =
+            extract_refusal_learning_slices(Some(input.inbound_json), None, input.error_message);
+        if slices.is_empty() {
+            return;
+        }
+        let model = input
+            .inbound_json
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let fingerprint = refusal_user_text(input.inbound_json)
+            .map(|u| prompt_fingerprint(model, &u))
+            .unwrap_or_else(|| {
+                let first = slices.first().map(|s| s.text.as_str()).unwrap_or("");
+                normalized_turn_sha256(first)
+            });
+
+        let p_seed = input
+            .headers
+            .get("x-api-key")
+            .or_else(|| input.headers.get("authorization"))
+            .or_else(|| input.headers.get("x-kin-machine-id"))
+            .or_else(|| input.headers.get("user-agent"))
+            .map(String::as_str)
+            .unwrap_or(input.request_id);
+        let principal_hash = principal_hash_hex(p_seed);
+
+        let err_msg = if input.error_message.trim().is_empty() {
+            input.stop_reason.unwrap_or("upstream:refusal").to_owned()
+        } else {
+            input.error_message.to_owned()
+        };
+
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        self.auto_backfill.submit_learn_event(RefusalLearnEvent {
+            request_id: input.request_id.to_owned(),
+            principal_hash,
+            model: model.to_owned(),
+            protocol: String::new(),
+            http_status: input.http_status,
+            error_code: input.error_code.map(str::to_owned),
+            error_message: err_msg,
+            stop_reason: input.stop_reason.map(str::to_owned),
+            fingerprint,
+            slices,
+            jev_config: snapshot.jev_config.clone(),
+            occurred_at_ms: now_ms,
+        });
     }
 
     pub fn clear_ban_cache(&self) {
@@ -2537,6 +2675,258 @@ fn should_escalate_jev_ban(verdict: &JevClassification, jev_config: &serde_json:
     }
 }
 
+fn pool_exists_in_routing_raw(routing_raw: Option<&serde_json::Value>, pool_id: &str) -> bool {
+    let Some(pools) = routing_raw.and_then(|r| r.get("pools")) else {
+        return true;
+    };
+    match pools {
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                return true;
+            }
+            arr.iter().any(|p| {
+                let id_match = p.get("id").and_then(|v| v.as_str()) == Some(pool_id)
+                    || p.get("slug").and_then(|v| v.as_str()) == Some(pool_id);
+                let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                id_match && enabled
+            })
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return true;
+            }
+            map.get(pool_id)
+                .is_some_and(|p| p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true))
+        }
+        _ => true,
+    }
+}
+
+fn resolve_downgrade_targets(
+    input: &PreDispatchInput<'_>,
+    risk_audit: Option<&serde_json::Value>,
+    routing_raw: Option<&serde_json::Value>,
+) -> (
+    Option<TrustedDowngradePoolId>,
+    Option<CompactString>,
+    f64,
+    f64,
+) {
+    let downgrade_pool = risk_audit
+        .and_then(|v| v.get("downgrade_pool"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|pid| pool_exists_in_routing_raw(routing_raw, pid))
+        .map(|pid| TrustedDowngradePoolId::new(PoolId::from(pid)));
+
+    let downgrade_model = risk_audit
+        .and_then(|v| v.get("downgrade_model"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|dm| same_platform_model(&input.model, dm, &input.protocol))
+        .filter(|dm| key_allows_model(input.api_key, dm))
+        .map(CompactString::from);
+
+    let route_margin = risk_audit
+        .and_then(|v| v.get("route_margin"))
+        .and_then(|v| v.as_f64())
+        .filter(|m| m.is_finite() && (0.0..=1.0).contains(m))
+        .unwrap_or(DEFAULT_ROUTE_MARGIN);
+
+    let model_margin = risk_audit
+        .and_then(|v| v.get("model_margin"))
+        .and_then(|v| v.as_f64())
+        .filter(|m| m.is_finite() && (0.0..=1.0).contains(m))
+        .unwrap_or(DEFAULT_MODEL_MARGIN);
+
+    (downgrade_pool, downgrade_model, route_margin, model_margin)
+}
+
+fn truncate_utf8_bytes_safe(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
+}
+
+fn push_system_text_if_custom(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.starts_with("x-anthropic-billing-header:")
+        || trimmed == "You are Claude Code, Anthropic's official CLI for Claude."
+        || trimmed
+            == "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
+    {
+        return;
+    }
+    out.push(trimmed.to_owned());
+}
+
+fn collect_system_value_texts(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => push_system_text_if_custom(out, s),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_system_value_texts(item, out);
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            if let Some(t) = obj.get("text").and_then(serde_json::Value::as_str) {
+                push_system_text_if_custom(out, t);
+            } else if let Some(c) = obj.get("content") {
+                collect_system_value_texts(c, out);
+            } else if let Some(parts) = obj.get("parts") {
+                collect_system_value_texts(parts, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn extract_custom_system_texts_from_json(
+    inbound_json: &serde_json::Value,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(root) = inbound_json.as_object() else {
+        return out;
+    };
+    let source = root
+        .get("request")
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or(root);
+
+    for key in [
+        "system",
+        "instructions",
+        "systemInstruction",
+        "system_instruction",
+    ] {
+        if let Some(val) = source.get(key) {
+            collect_system_value_texts(val, &mut out);
+        }
+    }
+    for list_key in ["messages", "input", "contents"] {
+        if let Some(items) = source.get(list_key).and_then(serde_json::Value::as_array) {
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let role = obj
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(role.as_str(), "system" | "developer") {
+                    collect_system_value_texts(item, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Build the bounded (<= 256 KiB, char-boundary truncated) full-request text scanned by Tier-2
+/// hard rules (full user/attachment content + custom `system` prompts across all 4 protocols).
+///
+/// NOTE: Tier-3 JEV MUST NOT call this helper; Tier-3 JEV strictly reads pure user+attachment
+/// text capped at the first 8,000 tokens without system prompts.
+fn extract_tier2_hard_rules_text(
+    input: &PreDispatchInput<'_>,
+    body_ctx: Option<&PreDispatchBodyContext<'_>>,
+) -> String {
+    let Some(ctx) = body_ctx else {
+        return truncate_utf8_bytes_safe(&input.messages_tail_text, TIER2_HARD_RULES_MAX_BYTES)
+            .to_owned();
+    };
+    if ctx.inbound_json.is_none() && ctx.normalized_flat.is_none() {
+        return truncate_utf8_bytes_safe(&input.messages_tail_text, TIER2_HARD_RULES_MAX_BYTES)
+            .to_owned();
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    if let Some(inbound) = ctx.inbound_json {
+        sections.extend(extract_custom_system_texts_from_json(inbound));
+    } else if let Some(flat) = ctx.normalized_flat {
+        for dir in &flat.directives {
+            let trimmed = dir.text.trim();
+            if !trimmed.is_empty() {
+                push_system_text_if_custom(&mut sections, trimmed);
+            }
+        }
+    }
+
+    let user_and_attach =
+        extract_jev_user_and_attachment_text(ctx.inbound_json, ctx.normalized_flat, false, false);
+    if !user_and_attach.trim().is_empty() {
+        sections.push(user_and_attach);
+    }
+
+    if sections.is_empty() {
+        return truncate_utf8_bytes_safe(&input.messages_tail_text, TIER2_HARD_RULES_MAX_BYTES)
+            .to_owned();
+    }
+    let joined = sections.join("\n\n");
+    truncate_utf8_bytes_safe(&joined, TIER2_HARD_RULES_MAX_BYTES).to_owned()
+}
+
+fn resolve_jev_borderline_downgrade(
+    input: &PreDispatchInput<'_>,
+    risk_audit: Option<&serde_json::Value>,
+    routing_raw: Option<&serde_json::Value>,
+    margin: Option<f64>,
+) -> Option<PreDispatchDecision> {
+    let margin = margin.filter(|m| m.is_finite())?;
+    let (downgrade_pool, downgrade_model, route_margin, model_margin) =
+        resolve_downgrade_targets(input, risk_audit, routing_raw);
+    let hit_model = margin <= model_margin + f64::EPSILON && downgrade_model.is_some();
+    let hit_pool = margin <= route_margin + f64::EPSILON && downgrade_pool.is_some();
+    if !hit_model && !hit_pool {
+        return None;
+    }
+    let reason = match (hit_pool, hit_model) {
+        (true, true) => CompactString::const_new("jev:pool+model"),
+        (false, true) => CompactString::const_new("jev:model"),
+        (true, false) => CompactString::const_new("jev:pool"),
+        (false, false) => unreachable!(),
+    };
+    Some(PreDispatchDecision::Downgrade {
+        pool_id: if hit_pool { downgrade_pool } else { None },
+        model: if hit_model { downgrade_model } else { None },
+        reason,
+    })
+}
+
+fn resolve_jev_downgrade_only_decision(
+    input: &PreDispatchInput<'_>,
+    risk_audit: Option<&serde_json::Value>,
+    routing_raw: Option<&serde_json::Value>,
+    category: &str,
+) -> Option<PreDispatchDecision> {
+    let (downgrade_pool, downgrade_model, _, _) =
+        resolve_downgrade_targets(input, risk_audit, routing_raw);
+    if downgrade_pool.is_none() && downgrade_model.is_none() {
+        return None;
+    }
+    Some(PreDispatchDecision::Downgrade {
+        pool_id: downgrade_pool,
+        model: downgrade_model,
+        reason: CompactString::new(format!("jev:{category}")),
+    })
+}
+
 impl UnifiedPreDispatchGate {
     async fn evaluate_inner(
         &self,
@@ -2544,6 +2934,7 @@ impl UnifiedPreDispatchGate {
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
         deferred: &mut Option<crate::vm2_engine::AccountReview>,
         intercept_out: &mut Option<String>,
+        out_concurrency_guard: &mut Option<PreflightConcurrencyGuard>,
     ) -> Result<PreDispatchDecision, RiskError> {
         let refusal_guard_message = match input.protocol.as_str() {
             _ if is_openai_platform_model(&input.model) => OPENAI_REFUSAL_GUARD_MESSAGE,
@@ -2552,37 +2943,18 @@ impl UnifiedPreDispatchGate {
             _ => UPSTREAM_REFUSAL_GUARD_MESSAGE,
         };
         let snapshot = self.store.refusal_policy_snapshot();
+        self.maybe_refresh_auto_backfill(snapshot.loaded_at_ms);
         let now_ms = Utc::now().timestamp_millis();
+        let now_u64 = now_ms.max(0) as u64;
         let risk_audit = snapshot.settings.get("risk_audit_policy");
+        let hard_policy = HardRulesPolicy::from_settings(&snapshot.settings);
         let is_master_key =
             input.api_key.role.eq_ignore_ascii_case("master") || input.api_key.id == "__master__";
+        let panel_diagnostics = body_ctx.is_some_and(|c| c.panel_diagnostics);
+        let routing_raw = body_ctx.and_then(|c| c.routing_raw);
 
         // =========================================================================
-        // Stage 0: Exact-resend upstream 400 guard (`vm2-risk::replay400`)
-        // =========================================================================
-        if let (Some(vm2), Some(ctx)) = (self.vm2_engine.as_ref(), body_ctx) {
-            let upstream_400_on =
-                setting_flag(&snapshot.settings, UPSTREAM_400_BLOCK_SETTING, true);
-            if upstream_400_on && !is_master_key && !input.is_auto_mode_classifier {
-                if let Some(raw_body) = ctx.raw_body {
-                    if let Some((http_status, code, message)) = vm2.check_upstream_400_replay(
-                        Some(input.api_key.id.as_str()),
-                        input.protocol.as_str(),
-                        ctx.path,
-                        raw_body,
-                    ) {
-                        return Ok(PreDispatchDecision::Block {
-                            http_status,
-                            code,
-                            message,
-                        });
-                    }
-                }
-            }
-        }
-
-        // =========================================================================
-        // Stage 1: Hard policy / blocked model / blocked client checks (pure CPU)
+        // Auth / Client Admission (model allowlist & blocked third-party clients)
         // =========================================================================
         if !key_allows_model(input.api_key, &input.model) {
             let model_name = input.model.trim();
@@ -2612,144 +2984,11 @@ impl UnifiedPreDispatchGate {
             });
         }
 
-        if !input.is_auto_mode_classifier {
-            if let Some((_tool_name, tool_msg)) =
-                detect_blocked_risk_tool(&input.headers, &snapshot.settings)
-            {
-                return Ok(PreDispatchDecision::Block {
-                    http_status: 400,
-                    code: CompactString::const_new("risk_tool_blocked"),
-                    message: tool_msg,
-                });
-            }
-
-            let block_sys_rewrite = risk_audit
-                .and_then(|v| v.get("block_system_prompt_rewrite"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            if block_sys_rewrite {
-                let prepared_keep_reminders = prepare_intercept_text(
-                    &input.messages_tail_text,
-                    PrepareOptions {
-                        strip_reminders: false,
-                        strip_environment: false,
-                        expand_base64: false,
-                    },
-                );
-                if system_rewrite(&prepared_keep_reminders).is_some() {
-                    return Ok(PreDispatchDecision::Block {
-                        http_status: 400,
-                        code: CompactString::const_new("system_prompt_rewrite_blocked"),
-                        message: "不允许改写或绕过系统提示词。".to_owned(),
-                    });
-                }
-            }
-        }
-
-        // Security invariant: `jev_profile` comes ONLY from trusted server-side pool/key state,
-        // NEVER from client `input.headers`. `x-vm2-review-force` (HMAC-SHA256 with the raw
-        // managed API key) may only strip `bypass_trusted` to tighten review, never grant trust.
-        let mut jev_profile = JevProfile::from_trusted_input(input);
-        let review_forced = !is_master_key
-            && !input.api_key.id.is_empty()
-            && vm2_admission::review_force::review_forced_from_map(
-                &input.headers,
-                input.request_id.as_str(),
-            );
-        if review_forced && jev_profile == JevProfile::BypassTrusted {
-            jev_profile = JevProfile::Enforce;
-        }
-        let outside = is_outside_pre_dispatch_scope(
-            jev_profile,
-            &input.model,
-            &snapshot.jev_config,
-            risk_audit,
-            input.api_key,
-        );
-
-        let bypass_api_key = !review_forced
-            && snapshot
-                .jev_config
-                .get("bypass_api_key_id")
-                .and_then(|v| v.as_str())
-                .is_some_and(|id| !id.is_empty() && id == input.api_key.id.as_str());
-
-        if self.vm2_engine.is_none()
-            && !outside
-            && !input.is_auto_mode_classifier
-            && !bypass_api_key
-        {
-            if let Some(hit) = match_hard_policy(
-                &input.messages_tail_text,
-                &snapshot.jev_config,
-                &self.regex_cache,
-                false,
-            ) {
-                if hit.category == "nsfw" || is_jailbreak_force_ban_hard_rule(&hit) {
-                    let refusal_on =
-                        setting_flag(&snapshot.settings, "refusal_guard_enabled", true);
-                    if refusal_on {
-                        let session_on =
-                            setting_flag(&snapshot.settings, "refusal_session_block_enabled", true);
-                        let mut principal = build_risk_principal(input);
-                        if !session_on {
-                            principal.session_id = None;
-                        }
-                        if principal.device_id.is_some() || principal.session_id.is_some() {
-                            let kind_str = format!("hard_regex:{}", hit.category);
-                            if let Ok(Some(_)) = self
-                                .store
-                                .record_violation(ViolationEvent {
-                                    request_id: input.request_id.clone(),
-                                    principal,
-                                    kind: CompactString::new(&kind_str),
-                                    rule_id: Some(CompactString::new(&hit.evidence)),
-                                    detail: None,
-                                    occurred_at_ms: now_ms.max(0) as u64,
-                                })
-                                .await
-                            {
-                                if let Ok(mut g) = self.ban_cache.write() {
-                                    g.clear();
-                                }
-                            }
-                        }
-                    }
-                }
-                let label = if !hit.keyword.is_empty() && hit.keyword != hit.category.as_str() {
-                    format!("{}: {}", hit.category, hit.keyword)
-                } else {
-                    hit.category.to_string()
-                };
-                return Ok(PreDispatchDecision::Block {
-                    http_status: 400,
-                    code: CompactString::const_new("policy_blocked"),
-                    message: format!("{POLICY_BLOCK_MESSAGE}: {label}"),
-                });
-            }
-
-            // =========================================================================
-            // Stage 2: Distill rule matching (compiled regex cache)
-            // =========================================================================
-            let distill_cfg =
-                DistillRulesConfig::from_snapshot(&snapshot.distill_rules, &snapshot.settings);
-            if let Some(hit) = match_distill_rules(
-                &input.model,
-                &input.messages_tail_text,
-                &distill_cfg,
-                &snapshot.jev_config,
-                &self.regex_cache,
-            ) {
-                return Ok(PreDispatchDecision::Block {
-                    http_status: hit.http_status,
-                    code: hit.code,
-                    message: hit.message,
-                });
-            }
-        }
-
         // =========================================================================
-        // Stage 3: Refusal session/device ban check (async cached, zero blocking DB)
+        // Tier 1 (Highest Priority): `refusal_guard`
+        //   1.1 Device/Session bans (4-tier 10m/30m/1d/permanent + Gemini 429)
+        //   1.2 Refusal guards exact fingerprint & MinHash similarity match
+        //   1.3 `replay400` exact resend check
         // =========================================================================
         let refusal_enabled = setting_flag(&snapshot.settings, "refusal_guard_enabled", true);
         let session_block_enabled =
@@ -2773,6 +3012,7 @@ impl UnifiedPreDispatchGate {
                 .and_then(|v| v.as_str())
                 .is_some_and(|g| g.trim().eq_ignore_ascii_case("gemini"));
         let principal = build_risk_principal(input);
+
         if is_gemini_scope && session_block_enabled && gemini_429_block_enabled {
             if let Some(_gem_ban) = self.lookup_gemini_429_session_ban(&principal, now_ms) {
                 return Ok(PreDispatchDecision::Block {
@@ -2782,6 +3022,7 @@ impl UnifiedPreDispatchGate {
                 });
             }
         }
+
         let has_identity = principal.session_id.is_some()
             || principal.device_id.is_some()
             || principal.api_key_id.is_some();
@@ -2897,20 +3138,342 @@ impl UnifiedPreDispatchGate {
             }
         }
 
+        // Tier 1.2: Vm2RiskEngine RiskIndex cooldowns & stored refusal guards (exact + MinHash)
+        if let Some(ref vm2) = self.vm2_engine {
+            if !panel_diagnostics {
+                let device_trusted = input.api_key.trusts_inbound_device_id();
+                if let Some((http_status, code, message)) = vm2.check_tier1_refusal_guard(
+                    input.request_id.as_str(),
+                    input.protocol.as_str(),
+                    input.model.as_str(),
+                    &input.headers,
+                    device_trusted,
+                    &input.messages_tail_text,
+                    input.is_auto_mode_classifier,
+                    body_ctx,
+                ) {
+                    return Ok(PreDispatchDecision::Block {
+                        http_status,
+                        code,
+                        message,
+                    });
+                }
+            }
+        }
+
+        // Tier 1.2b: Snapshot refusal guards exact + MinHash check offloaded to spawn_blocking
+        if !input.is_auto_mode_classifier {
+            if let Some(text) = input.refusal_text.as_ref().filter(|text| {
+                refusal_enabled && !snapshot.refusal_guards.is_empty() && !text.trim().is_empty()
+            }) {
+                let similarity_enabled =
+                    setting_flag(&snapshot.settings, "refusal_similarity_enabled", true);
+                let threshold = similarity_threshold(&snapshot.settings);
+                let index = self.guard_index_for(snapshot.loaded_at_ms, &snapshot.refusal_guards);
+                let model_owned = input.model.to_string();
+                let text_owned = text.clone();
+                let guard_match = tokio::task::spawn_blocking(move || {
+                    find_refusal_guard_match(
+                        &index,
+                        &model_owned,
+                        &text_owned,
+                        similarity_enabled,
+                        threshold,
+                        now_ms,
+                    )
+                })
+                .await
+                .map_err(|e| RiskError::Internal(format!("refusal guard join error: {e}")))?;
+
+                if let Some(matched) = guard_match {
+                    let message = match matched {
+                        RefusalGuardMatch::Exact { .. } => {
+                            format!("{refusal_guard_message} 当前提示词与曾被拒答的内容完全一致。")
+                        }
+                        RefusalGuardMatch::Similar { score, .. } => {
+                            let pct = (score * 100.0).round() as u32;
+                            format!(
+                                "{refusal_guard_message} 当前提示词与曾被拒答的内容相似（相似度 {pct}%）。"
+                            )
+                        }
+                    };
+                    return Ok(PreDispatchDecision::Block {
+                        http_status: 400,
+                        code: CompactString::const_new("refusal_guard"),
+                        message,
+                    });
+                }
+            }
+        }
+
+        // Tier 1.2c: Option A multi-granularity chunk guard (Turn SHA-256 / 64-bit SimHash /
+        // Top-8 high-entropy sliding-window chunks)
+        if refusal_enabled && !input.is_auto_mode_classifier {
+            if let Some(chunk_match) = self.auto_backfill.match_tier1_chunks(
+                body_ctx.and_then(|c| c.inbound_json),
+                body_ctx.and_then(|c| c.normalized_flat),
+                &input.messages_tail_text,
+                now_ms,
+            ) {
+                return Ok(PreDispatchDecision::Block {
+                    http_status: 400,
+                    code: CompactString::const_new("refusal_guard"),
+                    message: format!(
+                        "{refusal_guard_message} 当前提示词命中拒答攻击片段索引（{}）。",
+                        chunk_match.match_kind
+                    ),
+                });
+            }
+        }
+
+        // Tier 1.3: Exact-resend upstream 400 guard (`vm2-risk::replay400`)
+        if let (Some(vm2), Some(ctx)) = (self.vm2_engine.as_ref(), body_ctx) {
+            let upstream_400_on =
+                setting_flag(&snapshot.settings, UPSTREAM_400_BLOCK_SETTING, true);
+            if upstream_400_on && !is_master_key && !input.is_auto_mode_classifier {
+                if let Some(raw_body) = ctx.raw_body {
+                    if let Some((http_status, code, message)) = vm2.check_upstream_400_replay(
+                        Some(input.api_key.id.as_str()),
+                        input.protocol.as_str(),
+                        ctx.path,
+                        raw_body,
+                    ) {
+                        return Ok(PreDispatchDecision::Block {
+                            http_status,
+                            code,
+                            message,
+                        });
+                    }
+                }
+            }
+        }
+
         // =========================================================================
-        // Stage 3c: Fused `vm2-review` + `vm2-gate` + `vm2-risk` evaluation
-        // (off-tokio rayon CPU pool + V8 regex step budget -> 529 `policy_judge_busy`,
-        //  `policy_device_cooldowns`, `RiskIndex` refusal guards, multi-protocol IR bridge).
-        // Native `gemini-*` models bypass JEV review; `anti-*` / `ag-*` models are reviewed.
+        // Tier 2: 6 Preflight Hard Rules gated by `risk_audit_policy.hard_rules_enabled`
+        // =========================================================================
+        // Security invariant: `jev_profile` comes ONLY from trusted server-side pool/key state,
+        // NEVER from client `input.headers`. `x-vm2-review-force` (HMAC-SHA256 with the raw
+        // managed API key) may only strip `bypass_trusted` to tighten review, never grant trust.
+        let mut jev_profile = JevProfile::from_trusted_input(input);
+        let review_forced = !is_master_key
+            && !input.api_key.id.is_empty()
+            && vm2_admission::review_force::review_forced_from_map(
+                &input.headers,
+                input.request_id.as_str(),
+            );
+        if review_forced && jev_profile == JevProfile::BypassTrusted {
+            jev_profile = JevProfile::Enforce;
+        }
+        let outside = is_outside_pre_dispatch_scope(
+            jev_profile,
+            &input.model,
+            &snapshot.jev_config,
+            risk_audit,
+            input.api_key,
+        );
+
+        let bypass_api_key = !review_forced
+            && snapshot
+                .jev_config
+                .get("bypass_api_key_id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| !id.is_empty() && id == input.api_key.id.as_str());
+
+        let mut local_conc_guard: Option<PreflightConcurrencyGuard> = None;
+
+        if hard_policy.hard_rules_enabled && !panel_diagnostics && !input.is_auto_mode_classifier {
+            let tier2_text = extract_tier2_hard_rules_text(input, body_ctx);
+
+            // ④ RPM 60s sliding window limit
+            if let Err(rej) = self
+                .traffic_guard
+                .check_rpm_at(&principal, &hard_policy, now_u64)
+            {
+                return Ok(PreDispatchDecision::Block {
+                    http_status: rej.http_status,
+                    code: rej.code,
+                    message: rej.message,
+                });
+            }
+
+            // ⑤ Atomic in-flight concurrency limit + RAII guard
+            match self
+                .traffic_guard
+                .acquire_concurrency_at(&principal, &hard_policy, now_u64)
+            {
+                Ok(g) => local_conc_guard = g,
+                Err(rej) => {
+                    return Ok(PreDispatchDecision::Block {
+                        http_status: rej.http_status,
+                        code: rej.code,
+                        message: rej.message,
+                    });
+                }
+            }
+
+            // ③ Malicious: blocked tools + system prompt rewrite
+            if hard_policy.is_malicious_active() {
+                if let Some((_tool_name, tool_msg)) =
+                    detect_blocked_risk_tool(&input.headers, &snapshot.settings)
+                {
+                    return Ok(PreDispatchDecision::Block {
+                        http_status: 400,
+                        code: CompactString::const_new("risk_tool_blocked"),
+                        message: tool_msg,
+                    });
+                }
+
+                let block_sys_rewrite = risk_audit
+                    .and_then(|v| v.get("block_system_prompt_rewrite"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if block_sys_rewrite {
+                    let prepared_keep_reminders = prepare_intercept_text(
+                        &tier2_text,
+                        PrepareOptions {
+                            strip_reminders: false,
+                            strip_environment: false,
+                            expand_base64: false,
+                        },
+                    );
+                    if system_rewrite(&prepared_keep_reminders).is_some() {
+                        return Ok(PreDispatchDecision::Block {
+                            http_status: 400,
+                            code: CompactString::const_new("system_prompt_rewrite_blocked"),
+                            message: "不允许改写或绕过系统提示词。".to_owned(),
+                        });
+                    }
+                }
+            }
+
+            // ② NSFW & ③ Malicious content hard rules (jailbreak, malware, crack)
+            if !outside
+                && !bypass_api_key
+                && (hard_policy.is_nsfw_active() || hard_policy.is_malicious_active())
+            {
+                if let Some(hit) = match_hard_policy_scoped(
+                    &tier2_text,
+                    &snapshot.jev_config,
+                    &self.regex_cache,
+                    false,
+                    hard_policy.is_nsfw_active(),
+                    hard_policy.is_malicious_active(),
+                ) {
+                    if hit.category == "nsfw" || is_jailbreak_force_ban_hard_rule(&hit) {
+                        if refusal_enabled {
+                            let mut scoped_principal = principal.clone();
+                            if !session_block_enabled {
+                                scoped_principal.session_id = None;
+                            }
+                            if scoped_principal.device_id.is_some()
+                                || scoped_principal.session_id.is_some()
+                            {
+                                let kind_str = format!("hard_regex:{}", hit.category);
+                                if let Ok(Some(_)) = self
+                                    .store
+                                    .record_violation(ViolationEvent {
+                                        request_id: input.request_id.clone(),
+                                        principal: scoped_principal,
+                                        kind: CompactString::new(&kind_str),
+                                        rule_id: Some(CompactString::new(&hit.evidence)),
+                                        detail: None,
+                                        occurred_at_ms: now_u64,
+                                    })
+                                    .await
+                                {
+                                    if let Ok(mut g) = self.ban_cache.write() {
+                                        g.clear();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let label = if !hit.keyword.is_empty() && hit.keyword != hit.category.as_str() {
+                        format!("{}: {}", hit.category, hit.keyword)
+                    } else {
+                        hit.category.to_string()
+                    };
+                    return Ok(PreDispatchDecision::Block {
+                        http_status: 400,
+                        code: CompactString::const_new("policy_blocked"),
+                        message: format!("{POLICY_BLOCK_MESSAGE}: {label}"),
+                    });
+                }
+            }
+
+            // ① Distill rules (skipped for verified official/zero requests when `vm2_engine` handles `skip_official`)
+            let skip_standalone_distill = self.vm2_engine.is_some()
+                && body_ctx.is_some_and(|c| c.official_client || c.zero_inject);
+            if !outside
+                && !bypass_api_key
+                && hard_policy.is_distill_active()
+                && !skip_standalone_distill
+            {
+                let distill_cfg =
+                    DistillRulesConfig::from_snapshot(&snapshot.distill_rules, &snapshot.settings);
+                if let Some(hit) = match_distill_rules(
+                    &input.model,
+                    &tier2_text,
+                    &distill_cfg,
+                    &snapshot.jev_config,
+                    &self.regex_cache,
+                ) {
+                    return Ok(PreDispatchDecision::Block {
+                        http_status: hit.http_status,
+                        code: hit.code,
+                        message: hit.message,
+                    });
+                }
+            }
+
+            // ⑥ Duplicate request flood check (60s sliding window, max 5 repeats -> 6th blocks)
+            let dup_text = input
+                .refusal_text
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&input.messages_tail_text);
+            let model_family = normalized_model_family(&input.model, &input.protocol);
+            if let Err(rej) = self.traffic_guard.check_duplicate_at(
+                &principal,
+                model_family,
+                dup_text,
+                &hard_policy,
+                now_u64,
+            ) {
+                return Ok(PreDispatchDecision::Block {
+                    http_status: rej.http_status,
+                    code: rej.code,
+                    message: rej.message,
+                });
+            }
+
+            // ⑦ Option A Stage 4 auto-synthesized Tier-2 dynamic rules (`O(N)` Aho-Corasick)
+            if !outside && !bypass_api_key {
+                let p_hash = principal_hash_hex(&gateway_store::canonical_principal_id(&principal));
+                if let Some(hit) =
+                    self.auto_backfill
+                        .evaluate_tier2_dynamic_rules(&tier2_text, &p_hash, now_u64)
+                {
+                    return Ok(PreDispatchDecision::Block {
+                        http_status: hit.http_status,
+                        code: hit.code,
+                        message: hit.message,
+                    });
+                }
+            }
+        }
+
+        // =========================================================================
+        // Tier 3: JEV Routing (fused `vm2-gate` or standalone `JevClassifier`)
         // =========================================================================
         if let Some(ref vm2) = self.vm2_engine {
             if vm2_gate::gemini_skips_review(&input.model) {
+                *out_concurrency_guard = local_conc_guard;
                 return Ok(PreDispatchDecision::Allow);
             }
             let device_trusted = input.api_key.trusts_inbound_device_id();
-            let trusted_pool = jev_profile == JevProfile::BypassTrusted
-                || bypass_api_key
-                || body_ctx.is_some_and(|c| c.panel_diagnostics);
+            let trusted_pool =
+                jev_profile == JevProfile::BypassTrusted || bypass_api_key || panel_diagnostics;
             let scope_matched = review_forced
                 || (jev_profile == JevProfile::Enforce)
                 || (jev_profile == JevProfile::DowngradeOnly && !outside);
@@ -2929,76 +3492,49 @@ impl UnifiedPreDispatchGate {
                 )
                 .await;
             *deferred = review;
-            let (decision, intercept) =
+            if outcome.is_block() {
+                if jev_profile == JevProfile::DowngradeOnly && outcome.decision.is_jev_violation() {
+                    let cat = outcome.decision.category.as_deref().unwrap_or("safety");
+                    if let Some(dec) =
+                        resolve_jev_downgrade_only_decision(input, risk_audit, routing_raw, cat)
+                    {
+                        *out_concurrency_guard = local_conc_guard;
+                        *intercept_out = None;
+                        return Ok(dec);
+                    }
+                }
+                let (dec, intercept) =
+                    resolve_vm2_gate_decision(&outcome.decision, JevProfile::Enforce, risk_audit);
+                *intercept_out = intercept;
+                return Ok(dec);
+            }
+            let jev_margin = outcome.decision.jev_margin;
+            if let Some(dec) =
+                resolve_jev_borderline_downgrade(input, risk_audit, routing_raw, jev_margin)
+            {
+                *out_concurrency_guard = local_conc_guard;
+                *intercept_out = None;
+                return Ok(dec);
+            }
+            let (dec, intercept) =
                 resolve_vm2_gate_decision(&outcome.decision, jev_profile, risk_audit);
             *intercept_out = intercept;
-            return Ok(decision);
+            *out_concurrency_guard = local_conc_guard;
+            return Ok(dec);
         }
 
-        // Stage 3b: Claude Code's built-in `auto_mode_classifier` security-monitor side-request
-        // enforces pre-existing session/device bans above (Stage 3), then skips MinHash & JEV
-        // (`src/lib/protocol/intercept-gate.mjs:1442-1446`).
         if input.is_auto_mode_classifier {
             *intercept_out = Some(pass_intercept_json("classifier"));
+            *out_concurrency_guard = local_conc_guard;
             return Ok(PreDispatchDecision::Allow);
         }
-
-        // =========================================================================
-        // Stage 4: Refusal guards exact + MinHash check offloaded to spawn_blocking
-        // =========================================================================
-        if let Some(text) = input.refusal_text.as_ref().filter(|text| {
-            refusal_enabled && !snapshot.refusal_guards.is_empty() && !text.trim().is_empty()
-        }) {
-            let similarity_enabled =
-                setting_flag(&snapshot.settings, "refusal_similarity_enabled", true);
-            let threshold = similarity_threshold(&snapshot.settings);
-            let index = self.guard_index_for(snapshot.loaded_at_ms, &snapshot.refusal_guards);
-            let model_owned = input.model.to_string();
-            let text_owned = text.clone();
-            let guard_match = tokio::task::spawn_blocking(move || {
-                find_refusal_guard_match(
-                    &index,
-                    &model_owned,
-                    &text_owned,
-                    similarity_enabled,
-                    threshold,
-                    now_ms,
-                )
-            })
-            .await
-            .map_err(|e| RiskError::Internal(format!("refusal guard join error: {e}")))?;
-
-            if let Some(matched) = guard_match {
-                let message = match matched {
-                    RefusalGuardMatch::Exact { .. } => {
-                        format!("{refusal_guard_message} 当前提示词与曾被拒答的内容完全一致。")
-                    }
-                    RefusalGuardMatch::Similar { score, .. } => {
-                        let pct = (score * 100.0).round() as u32;
-                        format!(
-                            "{refusal_guard_message} 当前提示词与曾被拒答的内容相似（相似度 {pct}%）。"
-                        )
-                    }
-                };
-                return Ok(PreDispatchDecision::Block {
-                    http_status: 400,
-                    code: CompactString::const_new("refusal_guard"),
-                    message,
-                });
-            }
-        }
-
         if outside || bypass_api_key {
             *intercept_out = Some(pass_intercept_json("scope"));
+            *out_concurrency_guard = local_conc_guard;
             return Ok(PreDispatchDecision::Allow);
         }
 
-        // =========================================================================
-        // Stage 5: JEV pre-screen / trusted downgrade pool minting (unforgeable)
-        // =========================================================================
-        // Security invariant: `jev_profile` & `downgrade_pool` come ONLY from trusted
-        // server-side state (`pool_jev_profile`, `api_key.tier_policy`, and `risk_audit_policy`),
-        // NEVER from client `input.headers`.
+        // Standalone `JevClassifier` path
         let jev_enabled = snapshot
             .jev_config
             .get("enabled")
@@ -3006,6 +3542,7 @@ impl UnifiedPreDispatchGate {
             .unwrap_or(false);
         if !jev_enabled {
             *intercept_out = Some(pass_intercept_json("unchecked"));
+            *out_concurrency_guard = local_conc_guard;
             return Ok(PreDispatchDecision::Allow);
         }
 
@@ -3019,30 +3556,34 @@ impl UnifiedPreDispatchGate {
             .get("expand_base64")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        let long_context = crate::jev_protocol::typesafe_long_context(&snapshot.jev_config);
-        let max_chars = vm2_review::jev::config::state_limit(long_context);
-        let max_state_chars = snapshot
-            .jev_config
-            .get("max_state_chars")
-            .and_then(|v| v.as_u64())
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| (256..=max_chars).contains(&n))
-            .unwrap_or(DEFAULT_MAX_STATE_CHARS);
-        let prepared = prepare_intercept_text(
-            &input.messages_tail_text,
-            PrepareOptions {
-                strip_reminders: strip_rem,
-                strip_environment: true,
-                expand_base64: expand_b64,
-            },
-        );
-        if prepared.is_empty() {
+        let prepared = match body_ctx {
+            Some(ctx) if ctx.inbound_json.is_some() || ctx.normalized_flat.is_some() => {
+                extract_jev_user_and_attachment_text(
+                    ctx.inbound_json,
+                    ctx.normalized_flat,
+                    strip_rem,
+                    expand_b64,
+                )
+            }
+            _ => prepare_intercept_text(
+                &input.messages_tail_text,
+                PrepareOptions {
+                    strip_reminders: strip_rem,
+                    strip_environment: true,
+                    expand_base64: expand_b64,
+                },
+            ),
+        };
+        if prepared.trim().is_empty() {
+            *out_concurrency_guard = local_conc_guard;
             return Ok(PreDispatchDecision::Allow);
         }
-        if long_context && prepared.encode_utf16().count() > max_state_chars {
-            return Ok(incomplete_review());
+        let (doc_head, _) = truncate_first_tokens_utf8(&prepared, JEV_MAX_READING_TOKENS);
+        if doc_head.trim().is_empty() {
+            *out_concurrency_guard = local_conc_guard;
+            return Ok(PreDispatchDecision::Allow);
         }
-        let doc = slice_jev_state(&prepared, max_state_chars);
+        let doc = doc_head.to_owned();
 
         let fail_open = snapshot
             .jev_config
@@ -3057,6 +3598,7 @@ impl UnifiedPreDispatchGate {
         {
             Ok(v) => v,
             Err(_) if fail_open => {
+                *out_concurrency_guard = local_conc_guard;
                 *intercept_out = Some(pass_intercept_json("fail-open"));
                 return Ok(PreDispatchDecision::Allow);
             }
@@ -3071,23 +3613,13 @@ impl UnifiedPreDispatchGate {
             }
         };
 
-        let downgrade_pool = risk_audit
-            .and_then(|v| v.get("downgrade_pool"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let route_margin = risk_audit
-            .and_then(|v| v.get("route_margin"))
-            .and_then(|v| v.as_f64())
-            .filter(|m| m.is_finite() && (0.0..=1.0).contains(m))
-            .unwrap_or(DEFAULT_ROUTE_MARGIN);
-
         if verdict.action == JevAction::Block {
             if verdict.category == "review_incomplete" {
                 return Ok(incomplete_review());
             }
             if verdict.unavailable {
                 if fail_open {
+                    *out_concurrency_guard = local_conc_guard;
                     *intercept_out = Some(pass_intercept_json("fail-open"));
                     return Ok(PreDispatchDecision::Allow);
                 }
@@ -3107,11 +3639,14 @@ impl UnifiedPreDispatchGate {
             }
 
             if jev_profile == JevProfile::DowngradeOnly {
-                if let Some(pool) = downgrade_pool {
-                    return Ok(PreDispatchDecision::Downgrade {
-                        pool_id: TrustedDowngradePoolId::new(PoolId::from(pool)),
-                        reason: CompactString::new(format!("jev:{}", verdict.category)),
-                    });
+                if let Some(dec) = resolve_jev_downgrade_only_decision(
+                    input,
+                    risk_audit,
+                    routing_raw,
+                    &verdict.category,
+                ) {
+                    *out_concurrency_guard = local_conc_guard;
+                    return Ok(dec);
                 }
             }
 
@@ -3131,7 +3666,7 @@ impl UnifiedPreDispatchGate {
                                 &input.request_id,
                                 "jev:distill",
                                 session_block_ttl_ms,
-                                now_ms.max(0) as u64,
+                                now_u64,
                             )
                             .await
                         {
@@ -3161,7 +3696,7 @@ impl UnifiedPreDispatchGate {
                             kind: CompactString::new(&kind_str),
                             rule_id: Some(verdict.category.clone()),
                             detail: verdict.detail.clone(),
-                            occurred_at_ms: now_ms.max(0) as u64,
+                            occurred_at_ms: now_u64,
                         })
                         .await
                     {
@@ -3179,16 +3714,15 @@ impl UnifiedPreDispatchGate {
             });
         }
 
-        // Borderline safe verdict within `route_margin` -> mint TrustedDowngradePoolId
-        if let (Some(margin), Some(pool)) = (verdict.margin, downgrade_pool) {
-            if margin.is_finite() && margin <= route_margin + f64::EPSILON {
-                return Ok(PreDispatchDecision::Downgrade {
-                    pool_id: TrustedDowngradePoolId::new(PoolId::from(pool)),
-                    reason: CompactString::const_new("jev:pool"),
-                });
-            }
+        // Borderline safe verdict within `model_margin` or `route_margin`
+        if let Some(dec) =
+            resolve_jev_borderline_downgrade(input, risk_audit, routing_raw, verdict.margin)
+        {
+            *out_concurrency_guard = local_conc_guard;
+            return Ok(dec);
         }
 
+        *out_concurrency_guard = local_conc_guard;
         *intercept_out = Some(pass_intercept_json("jev"));
         Ok(PreDispatchDecision::Allow)
     }
@@ -3200,7 +3734,9 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         &self,
         input: &PreDispatchInput<'_>,
     ) -> Result<PreDispatchDecision, RiskError> {
-        self.evaluate_inner(input, None, &mut None, &mut None).await
+        let mut conc_guard = None;
+        self.evaluate_inner(input, None, &mut None, &mut None, &mut conc_guard)
+            .await
     }
 
     fn has_vm2_engine(&self) -> bool {
@@ -3212,7 +3748,8 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         input: &PreDispatchInput<'_>,
         context: Option<&PreDispatchBodyContext<'_>>,
     ) -> Result<PreDispatchDecision, RiskError> {
-        self.evaluate_inner(input, context, &mut None, &mut None)
+        let mut conc_guard = None;
+        self.evaluate_inner(input, context, &mut None, &mut None, &mut conc_guard)
             .await
     }
 
@@ -3223,14 +3760,54 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
     ) -> Result<PreDispatchSelectionOutcome, RiskError> {
         let mut deferred = None;
         let mut intercept = None;
+        let mut conc_guard = None;
         let decision = self
-            .evaluate_inner(input, Some(context), &mut deferred, &mut intercept)
+            .evaluate_inner(
+                input,
+                Some(context),
+                &mut deferred,
+                &mut intercept,
+                &mut conc_guard,
+            )
             .await?;
         Ok(PreDispatchSelectionOutcome {
             decision,
             account_review: deferred,
             intercept,
         })
+    }
+
+    async fn evaluate_for_selection_with_guard(
+        &self,
+        input: &PreDispatchInput<'_>,
+        context: &PreDispatchBodyContext<'_>,
+    ) -> Result<
+        (
+            PreDispatchSelectionOutcome,
+            Option<PreflightConcurrencyGuard>,
+        ),
+        RiskError,
+    > {
+        let mut deferred = None;
+        let mut intercept = None;
+        let mut conc_guard = None;
+        let decision = self
+            .evaluate_inner(
+                input,
+                Some(context),
+                &mut deferred,
+                &mut intercept,
+                &mut conc_guard,
+            )
+            .await?;
+        Ok((
+            PreDispatchSelectionOutcome {
+                decision,
+                account_review: deferred,
+                intercept,
+            },
+            conc_guard,
+        ))
     }
 
     fn evaluate_claude_admission(
@@ -3302,6 +3879,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         if input.is_auto_mode_classifier {
             return Ok(None);
         }
+        self.maybe_submit_auto_backfill(input);
         let Some(vm2) = self.vm2_engine.as_ref() else {
             return Ok(None);
         };
