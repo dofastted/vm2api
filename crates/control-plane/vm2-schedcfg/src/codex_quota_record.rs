@@ -92,13 +92,17 @@ pub fn codex_reading_fields(
 
 /// Whether `extra` files a window of a length other than 5h / 7d under a role.
 pub fn has_custom_window(extra: &Map<String, Value>) -> bool {
-    ["primary", "secondary"].iter().any(|role| {
-        extra
-            .get(&format!("codex_{role}_window_minutes"))
-            .and_then(Value::as_f64)
-            .and_then(|m| codex_window_id_from_minutes(Some(m)))
-            .is_some_and(|id| id != "5h" && id != "7d")
-    })
+    ["primary", "secondary"]
+        .iter()
+        .any(|role| custom_role(extra, role))
+}
+
+fn custom_role(extra: &Map<String, Value>, role: &str) -> bool {
+    extra
+        .get(&format!("codex_{role}_window_minutes"))
+        .and_then(Value::as_f64)
+        .and_then(|m| codex_window_id_from_minutes(Some(m)))
+        .is_some_and(|id| id != "5h" && id != "7d")
 }
 
 /// Preserve the upstream role layout when a complete pair explicitly reports 7d first.
@@ -180,18 +184,35 @@ pub fn merge_codex_reading(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    if has_custom_window(patch) {
-        // A non-standard window (24h, …) keeps Node's plain key overlay (DIFFERENCES CODEX-01).
-        for (k, v) in patch {
+    for (k, v) in patch {
+        if !is_window_key(k) {
             extra.insert(k.clone(), v.clone());
         }
-    } else {
+    }
+    // A third window can occupy one of the two upstream roles. Keep that role for
+    // compatibility, but never overlay its sibling or the normalized standard fields.
+    let reversed = weekly_first(patch)
+        || (custom_role(patch, "primary")
+            && patch
+                .get("codex_secondary_window_minutes")
+                .and_then(Value::as_i64)
+                == Some(300))
+        || (custom_role(patch, "secondary")
+            && patch
+                .get("codex_primary_window_minutes")
+                .and_then(Value::as_i64)
+                == Some(10080));
+    write_windows(&mut extra, &merged, applied, reversed);
+    for role in ["primary", "secondary"] {
+        if !custom_role(patch, role) {
+            continue;
+        }
+        let prefix = format!("codex_{role}_");
         for (k, v) in patch {
-            if !is_window_key(k) {
+            if k.starts_with(&prefix) {
                 extra.insert(k.clone(), v.clone());
             }
         }
-        write_windows(&mut extra, &merged, applied, weekly_first(patch));
     }
     if let Some(a) = &merged.account {
         extra.insert(ACCOUNT_KEY.into(), json!(a));

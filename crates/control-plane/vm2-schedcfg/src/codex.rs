@@ -357,6 +357,35 @@ fn is_codex_snapshot(v: Js<'_>) -> bool {
     matches!(v, Some(Value::Object(m)) if m.contains_key("primary_used_percent"))
 }
 
+// A custom role can hide a third (standard) window. Only the normalized copy written
+// by the field merge has its own clock and can restore that window.
+fn stored_windows_and_roles(input: &Value, snapshot: &Value) -> Vec<Win> {
+    let mut windows = extract_codex_windows(snapshot);
+    if !input
+        .as_object()
+        .is_some_and(codex_quota_record::has_custom_window)
+    {
+        return windows;
+    }
+    for id in ["5h", "7d"] {
+        if windows.iter().any(|w| w.id == id)
+            || (input.get(format!("codex_{id}_sampled_at")).is_none()
+                && input.get(format!("codex_{id}_reset_sampled_at")).is_none())
+        {
+            continue;
+        }
+        let field = |suffix: &str| input.get(format!("codex_{id}_{suffix}"));
+        windows.push(Win {
+            id: id.to_owned(),
+            used: num_of(field("used_percent")),
+            reset_after: int_of(field("reset_after_seconds")),
+            reset_at: truthy_or_null(field("reset_at")),
+            minutes: int_of(field("window_minutes")),
+        });
+    }
+    windows
+}
+
 /// `buildCodexUsageView(extraOrSnapshot, now)` (codex-usage.mjs:410): accepts extra, a snapshot, or
 /// a previously built view.
 pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
@@ -366,7 +395,7 @@ pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
         _ => &empty,
     };
     let snapshot = snapshot_of(input);
-    let extracted = extract_codex_windows(&snapshot);
+    let extracted = stored_windows_and_roles(input, &snapshot);
     let limits = limits_of(&extracted);
     let quota = codex_limits_to_quota(&limits, now);
     let non_standard = extracted.iter().any(|w| w.id != "5h" && w.id != "7d");
@@ -473,7 +502,7 @@ impl CodexWindowReading {
 /// `None` when the reading carries no used percent or reset for it.
 pub fn codex_window_reading(reading: &Value, id: &str) -> Option<CodexWindowReading> {
     let snapshot = snapshot_of(reading);
-    let win = extract_codex_windows(&snapshot)
+    let win = stored_windows_and_roles(reading, &snapshot)
         .into_iter()
         .find(|w| w.id == id)
         .filter(|w| w.used.is_some() || w.reset_after.is_some() || truthy(Some(&w.reset_at)))?;
