@@ -69,6 +69,7 @@ impl FailoverRunner {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -184,6 +185,7 @@ impl FailoverRunner {
         turn_binding: Option<&scheduler_proto::GeminiTurnBinding>,
         turn_session: Option<&str>,
         pre_commit_deadline: Option<Instant>,
+        mut inflight: Option<&mut super::UnifiedInflightGuard>,
     ) -> Result<
         (
             StatusCode,
@@ -195,6 +197,13 @@ impl FailoverRunner {
         GatewayError,
     > {
         use gateway_platform::gemini_native::GeminiPromptPayload;
+        // The upstream can take minutes to send headers. Publish the built request's
+        // identity now, then let the response refine it (notably on Gemini).
+        let mut publish_session = |session: Option<&str>| {
+            if let (Some(guard), Some(id)) = (inflight.as_deref_mut(), session) {
+                guard.update_phase(|meta| meta.outbound_session_id = Some(CompactString::from(id)));
+            }
+        };
         let gemini_prompt_audit = |payload| {
             if super::request_prep::resolve_effective_gemini_prompt_mask_enabled(
                 slot_ctx,
@@ -391,6 +400,7 @@ impl FailoverRunner {
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| session_id_for_log(Some(s)))
                 });
+                publish_session(outbound_session_id.as_deref());
                 let reasoning_effort = resolve_anthropic_logged_reasoning_effort(
                     outbound.payload.output_config.as_ref(),
                     Some(&outbound.payload.messages),
@@ -826,6 +836,7 @@ impl FailoverRunner {
                         .as_deref()
                         .or(envelope.body.prompt_cache_key.as_deref()),
                 );
+                publish_session(outbound_session_id.as_deref());
                 let reasoning_effort = resolve_codex_logged_reasoning_effort(
                     envelope.body.effective_reasoning(),
                     None,
@@ -950,6 +961,7 @@ impl FailoverRunner {
                     .and_then(|env| env.get("conversation_id"))
                     .and_then(Value::as_str)
                     .and_then(|s| session_id_for_log(Some(s)));
+                publish_session(envelope_conv_id.as_deref());
                 let reasoning_effort = resolve_gemini_logged_reasoning_effort(
                     outbound.payload.generation_config.as_ref(),
                     None,
@@ -1106,6 +1118,8 @@ impl FailoverRunner {
                     headers: Some(flatten_headers_lowercase(&outbound.headers)),
                     cli_final_headers: None,
                 });
+                let outbound_session_id = session_id_for_log(fallback_session_seed);
+                publish_session(outbound_session_id.as_deref());
                 let resp = gap_client
                     .dispatch_interactions(
                         slot_ctx.slot_id.as_str(),
@@ -1122,7 +1136,7 @@ impl FailoverRunner {
                     gemini_prompt_audit(GeminiPromptPayload::Plan(&gap_cfg, &outbound.payload));
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
-                    outbound_session_id: session_id_for_log(fallback_session_seed),
+                    outbound_session_id,
                     actual_reasoning_effort: reasoning_effort,
                     has_tools,
                     outbound_capture,
@@ -1220,6 +1234,7 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_interrupt_transport: None,
                         };
+                        publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
                             .dispatch_api_direct_http(
                                 ep,
@@ -1298,6 +1313,7 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_interrupt_transport: None,
                         };
+                        publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
                             .dispatch_api_direct_http(
                                 ep,
@@ -1387,6 +1403,7 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_interrupt_transport: None,
                         };
+                        publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
                             .dispatch_api_direct_http(
                                 ep,
@@ -1458,6 +1475,7 @@ impl FailoverRunner {
                             persona_mask: None,
                             codex_interrupt_transport: None,
                         };
+                        publish_session(attempt_meta.outbound_session_id.as_deref());
                         let resp = self
                             .dispatch_api_direct_http(
                                 ep,

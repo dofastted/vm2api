@@ -1,6 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { useAuthStore } from '@/stores/auth-store'
+import { resetPanelQuerySession } from '@/lib/query-session'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 
 interface SignOutDialogProps {
@@ -24,8 +25,7 @@ export function SignOutDialog({ open, onOpenChange }: SignOutDialogProps) {
       destructive
       handleConfirm={() => {
         signOut()
-        // Matches meQueryOptions().queryKey without violating components -> features import boundary.
-        queryClient.removeQueries({ queryKey: ['panel', 'me'] })
+        void resetPanelQuerySession(queryClient)
         navigate({
           to: '/welcome',
           search: {},

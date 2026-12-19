@@ -182,11 +182,23 @@ const STATUS_TEXT: Record<GeminiOnboardingStatus, string> = {
   failed: '失败',
 }
 
+function allowsFallbackActionUrl(errorCode: string | null | undefined): boolean {
+  return (
+    errorCode === 'gemini_account_verification_required' ||
+    errorCode === 'gemini_account_suspended' ||
+    errorCode === 'gemini_account_ineligible'
+  )
+}
+
 /** The 4-step list with the failed step's reason and its verification / appeal links. */
 export function GeminiOnboardingSteps({
   onboarding,
+  fallbackValidationUrl,
+  fallbackAppealUrl,
 }: {
   onboarding: GeminiOnboarding
+  fallbackValidationUrl?: string | null
+  fallbackAppealUrl?: string | null
 }) {
   return (
     <ol className='space-y-2' aria-label='接入验证步骤'>
@@ -199,8 +211,14 @@ export function GeminiOnboardingSteps({
             ? 'running'
             : step.status
         const detail = stepDetail(key, step)
-        const validation = safeGoogleValidationUrl(step.validation_url)
-        const appeal = safeGoogleAppealUrl(step.appeal_url)
+        const allowFallback =
+          shown === 'failed' && allowsFallbackActionUrl(step.error_code)
+        const validation =
+          safeGoogleValidationUrl(step.validation_url) ??
+          (allowFallback ? safeGoogleValidationUrl(fallbackValidationUrl) : null)
+        const appeal =
+          safeGoogleAppealUrl(step.appeal_url) ??
+          (allowFallback ? safeGoogleAppealUrl(fallbackAppealUrl) : null)
         return (
           <li
             key={key}
@@ -300,6 +318,40 @@ function retryErrorText(error: unknown) {
     : '重试失败，请稍后再试'
 }
 
+export function onboardingFailedSyncKey(
+  onboarding: GeminiOnboarding | null | undefined,
+  environment:
+    | (Pick<GeminiEnvironment, 'validation_url' | 'appeal_url'> & {
+        account?: {
+          validation_url?: string | null
+          appeal_url?: string | null
+        } | null
+      })
+    | null
+    | undefined,
+  runId?: string
+): string | null {
+  if (!onboarding || onboarding.status !== 'failed') return null
+  const failedStepObj = onboarding.current_step
+    ? onboarding.steps[onboarding.current_step]
+    : undefined
+  const hasValidation = Boolean(
+    safeGoogleValidationUrl(
+      failedStepObj?.validation_url ??
+        environment?.validation_url ??
+        environment?.account?.validation_url
+    )
+  )
+  const hasAppeal = Boolean(
+    safeGoogleAppealUrl(
+      failedStepObj?.appeal_url ??
+        environment?.appeal_url ??
+        environment?.account?.appeal_url
+    )
+  )
+  return `${runId ?? onboarding.run_id ?? ''}:${onboarding.current_step ?? ''}:${hasValidation}:${hasAppeal}`
+}
+
 export const ONBOARDING_POLL_MS = 1500
 
 /**
@@ -328,6 +380,7 @@ export function GeminiOnboardingProgress({
     runId: string
   } | null>(null)
   const doneRef = useRef(false)
+  const syncedFailureKeyRef = useRef<string | null>(null)
   const query = useQuery({
     queryKey: ['panel', 'gemini-onboarding', environmentId, attempt?.run_id, generation],
     queryFn: ({ signal }) => fetchGeminiOnboarding(environmentId, signal),
@@ -384,7 +437,21 @@ export function GeminiOnboardingProgress({
     }
   }, [confirmed, onDone, client])
 
+  const failedSyncKey = onboardingFailedSyncKey(
+    current?.onboarding,
+    current?.environment,
+    runId
+  )
+
+  useEffect(() => {
+    if (failedSyncKey && syncedFailureKeyRef.current !== failedSyncKey) {
+      syncedFailureKeyRef.current = failedSyncKey
+      void client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+    }
+  }, [failedSyncKey, client])
+
   const retry = async () => {
+    syncedFailureKeyRef.current = null
     setRetrying(true)
     setRetryError(null)
     try {
@@ -409,6 +476,14 @@ export function GeminiOnboardingProgress({
   return (
     <GeminiOnboardingPanel
       onboarding={onboarding}
+      fallbackValidationUrl={
+        current?.environment?.validation_url ??
+        current?.environment?.account?.validation_url
+      }
+      fallbackAppealUrl={
+        current?.environment?.appeal_url ??
+        current?.environment?.account?.appeal_url
+      }
       retrying={retrying}
       retryError={
         retryError ??
@@ -428,6 +503,8 @@ export function GeminiOnboardingProgress({
 /** Presentational half of [`GeminiOnboardingProgress`]. */
 export function GeminiOnboardingPanel({
   onboarding,
+  fallbackValidationUrl,
+  fallbackAppealUrl,
   retrying = false,
   retryError = null,
   resumable = false,
@@ -435,6 +512,8 @@ export function GeminiOnboardingPanel({
   onRestartTerminal,
 }: {
   onboarding: GeminiOnboarding | null
+  fallbackValidationUrl?: string | null
+  fallbackAppealUrl?: string | null
   retrying?: boolean
   retryError?: string | null
   resumable?: boolean
@@ -452,7 +531,13 @@ export function GeminiOnboardingPanel({
             ? '接入验证未通过，账号暂不参与调度；已保存的授权凭据保留，可直接从失败步骤重试。'
             : '授权已完成，正在进行接入验证（完成前不参与调度）…'}
       </p>
-      {onboarding ? <GeminiOnboardingSteps onboarding={onboarding} /> : null}
+      {onboarding ? (
+        <GeminiOnboardingSteps
+          onboarding={onboarding}
+          fallbackValidationUrl={fallbackValidationUrl}
+          fallbackAppealUrl={fallbackAppealUrl}
+        />
+      ) : null}
       {failed || resumable ? (
         <div className='flex flex-wrap gap-2'>
           <Button type='button' size='sm' disabled={retrying} onClick={onRetry}>
@@ -485,13 +570,43 @@ export function GeminiOnboardingPanel({
 export function GeminiOnboardingNotice({
   environment,
 }: {
-  environment: Pick<GeminiEnvironment, 'id' | 'onboarding' | 'onboarding_gate'>
+  environment: Pick<GeminiEnvironment, 'id' | 'onboarding' | 'onboarding_gate'> & {
+    validation_url?: string | null
+    appeal_url?: string | null
+    account?: {
+      validation_url?: string | null
+      appeal_url?: string | null
+    } | null
+  }
 }) {
   const client = useQueryClient()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const notice = onboardingNotice(environment)
   if (!notice) return null
+  const ob = environment.onboarding
+  const failedStep =
+    ob?.status === 'failed' && ob.current_step ? ob.steps[ob.current_step] : undefined
+  const allowFallback =
+    notice.tone === 'failed' && allowsFallbackActionUrl(failedStep?.error_code)
+  const validation =
+    notice.tone === 'failed'
+      ? (safeGoogleValidationUrl(failedStep?.validation_url) ??
+        (allowFallback
+          ? safeGoogleValidationUrl(
+              environment.validation_url ?? environment.account?.validation_url
+            )
+          : null))
+      : null
+  const appeal =
+    notice.tone === 'failed'
+      ? (safeGoogleAppealUrl(failedStep?.appeal_url) ??
+        (allowFallback
+          ? safeGoogleAppealUrl(
+              environment.appeal_url ?? environment.account?.appeal_url
+            )
+          : null))
+      : null
   const retry = async () => {
     setBusy(true)
     setError(null)
@@ -517,6 +632,22 @@ export function GeminiOnboardingNotice({
       <span role={notice.tone === 'failed' ? 'alert' : 'status'}>
         {notice.text}
       </span>
+      {validation ? (
+        <Button asChild size='sm' variant='outline'>
+          <a href={validation} target='_blank' rel='noreferrer'>
+            <ExternalLink className='size-4' aria-hidden='true' />
+            前往 Google 验证
+          </a>
+        </Button>
+      ) : null}
+      {appeal ? (
+        <Button asChild size='sm' variant='outline'>
+          <a href={appeal} target='_blank' rel='noreferrer'>
+            <ExternalLink className='size-4' aria-hidden='true' />
+            提交申诉
+          </a>
+        </Button>
+      ) : null}
       {notice.tone === 'failed' ||
       environment.onboarding?.status === 'pending' ? (
         <Button

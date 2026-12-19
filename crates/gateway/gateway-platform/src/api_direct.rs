@@ -25,6 +25,7 @@ use gateway_ir::{
     MediaKind, MediaSource, OfficialHarnessKind, SealedBlob, SlotContext, SystemDirective,
     ThinkingMode, ToolChoice, VendorProto, VendorSignature,
 };
+use gateway_proto::wire::ResponseIds;
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
 use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,35 @@ pub(crate) fn is_anthropic_thinking_active(thinking: Option<&Value>) -> bool {
         })
 }
 
+/// Anthropic's `clear_thinking_20251015` context-management strategy is only accepted when
+/// `thinking.type` is `"enabled"` or `"adaptive"` (rejected alongside `disabled`, omitted
+/// `thinking`, or `"between_tools"`).
+pub(crate) fn is_anthropic_clear_thinking_supported(thinking: Option<&Value>) -> bool {
+    thinking
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|ty| matches!(ty.to_ascii_lowercase().as_str(), "enabled" | "adaptive"))
+}
+
+fn strip_clear_thinking_edits(context_management: &mut Option<Value>) {
+    let Some(cm) = context_management.as_mut() else {
+        return;
+    };
+    let should_clear = if let Some(edits) = cm.get_mut("edits").and_then(Value::as_array_mut) {
+        edits.retain(|e| {
+            !e.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|ty| ty.starts_with("clear_thinking_"))
+        });
+        edits.is_empty()
+    } else {
+        false
+    };
+    if should_clear {
+        *context_management = None;
+    }
+}
+
 /// Resolves the target upstream model using `SlotContext::model_override`, builder `model_map`,
 /// or `passthrough.extra_fields["model_map"]` (supporting exact, case-insensitive, bare-slug, and
 /// `"*"` wildcard mappings).
@@ -83,13 +113,21 @@ pub fn resolve_api_direct_model(
     ctx: &SlotContext,
     builder_map: &BTreeMap<String, String>,
 ) -> Result<String, BuildError> {
+    resolve_api_direct_model_ex(draft, ctx, builder_map).map(|(model, _)| model)
+}
+
+fn resolve_api_direct_model_ex(
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+    builder_map: &BTreeMap<String, String>,
+) -> Result<(String, bool), BuildError> {
     if let Some(ov) = ctx
         .model_override
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Ok(ov.to_owned());
+        return Ok((ov.to_owned(), true));
     }
 
     let raw = draft.effective_model().trim();
@@ -100,7 +138,7 @@ pub fn resolve_api_direct_model(
     }
 
     if let Some(mapped) = lookup_model_in_btree(raw, builder_map) {
-        return Ok(mapped);
+        return Ok((mapped, true));
     }
 
     if let Some(extra_map) = draft
@@ -111,11 +149,11 @@ pub fn resolve_api_direct_model(
         .and_then(Value::as_object)
     {
         if let Some(mapped) = lookup_model_in_json_map(raw, extra_map) {
-            return Ok(mapped);
+            return Ok((mapped, true));
         }
     }
 
-    Ok(raw.to_owned())
+    Ok((raw.to_owned(), false))
 }
 
 fn lookup_model_in_btree(raw: &str, map: &BTreeMap<String, String>) -> Option<String> {
@@ -251,7 +289,13 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         draft: &AttemptDraft,
         ctx: &SlotContext,
     ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
-        let model = resolve_api_direct_model(draft, ctx, &self.model_map)?;
+        let (raw_model, explicitly_mapped) =
+            resolve_api_direct_model_ex(draft, ctx, &self.model_map)?;
+        let model = if explicitly_mapped {
+            raw_model
+        } else {
+            gateway_proto::normalize_claude_dotted_model_alias(&raw_model).into_owned()
+        };
         let mut cache_budget_used = 0usize;
 
         // 1) Tools (normalizing root schema unions, capping total `cache_control <= 4`, zero `scope: "global"`)
@@ -387,6 +431,9 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             thinking = None;
         }
         let thinking_active = is_anthropic_thinking_active(thinking.as_ref());
+        if !is_anthropic_clear_thinking_supported(thinking.as_ref()) {
+            strip_clear_thinking_edits(&mut context_management);
+        }
 
         let tool_choice = build_anthropic_direct_tool_choice(draft, has_tools, thinking_active);
 
@@ -1717,7 +1764,13 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
         draft: &AttemptDraft,
         ctx: &SlotContext,
     ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
-        let model = resolve_api_direct_model(draft, ctx, &self.model_map)?;
+        let (raw_model, explicitly_mapped) =
+            resolve_api_direct_model_ex(draft, ctx, &self.model_map)?;
+        let model = if explicitly_mapped {
+            raw_model
+        } else {
+            gateway_proto::normalize_claude_dotted_model_alias(&raw_model).into_owned()
+        };
         let mut headers = HeaderMap::new();
         headers.insert(
             http::header::CONTENT_TYPE,
@@ -2591,6 +2644,7 @@ const LEADING_THINK_TAGS: [(&str, &str); 3] = [
 
 #[derive(Debug, Default)]
 pub struct OpenAiChatUpstreamEventDecoder {
+    ids: ResponseIds,
     message_started: bool,
     terminated: bool,
     emitted_stop: bool,
@@ -2612,7 +2666,6 @@ pub struct OpenAiChatUpstreamEventDecoder {
     // Concurrent indexed `tool_calls` aggregation:
     active_tool: Option<ActiveChatToolCall>,
     held_tools: Vec<HeldChatToolCall>,
-    auto_call_seq: usize,
 }
 
 impl OpenAiChatUpstreamEventDecoder {
@@ -2636,11 +2689,7 @@ impl OpenAiChatUpstreamEventDecoder {
         }
         self.message_started = true;
         out.push(FlatStreamEvent::MessageStart {
-            message_id: if id.is_empty() {
-                "chatcmpl_direct".to_owned()
-            } else {
-                id.to_owned()
-            },
+            message_id: self.ids.resolve(id, "chatcmpl-", 0),
             model: model.to_owned(),
             role: FlatRole::Assistant,
         });
@@ -2793,11 +2842,6 @@ impl OpenAiChatUpstreamEventDecoder {
         }
     }
 
-    fn next_fallback_call_id(&mut self) -> String {
-        self.auto_call_seq += 1;
-        format!("call_chat_{}", self.auto_call_seq)
-    }
-
     fn handle_tool_call_delta(
         &mut self,
         chat_index: u32,
@@ -2805,7 +2849,11 @@ impl OpenAiChatUpstreamEventDecoder {
         out: &mut Vec<FlatStreamEvent>,
     ) {
         self.saw_tool_call = true;
-        let raw_id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+        let raw_id = tc
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or("");
         let fn_obj = tc.get("function");
         let raw_name = fn_obj
             .and_then(|f| f.get("name"))
@@ -2818,12 +2866,10 @@ impl OpenAiChatUpstreamEventDecoder {
         let google_sig = extract_google_extra_signature(tc.get("extra_content"));
 
         // 1) Check if this delta belongs to a tool call already held in `held_tools`.
-        if let Some(held) = self
-            .held_tools
-            .iter_mut()
-            .rev()
-            .find(|h| h.chat_index == chat_index && (raw_id.is_empty() || raw_id == h.call_id))
-        {
+        if let Some(held) = self.held_tools.iter_mut().rev().find(|h| {
+            h.chat_index == chat_index
+                && (raw_id.is_empty() || h.call_id.is_empty() || raw_id == h.call_id)
+        }) {
             if !raw_id.is_empty() && held.call_id.is_empty() {
                 held.call_id = raw_id.to_owned();
             }
@@ -2859,14 +2905,9 @@ impl OpenAiChatUpstreamEventDecoder {
             if !active.is_json_complete || !self.held_tools.is_empty() {
                 let mut held_args = String::new();
                 held_args.push_str(args_piece);
-                let cid = if raw_id.is_empty() {
-                    self.next_fallback_call_id()
-                } else {
-                    raw_id.to_owned()
-                };
                 self.held_tools.push(HeldChatToolCall {
                     chat_index,
-                    call_id: cid,
+                    call_id: raw_id.to_owned(),
                     name: raw_name.to_owned(),
                     signature: google_sig,
                     args_buf: held_args,
@@ -2880,11 +2921,7 @@ impl OpenAiChatUpstreamEventDecoder {
 
         // 3) Open this tool call immediately on the stream.
         let flat_index = self.alloc_index();
-        let call_id = if raw_id.is_empty() {
-            self.next_fallback_call_id()
-        } else {
-            raw_id.to_owned()
-        };
+        let call_id = self.ids.resolve(raw_id, "call_", flat_index as usize);
         let mut whole = JsonWholeTracker::default();
         let is_json_complete = if args_piece.is_empty() {
             false
@@ -2933,8 +2970,11 @@ impl OpenAiChatUpstreamEventDecoder {
         }
         let mut held = std::mem::take(&mut self.held_tools);
         held.sort_by_key(|h| h.chat_index);
-        for h in held {
+        for mut h in held {
             let flat_index = self.alloc_index();
+            if h.call_id.is_empty() {
+                h.call_id = self.ids.synth("call_", flat_index as usize);
+            }
             out.push(FlatStreamEvent::ToolCallStart {
                 index: flat_index,
                 call_id: h.call_id.clone(),
@@ -3216,7 +3256,7 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                         self.flush_held_text_lead(out);
                         let wrapped = json!({
                             "index": 0,
-                            "id": "call_legacy_0",
+                            "id": legacy_fc.get("id"),
                             "function": legacy_fc,
                         });
                         self.handle_tool_call_delta(0, &wrapped, out);
@@ -3280,18 +3320,15 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
         val: &Value,
         out: &mut Vec<FlatStreamEvent>,
     ) -> Result<(), DecodeError> {
-        let id = val
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("chatcmpl_direct")
-            .to_owned();
+        let ids = ResponseIds::default();
+        let id = val.get("id").and_then(Value::as_str).unwrap_or_default();
         let model = val
             .get("model")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
         out.push(FlatStreamEvent::MessageStart {
-            message_id: id,
+            message_id: ids.resolve(id, "chatcmpl-", 0),
             model,
             role: FlatRole::Assistant,
         });
@@ -3340,11 +3377,8 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                 }
                 if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
                     for tc in tcs {
-                        let cid = tc
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("call_auto")
-                            .to_owned();
+                        let raw_id = tc.get("id").and_then(Value::as_str).unwrap_or_default();
+                        let cid = ids.resolve(raw_id, "call_", next_idx as usize);
                         let fn_obj = tc
                             .get("function")
                             .and_then(Value::as_object)

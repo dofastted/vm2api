@@ -1962,6 +1962,26 @@ fn batch_d_outbound_governance_json_object_xhigh_tool_schema_and_forced_choice()
 }
 
 #[test]
+fn direct_chat_decode_render_distinguishes_idless_parallel_calls() {
+    use gateway_proto::wire::{
+        ClientResponseRenderer, openai_responses::OpenAiResponsesResponseRenderer,
+    };
+
+    let response = OpenAiChatUpstreamEventDecoder::new().decode_json(&json!({
+        "id": "chatcmpl_real", "choices": [{"finish_reason":"tool_calls","message":{"tool_calls":[
+            {"function":{"name":"read"}}, {"function":{"name":"read"}},
+            {"id":"call_original","function":{"name":"read"}}
+        ]}}]
+    })).unwrap();
+    let rendered = OpenAiResponsesResponseRenderer.render(&response).unwrap();
+    let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+    let calls = &body["output"];
+    assert_eq!(body["id"], "resp_chatcmpl_real");
+    assert_ne!(calls[0]["call_id"], calls[1]["call_id"]);
+    assert_eq!(calls[2]["call_id"], "call_original");
+}
+
+#[test]
 fn any_upstream_decoder_decode_json_preserves_nonstreaming_parity() {
     // Chat: thinking / text / tool calls use distinct indices; Gemini OpenAI-compat
     // `extra_content.google.thought_signature` survives (mock signatures dropped).
@@ -2411,4 +2431,59 @@ fn openai_chat_decode_json_extracts_cache_write_and_subtracts_disjoint_input() {
     assert_eq!(u3.input_tokens, Some(350));
     assert_eq!(u3.cache_read_input_tokens, Some(100));
     assert_eq!(u3.cache_creation_input_tokens, Some(150));
+}
+
+#[test]
+fn anthropic_api_direct_normalizes_dotted_claude_alias_and_strips_incompatible_clear_thinking() {
+    use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+    let ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-1");
+    let headers = HeaderMap::new();
+
+    // 1. Unmapped dotted Claude alias normalizes to canonical hyphenated ID;
+    //    `between_tools` strips `clear_thinking_20251015` while preserving `compact_20260112`.
+    let raw = serde_json::to_vec(&json!({
+        "model": "claude-opus-5.5",
+        "max_tokens": 2048,
+        "thinking": { "type": "between_tools" },
+        "context_management": {
+            "edits": [
+                { "type": "clear_thinking_20251015", "keep": "all" },
+                { "type": "compact_20260112" }
+            ]
+        },
+        "messages": [{ "role": "user", "content": "hello" }]
+    }))
+    .unwrap();
+    let parsed = AnthropicWireParser
+        .parse_normalized(&raw, &headers)
+        .unwrap();
+    let out = AnthropicApiDirectBuilder::new()
+        .fill(&AttemptDraft::from_shared(Arc::new(parsed)), &ctx)
+        .unwrap();
+    assert_eq!(out.payload.model, "claude-opus-5-5");
+    assert_eq!(
+        out.payload.context_management,
+        Some(json!({ "edits": [{ "type": "compact_20260112" }] }))
+    );
+
+    // 2. Disabled thinking with only `clear_thinking_20251015` drops `context_management` entirely.
+    let raw_dis = serde_json::to_vec(&json!({
+        "model": "claude-sonnet-5.5",
+        "max_tokens": 2048,
+        "thinking": { "type": "disabled" },
+        "context_management": {
+            "edits": [{ "type": "clear_thinking_20251015", "keep": "all" }]
+        },
+        "messages": [{ "role": "user", "content": "hello" }]
+    }))
+    .unwrap();
+    let parsed_dis = AnthropicWireParser
+        .parse_normalized(&raw_dis, &headers)
+        .unwrap();
+    let out_dis = AnthropicApiDirectBuilder::new()
+        .fill(&AttemptDraft::from_shared(Arc::new(parsed_dis)), &ctx)
+        .unwrap();
+    assert_eq!(out_dis.payload.model, "claude-sonnet-5-5");
+    assert_eq!(out_dis.payload.context_management, None);
 }

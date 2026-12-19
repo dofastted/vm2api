@@ -89,12 +89,14 @@ import {
 import {
   GEMINI_INVENTORY_KEY as QUERY_KEY,
   GEMINI_ROOT as ROOT,
+  type PAYLOAD_ISSUES,
   defaultGeminiEnvName,
   enableGeminiEnvironment,
   ensureGeminiOAuthImport,
   fetchGeminiCredentialJson,
   geminiBatchProxyIds,
   geminiInventoryOptions,
+  geminiPayloadIssue,
   geminiProxyHasSeat,
   geminiProxyOptionLabel,
   geminiProxyOptions,
@@ -311,7 +313,10 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   max_concurrency?: number
   effective_max_concurrency?: number
   active_slots?: number
+  active_sessions?: number
   inflight?: number
+  queue_depth?: number
+  rpm?: number
   usage?: GeminiEnvironmentUsage | null
   lifetime_usage?: { cost: number; tokens: number; requests?: number } | null
   credential_lifecycle?: CredentialLifecycleSummary | null
@@ -388,18 +393,6 @@ export type GeminiInventory = {
   environments: GeminiEnvironment[]
 }
 
-const PAYLOAD_ISSUES = {
-  gemini_public_key_missing: '缺少 Gemini 发行公钥。',
-  gemini_payload_source_missing: '缺少 Antigravity 签名载荷安装源。',
-  gemini_agy_missing: '缺少 Antigravity CLI（agy）。',
-  gemini_payload_incomplete: 'Antigravity 签名载荷不完整或不可执行。',
-  gemini_payload_invalid: 'Gemini 载荷校验失败，请检查宿主服务日志。',
-  gemini_payload_not_installed: '请先在宿主机安装签名载荷。',
-  gemini_release_not_configured: '缺少 CRAGGemini 发行授权配置。',
-  gemini_release_invalid: 'CRAGGemini 发行授权配置无效，请联系部署管理员。',
-  gemini_release_payload_mismatch: 'CRAGGemini 发行授权配置与签名载荷不匹配。',
-}
-
 const CRAG_LICENSE_SANDBOX_CODES = new Set([
   'gemini_sandbox_apparmor_restricted',
   'gemini_sandbox_unavailable',
@@ -426,20 +419,6 @@ const OAUTH_ISSUES = {
     '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动，请前往「设置 → Gemini 维护」修复或在宿主机运行 prepare-gemini。',
   gemini_sandbox_unavailable:
     '宿主机非特权沙箱（bwrap）不可用，无法启动 Gemini 隔离进程。',
-}
-
-export function geminiPayloadIssue(inventory?: GeminiInventory) {
-  if (inventory?.payload_issue) return PAYLOAD_ISSUES[inventory.payload_issue]
-  if (inventory?.payload_state === 'invalid')
-    return PAYLOAD_ISSUES.gemini_payload_invalid
-  if (inventory?.payload_state === 'not_configured')
-    return '缺少签名载荷安装源或发行公钥。'
-  if (
-    inventory?.available &&
-    (!inventory.payload_state || inventory.payload_state === 'unknown')
-  )
-    return '宿主未报告可识别的载荷状态，请对齐版本。'
-  return null
 }
 
 export function GeminiStartupStatus({
@@ -1447,7 +1426,7 @@ function GeminiTerminal({
   )
 }
 
-export { geminiInventoryOptions }
+export { geminiInventoryOptions, geminiPayloadIssue }
 
 function GeminiDetails({
   environment,

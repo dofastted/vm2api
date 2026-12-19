@@ -21,8 +21,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 /// Default Interactions API base URL (official Google AI Ultra plan partner endpoint).
@@ -91,8 +89,6 @@ const FORBIDDEN_CUSTOM_HEADERS: &[&str] = &[
     "upgrade",
     "accept-encoding",
 ];
-
-static INTERACTION_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 static DAILY_MESSAGE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)reached today's .*? limit").unwrap());
@@ -1615,6 +1611,7 @@ enum OpenStepState {
 /// Fails closed in `finish()` if the stream closes before receiving `interaction.completed`.
 #[derive(Debug)]
 pub struct GoogleInteractionsUpstreamEventDecoder {
+    ids: gateway_proto::wire::ResponseIds,
     model: String,
     account_id: Option<CompactString>,
     message_started: bool,
@@ -1627,6 +1624,7 @@ pub struct GoogleInteractionsUpstreamEventDecoder {
 impl GoogleInteractionsUpstreamEventDecoder {
     pub fn new(model: impl Into<String>) -> Self {
         Self {
+            ids: Default::default(),
             model: model.into(),
             account_id: None,
             message_started: false,
@@ -1654,11 +1652,9 @@ impl GoogleInteractionsUpstreamEventDecoder {
             return;
         }
         self.message_started = true;
-        let msg_id = interaction_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(generate_interaction_message_id);
+        let msg_id = self
+            .ids
+            .resolve(interaction_id.unwrap_or_default(), "msg_gap_", 0);
         out.push(FlatStreamEvent::MessageStart {
             message_id: msg_id,
             model: self.model.clone(),
@@ -1832,12 +1828,8 @@ impl GoogleInteractionsUpstreamEventDecoder {
                     "function_call" => {
                         let block_index = self.next_block_index;
                         self.next_block_index += 1;
-                        let call_id = step
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("call_{step_index}_{block_index}"));
+                        let raw_id = step.get("id").and_then(Value::as_str).unwrap_or_default();
+                        let call_id = self.ids.resolve(raw_id, "call_", block_index as usize);
                         let name = step
                             .get("name")
                             .and_then(Value::as_str)
@@ -2084,14 +2076,6 @@ impl GoogleInteractionsUpstreamEventDecoder {
         }));
         Ok(())
     }
-}
-
-fn generate_interaction_message_id() -> String {
-    let seq = INTERACTION_ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    format!("msg_gap_{nanos:x}_{seq}")
 }
 
 // ============================================================================

@@ -67,6 +67,49 @@ if [ -d /opt/vm2api/image-config ]; then
   fi
 fi
 
+# Tier-2 protocol-spec.json overrides Tier-3 embedded claude-code-spec.json.
+# Refresh it monotonically from image-config when absent or <= release claude_version
+# so upgrades (e.g. 2.1.337 -> 2.1.348) are never masked by a stale Tier-2 file,
+# while any strictly newer cloud-pushed spec stays intact.
+sync_crag_protocol_spec() {
+  [ "$STANDBY" = 0 ] || return 0
+  img_spec="/opt/vm2api/image-config/claude-code-spec.json"
+  [ -f "$img_spec" ] || return 0
+  dest="$ROOT/share/crag/kernels/v2/protocol-spec.json"
+  mkdir -p "$(dirname "$dest")"
+  if [ -f "$dest" ]; then
+    if cmp -s "$img_spec" "$dest"; then
+      return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+      should_update="$(python3 -c '
+import json, re, sys
+def parse_ver(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            v = str(json.load(fh).get("claude_version") or "").strip()
+        m = re.match(r"^(\d+)\.(\d+)\.(\d+)", v)
+        return tuple(int(x) for x in m.groups()) if m else None
+    except Exception:
+        return None
+src_v = parse_ver(sys.argv[1])
+dst_v = parse_ver(sys.argv[2])
+if src_v is None:
+    print("0")
+elif dst_v is None or src_v >= dst_v:
+    print("1")
+else:
+    print("0")
+' "$img_spec" "$dest" 2>/dev/null || echo 0)"
+      [ "$should_update" = 1 ] || return 0
+    fi
+  fi
+  cp "$img_spec" "$dest.new"
+  chmod 644 "$dest.new"
+  mv -f "$dest.new" "$dest"
+}
+sync_crag_protocol_spec
+
 # ARM64 主机上 slot 是 amd64，依赖宿主 qemu-x86_64 binfmt handler（重启后可能丢失）。
 # 静态 amd64 kin-worker 无参数时以 2 退出；shell 返回 126/127 表示无法执行 x86 程序。
 # 只提示不阻塞：面板仍要能打开。

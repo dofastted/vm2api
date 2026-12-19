@@ -311,6 +311,16 @@ pub async fn handle_openai_completions_http(
     req: Request,
     inflight: InflightGuard,
 ) -> Response {
+    // A rewrite into Chat must never grant the legacy completions endpoint bridge access.
+    if req
+        .extensions()
+        .get::<gateway_store::ApiKeyAuthRecord>()
+        .is_some_and(|key| {
+            !crate::proxy::authorize_key_operation(key, crate::proxy::KeyOperation::Other)
+        })
+    {
+        return crate::proxy::image_forbidden();
+    }
     let req_id = resolve_request_id(req.headers());
     let (mut parts, body) = req.into_parts();
     let raw_bytes = match axum::body::to_bytes(body, state.max_body_bytes).await {
@@ -1534,7 +1544,10 @@ fn check_codex_key_scope(
     default_model: &str,
 ) -> Result<String, Response> {
     let group_type = api_key.effective_group_type();
-    if !api_key.is_master_session() && !matches!(group_type, "all" | "openai") {
+    if !api_key.is_master_session()
+        && !api_key.has_pool_binding()
+        && !matches!(group_type, "all" | "openai")
+    {
         return Err(localized_error_response(
             WireProtocol::OpenAiResponses,
             403,

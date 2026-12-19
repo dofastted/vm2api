@@ -1863,16 +1863,16 @@ pub(super) async fn execute_unified_excludes_thinking_and_tool_result_from_gate_
     srv_handle.abort();
 }
 
-pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_syncs_headers_and_heals_invalid_blob()
- {
-    use http_body_util::BodyExt;
+fn codex_two_slot_runner(
+    url_a: String,
+    url_b: String,
+    clock: Arc<dyn scheduler_core::Clock>,
+) -> (FailoverRunner, ApiKeyAuthRecord, Arc<Mutex<Vec<String>>>) {
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_proto::{
         BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
         PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     struct VmFleetStore {
         routing: Value,
         vms: Vec<gateway_store::VmRuntimeRecord>,
@@ -1910,7 +1910,7 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
         }
     }
     struct RecordingBanGate {
-        bans: Mutex<Vec<String>>,
+        bans: Arc<Mutex<Vec<String>>>,
     }
     #[async_trait::async_trait]
     impl gateway_risk::PreDispatchGate for RecordingBanGate {
@@ -1947,6 +1947,311 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
             gateway_risk::CragLicenseVerdict::Allowed
         }
     }
+
+    let make_codex_node = |id: &str, tier: u16| BackendNodeConfig {
+        node_key: NodeKey::from(format!("codex_vm:{id}")),
+        node_type: NodeType::CodexVm,
+        node_id: CompactString::from(id),
+        provider: Provider::Openai,
+        protocol: None,
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: tier,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 4,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
+    };
+    let eng = Arc::new(SchedulerEngine::with_clock(EngineOptions::default(), clock));
+    eng.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-codex-sw"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![make_codex_node("cvm-a", 10), make_codex_node("cvm-b", 5)],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_codex__"),
+                queue_wait_ms: 0,
+                recovery_wait_ms: 0,
+                members: vec![
+                    PoolMemberConfig {
+                        node_key: CompactString::const_new("codex_vm:cvm-a"),
+                        node_type: NodeType::CodexVm,
+                        node_id: CompactString::const_new("cvm-a"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 1,
+                        prompt_mask_override: None,
+                    },
+                    PoolMemberConfig {
+                        node_key: CompactString::const_new("codex_vm:cvm-b"),
+                        node_type: NodeType::CodexVm,
+                        node_id: CompactString::const_new("cvm-b"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        member_order: 2,
+                        prompt_mask_override: None,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let fleet = Arc::new(VmFleetStore {
+        routing: json!({
+            "failover": { "max_account_switches": 3 },
+            "pool": { "keep_pin_on_model_gate": true }
+        }),
+        vms: vec![
+            gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("cvm-a"),
+                node_key: CompactString::const_new("codex_vm:cvm-a"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-codex-a")),
+                proxy_url: Some(url_a),
+                schedulable: true,
+                ..Default::default()
+            },
+            gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("cvm-b"),
+                node_key: CompactString::const_new("codex_vm:cvm-b"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-codex-b")),
+                proxy_url: Some(url_b),
+                schedulable: true,
+                ..Default::default()
+            },
+        ],
+    });
+    let gate = Arc::new(RecordingBanGate {
+        bans: Arc::default(),
+    });
+    let runner = FailoverRunner::new(
+        Arc::clone(&eng),
+        Arc::new(QaTestAuthStore),
+        fleet.clone(),
+        Arc::new(QaTestLogSink),
+        gate.clone(),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet.clone(),
+            Arc::new(StubLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+    let api_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("ak-codex-sw"),
+        status: CompactString::const_new("active"),
+        ..Default::default()
+    };
+    (runner, api_key, gate.bans.clone())
+}
+
+fn codex_audio_request(
+    api_key: &ApiKeyAuthRecord,
+    id: &str,
+    model: &str,
+    audio: bool,
+) -> UnifiedRequestContext {
+    // Text turns must establish a sticky session, not a short ephemeral probe.
+    let mut content = vec![
+        json!({"type": "input_text", "text": "Keep this conversation open for the next audio turn and reply with OK."}),
+    ];
+    if audio {
+        content.push(json!({"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="}));
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert("session-id", HeaderValue::from_str(id).unwrap());
+    let body = json!({
+        "model": model, "stream": true,
+        "input": [{"type": "message", "role": "user", "content": content}],
+    });
+    UnifiedRequestContext {
+        request_id: id.into(),
+        endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+        method: "POST".into(),
+        path: "/v1/responses".into(),
+        headers,
+        raw_body: Bytes::from(body.to_string()),
+        api_key: api_key.clone(),
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    }
+}
+
+#[tokio::test]
+async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry() {
+    use http_body_util::{BodyExt, Full};
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let server = |slot: &'static str| {
+        let hits = hits.clone();
+        spawn_qa_mock_server(move |req| {
+            let hits = hits.clone();
+            async move {
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let audio =
+                    String::from_utf8_lossy(&body).contains("data:audio/wav;base64,UklGRg==");
+                hits.lock().unwrap().push((slot, audio));
+                if audio && slot == "a" {
+                    return http::Response::builder().status(400)
+                        .header("x-kin-upstream-sent", "1")
+                        .header("content-type", "application/json")
+                        .body(Full::new(Bytes::from_static(br#"{"error":{"type":"invalid_request_error","code":"invalid_value","param":"input","message":"Audio input is not supported by this model."}}"#))).unwrap();
+                }
+                http::Response::builder().status(200).header("content-type", "text/event-stream")
+                    .body(Full::new(Bytes::from_static(b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"))).unwrap()
+            }
+        })
+    };
+    let (a, server_a) = server("a").await;
+    let (b, server_b) = server("b").await;
+    let clock = Arc::new(scheduler_core::ManualClock::new(1_800_000_000_000));
+    let (runner, api_key, bans) = codex_two_slot_runner(a, b, clock.clone());
+    let run = async |request, expected| {
+        let outcome = runner.execute_unified(request).await.unwrap();
+        match outcome {
+            UnifiedExecutionOutcome::Stream(mut response) => {
+                assert_eq!(response.status, expected);
+                while response.body_rx.recv().await.is_some() {}
+            }
+            UnifiedExecutionOutcome::Immediate(response) => {
+                assert_eq!(response.status, expected);
+                assert!(
+                    String::from_utf8_lossy(&response.body)
+                        .to_ascii_lowercase()
+                        .contains("audio")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let model = "gpt-6.3-astra";
+    let home_turn = |id: &str, audio| {
+        let mut request = codex_audio_request(&api_key, id, model, audio);
+        request
+            .headers
+            .insert("session-id", HeaderValue::from_static("audio-home"));
+        request
+    };
+    run(home_turn("bind-a", false), StatusCode::OK).await;
+    run(home_turn("borrow-b", true), StatusCode::OK).await;
+    run(home_turn("text-on-a", false), StatusCode::OK).await;
+    let mut continuation = home_turn("continue-a", true);
+    let mut body: Value = serde_json::from_slice(&continuation.raw_body).unwrap();
+    body["previous_response_id"] = json!("resp_uncached");
+    continuation.raw_body = Bytes::from(body.to_string());
+    run(continuation, StatusCode::BAD_REQUEST).await;
+    run(
+        codex_audio_request(&api_key, "fresh", model, true),
+        StatusCode::OK,
+    )
+    .await;
+
+    clock.advance_ms(300_001);
+    for (id, pin, model) in [
+        ("expired", "x-kin-pin-vm", model),
+        ("cached", "x-kin-vm", model),
+        ("other-model", "x-kin-vm", "gpt-5.4"),
+    ] {
+        let mut request = codex_audio_request(&api_key, id, model, true);
+        request.api_key.role = "master".into();
+        request
+            .headers
+            .insert(pin, HeaderValue::from_static("cvm-a"));
+        run(request, StatusCode::BAD_REQUEST).await;
+    }
+    assert_eq!(
+        *hits.lock().unwrap(),
+        [
+            ("a", false),
+            ("a", true),
+            ("b", true),
+            ("a", false),
+            ("b", true),
+            ("a", true),
+            ("a", true)
+        ]
+    );
+    assert!(bans.lock().unwrap().is_empty());
+    server_a.abort();
+    server_b.abort();
+}
+
+#[tokio::test]
+async fn codex_audio_format_400_stops_and_exhausted_audio_pool_keeps_capability_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let (url, server) = spawn_qa_mock_server(move |_| {
+        let call = count.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let message = match call {
+                0 => "Audio input format is not supported by this model.",
+                1 => "Stereo audio input is not supported by this model.",
+                _ => "Audio input is not supported by this model.",
+            };
+            let upstream = json!({"error":{"message":message,"type":"invalid_request_error","param":"input","code":"invalid_value"}});
+            let body = json!({"error":{"code":"upstream_status","type":"api_error", "message":format!("upstream status 400: {upstream}")}});
+            http::Response::builder().status(400).header("x-kin-upstream-sent", "1")
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(Bytes::from(body.to_string()))).unwrap()
+        }
+    }).await;
+    let (runner, api_key, _) =
+        codex_two_slot_runner(url.clone(), url, Arc::new(scheduler_core::SystemClock));
+    for (turn, expected_calls) in [1, 2, 4, 4].into_iter().enumerate() {
+        let request = codex_audio_request(
+            &api_key,
+            &format!("audio-error-{turn}"),
+            "gpt-6.3-astra",
+            true,
+        );
+        let outcome = runner.execute_unified(request).await.unwrap();
+        let UnifiedExecutionOutcome::Immediate(response) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(response.status, StatusCode::BAD_REQUEST);
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        if turn >= 2 {
+            assert!(
+                String::from_utf8_lossy(&response.body)
+                    .to_ascii_lowercase()
+                    .contains("audio")
+            );
+        }
+    }
+    server.abort();
+}
+
+pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_syncs_headers_and_heals_invalid_blob()
+ {
+    use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     type CapturedRequests = Arc<Mutex<Vec<(BTreeMap<String, String>, String)>>>;
     let a_hits = Arc::new(AtomicUsize::new(0));
@@ -2047,123 +2352,8 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
     })
     .await;
 
-    let make_codex_node = |id: &str, tier: u16| BackendNodeConfig {
-        node_key: NodeKey::from(format!("codex_vm:{id}")),
-        node_type: NodeType::CodexVm,
-        node_id: CompactString::from(id),
-        provider: Provider::Openai,
-        protocol: None,
-        owner_id: None,
-        plan_tier: None,
-        weight_tier_mode: WeightTierMode::Manual,
-        weight_tier: tier,
-        auto_weight_tier: None,
-        sub_weight: 10,
-        supported_models: vec![],
-        capacity: NodeCapacityConfig {
-            max_concurrency: 4,
-            ..Default::default()
-        },
-        enabled: true,
-        temp_unschedulable_until_ms: None,
-        temp_unschedulable_reason: None,
-        quota_override: None,
-        model_allowlist: vec![],
-        active_hours_window: None,
-        account_session_key: None,
-        has_spendable_credits: None,
-        codex_credits_expires_at_ms: None,
-        codex_credits_balance: None,
-    };
-    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    eng.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
-    eng.bootstrap(BootstrapRequest {
-        controller_epoch: CompactString::const_new("ep-codex-sw"),
-        role: Role::Leader,
-        config_version: Some(1),
-        config_snapshot: ConfigSnapshot {
-            config_version: 1,
-            nodes: vec![make_codex_node("cvm-a", 10), make_codex_node("cvm-b", 5)],
-            pools: vec![PoolConfig {
-                id: CompactString::const_new("__virtual_codex__"),
-                queue_wait_ms: 0,
-                recovery_wait_ms: 0,
-                members: vec![
-                    PoolMemberConfig {
-                        node_key: CompactString::const_new("codex_vm:cvm-a"),
-                        node_type: NodeType::CodexVm,
-                        node_id: CompactString::const_new("cvm-a"),
-                        enabled: true,
-                        member_role: MemberRole::Active,
-                        weight_tier_override: None,
-                        sub_weight_override: None,
-                        member_order: 1,
-                        prompt_mask_override: None,
-                    },
-                    PoolMemberConfig {
-                        node_key: CompactString::const_new("codex_vm:cvm-b"),
-                        node_type: NodeType::CodexVm,
-                        node_id: CompactString::const_new("cvm-b"),
-                        enabled: true,
-                        member_role: MemberRole::Active,
-                        weight_tier_override: None,
-                        sub_weight_override: None,
-                        member_order: 2,
-                        prompt_mask_override: None,
-                    },
-                ],
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    let fleet = Arc::new(VmFleetStore {
-        routing: json!({ "failover": { "max_account_switches": 3 } }),
-        vms: vec![
-            gateway_store::VmRuntimeRecord {
-                vm_id: CompactString::const_new("cvm-a"),
-                node_key: CompactString::const_new("codex_vm:cvm-a"),
-                dataplane: CompactString::const_new("http_mock"),
-                account_id: Some(CompactString::const_new("acct-codex-a")),
-                proxy_url: Some(url_a.clone()),
-                schedulable: true,
-                ..Default::default()
-            },
-            gateway_store::VmRuntimeRecord {
-                vm_id: CompactString::const_new("cvm-b"),
-                node_key: CompactString::const_new("codex_vm:cvm-b"),
-                dataplane: CompactString::const_new("http_mock"),
-                account_id: Some(CompactString::const_new("acct-codex-b")),
-                proxy_url: Some(url_b.clone()),
-                schedulable: true,
-                ..Default::default()
-            },
-        ],
-    });
-    let gate = Arc::new(RecordingBanGate {
-        bans: Mutex::new(Vec::new()),
-    });
-    let runner = FailoverRunner::new(
-        Arc::clone(&eng),
-        Arc::new(QaTestAuthStore),
-        fleet.clone(),
-        Arc::new(QaTestLogSink),
-        gate.clone(),
-        Arc::new(crate::crag_uds::CragUdsClient::new(
-            std::path::PathBuf::from("/virtual"),
-            fleet.clone(),
-            Arc::new(StubLicense),
-        )),
-        Arc::new(crate::api_direct::ApiDirectClient::new(
-            Duration::from_secs(5),
-        )),
-    );
-    let api_key = ApiKeyAuthRecord {
-        id: CompactString::const_new("ak-codex-sw"),
-        status: CompactString::const_new("active"),
-        ..Default::default()
-    };
+    let (runner, api_key, bans) =
+        codex_two_slot_runner(url_a, url_b, Arc::new(scheduler_core::SystemClock));
     let mut hdrs = HeaderMap::new();
     hdrs.insert("session-id", HeaderValue::from_static("sess-codex-sw-1"));
     hdrs.insert("thread-id", HeaderValue::from_static("old-caller-thread"));
@@ -2317,7 +2507,7 @@ pub(super) async fn codex_cross_account_switch_strips_foreign_encrypted_content_
         "invalid_encrypted_content 1-shot self-heal must strip invalid blob"
     );
     assert!(
-        gate.bans.lock().unwrap().is_empty(),
+        bans.lock().unwrap().is_empty(),
         "invalid_encrypted_content self-heal must not write 10m ban"
     );
 

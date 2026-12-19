@@ -121,6 +121,38 @@ pub(super) fn is_codex_account_model_unsupported(
         )
 }
 
+/// A recognized capability rejection still gates the slot if replay was explicitly vetoed.
+pub(super) fn codex_audio_failover(payload: &Value) -> Option<bool> {
+    let permits_retry = |body: &Value| {
+        body["failoverable"] != false
+            && body["error"]["failoverable"] != false
+            && body["error"]["details"]["retryable"] != false
+    };
+    let mut retry = permits_retry(payload);
+    // Kernel HTTP rejections embed the upstream JSON. First-event WS errors are direct.
+    let nested: Value;
+    let error = if payload["error"]["code"] == "upstream_status" {
+        let raw = payload["error"]["message"]
+            .as_str()?
+            .strip_prefix("upstream status 400: ")?;
+        nested = serde_json::from_str(raw).ok()?;
+        retry &= permits_retry(&nested);
+        &nested["error"]
+    } else {
+        &payload["error"]
+    };
+    let unsupported = error["type"] == "invalid_request_error"
+        && error["code"] == "invalid_value"
+        && error["param"] == "input"
+        && error["message"].as_str().is_some_and(|msg| {
+            let msg = msg.trim();
+            let msg = msg.strip_suffix(['.', '!', '?']).unwrap_or(msg);
+            msg.eq_ignore_ascii_case("audio input is not supported by this model")
+                || msg.eq_ignore_ascii_case("this model does not support audio input")
+        });
+    unsupported.then_some(retry)
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct PendingAttemptFailure {
     pub(super) canonical: CanonicalStreamError,
@@ -426,7 +458,13 @@ impl PendingAttemptFailure {
             error_signature: Some(
                 self.scheduler_signature
                     .as_deref()
-                    .unwrap_or(self.canonical.code.as_str())
+                    .unwrap_or_else(|| match self.canonical.code.as_str() {
+                        // Only the structured validator can issue this internal signature.
+                        scheduler_core::health::CODEX_AUDIO_UNSUPPORTED_SIGNATURE => {
+                            "invalid_request"
+                        }
+                        code => code,
+                    })
                     .to_owned(),
             ),
             error_message: Some(self.canonical.message.clone()),
@@ -1614,6 +1652,8 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     // breaks it too: the home node cannot serve this model, so the retry must leave it.
     let break_home_lock = is_account_side_failure_class(pending.error_class)
         || pending.canonical.code.as_str() == "model_not_found"
+        || pending.scheduler_signature.as_deref()
+            == Some(scheduler_core::health::CODEX_AUDIO_UNSUPPORTED_SIGNATURE)
         || account_model_unsupported;
     if is_home_node && !break_home_lock {
         if !pending.canonical.retryable {

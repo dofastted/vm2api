@@ -49,6 +49,9 @@ pub(super) async fn execute_codex_account_op_with_failover(
     headers: &HeaderMap,
     spec: CodexAccountOpSpec<'_>,
 ) -> Result<(StatusCode, HeaderMap, Value, String, String, u32), Response> {
+    if !crate::proxy::authorize_key_operation(api_key, crate::proxy::KeyOperation::Other) {
+        return Err(crate::proxy::image_forbidden());
+    }
     let CodexAccountOpSpec {
         request_id,
         op,
@@ -617,6 +620,9 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
     headers: &HeaderMap,
     spec: CodexAccountOpSpec<'_>,
 ) -> Result<CodexImageStreamStart, Response> {
+    if !crate::proxy::authorize_key_operation(api_key, crate::proxy::KeyOperation::Other) {
+        return Err(crate::proxy::image_forbidden());
+    }
     let CodexAccountOpSpec {
         request_id,
         op,
@@ -1078,7 +1084,13 @@ async fn handle_alpha_search_inner(
     let mut conc = Some(conc_permit);
 
     let group_type = api_key.effective_group_type();
-    if !matches!(group_type, "all" | "openai") {
+    let requested_pool_hdr = header_trimmed(&parts.headers, "x-vm2api-pool");
+    let has_pool_binding = api_key
+        .resolve_requested_pool_id(requested_pool_hdr.as_deref())
+        .is_some()
+        || api_key.has_pool_binding();
+    if !api_key.is_master_session() && !has_pool_binding && !matches!(group_type, "all" | "openai")
+    {
         return localized_error_response(
             WireProtocol::OpenAiResponses,
             403,

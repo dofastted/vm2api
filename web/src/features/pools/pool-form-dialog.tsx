@@ -38,7 +38,7 @@ import {
 } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { buildCandidates } from './members-tab'
 import { PoolModelSelector } from './pool-model-selector'

@@ -6,11 +6,11 @@ import {
   geminiHostBlocker,
   geminiUnschedulableLabel,
 } from '@/lib/gemini-account-status'
-import {
-  geminiPayloadIssue,
-  type GeminiEnvironment,
-  type GeminiInventory,
+import type {
+  GeminiEnvironment,
+  GeminiInventory,
 } from '@/features/import/gemini-environments'
+import { geminiPayloadIssue } from '@/features/import/gemini-operations'
 
 function isValidFraction(value: unknown): value is number {
   return (
@@ -462,6 +462,17 @@ export function geminiSlot(
         }
       : {}),
     ...(activeSlots != null ? { inflight: activeSlots } : {}),
+    ...(typeof environment.queue_depth === 'number' &&
+    Number.isFinite(environment.queue_depth)
+      ? { queue_depth: environment.queue_depth }
+      : {}),
+    ...(typeof environment.rpm === 'number' && Number.isFinite(environment.rpm)
+      ? { rpm: environment.rpm }
+      : {}),
+    ...(typeof environment.active_sessions === 'number' &&
+    Number.isFinite(environment.active_sessions)
+      ? { session_active: environment.active_sessions }
+      : {}),
     ...(usage
       ? {
           today_cost: usage.today_cost,

@@ -319,7 +319,10 @@ fn safe_action_url(s: &str) -> Option<url::Url> {
     ) {
         return None;
     }
-    if !validate_action_path(u.path(), false) || has_url_secret_or_bad_encoding(s) {
+    if u.path().to_ascii_lowercase().starts_with("/o/oauth2/")
+        || !validate_action_path(u.path(), false)
+        || has_url_secret_or_bad_encoding(s)
+    {
         return None;
     }
     if let Some(q) = u.query()

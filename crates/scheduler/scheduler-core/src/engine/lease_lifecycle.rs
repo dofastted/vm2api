@@ -16,6 +16,19 @@ use scheduler_proto::{
 };
 use std::time::Instant;
 
+/// Whether an OpenAI (`codex_vm`) lease's `session_id_source` represents a real/sticky session
+/// that should remain visible in `codex_recent_sessions` for 5 minutes after completion, rather
+/// than a synthetic one-shot request UUID (`generated_random`, `derived_ephemeral`, etc.).
+fn is_codex_recent_session_trackable(source: Option<&str>) -> bool {
+    let Some(src) = source else {
+        return true;
+    };
+    !matches!(
+        src,
+        "generated_random" | "generated_uuidv4" | "derived_ephemeral" | "summary_fork"
+    ) && !src.starts_with("generated_")
+}
+
 impl SchedulerEngine {
     /// Compute sticky generations upfront and insert `ActiveLease` into `self.leases` in a SINGLE write.
     #[allow(clippy::too_many_arguments)]
@@ -100,6 +113,7 @@ impl SchedulerEngine {
             origin_pool_id: req.origin_pool_id.clone(),
             resolved_pool_id: pool.id.clone(),
             model: req.model.clone(),
+            input_audio: req.input_audio,
             model_group: req
                 .model_group
                 .as_deref()
@@ -112,6 +126,7 @@ impl SchedulerEngine {
             node_type: slot.node_type,
             node_id: slot.node_id.clone(),
             session_key: slot.session_key,
+            session_id_source: req.session_id_source.clone(),
             parent_session_key: slot.parent_session_key,
             machine_id: req.machine_id.clone(),
             daily_account_key: slot.daily_account_key,
@@ -330,7 +345,15 @@ impl SchedulerEngine {
             // L1 session_sticks write + O(1) secondary, held-seat, and recent-session index updates
             if sess_enabled {
                 let s_key = lease_snapshot.session_key.clone();
-                let (dto, pinned_node, prev_pinned_node, stand_in_node, generation, expires_at_ms) = {
+                let (
+                    dto,
+                    pinned_node,
+                    prev_pinned_node,
+                    prev_stand_in_node,
+                    stand_in_node,
+                    generation,
+                    expires_at_ms,
+                ) = {
                     let mut prev_pinned: Option<NodeKey> = None;
                     let mut entry =
                         self.session_sticks
@@ -348,6 +371,7 @@ impl SchedulerEngine {
                                 generation: lease_snapshot.target_generation.max(1),
                                 stand_in_node: None,
                             });
+                    let prev_stand_in = entry.stand_in_node.clone();
                     if !lease_snapshot.keep_session_pin {
                         if entry.pinned_node != lease_snapshot.node_key {
                             prev_pinned = Some(entry.pinned_node.clone());
@@ -372,6 +396,7 @@ impl SchedulerEngine {
                         entry.to_dto(&s_key),
                         entry.pinned_node.clone(),
                         prev_pinned,
+                        prev_stand_in,
                         entry.stand_in_node.clone(),
                         entry.generation,
                         entry.expires_at_ms,
@@ -379,8 +404,24 @@ impl SchedulerEngine {
                 };
                 if let Some(old_node) = prev_pinned_node.as_ref() {
                     self.remove_node_held_seat(old_node, &s_key);
+                    self.remove_node_codex_recent_session(old_node, &s_key.session_id);
                 }
-                if hold_ttl_ms > 0 {
+                if let Some(old_sn) = prev_stand_in_node.as_ref() {
+                    if *old_sn != lease_snapshot.node_key {
+                        self.remove_node_codex_recent_session(old_sn, &s_key.session_id);
+                    }
+                }
+                if pinned_node != lease_snapshot.node_key {
+                    // When a Codex session is temporarily served by a stand-in node, show the
+                    // occupied session only on the active serving node (no double-counting).
+                    self.remove_node_codex_recent_session(&pinned_node, &s_key.session_id);
+                }
+                let allow_held_seat = hold_ttl_ms > 0
+                    && (lease_snapshot.node_type != NodeType::CodexVm
+                        || is_codex_recent_session_trackable(
+                            lease_snapshot.session_id_source.as_deref(),
+                        ));
+                if allow_held_seat {
                     self.record_node_held_seat(
                         &lease_snapshot.node_key,
                         s_key.clone(),
@@ -418,6 +459,21 @@ impl SchedulerEngine {
                     );
                 }
                 self.delta_ring.record_sticky_upsert(dto);
+            }
+            if lease_snapshot.node_type == NodeType::CodexVm
+                && is_codex_recent_session_trackable(lease_snapshot.session_id_source.as_deref())
+            {
+                let codex_ttl_ms = if sess_enabled && sess_ttl_ms > 0 {
+                    crate::node_state::CODEX_RECENT_SESSION_WINDOW_MS.min(sess_ttl_ms)
+                } else {
+                    crate::node_state::CODEX_RECENT_SESSION_WINDOW_MS
+                };
+                self.record_node_codex_recent_session(
+                    &lease_snapshot.node_key,
+                    &lease_snapshot.session_key.session_id,
+                    now.saturating_add(codex_ttl_ms),
+                    now,
+                );
             }
 
             // L2 machine_sticks write ONLY when `!preserve_machine_home && !stood_in`!
@@ -733,24 +789,50 @@ impl SchedulerEngine {
 
         // Step 2: Refresh sticky held seat from turn completion (so idle window counts from turn end)
         // and release VM concurrency slot + O(1) direct handoff to PoolAdmissionQueue.
-        if outcome == ReleaseOutcome::Ok && lease.committed && !lease.is_ephemeral_probe {
+        if outcome == ReleaseOutcome::Ok && !lease.is_ephemeral_probe {
             let snap = self.config.load();
-            if let Some(pool_cfg) = snap.get_pool(&lease.resolved_pool_id) {
-                let hold_ttl_ms = pool_cfg
-                    .unbound_idle_first_window_seconds
-                    .saturating_mul(1000)
-                    .min(pool_cfg.session_ttl_seconds.saturating_mul(1000));
-                if pool_cfg.session_sticky_enabled && hold_ttl_ms > 0 {
-                    self.record_node_held_seat(
-                        &lease.node_key,
-                        lease.session_key.clone(),
-                        lease.parent_session_key.is_none(),
-                        now,
-                        hold_ttl_ms,
-                    );
-                } else {
-                    self.remove_node_held_seat(&lease.node_key, &lease.session_key);
+            if lease.committed {
+                if let Some(pool_cfg) = snap.get_pool(&lease.resolved_pool_id) {
+                    let hold_ttl_ms = pool_cfg
+                        .unbound_idle_first_window_seconds
+                        .saturating_mul(1000)
+                        .min(pool_cfg.session_ttl_seconds.saturating_mul(1000));
+                    let allow_held_seat = pool_cfg.session_sticky_enabled
+                        && hold_ttl_ms > 0
+                        && (lease.node_type != NodeType::CodexVm
+                            || is_codex_recent_session_trackable(
+                                lease.session_id_source.as_deref(),
+                            ));
+                    if allow_held_seat {
+                        self.record_node_held_seat(
+                            &lease.node_key,
+                            lease.session_key.clone(),
+                            lease.parent_session_key.is_none(),
+                            now,
+                            hold_ttl_ms,
+                        );
+                    } else {
+                        self.remove_node_held_seat(&lease.node_key, &lease.session_key);
+                    }
                 }
+            }
+            if lease.node_type == NodeType::CodexVm
+                && is_codex_recent_session_trackable(lease.session_id_source.as_deref())
+            {
+                let codex_ttl_ms = snap
+                    .get_pool(&lease.resolved_pool_id)
+                    .filter(|p| p.session_sticky_enabled && p.session_ttl_seconds > 0)
+                    .map(|p| {
+                        crate::node_state::CODEX_RECENT_SESSION_WINDOW_MS
+                            .min(p.session_ttl_seconds.saturating_mul(1000))
+                    })
+                    .unwrap_or(crate::node_state::CODEX_RECENT_SESSION_WINDOW_MS);
+                self.record_node_codex_recent_session(
+                    &lease.node_key,
+                    &lease.session_key.session_id,
+                    now.saturating_add(codex_ttl_ms),
+                    now,
+                );
             }
         }
         self.decrement_node_slot(&lease, failed_probe_ts);

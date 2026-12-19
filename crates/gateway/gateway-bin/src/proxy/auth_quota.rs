@@ -1,4 +1,7 @@
-use super::{GatewayDataPlane, localized_error_response};
+use super::{
+    GatewayDataPlane, KeyOperation, authorize_key_operation, image_forbidden,
+    localized_error_response,
+};
 use crate::handover::HandoverCoordinator;
 use axum::http::Uri;
 use axum::http::header::{self, HeaderValue};
@@ -177,13 +180,12 @@ pub(crate) fn extract_api_key_token_with_uri(
         .and_then(|v| v.to_str().ok())
     {
         let trimmed = auth.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("Bearer ")
-            .or_else(|| trimmed.strip_prefix("bearer "))
-        {
-            let token = rest.trim();
-            if !token.is_empty() {
-                return Some(token.to_owned());
+        if let Some((scheme, rest)) = trimmed.split_once(char::is_whitespace) {
+            if scheme.eq_ignore_ascii_case("bearer") {
+                let token = rest.trim();
+                if !token.is_empty() {
+                    return Some(token.to_owned());
+                }
             }
         }
     }
@@ -376,6 +378,7 @@ pub(crate) async fn authenticate_and_gate_quota(
         consume_rpm,
         None,
         None,
+        KeyOperation::Other,
     )
     .await
 }
@@ -401,6 +404,7 @@ pub(crate) async fn authenticate_and_gate_quota_bounded(
         consume_rpm,
         Some((handover, deadline, timeout_msg)),
         None,
+        KeyOperation::Other,
     )
     .await
 }
@@ -415,6 +419,7 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     consume_rpm: bool,
     bound: Option<(&Arc<HandoverCoordinator>, tokio::time::Instant, String)>,
     pre_verified_api_key: Option<ApiKeyAuthRecord>,
+    operation: KeyOperation,
 ) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
     if let Some((_, deadline, timeout_msg)) = &bound {
         if tokio::time::Instant::now() >= *deadline {
@@ -490,6 +495,9 @@ pub(super) async fn authenticate_and_gate_quota_inner(
         }
     };
 
+    if !authorize_key_operation(&api_key, operation) {
+        return Err(image_forbidden());
+    }
     if let Some(limiter) = rate_limiter {
         if let Err(retry_after) = limiter.check_authenticated(&api_key) {
             let mut resp = localized_error_response(

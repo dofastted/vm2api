@@ -4,7 +4,12 @@ import type { ApiKeyItem } from '@/types/panel-keys'
 import type { PoolBindingMode, SchedulerPool } from '@/types/panel-pools'
 import type { PanelUser } from '@/types/panel-users'
 import type { Vm } from '@/types/panel-vm'
-import { slotCodeOf, slotDisplayTitle, slotRawEmail } from '@/lib/vm-kind'
+import {
+  platformLabel,
+  slotCodeOf,
+  slotDisplayTitle,
+  slotRawEmail,
+} from '@/lib/vm-kind'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -24,6 +29,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Skeleton } from '@/components/ui/skeleton'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   PoolModelsBadge,
@@ -37,7 +43,7 @@ import {
   SYSTEM_PROMPT_MODE_LABELS,
 } from '@/features/pools/pool-rules'
 import type { KeyGroupType, KeyLimitsDraft } from './key-payload'
-import { keyVmSelection, vmsInGroup } from './key-vm-selection'
+import { keyVmSelection, vmsInScope } from './key-vm-selection'
 
 const CONC = [0, 1, 2, 4, 8, 16, 20, 32, 64]
 const QUOTA_CREATE = [0, 1000, 5000, 10000, 50000]
@@ -235,8 +241,25 @@ export function KeyLimitsDialog({
   const unchangedChannel =
     !!draft.api_endpoint_id &&
     initial?.api_endpoint_id === draft.api_endpoint_id
-  const listed = vmsInGroup(vms || [], draft.group_type)
-  const selection = keyVmSelection(draft, vms, vmsReady)
+  const listed = vmsInScope(vms || [], draft.group_type, {
+    permissionTier: draft.permission_tier,
+    ownerId: draft.owner_id,
+    filterByOwner: isAdmin,
+  })
+  const selection = keyVmSelection(draft, vms, vmsReady, { isAdmin })
+  const showEndpointPicker =
+    !isStrictPool &&
+    (draft.category === 'api' || draft.category === 'all') &&
+    draft.group_type !== 'gemini'
+  const showGeminiEnvPicker =
+    !isStrictPool &&
+    !isApi &&
+    (draft.group_type === 'gemini' || draft.group_type === 'all')
+  const showVmPicker =
+    !isApi &&
+    (draft.group_type === 'anthropic' ||
+      draft.group_type === 'openai' ||
+      (draft.group_type === 'all' && draft.permission_tier === 'resource'))
   const effectiveAllowedPools = [
     ...new Set([
       ...(draft.allowed_pool_ids || []),
@@ -383,18 +406,29 @@ export function KeyLimitsDialog({
                   <Select
                     value={draft.category}
                     onValueChange={(v) =>
-                      updateDraft((d) => ({
-                        ...d,
-                        category:
-                          v === 'api' ? 'api' : v === 'all' ? 'all' : 'oauth',
-                        api_endpoint_id:
-                          v === 'api' || v === 'all' ? d.api_endpoint_id : '',
-                        group_type:
-                          v === 'api' && d.group_type === 'gemini'
+                      updateDraft((d) => {
+                        const nextCategory =
+                          v === 'api' ? 'api' : v === 'all' ? 'all' : 'oauth'
+                        const nextGroup =
+                          nextCategory === 'api' && d.group_type === 'gemini'
                             ? 'all'
-                            : d.group_type,
-                        allowed_vms: v === 'api' ? [] : d.allowed_vms,
-                      }))
+                            : d.group_type
+                        return {
+                          ...d,
+                          category: nextCategory,
+                          api_endpoint_id:
+                            nextCategory === 'api' || nextCategory === 'all'
+                              ? d.api_endpoint_id
+                              : '',
+                          allowed_endpoints:
+                            nextCategory === 'oauth' ? [] : d.allowed_endpoints,
+                          allowed_gemini_envs:
+                            nextCategory === 'api' ? [] : d.allowed_gemini_envs,
+                          group_type: nextGroup,
+                          allowed_vms:
+                            nextCategory === 'api' ? [] : d.allowed_vms,
+                        }
+                      })
                     }
                   >
                     <SelectTrigger id={`${uid}-category`}>
@@ -509,7 +543,11 @@ export function KeyLimitsDialog({
                           pool_binding_mode: nextMode,
                           ...(nextMode === 'strict_pool'
                             ? { group_type: 'all', allowed_vms: [] }
-                            : {}),
+                            : {
+                                default_pool_id: '',
+                                vm_pool_id: '',
+                                allowed_pool_ids: [],
+                              }),
                         }))
                       }}
                     >
@@ -722,11 +760,28 @@ export function KeyLimitsDialog({
                     <Select
                       value={draft.permission_tier || 'platform'}
                       onValueChange={(v) =>
-                        setDraft((d) => ({
-                          ...d,
-                          permission_tier: v as
-                            'platform' | 'tenant' | 'resource',
-                        }))
+                        updateDraft((d) => {
+                          const nextTier = v as
+                            'platform' | 'tenant' | 'resource'
+                          const nextOwner =
+                            nextTier === 'platform' ? '' : d.owner_id
+                          const keep = new Set(
+                            vmsInScope(vms || [], d.group_type, {
+                              permissionTier: nextTier,
+                              ownerId: nextOwner,
+                              filterByOwner: isAdmin,
+                            }).map((vm) => vm.id)
+                          )
+                          return {
+                            ...d,
+                            permission_tier: nextTier,
+                            owner_id: nextOwner,
+                            allowed_vms:
+                              d.group_type === 'all' && nextTier !== 'resource'
+                                ? []
+                                : d.allowed_vms.filter((id) => keep.has(id)),
+                          }
+                        })
                       }
                     >
                       <SelectTrigger id={`${uid}-tier`}>
@@ -748,10 +803,30 @@ export function KeyLimitsDialog({
                       <Select
                         value={draft.owner_id || '__none__'}
                         onValueChange={(v) =>
-                          setDraft((d) => ({
-                            ...d,
-                            owner_id: v === '__none__' ? '' : v,
-                          }))
+                          updateDraft((d) => {
+                            const nextOwner = v === '__none__' ? '' : v
+                            const nextTier =
+                              nextOwner &&
+                              (!d.permission_tier ||
+                                d.permission_tier === 'platform')
+                                ? 'tenant'
+                                : d.permission_tier
+                            const keep = new Set(
+                              vmsInScope(vms || [], d.group_type, {
+                                permissionTier: nextTier,
+                                ownerId: nextOwner,
+                                filterByOwner: isAdmin,
+                              }).map((vm) => vm.id)
+                            )
+                            return {
+                              ...d,
+                              owner_id: nextOwner,
+                              permission_tier: nextTier,
+                              allowed_vms: d.allowed_vms.filter((id) =>
+                                keep.has(id)
+                              ),
+                            }
+                          })
                         }
                       >
                         <SelectTrigger id={`${uid}-owner`}>
@@ -809,7 +884,7 @@ export function KeyLimitsDialog({
                   </p>
                 </div>
 
-                {channels && channels.length > 0 ? (
+                {showEndpointPicker && channels && channels.length > 0 ? (
                   <fieldset className='space-y-1'>
                     <legend className='text-sm leading-none font-medium'>
                       允许的 API 渠道（allowed_endpoints · 留空按池/默认）
@@ -853,7 +928,7 @@ export function KeyLimitsDialog({
                   </fieldset>
                 ) : null}
 
-                {geminiEnvs && geminiEnvs.length > 0 ? (
+                {showGeminiEnvPicker && geminiEnvs && geminiEnvs.length > 0 ? (
                   <fieldset className='space-y-1'>
                     <legend className='text-sm leading-none font-medium'>
                       允许的 Gemini 环境（allowed_gemini_envs · 留空按池/默认）
@@ -979,17 +1054,34 @@ export function KeyLimitsDialog({
                       value={draft.group_type}
                       onValueChange={(v) => {
                         const group = groupOf(v)
-                        const keep = new Set(
-                          vmsInGroup(vms || [], group).map((vm) => vm.id)
-                        )
-                        updateDraft((d) => ({
-                          ...d,
-                          group_type: group,
-                          allowed_vms:
-                            isApi || group === 'all' || group === 'gemini'
-                              ? []
-                              : d.allowed_vms.filter((id) => keep.has(id)),
-                        }))
+                        updateDraft((d) => {
+                          const keep = new Set(
+                            vmsInScope(vms || [], group, {
+                              permissionTier: d.permission_tier,
+                              ownerId: d.owner_id,
+                              filterByOwner: isAdmin,
+                            }).map((vm) => vm.id)
+                          )
+                          const keepResourceAll =
+                            group === 'all' && d.permission_tier === 'resource'
+                          return {
+                            ...d,
+                            group_type: group,
+                            allowed_vms:
+                              isApi ||
+                              group === 'gemini' ||
+                              (group === 'all' && !keepResourceAll)
+                                ? []
+                                : d.allowed_vms.filter((id) => keep.has(id)),
+                            allowed_gemini_envs:
+                              group === 'openai' || group === 'anthropic'
+                                ? []
+                                : d.allowed_gemini_envs,
+                            ...(group === 'gemini'
+                              ? { allowed_endpoints: [], api_endpoint_id: '' }
+                              : {}),
+                          }
+                        })
                       }}
                     >
                       <SelectTrigger
@@ -1025,7 +1117,7 @@ export function KeyLimitsDialog({
                       或直连渠道。默认支持原生 Gemini（/v1beta 与
                       /v1），同时兼容 OpenAI / Anthropic 协议。
                     </p>
-                  ) : draft.group_type === 'all' ? (
+                  ) : !showVmPicker ? (
                     <p className='text-xs text-muted-foreground sm:col-span-2'>
                       all 表示不按单台 VM
                       限制；如需按分组池隔离，请将上方「分组池绑定模式」切换为
@@ -1033,9 +1125,40 @@ export function KeyLimitsDialog({
                     </p>
                   ) : (
                     <fieldset className='space-y-1 sm:col-span-2'>
-                      <legend className='text-sm leading-none font-medium'>
-                        可用 VM
-                      </legend>
+                      <div className='flex items-center justify-between gap-2'>
+                        <legend className='text-sm leading-none font-medium'>
+                          可用 VM（已选 {selection.draft.allowed_vms.length} /{' '}
+                          {listed.length}）
+                        </legend>
+                        {listed.length > 0 && vmsReady ? (
+                          <div className='flex items-center gap-2 text-xs'>
+                            <button
+                              type='button'
+                              className='text-primary hover:underline'
+                              onClick={() =>
+                                updateDraft((d) => ({
+                                  ...d,
+                                  allowed_vms: listed.map((vm) => vm.id),
+                                }))
+                              }
+                            >
+                              全选
+                            </button>
+                            <button
+                              type='button'
+                              className='text-muted-foreground hover:underline'
+                              onClick={() =>
+                                updateDraft((d) => ({
+                                  ...d,
+                                  allowed_vms: [],
+                                }))
+                              }
+                            >
+                              清空
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
                       {!vmsReady ? (
                         <p
                           role='status'
@@ -1054,63 +1177,24 @@ export function KeyLimitsDialog({
                           {selection.removed.join(', ')}。请确认可用 VM 后保存。
                         </p>
                       ) : null}
-                      <div className='max-h-40 space-y-1 overflow-y-auto rounded-md border p-2'>
-                        {listed.length === 0 ? (
-                          <p className='text-xs text-muted-foreground'>
-                            该分组下没有 VM
-                          </p>
-                        ) : (
-                          listed.map((vm) => {
-                            const vmCbId = `${uid}-vm-${vm.id}`
-                            return (
-                              <label
-                                key={vm.id}
-                                htmlFor={vmCbId}
-                                className={CHK_SM}
-                              >
-                                <input
-                                  id={vmCbId}
-                                  type='checkbox'
-                                  className='size-3.5'
-                                  checked={selection.draft.allowed_vms.includes(
-                                    vm.id
-                                  )}
-                                  disabled={!vmsReady}
-                                  onChange={(e) =>
-                                    updateDraft((d) => ({
-                                      ...d,
-                                      allowed_vms: toggleInList(
-                                        d.allowed_vms,
-                                        vm.id,
-                                        e.target.checked
-                                      ),
-                                    }))
-                                  }
-                                />
-                                {(() => {
-                                  const title = slotDisplayTitle(vm)
-                                  const codeLabel = slotCodeOf(vm) || vm.id
-                                  return (
-                                    <>
-                                      <span
-                                        className='truncate'
-                                        title={slotRawEmail(vm) || undefined}
-                                      >
-                                        {title}
-                                      </span>
-                                      {codeLabel && codeLabel !== title ? (
-                                        <span className='font-mono text-xs text-muted-foreground'>
-                                          {codeLabel}
-                                        </span>
-                                      ) : null}
-                                    </>
-                                  )
-                                })()}
-                              </label>
-                            )
-                          })
-                        )}
-                      </div>
+                      <KeyLimitsVmList
+                        uid={uid}
+                        listed={listed}
+                        selectedIds={selection.draft.allowed_vms}
+                        vmsReady={vmsReady}
+                        vmsError={vmsError}
+                        showPlatformBadge={draft.group_type === 'all'}
+                        onToggle={(vmId, checked) =>
+                          updateDraft((d) => ({
+                            ...d,
+                            allowed_vms: toggleInList(
+                              d.allowed_vms,
+                              vmId,
+                              checked
+                            ),
+                          }))
+                        }
+                      />
                     </fieldset>
                   ))}
               </div>
@@ -1214,7 +1298,10 @@ function buildDraftFor(
       rpm: Number(initial.rpm ?? 0),
       expires_in_days: 0,
       group_type: group,
-      allowed_vms: group === 'all' ? [] : initial.allowed_vms || [],
+      allowed_vms:
+        group === 'all' && initial.permission_tier !== 'resource'
+          ? []
+          : initial.allowed_vms || [],
       allowed_models: (initial.allowed_models || []).join(', '),
     }
   }
@@ -1253,4 +1340,85 @@ function groupOf(value: string | undefined): KeyGroupType {
   if (value === 'anthropic' || value === 'openai' || value === 'gemini')
     return value
   return 'all'
+}
+
+export function KeyLimitsVmList({
+  uid,
+  listed,
+  selectedIds,
+  vmsReady,
+  vmsError,
+  showPlatformBadge = false,
+  onToggle,
+}: {
+  uid: string
+  listed: Vm[]
+  selectedIds: string[]
+  vmsReady: boolean
+  vmsError: boolean
+  showPlatformBadge?: boolean
+  onToggle: (vmId: string, checked: boolean) => void
+}) {
+  return (
+    <div className='max-h-40 space-y-1 overflow-y-auto rounded-md border p-2'>
+      {!vmsReady && !vmsError && listed.length === 0 ? (
+        <div
+          data-slot='vms-loading-skeleton'
+          aria-busy='true'
+          aria-label='正在加载可用 VM 列表'
+          className='space-y-1.5 py-0.5'
+        >
+          <Skeleton className='h-5 w-full' />
+          <Skeleton className='h-5 w-4/5' />
+          <Skeleton className='h-5 w-3/4' />
+        </div>
+      ) : vmsError && listed.length === 0 ? (
+        <p className='text-xs text-destructive'>可用 VM 加载失败</p>
+      ) : listed.length === 0 ? (
+        <p className='text-xs text-muted-foreground'>该分组下没有 VM</p>
+      ) : (
+        listed.map((vm) => {
+          const vmCbId = `${uid}-vm-${vm.id}`
+          const title = slotDisplayTitle(vm)
+          const codeLabel = slotCodeOf(vm) || vm.id
+          const unsched =
+            vm.schedulable === false || (vm.status && vm.status !== 'running')
+          return (
+            <label key={vm.id} htmlFor={vmCbId} className={CHK_SM}>
+              <input
+                id={vmCbId}
+                type='checkbox'
+                className='size-3.5'
+                checked={selectedIds.includes(vm.id)}
+                disabled={!vmsReady}
+                onChange={(e) => onToggle(vm.id, e.target.checked)}
+              />
+              {showPlatformBadge ? (
+                <Badge variant='outline' className='px-1 py-0 text-[10px]'>
+                  {platformLabel(vm)}
+                </Badge>
+              ) : null}
+              <span className='truncate' title={slotRawEmail(vm) || undefined}>
+                {title}
+              </span>
+              {codeLabel && codeLabel !== title ? (
+                <span className='font-mono text-xs text-muted-foreground'>
+                  {codeLabel}
+                </span>
+              ) : null}
+              {unsched ? (
+                <span className='text-[10px] text-muted-foreground'>
+                  (
+                  {vm.status && vm.status !== 'running'
+                    ? vm.status
+                    : '不可调度'}
+                  )
+                </span>
+              ) : null}
+            </label>
+          )
+        })
+      )}
+    </div>
+  )
 }

@@ -44,7 +44,7 @@ use vm2_store::jscompat_local::{
     iso_from_ms, js_trim, json_stringify, math_round, number_value, parse_date_ms,
     string_to_number, to_js_string, to_number, truthy, utf16_prefix,
 };
-use vm2_store::usage_logs_view::{build_filter_with, error_pred};
+use vm2_store::usage_logs_view::{SessionFilter, build_filter, error_pred};
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
@@ -450,12 +450,11 @@ async fn list(
 
 // ------------------------------------------------------------------------------ detail / attempts
 
-/// `getRefusalEvidence(db, requestId)` → (summary, debug, attempts).
-async fn refusal_evidence(
-    d: &UsageDeps,
+/// `getRefusalEvidence(db, requestId)` → (summary, debug, attempts), reusing an already-checked-out client.
+async fn refusal_evidence_on_client(
+    c: &tokio_postgres::Client,
     id: &str,
 ) -> Result<Option<(Value, Value, Vec<Value>)>, String> {
-    let c = d.store.db().heavy().await.map_err(|e| e.to_string())?;
     let row = match c
         .query_opt(
             "SELECT summary_json, debug_json, attempts_json FROM refusal_evidence_logs WHERE request_id = $1",
@@ -489,8 +488,17 @@ async fn refusal_evidence(
     Ok(Some((obj(parse(0)), obj(parse(1)), attempts)))
 }
 
-/// `evidenceSummaryBelongsToOwner(db, summaryRow, owner)`.
-async fn evidence_belongs(d: &UsageDeps, s: &Value, owner: &str) -> bool {
+/// `getRefusalEvidence(db, requestId)` → (summary, debug, attempts).
+async fn refusal_evidence(
+    d: &UsageDeps,
+    id: &str,
+) -> Result<Option<(Value, Value, Vec<Value>)>, String> {
+    let c = d.store.db().heavy().await.map_err(|e| e.to_string())?;
+    refusal_evidence_on_client(&c, id).await
+}
+
+/// `evidenceSummaryBelongsToOwner(db, summaryRow, owner)`, reusing an already-checked-out client.
+async fn evidence_belongs_on_client(c: &tokio_postgres::Client, s: &Value, owner: &str) -> bool {
     if !s.is_object() {
         return false;
     }
@@ -507,19 +515,44 @@ async fn evidence_belongs(d: &UsageDeps, s: &Value, owner: &str) -> bool {
         return true;
     }
     if let Some(k) = s.get("api_key_id").filter(|v| truthy(v)) {
-        if let Ok(c) = d.store.db().heavy().await {
-            if let Ok(Some(_)) = c
-                .query_opt(
-                    "SELECT 1 AS ok FROM api_keys WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL LIMIT 1",
-                    &[&to_js_string(k), &owner],
-                )
-                .await
-            {
-                return true;
-            }
+        if let Ok(Some(_)) = c
+            .query_opt(
+                "SELECT 1 AS ok FROM api_keys WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL LIMIT 1",
+                &[&to_js_string(k), &owner],
+            )
+            .await
+        {
+            return true;
         }
     }
     false
+}
+
+/// `repo.belongsToOwner(requestId, owner)`, reusing an already-checked-out client.
+async fn belongs_to_owner_on_client(
+    c: &tokio_postgres::Client,
+    id: &str,
+    owner: &str,
+) -> Result<bool, String> {
+    if id.is_empty() {
+        return Ok(false);
+    }
+    let hit = c
+        .query_opt(
+            "SELECT 1 AS ok FROM usage_logs WHERE request_id = $1 AND (user_id = $2 OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = $2 AND deleted_at IS NULL) OR vm_owner_user_id = $2) LIMIT 1",
+            &[&id, &owner],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if hit.is_some() {
+        return Ok(true);
+    }
+    match refusal_evidence_on_client(c, id).await? {
+        Some((summary, _, _)) if !summary.is_null() => {
+            Ok(evidence_belongs_on_client(c, &summary, owner).await)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// `repo.belongsToOwner(requestId, owner)`.
@@ -528,23 +561,7 @@ async fn belongs_to_owner(d: &UsageDeps, id: &str, owner: &str) -> Result<bool, 
         return Ok(false);
     }
     let c = d.store.db().heavy().await.map_err(|e| e.to_string())?;
-    let hit = c
-        .query_opt(
-            "SELECT 1 AS ok FROM usage_logs WHERE request_id = $1 AND (user_id = $2 OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = $2 AND deleted_at IS NULL) OR vm_owner_user_id = $2) LIMIT 1",
-            &[&id, &owner],
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    drop(c);
-    if hit.is_some() {
-        return Ok(true);
-    }
-    match refusal_evidence(d, id).await? {
-        Some((summary, _, _)) if !summary.is_null() => {
-            Ok(evidence_belongs(d, &summary, owner).await)
-        }
-        _ => Ok(false),
-    }
+    belongs_to_owner_on_client(&c, id, owner).await
 }
 
 /// `requestLog.getDebug(requestId, { owner_user_id })`.
@@ -573,7 +590,7 @@ async fn get_debug(d: &UsageDeps, id: &str, owner: Option<&str>) -> Result<Optio
     }
     let mut evidence: Option<(Value, Value, Vec<Value>)> = None;
     if rec.is_none() {
-        evidence = refusal_evidence(d, id).await?;
+        evidence = refusal_evidence_on_client(&c, id).await?;
         if let Some((_, dbg, _)) = &evidence {
             if dbg.is_object() {
                 rec = Some(ec::enrich_log_row(dbg));
@@ -589,7 +606,7 @@ async fn get_debug(d: &UsageDeps, id: &str, owner: Option<&str>) -> Result<Optio
             rec = Some(from_row(&row_json(&r)));
         } else {
             if evidence.is_none() {
-                evidence = refusal_evidence(d, id).await?;
+                evidence = refusal_evidence_on_client(&c, id).await?;
             }
             if let Some((summary, _, _)) = &evidence {
                 if summary.is_object() {
@@ -598,10 +615,9 @@ async fn get_debug(d: &UsageDeps, id: &str, owner: Option<&str>) -> Result<Optio
             }
         }
     }
-    drop(c);
     let Some(rec) = rec else { return Ok(None) };
     if let Some(o) = owner.filter(|o| !o.is_empty()) {
-        if !belongs_to_owner(d, id, o).await? {
+        if !belongs_to_owner_on_client(&c, id, o).await? {
             return Ok(None);
         }
     }
@@ -1014,6 +1030,7 @@ async fn enrich_export_rows(d: &UsageDeps, items: Vec<Value>) -> Result<Vec<Valu
 
 /// One export plan: count, then pages of `SELECT *` that are encoded and streamed.
 struct ExportPlan {
+    sessions: SessionFilter,
     sql_base: String,
     where_params: Vec<Value>,
     keep_in_rust: bool,
@@ -1160,7 +1177,11 @@ async fn plan_export(d: &UsageDeps, filters: &Map<String, Value>) -> Result<Expo
             _ => EXPORT_LIMIT_DEFAULT,
         }
     };
-    let b = build_filter_with(filters, &d.muted(), false);
+    let view = d.store.usage_logs_view(Some(d.muted()));
+    let (sessions, _, _) = super::logs::session_context(d, &view, filters, 0, d.store.now_ms())
+        .await
+        .map_err(|e| e.to_string())?;
+    let b = build_filter(filters, &d.muted(), false, &sessions);
     let cond = b.where_sql();
     let keep_in_rust = b.has_keep() && !b.sql_only_summary();
     let where_params = filter_params(filters, &d.muted());
@@ -1175,6 +1196,7 @@ async fn plan_export(d: &UsageDeps, filters: &Map<String, Value>) -> Result<Expo
             .map_err(|e| e.to_string())?;
         let total = num(row_json(&total).get("c")) as i64;
         return Ok(ExportPlan {
+            sessions,
             sql_base: format!("SELECT * FROM usage_logs {cond}"),
             where_params,
             keep_in_rust,
@@ -1188,7 +1210,7 @@ async fn plan_export(d: &UsageDeps, filters: &Map<String, Value>) -> Result<Expo
     let mut scanned = 0i64;
     let mut cursor: Option<(String, String)> = None;
     loop {
-        let mut bb = build_filter_with(filters, &d.muted(), false);
+        let mut bb = build_filter(filters, &d.muted(), false, &sessions);
         if let Some((ts, id)) = &cursor {
             let pt = bb.bind(ts.clone());
             let pi = bb.bind(id.clone());
@@ -1223,6 +1245,7 @@ async fn plan_export(d: &UsageDeps, filters: &Map<String, Value>) -> Result<Expo
         cursor = last;
     }
     Ok(ExportPlan {
+        sessions,
         sql_base: String::new(),
         where_params,
         keep_in_rust,
@@ -1250,7 +1273,7 @@ async fn stream_export_rows(
         .cloned()
         .unwrap_or_default();
     let muted = d.muted();
-    let keep_b = build_filter_with(&filters, &muted, false);
+    let keep_b = build_filter(&filters, &muted, false, &plan.sessions);
     let mut sent = 0i64;
     let mut scanned = 0i64;
     let mut cursor: Option<(String, String)> = None;
@@ -1259,7 +1282,7 @@ async fn stream_export_rows(
         if sent >= plan.limit || (plan.keep_in_rust && scanned >= EXPORT_SCAN_CAP) {
             break;
         }
-        let mut bb = build_filter_with(&filters, &muted, false);
+        let mut bb = build_filter(&filters, &muted, false, &plan.sessions);
         if let Some((ts, id)) = &cursor {
             let pt = bb.bind(ts.clone());
             let pi = bb.bind(id.clone());

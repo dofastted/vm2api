@@ -51,7 +51,7 @@ import { QueryGate } from '@/components/query-gate'
 import { StatusMark } from '@/components/status-mark'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import { meQueryOptions } from '@/features/auth/queries'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
 import {
   SCHEDULER_POOLS_KEY,
@@ -84,8 +84,6 @@ export function KeysPage() {
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
   const pools = useQuery({ ...schedulerPoolsQueryOptions(), enabled: isAdmin })
-  const vms = useQuery(vmsListQueryOptions())
-  const vmItems = vms.data?.items || []
   const [createOpen, setCreateOpen] = useState(false)
   const [editId, setEditId] = useState('')
   const [statsId, setStatsId] = useState('')
@@ -127,6 +125,12 @@ export function KeysPage() {
       return next
     })
   const dialogOpen = createOpen || !!editId
+  // 密钥列表本身不展示单台 VM 名称，仅在打开创建/编辑绑定弹窗或密钥统计弹窗时按需拉取 VM 列表（§4.6 ⑤）。
+  const vms = useQuery({
+    ...vmsListQueryOptions(),
+    enabled: dialogOpen || !!statsId,
+  })
+  const vmItems = vms.data?.items || []
   const channels = useQuery({
     ...apiEndpointsQueryOptions(),
     enabled: isAdmin && dialogOpen,
@@ -454,6 +458,7 @@ export function KeysPage() {
           <KeyStatsDialog
             item={keys.find((k) => k.id === statsId) || null}
             vms={vmItems}
+            vmsLoading={Boolean(statsId) && vms.isPending && !vms.data}
             onOpenChange={(open) => {
               if (!open) {
                 statsReturnFocusRef.current.closing = true
@@ -760,7 +765,10 @@ function scopeText(item: ApiKeyItem): string {
       item.pool_binding_mode === 'strict_pool' ? '严格分组池' : '分组池'
     return `${modeTag} · ${label}${extra}`
   }
-  if (item.group_type === 'gemini') return 'Gemini · CRAGGemini'
+  if (item.group_type === 'gemini') {
+    const envCount = item.allowed_gemini_envs?.length || 0
+    return envCount > 0 ? `Gemini · ${envCount} 环境` : 'Gemini · CRAGGemini'
+  }
   const count = item.allowed_vms?.length || 0
   const unpinnedMulti =
     count === 0 &&
@@ -769,5 +777,7 @@ function scopeText(item: ApiKeyItem): string {
     return unpinnedMulti ? 'Anthropic' : `Anthropic · ${count} 台`
   if (item.group_type === 'openai')
     return unpinnedMulti ? 'OpenAI' : `OpenAI · ${count} 台`
+  if (item.permission_tier === 'resource' && count > 0)
+    return `资源级 · ${count} 台`
   return '全局'
 }

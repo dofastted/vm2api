@@ -112,6 +112,7 @@ function sameSessions(a: Vm['seat_sessions'], b: Vm['seat_sessions']) {
 export function isLiveSeatQueryKey(key: readonly unknown[]): boolean {
   if (key[0] !== 'panel') return false
   if (key[1] === 'vms' && key.length === 2) return true
+  if (key[1] === 'gemini-environments' && key.length === 2) return true
   if (key[1] === 'dashboard') return true
   if (key[1] === 'vm' && key.length === 3) return true
   return false
@@ -130,28 +131,58 @@ export function mergeGeminiEnvironmentSeat(
   const geminiSeats = snap.gemini_seats
   if (!geminiSeats) return env
   const live = geminiSeats[env.id]
-  if (!live) return env
-  const nextInflight = Number(live.inflight ?? live.seats_used) || 0
+  const nextInflight = live ? Number(live.inflight ?? live.seats_used) || 0 : 0
   const nextEffectiveMax =
-    typeof live.seats_max === 'number' &&
+    typeof live?.seats_max === 'number' &&
     Number.isFinite(live.seats_max) &&
     live.seats_max > 0
       ? live.seats_max
       : env.effective_max_concurrency
+  const nextQueue =
+    typeof live?.queue_depth === 'number' && Number.isFinite(live.queue_depth)
+      ? live.queue_depth
+      : !live && env.queue_depth !== undefined
+        ? 0
+        : env.queue_depth
+  const nextRpm =
+    typeof live?.rpm === 'number' && Number.isFinite(live.rpm)
+      ? live.rpm
+      : !live && env.rpm !== undefined
+        ? 0
+        : env.rpm
+  const nextActiveSessions =
+    typeof live?.active_sessions === 'number' &&
+    Number.isFinite(live.active_sessions)
+      ? live.active_sessions
+      : !live && env.active_sessions !== undefined
+        ? 0
+        : env.active_sessions
+  const nextAutoLevel =
+    env.schedule_level_mode !== 'manual' &&
+    typeof live?.weight_tier === 'number' &&
+    Number.isInteger(live.weight_tier) &&
+    live.weight_tier >= 1 &&
+    live.weight_tier <= 7
+      ? live.weight_tier
+      : env.schedule_level
   const sameAvail =
-    live.availability_state === undefined ||
+    live?.availability_state === undefined ||
     env.availability_state === live.availability_state
   const sameRestr =
-    live.restricted === undefined || env.restricted === live.restricted
+    live?.restricted === undefined || env.restricted === live.restricted
   const sameRestrReasons =
-    live.restrict_reasons === undefined ||
+    live?.restrict_reasons === undefined ||
     sameStringArray(env.restrict_reasons, live.restrict_reasons)
   const sameUnavailReasons =
-    live.unavailable_reasons === undefined ||
+    live?.unavailable_reasons === undefined ||
     sameStringArray(env.unavailable_reasons, live.unavailable_reasons)
   if (
     env.inflight === nextInflight &&
     env.effective_max_concurrency === nextEffectiveMax &&
+    env.queue_depth === nextQueue &&
+    env.rpm === nextRpm &&
+    env.active_sessions === nextActiveSessions &&
+    env.schedule_level === nextAutoLevel &&
     sameAvail &&
     sameRestr &&
     sameRestrReasons &&
@@ -165,14 +196,20 @@ export function mergeGeminiEnvironmentSeat(
     ...(nextEffectiveMax != null
       ? { effective_max_concurrency: nextEffectiveMax }
       : {}),
-    ...(live.availability_state !== undefined
+    ...(nextQueue !== undefined ? { queue_depth: nextQueue } : {}),
+    ...(nextRpm !== undefined ? { rpm: nextRpm } : {}),
+    ...(nextActiveSessions !== undefined
+      ? { active_sessions: nextActiveSessions }
+      : {}),
+    ...(nextAutoLevel !== undefined ? { schedule_level: nextAutoLevel } : {}),
+    ...(live?.availability_state !== undefined
       ? { availability_state: live.availability_state }
       : {}),
-    ...(live.restricted !== undefined ? { restricted: live.restricted } : {}),
-    ...(live.restrict_reasons !== undefined
+    ...(live?.restricted !== undefined ? { restricted: live.restricted } : {}),
+    ...(live?.restrict_reasons !== undefined
       ? { restrict_reasons: live.restrict_reasons }
       : {}),
-    ...(live.unavailable_reasons !== undefined
+    ...(live?.unavailable_reasons !== undefined
       ? { unavailable_reasons: live.unavailable_reasons }
       : {}),
   }
@@ -194,17 +231,52 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
     const nextRank = live?.schedule_rank ?? null
     const nextRankReason = live?.schedule_rank_reason ?? null
     const nextSessionActive = live?.seats_used ?? 0
-    const nextSessions = vm.sessions
-      ? { ...vm.sessions, active: nextSessionActive }
-      : undefined
+    const nextSessionItems =
+      live?.sessions !== undefined
+        ? live.sessions
+        : !live && vm.sessions?.items !== undefined
+          ? []
+          : vm.sessions?.items
+    const nextRpm =
+      typeof live?.rpm === 'number' && Number.isFinite(live.rpm)
+        ? live.rpm
+        : !live && vm.rpm !== undefined
+          ? 0
+          : vm.rpm
+    const nextAutoLevel =
+      vm.schedule_level_mode !== 'manual' &&
+      typeof live?.weight_tier === 'number' &&
+      Number.isInteger(live.weight_tier) &&
+      live.weight_tier >= 1 &&
+      live.weight_tier <= 7
+        ? live.weight_tier
+        : vm.schedule_level
+    const nextSessions =
+      vm.sessions || nextSessionItems !== undefined
+        ? {
+            ...(vm.sessions ?? {
+              max: Number(vm.session_max ?? vm.max_sessions ?? 0) || 0,
+              idle_min: 5,
+            }),
+            active: nextSessionActive,
+            ...(nextSessionItems !== undefined
+              ? { items: nextSessionItems }
+              : {}),
+          }
+        : undefined
     const sameSessionsObj =
-      nextSessions === undefined || vm.sessions?.active === nextSessionActive
+      nextSessions === undefined
+        ? vm.sessions === undefined
+        : vm.sessions?.active === nextSessionActive &&
+          sameSessions(vm.sessions?.items, nextSessions.items)
     if (
       vm.inflight === nextInflight &&
       vm.queue_depth === nextQueue &&
       vm.schedule_rank === nextRank &&
       vm.schedule_rank_reason === nextRankReason &&
       vm.session_active === nextSessionActive &&
+      vm.rpm === nextRpm &&
+      vm.schedule_level === nextAutoLevel &&
       sameSessionsObj &&
       (live?.availability_state === undefined ||
         vm.availability_state === live.availability_state) &&
@@ -223,6 +295,8 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
       schedule_rank: nextRank,
       schedule_rank_reason: nextRankReason,
       session_active: nextSessionActive,
+      ...(nextRpm !== undefined ? { rpm: nextRpm } : {}),
+      ...(nextAutoLevel !== undefined ? { schedule_level: nextAutoLevel } : {}),
       ...(nextSessions !== undefined ? { sessions: nextSessions } : {}),
       ...(live?.availability_state !== undefined
         ? { availability_state: live.availability_state }
@@ -240,6 +314,20 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
   }
   if (vm.seats_max == null) return vm
   const live = snap.seats[vm.id]
+  const nextRpm =
+    typeof live?.rpm === 'number' && Number.isFinite(live.rpm)
+      ? live.rpm
+      : !live && vm.rpm !== undefined
+        ? 0
+        : vm.rpm
+  const nextAutoLevel =
+    vm.schedule_level_mode !== 'manual' &&
+    typeof live?.weight_tier === 'number' &&
+    Number.isInteger(live.weight_tier) &&
+    live.weight_tier >= 1 &&
+    live.weight_tier <= 7
+      ? live.weight_tier
+      : vm.schedule_level
   // 缺席的 VM 只清零计数；上限不在帧里，保留列表接口给的值。
   const next = {
     seats_used: live?.seats_used ?? 0,
@@ -249,6 +337,8 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
     inflight: live?.inflight ?? 0,
     schedule_rank: live?.schedule_rank ?? null,
     schedule_rank_reason: live?.schedule_rank_reason ?? null,
+    ...(nextRpm !== undefined ? { rpm: nextRpm } : {}),
+    ...(nextAutoLevel !== undefined ? { schedule_level: nextAutoLevel } : {}),
     ...(live?.availability_state !== undefined
       ? { availability_state: live.availability_state }
       : {}),
@@ -262,6 +352,8 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
   }
   if (
     SEAT_FIELDS.every((key) => vm[key] === next[key]) &&
+    vm.rpm === nextRpm &&
+    vm.schedule_level === nextAutoLevel &&
     sameSessions(vm.seat_sessions, next.seat_sessions) &&
     (live?.availability_state === undefined ||
       vm.availability_state === live.availability_state) &&
@@ -499,6 +591,7 @@ export function usePoolSeatStream() {
           const key = query.queryKey
           if (
             !isLiveSeatQueryKey(key) ||
+            key[1] === 'gemini-environments' ||
             (target && query.queryHash !== target)
           )
             continue
@@ -527,7 +620,7 @@ export function usePoolSeatStream() {
             qc.setQueryData<Dashboard>(key, (old) =>
               patchDashboardVms(old, merge)
             )
-          } else {
+          } else if (key[1] === 'vms') {
             qc.setQueryData<VmList>(key, (old) => patchVmList(old, merge))
           }
         }

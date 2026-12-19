@@ -66,6 +66,9 @@ pub(crate) async fn handle_image_model_bridge(
     started_at: Instant,
     action_deadline: tokio::time::Instant,
 ) -> Response {
+    if !crate::proxy::authorize_key_operation(&api_key, crate::proxy::KeyOperation::Other) {
+        return crate::proxy::image_forbidden();
+    }
     let turn = match images_request_from_turn(proto, &inbound_body) {
         Ok(t) => t,
         Err(err) => {
@@ -235,7 +238,7 @@ async fn handle_images_inner(
     // BEFORE `authenticate_and_check_quota` / `check_and_incr_rpm` so falling back to Node never double-counts RPM.
     if !state.dataplane_platforms.gemini || !state.dataplane_platforms.codex {
         let mut is_gemini_image_key_peek = false;
-        if !is_gemini_image_model {
+        if raw_model.is_empty() {
             if let Some(raw_tok) = extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
             {
                 match tokio::time::timeout_at(
@@ -245,6 +248,12 @@ async fn handle_images_inner(
                 .await
                 {
                     Ok(Ok(Some(rec))) => {
+                        if !crate::proxy::authorize_key_operation(
+                            &rec,
+                            crate::proxy::KeyOperation::Other,
+                        ) {
+                            return crate::proxy::image_forbidden();
+                        }
                         is_gemini_image_key_peek =
                             !rec.is_master_session() && rec.effective_group_type() == "gemini";
                     }
@@ -401,9 +410,38 @@ async fn execute_images_authorized(
         .to_owned();
     let is_gemini_image_model = !raw_model.is_empty() && is_gemini_routed_image_model(&raw_model);
     let group_type = api_key.effective_group_type();
-    let is_gemini_image_key = !api_key.is_master_session() && group_type == "gemini";
-    let wants_gemini_images = is_gemini_image_key || is_gemini_image_model;
+    let requested_pool_hdr = header_trimmed(&parts.headers, "x-vm2api-pool");
+    let resolved_explicit_pool = api_key.resolve_requested_pool_id(requested_pool_hdr.as_deref());
+    let has_pool_binding = resolved_explicit_pool.is_some() || api_key.has_pool_binding();
+    let snap = dp.engine.config_snapshot();
+    let bound_pool_gemini_only = resolved_explicit_pool.as_deref().is_some_and(|pid| {
+        snap.get_pool(pid).is_some_and(|p| {
+            let has_gem = p
+                .members
+                .iter()
+                .any(|m| m.enabled && m.node_type == NodeType::GeminiEnv);
+            let has_codex = p
+                .members
+                .iter()
+                .any(|m| m.enabled && m.node_type == NodeType::CodexVm);
+            has_gem && !has_codex
+        })
+    });
+    let is_gemini_image_key =
+        !api_key.is_master_session() && !has_pool_binding && group_type == "gemini";
+    let wants_gemini_images = is_gemini_image_key
+        || is_gemini_image_model
+        || (raw_model.is_empty() && bound_pool_gemini_only);
     let mut conc = Some(conc_permit);
+
+    if !api_key.is_master_session() && api_key.effective_category() == "api" && !has_pool_binding {
+        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+            error_proto,
+            403,
+            "image_generation_unavailable",
+            "API-only key cannot access OAuth image generation.",
+        ));
+    }
 
     if !api_key.is_master_session()
         && !api_key.allowed_models.is_empty()
@@ -446,12 +484,9 @@ async fn execute_images_authorized(
         ));
     }
 
-    let snap = dp.engine.config_snapshot();
-
     if wants_gemini_images {
         let has_explicit_pool = !api_key.is_master_session()
-            && (header_trimmed(&parts.headers, "x-vm2api-pool").is_some()
-                || api_key.has_pool_binding());
+            && (requested_pool_hdr.is_some() || api_key.has_pool_binding());
         let can_use_gemini = is_gemini_image_key
             || api_key.is_master_session()
             || group_type == "all"
@@ -465,6 +500,29 @@ async fn execute_images_authorized(
                     "API key group '{group_type}' cannot access Gemini image model '{raw_model}'."
                 ),
             ));
+        }
+        if !api_key.is_master_session() {
+            if let Some(pid) = resolved_explicit_pool.as_deref().filter(|pid| {
+                !scheduler_core::snapshot::IndexedSnapshot::is_builtin_virtual_pool_id(pid)
+            }) {
+                if let Some(pool) = snap
+                    .get_pool(pid)
+                    .filter(|p| p.enabled && p.members.iter().any(|m| m.enabled))
+                {
+                    let has_gemini_member = pool
+                        .members
+                        .iter()
+                        .any(|m| m.enabled && m.node_type == NodeType::GeminiEnv);
+                    if !has_gemini_member {
+                        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                            error_proto,
+                            403,
+                            "gemini_key_required",
+                            format!("Pool '{pid}' does not provide Gemini image access."),
+                        ));
+                    }
+                }
+            }
         }
         if routing
             .raw
@@ -1001,13 +1059,37 @@ async fn execute_images_authorized(
     }
 
     // Codex Images Path
-    if !matches!(group_type, "all" | "openai") {
+    if !api_key.is_master_session() && !has_pool_binding && !matches!(group_type, "all" | "openai")
+    {
         return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
             error_proto,
             403,
             "key_group_mismatch",
             format!("此密钥仅可调用 {group_type}"),
         ));
+    }
+    if !api_key.is_master_session() {
+        if let Some(pid) = resolved_explicit_pool.as_deref().filter(|pid| {
+            !scheduler_core::snapshot::IndexedSnapshot::is_builtin_virtual_pool_id(pid)
+        }) {
+            if let Some(pool) = snap
+                .get_pool(pid)
+                .filter(|p| p.enabled && p.members.iter().any(|m| m.enabled))
+            {
+                let has_codex_member = pool
+                    .members
+                    .iter()
+                    .any(|m| m.enabled && m.node_type == NodeType::CodexVm);
+                if !has_codex_member {
+                    return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                        error_proto,
+                        403,
+                        "pool_unavailable",
+                        format!("Pool '{pid}' has no enabled members for openai image models."),
+                    ));
+                }
+            }
+        }
     }
     if parsed_from_multipart && body_has_gif_data_url(&body) {
         return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
@@ -1073,12 +1155,22 @@ async fn execute_images_authorized(
     let mut free_excluded_count = 0usize;
     let mut usable_count = 0usize;
     let (owner_id_opt, owner_strict) = api_key.resolve_scheduler_owner_scope(false);
-    let requested_pool_hdr = header_trimmed(&parts.headers, "x-vm2api-pool");
-    let effective_pool_id = api_key
-        .resolve_requested_pool_id(requested_pool_hdr.as_deref())
+    let effective_pool_id = resolved_explicit_pool
+        .clone()
         .unwrap_or_else(|| CompactString::const_new("__virtual_codex__"));
     let pool_cfg = snap.raw.pools.iter().find(|p| p.id == effective_pool_id);
     let has_fallback_pool = pool_cfg.is_some_and(|p| p.fallback_pool_id.is_some());
+    let managed_pool_members: Option<Vec<&NodeKey>> = if has_pool_binding {
+        pool_cfg.map(|p| {
+            p.members
+                .iter()
+                .filter(|m| m.enabled)
+                .map(|m| &m.node_key)
+                .collect()
+        })
+    } else {
+        None
+    };
 
     for node in snap
         .raw
@@ -1086,17 +1178,27 @@ async fn execute_images_authorized(
         .iter()
         .filter(|n| n.enabled && n.node_type == NodeType::CodexVm)
     {
-        if let Some(ref owner) = owner_id_opt {
-            let mismatch = match node.owner_id.as_deref().filter(|s| !s.is_empty()) {
-                Some(no) => no != owner.as_str(),
-                None => owner.as_str() != "__platform__" && owner_strict,
-            };
-            if mismatch {
-                continue;
+        if managed_pool_members.is_none() {
+            if let Some(ref owner) = owner_id_opt {
+                let mismatch = match node.owner_id.as_deref().filter(|s| !s.is_empty()) {
+                    Some(no) => no != owner.as_str(),
+                    None => owner.as_str() != "__platform__" && owner_strict,
+                };
+                if mismatch {
+                    continue;
+                }
             }
         }
-        let in_scope = api_key.allowed_vms.is_empty()
-            || api_key.allowed_vms.iter().any(|id| id == node.node_id);
+        let in_scope = match managed_pool_members.as_ref() {
+            Some(members) => members.iter().any(|nk| **nk == node.node_key),
+            None => {
+                api_key.allowed_vms.is_empty()
+                    || api_key
+                        .allowed_vms
+                        .iter()
+                        .any(|id| id == node.node_id || id == node.node_key)
+            }
+        };
         let is_free = node
             .plan_tier
             .as_deref()

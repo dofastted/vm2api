@@ -61,7 +61,7 @@ use self_usage::{
 };
 
 const APIKEY_DOMAIN_PREFIX: &str = "apikey:";
-const APIKEY_AUTH_PREFIX: &str = "apikey:auth:";
+pub const APIKEY_AUTH_PREFIX: &str = "apikey:auth:v2:";
 const BILLING_DIRTY_SET_KEY: &str = "billing:keyusage:dirty";
 const BILLING_DELTA_HASH_PREFIX: &str = "billing:keyusage:delta:";
 const BILLING_INFLIGHT_PREFIX: &str = "billing:keyusage:inflight:";
@@ -71,7 +71,7 @@ const DEFAULT_API_KEY_L2_TTL_MS: u64 = 300_000;
 const DEFAULT_API_KEY_NEG_TTL_MS: u64 = 30_000;
 const DEFAULT_SLOT_TTL_SEC: u64 = 300;
 const DEFAULT_INFLIGHT_LEASE_MS: u64 = 30_000;
-const CACHE_SCHEMA_VERSION: u32 = 1;
+const CACHE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct VersionedCacheEnvelope<T> {
@@ -875,15 +875,26 @@ fn decode_cached_api_key(raw_json: &str) -> Option<ApiKeyAuthRecord> {
 }
 
 fn decode_cached_api_key_value(val: &serde_json::Value) -> Option<ApiKeyAuthRecord> {
-    if let Some(obj) = val.as_object() {
-        if let (Some(v), Some(data)) = (obj.get("v"), obj.get("data")) {
-            if v.as_u64() != Some(CACHE_SCHEMA_VERSION as u64) {
-                return None;
-            }
-            return serde_json::from_value::<ApiKeyAuthRecord>(data.clone()).ok();
-        }
+    if val.get("v")?.as_u64()? != u64::from(CACHE_SCHEMA_VERSION) {
+        return None;
     }
-    serde_json::from_value::<ApiKeyAuthRecord>(val.clone()).ok()
+    let record: ApiKeyAuthRecord = serde_json::from_value(val.get("data")?.clone()).ok()?;
+    record.valid_key_policy().then_some(record)
+}
+
+#[test]
+fn auth_cache_requires_v2_and_explicit_consistent_mode() {
+    use serde_json::json;
+    let mut data = json!(ApiKeyAuthRecord::default());
+    assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_some());
+    assert!(decode_cached_api_key_value(&json!({"v":1,"data":data})).is_none());
+    assert!(decode_cached_api_key_value(&data).is_none());
+    data.as_object_mut().unwrap().remove("key_mode");
+    assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
+    for mode in ["unknown", "image_only"] {
+        data["key_mode"] = json!(mode);
+        assert!(decode_cached_api_key_value(&json!({"v":2,"data":data})).is_none());
+    }
 }
 
 #[cfg(test)]

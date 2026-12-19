@@ -530,6 +530,16 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
         n(node_queue.unwrap_or_else(|| rank.map_or(0.0, |r| r.depth))),
     );
     s.insert("inflight".into(), n(in_flight));
+    if let Some(wt) = node
+        .get("weight_tier")
+        .and_then(Value::as_u64)
+        .filter(|w| (1..=10).contains(w))
+    {
+        s.insert("weight_tier".into(), json!(wt));
+    }
+    if let Some(rpm) = node.get("recent_rpm").and_then(Value::as_u64) {
+        s.insert("rpm".into(), json!(rpm));
+    }
     s.insert("sessions".into(), Value::Array(sessions));
     s.insert(
         "schedule_rank".into(),
@@ -586,8 +596,48 @@ fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
         "queue_depth".into(),
         n(node_queue.unwrap_or_else(|| rank.map_or(0.0, |r| r.depth))),
     );
+    let sessions: Vec<Value> = node
+        .get("sessions")
+        .and_then(Value::as_array)
+        .map(|ss| {
+            ss.iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let inflight = num0(s.get("inflight"));
+                    let held = num0(s.get("held_until_ms"));
+                    let held = (held > 0.0).then_some(held);
+                    json!({
+                        "index": i + 1,
+                        "session_id": s.get("session_id").filter(|v| truthy(v)).map(to_js_string).unwrap_or_default(),
+                        "state": if inflight > 0.0 { "active" } else if held.is_some() { "held" } else { "occupied" },
+                        "inflight": n(inflight),
+                        "is_primary": s.get("is_primary").is_some_and(truthy),
+                        "subagents_running": 0,
+                        "subagents_queued": 0,
+                        "subagents_max": null,
+                        "held_until": held.map_or(Value::Null, n),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let active_sessions = match nn(node.get("active_sessions")) {
+        Some(v) => num0(Some(v)),
+        None => sessions.len() as f64,
+    };
     s.insert("inflight".into(), n(in_flight));
-    s.insert("sessions".into(), json!([]));
+    s.insert("active_sessions".into(), n(active_sessions));
+    if let Some(wt) = node
+        .get("weight_tier")
+        .and_then(Value::as_u64)
+        .filter(|w| (1..=10).contains(w))
+    {
+        s.insert("weight_tier".into(), json!(wt));
+    }
+    if let Some(rpm) = node.get("recent_rpm").and_then(Value::as_u64) {
+        s.insert("rpm".into(), json!(rpm));
+    }
+    s.insert("sessions".into(), Value::Array(sessions));
     s.insert(
         "schedule_rank".into(),
         rank.and_then(|r| r.rank).map_or(Value::Null, n),
@@ -1099,6 +1149,75 @@ pub async fn live_credentials(
         .collect()
 }
 
+pub fn build_daily_sessions_map(
+    engine: &SchedulerEngine,
+    records: &[Value],
+    account_snapshot: Option<&Value>,
+    routing: &Value,
+    now_f: f64,
+) -> HashMap<String, Value> {
+    let gate_cfg = vm2_core::routing::normalize::normalize_daily_session_gate(
+        routing.pointer("/quota/daily_session_gate"),
+    );
+    let reset_tz = gate_cfg
+        .get("reset_timezone")
+        .and_then(Value::as_str)
+        .unwrap_or("UTC");
+    let now_u64 = now_f.max(0.0) as u64;
+    let snap_accounts = account_snapshot
+        .and_then(|s| s.get("accounts"))
+        .and_then(Value::as_array);
+    let mut out = HashMap::new();
+    for vm in records {
+        let Some(id) = vm
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let is_codex = vm2_schedcfg::codex::is_codex_vm(vm);
+        let node_key = if is_codex {
+            format!("codex_vm:{id}")
+        } else {
+            format!("claude_vm:{id}")
+        };
+        let mut acc_key = if is_codex {
+            vm2_schedcfg::codex::resolve_codex_account_session_key(vm)
+        } else {
+            vm2_schedcfg::claude::resolve_account_session_key(vm)
+        };
+        if !is_codex && (acc_key.is_empty() || acc_key == id || acc_key == node_key) {
+            if let Some(accs) = snap_accounts {
+                if let Some(found) = accs.iter().find(|a| {
+                    a.get("vm_id").and_then(Value::as_str) == Some(id)
+                        || a.get("account_id").and_then(Value::as_str) == Some(id)
+                }) {
+                    if let Some(aid) = found
+                        .get("account_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        acc_key = aid.to_owned();
+                    }
+                }
+            }
+        }
+        let lookup_key = if acc_key.is_empty() {
+            node_key.as_str()
+        } else {
+            acc_key.as_str()
+        };
+        let (used, pending) = engine.daily_session_counts(lookup_key, &node_key, reset_tz, now_u64);
+        if let Some(view) = vm2_panel::handlers::slots::view::build_daily_session_view(
+            vm, routing, used, pending, now_f,
+        ) {
+            out.insert(id.to_owned(), view);
+        }
+    }
+    out
+}
+
 impl LiveListInputs {
     pub async fn fill_with(
         &self,
@@ -1268,6 +1387,15 @@ impl LiveListInputs {
             if i.live_main_pools.is_none() {
                 i.live_main_pools = l.get("main_pools").filter(|v| truthy(v)).cloned();
             }
+        }
+        if i.daily_sessions.is_none() {
+            i.daily_sessions = Some(build_daily_sessions_map(
+                &self.engine,
+                records,
+                i.account_snapshot.as_ref(),
+                &routing,
+                now_ms(),
+            ));
         }
         i.phase_ms.push(("sched", sched_ms));
         if runtime.is_some() {
@@ -1609,6 +1737,7 @@ mod codex_routing_summary_tests {
         let slot_dir = SlotRecordsDirectory {
             vm_store: store.clone(),
             routing: routing.clone(),
+            store: None,
         };
         let views = slot_dir.list_views().await;
         assert_eq!(views.len(), 1);
@@ -1620,6 +1749,7 @@ mod codex_routing_summary_tests {
             vm_store: store,
             project_root: dir.clone(),
             routing,
+            store: None,
         };
         let list = legacy.list().await;
         assert_eq!(list.len(), 1);
@@ -1630,5 +1760,66 @@ mod codex_routing_summary_tests {
         assert_eq!(one["quota_policy"]["max_sessions"], json!(7));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seat_snapshot_exports_weight_tier_rpm_and_gemini_sessions() {
+        let live = json!({
+            "global_queue_depth": 0,
+            "queue_max": 50,
+            "pools": [],
+            "nodes": [
+                {
+                    "node_key": "codex_vm:vm-c1",
+                    "node_type": "codex_vm",
+                    "node_id": "vm-c1",
+                    "schedulable": true,
+                    "in_flight": 1,
+                    "active_sessions": 2,
+                    "max_sessions": 6,
+                    "max_concurrency": 4,
+                    "session_queue_depth": 1,
+                    "recent_rpm": 11,
+                    "weight_tier": 6,
+                    "sessions": [
+                        { "session_id": "s1", "inflight": 1, "is_primary": true, "held_until_ms": null },
+                        { "session_id": "s2", "inflight": 0, "is_primary": true, "held_until_ms": 999999 }
+                    ]
+                },
+                {
+                    "node_key": "gemini_env:gem-1",
+                    "node_type": "gemini_env",
+                    "node_id": "gem-1",
+                    "schedulable": true,
+                    "in_flight": 2,
+                    "active_sessions": 3,
+                    "effective_max_concurrency": 10,
+                    "max_concurrency": 20,
+                    "session_queue_depth": 1,
+                    "recent_rpm": 8,
+                    "weight_tier": 4,
+                    "sessions": [
+                        { "session_id": "gs1", "inflight": 2, "is_primary": true, "held_until_ms": null }
+                    ]
+                }
+            ]
+        });
+        let snap = seat_snapshot(Some(&live), 50.0);
+        assert_eq!(snap["codex_seats"]["vm-c1"]["seats_used"], json!(2));
+        assert_eq!(snap["codex_seats"]["vm-c1"]["inflight"], json!(1));
+        assert_eq!(snap["codex_seats"]["vm-c1"]["rpm"], json!(11));
+        assert_eq!(snap["codex_seats"]["vm-c1"]["weight_tier"], json!(6));
+        assert_eq!(
+            snap["codex_seats"]["vm-c1"]["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(snap["gemini_seats"]["gem-1"]["inflight"], json!(2));
+        assert_eq!(snap["gemini_seats"]["gem-1"]["active_sessions"], json!(3));
+        assert_eq!(snap["gemini_seats"]["gem-1"]["rpm"], json!(8));
+        assert_eq!(snap["gemini_seats"]["gem-1"]["weight_tier"], json!(4));
+        assert_eq!(snap["gemini_seats"]["gem-1"]["queue_depth"], json!(1));
     }
 }

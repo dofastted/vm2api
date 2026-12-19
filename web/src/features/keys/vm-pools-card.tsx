@@ -4,6 +4,8 @@ import { api } from '@/lib/api'
 export function vmPoolsQueryOptions() {
   return {
     queryKey: ['panel', 'vm-pools'] as const,
-    queryFn: () => api<{ pools?: VmPool[] }>('/api/panel/vm-pools'),
+    queryFn: ({ signal }: { signal?: AbortSignal }) =>
+      api<{ pools?: VmPool[] }>('/api/panel/vm-pools', { signal }),
+    retry: false,
   }
 }
