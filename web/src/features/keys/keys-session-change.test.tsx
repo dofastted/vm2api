@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import {
   QueryClient,
   QueryClientProvider,
+  QueryObserver,
   type UseMutationOptions,
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
@@ -372,79 +373,93 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
-    // Seed an active query entry so invalidateQueries triggers a real refetch.
-    await qc.prefetchQuery(apiKeysQueryOptions())
-    const unsub = qc
-      .getQueryCache()
-      .find({ queryKey: apiKeysQueryOptions().queryKey })
-    expect(unsub).toBeDefined()
-
-    const renderPage = () => {
-      harness.hooks!.cursor = 0
-      harness.mutations = []
-      renderToStaticMarkup(
-        <QueryClientProvider client={qc}>
-          <KeysPage />
-        </QueryClientProvider>
+    // Subscribe a real active QueryObserver so KeysPage's invalidateQueries
+    // drives an actual refetch without any test-initiated fetchQuery call.
+    const observer = new QueryObserver(qc, apiKeysQueryOptions())
+    const unsubscribe = observer.subscribe(() => undefined)
+    try {
+      await vi.waitFor(() =>
+        expect(observer.getCurrentResult().isSuccess).toBe(true)
       )
-    }
-
-    renderPage()
-    harness.hooks!.values[0] = true
-    renderPage()
-    expect(harness.createDialogProps?.open).toBe(true)
-
-    const createMutation = harness.mutations[0]
-    const inflight = createMutation.run(makeDraft('Alice Cross-Tab Key'))
-
-    await vi.waitFor(() =>
       expect(
-        fetchMock.mock.calls.filter(
-          ([u, init]) =>
-            String(u).includes('/api/panel/api-keys') &&
-            (init?.method || 'GET').toUpperCase() === 'POST'
+        qc
+          .getQueryCache()
+          .find({ queryKey: apiKeysQueryOptions().queryKey })
+          ?.getObserversCount()
+      ).toBe(1)
+
+      const renderPage = () => {
+        harness.hooks!.cursor = 0
+        harness.mutations = []
+        renderToStaticMarkup(
+          <QueryClientProvider client={qc}>
+            <KeysPage />
+          </QueryClientProvider>
         )
-      ).toHaveLength(1)
-    )
+      }
 
-    // Another tab switches to a different account (bob) while POST is in flight.
-    storage.set(LS_TOKEN, 'token-b')
-    storage.set(LS_USER, 'bob')
+      renderPage()
+      harness.hooks!.values[0] = true
+      renderPage()
+      expect(harness.createDialogProps?.open).toBe(true)
 
-    resolvePost(
-      Response.json({
-        ok: true,
-        data: {
-          id: 'k-alice-new',
-          name: 'Alice Cross-Tab Key',
-          key: 'sk-vm-alice-cross',
-        },
-      })
-    )
-    await inflight
+      const createMutation = harness.mutations[0]
+      const inflight = createMutation.run(makeDraft('Alice Cross-Tab Key'))
 
-    // Trigger fetch for the invalidated api-keys query to verify new token is used.
-    const refreshed = await qc.fetchQuery(apiKeysQueryOptions())
+      await vi.waitFor(() =>
+        expect(
+          fetchMock.mock.calls.filter(
+            ([u, init]) =>
+              String(u).includes('/api/panel/api-keys') &&
+              (init?.method || 'GET').toUpperCase() === 'POST'
+          )
+        ).toHaveLength(1)
+      )
 
-    const postCalls = fetchMock.mock.calls.filter(
-      ([u, init]) =>
-        String(u).includes('/api/panel/api-keys') &&
-        (init?.method || 'GET').toUpperCase() === 'POST'
-    )
-    const getCalls = fetchMock.mock.calls.filter(
-      ([u, init]) =>
-        String(u).includes('/api/panel/api-keys') &&
-        (init?.method || 'GET').toUpperCase() === 'GET'
-    )
-    const lastGetAuth = new Headers(
-      getCalls[getCalls.length - 1]?.[1]?.headers
-    ).get('Authorization')
+      // Another tab switches to a different account (bob) while POST is in flight.
+      storage.set(LS_TOKEN, 'token-b')
+      storage.set(LS_USER, 'bob')
 
-    // Independent assertions preserved: single POST & list refreshed with new token.
-    expect(postCalls).toHaveLength(1)
-    expect(lastGetAuth).toBe('Bearer token-b')
-    expect(refreshed.keys).toEqual([
-      { id: 'k-bob-1', name: 'Bob Existing Key' },
-    ])
+      resolvePost(
+        Response.json({
+          ok: true,
+          data: {
+            id: 'k-alice-new',
+            name: 'Alice Cross-Tab Key',
+            key: 'sk-vm-alice-cross',
+          },
+        })
+      )
+      await inflight
+
+      // Application's invalidateQueries must drive the refetch with the new token.
+      const postCalls = fetchMock.mock.calls.filter(
+        ([u, init]) =>
+          String(u).includes('/api/panel/api-keys') &&
+          (init?.method || 'GET').toUpperCase() === 'POST'
+      )
+      const getCalls = fetchMock.mock.calls.filter(
+        ([u, init]) =>
+          String(u).includes('/api/panel/api-keys') &&
+          (init?.method || 'GET').toUpperCase() === 'GET'
+      )
+      const initialGetAuth = new Headers(getCalls[0]?.[1]?.headers).get(
+        'Authorization'
+      )
+      const refreshedGetAuth = new Headers(getCalls[1]?.[1]?.headers).get(
+        'Authorization'
+      )
+
+      // Independent assertions preserved: single POST & app-driven list refresh with new token.
+      expect(postCalls).toHaveLength(1)
+      expect(getCalls).toHaveLength(2)
+      expect(initialGetAuth).toBe('Bearer token-a')
+      expect(refreshedGetAuth).toBe('Bearer token-b')
+      expect(observer.getCurrentResult().data?.keys).toEqual([
+        { id: 'k-bob-1', name: 'Bob Existing Key' },
+      ])
+    } finally {
+      unsubscribe()
+    }
   })
 })
