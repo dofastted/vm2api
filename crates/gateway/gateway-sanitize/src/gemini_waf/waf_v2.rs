@@ -66,7 +66,7 @@ pub(super) fn apply_waf_v2_internal(
             if let Some(ref mut gp_flags) = global_prompt_flags {
                 let mut idx = 0usize;
                 let mut next_flags = Vec::with_capacity(gp_flags.len());
-                draft.directives_mut().retain(|d| {
+                draft.retain_directives_mut(|d| {
                     let flag = gp_flags.get(idx).copied().unwrap_or(false);
                     idx += 1;
                     let keep = !is_standalone_billing_metadata(&d.text);
@@ -77,9 +77,7 @@ pub(super) fn apply_waf_v2_internal(
                 });
                 **gp_flags = next_flags;
             } else {
-                draft
-                    .directives_mut()
-                    .retain(|d| !is_standalone_billing_metadata(&d.text));
+                draft.retain_directives_mut(|d| !is_standalone_billing_metadata(&d.text));
             }
         }
         if draft.items().iter().any(|it| {

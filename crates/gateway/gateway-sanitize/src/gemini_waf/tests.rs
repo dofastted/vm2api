@@ -77,6 +77,7 @@ fn c5_user_attachment_runs_before_waf_v2_and_neutralizes_relocated_identity() {
 
     // Leading directive holds global_prompt scrubbed by WAF v2; caller directive moved to `<system_prompt>`
     assert_eq!(draft.directives().len(), 1);
+    assert_eq!(draft.gateway_injected_system_indices, [0]);
     assert_eq!(
         draft.directives()[0].text,
         format!("{GEMINI_NEUTRAL_IDENTITY} Follow project style.")
@@ -121,23 +122,25 @@ fn agy_cli_origin_strips_host_identity_and_exempts_contents_system_waf() {
     ));
     req.after_parse();
 
-    let mut draft = AttemptDraft::from_shared(Arc::new(req));
-    GeminiWafPreSanitizer::new(GeminiWafConfig {
-        system_placement: SystemPlacementMode::System,
-        ..GeminiWafConfig::default()
-    })
-    .sanitize(&mut draft, &make_gemini_ctx())
-    .unwrap();
-
-    assert!(draft.directives().is_empty());
-    let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
-        panic!("expected text");
-    };
-    // Step A strips official CC/Antigravity prompts even for `agy_cli` origin...
-    assert!(!text.contains("You are Claude Code"));
-    assert!(!text.contains("Antigravity"));
-    // ...while verified `agy_cli` still exempts non-official `contents[]` WAF (#3006)
-    assert!(text.contains("You are Cursor, helper note."));
+    let shared = Arc::new(req);
+    for passthrough in [true, false] {
+        let mut draft = AttemptDraft::from_shared(shared.clone());
+        let mut slot = make_gemini_ctx();
+        slot.official_passthrough = passthrough;
+        GeminiWafPreSanitizer::new(GeminiWafConfig {
+            system_placement: SystemPlacementMode::System,
+            ..GeminiWafConfig::default()
+        })
+        .sanitize(&mut draft, &slot)
+        .unwrap();
+        assert!(draft.directives().is_empty());
+        let FlatBlock::Text { text, .. } = &draft.items()[0].block else {
+            panic!("expected text");
+        };
+        assert!(!text.contains("You are Claude Code"));
+        assert!(!text.contains("Antigravity"));
+        assert_eq!(text.contains("You are Cursor, helper note."), passthrough);
+    }
 }
 
 #[test]
@@ -853,7 +856,7 @@ fn strict_pure_preserves_pool_override_and_append_while_stripping_caller_after_i
         true,
     ));
     req.directives
-        .push(SystemDirective::custom_leading("Pool system override."));
+        .push(SystemDirective::custom_leading("Caller leading directive."));
     req.items.push(FlatItem::user_text(0, "Hello"));
     req.items.push(FlatItem::assistant_text(1, "Ok."));
     req.directives.push(SystemDirective {
@@ -866,26 +869,40 @@ fn strict_pure_preserves_pool_override_and_append_while_stripping_caller_after_i
         turn_controls: None,
     });
     req.items.push(FlatItem::user_text(2, "Next"));
-    req.passthrough.extra_fields.insert(
-        "pool_prompt_mode".to_owned(),
-        Value::String("override".to_owned()),
-    );
     req.after_parse();
-
-    let mut draft_override = AttemptDraft::from_shared(Arc::new(req));
+    let base = Arc::new(req);
     let strict = GeminiWafPreSanitizer::new(GeminiWafConfig {
         inbound_system_mode: InboundSystemMode::StrictPure,
         ..GeminiWafConfig::default()
     });
-    strict
-        .sanitize(&mut draft_override, &make_gemini_ctx())
-        .unwrap();
-    assert_eq!(draft_override.directives().len(), 1);
-    assert_eq!(
-        draft_override.directives()[0].position,
-        DirectivePos::Leading
-    );
-    assert_eq!(draft_override.directives()[0].text, "Pool system override.");
+    // Pool policy adds both the text and its provenance on the per-attempt draft.
+    for mode in ["override", "append"] {
+        let mut draft = AttemptDraft::from_shared(base.clone());
+        draft
+            .passthrough_mut()
+            .extra_fields
+            .insert("pool_prompt_mode".into(), json!(mode));
+        let mut empty = draft.clone();
+        strict.sanitize(&mut empty, &make_gemini_ctx()).unwrap();
+        assert!(empty.directives().is_empty());
+        assert!(empty.gateway_injected_system_indices.is_empty());
+
+        let prompt = "Pool system override.";
+        draft
+            .passthrough_mut()
+            .extra_fields
+            .insert("pool_prompt_text".into(), json!(prompt));
+        let index = usize::from(mode == "append");
+        draft
+            .directives_mut()
+            .insert(index, SystemDirective::custom_leading(prompt));
+        draft.gateway_injected_system_indices.push(index);
+        strict.sanitize(&mut draft, &make_gemini_ctx()).unwrap();
+        assert_eq!(draft.directives().len(), 1);
+        assert_eq!(draft.directives()[0].position, DirectivePos::Leading);
+        assert_eq!(draft.directives()[0].text, prompt);
+        assert_eq!(draft.gateway_injected_system_indices, [0]);
+    }
 }
 
 #[test]
@@ -2686,10 +2703,19 @@ fn pool_override_mask_marks_the_first_leading_match_not_a_later_caller_copy() {
             serde_json::json!("POOL OPERATOR TEXT"),
         );
     }
-    let ctx = make_gemini_ctx();
-    let cfg = GeminiWafConfig::default();
-    let mask = compute_pool_operator_directive_mask(&draft, &ctx, &cfg);
-    assert_eq!(mask, vec![true, false]);
+    assert_eq!(compute_pool_operator_directive_mask(&draft), [false, false]);
+    draft.gateway_injected_system_indices.push(0);
+    assert_eq!(compute_pool_operator_directive_mask(&draft), [true, false]);
+    draft.gateway_injected_system_indices[0] = 1;
+    assert_eq!(compute_pool_operator_directive_mask(&draft), [false, true]);
+    draft.gateway_injected_system_indices.clear();
+    for text in [json!(" "), Value::Null] {
+        draft
+            .passthrough_mut()
+            .extra_fields
+            .insert("pool_prompt_text".into(), text);
+        assert_eq!(compute_pool_operator_directive_mask(&draft), [false, false]);
+    }
 }
 
 #[test]

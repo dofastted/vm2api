@@ -257,10 +257,13 @@ pub struct CustomMatchRecord {
 /// Diff-only cache record for a single sanitized segment (`system`, `tools`, or `turns[i]`).
 ///
 /// For `SegmentMode::Passthrough`, `sanitized` is always `None` and `bytes` is
-/// `PASSTHROUGH_META_BYTES` (`96`), guaranteeing zero image/text payload hoarding.
+/// `PASSTHROUGH_META_BYTES` plus operator indices, with no retained image/text payload.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SegmentRecord {
     pub raw_digest: String,
+    /// Per-attempt operator positions belong to the frozen system segment, including
+    /// passthrough segments. The cached payload already holds the actual text.
+    pub gateway_injected_system_indices: Box<[usize]>,
     pub mode: SegmentMode,
     pub sanitized: Option<Value>,
     pub state_in: Option<SanitizerState>,
@@ -773,6 +776,14 @@ impl SanitizerPrefixCache {
         &mut self,
         input: BuildSegmentRecordInput<'_>,
     ) -> Option<Arc<SegmentRecord>> {
+        self.build_segment_record_with_origins(input, &[])
+    }
+
+    pub fn build_segment_record_with_origins(
+        &mut self,
+        input: BuildSegmentRecordInput<'_>,
+        operator_indices: &[usize],
+    ) -> Option<Arc<SegmentRecord>> {
         if input.raw_digest.is_empty() {
             return None;
         }
@@ -811,9 +822,11 @@ impl SanitizerPrefixCache {
             })
             .collect();
 
+        let origin_bytes = std::mem::size_of_val(operator_indices);
         if !is_changed {
             return Some(Arc::new(SegmentRecord {
                 raw_digest: input.raw_digest.to_owned(),
+                gateway_injected_system_indices: operator_indices.into(),
                 mode: SegmentMode::Passthrough,
                 sanitized: None,
                 state_in: norm_state_in,
@@ -822,13 +835,13 @@ impl SanitizerPrefixCache {
                 scopes_touched: norm_scopes,
                 custom_matches: norm_custom,
                 cleaned_count: input.cleaned_count,
-                bytes: PASSTHROUGH_META_BYTES,
+                bytes: PASSTHROUGH_META_BYTES + origin_bytes,
             }));
         }
 
         let serialized =
             serde_json::to_string(&clean_sanitized).unwrap_or_else(|_| "null".to_owned());
-        let payload_bytes = serialized.len();
+        let payload_bytes = serialized.len() + origin_bytes;
         let max_entry_bytes = if input.max_entry_bytes > 0 {
             input.max_entry_bytes
         } else {
@@ -841,6 +854,7 @@ impl SanitizerPrefixCache {
 
         Some(Arc::new(SegmentRecord {
             raw_digest: input.raw_digest.to_owned(),
+            gateway_injected_system_indices: operator_indices.into(),
             mode: SegmentMode::Override,
             sanitized: Some(clean_sanitized),
             state_in: norm_state_in,

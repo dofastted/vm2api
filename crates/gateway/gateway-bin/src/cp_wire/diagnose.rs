@@ -120,17 +120,21 @@ static RE_URL_AUTH: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)([a-z][A-Za-z0-9_+.\-]*://)[^/@\s]+@").expect("re"));
 static RE_BEARER: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)(bearer\s+)[A-Za-z0-9_.~+/=\-]+").expect("re"));
-// A Cookie header is a `;`-separated list of `name=value` pairs: mask everything up to the end
-// of the line or the closing quote, not just the first pair.
-static RE_COOKIE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r#"(?i)(\\?["']?(?:set-)?cookie\\?["']?\s*[:=]\s*\\?["']?)[^"'\r\n\\]+"#)
-        .expect("re")
+// A Cookie header is a `;`-separated list of `name=value` pairs, and a pair's value may itself
+// be quoted (RFC 6265 `name="value"`): the whole header value is masked, not just up to the
+// first pair or the first quote (#4635 review P2-3). The key, then [`cookie_value_span`].
+static RE_COOKIE_KEY: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)\\?["']?(?:set-)?cookie\\?["']?\s*[:=]\s*"#).expect("re")
 });
+// A cookie value without an enclosing quote: plain octets and quoted pair values (`="…"`, or
+// `=\"…\"` inside an escaped JSON string). An apostrophe is a valid cookie octet.
+static RE_COOKIE_BARE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r#"^(?:=\\*"[^"\\\r\n]*\\*"|[^"\r\n\\])+"#).expect("re"));
 // `\\?` before each quote: kernel and upstream errors often embed a body as an escaped JSON
 // string (`\"refresh_token\":\"…\"`); the value stops at the escaping backslash.
 static RE_SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r#"(?i)(\\?["']?(?:[a-z_]*token|api[_-]?key|secret|password|passwd|authorization|cookie|session[_-]?key)\\?["']?\s*[:=]\s*\\?["']?)[^"'\s,;&}\\]+"#,
+        r#"(?i)(\\?["']?(?:[a-z_]*token|\brt|api[_-]?key|secret|password|passwd|authorization|cookie|session[_-]?key)\\?["']?\s*[:=]\s*\\?["']?)[^"'\s,;&}\\]+"#,
     )
     .expect("re")
 });
@@ -142,9 +146,52 @@ static RE_SK: LazyLock<regex::Regex> =
 pub fn redact_secrets(text: &str) -> String {
     let t = RE_URL_AUTH.replace_all(text, "${1}***@");
     let t = RE_BEARER.replace_all(&t, "${1}***");
-    let t = RE_COOKIE.replace_all(&t, "${1}***");
+    let t = redact_cookie_values(&t);
     let t = RE_SECRET.replace_all(&t, "${1}***");
     RE_SK.replace_all(&t, "sk-***").into_owned()
+}
+
+/// Mask the value of every Cookie / Set-Cookie header or field in `text`, keeping the quote it
+/// opens with.
+fn redact_cookie_values(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(m) = RE_COOKIE_KEY.find(rest) {
+        out.push_str(&rest[..m.end()]);
+        let value = &rest[m.end()..];
+        let (open, len) = cookie_value_span(value);
+        out.push_str(open);
+        if len > 0 {
+            out.push_str("***");
+        }
+        rest = &value[open.len() + len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The quote a cookie value opens with (`"`, `'`, or one of them escaped once, as in an escaped
+/// JSON string) and the length of the value after it. A quoted value ends at the same quote not
+/// escaped any further (a quote inside it, around a pair value, is escaped one level deeper) or
+/// at the end of the line; a bare value is [`RE_COOKIE_BARE`].
+fn cookie_value_span(value: &str) -> (&str, usize) {
+    let Some(quote) = ["\\\"", "\\'", "\"", "'"]
+        .into_iter()
+        .find(|q| value.starts_with(q))
+    else {
+        return ("", RE_COOKIE_BARE.find(value).map_or(0, |m| m.end()));
+    };
+    let body = &value[quote.len()..];
+    let line_end = body.find(['\r', '\n']).unwrap_or(body.len());
+    let mut from = 0;
+    while let Some(i) = body[from..line_end].find(quote) {
+        let at = from + i;
+        if !body[..at].ends_with('\\') {
+            return (&value[..quote.len()], at);
+        }
+        from = at + quote.len();
+    }
+    (&value[..quote.len()], line_end)
 }
 
 /// `recordCheck(vm)`.
@@ -1192,6 +1239,21 @@ pub async fn diagnose_slot(
 
 #[cfg(test)]
 mod tests {
+
+    /// P2-3 (#4649 review): a single quote is a legal cookie octet (RFC 6265 `cookie-octet`);
+    /// the mask must not stop at it and leave the rest of the value in the clear.
+    #[test]
+    fn redact_secrets_masks_a_cookie_value_past_a_single_quote() {
+        for text in [
+            "Cookie: session=fake-cookie'value-0301; next=fake-cookie-value-0302",
+            "cookie=fake-cookie'value-0301",
+        ] {
+            let shown = redact_secrets(text);
+            for secret in ["value-0301", "fake-cookie-value-0302"] {
+                assert!(!shown.contains(secret), "{text} -> {shown}");
+            }
+        }
+    }
     use super::*;
 
     fn find_check<'a>(doc: &'a Value, id: &str) -> &'a Value {
@@ -1201,6 +1263,28 @@ mod tests {
             .iter()
             .find(|c| c["id"] == id)
             .unwrap()
+    }
+
+    /// P2-3 (#4635 review): Cookie values in quoted form are masked pair by pair, including each
+    /// value quoted on its own (`name="value"`, RFC 6265 `cookie-value = DQUOTE *cookie-octet
+    /// DQUOTE`), where the mask used to stop at the first quote and leak every value.
+    #[test]
+    fn redact_secrets_masks_every_pair_of_a_quoted_cookie() {
+        for text in [
+            r#"Cookie: session="fake-cookie-value-0101"; __Secure-next="fake-cookie-value-0102""#,
+            r#"set-cookie: session="fake-cookie-value-0101"; __Secure-next="fake-cookie-value-0102""#,
+            r#"{\"cookie\":\"session=\\\"fake-cookie-value-0101\\\"; next=\\\"fake-cookie-value-0102\\\"\"}"#,
+            r#"Cookie: "session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102""#,
+            r#"cookie="session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102""#,
+            r#"{"cookie":"session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102"}"#,
+            r#"{\"Cookie\":\"session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102\"}"#,
+            r#"Cookie: 'session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102'"#,
+        ] {
+            let shown = redact_secrets(text);
+            for secret in ["fake-cookie-value-0101", "fake-cookie-value-0102"] {
+                assert!(!shown.contains(secret), "{text} -> {shown}");
+            }
+        }
     }
 
     /// #4550: the five Codex kernel states `kernel_check` must keep apart.

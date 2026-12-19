@@ -136,11 +136,11 @@ impl GeminiWafPreSanitizer {
     pub fn apply_replacement_rules(
         &self,
         draft: &mut AttemptDraft,
-        ctx: &SlotContext,
+        _ctx: &SlotContext,
     ) -> Result<(), SanitizeError> {
         let cfg = self.resolve_effective_config(draft);
         let compiled = placement::compile_replacement_rules(&cfg.replacement_rules)?;
-        let op_mask = placement::compute_pool_operator_directive_mask(draft, ctx, &cfg);
+        let op_mask = placement::compute_pool_operator_directive_mask(draft);
         placement::apply_compiled_rules_to_directives(draft, &compiled, &op_mask)?;
         placement::apply_compiled_rules_to_body_and_tools(draft, &compiled)
     }
@@ -201,6 +201,7 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
     fn sanitize(&self, draft: &mut AttemptDraft, ctx: &SlotContext) -> Result<(), SanitizeError> {
         // Hard exemption (#3026 / C4): Gemini API-Direct is 100% exempt from WAF v2 & placement.
         if ctx.is_exempt_api_direct() {
+            draft.gateway_injected_system_indices.clear();
             return Ok(());
         }
 
@@ -288,10 +289,9 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         let is_compact_exempt = placement::is_gemini_compact_exempt(draft);
         let existing_gp = placement::detach_existing_global_prompt(draft, ctx, &cfg);
         let had_caller_leading_system =
-            placement::has_caller_leading_system_before_policy(draft, ctx, &cfg);
-        let skip_contents_system_waf = agy_strip::apply_agy_cli_strip_with_config(draft, &cfg);
-        let official_agy_passthrough =
-            ctx.official_passthrough && draft.facts().client_origin.is_agy_cli();
+            placement::has_caller_leading_system_before_policy(draft, &cfg);
+        let is_official_agy = agy_strip::apply_agy_cli_strip_with_config(draft, &cfg);
+        let official_agy_passthrough = ctx.official_passthrough && is_official_agy;
 
         // Step B1 (Policy pre-WAF): apply KeywordReplace + directive replacement-rules ONLY to
         // caller directives, apply StrictPure strip, and insert operator `global_prompt` as a
@@ -299,7 +299,6 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         let compiled_rules = placement::compile_replacement_rules(&cfg.replacement_rules)?;
         let mut is_operator_leading = placement::apply_step_b1_policy_with_compiled(
             draft,
-            ctx,
             &cfg,
             &compiled_rules,
             existing_gp,
@@ -332,12 +331,14 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         // Bypassed for verified official `agycli` passthrough traffic (`official_passthrough=true`)
         // so user text & tool descriptions are not mangled by third-party WAF rules while Step A/C/E/F
         // still enforce official tag/envelope stripping and wire hygiene.
-        if !official_agy_passthrough {
+        if official_agy_passthrough {
+            draft.gateway_injected_system_indices.clear();
+        } else {
             waf_v2::apply_waf_v2_internal(
                 draft,
                 ctx,
                 &cfg,
-                skip_contents_system_waf,
+                false,
                 had_caller_leading_system,
                 Some(&mut is_operator_leading),
             )?;

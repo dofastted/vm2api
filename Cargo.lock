@@ -4269,6 +4269,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "vm2-sched-helpers",
 ]
 
 [[package]]

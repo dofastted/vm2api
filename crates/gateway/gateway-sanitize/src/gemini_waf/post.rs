@@ -22,7 +22,7 @@ pub(super) fn apply_post_processing_with_config(
                 .as_ref()
                 .is_none_or(|tc| !tc.has_any_control())
     }) {
-        draft.directives_mut().retain(|d| {
+        draft.retain_directives_mut(|d| {
             !d.text.trim().is_empty()
                 || d.turn_controls
                     .as_ref()

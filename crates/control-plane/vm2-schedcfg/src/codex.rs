@@ -13,11 +13,13 @@ use crate::claude::{
     is_concurrency_pinned, is_soft_quota_temp_park_reason, normalize_model_allowlist,
     temp_unschedulable_state,
 };
+use crate::codex_quota_record::{self, FieldValue, newest_codex_reading};
 use crate::credential_weight::resolve_credential_schedule_level;
 use crate::js::{
     Js, clamp_int, coalesce, is_integer_number, is_nullish, n, opt_num, optional_positive_int,
     path, positive_int_or_null, prop, to_js_string, to_number, truthy,
 };
+use scheduler_proto::codex_quota::QuotaField;
 use serde_json::{Map, Value, json};
 use vm2_core::jscompat_local::math_round;
 use vm2_core::jscompat_local::string::js_trim;
@@ -44,9 +46,12 @@ fn codex_status_is_down(status: &str) -> bool {
     )
 }
 
-fn codex_chatgpt_account_session_key(vm: &Value) -> Option<String> {
-    let id = vm
-        .pointer("/codex/chatgpt_account_id")
+pub fn codex_chatgpt_account_session_key(vm: &Value) -> Option<String> {
+    chatgpt_account_key(vm.pointer("/codex/chatgpt_account_id"))
+}
+
+pub(crate) fn chatgpt_account_key(id: Option<&Value>) -> Option<String> {
+    let id = id
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
@@ -108,11 +113,6 @@ fn or_null(v: Js<'_>) -> Value {
     v.filter(|x| !x.is_null()).cloned().unwrap_or(Value::Null)
 }
 
-/// `Object.keys(v).length > 0` for an object source of a spread.
-fn has_keys(v: Js<'_>) -> bool {
-    !js_spread(v).is_empty()
-}
-
 fn empty_snapshot() -> Value {
     json!({
         "primary_used_percent": null,
@@ -166,19 +166,19 @@ pub fn codex_window_id_from_minutes(minutes: Option<f64>) -> Option<String> {
         return None;
     }
     let s = |x: f64| to_js_string(Some(&n(x)));
-    Some(if mins == 300.0 {
-        "5h".to_owned()
-    } else if mins == 10080.0 {
-        "7d".to_owned()
-    } else if mins == 1440.0 {
-        "24h".to_owned()
-    } else if mins > 1440.0 && mins % 1440.0 == 0.0 {
-        format!("{}d", s(mins / 1440.0))
-    } else if mins % 60.0 == 0.0 {
-        format!("{}h", s(mins / 60.0))
-    } else {
-        format!("{}m", s(mins))
-    })
+    Some(
+        if let Some(field) = QuotaField::window_from_minutes(mins as i64) {
+            field.id().to_owned()
+        } else if mins == 1440.0 {
+            "24h".to_owned()
+        } else if mins > 1440.0 && mins % 1440.0 == 0.0 {
+            format!("{}d", s(mins / 1440.0))
+        } else if mins % 60.0 == 0.0 {
+            format!("{}h", s(mins / 60.0))
+        } else {
+            format!("{}m", s(mins))
+        },
+    )
 }
 
 /// One entry of `extractCodexWindows`.
@@ -365,15 +365,7 @@ pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
         Some(v @ (Value::Object(_) | Value::Array(_))) => v,
         _ => &empty,
     };
-    let snapshot = if is_codex_snapshot(Some(input)) {
-        input.clone()
-    } else if is_codex_snapshot(prop(Some(input), "snapshot")) {
-        prop(Some(input), "snapshot")
-            .cloned()
-            .unwrap_or(Value::Null)
-    } else {
-        extra_to_codex_snapshot(Some(input))
-    };
+    let snapshot = snapshot_of(input);
     let extracted = extract_codex_windows(&snapshot);
     let limits = limits_of(&extracted);
     let quota = codex_limits_to_quota(&limits, now);
@@ -411,6 +403,27 @@ pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
     })
 }
 
+/// The snapshot `buildCodexUsageView` reads out of an extra, a snapshot or a built view.
+fn snapshot_of(input: &Value) -> Value {
+    if is_codex_snapshot(Some(input)) {
+        input.clone()
+    } else if is_codex_snapshot(prop(Some(input), "snapshot")) {
+        prop(Some(input), "snapshot")
+            .cloned()
+            .unwrap_or(Value::Null)
+    } else {
+        extra_to_codex_snapshot(Some(input))
+    }
+}
+
+/// A persisted sample time: epoch milliseconds as a number or as a numeric string (older writers
+/// stringify epoch ms, which the restart seed parsed before #4635), or a date string. `None` for
+/// anything else, non-finite or not positive.
+pub fn codex_sample_time_ms(v: Option<&Value>) -> Option<i64> {
+    v.and_then(scheduler_proto::codex_quota::parse_sample_time)
+        .and_then(|ms| i64::try_from(ms).ok())
+}
+
 /// When the 5h / 7d windows of a persisted reading (`codex.extra`, a runtime row's `extra`, a
 /// snapshot or a built view) were sampled. `None` when it has no window reading or no sample
 /// time: such a reading (a 429 that only left `codex_limited_until`, a credits-only patch) cannot
@@ -425,13 +438,75 @@ pub fn codex_window_reading_sampled_ms(reading: &Value, now: f64) -> Option<i64>
     if !has_window {
         return None;
     }
-    let at = path(Some(&view), &["snapshot", "updated_at"])?;
-    let ms = match at {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => date_parse(s),
-        _ => None,
-    }?;
-    (ms.is_finite() && ms > 0.0).then_some(ms as i64)
+    codex_sample_time_ms(path(Some(&view), &["snapshot", "updated_at"]))
+}
+
+/// One standard window of a persisted Codex reading, classified the way the usage view does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodexWindowReading {
+    pub used_percent: Option<f64>,
+    /// As stored (ISO string or epoch number), `Null` when absent.
+    pub reset_at: Value,
+    pub reset_after_seconds: Option<f64>,
+    /// When this window was sampled: its own `codex_<id>_sampled_at` when a merge carried it
+    /// over from an older reading ([`merge_codex_extra`]), else the reading's sample time.
+    pub sampled_ms: Option<i64>,
+}
+
+impl CodexWindowReading {
+    /// The absolute reset, resolving a relative one (`reset_after_seconds`) from the window's
+    /// own sample time.
+    pub fn absolute_reset(&self) -> Value {
+        if truthy(Some(&self.reset_at)) {
+            return self.reset_at.clone();
+        }
+        match (self.reset_after_seconds, self.sampled_ms) {
+            (Some(after), Some(at)) if after > 0.0 => {
+                iso_millis(at as f64 + after * 1000.0).map_or(Value::Null, Value::String)
+            }
+            _ => Value::Null,
+        }
+    }
+}
+
+/// Window `id` (`"5h"` or `"7d"`) of a persisted reading (an extra, a snapshot or a built view),
+/// `None` when the reading carries no used percent or reset for it.
+pub fn codex_window_reading(reading: &Value, id: &str) -> Option<CodexWindowReading> {
+    let snapshot = snapshot_of(reading);
+    let win = extract_codex_windows(&snapshot)
+        .into_iter()
+        .find(|w| w.id == id)
+        .filter(|w| w.used.is_some() || w.reset_after.is_some() || truthy(Some(&w.reset_at)))?;
+    let own = codex_sample_time_ms(prop(Some(reading), &format!("codex_{id}_sampled_at")));
+    Some(CodexWindowReading {
+        used_percent: win.used,
+        reset_at: win.reset_at,
+        reset_after_seconds: win.reset_after,
+        sampled_ms: own.or_else(|| codex_sample_time_ms(prop(Some(&snapshot), "updated_at"))),
+    })
+}
+
+/// Compatibility overlay for callers that already supply a newer patch. The latest
+/// windows use the shared snapshot timestamp, older windows keep their individual clocks.
+pub fn merge_codex_extra(older: Option<&Value>, patch: &Map<String, Value>) -> Map<String, Value> {
+    let mut extra = codex_quota_record::merge_codex_reading(
+        older,
+        None,
+        patch,
+        None,
+        None,
+        u64::MAX,
+        scheduler_proto::codex_quota::SampleOrder::Timestamp,
+    )
+    .extra;
+    let newest = codex_sample_time_ms(extra.get("codex_usage_updated_at"));
+    for field in QuotaField::WINDOWS {
+        let key = format!("codex_{}_sampled_at", field.id());
+        if codex_sample_time_ms(extra.get(&key)) == newest {
+            extra.remove(&key);
+        }
+    }
+    extra
 }
 
 /// `codexUnifiedForUsageProbe(viewOrExtra)` (codex-usage.mjs:238): the account-shaped `unified` the
@@ -491,17 +566,28 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
     }
     let r = Some(rt);
     let v = Some(vm);
-    let rt_extra = prop(r, "extra");
-    let has_authoritative_usage =
-        !is_nullish(prop(r, "usage_updated_at")) || (truthy(rt_extra) && has_keys(rt_extra));
-    let mut merged_extra = if has_authoritative_usage {
-        js_spread(rt_extra.filter(|x| truthy(Some(x))))
-    } else {
-        js_spread(
-            crate::js::or(path(v, &["codex", "extra"]), prop(v, "codex_extra"))
-                .filter(|x| truthy(Some(x))),
-        )
-    };
+    let picked = newest_codex_reading(vm, r, now as u64);
+    let mut merged_extra = Map::new();
+    for source in [
+        path(v, &["codex", "extra"]).or_else(|| prop(v, "codex_extra")),
+        prop(r, "extra"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if source
+            .get(codex_quota_record::ACCOUNT_KEY)
+            .and_then(Value::as_str)
+            .is_some_and(|key| Some(key) != picked.account.as_deref())
+        {
+            continue;
+        }
+        merged_extra.extend(js_spread(Some(source)));
+    }
+    if let Some(account) = &picked.account {
+        merged_extra.insert(codex_quota_record::ACCOUNT_KEY.into(), json!(account));
+    }
+    codex_quota_record::write_windows(&mut merged_extra, &picked, [false; 3], false);
     if !is_nullish(prop(r, "limited_until_ms")) && !truthy(merged_extra.get("codex_limited_until"))
     {
         js_set(
@@ -535,7 +621,6 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
     js_set(&mut next_codex, "usage", usage.clone());
     for (rt_key, codex_key) in [
         ("email", "email"),
-        ("chatgpt_account_id", "chatgpt_account_id"),
         ("plan_type", "plan_type"),
         ("chatgpt_plan_type", "chatgpt_plan_type"),
         (
@@ -547,14 +632,14 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
             js_set(&mut next_codex, codex_key, x.clone());
         }
     }
-    let credits = prop(r, "credits").filter(|x| truthy(Some(x)));
-    if has_authoritative_usage {
-        match credits {
-            Some(c) => js_set(&mut next_codex, "credits", c.clone()),
-            None => js_delete(&mut next_codex, "credits"),
-        }
-    } else if let Some(c) = credits {
-        js_set(&mut next_codex, "credits", c.clone());
+    if codex_chatgpt_account_session_key(vm).is_none()
+        && let Some(id) = prop(r, "chatgpt_account_id").filter(|x| truthy(Some(x)))
+    {
+        js_set(&mut next_codex, "chatgpt_account_id", id.clone());
+    }
+    match picked.get(QuotaField::Credits).map(|s| &s.value) {
+        Some(FieldValue::Credits(c)) => js_set(&mut next_codex, "credits", c.clone()),
+        _ => js_delete(&mut next_codex, "credits"),
     }
     for k in ["reset_credits", "window_history"] {
         if let Some(x) = prop(r, k).filter(|x| truthy(Some(x))) {
@@ -934,6 +1019,8 @@ pub struct CodexCreditsStatus {
     pub has_spendable_credits: bool,
     pub expires_at_ms: Option<u64>,
     pub balance: Option<String>,
+    /// When the reading was fetched (`fetched_at`), `None` when it carries no parseable time.
+    pub fetched_at_ms: Option<u64>,
 }
 
 fn credit_flag(v: Js<'_>) -> Option<bool> {
@@ -980,11 +1067,9 @@ pub fn extract_codex_credits_status(vm: &Value, now: f64) -> Option<CodexCredits
     .unwrap_or(false);
     let unlimited = credit_flag(prop(Some(credits), "unlimited")).unwrap_or(false);
     let balance = credit_balance_str(prop(Some(credits), "balance"));
-    let fetched_at_ms = prop(Some(credits), "fetched_at").and_then(|f| match f {
-        Value::Number(x) => x.as_f64().filter(|v| v.is_finite() && *v > 0.0),
-        Value::String(s) if !s.trim().is_empty() => date_parse(s).filter(|v| v.is_finite()),
-        _ => None,
-    });
+    let fetched_at_ms = prop(Some(credits), "fetched_at")
+        .and_then(scheduler_proto::codex_quota::parse_sample_time)
+        .map(|ms| ms as f64);
     let (has_spendable_credits, expires_at_ms) = match fetched_at_ms {
         Some(fetched) => {
             let exp = (fetched + CODEX_CREDITS_TTL_MS).floor().max(0.0) as u64;
@@ -998,6 +1083,7 @@ pub fn extract_codex_credits_status(vm: &Value, now: f64) -> Option<CodexCredits
         has_spendable_credits,
         expires_at_ms,
         balance,
+        fetched_at_ms: fetched_at_ms.filter(|ms| *ms > 0.0).map(|ms| ms as u64),
     })
 }
 
@@ -1404,11 +1490,32 @@ pub fn codex_telemetry_update(
         m.insert("daily_sessions_used".into(), json!(used));
     }
     if !omit_dynamic_quota {
-        let q = codex_quota_details(vm, acct);
+        let mut q = codex_quota_details(vm, acct);
+        let picked = newest_codex_reading(raw_vm, runtime, now as u64);
+        let stamps = QuotaField::WINDOWS.map(|field| picked.get(field).and_then(|s| s.at));
+        if stamps.iter().any(Option::is_some) {
+            m.insert("codex_window_sampled_at_ms".into(), json!(stamps));
+            for (field, used, reset) in [
+                (QuotaField::Window5h, &mut q.u5, &mut q.reset_5h_ms),
+                (QuotaField::Window7d, &mut q.u7, &mut q.reset_7d_ms),
+            ] {
+                if let Some(FieldValue::Window(w)) = picked.get(field).map(|s| &s.value) {
+                    *used = w.used_percent;
+                    *reset = codex_sample_time_ms(Some(&w.absolute_reset())).map(|ms| ms as f64);
+                } else {
+                    *used = None;
+                    *reset = None;
+                }
+            }
+        }
         // `newSessionsBlocked = !codex && dailyGateFailClosed`.
         m.insert("new_sessions_blocked".into(), json!(false));
-        m.insert("quota_reset_5h_at_ms".into(), opt_num(q.reset_5h_ms));
-        m.insert("quota_reset_7d_at_ms".into(), opt_num(q.reset_7d_ms));
+        if q.reset_5h_ms.is_some() || q.u5.is_some() {
+            m.insert("quota_reset_5h_at_ms".into(), opt_num(q.reset_5h_ms));
+        }
+        if q.reset_7d_ms.is_some() || q.u7.is_some() {
+            m.insert("quota_reset_7d_at_ms".into(), opt_num(q.reset_7d_ms));
+        }
         if let Some(u5) = q.u5 {
             m.insert("quota_util_5h_pct".into(), n(u5));
         }
@@ -1432,6 +1539,11 @@ pub fn codex_telemetry_update(
             "codex_credits_balance".into(),
             credits.balance.map(|b| json!(b)).unwrap_or(Value::Null),
         );
+        // Rust-only (#4635 review P1-2): the fetch time orders this re-read against the data
+        // plane's own credits readings; a "none spendable" reading has no expiry to compare.
+        if let Some(at) = credits.fetched_at_ms {
+            m.insert("codex_credits_sampled_at_ms".into(), json!(at));
+        }
     }
     m.insert(
         "quota_override".into(),
@@ -1597,6 +1709,130 @@ mod codex_credits_tests {
         )
         .expect("codex update");
         assert!(upd_none.get("daily_sessions_used").is_none());
+    }
+
+    /// P1-3 (#4635 review): a patch without the 5h window keeps the older 5h reading, dated by
+    /// its own sample time, even when the patch files its 7d under the role the older reading
+    /// used for 5h.
+    #[test]
+    fn merge_codex_extra_keeps_a_window_the_patch_lacks_with_its_own_sample_time() {
+        let older = json!({
+            "codex_usage_updated_at": "2027-01-15T04:00:00.000Z",
+            "codex_primary_used_percent": 100, "codex_primary_window_minutes": 300,
+            "codex_primary_reset_at": "2027-01-15T05:00:00.000Z",
+            "codex_secondary_used_percent": 40, "codex_secondary_window_minutes": 10080,
+            "codex_secondary_reset_at": "2027-01-16T04:00:00.000Z",
+        });
+        // A passive frame with only the 7d window under `primary` (no window minutes: the
+        // passive default files a lone primary as 7d).
+        let patch = json!({
+            "codex_usage_updated_at": "2027-01-15T04:05:00.000Z",
+            "codex_primary_used_percent": 50, "codex_primary_window_minutes": null,
+            "codex_primary_reset_at": "2027-01-16T04:05:00.000Z",
+            "codex_primary_reset_after_seconds": 86400,
+        });
+        let merged = Value::Object(merge_codex_extra(Some(&older), patch.as_object().unwrap()));
+
+        let w5 = codex_window_reading(&merged, "5h").expect("5h kept");
+        let w7 = codex_window_reading(&merged, "7d").expect("7d from the patch");
+        assert_eq!(w5.used_percent, Some(100.0));
+        assert_eq!(
+            w5.sampled_ms,
+            date_parse("2027-01-15T04:00:00.000Z").map(|ms| ms as i64)
+        );
+        assert_eq!(w7.used_percent, Some(50.0));
+        assert_eq!(
+            w7.sampled_ms,
+            date_parse("2027-01-15T04:05:00.000Z").map(|ms| ms as i64)
+        );
+
+        // A later patch carrying the 5h window drops the carried sample time.
+        let patch = json!({
+            "codex_usage_updated_at": "2027-01-15T04:10:00.000Z",
+            "codex_primary_used_percent": 20, "codex_primary_window_minutes": 300,
+            "codex_secondary_used_percent": 55, "codex_secondary_window_minutes": 10080,
+        });
+        let merged = merge_codex_extra(Some(&merged), patch.as_object().unwrap());
+        assert!(!merged.contains_key("codex_5h_sampled_at"));
+    }
+
+    /// A patch with a custom-length window keeps the plain key overlay (Node's spread).
+    #[test]
+    fn merge_codex_extra_keeps_the_plain_overlay_for_a_custom_window() {
+        let older = json!({
+            "codex_usage_updated_at": "2027-01-15T04:00:00.000Z",
+            "codex_primary_used_percent": 100, "codex_primary_window_minutes": 300,
+            "codex_secondary_used_percent": 40, "codex_secondary_window_minutes": 10080,
+        });
+        let patch = json!({
+            "codex_usage_updated_at": "2027-01-15T04:05:00.000Z",
+            "codex_primary_used_percent": 30, "codex_primary_window_minutes": 1440,
+            "codex_secondary_used_percent": 45, "codex_secondary_window_minutes": 10080,
+        });
+        let merged = merge_codex_extra(Some(&older), patch.as_object().unwrap());
+        assert_eq!(
+            merged.get("codex_primary_window_minutes"),
+            Some(&json!(1440))
+        );
+        assert_eq!(merged.get("codex_primary_used_percent"), Some(&json!(30)));
+    }
+
+    /// P2-1 (#4635 review): a sample time stored as a numeric-milliseconds string (older writers
+    /// stringify epoch ms) parsed before #4635 and must parse again: without it the restart seed
+    /// finds no datable reading and seeds nothing.
+    #[test]
+    fn window_sample_time_accepts_a_numeric_millisecond_string() {
+        let at = 1_800_000_000_000_i64;
+        let extra = json!({
+            "codex_usage_updated_at": at.to_string(),
+            "codex_primary_used_percent": 64, "codex_primary_window_minutes": 300,
+            "codex_secondary_used_percent": 12, "codex_secondary_window_minutes": 10080,
+        });
+        assert_eq!(
+            codex_window_reading_sampled_ms(&extra, at as f64 + 60_000.0),
+            Some(at)
+        );
+    }
+
+    /// P1-2 (#4635 review): the control-plane tick carries the credits' fetch time, so the
+    /// scheduler can order a "none spendable" reading (no expiry) against an official one.
+    #[test]
+    fn codex_telemetry_carries_the_credits_fetch_time() {
+        let input = crate::TopologyInput::default();
+        let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
+        let now = 1_800_000_000_000.0;
+        let ctx = SlotCtx {
+            routing: &input.routing,
+            routing_js: &routing_js,
+            env: &input.slot_env,
+            project_root: &input.project_root,
+            process_arch: "x86_64",
+            manifest_fs: input.manifest_fs.as_ref(),
+            health: None,
+            now,
+            reset_priority: true,
+            default_vm_conc: 4.0,
+            default_vm_rpm: None,
+            default_primary_sessions: None,
+            default_subagents: None,
+        };
+        let fetched = now - 30_000.0;
+        for (has, ms) in [
+            (false, json!(iso_millis(fetched).unwrap())),
+            (true, json!(fetched)),
+        ] {
+            let vm = json!({"id": "cx-cr", "platform": "openai", "codex_kernel": true,
+                "codex": {"credits": {"has_credits": has, "unlimited": false, "fetched_at": ms}}});
+            let upd =
+                codex_telemetry_update(&vm, None, None, now, true, false, 0.0, true, &ctx, None)
+                    .unwrap();
+            assert_eq!(upd["has_spendable_credits"], json!(has));
+            assert_eq!(
+                upd["codex_credits_sampled_at_ms"],
+                json!(fetched as u64),
+                "has_credits={has}"
+            );
+        }
     }
 
     #[test]

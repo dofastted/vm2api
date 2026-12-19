@@ -141,7 +141,7 @@ fn scope_text(vm: &Value) -> String {
     js::str_or_empty(js::get(claude, "scope"))
 }
 
-fn is_codex_vm(vm: &Value) -> bool {
+pub(crate) fn is_codex_vm(vm: &Value) -> bool {
     let p = js::str_or_empty(vm.get("platform")).to_lowercase();
     let f = js::str_or_empty(vm.get("family")).to_lowercase();
     p == "openai" || f == "openai" || f == "codex"

@@ -237,26 +237,29 @@ fn seed_scheduler_quota(engine: &SchedulerEngine, book: &AccountQuotaBook) {
 /// re-enter each slot's persisted GPT quota reading (vm.json merged with `codex_slot_runtime`).
 async fn seed_scheduler_codex_quota(
     engine: &SchedulerEngine,
-    store: &Vm2Store,
+    store: &gateway_store::SchedulerPersistenceStore,
     vms_dir: &str,
 ) -> usize {
-    let runtime_repo = store.codex_slot_runtime();
-    let mut slots = Vec::new();
-    for (_, rec) in scan_vm_records(vms_dir).0 {
-        let vm = vm_value(&rec);
-        if !vm2_schedcfg::codex::is_codex_vm(&vm) {
-            continue;
-        }
-        let id = vm.get("id").and_then(Value::as_str).unwrap_or_default();
-        let runtime = match runtime_repo.get(id).await {
-            Ok(row) => row.and_then(|r| serde_json::to_value(r).ok()),
-            Err(e) => {
-                warn!(vm_id = id, error = %e, "[quota] codex_slot_runtime read failed; seeding from vm.json");
-                None
-            }
-        };
-        slots.push((vm, runtime));
-    }
+    let mut runtime = store
+        .load_topology_codex_runtime()
+        .await
+        .unwrap_or_else(|e| {
+            warn!(error = %e, "[quota] codex_slot_runtime read failed; seeding from vm.json");
+            Default::default()
+        });
+    let slots = scan_vm_records(vms_dir)
+        .0
+        .into_iter()
+        .map(|(file_id, rec)| {
+            let vm = vm_value(&rec);
+            let id = vm
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(file_id.as_str());
+            let rt = runtime.remove(id);
+            (vm, rt)
+        });
     let seeded = crate::codex_cooldown_revalidation::seed_scheduler_from_codex_slots(
         engine,
         slots,
@@ -279,7 +282,7 @@ fn scheduler_topology_applied(engine: &SchedulerEngine) -> bool {
 /// topology the retry applies instead of seeding nothing.
 pub(crate) async fn seed_scheduler_codex_quota_when_topology_ready(
     engine: Arc<SchedulerEngine>,
-    store: Vm2Store,
+    store: Arc<gateway_store::SchedulerPersistenceStore>,
     vms_dir: String,
 ) -> usize {
     // Subscribe before checking so a topology applied in between is not missed.
@@ -303,7 +306,7 @@ pub(crate) async fn reseed_scheduler_quota_on_promotion(
     engine: &SchedulerEngine,
     dataplane: DataplanePlatforms,
     book: &AccountQuotaBook,
-    store: &Vm2Store,
+    store: &gateway_store::SchedulerPersistenceStore,
     vms_dir: &str,
 ) {
     if dataplane.anthropic {
@@ -333,6 +336,7 @@ pub struct ControlPlaneRuntime {
     quota_flusher: QuotaFlusher,
     /// #4016: re-hydrated from PG at promotion (a standby's rows date from its own boot).
     account_quota_book: Arc<AccountQuotaBook>,
+    scheduler_store: Arc<gateway_store::SchedulerPersistenceStore>,
     engine: Arc<SchedulerEngine>,
     dataplane: DataplanePlatforms,
     lifecycle_flusher: LifecycleFlusher,
@@ -615,16 +619,19 @@ impl ControlPlaneRuntime {
         let quota_flusher = QuotaFlusher::new(vm2_store.clone());
         let account_quota_book = AccountQuotaBook::new(Some(quota_flusher.clone()));
         hydrate_account_book(&vm2_store, &account_quota_book).await;
-        let codex_cred = Arc::new(GatewaySlotCredRuntime::new(
-            cfg.project_root.clone(),
-            Arc::clone(&vm_store),
-            Arc::clone(&routing),
-            Arc::clone(&engine),
-            Arc::clone(&codex_supervisor),
-            Arc::clone(&wired.store),
-            wired.topology_resync_wake(),
-            Arc::clone(&supplier_tags),
-        ));
+        let codex_cred = Arc::new(
+            GatewaySlotCredRuntime::new(
+                cfg.project_root.clone(),
+                Arc::clone(&vm_store),
+                Arc::clone(&routing),
+                Arc::clone(&engine),
+                Arc::clone(&codex_supervisor),
+                Arc::clone(&wired.store),
+                wired.topology_resync_wake(),
+                Arc::clone(&supplier_tags),
+            )
+            .with_codex_per_slot_refresher(Arc::clone(&wired.codex_per_slot_refresher)),
+        );
         let p6_runtime = P6Runtime::new(P6Inputs {
             slots: Arc::clone(&slot_plane),
             host: Arc::clone(&host_plane),
@@ -659,10 +666,13 @@ impl ControlPlaneRuntime {
         if cfg.dataplane_platforms.anthropic {
             seed_scheduler_quota(&engine, &account_quota_book);
         }
-        if cfg.dataplane_platforms.codex {
+        // The Rust topology owner seeds Codex nodes as they become configured (including
+        // retries, late imports, and account switches). Keep the deferred startup seed when
+        // running without the in-process Rust topology controller.
+        if cfg.dataplane_platforms.codex && wired.topology_resync_wake().is_none() {
             let seed = seed_scheduler_codex_quota_when_topology_ready(
                 Arc::clone(&engine),
-                vm2_store.clone(),
+                Arc::clone(&wired.store.scheduler_store),
                 vm_store.vms_dir(),
             );
             if scheduler_topology_applied(&engine) {
@@ -751,6 +761,7 @@ impl ControlPlaneRuntime {
             resync_wake: wired.topology_resync_wake(),
             http_direct: http_direct.clone(),
             codex_supervisor: Arc::clone(&codex_supervisor),
+            codex_per_slot_refresher: Arc::clone(&wired.codex_per_slot_refresher),
             desktop: Some(Arc::clone(&host_plane.desktop)),
             handover: Arc::clone(&handover),
             cooldown_revalidator: Arc::clone(&cooldown_revalidator),
@@ -1049,6 +1060,7 @@ impl ControlPlaneRuntime {
             retention,
             quota_flusher,
             account_quota_book,
+            scheduler_store: Arc::clone(&wired.store.scheduler_store),
             engine: Arc::clone(&engine),
             dataplane: cfg.dataplane_platforms,
             lifecycle_flusher,
@@ -1248,7 +1260,7 @@ impl ControlPlaneRuntime {
             &self.engine,
             self.dataplane,
             &self.account_quota_book,
-            &self.vm2_store,
+            &self.scheduler_store,
             &self.vm_store.vms_dir(),
         )
         .await;

@@ -390,6 +390,11 @@ impl VmStore {
         }
     }
 
+    /// The store's clock (the one that stamps `updated_at` on every write).
+    pub fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
     /// Writes that tried to move a slot's exit outside the exit door (kept as on disk).
     pub fn exit_kept(&self) -> u64 {
         self.exit_kept.load(Ordering::Relaxed)

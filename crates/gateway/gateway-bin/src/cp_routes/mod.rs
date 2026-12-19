@@ -57,6 +57,7 @@ pub struct CpRoutesState {
     pub resync_wake: Option<Arc<Notify>>,
     pub http_direct: Client,
     pub codex_supervisor: Arc<CodexKernelSupervisor>,
+    pub(crate) codex_per_slot_refresher: Arc<crate::wiring::CodexPerSlotRefresher>,
     pub desktop: Option<Arc<vm2_hostports::desktop::SlotDesktop>>,
     pub handover: Arc<HandoverCoordinator>,
     pub cooldown_revalidator: Arc<CodexCooldownRevalidator>,
@@ -89,8 +90,7 @@ impl CpRoutesState {
     }
 
     /// Build a bounded `reqwest::Client` optionally routed through an HTTP/HTTPS/SOCKS5 proxy.
-    pub fn build_http_client(
-        &self,
+    pub fn build_http_client_with_proxy(
         proxy_url: Option<&str>,
         timeout: Duration,
     ) -> Result<Client, String> {
@@ -114,6 +114,15 @@ impl CpRoutesState {
         builder
             .build()
             .map_err(|e| format!("http client build failed: {e}"))
+    }
+
+    /// Build a bounded `reqwest::Client` optionally routed through an HTTP/HTTPS/SOCKS5 proxy.
+    pub fn build_http_client(
+        &self,
+        proxy_url: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Client, String> {
+        Self::build_http_client_with_proxy(proxy_url, timeout)
     }
 }
 
