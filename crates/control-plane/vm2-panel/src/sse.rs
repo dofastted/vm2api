@@ -100,6 +100,7 @@ impl PanelStreams {
 pub fn is_panel_stream_request(path: &str, accept: &str) -> bool {
     path == "/api/panel/pool/stream"
         || path == "/api/panel/scheduler/events"
+        || path == "/api/panel/usage-logs/stream"
         || (path.starts_with("/api/panel/") && accept.contains("text/event-stream"))
 }
 
@@ -154,13 +155,32 @@ impl SseFrame {
 }
 
 /// Options for [`sse_response`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SseOptions {
     /// Written first (`: connected` for scheduler events; none for pool/stream).
     pub preamble: Option<String>,
     /// Heartbeat period and comment text (`ping` every 15 s for pool/stream, `keep-alive` for events).
     pub heartbeat: Duration,
     pub heartbeat_comment: String,
+    /// Optional per-frame send deadline for slow consumers; when exceeded, the stream emits
+    /// `timeout_frame` (best-effort non-blocking) and closes so the connection cannot stall.
+    pub send_timeout: Option<Duration>,
+    /// Optional frame attempted (non-blocking) when `send_timeout` expires before closing.
+    pub timeout_frame: Option<SseFrame>,
+    /// Optional callback invoked when a slow consumer exceeds `send_timeout`.
+    pub on_send_timeout: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for SseOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SseOptions")
+            .field("preamble", &self.preamble)
+            .field("heartbeat", &self.heartbeat)
+            .field("heartbeat_comment", &self.heartbeat_comment)
+            .field("send_timeout", &self.send_timeout)
+            .field("timeout_frame", &self.timeout_frame)
+            .finish()
+    }
 }
 
 impl Default for SseOptions {
@@ -169,6 +189,40 @@ impl Default for SseOptions {
             preamble: None,
             heartbeat: Duration::from_secs(15),
             heartbeat_comment: "ping".to_owned(),
+            send_timeout: None,
+            timeout_frame: None,
+            on_send_timeout: None,
+        }
+    }
+}
+
+async fn send_sse_bytes(
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    ticket: &mut StreamTicket,
+    bytes: Bytes,
+    opts: &SseOptions,
+) -> bool {
+    match opts.send_timeout {
+        None => {
+            tokio::select! {
+                _ = ticket.closed() => false,
+                res = tx.send(Ok(bytes)) => res.is_ok(),
+            }
+        }
+        Some(deadline) => {
+            tokio::select! {
+                _ = ticket.closed() => false,
+                res = tx.send(Ok(bytes)) => res.is_ok(),
+                _ = tokio::time::sleep(deadline) => {
+                    if let Some(cb) = &opts.on_send_timeout {
+                        cb();
+                    }
+                    if let Some(frame) = &opts.timeout_frame {
+                        let _ = tx.try_send(Ok(frame.to_bytes()));
+                    }
+                    false
+                }
+            }
         }
     }
 }
@@ -185,11 +239,15 @@ where
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
     tokio::spawn(async move {
         if let Some(pre) = &opts.preamble {
-            if tx
-                .send(Ok(SseFrame::Comment(pre.clone()).to_bytes()))
-                .await
-                .is_err()
+            if !send_sse_bytes(
+                &tx,
+                &mut ticket,
+                SseFrame::Comment(pre.clone()).to_bytes(),
+                &opts,
+            )
+            .await
             {
+                drop(ticket);
                 return;
             }
         }
@@ -201,13 +259,18 @@ where
                 _ = ticket.closed() => break,
                 _ = tx.closed() => break,
                 _ = beat.tick() => {
-                    if tx.send(Ok(SseFrame::Comment(opts.heartbeat_comment.clone()).to_bytes())).await.is_err() {
+                    if !send_sse_bytes(
+                        &tx,
+                        &mut ticket,
+                        SseFrame::Comment(opts.heartbeat_comment.clone()).to_bytes(),
+                        &opts,
+                    ).await {
                         break;
                     }
                 }
                 next = frames.next() => match next {
                     Some(frame) => {
-                        if tx.send(Ok(frame.to_bytes())).await.is_err() {
+                        if !send_sse_bytes(&tx, &mut ticket, frame.to_bytes(), &opts).await {
                             break;
                         }
                     }

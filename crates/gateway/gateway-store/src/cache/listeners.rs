@@ -454,3 +454,213 @@ pub fn spawn_redis_reconnect_supervisor(
         tokio::join!(cache_fut, state_fut);
     })
 }
+
+/// Lifecycle and hint events emitted by the shared per-process Redis Pub/Sub subscriber for
+/// `{key_prefix}usage_logs:committed`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedisUsageLogsEvent {
+    /// Subscription is active on `{key_prefix}usage_logs:committed`. Fired *after* `SUBSCRIBE`
+    /// succeeds so any concurrent hints are already buffered before ZSET backfill begins.
+    Connected { reconnected: bool },
+    /// Pub/Sub connection dropped or failed to establish.
+    Disconnected,
+    /// Batch of committed / live-recent request IDs published by some gateway instance.
+    Hint {
+        source: String,
+        ts_ms: i64,
+        ids: Vec<String>,
+        live_recent_only: bool,
+    },
+}
+
+#[derive(serde::Deserialize)]
+struct UsageLogsHintPayload {
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    ts: i64,
+    #[serde(default)]
+    ids: Vec<String>,
+    #[serde(default)]
+    live_recent_only: bool,
+}
+
+/// Spawn a dedicated auto-reconnecting Redis Pub/Sub subscriber on
+/// `{key_prefix}usage_logs:committed` (RESP3 push channel, shared per process).
+pub fn spawn_redis_usage_logs_subscriber(
+    redis_url: String,
+    cache: Arc<GatewayCache>,
+    on_event: Arc<dyn Fn(RedisUsageLogsEvent) + Send + Sync>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut backoff_ms = LISTENER_BACKOFF_MIN_MS;
+        let mut had_disconnect = false;
+        let channel = cache.usage_logs_notify_channel();
+
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+
+            let mut conn_info = match redis_url.as_str().into_connection_info() {
+                Ok(info) => info,
+                Err(err) => {
+                    tracing::warn!(error = %err, "redis usage_logs pubsub invalid redis_url");
+                    break;
+                }
+            };
+            conn_info.redis.protocol = ProtocolVersion::RESP3;
+
+            let client = match redis::Client::open(conn_info) {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!(error = %err, "redis usage_logs pubsub client init failed");
+                    break;
+                }
+            };
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let cfg = AsyncConnectionConfig::new()
+                .set_connection_timeout(cache.connect_timeout())
+                .set_response_timeout(cache.command_timeout())
+                .set_push_sender(tx);
+
+            let conn_res = tokio::time::timeout(
+                cache.connect_timeout(),
+                client.get_multiplexed_async_connection_with_config(&cfg),
+            )
+            .await;
+
+            let mut conn = match conn_res {
+                Ok(Ok(c)) => c,
+                Ok(Err(err)) => {
+                    if !had_disconnect {
+                        on_event(RedisUsageLogsEvent::Disconnected);
+                    }
+                    had_disconnect = true;
+                    tracing::warn!(
+                        error = %err,
+                        backoff_ms,
+                        "redis usage_logs pubsub connect failed, retrying"
+                    );
+                    if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await {
+                        break;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
+                    continue;
+                }
+                Err(_) => {
+                    if !had_disconnect {
+                        on_event(RedisUsageLogsEvent::Disconnected);
+                    }
+                    had_disconnect = true;
+                    tracing::warn!(
+                        backoff_ms,
+                        "redis usage_logs pubsub connect timed out, retrying"
+                    );
+                    if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await {
+                        break;
+                    }
+                    backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
+                    continue;
+                }
+            };
+
+            let sub_res =
+                tokio::time::timeout(cache.command_timeout(), conn.subscribe(&channel)).await;
+            if !matches!(sub_res, Ok(Ok(()))) {
+                if !had_disconnect {
+                    on_event(RedisUsageLogsEvent::Disconnected);
+                }
+                had_disconnect = true;
+                tracing::warn!(
+                    channel = %channel,
+                    backoff_ms,
+                    "redis usage_logs pubsub subscribe failed, retrying"
+                );
+                if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await {
+                    break;
+                }
+                backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
+                continue;
+            }
+
+            backoff_ms = LISTENER_BACKOFF_MIN_MS;
+            let reconnected = std::mem::take(&mut had_disconnect);
+            tracing::info!(
+                channel = %channel,
+                reconnected,
+                "redis usage_logs subscriber active"
+            );
+            on_event(RedisUsageLogsEvent::Connected { reconnected });
+
+            let mut heartbeat = tokio::time::interval(Duration::from_secs(LISTENER_HEARTBEAT_SECS));
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            heartbeat.tick().await;
+
+            let mut should_exit = false;
+            loop {
+                tokio::select! {
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow() {
+                            should_exit = true;
+                            break;
+                        }
+                    }
+                    maybe_push = rx.recv() => {
+                        match maybe_push {
+                            Some(push) => match push.kind {
+                                PushKind::Message => {
+                                    if let Some(payload) = extract_push_message_payload(&push.data) {
+                                        if let Ok(parsed) =
+                                            serde_json::from_str::<UsageLogsHintPayload>(&payload)
+                                        {
+                                            if !parsed.ids.is_empty() {
+                                                on_event(RedisUsageLogsEvent::Hint {
+                                                    source: parsed.source,
+                                                    ts_ms: parsed.ts,
+                                                    ids: parsed.ids,
+                                                    live_recent_only: parsed.live_recent_only,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                PushKind::Disconnection => {
+                                    tracing::warn!("redis usage_logs pubsub disconnected, reconnecting");
+                                    break;
+                                }
+                                _ => {}
+                            },
+                            None => break,
+                        }
+                    }
+                    _ = heartbeat.tick() => {
+                        let ping: Result<Result<String, redis::RedisError>, _> =
+                            tokio::time::timeout(
+                                cache.command_timeout(),
+                                redis::cmd("PING").query_async(&mut conn),
+                            )
+                            .await;
+                        if !matches!(ping, Ok(Ok(_))) {
+                            tracing::warn!("redis usage_logs pubsub heartbeat failed, reconnecting");
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if should_exit {
+                break;
+            }
+
+            had_disconnect = true;
+            on_event(RedisUsageLogsEvent::Disconnected);
+            if sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown).await {
+                break;
+            }
+            backoff_ms = (backoff_ms * 2).min(LISTENER_BACKOFF_MAX_MS);
+        }
+    })
+}

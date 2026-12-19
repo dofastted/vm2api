@@ -45,6 +45,18 @@ pub struct Cursor {
     pub id: Value,
 }
 
+/// Batch-fetched committed rows + attempts + current authoritative `api_key_id -> user_id`
+/// ownership map for a set of `request_id`s (shared across all usage-logs SSE subscribers).
+#[derive(Clone, Debug, Default)]
+pub struct CommittedBatchRows {
+    /// Enriched `usage_logs` rows sorted deterministically by `(created_at ASC, id ASC)`.
+    pub rows: Vec<Value>,
+    /// Matching `request_attempts` rows sorted by `(request_id, attempt_no)`.
+    pub attempts: Vec<Value>,
+    /// Authoritative `api_key_id -> user_id` for every active key referenced by `rows`.
+    pub api_key_owners: std::collections::HashMap<String, String>,
+}
+
 fn f<'a>(m: &'a Filters, k: &str) -> Option<&'a Value> {
     m.get(k).filter(|v| truthy(v))
 }
@@ -745,6 +757,133 @@ impl UsageLogsView {
                 .is_some());
         }
         Ok(false)
+    }
+
+    /// Batch-fetch committed `usage_logs` rows, their `request_attempts`, and current
+    /// authoritative `api_keys.user_id` ownership for `request_ids` on a single PG connection.
+    ///
+    /// Rows are returned enriched with `ec::enrich_log_row` (identical to [`Self::list_batch`])
+    /// and deterministically ordered by `(created_at ASC, id ASC)`.
+    pub async fn fetch_by_request_ids(&self, request_ids: &[String]) -> Result<CommittedBatchRows> {
+        let ids = uniq(
+            request_ids
+                .iter()
+                .map(|s| js_trim(s).to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
+        if ids.is_empty() {
+            return Ok(CommittedBatchRows::default());
+        }
+        let c = self.store.db().heavy().await?;
+        let pg_rows = c
+            .query(
+                "SELECT * FROM usage_logs WHERE request_id = ANY($1::text[]) ORDER BY created_at ASC, id ASC",
+                &[&ids],
+            )
+            .await?;
+        if pg_rows.is_empty() {
+            return Ok(CommittedBatchRows::default());
+        }
+        let mut rows: Vec<Value> = Vec::with_capacity(pg_rows.len());
+        let mut found_req_ids: Vec<String> = Vec::with_capacity(pg_rows.len());
+        let mut key_ids: Vec<String> = Vec::new();
+        for r in &pg_rows {
+            let raw = Value::Object(crate::repos::row_json(r));
+            let enriched = ec::enrich_log_row(&raw);
+            if let Some(rid) = enriched
+                .get("request_id")
+                .filter(|v| truthy(v))
+                .map(to_js_string)
+            {
+                if !found_req_ids.contains(&rid) {
+                    found_req_ids.push(rid);
+                }
+            }
+            if let Some(kid) = enriched
+                .get("api_key_id")
+                .filter(|v| truthy(v))
+                .map(to_js_string)
+            {
+                if !key_ids.contains(&kid) {
+                    key_ids.push(kid);
+                }
+            }
+            rows.push(enriched);
+        }
+        let attempts: Vec<Value> = if found_req_ids.is_empty() {
+            Vec::new()
+        } else {
+            c.query(
+                "SELECT * FROM request_attempts WHERE request_id = ANY($1::text[]) ORDER BY request_id, attempt_no",
+                &[&found_req_ids],
+            )
+            .await?
+            .iter()
+            .map(|r| Value::Object(crate::repos::row_json(r)))
+            .collect()
+        };
+        let mut api_key_owners = std::collections::HashMap::new();
+        if !key_ids.is_empty() {
+            let owner_rows = c
+                .query(
+                    "SELECT id, user_id FROM api_keys WHERE id = ANY($1::text[]) AND deleted_at IS NULL AND user_id IS NOT NULL",
+                    &[&key_ids],
+                )
+                .await?;
+            for r in owner_rows {
+                if let (Ok(id), Ok(Some(uid))) =
+                    (r.try_get::<_, String>(0), r.try_get::<_, Option<String>>(1))
+                {
+                    let uid = js_trim(&uid).to_owned();
+                    if !uid.is_empty() {
+                        api_key_owners.insert(id, uid);
+                    }
+                }
+            }
+        }
+        Ok(CommittedBatchRows {
+            rows,
+            attempts,
+            api_key_owners,
+        })
+    }
+
+    /// Batch-lookup current authoritative `api_key_id -> user_id` ownership for `key_ids`
+    /// (`deleted_at IS NULL`). Used for tenant replay & live-entry ownership checks.
+    pub async fn lookup_api_key_owners(
+        &self,
+        key_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let ids = uniq(
+            key_ids
+                .iter()
+                .map(|s| js_trim(s).to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
+        let mut out = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let c = self.store.db().heavy().await?;
+        let rows = c
+            .query(
+                "SELECT id, user_id FROM api_keys WHERE id = ANY($1::text[]) AND deleted_at IS NULL AND user_id IS NOT NULL",
+                &[&ids],
+            )
+            .await?;
+        for r in rows {
+            if let (Ok(id), Ok(Some(uid))) =
+                (r.try_get::<_, String>(0), r.try_get::<_, Option<String>>(1))
+            {
+                let uid = js_trim(&uid).to_owned();
+                if !uid.is_empty() {
+                    out.insert(id, uid);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The subset of `matchAndNormalizeLiveEntry` a stored evidence summary can fail (exact field

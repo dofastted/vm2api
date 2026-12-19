@@ -408,6 +408,36 @@ impl LiveLogs {
         *self.inner.lock() = Inner::default();
     }
 
+    /// Upsert an in-flight request from gateway `mark_inflight`: starts it if new, updates phase
+    /// if already in-flight, and ignores late updates for an already-finished request.
+    /// Returns the formatted in-flight raw entry when applied (ready for SSE projection).
+    pub fn upsert_inflight(
+        &self,
+        request_id: &str,
+        entry: Map<String, Value>,
+        now: i64,
+    ) -> Option<Value> {
+        if request_id.is_empty() {
+            return None;
+        }
+        let already_inflight = {
+            let g = self.inner.lock();
+            if g.finished.contains_key(request_id) {
+                return None;
+            }
+            g.inflight.contains_key(request_id)
+        };
+        if already_inflight {
+            self.update_phase(request_id, &entry);
+        } else {
+            self.start(request_id, entry, now);
+        }
+        let g = self.inner.lock();
+        g.inflight
+            .get(request_id)
+            .map(|e| Value::Object(format_inflight(e, now)))
+    }
+
     /// `GET /api-keys`'s `liveInflightByKey` (panel-routes.mjs:3655): the first 500 live rows
     /// (`listLiveAndRecent({ limit: 500, includeRecent: false })`), counted per `api_key_id`.
     pub fn inflight_by_key(&self, now: i64) -> std::collections::HashMap<String, u64> {

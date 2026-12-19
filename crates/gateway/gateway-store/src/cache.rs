@@ -21,7 +21,8 @@ mod redis_slot;
 mod state;
 mod turn_lease;
 pub use listeners::{
-    spawn_pg_notify_listener, spawn_redis_invalidation_subscriber, spawn_redis_reconnect_supervisor,
+    RedisUsageLogsEvent, spawn_pg_notify_listener, spawn_redis_invalidation_subscriber,
+    spawn_redis_reconnect_supervisor, spawn_redis_usage_logs_subscriber,
 };
 use redis_slot::{RedisSlot, distinct_state_url, redis_urls_equivalent};
 use state::{
@@ -395,6 +396,124 @@ impl GatewayCache {
 
     pub fn invalidation_channel(&self) -> String {
         format!("{}invalidation", self.key_prefix)
+    }
+
+    /// Cache-Redis Pub/Sub channel used to hint other processes when a batch of
+    /// `usage_logs` / `request_attempts` / `live:recent` IDs has been committed.
+    pub fn usage_logs_notify_channel(&self) -> String {
+        format!("{}usage_logs:committed", self.key_prefix)
+    }
+
+    /// Fail-open publish of a usage-logs committed/recent batch hint on the cache Redis.
+    pub async fn publish_usage_logs_hint(&self, payload: &str) -> bool {
+        let Some(mut conn) = self.redis_connection() else {
+            return false;
+        };
+        let channel = self.usage_logs_notify_channel();
+        let res: Option<i64> = self
+            .redis_op(async {
+                redis::cmd("PUBLISH")
+                    .arg(&channel)
+                    .arg(payload)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await;
+        res.is_some()
+    }
+
+    /// Read the active `{prefix}live:recent` ZSET window (`min_score_ms..=+inf`, up to `limit`
+    /// items sorted stably by `(score ASC, member ASC)`) and batch-`MGET` their
+    /// `{prefix}live:recent:req:{id}` payloads.
+    ///
+    /// Returns `None` when cache Redis is unavailable or any Redis call fails so the caller can
+    /// distinguish an empty window from a Redis outage.
+    pub async fn read_live_recent_window(
+        &self,
+        min_score_ms: i64,
+        limit: usize,
+    ) -> Option<Vec<(String, i64, Option<String>)>> {
+        let mut conn = self.redis_connection()?;
+        let cap = limit.clamp(1, 5_000) as isize;
+        let zset_key = self.redis_key(crate::observability::LIVE_RECENT_ZSET_KEY);
+        let pairs: Vec<(String, f64)> = self
+            .redis_op(async {
+                redis::cmd("ZRANGEBYSCORE")
+                    .arg(&zset_key)
+                    .arg(min_score_ms)
+                    .arg("+inf")
+                    .arg("WITHSCORES")
+                    .arg("LIMIT")
+                    .arg(0isize)
+                    .arg(cap)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await?;
+        if pairs.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut payloads: Vec<Option<String>> = Vec::with_capacity(pairs.len());
+        for chunk in pairs.chunks(128) {
+            let keys: Vec<String> = chunk
+                .iter()
+                .map(|(id, _)| {
+                    self.redis_key(&format!(
+                        "{}{}",
+                        crate::observability::LIVE_RECENT_REQ_PREFIX,
+                        id
+                    ))
+                })
+                .collect();
+            let batch: Vec<Option<String>> = self
+                .redis_op(async { redis::cmd("MGET").arg(&keys).query_async(&mut conn).await })
+                .await?;
+            if batch.len() == chunk.len() {
+                payloads.extend(batch);
+            } else {
+                payloads.extend(std::iter::repeat_n(None, chunk.len()));
+            }
+        }
+        Some(
+            pairs
+                .into_iter()
+                .zip(payloads)
+                .map(|((id, score), payload)| (id, score as i64, payload))
+                .collect(),
+        )
+    }
+
+    /// Batch-`MGET` `{prefix}live:recent:req:{id}` for specific request IDs.
+    pub async fn mget_live_recent_entries(
+        &self,
+        request_ids: &[String],
+    ) -> Option<std::collections::HashMap<String, String>> {
+        if request_ids.is_empty() {
+            return Some(std::collections::HashMap::new());
+        }
+        let mut conn = self.redis_connection()?;
+        let mut out = std::collections::HashMap::with_capacity(request_ids.len());
+        for chunk in request_ids.chunks(128) {
+            let keys: Vec<String> = chunk
+                .iter()
+                .map(|id| {
+                    self.redis_key(&format!(
+                        "{}{}",
+                        crate::observability::LIVE_RECENT_REQ_PREFIX,
+                        id
+                    ))
+                })
+                .collect();
+            let batch: Vec<Option<String>> = self
+                .redis_op(async { redis::cmd("MGET").arg(&keys).query_async(&mut conn).await })
+                .await?;
+            for (id, payload) in chunk.iter().zip(batch) {
+                if let Some(p) = payload.filter(|s| !s.is_empty()) {
+                    out.insert(id.clone(), p);
+                }
+            }
+        }
+        Some(out)
     }
 
     pub fn command_timeout(&self) -> Duration {
