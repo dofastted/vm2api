@@ -385,8 +385,16 @@ impl SlotReconciler {
         if self.running.swap(true, Ordering::AcqRel) {
             return Err("reconciler_already_running".into());
         }
+        // P1-2: RAII guard ensures `running` is ALWAYS cleared on normal return, error return,
+        // future cancellation, or panic unwind so the reconciler can never wedge.
+        struct RunningGuard<'a>(&'a AtomicBool);
+        impl Drop for RunningGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = RunningGuard(&self.running);
         let res = self.run_inner(explicit_classes).await;
-        self.running.store(false, Ordering::Release);
         if let Err(ref e) = res {
             tracing::warn!(error = %e, "[slot-reconciler] run failed");
             self.inner.lock().last_error = Some(sanitize_error_for_http(e));
@@ -414,9 +422,12 @@ impl SlotReconciler {
         let mut total_fixed = 0usize;
         let mut total_failed = 0usize;
         let mut total_skipped = 0usize;
-        let mut skipped_pending_by_check: HashMap<String, usize> = HashMap::new();
-        let mut unlink_errors_by_check: HashMap<String, usize> = HashMap::new();
-        let mut skipped_errors: Vec<String> = Vec::new();
+        let mut skipped_pending_by_check: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut unlink_errors_by_check: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut skipped_errors_by_check: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
         let mut rounds = 0usize;
         let mut by_class: Map<String, Value> = Map::new();
         let mut last_report = self.scan_once().await?;
@@ -488,16 +499,38 @@ impl SlotReconciler {
                         if let Some(n) = res.get("skipped_pending").and_then(Value::as_u64) {
                             skipped_pending_by_check.insert(check.clone(), n as usize);
                         }
-                        if let Some(n) = res.get("unlink_errors").and_then(Value::as_u64) {
-                            unlink_errors_by_check.insert(check.clone(), n as usize);
-                        }
-                        if let Some(errs) = res.get("skipped_errors").and_then(Value::as_array) {
-                            for e in errs.iter().filter_map(Value::as_str) {
-                                let safe = sanitize_error_for_http(e);
-                                if !skipped_errors.contains(&safe) {
-                                    skipped_errors.push(safe);
+                        if res.get("unlink_errors").is_some() || res.get("skipped_errors").is_some()
+                        {
+                            // P2-1 (N3): Replace per-check latest error state together so
+                            // `unlink_errors` and `skipped_errors` always agree across rounds
+                            // (if archive B fails in round 1 and succeeds in round 2, BOTH clear;
+                            // if B fails in both rounds, BOTH report deduplicated count 1).
+                            let mut round_errs = Vec::new();
+                            if let Some(errs) = res.get("skipped_errors").and_then(Value::as_array)
+                            {
+                                for e in errs.iter().filter_map(Value::as_str) {
+                                    let safe = sanitize_error_for_http(e);
+                                    if !round_errs.contains(&safe) {
+                                        round_errs.push(safe);
+                                    }
                                 }
                             }
+                            let unlink_from_errs = round_errs
+                                .iter()
+                                .filter(|e| e.starts_with("archive_remove_failed:"))
+                                .count();
+                            let unlink_count = res
+                                .get("unlink_errors")
+                                .and_then(Value::as_u64)
+                                .map(|n| n as usize)
+                                .unwrap_or(unlink_from_errs);
+                            let effective_unlink = if unlink_from_errs > 0 {
+                                unlink_from_errs
+                            } else {
+                                unlink_count
+                            };
+                            unlink_errors_by_check.insert(check.clone(), effective_unlink);
+                            skipped_errors_by_check.insert(check.clone(), round_errs);
                         }
                         if did_fix {
                             self.record_fix(&check, now);
@@ -523,6 +556,14 @@ impl SlotReconciler {
 
         let total_skipped_pending: usize = skipped_pending_by_check.values().sum();
         let total_unlink_errors: usize = unlink_errors_by_check.values().sum();
+        let mut skipped_errors: Vec<String> = Vec::new();
+        for errs in skipped_errors_by_check.values() {
+            for e in errs {
+                if !skipped_errors.contains(e) {
+                    skipped_errors.push(e.clone());
+                }
+            }
+        }
         if let Some(rec) = last_report
             .get_mut("reconcile")
             .and_then(Value::as_object_mut)
@@ -964,6 +1005,267 @@ mod p1_4_d3_reconciler_tests {
             r2["reconcile"]["skipped_errors"],
             json!(["archive_remove_failed:vm-ro-1577836800000"])
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_2_non_ascii_archive_and_reconciler_raii_running_guard() {
+        use std::sync::atomic::AtomicBool as StdAtomicBool;
+
+        struct PanicOnceRuntime {
+            archive_root: std::path::PathBuf,
+            panic_first: StdAtomicBool,
+        }
+        #[async_trait]
+        impl SlotReconcileRuntime for PanicOnceRuntime {
+            async fn scan_inventory(&self) -> Result<(usize, Vec<Value>), String> {
+                if self.panic_first.swap(false, Ordering::AcqRel) {
+                    panic!("simulated unwind during scan_inventory");
+                }
+                let entries =
+                    crate::slot_archive::list_slot_archive_records(&self.archive_root, true, 0);
+                Ok((
+                    entries.len(),
+                    vec![json!({
+                        "check": "H1",
+                        "id": "archive",
+                        "expired": entries.len(),
+                        "detail": "slot archive exceeds cap or retention window"
+                    })],
+                ))
+            }
+            async fn fix_item(&self, _item: &Value) -> Result<Value, String> {
+                let rep = crate::slot_archive::prune_slot_archives_checked(
+                    &self.archive_root,
+                    1_800_000_000_000,
+                    1,
+                    0,
+                );
+                let fixed = rep.removed > 0;
+                Ok(json!({
+                    "fixed": fixed,
+                    "skipped": !fixed,
+                    "check": "H1",
+                    "pruned": [rep.removed, rep.freed],
+                    "skipped_pending": rep.skipped_pending,
+                    "unlink_errors": rep.unlink_errors,
+                    "skipped_errors": rep.skipped_errors,
+                }))
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-reconcile-p12-raii-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let old_ts = 1_577_836_800_000i64;
+        // Seed archives containing non-ASCII date strings (`"2026-01-01T12:3é"`).
+        let a1 = crate::slot_archive::archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-nonascii-1" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-nonascii-1" } }),
+            None,
+            &json!({ "run_id": "r1" }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+        std::fs::write(
+            a1.dir.join("record.json"),
+            serde_json::to_vec(&json!({
+                "slot_id": "vm-nonascii-1",
+                "retired_at": "2026-01-01T12:3é"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let a2 = crate::slot_archive::archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-nonascii-2", "node_id": "node-1" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-nonascii-2" } }),
+            None,
+            &json!({ "run_id": "r2" }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+        std::fs::write(
+            a2.dir.join("record.json"),
+            serde_json::to_vec(&json!({
+                "slot_id": "vm-nonascii-2",
+                "retired_at_ms": old_ts,
+                "deferred_remote": {
+                    "node_id": "node-1",
+                    "cleared_at": "2026-01-01T12:3é"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettings::default());
+        let judge = Arc::new(SlotJudge::new(
+            lc,
+            settings.clone(),
+            Arc::new(NoopJudgeRt),
+            None,
+        ));
+        let clock = Arc::new(AtomicI64::new(1_800_000_000_000));
+        let clock_ref = Arc::clone(&clock);
+        let rec = Arc::new(SlotReconciler::new(
+            settings,
+            judge,
+            Arc::new(PanicOnceRuntime {
+                archive_root: crate::slot_archive::slot_archive_root(&tmp),
+                panic_first: StdAtomicBool::new(true),
+            }),
+            Arc::new(move || clock_ref.load(Ordering::Acquire)),
+        ));
+
+        // 1. Spawn a panicking `run_now` -> RAII Drop guard MUST clear `running = false`!
+        let rec_clone = Arc::clone(&rec);
+        let join =
+            tokio::spawn(async move { rec_clone.run_now(Some(vec!["H1".into()])).await }).await;
+        assert!(join.is_err(), "expected simulated panic");
+
+        // 2. Subsequent scan & `run_now` MUST succeed (no `reconciler_already_running`) and
+        //    handle non-ASCII timestamps without panicking!
+        let _ = rec.scan_once().await.unwrap();
+        clock.fetch_add(CONFIRM_AGE_MS + 1_000, Ordering::AcqRel);
+        let rep = rec
+            .run_now(Some(vec!["H1".into()]))
+            .await
+            .expect("P1-2: RAII guard must allow subsequent run_now after unwind");
+        assert_eq!(rep["reconcile"]["fixed"], json!(0));
+        assert_eq!(rep["reconcile"]["error_count"], json!(2));
+        assert!(a1.dir.exists() && a2.dir.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p2_1_h1_cross_round_deduplication_unlink_errors_and_skipped_errors_agree() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct MultiRoundH1Runtime {
+            /// Sequence of `(fixed, unlink_errors, skipped_errors)` returned per H1 call.
+            rounds: Vec<(bool, usize, Vec<&'static str>)>,
+            idx: AtomicUsize,
+        }
+        #[async_trait]
+        impl SlotReconcileRuntime for MultiRoundH1Runtime {
+            async fn scan_inventory(&self) -> Result<(usize, Vec<Value>), String> {
+                let i = self.idx.load(Ordering::Acquire);
+                if i >= self.rounds.len() {
+                    return Ok((1, Vec::new()));
+                }
+                Ok((
+                    1,
+                    vec![json!({
+                        "check": "H1",
+                        "id": "archive",
+                        "expired": 1,
+                        "detail": "slot archive exceeds cap or retention window"
+                    })],
+                ))
+            }
+            async fn fix_item(&self, _item: &Value) -> Result<Value, String> {
+                let i = self.idx.fetch_add(1, Ordering::AcqRel);
+                let (fixed, unlink_errs, ref errs) = self.rounds[i];
+                Ok(json!({
+                    "fixed": fixed,
+                    "skipped": !fixed,
+                    "check": "H1",
+                    "skipped_pending": 0,
+                    "unlink_errors": unlink_errs,
+                    "skipped_errors": errs,
+                }))
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-reconcile-p21-xround-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettings::default());
+        let judge = Arc::new(SlotJudge::new(
+            lc,
+            settings.clone(),
+            Arc::new(NoopJudgeRt),
+            None,
+        ));
+
+        // Case [1, 0]: Archive B fails unlink in round 1 (`fixed=true` for A), then succeeds in
+        // round 2 (`fixed=true` for B, `unlink_errors=0`, `skipped_errors=[]`).
+        // Both `unlink_errors` and `skipped_errors` MUST clear consistently to 0 / []!
+        let clock1 = Arc::new(AtomicI64::new(1_800_000_000_000));
+        let clock1_ref = Arc::clone(&clock1);
+        let rec1 = SlotReconciler::new(
+            settings.clone(),
+            judge.clone(),
+            Arc::new(MultiRoundH1Runtime {
+                rounds: vec![
+                    (true, 1, vec!["archive_remove_failed:vm-B-1000"]),
+                    (true, 0, vec![]),
+                ],
+                idx: AtomicUsize::new(0),
+            }),
+            Arc::new(move || clock1_ref.load(Ordering::Acquire)),
+        );
+        let _ = rec1.scan_once().await.unwrap();
+        clock1.fetch_add(CONFIRM_AGE_MS + 1_000, Ordering::AcqRel);
+        let r_resolved = rec1.run_now(Some(vec!["H1".into()])).await.unwrap();
+        assert_eq!(r_resolved["reconcile"]["fixed"], json!(2));
+        assert_eq!(
+            r_resolved["reconcile"]["unlink_errors"],
+            json!(0),
+            "Round 12 P2-1 [1,0]: resolved unlink error must be 0: {r_resolved}"
+        );
+        assert_eq!(
+            r_resolved["reconcile"]["skipped_errors"],
+            json!([]),
+            "Round 12 P2-1 [1,0]: resolved skipped_errors must agree with unlink_errors=0: {r_resolved}"
+        );
+        assert_eq!(r_resolved["reconcile"]["error_count"], json!(0));
+
+        // Case [1, 1]: Archive B fails unlink in BOTH rounds -> deduplicated consistently to 1!
+        let clock2 = Arc::new(AtomicI64::new(1_800_000_000_000));
+        let clock2_ref = Arc::clone(&clock2);
+        let rec2 = SlotReconciler::new(
+            settings,
+            judge,
+            Arc::new(MultiRoundH1Runtime {
+                rounds: vec![
+                    (true, 1, vec!["archive_remove_failed:vm-B-1000"]),
+                    (false, 1, vec!["archive_remove_failed:vm-B-1000"]),
+                ],
+                idx: AtomicUsize::new(0),
+            }),
+            Arc::new(move || clock2_ref.load(Ordering::Acquire)),
+        );
+        let _ = rec2.scan_once().await.unwrap();
+        clock2.fetch_add(CONFIRM_AGE_MS + 1_000, Ordering::AcqRel);
+        let r_persist = rec2.run_now(Some(vec!["H1".into()])).await.unwrap();
+        assert_eq!(r_persist["reconcile"]["fixed"], json!(1));
+        assert_eq!(r_persist["reconcile"]["skipped"], json!(1));
+        assert_eq!(r_persist["reconcile"]["unlink_errors"], json!(1));
+        assert_eq!(
+            r_persist["reconcile"]["skipped_errors"],
+            json!(["archive_remove_failed:vm-B-1000"])
+        );
+        assert_eq!(r_persist["reconcile"]["error_count"], json!(1));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

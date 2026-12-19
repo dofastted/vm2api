@@ -85,7 +85,7 @@ pub fn prepare_remote_dir_script(
     let bin_dir = shell_quote(&format!("{dir}/slot-bin"));
     let chown = match root_owner {
         Some(o) => format!(
-            " && chown {}:{} {} {roots} {bin_dir}",
+            "chown {}:{} {} {roots} {bin_dir} || exit 1; ",
             o.uid,
             o.gid,
             shell_quote(dir)
@@ -129,15 +129,21 @@ pub fn prepare_remote_dir_script(
            if [ -z \"$GEN\" ]; then printf 'MARKER_UNVERIFIABLE:%s\\n' \"$ACT\" >&2; exit 1; fi; \
            if [ \"$ACT\" != \"$GEN\" ]; then printf 'MARKER_MISMATCH:%s\\n' \"$ACT\" >&2; exit 1; fi; \
          fi; \
-         mkdir -p {roots} {bin_dir} && chmod 700 {d} {roots} && chmod 755 {bin_dir}{chown} && {{ {private_script} :; }} && \
+         mkdir -p {roots} {bin_dir} || exit 1; \
+         chmod 700 {d} {roots} || exit 1; \
+         chmod 755 {bin_dir} || exit 1; \
+         {chown}{private_script} \
          if [ -L \"$MF\" ]; then echo MARKER_NOT_FILE >&2; exit 1; fi; \
-         if [ -L \"$MT\" ]; then rm -f \"$MT\"; fi; \
+         if [ -L \"$MT\" ]; then rm -f \"$MT\" || exit 1; fi; \
          if [ -n \"$GEN\" ]; then \
            BOUND_GEN=\"$GEN\"; \
-           if [ ! -e \"$MF\" ]; then printf '%s\\n' \"$GEN\" > \"$MT\" && chmod 600 \"$MT\" && mv -f \"$MT\" \"$MF\"; fi; \
+           if [ ! -e \"$MF\" ]; then \
+             {{ printf '%s\\n' \"$GEN\" > \"$MT\" && chmod 600 \"$MT\" && mv -f \"$MT\" \"$MF\"; }} || exit 1; \
+           fi; \
          elif [ ! -e \"$MF\" ]; then \
-           BOUND_GEN=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || date +%s%N); \
-           printf '%s\\n' \"$BOUND_GEN\" > \"$MT\" && chmod 600 \"$MT\" && mv -f \"$MT\" \"$MF\"; \
+           BOUND_GEN=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || date +%s%N) || exit 1; \
+           if [ -z \"$BOUND_GEN\" ]; then echo MARKER_EMPTY >&2; exit 1; fi; \
+           {{ printf '%s\\n' \"$BOUND_GEN\" > \"$MT\" && chmod 600 \"$MT\" && mv -f \"$MT\" \"$MF\"; }} || exit 1; \
          else \
            echo MARKER_UNVERIFIABLE >&2; exit 1; \
          fi; \
@@ -1790,6 +1796,86 @@ mod kvm_fp_tests {
             "G2",
             "G2 marker must remain untouched"
         );
+
+        // 6. Round 12 P1-3: Propagate failure on EVERY dir/write/chmod/mv step BEFORE printing
+        //    `BOUND_GEN:` and NEVER cache on failure!
+        // (a) `run` is a regular file -> `mkdir -p` fails non-zero, NO `BOUND_GEN:` in stdout, not cached!
+        let run_file_slot = root.join("slot-run-is-file");
+        std::fs::create_dir_all(&run_file_slot).unwrap();
+        std::fs::write(run_file_slot.join("run"), b"blocker").unwrap();
+        let rf_s = run_file_slot.to_string_lossy().to_string();
+        let rf_script = prepare_remote_dir_script(&rf_s, None, Some("G1"));
+        let rf_out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&rf_script)
+            .output()
+            .unwrap();
+        assert!(
+            !rf_out.status.success(),
+            "Round 12 P1-3: `run` as regular file must exit non-zero"
+        );
+        assert!(
+            !String::from_utf8_lossy(&rf_out.stdout).contains("BOUND_GEN:"),
+            "Round 12 P1-3: failed dir prep must NOT print BOUND_GEN:; stdout={}",
+            String::from_utf8_lossy(&rf_out.stdout)
+        );
+        assert!(
+            prepared
+                .ensure(&sess, &rf_s, "slot-run-is-file", None, Some("G1"))
+                .await
+                .is_err(),
+            "Round 12 P1-3: Prepared::ensure must fail on `run` regular file"
+        );
+        assert!(
+            !prepared
+                .done
+                .lock()
+                .get(&sess.conn_id())
+                .is_some_and(|m| m.contains_key("slot-run-is-file:G1")),
+            "Round 12 P1-3: failed prepare must NOT populate Prepared cache"
+        );
+
+        // (b) `.kin-slot-gen.tmp` is a directory -> marker write/chmod/mv fails non-zero, NO
+        //     `BOUND_GEN:` in stdout, and NOT cached (tested for both explicit `G1` and empty gen)!
+        for (idx, gen_opt) in [Some("G1"), None].into_iter().enumerate() {
+            let tmp_dir_slot = root.join(format!("slot-mt-is-dir-{idx}"));
+            let mt_dir =
+                tmp_dir_slot.join(format!("{}.tmp", crate::remote_slot::REMOTE_SLOT_GEN_FILE));
+            std::fs::create_dir_all(&mt_dir).unwrap();
+            let td_s = tmp_dir_slot.to_string_lossy().to_string();
+            let td_script = prepare_remote_dir_script(&td_s, None, gen_opt);
+            let td_out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&td_script)
+                .output()
+                .unwrap();
+            assert!(
+                !td_out.status.success(),
+                "Round 12 P1-3: .kin-slot-gen.tmp as directory must exit non-zero (gen={gen_opt:?})"
+            );
+            assert!(
+                !String::from_utf8_lossy(&td_out.stdout).contains("BOUND_GEN:"),
+                "Round 12 P1-3: failed marker write must NOT print BOUND_GEN:; stdout={}",
+                String::from_utf8_lossy(&td_out.stdout)
+            );
+            let slot_id = format!("slot-mt-is-dir-{idx}");
+            assert!(
+                prepared
+                    .ensure(&sess, &td_s, &slot_id, None, gen_opt)
+                    .await
+                    .is_err(),
+                "Round 12 P1-3: Prepared::ensure must fail when .kin-slot-gen.tmp is a dir"
+            );
+            let cache_key = format!("{slot_id}:{}", gen_opt.unwrap_or(""));
+            assert!(
+                !prepared
+                    .done
+                    .lock()
+                    .get(&sess.conn_id())
+                    .is_some_and(|m| m.contains_key(&cache_key)),
+                "Round 12 P1-3: failed marker write must NOT cache {cache_key}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

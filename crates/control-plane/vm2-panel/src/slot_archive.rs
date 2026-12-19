@@ -591,7 +591,7 @@ fn archive_id_of(dir: &Path) -> String {
 
 fn parse_valid_iso_ts(s: &str) -> Option<i64> {
     let trimmed = s.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !trimmed.is_ascii() {
         return None;
     }
     crate::jscompat_local::parse_iso_ms(trimmed).filter(|&ms| ms > 0)
@@ -1438,6 +1438,152 @@ mod tests {
             !cleared.dir.exists(),
             "cleared old archive should be pruned"
         );
+
+        // Round 12 P1-1 & P1-2: Strict RFC3339/ISO timestamp validation (reject out-of-range
+        // offsets `+99:99`, out-of-range hours `24:59:00Z`, impossible calendar dates like
+        // `2026-02-30`, and non-ASCII UTF-8 strings like `"2026-01-01T12:3é"` with ZERO panic!)
+        // WITH a valid `node_id` -> both listing flags `invalid: true` AND pruning preserves untouched!
+        let bad_offset = archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-r12-bad-offset", "node_id": "node-1" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-r12-bad-offset" } }),
+            None,
+            &json!({ "run_id": "run-r12-1" }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+        fs::write(
+            bad_offset.dir.join("record.json"),
+            serde_json::to_vec(&json!({
+                "slot_id": "vm-r12-bad-offset",
+                "retired_at_ms": old_ts,
+                "deferred_remote": {
+                    "node_id": "node-1",
+                    "cleared_at": "2026-01-01T00:00:00+99:99"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let bad_hour = archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-r12-bad-hour", "node_id": "node-1" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-r12-bad-hour" } }),
+            None,
+            &json!({ "run_id": "run-r12-2" }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+        fs::write(
+            bad_hour.dir.join("record.json"),
+            serde_json::to_vec(&json!({
+                "slot_id": "vm-r12-bad-hour",
+                "retired_at_ms": old_ts,
+                "deferred_remote": {
+                    "node_id": "node-1",
+                    "cleared_at": "2026-01-01T24:59:00Z"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let non_ascii_retired = archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-r12-nonascii-ret" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-r12-nonascii-ret" } }),
+            None,
+            &json!({ "run_id": "run-r12-3" }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+        fs::write(
+            non_ascii_retired.dir.join("record.json"),
+            serde_json::to_vec(&json!({
+                "slot_id": "vm-r12-nonascii-ret",
+                "retired_at": "2026-01-01T12:3é"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let non_ascii_cleared = archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-r12-nonascii-clr", "node_id": "node-1" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-r12-nonascii-clr" } }),
+            None,
+            &json!({ "run_id": "run-r12-4" }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+        fs::write(
+            non_ascii_cleared.dir.join("record.json"),
+            serde_json::to_vec(&json!({
+                "slot_id": "vm-r12-nonascii-clr",
+                "retired_at_ms": old_ts,
+                "deferred_remote": {
+                    "node_id": "node-1",
+                    "cleared_at": "2026-01-01T12:3é"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let listed_r12 = list_slot_archive_records(&root, true, 0);
+        let find_r12 = |sid: &str| {
+            listed_r12
+                .iter()
+                .find(|e| e.slot_id == sid)
+                .unwrap_or_else(|| panic!("missing listed entry {sid}"))
+        };
+        assert_eq!(
+            find_r12("vm-r12-bad-offset")
+                .record
+                .as_ref()
+                .unwrap_err()
+                .code,
+            "archive_deferred_remote_invalid_cleared_at"
+        );
+        assert_eq!(
+            find_r12("vm-r12-bad-hour")
+                .record
+                .as_ref()
+                .unwrap_err()
+                .code,
+            "archive_deferred_remote_invalid_cleared_at"
+        );
+        assert_eq!(
+            find_r12("vm-r12-nonascii-ret")
+                .record
+                .as_ref()
+                .unwrap_err()
+                .code,
+            "archive_record_invalid_timestamp"
+        );
+        assert_eq!(
+            find_r12("vm-r12-nonascii-clr")
+                .record
+                .as_ref()
+                .unwrap_err()
+                .code,
+            "archive_deferred_remote_invalid_cleared_at"
+        );
+        assert!(parse_valid_iso_ts("2026-02-30T00:00:00Z").is_none());
+        assert!(parse_valid_iso_ts("2024-02-29T23:59:59+08:00").is_some());
+        assert!(parse_valid_iso_ts("2025-02-29T00:00:00Z").is_none());
+
+        let rep_r12 = prune_slot_archives_checked(&root, now_ms, 1, 0);
+        assert_eq!(rep_r12.removed, 0);
+        assert!(bad_offset.dir.exists());
+        assert!(bad_hour.dir.exists());
+        assert!(non_ascii_retired.dir.exists());
+        assert!(non_ascii_cleared.dir.exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 }
