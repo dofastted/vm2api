@@ -456,6 +456,7 @@ fn replace_rank(cur: Option<&SeatRank>, next: &SeatRank) -> bool {
 }
 
 fn live_seat_sessions(node: &Value) -> Vec<Value> {
+    use vm2_panel::handlers::slots::view::seat_session_label;
     let live_max_subagents = node.get("max_subagents_per_session");
     node
         .get("sessions")
@@ -470,13 +471,13 @@ fn live_seat_sessions(node: &Value) -> Vec<Value> {
                     let subagents_running = num0(s.get("subagents_running"));
                     json!({
                         "index": i + 1,
-                        "session_id": s.get("session_id").filter(|v| truthy(v)).map(to_js_string).unwrap_or_default(),
+                        "session_id": seat_session_label(s.get("session_id")).unwrap_or_default(),
                         "state": if inflight > 0.0 || subagents_running > 0.0 { "active" } else if held.is_some() { "held" } else { "occupied" },
                         "inflight": n(inflight),
                         "is_primary": s.get("is_primary").is_some_and(truthy),
                         "subagents_running": n(subagents_running),
                         "subagents_queued": n(num0(s.get("subagents_queued"))),
-                        "parent_session_id": s.get("parent_session_id"),
+                        "parent_session_id": seat_session_label(s.get("parent_session_id")),
                         "subagents_max": live_max_subagents,
                         "held_until": held.map_or(Value::Null, n),
                     })
@@ -1761,6 +1762,18 @@ mod codex_routing_summary_tests {
         assert_eq!(one["quota_policy"]["max_sessions"], json!(7));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_seat_ids_are_opaque_and_parent_links_still_match() {
+        let rows = live_seat_sessions(&json!({"sessions":[
+            {"session_id":"fake-private-root", "is_primary":true},
+            {"session_id":"fake-private-child", "parent_session_id":"fake-private-root"}
+        ]}));
+        assert!(!json!(rows).to_string().contains("fake-private"));
+        assert_eq!(rows[0]["session_id"], rows[1]["parent_session_id"]);
+        assert_ne!(rows[0]["session_id"], rows[1]["session_id"]);
+        assert!(rows[0]["parent_session_id"].is_null());
     }
 
     #[test]

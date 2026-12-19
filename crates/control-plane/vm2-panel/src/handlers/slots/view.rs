@@ -740,6 +740,13 @@ fn can_import_credential(v: &Value, hit: Option<&Value>, base: &Value, ipv6: boo
         || truthy(v.get("proxy_id"))
 }
 
+/// Panel-only correlation label. Raw caller identifiers stay on the scheduler wire.
+pub fn seat_session_label(value: Option<&Value>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let raw = value?.as_str().filter(|id| !id.is_empty())?;
+    Some(hex::encode(&Sha256::digest(raw.as_bytes())[..8]))
+}
+
 fn session_limit(v: Option<&Value>, min: f64) -> Option<f64> {
     match v {
         Some(Value::Number(n)) => n
@@ -1867,14 +1874,14 @@ pub fn enrich_vm_with(
                     );
                     json!({
                         "index": idx + 1,
-                        "session_id": string_or_empty(s.get("session_id")),
+                        "session_id": seat_session_label(s.get("session_id")).unwrap_or_default(),
                         "state": state,
                         "inflight": num(inflight),
                         "is_primary": truthy(s.get("is_primary")),
                         "subagents_running": num(number_or0(s.get("subagents_running"))),
                         "subagents_queued": num(number_or0(s.get("subagents_queued"))),
                         "subagents_max": at(live_node, "max_subagents_per_session"),
-                        "parent_session_id": s.get("parent_session_id"),
+                        "parent_session_id": seat_session_label(s.get("parent_session_id")),
                         "held_until": held.map(num).unwrap_or(Value::Null),
                     })
                 })

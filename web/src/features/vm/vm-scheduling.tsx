@@ -90,7 +90,7 @@ function SeatSessionList({ sessions }: { sessions: Vm['seat_sessions'] }) {
         <li
           key={`${seat.index}:${seat.session_id}`}
           className='truncate'
-          title={seat.session_id}
+          title={shortSession(String(seat.session_id || ''))}
         >
           #{Number(seat.index)}{' '}
           {shortSession(String(seat.session_id || '')) || '—'}
