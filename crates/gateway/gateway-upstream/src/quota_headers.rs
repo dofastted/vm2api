@@ -620,15 +620,32 @@ pub fn parse_codex_ratelimit_headers(
         if used_pct.is_none() && reset_ms.is_none() {
             continue;
         }
-        seen = true;
-
-        // Classify by actual positive `window-minutes` (<= 720 -> 5h, >= 4320 -> 7d);
-        // without minutes, `primary` defaults to 7d and `secondary` to 5h (`codex-usage.mjs`).
-        let is_5h = match window_min.filter(|&m| m > 0) {
-            Some(m) if m <= 720 => true,
-            Some(m) if m >= 4320 => false,
-            _ => role == "secondary",
+        // A missing length takes the standard window the sibling leaves free. An explicit
+        // custom length is never a standard window, even when its role usually is.
+        use scheduler_proto::codex_quota::QuotaField;
+        let is_5h = match window_min {
+            Some(minutes) => match QuotaField::window_from_minutes(minutes as i64) {
+                Some(QuotaField::Window5h) => true,
+                Some(QuotaField::Window7d) => false,
+                _ => continue,
+            },
+            None => {
+                let sibling = if role == "primary" {
+                    "secondary"
+                } else {
+                    "primary"
+                };
+                match header_str(headers, &format!("x-codex-{sibling}-window-minutes"))
+                    .and_then(|s| s.parse().ok())
+                    .and_then(QuotaField::window_from_minutes)
+                {
+                    Some(QuotaField::Window5h) => false,
+                    Some(QuotaField::Window7d) => true,
+                    _ => role == "secondary",
+                }
+            }
         };
+        seen = true;
         if is_5h {
             if used_pct.is_some() {
                 q.quota_util_5h_pct = used_pct;

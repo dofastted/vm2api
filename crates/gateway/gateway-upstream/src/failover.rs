@@ -505,7 +505,11 @@ impl FailoverRunner {
         let hook = self.codex_runtime_persist_hook.clone();
         let vm_id = vm_id.to_owned();
         let sink = Arc::clone(&cell);
-        let tap = CodexRateLimitTap::new(Box::new(move |headers: &HeaderMap| {
+        let account = codex_node_account_key(&engine, &vm_id);
+        let tap = CodexRateLimitTap::with_delta(Box::new(move |headers, merged| {
+            if account != codex_node_account_key(&engine, &vm_id) {
+                return;
+            }
             let now_ms = engine.now_ms();
             let _ = apply_upstream_response_telemetry(
                 &engine,
@@ -523,11 +527,11 @@ impl FailoverRunner {
                     now_ms,
                 )
             {
-                ev.account_key = codex_node_account_key(&engine, &vm_id);
+                ev.account_key = account.clone();
                 hook(ev);
             }
-            let quota = to_scheduler_quota_headers_with_context(headers, None, now_ms);
-            let retry_after_sec = parse_retry_after_sec(headers, now_ms);
+            let quota = to_scheduler_quota_headers_with_context(merged, None, now_ms);
+            let retry_after_sec = parse_retry_after_sec(merged, now_ms);
             if quota.is_some() || retry_after_sec.is_some() {
                 *sink.lock() = Some(FrameQuotaObservation {
                     quota,
