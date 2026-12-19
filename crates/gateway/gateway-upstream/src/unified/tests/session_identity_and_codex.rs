@@ -2195,7 +2195,7 @@ async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry()
                         .body(Full::new(Bytes::from_static(br#"{"error":{"type":"invalid_request_error","code":"invalid_value","param":"input","message":"Audio input is not supported by this model."}}"#))).unwrap();
                 }
                 let event = json!({"type":"response.completed", "response":{
-                    "id":format!("resp_{slot}"), "status":"completed", "usage":{"input_tokens":1,"output_tokens":1}
+                    "id":format!("resp_audio_{slot}"), "status":"completed", "usage":{"input_tokens":1,"output_tokens":1}
                 }});
                 http::Response::builder()
                     .status(200)
@@ -2243,13 +2243,20 @@ async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry()
     run(home_turn("borrow-b", true), StatusCode::OK).await;
     let mut resume_b = home_turn("resume-b", false);
     let mut body: Value = serde_json::from_slice(&resume_b.raw_body).unwrap();
-    body["previous_response_id"] = json!("resp_b");
+    assert_eq!(
+        runner
+            .previous_responses()
+            .lookup_session_root("resp_audio_b")
+            .as_deref(),
+        Some("audio-home")
+    );
+    body["previous_response_id"] = json!("resp_audio_b");
     resume_b.raw_body = Bytes::from(body.to_string());
     run(resume_b, StatusCode::OK).await;
     run(home_turn("text-on-a", false), StatusCode::OK).await;
     let mut continuation = home_turn("continue-a", true);
     let mut body: Value = serde_json::from_slice(&continuation.raw_body).unwrap();
-    body["previous_response_id"] = json!("resp_uncached");
+    body["previous_response_id"] = json!("resp_audio_a");
     continuation.raw_body = Bytes::from(body.to_string());
     run(continuation, StatusCode::BAD_REQUEST).await;
     run(
@@ -2263,7 +2270,7 @@ async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry()
         let mut turn = home_turn(id, false);
         turn.raw_body = Bytes::from(
             json!({
-                "model": model, "stream": true, "previous_response_id": "resp_b",
+                "model": model, "stream": true, "previous_response_id": "resp_audio_b",
                 "input": "reject historical audio"
             })
             .to_string(),
@@ -2271,6 +2278,18 @@ async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry()
         run(turn, StatusCode::BAD_REQUEST).await;
     }
     clock.advance_ms(300_001);
+    // Lose response ownership while retaining the live text binding to A.
+    *runner.previous_responses().inner.lock().unwrap() = Default::default();
+    let mut cold = home_turn("cold-b", false);
+    let mut body: Value = serde_json::from_slice(&cold.raw_body).unwrap();
+    body["previous_response_id"] = json!("resp_audio_b");
+    cold.raw_body = Bytes::from(body.to_string());
+    let UnifiedExecutionOutcome::Immediate(rejected) = runner.execute_unified(cold).await.unwrap()
+    else {
+        panic!("unverified response was dispatched");
+    };
+    assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&rejected.body).contains("previous_response_not_found"));
     for (id, pin, model) in [
         ("expired", "x-kin-pin-vm", model),
         ("cached", "x-kin-vm", model),

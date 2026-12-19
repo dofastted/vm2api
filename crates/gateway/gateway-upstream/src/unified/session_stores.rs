@@ -55,17 +55,38 @@ fn estimate_turn_bytes(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CodexResponseOwner {
-    pub api_key_id: CompactString,
+pub struct CodexResponseOwner {
     pub node_key: CompactString,
     pub account_id: Option<CompactString>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct ResponseMetadata {
-    pub(super) root_session_id: Option<CompactString>,
-    pub(super) codex_owner: Option<CodexResponseOwner>,
-    pub(super) input_audio: bool,
+pub struct ResponseMetadata {
+    pub api_key_id: CompactString,
+    pub root_session_id: Option<CompactString>,
+    pub codex_owner: Option<CodexResponseOwner>,
+    pub input_audio: bool,
+}
+
+impl ResponseMetadata {
+    pub fn matches_owner(
+        &self,
+        api_key_id: &str,
+        account_for_vm: impl FnOnce(&str) -> Option<CompactString>,
+    ) -> bool {
+        if api_key_id.is_empty() || self.api_key_id != api_key_id {
+            return false;
+        }
+        let Some(owner) = &self.codex_owner else {
+            return true;
+        };
+        let Some(vm_id) = owner.node_key.strip_prefix("codex_vm:") else {
+            return false;
+        };
+        account_for_vm(vm_id).is_some_and(|account| {
+            !account.trim().is_empty() && owner.account_id.as_deref() == Some(account.trim())
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -332,7 +353,7 @@ impl PreviousResponseStore {
         clippy::too_many_arguments,
         reason = "Store response ownership atomically with history"
     )]
-    pub(super) fn record_turn_with_metadata(
+    pub fn record_turn_with_metadata(
         &self,
         response_id: impl Into<String>,
         directives: Vec<SystemDirective>,
@@ -431,7 +452,7 @@ impl PreviousResponseStore {
         );
     }
 
-    pub(super) fn metadata(&self, response_id: &str) -> Option<ResponseMetadata> {
+    pub fn metadata(&self, response_id: &str) -> Option<ResponseMetadata> {
         let trimmed = response_id.trim();
         if trimmed.is_empty() {
             return None;
@@ -504,7 +525,7 @@ impl PreviousResponseStore {
         self.expand_if(req, |_| true)
     }
 
-    pub(super) fn expand_if(
+    pub fn expand_if(
         &self,
         req: &mut NormalizedFlatRequest,
         accepts_metadata: impl FnOnce(&ResponseMetadata) -> bool,

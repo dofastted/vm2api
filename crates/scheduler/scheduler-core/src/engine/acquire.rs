@@ -941,35 +941,37 @@ impl SchedulerEngine {
         let now = self.now_ms();
         // Resolve the same cross-pool parent as the lease before admitting or queuing
         // any candidate. Walk the authorized chain from its root when bound.
-        let parent_home = req
-            .parent_session_id
-            .as_deref()
-            .filter(|id| {
-                !id.is_empty()
-                    && req.model_family == ModelFamily::Openai
-                    && req.is_tool_continuation
-            })
-            .and_then(|id| {
-                let key = ScopedSessionKey::for_api_key(
-                    &start_pool.id,
-                    req.model_family,
-                    &req.api_key_scope.api_key_id,
-                    id,
-                );
-                self.resolve_parent_node_key(Some(&key), &req.origin_pool_id, now)
-            });
-        let mut cur_pool = if !is_downgraded && !req.is_ephemeral_probe && parent_home.is_none() {
-            affinity::locate_existing_session_pool(
-                snap,
-                start_pool,
-                req,
-                &self.session_sticks,
-                &self.nodes,
-                now,
-            )
-        } else {
-            start_pool
-        };
+        let continuation_home = req.codex_response_node.clone().or_else(|| {
+            req.parent_session_id
+                .as_deref()
+                .filter(|id| {
+                    !id.is_empty()
+                        && req.model_family == ModelFamily::Openai
+                        && req.is_tool_continuation
+                })
+                .and_then(|id| {
+                    let key = ScopedSessionKey::for_api_key(
+                        &start_pool.id,
+                        req.model_family,
+                        &req.api_key_scope.api_key_id,
+                        id,
+                    );
+                    self.resolve_parent_node_key(Some(&key), &req.origin_pool_id, now)
+                })
+        });
+        let mut cur_pool =
+            if !is_downgraded && !req.is_ephemeral_probe && continuation_home.is_none() {
+                affinity::locate_existing_session_pool(
+                    snap,
+                    start_pool,
+                    req,
+                    &self.session_sticks,
+                    &self.nodes,
+                    now,
+                )
+            } else {
+                start_pool
+            };
 
         let mut visited_pools = SmallVec::<[PoolId; 4]>::new();
         let mut earliest_restricted_until_ms: Option<u64> = None;
@@ -1042,13 +1044,14 @@ impl SchedulerEngine {
             } else {
                 None
             };
-            let continuing_node = parent_home
+            let continuing_node = continuation_home
                 .clone()
                 .or_else(|| own_continuing_node.clone())
                 .or_else(|| parent_stick.as_ref().map(|s| s.pinned_node.clone()));
             let bound_here = admission::bound_continuation_home(req, continuing_node.as_ref())
                 .is_some_and(|home| {
-                    parent_home.is_none() || cur_pool.members.iter().any(|m| m.node_key == *home)
+                    continuation_home.is_none()
+                        || cur_pool.members.iter().any(|m| m.node_key == *home)
                 });
 
             let eff_recovery_wait_ms = if !dry_run && !req.no_queue && cur_pool.queue_wait_ms > 0 {

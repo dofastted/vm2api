@@ -1973,12 +1973,15 @@ pub(crate) fn resolve_live_effective_weight_tier(
         .clamp(1, 10)
 }
 
-/// A continuation can only use its existing session or parent binding. Applying
-/// this before model gates also keeps fallback and queued reservations on that node.
+/// The issuing slot takes precedence over a text session or parent binding.
+/// Apply the same constraint to pool admission and queued reservations.
 pub(crate) fn bound_continuation_home<'a>(
-    req: &AcquireRequest,
+    req: &'a AcquireRequest,
     continuing_node: Option<&'a NodeKey>,
 ) -> Option<&'a NodeKey> {
+    if let Some(owner) = &req.codex_response_node {
+        return Some(owner);
+    }
     continuing_node.filter(|_| {
         req.is_tool_continuation
             && (req.input_audio

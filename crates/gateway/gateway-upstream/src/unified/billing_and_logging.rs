@@ -823,6 +823,10 @@ impl FailoverRunner {
                 headers,
                 body_rx: rx,
                 selected_node: None,
+                response_metadata: super::ResponseMetadata {
+                    api_key_id: ctx.api_key.id.clone(),
+                    ..Default::default()
+                },
                 cancel_token: None,
             }));
         }

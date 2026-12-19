@@ -144,9 +144,10 @@ test('a borrowed audio response belongs to B while ordinary text stays on A', as
       acquire(params) {
         const allowed = params.api_key_scope.allowed_node_keys
         if (allowed.length === 1 && allowed[0] === `codex_vm:${b}`) {
+          assert.equal(params.codex_response_node, `codex_vm:${b}`)
           return { ...lease(b), prior_node_key: `codex_vm:${a}`, stood_in: true }
         }
-        return lease(a)
+        return { ...lease(a), prior_node_key: `codex_vm:${a}`, sticky_generation: 1 }
       },
       switchLease: () => ({ ...lease(b), prior_node_key: `codex_vm:${a}`, stood_in: true }),
       commit() {},
@@ -176,7 +177,7 @@ test('a borrowed audio response belongs to B while ordinary text stays on A', as
           const slot = exec.vm.id
           hops.push([slot, envelope.session.previous_response_id])
           if (slot === a && payload === input) return { ok: false, status: 400, upstreamSent: '1', body: { error } }
-          const response = { id: slot === b ? 'resp_B' : 'resp_A', status: 'completed' }
+          const response = { id: slot === b ? 'resp_borrowed' : 'resp_A', status: 'completed' }
           await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}`)
           return { ok: true, status: 200, terminalState: 'verified' }
         },
@@ -184,19 +185,22 @@ test('a borrowed audio response belongs to B while ordinary text stays on A', as
     })
   assert.equal((await turn('bind')).status, 200)
   assert.equal((await turn(input)).status, 200)
-  assert.equal((await turn('resume', 'resp_B')).status, 200)
+  assert.equal((await turn('resume', 'resp_borrowed')).status, 200)
   setWorkspace('workspace-two')
-  assert.equal((await turn('foreign', 'resp_B')).status, 400)
+  assert.equal((await turn('foreign', 'resp_borrowed')).status, 400)
   assert.equal((await turn('ordinary')).status, 200)
   const expired = Date.now() + 31 * 60_000
   t.mock.method(Date, 'now', () => expired)
+  const cold = await turn('cold', 'resp_borrowed')
+  assert.equal(cold.status, 400)
+  assert.equal(cold.body.error.code, 'previous_response_not_found')
   assert.equal((await turn('expired', 'resp_A', a)).status, 200)
   assert.equal((await turn('cold', 'resp_before_restart', a)).status, 200)
   assert.deepEqual(hops, [
     [a, null],
     [a, null],
     [b, null],
-    [b, 'resp_B'],
+    [b, 'resp_borrowed'],
     [a, null],
     [a, 'resp_A'],
     [a, 'resp_before_restart'],

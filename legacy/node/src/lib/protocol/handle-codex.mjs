@@ -1130,7 +1130,13 @@ export async function handleCodexProtocol({
       },
     })
   }
+  // Only an explicitly single-slot route can pass an unknown raw ID upstream.
+  // Session affinity can still point to A after a turn borrowed B.
+  const singleSlot = preCheck.pin
+    ? formatNodeKey('codex_vm', preCheck.pin)
+    : resolvedAllowedNodeKeys?.length === 1 && resolvedAllowedNodeKeys[0]
   if (
+    (hasPreviousResponseId && !responseOwner && !(rawPreviousId && singleSlot)) ||
     (responseOwner &&
       (responseOwner.keyScopeId !== keyScopeId || (preCheck.pin && preCheck.pin !== responseOwner.vmId))) ||
     (ownerNode && resolvedAllowedNodeKeys && !resolvedAllowedNodeKeys.includes(ownerNode))
@@ -1172,6 +1178,7 @@ export async function handleCodexProtocol({
     poolAccess: effectivePoolAccess,
     ownerScope: preCheck.owner,
     allowedNodeKeys: ownerNode ? [ownerNode] : resolvedAllowedNodeKeys,
+    codexResponseNode: ownerNode,
     nodeTypes: ['codex_vm'],
     model: String(converted.body?.model || ''),
     inputAudio,
@@ -1291,19 +1298,18 @@ export async function handleCodexProtocol({
         acquired.sticky_rebound === true ||
         (priorNodeKey && selectedNodeKey && priorNodeKey !== selectedNodeKey),
     )
-    // A cache miss is safe only when admission confirms an unchanged route.
-    const originalNode =
-      baseAcquireParams.pinNodeKey ||
-      priorNodeKey ||
-      (resolvedAllowedNodeKeys?.length === 1 && resolvedAllowedNodeKeys[0])
     const unsafeRawId =
       rawPreviousId &&
       !responseOwner &&
-      (originalNode !== selectedNodeKey ||
+      (singleSlot !== selectedNodeKey ||
         activeSlotSwitched ||
         activeResetGeneration > 0 ||
         acquired.sticky_generation > 1)
-    if ((ownerNode && selectedNodeKey !== ownerNode) || unsafeRawId || (boundAudio && activeSlotSwitched)) {
+    if (
+      (ownerNode && selectedNodeKey !== ownerNode) ||
+      unsafeRawId ||
+      (!ownerNode && boundAudio && activeSlotSwitched)
+    ) {
       await releaseActiveLeaseNow({ outcome: 'aborted' })
       return rejectContinuation()
     }
@@ -1480,17 +1486,16 @@ export async function handleCodexProtocol({
 
       hops += 1
       const codexIdent = resolveCodexAccountIdentity(projectRoot, vm, effectiveSlotRegistry)
-      // Keep log labels separate from workspace ownership. Tag the fallback so
-      // losing an account ID can never turn an email into a workspace match.
-      const principal = crypto
-        .createHash('sha256')
-        .update(codexIdent.workspaceId ? `workspace:${codexIdent.workspaceId}` : `fallback:${codexIdent.accountId}`)
-        .digest('hex')
+      // A log label (email or VM ID) cannot establish workspace ownership.
+      const principal = codexIdent.workspaceId
+        ? crypto.createHash('sha256').update(`workspace:${codexIdent.workspaceId}`).digest('hex')
+        : null
       const latestOwner = previousId && codexResponseOwners.get(responseOwnerKey(projectRoot, previousId)).value
       const owner = latestOwner || responseOwner
       if (
         owner &&
-        (owner.keyScopeId !== keyScopeId ||
+        (!principal ||
+          owner.keyScopeId !== keyScopeId ||
           owner.vmId !== vm.id ||
           owner.principal !== principal ||
           (owner.inputAudio && !inputAudio))

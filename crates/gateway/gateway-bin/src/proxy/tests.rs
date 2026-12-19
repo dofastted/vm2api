@@ -758,12 +758,13 @@ fn ws_compacted_history_replaces_previous_snapshot() {
             None,
             Some("chain".to_string()),
             false,
+            Default::default(),
         );
         let mut body =
             json!({"input":[{"type":"additional_tools"},summary,{"type":"message","role":"user"}]});
         let expected = body.clone();
         let chain = replay
-            .apply_to_turn(body.as_object_mut().unwrap(), false)
+            .apply_to_turn(body.as_object_mut().unwrap(), false, |_| Ok(()))
             .unwrap();
         assert_eq!(chain.as_deref(), Some("chain"));
         assert_eq!(body, expected);
@@ -792,6 +793,7 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
         Some(defaults.clone()),
         Some("chain_1".to_owned()),
         false,
+        Default::default(),
     );
 
     // 1. Implicit multi-turn WITHOUT `previous_response_id` auto-chains Turn 1 + output + defaults
@@ -799,7 +801,9 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
         br#"{"type":"response.create","model":"gpt-5.4","input":"Follow up"}"#,
     )
     .unwrap();
-    let chain_sid = replay.apply_to_turn(&mut turn2_implicit, false).unwrap();
+    let chain_sid = replay
+        .apply_to_turn(&mut turn2_implicit, false, |_| Ok(()))
+        .unwrap();
     assert_eq!(chain_sid.as_deref(), Some("chain_1"));
     assert_eq!(turn2_implicit["instructions"], "Rule 1");
     assert_eq!(turn2_implicit["tools"], defaults["tools"]);
@@ -818,7 +822,7 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
     )
     .unwrap();
     let explicit_sid = replay
-        .apply_to_turn(&mut turn2_explicit_completed, false)
+        .apply_to_turn(&mut turn2_explicit_completed, false, |_| Ok(()))
         .unwrap();
     assert_eq!(explicit_sid.as_deref(), Some("chain_1"));
     assert!(turn2_explicit_completed.get("instructions").is_none());
@@ -835,7 +839,9 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
         br#"{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":"Hello"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hi!"}]},{"type":"message","role":"user","content":"Next"}]}"#,
     )
     .unwrap();
-    replay.apply_to_turn(&mut full_resend, false).unwrap();
+    replay
+        .apply_to_turn(&mut full_resend, false, |_| Ok(()))
+        .unwrap();
     assert_eq!(full_resend["input"].as_array().unwrap().len(), 3);
 
     // 3. Explicit unknown `previous_response_id` returns 400 `previous_response_not_found`
@@ -843,7 +849,9 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
         br#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_other_conn","input":"x"}"#,
     )
     .unwrap();
-    let err = replay.apply_to_turn(&mut bad_prev, false).unwrap_err();
+    let err = replay
+        .apply_to_turn(&mut bad_prev, false, |_| Ok(()))
+        .unwrap_err();
     assert_eq!(err["type"], "error");
     assert_eq!(err["status"], 400);
     assert_eq!(err["error"]["code"], "previous_response_not_found");
@@ -857,12 +865,15 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
         Some(defaults.clone()),
         Some("chain_w".to_owned()),
         true,
+        Default::default(),
     );
     let mut after_warmup_omit = decode_ws_response_create_frame(
         br#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_warmup_1","input":"Start"}"#,
     )
     .unwrap();
-    replay.apply_to_turn(&mut after_warmup_omit, false).unwrap();
+    replay
+        .apply_to_turn(&mut after_warmup_omit, false, |_| Ok(()))
+        .unwrap();
     assert_eq!(after_warmup_omit["instructions"], "Rule 1");
     assert_eq!(after_warmup_omit["tools"], defaults["tools"]);
     assert_eq!(after_warmup_omit["input"].as_array().unwrap().len(), 2);
@@ -872,14 +883,24 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
     )
     .unwrap();
     replay
-        .apply_to_turn(&mut after_warmup_cleared, false)
+        .apply_to_turn(&mut after_warmup_cleared, false, |_| Ok(()))
         .unwrap();
     assert_eq!(after_warmup_cleared["instructions"], "");
     assert_eq!(after_warmup_cleared["tools"], defaults["tools"]);
 
     // 5. FIFO eviction when exceeding max_items (2)
-    replay.remember("resp_2", json!("Two"), vec![], None, None, None, false);
-    replay.remember("resp_3", json!("Three"), vec![], None, None, None, false);
+    for (id, input) in [("resp_2", "Two"), ("resp_3", "Three")] {
+        replay.remember(
+            id,
+            json!(input),
+            vec![],
+            None,
+            None,
+            None,
+            false,
+            Default::default(),
+        );
+    }
     assert!(replay.resolve_explicit("resp_1").is_err());
     assert!(replay.resolve_explicit("resp_warmup_1").is_err());
     assert!(replay.resolve_explicit("resp_2").is_ok());
@@ -902,6 +923,7 @@ fn ws_connection_replay_never_self_evicts_oversized_latest_turn_or_duplicates_mu
         None,
         Some("chain_big".to_owned()),
         false,
+        Default::default(),
     );
     assert!(replay.resolve_explicit("resp_big").is_ok());
 
@@ -911,8 +933,88 @@ fn ws_connection_replay_never_self_evicts_oversized_latest_turn_or_duplicates_mu
         br#"{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":"edited prefix"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},{"type":"message","role":"user","content":"next"}]}"#,
     )
     .unwrap();
-    replay.apply_to_turn(&mut mutated_full, false).unwrap();
+    replay
+        .apply_to_turn(&mut mutated_full, false, |_| Ok(()))
+        .unwrap();
     assert_eq!(mutated_full["input"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn ws_replay_checks_workspace_and_reconnect_warmup_key_before_expansion() {
+    use gateway_upstream::{CodexResponseOwner, PreviousResponseStore, ResponseMetadata};
+    let store = PreviousResponseStore::new();
+    let mut local = WsConnectionReplay::new(4, 65536);
+    let reconnect = WsConnectionReplay::new(4, 65536);
+    let metadata = ResponseMetadata {
+        api_key_id: "key-one".into(),
+        root_session_id: Some("audio-home".into()),
+        codex_owner: Some(CodexResponseOwner {
+            node_key: "codex_vm:b".into(),
+            account_id: Some("workspace-one".into()),
+        }),
+        input_audio: true,
+    };
+    let id = "resp_borrowed";
+    local.remember(
+        id,
+        json!("private"),
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        metadata.clone(),
+    );
+    store.record_turn_with_metadata(
+        id,
+        vec![],
+        vec![],
+        vec![],
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        metadata.clone(),
+        true,
+    );
+    for (connection, key, workspace, warmup, explicit) in [
+        (&local, "key-one", "workspace-two", false, true),
+        (&local, "key-one", "workspace-two", false, false),
+        (&reconnect, "key-two", "workspace-one", true, true),
+    ] {
+        let mut body = json!({"input":"next"});
+        if explicit {
+            body["previous_response_id"] = json!(id);
+        }
+        let before = body.clone();
+        let error = resolve_ws_turn_replay(
+            connection,
+            &store,
+            body.as_object_mut().unwrap(),
+            warmup,
+            key,
+            |_| Some(workspace.into()),
+        )
+        .unwrap_err();
+        assert_eq!(error["status"], 400);
+        assert_eq!(error["error"]["code"], "previous_response_not_found");
+        assert_eq!(body, before);
+    }
+    for connection in [&local, &reconnect] {
+        let mut body = json!({"previous_response_id":id,"input":"next"});
+        let resolved = resolve_ws_turn_replay(
+            connection,
+            &store,
+            body.as_object_mut().unwrap(),
+            true,
+            "key-one",
+            |vm| {
+                assert_eq!(vm, "b");
+                Some("workspace-one".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved.metadata.as_ref(), Some(&metadata));
+    }
 }
 
 #[test]
@@ -951,7 +1053,12 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
         is_system_context: false,
         readonly_protected: false,
     });
-    prev_store.record_turn(
+    let metadata = gateway_upstream::ResponseMetadata {
+        api_key_id: "key-one".into(),
+        root_session_id: Some("sess_reconnect".into()),
+        ..Default::default()
+    };
+    prev_store.record_turn_with_metadata(
         "resp_1",
         turn1_flat.directives.clone(),
         turn1_items,
@@ -959,7 +1066,8 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
         BTreeSet::new(),
         BTreeSet::new(),
         BTreeMap::new(),
-        Some(CompactString::const_new("sess_reconnect")),
+        metadata.clone(),
+        true,
     );
 
     // WS #1 disconnects; WS #2 opens with a fresh empty connection replay cache.
@@ -970,8 +1078,15 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
         br#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_1","input":"Turn 2 follow-up"}"#,
     )
     .unwrap();
-    let res2 = resolve_ws_turn_replay(&replay_ws2, &prev_store, &mut turn2_body, false)
-        .expect("Turn 2 after WS reconnect must fall back to PreviousResponseStore");
+    let res2 = resolve_ws_turn_replay(
+        &replay_ws2,
+        &prev_store,
+        &mut turn2_body,
+        false,
+        "key-one",
+        |_| None,
+    )
+    .expect("Turn 2 after WS reconnect must fall back to PreviousResponseStore");
     assert!(res2.used_prev_store_fallback);
     assert_eq!(res2.ws_chain_session_id.as_deref(), Some("sess_reconnect"));
     assert_eq!(turn2_body["previous_response_id"], "resp_1");
@@ -1004,7 +1119,7 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
         is_system_context: false,
         readonly_protected: false,
     });
-    prev_store.record_turn(
+    prev_store.record_turn_with_metadata(
         "resp_2",
         turn2_flat.directives.clone(),
         turn2_items,
@@ -1012,7 +1127,8 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
         BTreeSet::new(),
         BTreeSet::new(),
         BTreeMap::new(),
-        Some(CompactString::const_new("sess_reconnect")),
+        metadata.clone(),
+        true,
     );
     remember_ws_turn_replay(
         &mut replay_ws2,
@@ -1026,6 +1142,7 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
         turn2_defaults,
         res2.ws_chain_session_id,
         false,
+        metadata,
     );
 
     // Turn 3 on WS #2 chains on resp_2 with delta input only. It must NOT hit a truncated
@@ -1034,8 +1151,15 @@ fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
         br#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_2","input":"Turn 3 final question"}"#,
     )
     .unwrap();
-    let res3 = resolve_ws_turn_replay(&replay_ws2, &prev_store, &mut turn3_body, false)
-        .expect("Turn 3 must resolve via PreviousResponseStore without dropping Turn 1");
+    let res3 = resolve_ws_turn_replay(
+        &replay_ws2,
+        &prev_store,
+        &mut turn3_body,
+        false,
+        "key-one",
+        |_| None,
+    )
+    .expect("Turn 3 must resolve via PreviousResponseStore without dropping Turn 1");
     assert!(res3.used_prev_store_fallback);
     assert_eq!(res3.ws_chain_session_id.as_deref(), Some("sess_reconnect"));
     assert_eq!(turn3_body["previous_response_id"], "resp_2");

@@ -451,6 +451,7 @@ pub(crate) fn normalize_ws_responses_input(
 
 #[derive(Clone, Debug)]
 pub(crate) struct WsReplaySnapshot {
+    pub(crate) metadata: gateway_upstream::ResponseMetadata,
     pub(crate) input: serde_json::Value,
     pub(crate) output: Vec<serde_json::Value>,
     pub(crate) session_fields: Option<serde_json::Map<String, serde_json::Value>>,
@@ -632,6 +633,7 @@ impl WsConnectionReplay {
         request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
         ws_chain_session_id: Option<String>,
         is_warmup: bool,
+        metadata: gateway_upstream::ResponseMetadata,
     ) {
         let id = id.into();
         if id.is_empty() {
@@ -652,6 +654,7 @@ impl WsConnectionReplay {
             .saturating_add(ws_chain_session_id.as_ref().map_or(0, String::len))
             .saturating_add(64);
         let snap = WsReplaySnapshot {
+            metadata,
             input,
             output,
             session_fields,
@@ -667,26 +670,22 @@ impl WsConnectionReplay {
         self.evict();
     }
 
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.items.contains_key(id)
+    }
+
     pub(crate) fn resolve_explicit(
         &self,
         previous_id: &str,
-    ) -> Result<WsReplaySnapshot, serde_json::Value> {
-        self.items.get(previous_id).cloned().ok_or_else(|| {
-            ws_error_frame_value(
-                400,
-                "invalid_request_error",
-                "previous_response_not_found",
-                "previous_response_id is not from this WebSocket connection; resend the full input history without it",
-                None,
-                None,
-                None,
-            )
-        })
+    ) -> Result<&WsReplaySnapshot, serde_json::Value> {
+        self.items
+            .get(previous_id)
+            .ok_or_else(ws_previous_not_found)
     }
 
-    pub(crate) fn latest(&self) -> Option<WsReplaySnapshot> {
+    pub(crate) fn latest(&self) -> Option<&WsReplaySnapshot> {
         let id = self.last_id.as_deref()?;
-        self.items.get(id).cloned()
+        self.items.get(id)
     }
 
     /// Expands `body` using either explicit `previous_response_id` (400 if unknown on this
@@ -696,6 +695,7 @@ impl WsConnectionReplay {
         &self,
         body: &mut serde_json::Map<String, serde_json::Value>,
         is_warmup: bool,
+        authorize: impl FnOnce(&gateway_upstream::ResponseMetadata) -> Result<(), serde_json::Value>,
     ) -> Result<Option<String>, serde_json::Value> {
         let explicit_prev_key = body.contains_key("previous_response_id");
         let explicit_prev_id = body
@@ -706,8 +706,9 @@ impl WsConnectionReplay {
             .map(str::to_owned);
         if let Some(prev_id) = explicit_prev_id {
             let snap = self.resolve_explicit(&prev_id)?;
+            authorize(&snap.metadata)?;
             let chain_sid = snap.ws_chain_session_id.clone();
-            expand_ws_previous_response(body, &snap, snap.is_warmup);
+            expand_ws_previous_response(body, snap, snap.is_warmup);
             return Ok(chain_sid);
         }
         if !explicit_prev_key && !is_warmup {
@@ -735,14 +736,27 @@ impl WsConnectionReplay {
                     && incoming_input.starts_with(&prev_input))
                     || ws_input_contains_prior_assistant_turn(&incoming_input);
                 if !already_full {
+                    authorize(&last_snap.metadata)?;
                     let chain_sid = last_snap.ws_chain_session_id.clone();
-                    expand_ws_previous_response(body, &last_snap, true);
+                    expand_ws_previous_response(body, last_snap, true);
                     return Ok(chain_sid);
                 }
             }
         }
         Ok(None)
     }
+}
+
+pub(super) fn ws_previous_not_found() -> serde_json::Value {
+    ws_error_frame_value(
+        400,
+        "invalid_request_error",
+        "previous_response_not_found",
+        "Cannot resume previous_response_id; resend the full input history without it",
+        None,
+        None,
+        None,
+    )
 }
 
 #[derive(Default)]

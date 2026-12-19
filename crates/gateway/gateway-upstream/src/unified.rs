@@ -258,8 +258,8 @@ use response_stream::{
 use response_stream::{decode_upstream_json_events, hold_until_first_stream_commit};
 pub(crate) use session_stores::restore_gemini_idless_continuation_call_ids;
 pub use session_stores::{
-    GeminiSessionAcp, GeminiSessionPresetStore, GeminiToolContinuationEntry,
-    GeminiToolContinuationStore, PreviousResponseStore,
+    CodexResponseOwner, GeminiSessionAcp, GeminiSessionPresetStore, GeminiToolContinuationEntry,
+    GeminiToolContinuationStore, PreviousResponseStore, ResponseMetadata,
 };
 use session_stores::{
     GeminiTurnLogAction, append_collected_blocks_to_items, build_unified_outbound_epoch,
@@ -348,6 +348,26 @@ impl FailoverRunner {
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
         pre_commit_keepalive: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
+        self.execute_unified_with_replay(
+            ctx,
+            ingress_started_at,
+            ingress_deadline,
+            inflight_token,
+            pre_commit_keepalive,
+            None,
+        )
+        .await
+    }
+
+    pub async fn execute_unified_with_replay(
+        &self,
+        ctx: UnifiedRequestContext,
+        ingress_started_at: Option<Instant>,
+        ingress_deadline: Option<Instant>,
+        inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        pre_commit_keepalive: Option<Arc<std::sync::atomic::AtomicBool>>,
+        ws_replay: Option<ResponseMetadata>,
+    ) -> Result<UnifiedExecutionOutcome, GatewayError> {
         let started_at = Instant::now();
         let mut cancel_guard = ClientCancelDropGuard::new(
             Arc::clone(self.engine()),
@@ -370,6 +390,7 @@ impl FailoverRunner {
             ingress_deadline,
             inflight_token,
             pre_commit_keepalive,
+            ws_replay,
             cancel_guard.state_mut(),
         ))
         .await;
@@ -386,6 +407,7 @@ impl FailoverRunner {
         ingress_deadline: Option<Instant>,
         inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>>,
         pre_commit_keepalive: Option<Arc<std::sync::atomic::AtomicBool>>,
+        ws_replay: Option<ResponseMetadata>,
         cancel_state: &mut ClientCancelDropState,
     ) -> Result<UnifiedExecutionOutcome, GatewayError> {
         let inbound_proto = ctx.endpoint_kind.wire_protocol();
@@ -406,6 +428,8 @@ impl FailoverRunner {
             machine_id,
             inbound_body_json_arc,
             caller_identity,
+            previous_metadata,
+            has_raw_previous_id,
             effective_pre_session_id,
             effective_legacy_session_id,
             effective_client_session_id,
@@ -422,12 +446,13 @@ impl FailoverRunner {
             gemini_ban_model,
             gemini_ban_session_id,
         } = match self
-            .run_pre_dispatch_ingress(&ctx, inbound_proto, started_at, cancel_state)
+            .run_pre_dispatch_ingress(&ctx, inbound_proto, started_at, cancel_state, ws_replay)
             .await?
         {
             pre_dispatch::PreDispatchIngressOutcome::ShortCircuit(outcome) => return Ok(outcome),
             pre_dispatch::PreDispatchIngressOutcome::Continue(state) => *state,
         };
+        let has_previous_response_id = has_raw_previous_id || previous_metadata.is_some();
         let get_raw_body_json = || -> Option<Arc<Value>> { parsed_inbound.raw_json_arc() };
         let inbound_body_json: &Value = inbound_body_json_arc.as_deref().unwrap_or(&Value::Null);
         let effective_routing_model = codex_mapped_model
@@ -539,11 +564,9 @@ impl FailoverRunner {
             materialize_images_cfg,
             session_id,
             codex_slot_pin,
-            previous_metadata,
             pinned_node_key,
             effective_node_cap,
             max_attempts,
-            has_previous_response_id,
             codex_skip_session_gate,
             derived_skip_session_gate,
             keep_pin_on_model_gate,
@@ -558,6 +581,8 @@ impl FailoverRunner {
             turn_session,
         } = match self.prepare_unified_loop_policy(pre_dispatch::UnifiedLoopPolicyInput {
             ctx: &ctx,
+            previous_metadata: previous_metadata.as_ref(),
+            has_previous_response_id,
             parsed_inbound: &parsed_inbound,
             facts: &facts,
             routing_snap: &routing_snap,
@@ -624,6 +649,9 @@ impl FailoverRunner {
                 || effective_parent_session_id.is_some()
                 || !crate::codex_uds::extract_referenced_file_ids(input_body).is_empty()
                 || extract_trailing_tool_result_call_ids(inbound_proto, input_body).1 > 0);
+        let codex_response_owner = previous_metadata
+            .as_ref()
+            .and_then(|meta| meta.codex_owner.as_ref());
         let acq_req_ctx = attempt_prep::AcquireRequestBuildCtx {
             ctx: &ctx,
             facts: &facts,
@@ -634,6 +662,7 @@ impl FailoverRunner {
             panel_diagnostics,
             pinned_node_key: pinned_node_key.as_ref(),
             codex_slot_pin: codex_slot_pin.as_ref(),
+            codex_response_node: codex_response_owner.map(|owner| &owner.node_key),
             sched_model,
             gap_canonical_model,
             gap_client: gap_client.as_ref(),
@@ -1110,6 +1139,22 @@ impl FailoverRunner {
                     });
                 m.attempt_count = attempt_idx as u32;
             });
+            // A queued reservation can outlive the workspace that issued the response.
+            let codex_account = vm_rec
+                .as_ref()
+                .and_then(|vm| vm.account_id.as_deref())
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            if codex_response_owner.is_some_and(|owner| {
+                target_channel != TargetChannel::CodexOAuth
+                    || owner.node_key != node.node_key
+                    || owner.account_id.as_deref() != codex_account
+            }) {
+                if let Some((guard, _)) = active_lease.take() {
+                    let _ = guard.release_aborted(None);
+                }
+                return Ok(previous_response_not_found(inbound_proto));
+            }
             // Keep scheduler lease + Redis `live:req:{id}` alive across long pre-TTFB waits
             // (up to 600s) and non-streaming upstream body reads; automatically aborts on drop
             // or before handing off to a streaming pump.
@@ -1131,6 +1176,7 @@ impl FailoverRunner {
                 ctx: &ctx,
                 facts: &facts,
                 acquired: &acquired,
+                resumes_codex_owner: codex_response_owner.is_some(),
                 node,
                 account_id: &account_id,
                 target_channel,
@@ -1206,25 +1252,13 @@ impl FailoverRunner {
                 }
             }
             let shared_flat = Arc::clone(shared_flat_opt.as_ref().unwrap());
-            let codex_account = vm_rec
-                .as_ref()
-                .and_then(|vm| vm.account_id.as_deref())
-                .map(str::trim)
-                .filter(|id| !id.is_empty());
             let raw_previous = shared_flat.passthrough.previous_response_id.as_deref();
-            let codex_response_owner = previous_metadata
-                .as_ref()
-                .and_then(|meta| meta.codex_owner.as_ref());
-            // A raw ID would be stripped on a purified session. On a cold cache
-            // require a pin or existing affinity, never an arbitrary pool choice.
-            let original_slot = codex_response_owner.is_some()
-                || pinned_node_key.as_ref() == Some(&node.node_key)
-                || acquired
-                    .prior_node_key
-                    .as_ref()
-                    .or(acquired.parent_node_key.as_ref())
-                    == Some(&node.node_key)
-                || attempt_allowed_node_keys.as_slice() == std::slice::from_ref(&node.node_key);
+            // A text session may have borrowed another slot for this response.
+            // Only an explicit pin or a single configured VM permits a cold raw ID.
+            let single_slot = pinned_node_key.as_ref() == Some(&node.node_key)
+                || (ctx.api_key.allowed_vms.as_slice() == std::slice::from_ref(&node.node_id)
+                    && attempt_allowed_node_keys.as_slice()
+                        == std::slice::from_ref(&node.node_key));
             // Admission can wait in a queue. A later fill must not authorize
             // passthrough under a different owner or modality.
             let changed = raw_previous
@@ -1233,14 +1267,13 @@ impl FailoverRunner {
                     current.codex_owner.is_none() || Some(&current) != previous_metadata.as_ref()
                 });
             let unsafe_raw = target_channel == TargetChannel::CodexOAuth
-                && has_previous_response_id
+                && has_raw_previous_id
                 && !shared_flat.passthrough.responses_prev_expanded
-                && (session_purified || !original_slot || raw_previous.is_none() || changed);
-            if unsafe_raw
-                || codex_response_owner.is_some_and(|owner| {
-                    owner.node_key != node.node_key || owner.account_id.as_deref() != codex_account
-                })
-            {
+                && (session_purified
+                    || (codex_response_owner.is_none() && !single_slot)
+                    || raw_previous.is_none()
+                    || changed);
+            if unsafe_raw {
                 if let Some(hb) = lease_heartbeat_guard.as_mut() {
                     hb.stop();
                 }
@@ -1250,11 +1283,11 @@ impl FailoverRunner {
                 return Ok(previous_response_not_found(inbound_proto));
             }
             let response_metadata = |channel| session_stores::ResponseMetadata {
+                api_key_id: ctx.api_key.id.clone(),
                 root_session_id: effective_pre_session_id.clone(),
                 input_audio,
                 codex_owner: (channel == TargetChannel::CodexOAuth).then(|| {
                     session_stores::CodexResponseOwner {
-                        api_key_id: ctx.api_key.id.clone(),
                         node_key: node.node_key.clone(),
                         account_id: codex_account.map(CompactString::from),
                     }
@@ -4345,6 +4378,7 @@ impl FailoverRunner {
                             headers: resp_headers,
                             body_rx,
                             selected_node: Some(selected_node_key),
+                            response_metadata: response_metadata(target_channel),
                             cancel_token: None,
                         }));
                     }
@@ -4865,6 +4899,7 @@ impl FailoverRunner {
                         headers: resp_headers,
                         body_rx: rx,
                         selected_node: Some(selected_node_key),
+                        response_metadata: response_metadata(target_channel),
                         cancel_token: Some(client_cancel),
                     }));
                 }
