@@ -30,8 +30,13 @@ pub(crate) async fn flush_test_frames(
         .await;
         assert!(pending.is_empty());
     } else if let Some(frame) = pending.remove("vm-test") {
-        // Without a database the fixture substitutes only the locked row write.
-        *row = Some(apply_codex_runtime_event_to_record(row.take(), &frame, engine.now_ms()).0);
+        // Without a database the fixture substitutes only the locked row write; the merge run
+        // under the lock, ownership re-check included, is the production one.
+        if let Some((saved, _)) =
+            apply_queued_codex_event(engine, row.clone(), &frame, engine.now_ms())
+        {
+            *row = Some(saved);
+        }
     }
 }
 
