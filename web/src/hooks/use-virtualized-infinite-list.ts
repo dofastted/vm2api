@@ -63,7 +63,13 @@ export function useVirtualizedInfiniteList({
   }, [scrollTopThreshold])
 
   const scrollToTop = useCallback(() => {
-    parentRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+    const reduceMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+    parentRef.current?.scrollTo({
+      top: 0,
+      behavior: reduceMotion ? 'auto' : 'smooth',
+    })
   }, [])
 
   const resetScrollPosition = useCallback(() => {

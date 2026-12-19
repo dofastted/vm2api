@@ -87,9 +87,11 @@ import {
 import { RelativeTime } from './relative-time'
 
 const SCROLL_TOP_THRESHOLD = 500
+const TOP_REVEAL_SCROLL_THRESHOLD = 16
 const TIME_MODE_STORAGE_KEY = 'kin.logs.time-mode'
 const MAX_ENTER_ANIMATION_ROWS = 20
 const ENTER_ANIMATION_CLEANUP_MS = 220
+const EMPTY_KEY_SET: ReadonlySet<string> = new Set()
 
 function collectTopUnseenKeys(
   logs: readonly UsageLogRow[],
@@ -1190,12 +1192,101 @@ export function VirtualizedLogsTable({
     }
   }, [queryClient])
 
+  const [enteringKeys, setEnteringKeys] =
+    useState<ReadonlySet<string>>(EMPTY_KEY_SET)
+  const [waitingEnterKeys, setWaitingEnterKeys] =
+    useState<ReadonlySet<string>>(EMPTY_KEY_SET)
+  const seenBaselineRef = useRef<{
+    filtersKey: string
+    initialized: boolean
+    keys: Set<string>
+  }>({ filtersKey, initialized: false, keys: new Set() })
+  const pendingEnterRef = useRef<string[]>([])
+  const deferredEnterRef = useRef<string[]>([])
+  const pendingScrollRevealRef = useRef(false)
+  const lastRevealScrollTopRef = useRef(0)
+  const animCancelsRef = useRef<Set<() => void>>(new Set())
+  const flushScheduledRef = useRef(false)
+
+  const clearDeferredEnter = useCallback(() => {
+    pendingScrollRevealRef.current = false
+    deferredEnterRef.current = []
+    setWaitingEnterKeys((prev) => (prev.size === 0 ? prev : EMPTY_KEY_SET))
+  }, [])
+
+  const clearEnterAnimations = useCallback(() => {
+    for (const cancel of animCancelsRef.current) cancel()
+    animCancelsRef.current.clear()
+    flushScheduledRef.current = false
+    pendingEnterRef.current = []
+    clearDeferredEnter()
+    setEnteringKeys((prev) => (prev.size === 0 ? prev : EMPTY_KEY_SET))
+  }, [clearDeferredEnter])
+
+  const startEnterCleanup = useCallback((batch: string[]) => {
+    const timer = globalThis.setTimeout(() => {
+      animCancelsRef.current.delete(cancelTimer)
+      setEnteringKeys((prev) => {
+        const next = new Set(prev)
+        let changed = false
+        for (const key of batch) {
+          if (next.delete(key)) changed = true
+        }
+        return changed ? next : prev
+      })
+    }, ENTER_ANIMATION_CLEANUP_MS)
+    const cancelTimer = () => globalThis.clearTimeout(timer)
+    animCancelsRef.current.add(cancelTimer)
+  }, [])
+
+  const flushDeferredEnter = useCallback(() => {
+    pendingScrollRevealRef.current = false
+    const batch = deferredEnterRef.current.splice(0, MAX_ENTER_ANIMATION_ROWS)
+    deferredEnterRef.current.length = 0
+    setWaitingEnterKeys((prev) => (prev.size === 0 ? prev : EMPTY_KEY_SET))
+    if (batch.length === 0) return
+    setEnteringKeys((prev) => new Set([...prev, ...batch]))
+    startEnterCleanup(batch)
+  }, [startEnterCleanup])
+
   const onBodyScroll = useCallback(() => {
     handleScroll()
-    const isDown = (parentRef.current?.scrollTop ?? 0) > SCROLL_TOP_THRESHOLD
+    const scrollTop = parentRef.current?.scrollTop ?? 0
+    const isDown = scrollTop > SCROLL_TOP_THRESHOLD
     scrolledDownRef.current = isDown
     if (isDown) cancelInFlightHeadPoll()
-  }, [handleScroll, parentRef, cancelInFlightHeadPoll])
+    if (pendingScrollRevealRef.current) {
+      if (scrollTop <= TOP_REVEAL_SCROLL_THRESHOLD) {
+        flushDeferredEnter()
+      } else if (scrollTop > lastRevealScrollTopRef.current + 12) {
+        clearDeferredEnter()
+      } else {
+        lastRevealScrollTopRef.current = scrollTop
+      }
+    }
+  }, [
+    handleScroll,
+    parentRef,
+    cancelInFlightHeadPoll,
+    flushDeferredEnter,
+    clearDeferredEnter,
+  ])
+
+  const hasTableBody = !query.isLoading && !query.error && allLogs.length > 0
+  useEffect(() => {
+    const el = parentRef.current
+    if (!el || !hasTableBody) return
+    const onScrollEnd = () => {
+      if (!pendingScrollRevealRef.current) return
+      if (el.scrollTop <= TOP_REVEAL_SCROLL_THRESHOLD) {
+        flushDeferredEnter()
+      } else {
+        clearDeferredEnter()
+      }
+    }
+    el.addEventListener('scrollend', onScrollEnd)
+    return () => el.removeEventListener('scrollend', onScrollEnd)
+  }, [parentRef, hasTableBody, flushDeferredEnter, clearDeferredEnter])
 
   useEffect(() => {
     if (showScrollToTop) cancelInFlightHeadPoll()
@@ -1260,11 +1351,18 @@ export function VirtualizedLogsTable({
         pending.epoch === headStateRef.current.epoch &&
         (!queryClient || cachedFirstPage === pending.baseFirstPage)
       ) {
+        if (shouldScrollTop) scrollToTop()
+        const scrollTop = parentRef.current?.scrollTop ?? 0
+        if (parentRef.current && scrollTop > TOP_REVEAL_SCROLL_THRESHOLD) {
+          pendingScrollRevealRef.current = true
+          lastRevealScrollTopRef.current = scrollTop
+        }
         commitFirstPage(queryKeyRef.current, pending.snapshot)
+      } else if (shouldScrollTop) {
+        scrollToTop()
       }
-      if (shouldScrollTop) scrollToTop()
     },
-    [clearPendingNewLogs, commitFirstPage, queryClient, scrollToTop]
+    [clearPendingNewLogs, commitFirstPage, parentRef, queryClient, scrollToTop]
   )
 
   useEffect(() => {
@@ -1286,26 +1384,6 @@ export function VirtualizedLogsTable({
     clearPendingNewLogs,
     applyPendingNewLogs,
   ])
-
-  const [enteringKeys, setEnteringKeys] = useState<ReadonlySet<string>>(
-    () => new Set()
-  )
-  const seenBaselineRef = useRef<{
-    filtersKey: string
-    initialized: boolean
-    keys: Set<string>
-  }>({ filtersKey, initialized: false, keys: new Set() })
-  const pendingEnterRef = useRef<string[]>([])
-  const animCancelsRef = useRef<Set<() => void>>(new Set())
-  const flushScheduledRef = useRef(false)
-
-  const clearEnterAnimations = useCallback(() => {
-    for (const cancel of animCancelsRef.current) cancel()
-    animCancelsRef.current.clear()
-    flushScheduledRef.current = false
-    pendingEnterRef.current = []
-    setEnteringKeys((prev) => (prev.size === 0 ? prev : new Set()))
-  }, [])
 
   useEffect(() => clearEnterAnimations, [clearEnterAnimations])
 
@@ -1330,6 +1408,21 @@ export function VirtualizedLogsTable({
     }
     if (newTopKeys.length === 0) return
 
+    // 点击/手动回顶后在滚回顶部可见区前暂缓启动入场与清理计时，防止未挂载或中途过期。
+    const el = parentRef.current
+    if (
+      pendingScrollRevealRef.current &&
+      el &&
+      el.scrollTop > TOP_REVEAL_SCROLL_THRESHOLD
+    ) {
+      deferredEnterRef.current = Array.from(
+        new Set([...newTopKeys, ...deferredEnterRef.current])
+      ).slice(0, MAX_ENTER_ANIMATION_ROWS)
+      setWaitingEnterKeys(new Set(deferredEnterRef.current))
+      return
+    }
+    pendingScrollRevealRef.current = false
+
     pendingEnterRef.current = Array.from(
       new Set([...newTopKeys, ...pendingEnterRef.current])
     ).slice(0, MAX_ENTER_ANIMATION_ROWS)
@@ -1346,20 +1439,7 @@ export function VirtualizedLogsTable({
       if (batch.length === 0) return
 
       setEnteringKeys((prev) => new Set([...prev, ...batch]))
-
-      const timer = globalThis.setTimeout(() => {
-        animCancelsRef.current.delete(cancelTimer)
-        setEnteringKeys((prev) => {
-          const next = new Set(prev)
-          let changed = false
-          for (const key of batch) {
-            if (next.delete(key)) changed = true
-          }
-          return changed ? next : prev
-        })
-      }, ENTER_ANIMATION_CLEANUP_MS)
-      const cancelTimer = () => globalThis.clearTimeout(timer)
-      animCancelsRef.current.add(cancelTimer)
+      startEnterCleanup(batch)
     }
 
     if (typeof window !== 'undefined' && window.requestAnimationFrame) {
@@ -1376,6 +1456,8 @@ export function VirtualizedLogsTable({
     isPlaceholderData,
     allLogs,
     clearEnterAnimations,
+    parentRef,
+    startEnterCleanup,
   ])
 
   const headIntervalMode = showScrollToTop
@@ -1929,6 +2011,8 @@ export function VirtualizedLogsTable({
                   }
                   const realRowKey = logRowKey(row)
                   const rowKey = realRowKey || `row-${virtualRow.index}`
+                  const isWaitingEnter =
+                    realRowKey !== '' && waitingEnterKeys.has(realRowKey)
                   const isEntering =
                     realRowKey !== '' && enteringKeys.has(realRowKey)
                   const inFlight = isInFlightLog(row)
@@ -1968,6 +2052,8 @@ export function VirtualizedLogsTable({
                         }
                         className={cn(
                           'logs-text-body relative flex h-full w-full cursor-pointer items-center border-b transition-colors outline-none focus-within:bg-accent/50',
+                          isWaitingEnter &&
+                            'opacity-0 motion-reduce:opacity-100',
                           isEntering && 'animate-log-row-enter',
                           inFlight && 'bg-sky-50/40 dark:bg-sky-950/20',
                           isFatalError && 'bg-[color:var(--status-bad-bg)]/35',
