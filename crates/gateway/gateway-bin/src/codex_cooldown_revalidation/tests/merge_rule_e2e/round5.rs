@@ -320,6 +320,25 @@ async fn mixed_custom_frame_keeps_standard_windows() {
 }
 
 #[test]
+fn delayed_probe_can_supply_only_the_missing_reset() {
+    let (engine, clock) = boot_codex_engine_with_clock();
+    clock.advance_ms(2000);
+    push_traffic_headers(
+        &engine,
+        &header_map(&[
+            ("x-codex-primary-window-minutes", "300"),
+            ("x-codex-primary-used-percent", "100"),
+        ]),
+    );
+    let (usage, _) = refreshed_usage(CLOCK_T0, 30.0, 40.0);
+    push_persisted_quota_reading(&engine, "vm-test", &usage, None, CLOCK_T0 as i64);
+    assert_eq!(windows(&engine), (100.0, 40.0));
+    let snapshot = engine.config_snapshot();
+    let state = snapshot.get_node_rt(NODE_KEY).unwrap().inner.lock();
+    assert_eq!(state.quota_reset_5h_at_ms, Some(CLOCK_T0 + 3_600_000));
+}
+
+#[test]
 fn unmarked_disk_windows_are_not_relabelled() {
     let (root, store) = temp_vm_store("round5-unmarked");
     let mut vm = codex_vm_with_account("fake-b");

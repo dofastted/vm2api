@@ -1729,7 +1729,8 @@ impl NodeRuntimeState {
             [Some(now_ms); 5]
         } else if codex && dataplane && official {
             let at = upd.quota_sampled_at_ms;
-            [at, at, upd.codex_credits_sampled_at_ms.or(at), at, at]
+            let [r5, r7] = upd.codex_reset_sampled_at_ms.unwrap_or([at, at]);
+            [at, at, upd.codex_credits_sampled_at_ms.or(at), r5, r7]
         } else if codex && !control_plane_only {
             let [five, seven] = upd.codex_window_sampled_at_ms.unwrap_or_default();
             let [r5, r7] = upd.codex_reset_sampled_at_ms.unwrap_or([five, seven]);
@@ -1745,6 +1746,12 @@ impl NodeRuntimeState {
         let mut skip = [false; 5];
         for (i, stamp) in stamps.iter_mut().enumerate() {
             if !present[i] {
+                continue;
+            }
+            // Legacy probes describe a single window sample. A rejected utilization
+            // cannot supply its paired reset unless the producer dated it independently.
+            if i >= 3 && official && upd.codex_reset_sampled_at_ms.is_none() && skip[i - 3] {
+                skip[i] = true;
                 continue;
             }
             let Some(raw) = *stamp else { continue };

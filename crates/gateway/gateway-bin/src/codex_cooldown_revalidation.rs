@@ -316,6 +316,10 @@ fn quota_telemetry_from_sample(
     if w5 == SampleWindow::default() && w7 == SampleWindow::default() && credits.is_none() {
         return None;
     }
+    let sampled_at = sample
+        .updated_at_ms
+        .filter(|ms| *ms > 0)
+        .map(|ms| ms as u64);
     Some(NodeTelemetryUpdate {
         node_key,
         quota_util_5h_pct: w5.used_pct,
@@ -330,10 +334,11 @@ fn quota_telemetry_from_sample(
         // The credits are ordered by their own fetch time, not the windows' (#4635 review P1-1).
         codex_credits_sampled_at_ms: credits.as_ref().map(|c| c.fetched_at_ms),
         quota_official_probe: Some(true),
-        quota_sampled_at_ms: sample
-            .updated_at_ms
-            .filter(|ms| *ms > 0)
-            .map(|ms| ms as u64),
+        quota_sampled_at_ms: sampled_at,
+        codex_reset_sampled_at_ms: Some([
+            w5.reset_at_ms.and(sampled_at),
+            w7.reset_at_ms.and(sampled_at),
+        ]),
         ..Default::default()
     })
 }
