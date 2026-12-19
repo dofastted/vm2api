@@ -241,6 +241,7 @@ vi.mock('@tanstack/react-router', () => ({
 }))
 vi.mock('@/features/vm/create-vm-dialog', () => ({
   CreateVmDialog: () => null,
+  CreateVmBody: () => null,
 }))
 vi.mock('@/features/vm/use-pool-seat-stream', () => ({
   usePoolSeatStream: () => undefined,
@@ -802,6 +803,7 @@ async function setupStatefulQueryHarness(opts?: {
       }
       return getSnapshot()
     },
+    useId: () => ':test-id:',
   }
   hookImpls = reactHooks
   vi.doMock('react', () => reactHooks)
@@ -875,6 +877,7 @@ async function setupStatefulQueryHarness(opts?: {
         mutate: (vars: unknown) => {
           void observer.mutate(vars as never).catch(() => {})
         },
+        mutateAsync: (vars: unknown) => observer.mutate(vars as never),
       }
     }) as unknown as typeof actualRQ.useMutation,
   }))
@@ -1526,6 +1529,399 @@ describe('VM destructive action confirmations', () => {
     vi.doUnmock('@tanstack/react-query')
     vi.doUnmock('sonner')
     vi.doUnmock('@/lib/api')
+  })
+
+  it('prevents duplicate PATCH calls when ClearManualExpiry ConfirmDialog confirm fires twice rapidly and allows retry after error', async () => {
+    const h = await setupStatefulQueryHarness()
+    const { SubscriptionExpiryDialog } =
+      await import('./subscription-expiry-dialog')
+    let rejectFirst!: (err: Error) => void
+    let patchCount = 0
+    h.apiMock.mockImplementation(() => {
+      patchCount++
+      if (patchCount === 1) {
+        return new Promise((_, reject) => {
+          rejectFirst = reject
+        })
+      }
+      return Promise.resolve({ ok: true })
+    })
+    const findClearEl = (
+      node: ReactNode
+    ): ReactElement<Record<string, unknown>> | null => {
+      if (!node || typeof node !== 'object') return null
+      if (Array.isArray(node)) {
+        for (const c of node) {
+          const hit = findClearEl(c)
+          if (hit) return hit
+        }
+        return null
+      }
+      const el = node as ReactElement<Record<string, unknown>>
+      if (typeof el.type === 'function' && 'onClear' in (el.props || {})) {
+        return el
+      }
+      return findClearEl(el.props?.children as ReactNode)
+    }
+    const findNodes = (
+      node: ReactNode,
+      pred: (el: ReactElement<Record<string, unknown>>) => boolean
+    ): ReactElement<Record<string, unknown>>[] => {
+      const out: ReactElement<Record<string, unknown>>[] = []
+      const walk = (n: ReactNode) => {
+        if (!n || typeof n !== 'object') return
+        if (Array.isArray(n)) {
+          n.forEach(walk)
+          return
+        }
+        const el = n as ReactElement<Record<string, unknown>>
+        if (pred(el)) out.push(el)
+        if (el.props?.children) walk(el.props.children as ReactNode)
+      }
+      walk(node)
+      return out
+    }
+    function Host() {
+      const dlg = SubscriptionExpiryDialog({
+        vm: {
+          id: 'vm-01',
+          name: 'Slot 01',
+          subscription_expires_at: '2026-12-20',
+          subscription_expires_source: 'manual',
+        } as never,
+        open: true,
+        onOpenChange: vi.fn(),
+      })
+      const clearEl = findClearEl(dlg)
+      const clearFn = clearEl?.type as
+        ((props: Record<string, unknown>) => ReactNode) | undefined
+      return (
+        <div>
+          {dlg}
+          {clearEl && clearFn ? clearFn(clearEl.props) : null}
+        </div>
+      )
+    }
+    try {
+      let tree = h.render(Host, {})
+      const triggerBtn = findNodes(
+        tree,
+        (el) =>
+          el.props?.variant === 'destructive-outline' &&
+          JSON.stringify(el.props?.children).includes('清除手工日期')
+      )[0]
+      expect(triggerBtn).toBeDefined()
+      ;(triggerBtn.props.onClick as () => void)()
+      tree = h.render(Host, {})
+      const dialog = findNodes(
+        tree,
+        (el) => el.props?.title === '清除手工日期？' && el.props?.open === true
+      )[0]
+      expect(dialog).toBeDefined()
+
+      // 连续两次同步触发确认回调，仅应发出 1 次 PATCH
+      ;(dialog.props.handleConfirm as () => void)()
+      ;(dialog.props.handleConfirm as () => void)()
+      await new Promise((r) => setTimeout(r, 0))
+      expect(patchCount).toBe(1)
+
+      // 请求失败后释放锁并展示错误，可再次确认重试
+      rejectFirst(new Error('network fail'))
+      await new Promise((r) => setTimeout(r, 0))
+      tree = h.render(Host, {})
+      expect(JSON.stringify(tree)).toContain('network fail')
+      const retryDialog = findNodes(
+        tree,
+        (el) => el.props?.title === '清除手工日期？' && el.props?.open === true
+      )[0]
+      ;(retryDialog.props.handleConfirm as () => void)()
+      await new Promise((r) => setTimeout(r, 0))
+      expect(patchCount).toBe(2)
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('restores ConfirmDialog returnFocusRef to the non-last row menu trigger for reset, remove, and recover', async () => {
+    const findNodes = (
+      node: ReactNode,
+      pred: (el: ReactElement<Record<string, unknown>>) => boolean
+    ): ReactElement<Record<string, unknown>>[] => {
+      const out: ReactElement<Record<string, unknown>>[] = []
+      const walk = (n: ReactNode) => {
+        if (!n || typeof n !== 'object') return
+        if (Array.isArray(n)) {
+          n.forEach(walk)
+          return
+        }
+        const el = n as ReactElement<Record<string, unknown>>
+        if (pred(el)) out.push(el)
+        if (el.props?.children) walk(el.props.children as ReactNode)
+      }
+      walk(node)
+      return out
+    }
+
+    const row1Trigger = { id: 'more-vm-01' } as unknown as HTMLElement
+    const row2Trigger = { id: 'more-vm-02' } as unknown as HTMLElement
+    const vm1: import('@/types/panel-vm').Vm = {
+      id: 'vm-01',
+      name: 'Alpha',
+      restriction: { kind: 'cooldown', until_ms: Date.now() + 60_000 },
+    }
+    const vm2: import('@/types/panel-vm').Vm = { id: 'vm-02', name: 'Beta' }
+
+    // 1) 验证 VmActionMenu 从非末行传入该行 moreBtnRef.current 给 recover / reset / remove
+    {
+      const recoverSpy = vi.fn()
+      const resetSpy = vi.fn()
+      const removeSpy = vi.fn()
+      const hMenu = await setupStatefulQueryHarness()
+      hMenu.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      vi.doMock('./vm-actions-context', () => ({
+        VmActionsContext: {
+          Provider: ({ children }: { children?: ReactNode }) => children,
+        },
+        useVmActions: () => ({
+          openDetail: vi.fn(),
+          openTest: vi.fn(),
+          openStats: vi.fn(),
+          openReauth: vi.fn(),
+          refreshToken: vi.fn(),
+          refreshingId: null,
+          recover: recoverSpy,
+          reset: resetSpy,
+          remove: removeSpy,
+        }),
+      }))
+      try {
+        const { DropdownMenuItem } =
+          await import('@/components/ui/dropdown-menu')
+        const { VmActionMenu } = await import('./vm-action-menu')
+        const menuTree = hMenu.render(VmActionMenu, { vm: vm1 })
+        const moreBtnEl = findNodes(
+          menuTree,
+          (el) => el.props?.['aria-label'] === '更多操作 vm-01'
+        )[0]
+        expect(moreBtnEl).toBeDefined()
+        const refObj = moreBtnEl.props?.ref as { current: unknown } | undefined
+        if (refObj && typeof refObj === 'object') {
+          refObj.current = row1Trigger
+        }
+        const items = findNodes(menuTree, (el) => el.type === DropdownMenuItem)
+        const byText = (txt: string) =>
+          items.find((el) => JSON.stringify(el.props.children).includes(txt))
+        ;(byText('恢复状态')!.props.onSelect as () => void)()
+        ;(byText('重置实例')!.props.onSelect as () => void)()
+        ;(byText('删除')!.props.onSelect as () => void)()
+        expect(recoverSpy).toHaveBeenCalledWith(vm1, row1Trigger)
+        expect(resetSpy).toHaveBeenCalledWith(vm1, row1Trigger)
+        expect(removeSpy).toHaveBeenCalledWith(vm1, row1Trigger)
+      } finally {
+        vi.doUnmock('./vm-actions-context')
+        hMenu.unmount()
+      }
+    }
+
+    // 2) 验证 VmActionsProvider + VmListPage 的确认框把 returnFocusRef 绑定到非末行触发按钮
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    h.client.setQueryData(['panel', 'vms'], { items: [vm1, vm2] })
+    const { ConfirmDialog } = await import('@/components/confirm-dialog')
+    const { VmActionsProvider } = await import('./vm-actions-provider')
+    try {
+      let providerTree = h.render(VmActionsProvider, {
+        slots: [vm1, vm2],
+        onReset: vi.fn(),
+        onDelete: vi.fn(),
+        children: null,
+      })
+      const ctxVal = (
+        providerTree as ReactElement<{
+          value: { recover?: (vm: typeof vm1, t?: HTMLElement | null) => void }
+        }>
+      ).props.value
+      ctxVal.recover!(vm1, row1Trigger)
+      providerTree = h.render(VmActionsProvider, {
+        slots: [vm1, vm2],
+        onReset: vi.fn(),
+        onDelete: vi.fn(),
+        children: null,
+      })
+      const recoverDialog = findNodes(
+        providerTree,
+        (el) => el.type === ConfirmDialog && el.props.open === true
+      )[0]
+      expect(recoverDialog).toBeDefined()
+      expect(
+        (recoverDialog.props.returnFocusRef as { current: unknown })?.current
+      ).toBe(row1Trigger)
+      expect(
+        (recoverDialog.props.returnFocusRef as { current: unknown })?.current
+      ).not.toBe(row2Trigger)
+      ;(recoverDialog.props.onOpenChange as (open: boolean) => void)(false)
+
+      const hList = await setupStatefulQueryHarness()
+      hList.apiMock.mockResolvedValue({})
+      hList.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      hList.client.setQueryData(['panel', 'vms'], { items: [vm1, vm2] })
+      hList.client.setQueryData(['panel', 'proxies'], { proxies: [] })
+      const { ConfirmDialog: ListConfirmDialog } =
+        await import('@/components/confirm-dialog')
+      const { VmActionsProvider: ListActionsProvider } =
+        await import('./vm-actions-provider')
+      const { VmListPage } = await import('./list-page')
+      try {
+        let listTree = hList.render(VmListPage, {})
+        const providerEl = findNodes(
+          listTree,
+          (el) => el.type === ListActionsProvider
+        )[0]
+        expect(providerEl).toBeDefined()
+        ;(
+          providerEl.props.onReset as (
+            vm: typeof vm1,
+            t?: HTMLElement | null
+          ) => void
+        )(vm1, row1Trigger)
+        listTree = hList.render(VmListPage, {})
+        const resetDlg = findNodes(
+          listTree,
+          (el) => el.type === ListConfirmDialog && el.props.open === true
+        )[0]
+        expect(resetDlg).toBeDefined()
+        expect(
+          (resetDlg.props.returnFocusRef as { current: unknown })?.current
+        ).toBe(row1Trigger)
+        ;(resetDlg.props.onOpenChange as (open: boolean) => void)(false)
+
+        listTree = hList.render(VmListPage, {})
+        const providerEl2 = findNodes(
+          listTree,
+          (el) => el.type === ListActionsProvider
+        )[0]
+        ;(
+          providerEl2.props.onDelete as (
+            vm: typeof vm1,
+            t?: HTMLElement | null
+          ) => void
+        )(vm1, row1Trigger)
+        listTree = hList.render(VmListPage, {})
+        const delDlg = findNodes(
+          listTree,
+          (el) => el.type === ListConfirmDialog && el.props.open === true
+        )[0]
+        expect(delDlg).toBeDefined()
+        expect(
+          (delDlg.props.returnFocusRef as { current: unknown })?.current
+        ).toBe(row1Trigger)
+      } finally {
+        hList.unmount()
+      }
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('describes cross-type syncAll impact accurately and submits explicit auto_renew (both false and true)', async () => {
+    const runSyncCase = async (
+      autoRenew: boolean,
+      mode: 'test' | 'preheat'
+    ) => {
+      const h = await setupStatefulQueryHarness()
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      h.client.setQueryData(['panel', 'vm', 'vm-01', 'test-schedule'], {
+        schedule: {
+          enabled: true,
+          frequency: 'daily',
+          time: '09:00',
+          timezone: 'Asia/Shanghai',
+          mode,
+          auto_renew: autoRenew,
+          model: 'claude-sonnet-4-6',
+          prompt: 'ping',
+          max_tokens: 16,
+        },
+      })
+      h.client.setQueryData(['panel', 'test-schedule', 'default'], {
+        schedule: null,
+      })
+      h.apiMock.mockResolvedValue({ ok: true, count: 4 })
+      const { ConfirmDialog } = await import('@/components/confirm-dialog')
+      const { Button } = await import('@/components/ui/button')
+      const { VmTestSchedule } = await import('./vm-test-schedule')
+      const findNodes = (
+        node: ReactNode,
+        pred: (el: ReactElement<Record<string, unknown>>) => boolean
+      ): ReactElement<Record<string, unknown>>[] => {
+        const out: ReactElement<Record<string, unknown>>[] = []
+        const walk = (n: ReactNode) => {
+          if (!n || typeof n !== 'object') return
+          if (Array.isArray(n)) {
+            n.forEach(walk)
+            return
+          }
+          const el = n as ReactElement<Record<string, unknown>>
+          if (pred(el)) out.push(el)
+          if (el.props?.children) walk(el.props.children as ReactNode)
+        }
+        walk(node)
+        return out
+      }
+      try {
+        const props = {
+          vm: { id: 'vm-01', name: 'Slot 01' } as never,
+          models: [{ id: 'claude-sonnet-4-6', label: 'Sonnet' }],
+          model: 'claude-sonnet-4-6',
+          prompt: 'ping',
+          maxTokens: 16,
+          reasoningEffort: '',
+          onPromptChange: vi.fn(),
+          onLoadSchedule: vi.fn(),
+        }
+        let tree = h.render(VmTestSchedule, props)
+        const syncAllBtn = findNodes(
+          tree,
+          (el) =>
+            el.type === Button &&
+            el.props.variant === 'destructive-outline' &&
+            JSON.stringify(el.props.children).includes('同步到全部槽')
+        )[0]
+        expect(syncAllBtn).toBeDefined()
+        ;(syncAllBtn.props.onClick as () => void)()
+        tree = h.render(VmTestSchedule, props)
+        const dialog = findNodes(
+          tree,
+          (el) => el.type === ConfirmDialog && el.props.open === true
+        )[0]
+        expect(dialog).toBeDefined()
+        const descText = String(dialog.props.desc)
+        expect(descText).toContain('跨类型')
+        expect(descText).toContain('自动续热（含关闭值）')
+        expect(descText).toContain('模型与 Prompt 沿用已有或默认值')
+
+        ;(dialog.props.handleConfirm as () => void)()
+        await Promise.resolve()
+        await Promise.resolve()
+        const syncCall = h.apiMock.mock.calls.find(
+          ([path]) => path === '/api/panel/test-schedule/sync'
+        )
+        expect(syncCall).toBeDefined()
+        const body = JSON.parse(
+          String((syncCall?.[1] as { body?: string })?.body || '{}')
+        )
+        expect(body.scope).toBe('all')
+        expect(body.schedule.mode).toBe(mode)
+        expect(body.schedule.auto_renew).toBe(autoRenew)
+        expect(body.test.mode).toBe(mode)
+        expect(body.test.auto_renew).toBe(autoRenew)
+      } finally {
+        h.unmount()
+      }
+    }
+
+    await runSyncCase(false, 'test')
+    await runSyncCase(true, 'preheat')
   })
 
   it('guards unbind proxy, circuit reset, and recover-state behind ConfirmDialog and destructive-outline triggers', async () => {

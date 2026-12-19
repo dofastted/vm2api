@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import {
   useMutation,
   useMutationState,
@@ -39,7 +39,6 @@ import { cacheHitPct } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import {
   Select,
   SelectContent,
@@ -195,7 +194,6 @@ export function VmDetailBody({
   const [bindId, setBindId] = useState('')
   const [confirmDel, setConfirmDel] = useState(false)
   const [deleteInput, setDeleteInput] = useState('')
-  const deleteInputId = useId()
   const [forceDel, setForceDel] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
@@ -800,27 +798,17 @@ export function VmDetailBody({
                 checked={forceDel}
                 onCheckedChange={setForceDel}
               />
-              <div className='space-y-1.5'>
-                <Label
-                  htmlFor={deleteInputId}
-                  className='text-xs text-muted-foreground'
-                >
-                  输入槽位 ID{' '}
-                  <code className='font-mono text-foreground'>{id}</code> 确认
-                </Label>
-                <Input
-                  id={deleteInputId}
-                  autoComplete='off'
-                  spellCheck={false}
-                  placeholder={id}
-                  aria-label='确认 ID'
-                  value={deleteInput}
-                  onChange={(e) => setDeleteInput(e.target.value)}
-                  onKeyDown={(event) => {
-                    if (consumeSubmitEnter(event)) submitDelete()
-                  }}
-                />
-              </div>
+              <Input
+                autoComplete='off'
+                spellCheck={false}
+                placeholder={id}
+                aria-label='确认 ID'
+                value={deleteInput}
+                onChange={(e) => setDeleteInput(e.target.value)}
+                onKeyDown={(event) => {
+                  if (consumeSubmitEnter(event)) submitDelete()
+                }}
+              />
             </>
           ) : null}
         </ConfirmDialog>

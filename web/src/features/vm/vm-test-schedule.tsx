@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { Clock3, Save, Trash2 } from 'lucide-react'
@@ -326,21 +326,8 @@ export function VmTestSchedule({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- re-run on new data, not on each keystroke
   }, [defaultQuery.data?.schedule, scheduleQuery.data])
 
-  const savedStructure = useMemo(
-    () => (saved ? structureFromSchedule(saved) : null),
-    [saved]
-  )
   const dirty = saved
-    ? enabled !== saved.enabled ||
-      scheduleMode !== scheduleModeFrom(saved.mode) ||
-      autoRenew !== scheduleAutoRenewFrom(saved) ||
-      !savedStructure ||
-      !structureEqual(structure, savedStructure) ||
-      selectedModel !== saved.model ||
-      prompt.trim() !== saved.prompt ||
-      (codex
-        ? reasoningEffort !== saved.reasoning_effort
-        : maxTokens !== saved.max_tokens)
+    ? !formShows(form, saved)
     : enabled ||
       scheduleMode !== 'test' ||
       autoRenew ||
@@ -778,7 +765,7 @@ export function VmTestSchedule({
             ? `删除槽位 ${vm.id} 定时测试并恢复默认，不可恢复。`
             : confirmKind === 'sync'
               ? `同步调度时间、模式与自动续热到本槽${saved ? '' : '（无计划将新建且暂停）'}，不改 Prompt、模型与开关。`
-              : `将本槽配置（${enabled ? '启用' : '暂停'}、调度、模式、自动续热、模型、Prompt、${codex ? 'effort' : 'token 上限'}）覆盖有权限槽；跨类型槽仅同步开关、调度与模式。`
+              : `把本槽设定（${enabled ? '启用' : '暂停'}、调度、模式、自动续热、模型、Prompt、${codex ? 'effort' : 'token 上限'}）覆盖有权限槽，免先保存；跨类型槽同步开关、调度、模式与自动续热（含关闭值），模型与 Prompt 沿用已有或默认值。`
         }
         confirmText={
           confirmKind === 'remove'

@@ -47,41 +47,46 @@ function ClearManualExpiry({
   isPending: boolean
   onClear: () => Promise<unknown>
 }) {
-  const [confirmOpen, setConfirmOpen] = useState(false)
-  const [clearError, setClearError] = useState<string | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  const clearBtnRef = useRef<HTMLButtonElement>(null)
+  const inflightRef = useRef(false)
   return (
     <>
       <Button
+        ref={clearBtnRef}
         variant='destructive-outline'
         size='sm'
         disabled={isPending}
-        onClick={() => setConfirmOpen(true)}
+        onClick={() => setErr('')}
       >
         清除手工日期
       </Button>
       <ConfirmDialog
-        open={confirmOpen}
-        onOpenChange={(next) => {
-          if (!next) setClearError(null)
-          setConfirmOpen(next)
-        }}
+        open={err !== null}
+        onOpenChange={(next) => !next && setErr(null)}
         title='清除手工日期？'
-        desc={`将清除 ${vmLabel} 的手工日期并恢复凭证自动读取。`}
+        desc={`清除 ${vmLabel} 手工日期并恢复自动读取。`}
         confirmText='确认清除'
         destructive
         isLoading={isPending}
+        returnFocusRef={clearBtnRef}
         handleConfirm={() => {
-          setClearError(null)
-          void onClear().then(
-            () => setConfirmOpen(false),
-            (err) =>
-              setClearError(err instanceof Error ? err.message : String(err))
-          )
+          if (inflightRef.current) return
+          inflightRef.current = true
+          setErr('')
+          void onClear()
+            .then(
+              () => setErr(null),
+              (e) => setErr(e instanceof Error ? e.message : String(e))
+            )
+            .finally(() => {
+              inflightRef.current = false
+            })
         }}
       >
-        {clearError ? (
+        {err ? (
           <p role='alert' className='text-sm text-destructive'>
-            {clearError}
+            {err}
           </p>
         ) : null}
       </ConfirmDialog>
@@ -113,11 +118,7 @@ export function SubscriptionExpiryDialog({
     setDateValue(subscriptionDateInputValue(vm))
   }, [open, vm, vmId])
 
-  const {
-    mutate: saveExpiry,
-    mutateAsync: saveExpiryAsync,
-    isPending,
-  } = useMutation({
+  const { mutateAsync: saveExpiry, isPending } = useMutation({
     mutationFn: async (nextValue: string | null) => {
       if (!vm) throw new Error('missing slot')
       if (vm.gemini) {
@@ -191,7 +192,7 @@ export function SubscriptionExpiryDialog({
             <span className='font-mono font-medium text-foreground'>
               {vm.name || vm.id}
             </span>
-            {email ? ` (${email})` : ` (${vm.id})`} 登记或校准账号订阅到期日期。
+            {` (${email || vm.id})`} 登记或校准账号订阅到期日期。
           </DialogDescription>
         </DialogHeader>
         <div className='grid gap-3 py-1'>
@@ -235,13 +236,20 @@ export function SubscriptionExpiryDialog({
             </p>
           )}
         </div>
-        <DialogFooter className='gap-2 sm:justify-between'>
+        <DialogFooter
+          className='gap-2 sm:justify-between'
+          onMouseDownCapture={(e) => {
+            if (!(e.target as Element).closest('[role="dialog"],button')) {
+              e.preventDefault()
+            }
+          }}
+        >
           {hasManual ? (
             <ClearManualExpiry
               key={vmId}
               vmLabel={vm.name || vm.id}
               isPending={isPending}
-              onClear={() => saveExpiryAsync(null)}
+              onClear={() => saveExpiry(null)}
             />
           ) : (
             <span />
@@ -257,9 +265,9 @@ export function SubscriptionExpiryDialog({
             </Button>
             <Button
               size='sm'
-              disabled={isPending || !trimmedDate}
+              disabled={!trimmedDate}
               loading={isPending}
-              onClick={() => saveExpiry(trimmedDate)}
+              onClick={() => void saveExpiry(trimmedDate).catch(() => {})}
             >
               保存
             </Button>

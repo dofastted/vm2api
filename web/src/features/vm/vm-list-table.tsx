@@ -54,7 +54,6 @@ import {
   healthSummary,
   healthTone,
   SLOT_BG,
-  type SlotState,
 } from '@/lib/vm-health'
 import {
   isAutoSlotName,
@@ -116,7 +115,12 @@ import { PlatformMark, SlotCodeBadge } from '@/features/vm/vm-account-identity'
 import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
-import { HeatQuotaTile } from '@/features/vm/vm-heatmap-matrix'
+import {
+  compactGeminiPlanBadge,
+  HeatQuotaTile,
+  SLOT_HEIGHT,
+  useBoolFlag,
+} from '@/features/vm/vm-heatmap-matrix'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import {
@@ -254,18 +258,34 @@ export function writeDataColWidths(
   }
 }
 
+function nextColWidthForKey(
+  key: string,
+  currentWidth: number | null,
+  fallbackWidth: number,
+  step: number,
+  clamp: (w: number) => number
+): { handled: boolean; next: number | null } {
+  if (key === 'Home') return { handled: true, next: null }
+  if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    const base = currentWidth ?? fallbackWidth
+    const delta = key === 'ArrowRight' ? step : -step
+    return { handled: true, next: clamp(base + delta) }
+  }
+  return { handled: false, next: currentWidth }
+}
+
 export function nextDataColWidthForKey(
   key: string,
   currentWidth: number | null,
   fallbackWidth: number
 ): { handled: boolean; next: number | null } {
-  if (key === 'Home') return { handled: true, next: null }
-  if (key === 'ArrowLeft' || key === 'ArrowRight') {
-    const base = currentWidth ?? fallbackWidth
-    const delta = key === 'ArrowRight' ? DATA_COL_STEP : -DATA_COL_STEP
-    return { handled: true, next: clampDataColWidth(base + delta) }
-  }
-  return { handled: false, next: currentWidth }
+  return nextColWidthForKey(
+    key,
+    currentWidth,
+    fallbackWidth,
+    DATA_COL_STEP,
+    clampDataColWidth
+  )
 }
 
 export function clampFirstColWidth(width: number): number {
@@ -323,13 +343,13 @@ export function nextFirstColWidthForKey(
   currentWidth: number | null,
   measuredWidth = FIRST_COL_DEFAULT_MIN
 ): { handled: boolean; next: number | null } {
-  if (key === 'Home') return { handled: true, next: null }
-  if (key === 'ArrowLeft' || key === 'ArrowRight') {
-    const base = currentWidth ?? measuredWidth
-    const delta = key === 'ArrowRight' ? FIRST_COL_STEP : -FIRST_COL_STEP
-    return { handled: true, next: clampFirstColWidth(base + delta) }
-  }
-  return { handled: false, next: currentWidth }
+  return nextColWidthForKey(
+    key,
+    currentWidth,
+    measuredWidth,
+    FIRST_COL_STEP,
+    clampFirstColWidth
+  )
 }
 
 /**
@@ -432,13 +452,6 @@ export function formatGeminiGeoChip(
     return `${head}·${city}`
   }
   return head || regionCode || region || city || null
-}
-
-function compactGeminiPlanBadge(plan: string | null): string | null {
-  const trimmed = String(plan || '').trim()
-  if (!trimmed || trimmed === '—') return null
-  const compact = trimmed.replace(/^Google AI\s+/i, '').trim()
-  return compact || trimmed
 }
 
 /** 悬停才出现的次要信息；触屏（pointer-coarse）常显以免操作入口不可达。 */
@@ -752,14 +765,6 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
       ) : null}
     </>
   )
-}
-
-/** 颜色 + 高度双重编码（越高越糟），不只靠颜色。 */
-const SLOT_HEIGHT: Record<SlotState, string> = {
-  ok: '55%',
-  slow: '78%',
-  down: '100%',
-  none: '2px',
 }
 
 function HealthCell({ vm }: { vm: Vm }) {
@@ -1270,6 +1275,8 @@ function ProdCell({
 }) {
   const truncatePrimary = customWidth || mobile
   const email = slotRawEmail(vm)
+  const growCls =
+    truncatePrimary && (email || mobile || vm.gemini) ? 'flex-1' : undefined
   const code = slotCodeOf(vm)
   const customName = slotCustomName(vm)
   const nonAutoId = !code && vm.id && !isAutoSlotName(vm.id) ? vm.id : ''
@@ -1318,9 +1325,8 @@ function ProdCell({
         }}
         className={cn(
           'flex min-h-6 min-w-6 cursor-pointer items-center text-left hover:underline focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 pointer-coarse:min-w-11',
-          truncatePrimary
-            ? cn('min-w-0', (email || mobile || vm.gemini) && 'flex-1')
-            : 'shrink-0'
+          truncatePrimary ? 'min-w-0' : 'shrink-0',
+          growCls
         )}
         title={vm.gemini ? primaryTitle || vm.id : primaryTitle}
       >
@@ -1329,12 +1335,8 @@ function ProdCell({
             !email && isUnboundPrimary
               ? 'font-medium text-muted-foreground'
               : 'font-semibold',
-            truncatePrimary
-              ? cn(
-                  'min-w-0 truncate',
-                  (email || mobile || vm.gemini) && 'flex-1'
-                )
-              : 'shrink-0'
+            truncatePrimary ? 'min-w-0 truncate' : 'shrink-0',
+            growCls
           )}
         >
           {email || fallbackPrimary}
@@ -1647,26 +1649,6 @@ function aggregate(rows: RowData[], accounts?: UsageAccountRow[]): Agg {
 }
 
 const aggPct = (a: Agg) => (a.req ? (a.ok / a.req) * 100 : null)
-
-/** 本机记住的列表开关。 */
-function useFlag(key: string, initial: boolean) {
-  const [on, setOn] = useState(() => {
-    try {
-      const raw = localStorage.getItem(key)
-      return raw == null ? initial : raw === '1'
-    } catch {
-      return initial
-    }
-  })
-  useEffect(() => {
-    try {
-      localStorage.setItem(key, on ? '1' : '0')
-    } catch {
-      /* 隐私模式下写不进去，只影响下次默认值 */
-    }
-  }, [key, on])
-  return [on, setOn] as const
-}
 
 function Kpi({
   k,
@@ -1983,8 +1965,8 @@ export function VmTable({
   const now = useNow()
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 } | null>(null)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
-  const [grouped, setGrouped] = useFlag('kin.vm.list-group', false)
-  const [pinSec, setPinSec] = useFlag('kin.vm.list-pin-sec', false)
+  const [grouped, setGrouped] = useBoolFlag('kin.vm.list-group', false)
+  const [pinSec, setPinSec] = useBoolFlag('kin.vm.list-pin-sec', false)
   const [firstColWidth, setFirstColWidth] = useFirstColWidth()
   const [dataColWidths, setDataColWidth, resetDataColWidths] =
     useDataColWidths()
@@ -2661,6 +2643,11 @@ export function VmTable({
                       const dim = vmManuallyOff(vm)
                       const detailId = `vm-row-detail-${vm.id}`
                       const max = claudeTier(vm).key === 'max'
+                      const edgeShadow = cn(
+                        max && 'shadow-[inset_2px_0_0_var(--tier-max-border)]',
+                        vm.gemini &&
+                          'shadow-[inset_2px_0_0_var(--tier-gemini-border)]'
+                      )
                       return (
                         <div
                           key={vm.id}
@@ -2694,10 +2681,7 @@ export function VmTable({
                                 className={cn(
                                   stickyLeft,
                                   'left-0 flex items-center justify-center',
-                                  max &&
-                                    'shadow-[inset_2px_0_0_var(--tier-max-border)]',
-                                  vm.gemini &&
-                                    'shadow-[inset_2px_0_0_var(--tier-gemini-border)]'
+                                  edgeShadow
                                 )}
                               >
                                 <Checkbox
@@ -2716,12 +2700,7 @@ export function VmTable({
                                 stickyLeft,
                                 detailLeft,
                                 'flex items-center justify-center',
-                                !selection &&
-                                  max &&
-                                  'shadow-[inset_2px_0_0_var(--tier-max-border)]',
-                                !selection &&
-                                  vm.gemini &&
-                                  'shadow-[inset_2px_0_0_var(--tier-gemini-border)]'
+                                !selection && edgeShadow
                               )}
                             >
                               <Button

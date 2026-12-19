@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useState } from 'react'
+import { lazy, Suspense, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
@@ -73,8 +73,8 @@ export function VmActionsProvider({
 }: {
   slots?: Vm[]
   accounts?: UsageAccountRow[]
-  onReset?: (vm: Vm) => void
-  onDelete?: (vm: Vm) => void
+  onReset?: (vm: Vm, trigger?: HTMLElement | null) => void
+  onDelete?: (vm: Vm, trigger?: HTMLElement | null) => void
   children: React.ReactNode
 }) {
   const qc = useQueryClient()
@@ -104,6 +104,7 @@ export function VmActionsProvider({
   const [subExpiryId, setSubExpiryId] = useState<string | null>(null)
   const [reclaimTarget, setReclaimTarget] = useState<Vm | null>(null)
   const [recoverTarget, setRecoverTarget] = useState<Vm | null>(null)
+  const recoverReturnRef = useRef<HTMLElement | null>(null)
   const items = hasExternalSlots ? slots : list.data?.items
   const byId = (id: string | null) =>
     (id && items?.find((vm) => vm.id === id)) || null
@@ -293,7 +294,10 @@ export function VmActionsProvider({
       ...(isAdmin ? { downloadGeminiJson } : {}),
       disableGemini,
       enableGemini,
-      recover: (vm) => setRecoverTarget(vm),
+      recover: (vm, trigger) => {
+        recoverReturnRef.current = trigger ?? null
+        setRecoverTarget(vm)
+      },
       refreshingId,
       pullingModelsId,
       downloadingJsonId,
@@ -435,6 +439,7 @@ export function VmActionsProvider({
         confirmText='确认清除'
         destructive
         isLoading={recoverPending}
+        returnFocusRef={recoverReturnRef}
         handleConfirm={() => recoverTarget && recoverState(recoverTarget)}
       />
       {isAdmin ? (
@@ -478,11 +483,9 @@ export function VmActionsProvider({
             destructive
             isLoading={ownerPending && ownerVars?.user_id === null}
             disabled={reclaimTarget != null && !canReclaimVm(reclaimTarget)}
-            handleConfirm={() => {
-              if (reclaimTarget && canReclaimVm(reclaimTarget)) {
-                setOwner({ vm: reclaimTarget, user_id: null })
-              }
-            }}
+            handleConfirm={() =>
+              reclaimTarget && setOwner({ vm: reclaimTarget, user_id: null })
+            }
           />
         </>
       ) : null}

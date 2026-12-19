@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import {
@@ -59,6 +59,43 @@ export function refreshBlockedReason(vm: Vm): string {
     : '没有 refresh 令牌，无法刷新'
 }
 
+function AdminOwnerMenuItems({
+  admin,
+  vm,
+  actions,
+}: {
+  admin: boolean
+  vm: Vm
+  actions: ReturnType<typeof useVmActions>
+}) {
+  if (!admin) return null
+  return (
+    <>
+      {actions.openAssignOwner ? (
+        <DropdownMenuItem
+          disabled={actions.ownerBusyId === vm.id}
+          onSelect={() => actions.openAssignOwner?.(vm)}
+        >
+          <UserRoundPlus />
+          分配给租户
+        </DropdownMenuItem>
+      ) : null}
+      {actions.openSupplierTag ? (
+        <DropdownMenuItem onSelect={() => actions.openSupplierTag?.(vm)}>
+          <Tag />
+          标记供应商
+        </DropdownMenuItem>
+      ) : null}
+      {actions.openSubscriptionExpiry ? (
+        <DropdownMenuItem onSelect={() => actions.openSubscriptionExpiry?.(vm)}>
+          <CalendarClock />
+          设置订阅到期
+        </DropdownMenuItem>
+      ) : null}
+    </>
+  )
+}
+
 /**
  * 行尾扩展菜单：测试链接 / 查看统计 / 重新授权 / 刷新令牌 / 恢复状态 / 恢复服务，
  * 破坏性操作（重置、删除）收在分隔线之后。
@@ -97,11 +134,15 @@ export function VmActionMenu({
       : '当前没有冷却或熔断')
   const admin = me.data?.role === 'admin'
   const perms = useVmPerms()
+  const moreBtnRef = useRef<HTMLButtonElement>(null)
+  const withTrigger = (fn?: (vm: Vm, trigger?: HTMLElement | null) => void) =>
+    fn?.(vm, moreBtnRef.current)
   const moreTrigger = (
     <Tooltip>
       <TooltipTrigger asChild>
         <DropdownMenuTrigger asChild>
           <Button
+            ref={moreBtnRef}
             type='button'
             size='icon'
             variant='ghost'
@@ -206,29 +247,7 @@ export function VmActionMenu({
                 拉取模型
               </DropdownMenuItem>
             ) : null}
-            {admin && actions.openAssignOwner ? (
-              <DropdownMenuItem
-                disabled={actions.ownerBusyId === vm.id}
-                onSelect={() => actions.openAssignOwner?.(vm)}
-              >
-                <UserRoundPlus />
-                分配给租户
-              </DropdownMenuItem>
-            ) : null}
-            {admin && actions.openSupplierTag ? (
-              <DropdownMenuItem onSelect={() => actions.openSupplierTag?.(vm)}>
-                <Tag />
-                标记供应商
-              </DropdownMenuItem>
-            ) : null}
-            {admin && actions.openSubscriptionExpiry ? (
-              <DropdownMenuItem
-                onSelect={() => actions.openSubscriptionExpiry?.(vm)}
-              >
-                <CalendarClock />
-                设置订阅到期
-              </DropdownMenuItem>
-            ) : null}
+            <AdminOwnerMenuItems admin={admin} vm={vm} actions={actions} />
             {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
               <DropdownMenuItem
                 disabled={actions.ownerBusyId === vm.id}
@@ -252,7 +271,7 @@ export function VmActionMenu({
               variant='destructive'
               disabled={!restricted || actions.recoveringId === vm.id}
               title={restrictedHint}
-              onSelect={() => actions.recover(vm)}
+              onSelect={() => withTrigger(actions.recover)}
             >
               <RotateCcw />
               恢复状态
@@ -272,7 +291,7 @@ export function VmActionMenu({
             {actions.remove ? (
               <DropdownMenuItem
                 variant='destructive'
-                onSelect={() => actions.remove?.(vm)}
+                onSelect={() => withTrigger(actions.remove)}
               >
                 <Trash2 />
                 删除
@@ -332,29 +351,7 @@ export function VmActionMenu({
               打包 JSON
             </DropdownMenuItem>
           ) : null}
-          {admin && actions.openAssignOwner ? (
-            <DropdownMenuItem
-              disabled={actions.ownerBusyId === vm.id}
-              onSelect={() => actions.openAssignOwner?.(vm)}
-            >
-              <UserRoundPlus />
-              分配给租户
-            </DropdownMenuItem>
-          ) : null}
-          {admin && actions.openSupplierTag ? (
-            <DropdownMenuItem onSelect={() => actions.openSupplierTag?.(vm)}>
-              <Tag />
-              标记供应商
-            </DropdownMenuItem>
-          ) : null}
-          {admin && actions.openSubscriptionExpiry ? (
-            <DropdownMenuItem
-              onSelect={() => actions.openSubscriptionExpiry?.(vm)}
-            >
-              <CalendarClock />
-              设置订阅到期
-            </DropdownMenuItem>
-          ) : null}
+          <AdminOwnerMenuItems admin={admin} vm={vm} actions={actions} />
           {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
             <DropdownMenuItem
               disabled={actions.ownerBusyId === vm.id}
@@ -399,7 +396,7 @@ export function VmActionMenu({
             variant='destructive'
             disabled={!restricted || actions.recoveringId === vm.id}
             title={restrictedHint}
-            onSelect={() => actions.recover(vm)}
+            onSelect={() => withTrigger(actions.recover)}
           >
             <RotateCcw />
             恢复状态
@@ -407,7 +404,7 @@ export function VmActionMenu({
           {actions.reset ? (
             <DropdownMenuItem
               variant='destructive'
-              onSelect={() => actions.reset?.(vm)}
+              onSelect={() => withTrigger(actions.reset)}
             >
               <RotateCcw />
               重置实例
@@ -416,7 +413,7 @@ export function VmActionMenu({
           {actions.remove ? (
             <DropdownMenuItem
               variant='destructive'
-              onSelect={() => actions.remove?.(vm)}
+              onSelect={() => withTrigger(actions.remove)}
             >
               <Trash2 />
               删除

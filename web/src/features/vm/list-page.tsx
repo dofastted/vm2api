@@ -25,6 +25,13 @@ import { api } from '@/lib/api'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import {
   Select,
@@ -85,7 +92,7 @@ import {
   type VmBatchAction,
   type VmBatchSelection,
 } from '@/features/vm/vm-batch-model'
-import { VmHeatmapMatrix } from '@/features/vm/vm-heatmap-matrix'
+import { useBoolFlag, VmHeatmapMatrix } from '@/features/vm/vm-heatmap-matrix'
 import {
   readVmPageTheme,
   VM_PAGE_THEMES,
@@ -112,10 +119,9 @@ import {
 } from '@/features/vm/vm-table'
 import { resetNotice } from './reset-start-copy'
 
-const loadCreateVmDialog = () => import('@/features/vm/create-vm-dialog')
-const CreateVmDialog = lazy(() =>
-  loadCreateVmDialog().then((m) => ({
-    default: m.CreateVmDialog,
+const LazyCreateVmBody = lazy(() =>
+  import('@/features/vm/create-vm-dialog').then((m) => ({
+    default: m.CreateVmBody,
   }))
 )
 
@@ -142,16 +148,6 @@ const LS_ZOOM = 'vm-list-zoom'
 export const SHOW_SLOT_CODE_STORAGE_KEY = 'kin.vm.show-slot-code'
 const ZOOM_MIN = 100
 const ZOOM_MAX = 200
-
-function readBoolPref(key: string, fallback: boolean): boolean {
-  try {
-    const raw = localStorage.getItem(key)
-    if (raw == null) return fallback
-    return raw !== '0'
-  } catch {
-    return fallback
-  }
-}
 
 function readZoom(): number {
   try {
@@ -285,15 +281,13 @@ function OpsZoneFilterStrip({
 export function VmListEmptyState({
   hasSlots,
   canCreate,
-  creating,
   onClearFilters,
   onCreate,
 }: {
   hasSlots: boolean
   canCreate: boolean
-  creating?: boolean
   onClearFilters: () => void
-  onCreate: () => void
+  onCreate: (e?: { currentTarget?: EventTarget | null }) => void
 }) {
   if (hasSlots) {
     return (
@@ -307,7 +301,7 @@ export function VmListEmptyState({
   return (
     <EmptyState
       reason='暂无槽位，创建一个开始使用。'
-      actionLabel={canCreate ? (creating ? '加载中…' : '创建') : undefined}
+      actionLabel={canCreate ? '创建' : undefined}
       onAction={canCreate ? onCreate : undefined}
     />
   )
@@ -352,13 +346,10 @@ export function VmListPage() {
     readPref(LS_SIZE, ['s', 'm', 'l'] as const, 'l')
   )
   const [zoom, setZoomState] = useState(readZoom)
-  const [showSlotCode, setShowSlotCodeState] = useState(() =>
-    readBoolPref(SHOW_SLOT_CODE_STORAGE_KEY, true)
+  const [showSlotCode, setShowSlotCode] = useBoolFlag(
+    SHOW_SLOT_CODE_STORAGE_KEY,
+    true
   )
-  const setShowSlotCode = (next: boolean) => {
-    setShowSlotCodeState(next)
-    writePref(SHOW_SLOT_CODE_STORAGE_KEY, next ? '1' : '0')
-  }
   const setView = (next: 'grid' | 'list') => {
     setViewState(next)
     writePref(LS_VIEW, next)
@@ -386,25 +377,15 @@ export function VmListPage() {
   const [forceDelete, setForceDelete] = useState(false)
   const nodeGone = useNodeGone(deleteTarget)
   const [createOpen, setCreateOpen] = useState(false)
-  const [createLoading, setCreateLoading] = useState(false)
-  const [createLoaded, setCreateLoaded] = useState(false)
   const createTriggerRef = useRef<HTMLElement | null>(null)
+  const actionReturnRef = useRef<HTMLElement | null>(null)
   const openCreate = (e?: { currentTarget?: EventTarget | null }) => {
-    const el = e?.currentTarget ?? document.activeElement
-    createTriggerRef.current = el instanceof HTMLElement ? el : null
-    if (createLoaded) {
-      setCreateOpen(true)
-      return
-    }
-    setCreateLoading(true)
-    void loadCreateVmDialog().then(
-      () => {
-        setCreateLoaded(true)
-        setCreateLoading(false)
-        setCreateOpen(true)
-      },
-      () => setCreateLoading(false)
-    )
+    if (createOpen) return
+    const active =
+      typeof document !== 'undefined' ? document.activeElement : null
+    const target = e?.currentTarget ?? active
+    createTriggerRef.current = target instanceof HTMLElement ? target : null
+    setCreateOpen(true)
   }
   const [batchMode, setBatchMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
@@ -598,15 +579,23 @@ export function VmListPage() {
   const deleteSwitchId =
     deletePlan.kind === 'switch' ? deletePlan.replacement.id : undefined
 
-  const handleOpenReset = useCallback((vm: Vm) => {
-    setResetInput('')
-    setResetTarget(vm)
-  }, [])
-  const handleOpenDelete = useCallback((vm: Vm) => {
-    setDeleteInput('')
-    setForceDelete(false)
-    setDeleteTarget(vm)
-  }, [])
+  const handleOpenReset = useCallback(
+    (vm: Vm, trigger?: HTMLElement | null) => {
+      actionReturnRef.current = trigger ?? null
+      setResetInput('')
+      setResetTarget(vm)
+    },
+    []
+  )
+  const handleOpenDelete = useCallback(
+    (vm: Vm, trigger?: HTMLElement | null) => {
+      actionReturnRef.current = trigger ?? null
+      setDeleteInput('')
+      setForceDelete(false)
+      setDeleteTarget(vm)
+    },
+    []
+  )
 
   const headerExtra = (
     <div className='flex flex-wrap items-center gap-1.5 sm:gap-2.5'>
@@ -634,11 +623,7 @@ export function VmListPage() {
         <GeminiMaintenanceLink />
       ) : null}
       {canCreate ? (
-        <Button
-          size={isOpsTheme ? 'sm' : 'default'}
-          loading={createLoading}
-          onClick={openCreate}
-        >
+        <Button size={isOpsTheme ? 'sm' : 'default'} onClick={openCreate}>
           创建
         </Button>
       ) : null}
@@ -986,7 +971,6 @@ export function VmListPage() {
                   theme={vmTheme}
                   selection={batchSelection}
                   onCreate={canCreate ? openCreate : undefined}
-                  creating={createLoading}
                 />
               )
             ) : (
@@ -1003,7 +987,6 @@ export function VmListPage() {
             <VmListEmptyState
               hasSlots={slots.length > 0}
               canCreate={canCreate}
-              creating={createLoading}
               onClearFilters={() => {
                 setQ('')
                 setFilter('all')
@@ -1027,19 +1010,11 @@ export function VmListPage() {
         desc={
           resetTarget ? (
             <>
-              <p className='flex min-w-0 items-center gap-1.5'>
-                <SlotIdentity
-                  vm={resetTarget}
-                  compact
-                  showSlotCode={showSlotCode}
-                />
-                <span className='shrink-0 text-muted-foreground'>
-                  · {resetTarget.id}
-                </span>
-              </p>
-              <p className='mt-2'>
-                本地槽和集群槽都换当前 kernel、cli-node 与 Go 遥测后的容器。
-              </p>
+              <SlotTargetHead
+                target={resetTarget}
+                showSlotCode={showSlotCode}
+              />
+              <p className='mt-2'>换用当前 kernel、cli-node 与 Go 遥测容器。</p>
             </>
           ) : (
             ''
@@ -1049,6 +1024,7 @@ export function VmListPage() {
         destructive={resetMode === 'traits'}
         disabled={resetInput.trim() !== resetTarget?.id}
         isLoading={resetVm.isPending}
+        returnFocusRef={actionReturnRef}
         handleConfirm={submitReset}
       >
         <ChoiceTiles
@@ -1077,16 +1053,10 @@ export function VmListPage() {
         desc={
           deleteTarget ? (
             <>
-              <p className='flex min-w-0 items-center gap-1.5'>
-                <SlotIdentity
-                  vm={deleteTarget}
-                  compact
-                  showSlotCode={showSlotCode}
-                />
-                <span className='shrink-0 text-muted-foreground'>
-                  · {deleteTarget.id}
-                </span>
-              </p>
+              <SlotTargetHead
+                target={deleteTarget}
+                showSlotCode={showSlotCode}
+              />
               <DeleteActiveVmHint
                 target={deleteTarget}
                 vms={vms}
@@ -1101,6 +1071,7 @@ export function VmListPage() {
         destructive
         disabled={deleteBlocked || deleteInput.trim() !== deleteTarget?.id}
         isLoading={deleteVm.isPending}
+        returnFocusRef={actionReturnRef}
         handleConfirm={submitDelete}
       >
         <NodeGoneDeleteOption
@@ -1134,15 +1105,37 @@ export function VmListPage() {
           })
         }}
       />
-      {createLoaded ? (
-        <Suspense fallback={null}>
-          <CreateVmDialog
-            open={createOpen}
-            onOpenChange={setCreateOpen}
-            returnFocusRef={createTriggerRef}
-          />
-        </Suspense>
-      ) : null}
+      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+        <DialogContent
+          className='max-h-[90vh] overflow-y-auto sm:max-w-2xl'
+          onCloseAutoFocus={(e) => {
+            if (!createTriggerRef.current) return
+            e.preventDefault()
+            createTriggerRef.current.focus()
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>创建槽位</DialogTitle>
+            <DialogDescription>
+              只建槽。完整导入请用「导入」页。
+            </DialogDescription>
+          </DialogHeader>
+          {createOpen ? (
+            <Suspense
+              fallback={
+                <p
+                  role='status'
+                  className='py-6 text-center text-sm text-muted-foreground'
+                >
+                  加载中…
+                </p>
+              }
+            >
+              <LazyCreateVmBody onDone={() => setCreateOpen(false)} />
+            </Suspense>
+          ) : null}
+        </DialogContent>
+      </Dialog>
     </>
   )
 
@@ -1178,6 +1171,21 @@ export function VmListPage() {
     >
       {pageBody}
     </PageHeader>
+  )
+}
+
+function SlotTargetHead({
+  target,
+  showSlotCode,
+}: {
+  target: Vm
+  showSlotCode: boolean
+}) {
+  return (
+    <p className='flex min-w-0 items-center gap-1.5'>
+      <SlotIdentity vm={target} compact showSlotCode={showSlotCode} />
+      <span className='shrink-0 text-muted-foreground'>· {target.id}</span>
+    </p>
   )
 }
 

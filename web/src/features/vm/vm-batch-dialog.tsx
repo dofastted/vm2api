@@ -119,7 +119,6 @@ export function VmBatchDialog({
   const [stopRequested, setStopRequested] = useState(false)
   const [progress, setProgress] = useState<VmBatchProgress | null>(null)
   const stopRef = useRef(false)
-  const snapshotRef = useRef<Vm[]>([])
   const [confirmSnapshot, setConfirmSnapshot] = useState<{
     eligible: Vm[]
     skipped: Array<{ vm: Vm; reason: string }>
@@ -129,9 +128,7 @@ export function VmBatchDialog({
   // 每次打开新批量弹窗时重置本地交互状态并固定目标快照（避免轮询导致确认期间目标列表漂移）。
   useEffect(() => {
     if (!action) return
-    const locked = partitionBatchTargets(action, selectedVms)
-    setConfirmSnapshot(locked)
-    snapshotRef.current = locked.eligible
+    setConfirmSnapshot(partitionBatchTargets(action, selectedVms))
     setPhase('confirm')
     setResetMode('keep')
     setConfirmInput('')
@@ -142,8 +139,7 @@ export function VmBatchDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在批量动作弹窗打开时锁定目标快照
   }, [action])
 
-  const eligible =
-    phase === 'confirm' ? confirmSnapshot.eligible : snapshotRef.current
+  const eligible = confirmSnapshot.eligible
   const skipped = phase === 'confirm' ? confirmSnapshot.skipped : []
 
   const hasRemoteDeleteTargets =
@@ -160,10 +156,7 @@ export function VmBatchDialog({
     [action, eligible, nodesQ.data]
   )
   const goneIds = useMemo(() => new Set<string>(goneMap.keys()), [goneMap])
-  const firstGoneState = useMemo(() => {
-    for (const v of goneMap.values()) return v
-    return null
-  }, [goneMap])
+  const firstGoneState = goneMap.values().next().value ?? null
 
   const activePlan = useMemo(
     () =>
@@ -222,7 +215,6 @@ export function VmBatchDialog({
   const startBatch = async () => {
     if (!confirmReady || phase !== 'confirm') return
     const targets = confirmSnapshot.eligible.slice()
-    snapshotRef.current = targets
     stopRef.current = false
     setStopRequested(false)
     setPhase('running')

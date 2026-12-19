@@ -41,7 +41,7 @@ export function CreateVmDialog({
           </DialogDescription>
         </DialogHeader>
         {open ? (
-          <DialogBody nodeId={nodeId} onDone={() => onOpenChange(false)} />
+          <CreateVmBody nodeId={nodeId} onDone={() => onOpenChange(false)} />
         ) : null}
       </DialogContent>
     </Dialog>
@@ -49,7 +49,7 @@ export function CreateVmDialog({
 }
 
 // 每次打开都是新草稿：关闭即卸载，不残留上次的选择。
-function DialogBody({
+export function CreateVmBody({
   nodeId,
   onDone,
 }: {

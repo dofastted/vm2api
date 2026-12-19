@@ -190,13 +190,12 @@ export function FleetActions({
   const stopBusy = (e: Event) => {
     if (fleet.isPending || wrapSync.isPending) e.preventDefault()
   }
-  const restoreFocus = (e: Event) => {
-    e.preventDefault()
-    const t = returnFocusRef.current
-    ;(t?.offsetParent ? t : moreBtnRef.current)?.focus()
-  }
   const dialogProps = {
-    onCloseAutoFocus: restoreFocus,
+    onCloseAutoFocus: (e: Event) => {
+      e.preventDefault()
+      const t = returnFocusRef.current
+      ;(t?.offsetParent ? t : moreBtnRef.current)?.focus()
+    },
     onEscapeKeyDown: stopBusy,
     onPointerDownOutside: stopBusy,
   }

@@ -1,5 +1,5 @@
 import {
-  Fragment,
+  useEffect,
   useMemo,
   useState,
   type CSSProperties,
@@ -104,6 +104,29 @@ import { windowTiming } from '@/features/vm/window-timing'
 const HEAT_ICON_BTN =
   'relative z-[1] inline-grid size-6 shrink-0 place-items-center rounded-[5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground pointer-coarse:size-8 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
 
+function HeatStat({
+  label,
+  title,
+  value,
+  tone = 'text-foreground',
+}: {
+  label: string
+  title: string
+  value: number | string
+  tone?: string
+}) {
+  return (
+    <span className='inline-flex items-baseline gap-0.5' title={title}>
+      <span>{label}</span>
+      <b
+        className={cn('font-mono text-[11px] font-semibold tabular-nums', tone)}
+      >
+        {value}
+      </b>
+    </span>
+  )
+}
+
 function HeatTip({
   label,
   children,
@@ -119,7 +142,7 @@ function HeatTip({
   )
 }
 
-const SLOT_HEIGHT: Record<SlotState, string> = {
+export const SLOT_HEIGHT: Record<SlotState, string> = {
   ok: '55%',
   slow: '78%',
   down: '100%',
@@ -210,24 +233,26 @@ function buildCardMetrics(
   }
 }
 
-function readBoolFlag(key: string, fallback: boolean): boolean {
-  try {
-    const raw = localStorage.getItem(key)
-    return raw == null ? fallback : raw === '1'
-  } catch {
-    return fallback
-  }
+export function useBoolFlag(key: string, fallback: boolean) {
+  const [on, setOn] = useState(() => {
+    try {
+      const raw = localStorage.getItem(key)
+      return raw == null ? fallback : raw === '1'
+    } catch {
+      return fallback
+    }
+  })
+  useEffect(() => {
+    try {
+      localStorage.setItem(key, on ? '1' : '0')
+    } catch {
+      /* 隐私模式写不进去仅当前会话生效 */
+    }
+  }, [key, on])
+  return [on, setOn] as const
 }
 
-function writeBoolFlag(key: string, next: boolean) {
-  try {
-    localStorage.setItem(key, next ? '1' : '0')
-  } catch {
-    /* 隐私模式写不进去仅当前会话生效 */
-  }
-}
-
-function compactGeminiPlan(plan: string | null): string | null {
+export function compactGeminiPlanBadge(plan: string | null): string | null {
   const trimmed = String(plan || '').trim()
   if (!trimmed || trimmed === '—') return null
   return trimmed.replace(/^Google AI\s+/i, '').trim() || trimmed
@@ -419,7 +444,7 @@ function HeatCard({
   const tier = tierVisual(vm)
   const planLabel = claudeTier(vm).label
   const geminiPlan = isGemini
-    ? compactGeminiPlan(geminiPlanLabel(vm.gemini?.account))
+    ? compactGeminiPlanBadge(geminiPlanLabel(vm.gemini?.account))
     : null
   const isCrag = !isGemini && (vm.resolved_dataplane ?? vm.dataplane) === 'crag'
 
@@ -501,6 +526,7 @@ function HeatCard({
         type='button'
         data-vm-heat-card-trigger={vm.id}
         aria-expanded={selection ? undefined : open}
+        aria-controls={selection ? undefined : detailId}
         aria-pressed={selection ? selected : undefined}
         aria-label={`${m.displayName}，${style.zh}${reason ? `，${reason}` : ''}`}
         onClick={onCardClick}
@@ -778,61 +804,35 @@ function HeatCard({
             </span>
           )}
           <span className='inline-flex shrink-0 items-baseline gap-2 text-[10.5px] text-muted-foreground'>
-            <span
-              className='inline-flex items-baseline gap-0.5'
+            <HeatStat
+              label='今'
               title={`今日请求 ${fmtNum(m.today)}`}
-            >
-              <span>今</span>
-              <b className='font-mono text-[11px] font-semibold text-foreground tabular-nums'>
-                {m.today}
-              </b>
-            </span>
+              value={m.today}
+            />
             {m.seatsMax != null ? (
-              <span
-                className='inline-flex items-baseline gap-0.5'
+              <HeatStat
+                label='席'
                 title={seatTitle(vm)}
-              >
-                <span>席</span>
-                <b
-                  className={cn(
-                    'font-mono text-[11px] font-semibold tabular-nums',
-                    seatsFull
-                      ? 'text-[color:var(--status-warn)]'
-                      : 'text-foreground'
-                  )}
-                >
-                  {m.seatsUsed ?? '—'}/{m.seatsMax}
-                </b>
-              </span>
+                value={`${m.seatsUsed ?? '—'}/${m.seatsMax}`}
+                tone={seatsFull ? 'text-[color:var(--status-warn)]' : undefined}
+              />
             ) : null}
             {m.queue != null ? (
-              <span
-                className='inline-flex items-baseline gap-0.5'
+              <HeatStat
+                label='排'
                 title={`排队 ${m.queue}`}
-              >
-                <span>排</span>
-                <b
-                  className={cn(
-                    'font-mono text-[11px] font-semibold tabular-nums',
-                    m.queue > 0
-                      ? 'text-[color:var(--status-warn)]'
-                      : 'text-foreground'
-                  )}
-                >
-                  {m.queue}
-                </b>
-              </span>
+                value={m.queue}
+                tone={
+                  m.queue > 0 ? 'text-[color:var(--status-warn)]' : undefined
+                }
+              />
             ) : null}
             {m.inflight != null ? (
-              <span
-                className='inline-flex items-baseline gap-0.5'
+              <HeatStat
+                label='飞'
                 title={`在飞 ${m.inflight}`}
-              >
-                <span>飞</span>
-                <b className='font-mono text-[11px] font-semibold text-foreground tabular-nums'>
-                  {m.inflight}
-                </b>
-              </span>
+                value={m.inflight}
+              />
             ) : null}
           </span>
         </div>
@@ -857,18 +857,11 @@ export function VmHeatmapMatrix({
   const [sort, setSort] = useState<{ key: MatrixSortKey; dir: 1 | -1 } | null>(
     null
   )
-  const [grouped, setGroupedState] = useState(() =>
-    readBoolFlag('kin.vm.heat-group', false)
-  )
+  const [grouped, setGrouped] = useBoolFlag('kin.vm.heat-group', false)
   const [collapsed, setCollapsed] = useState<ReadonlySet<VmZone>>(
     () => new Set<VmZone>(['unavailable'])
   )
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
-
-  const setGrouped = (next: boolean) => {
-    setGroupedState(next)
-    writeBoolFlag('kin.vm.heat-group', next)
-  }
 
   const toggleGroup = (k: VmZone) =>
     setCollapsed((prev) => {
@@ -1077,34 +1070,22 @@ export function VmHeatmapMatrix({
           )
         })}
         <div className='ml-auto hidden flex-wrap items-center gap-3 text-[11px] text-muted-foreground lg:flex'>
-          <span className='inline-flex items-end gap-1'>
-            <i
-              className='inline-block h-[7px] w-1.5'
-              style={{ backgroundColor: SLOT_BG.ok }}
-            />
-            错误率 ≤5%
-          </span>
-          <span className='inline-flex items-end gap-1'>
-            <i
-              className='inline-block h-[10px] w-1.5'
-              style={{ backgroundColor: SLOT_BG.slow }}
-            />
-            5–30%
-          </span>
-          <span className='inline-flex items-end gap-1'>
-            <i
-              className='inline-block h-[13px] w-1.5'
-              style={{ backgroundColor: SLOT_BG.down }}
-            />
-            &gt;30%
-          </span>
-          <span className='inline-flex items-end gap-1'>
-            <i
-              className='inline-block h-[2px] w-1.5'
-              style={{ backgroundColor: SLOT_BG.none }}
-            />
-            无请求
-          </span>
+          {(
+            [
+              ['h-[7px]', SLOT_BG.ok, '错误率 ≤5%'],
+              ['h-[10px]', SLOT_BG.slow, '5–30%'],
+              ['h-[13px]', SLOT_BG.down, '>30%'],
+              ['h-[2px]', SLOT_BG.none, '无请求'],
+            ] as const
+          ).map(([h, bg, label]) => (
+            <span key={label} className='inline-flex items-end gap-1'>
+              <i
+                className={cn('inline-block w-1.5', h)}
+                style={{ backgroundColor: bg }}
+              />
+              {label}
+            </span>
+          ))}
           <span className='inline-flex items-center gap-1'>
             <i className='vm-heat-legend-bar' aria-hidden='true' />
             额度用量 低 → 满
@@ -1201,7 +1182,15 @@ export function VmHeatmapMatrix({
                       selection?.selectedIds.has(m.vm.id) ?? false
                     const detailId = `vm-heat-detail-${m.vm.id}`
                     return (
-                      <Fragment key={m.vm.id}>
+                      <div
+                        key={m.vm.id}
+                        role='listitem'
+                        className={
+                          open
+                            ? 'col-span-full grid grid-cols-subgrid gap-y-1.5'
+                            : 'min-w-0'
+                        }
+                      >
                         <HeatCard
                           m={m}
                           now={now}
@@ -1225,7 +1214,7 @@ export function VmHeatmapMatrix({
                             />
                           </div>
                         ) : null}
-                      </Fragment>
+                      </div>
                     )
                   })}
                 </div>

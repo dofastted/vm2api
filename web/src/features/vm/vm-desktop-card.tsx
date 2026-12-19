@@ -131,9 +131,7 @@ export function VmDesktopCard({
             e.preventDefault()
             e.stopPropagation()
             pendingEscapeRef.current = true
-            return
-          }
-          if (pendingEscapeRef.current && e.key.length === 1) {
+          } else if (pendingEscapeRef.current && e.key.length === 1) {
             pendingEscapeRef.current = false
           }
         }}

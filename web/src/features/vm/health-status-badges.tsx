@@ -48,11 +48,6 @@ type HealthEvidenceDialogProps = {
   canUnban?: boolean
 }
 
-function stopAndOpen(e: MouseEvent<HTMLButtonElement>, onOpen: () => void) {
-  e.stopPropagation()
-  onOpen()
-}
-
 const PILL_CLS =
   'inline-flex min-h-6 min-w-6 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-[4px] border px-1.5 py-px text-[10.5px] leading-[1.4] font-semibold transition-colors pointer-coarse:min-h-11 pointer-coarse:min-w-11'
 
@@ -122,11 +117,13 @@ export function HealthScopePills({
 
   const triggerLabel = strikeFinding?.strikes
     ? `复核 ${strikeFinding.strikes.count}/${strikeFinding.strikes.threshold}`
-    : isBadCred || vm.health_verdict?.quarantined
+    : isBadCred || vm.health_verdict?.quarantined || visible.length === 0
       ? '诊断'
-      : visible.length === 0
-        ? '诊断'
-        : null
+      : null
+  const openDialog = (e: MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation()
+    setOpen(true)
+  }
 
   return (
     <>
@@ -136,7 +133,7 @@ export function HealthScopePills({
           type='button'
           data-row-stop=''
           data-health-scope-pill={pill.id}
-          onClick={(e) => stopAndOpen(e, () => setOpen(true))}
+          onClick={openDialog}
           title={`${pill.detail} · 点击查看三轴健康证据`}
           className={cn(PILL_CLS, pillToneClass(pill.tone))}
         >
@@ -147,7 +144,7 @@ export function HealthScopePills({
         <button
           type='button'
           data-row-stop=''
-          onClick={(e) => stopAndOpen(e, () => setOpen(true))}
+          onClick={openDialog}
           title={`另有 ${overflowCount} 项作用域冷却 · 点击查看详情`}
           className={cn(PILL_CLS, pillToneClass('neutral'))}
         >
@@ -159,7 +156,7 @@ export function HealthScopePills({
           type='button'
           data-row-stop=''
           data-health-evidence-trigger=''
-          onClick={(e) => stopAndOpen(e, () => setOpen(true))}
+          onClick={openDialog}
           title='查看三轴健康裁决与上游证据'
           className={cn(PILL_CLS, pillToneClass(isBadCred ? 'bad' : 'neutral'))}
         >
@@ -317,7 +314,7 @@ export function HealthEvidenceDialog({
   }
 
   const stopIfBusy = (e: Event) => {
-    if (busy !== null) e.preventDefault()
+    if (busy) e.preventDefault()
   }
   const isUnban = confirmStep === 'unban'
   const errBanner = errorMsg ? (
@@ -331,12 +328,7 @@ export function HealthEvidenceDialog({
 
   return (
     <>
-      <Dialog
-        open={open}
-        onOpenChange={(next) => {
-          if (busy === null) onOpenChange(next)
-        }}
-      >
+      <Dialog open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
         <DialogContent
           className='max-h-[85vh] overflow-y-auto sm:max-w-2xl'
           onClick={(e) => e.stopPropagation()}
