@@ -22,6 +22,7 @@ import {
 } from '@/lib/log-mute'
 import { opsSince } from '@/lib/ops-window'
 import { cn } from '@/lib/utils'
+import { useIsMobile } from '@/hooks/use-mobile'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -29,6 +30,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import {
   Tooltip,
@@ -50,10 +52,13 @@ import { ErrorCollectionPanel } from './error-collection-panel'
 import type { ExportOptions } from './export-dialog'
 import { exportQuery } from './export-query'
 import { UsageLogsFilters } from './filters/usage-logs-filters'
+import type { LiveMergeMeta } from './live-merge'
+import { LiveStatusBadge } from './live-status-badge'
 import type { DetailState } from './log-detail/log-detail-dialog'
 import { LogsAppearancePopover } from './logs-appearance-popover'
 import {
   DEFAULT_LOGS_APPEARANCE,
+  getLogsRowHeights,
   loadColumnWidths,
   loadLogsAppearance,
   saveColumnWidths,
@@ -62,7 +67,11 @@ import {
   type LogsColumnId,
   type LogsColumnWidths,
 } from './logs-display-prefs'
-import { logStatsQueryOptions, refreshUsageLogsQueries } from './queries'
+import {
+  USAGE_LOGS_BATCH_QUERY_KEY,
+  logStatsQueryOptions,
+  refreshUsageLogsQueries,
+} from './queries'
 import {
   activeFilterCount,
   filtersToApi,
@@ -71,7 +80,12 @@ import {
   type LogsFilterState,
 } from './search'
 import { UsageLogsStatsPanel } from './usage-logs-stats-panel'
-import { VirtualizedLogsTable, type OpenDetail } from './virtualized-logs-table'
+import { useLiveUsageLogs } from './use-live-usage-logs'
+import {
+  VirtualizedLogsTable,
+  type LiveAnimationBus,
+  type OpenDetail,
+} from './virtualized-logs-table'
 
 const LogDetailDialog = lazy(() =>
   import('./log-detail/log-detail-dialog').then((m) => ({
@@ -94,9 +108,15 @@ const route = getRouteApi('/_authenticated/logs')
 const LAZY_FALLBACK = (
   <div
     role='status'
-    className='fixed inset-0 z-[90] flex items-center justify-center bg-background/90 text-xs text-muted-foreground'
+    aria-busy='true'
+    aria-label='正在加载弹窗'
+    className='pointer-events-none fixed inset-0 z-[90] flex items-center justify-center p-4'
   >
-    正在加载…
+    <div className='w-full max-w-lg space-y-3 rounded-xl border border-border bg-card p-5 shadow-lg'>
+      <Skeleton className='h-5 w-40' />
+      <Skeleton className='h-4 w-64' />
+      <Skeleton className='h-36 w-full' />
+    </div>
   </div>
 )
 
@@ -135,6 +155,7 @@ function ToolbarIconButton({
 
 export function LogsPage() {
   const qc = useQueryClient()
+  const isMobile = useIsMobile()
   const navigate = route.useNavigate()
   const search = route.useSearch()
   const me = useQuery(meQueryOptions())
@@ -242,6 +263,63 @@ export function LogsPage() {
     [filters, muted]
   )
   const filterCount = activeFilterCount(filters)
+
+  // 页面级共享实时日志流：主表与全屏共用同一条 SSE 连接与同一 queryKey。
+  const [mainScrollEl, setMainScrollEl] = useState<HTMLDivElement | null>(null)
+  const [fullscreenScrollEl, setFullscreenScrollEl] =
+    useState<HTMLDivElement | null>(null)
+  const activeScrollEl = isFullscreen ? fullscreenScrollEl : mainScrollEl
+  const activeScrollRef = useRef<HTMLDivElement | null>(null)
+  activeScrollRef.current = activeScrollEl
+  const [mainSnapshotReady, setMainSnapshotReady] = useState(false)
+  const [fullscreenSnapshotReady, setFullscreenSnapshotReady] = useState(false)
+  const [mainFetching, setMainFetching] = useState(false)
+  const [fullscreenFetching, setFullscreenFetching] = useState(false)
+  const snapshotReady = isFullscreen
+    ? fullscreenSnapshotReady || mainSnapshotReady
+    : mainSnapshotReady
+  const listFetching = isFullscreen ? fullscreenFetching : mainFetching
+  const rowHeights = getLogsRowHeights(appearance.fontSize)
+  const activeRowHeight = isMobile ? rowHeights.mobile : rowHeights.desktop
+  const animationListenersRef = useRef<Set<(meta: LiveMergeMeta) => void>>(
+    new Set()
+  )
+  const liveAnimationBus = useMemo<LiveAnimationBus>(
+    () => ({
+      subscribe: (listener) => {
+        animationListenersRef.current.add(listener)
+        return () => {
+          animationListenersRef.current.delete(listener)
+        }
+      },
+    }),
+    []
+  )
+  const handleRowsApplied = useCallback((meta: LiveMergeMeta) => {
+    for (const listener of animationListenersRef.current) {
+      listener(meta)
+    }
+  }, [])
+  const batchQueryKey = useMemo(
+    () => [...USAGE_LOGS_BATCH_QUERY_KEY, apiFilters] as const,
+    [apiFilters]
+  )
+  const live = useLiveUsageLogs({
+    filters: apiFilters,
+    enabled: isAutoRefresh || isFullscreen,
+    snapshotReady,
+    isFetching: listFetching,
+    queryKey: batchQueryKey,
+    scrollRef: activeScrollRef,
+    scrollElement: activeScrollEl,
+    rowHeight: activeRowHeight,
+    isMobile,
+    detailOpen: detail !== null,
+    onRowsApplied: handleRowsApplied,
+  })
+  const toggleLivePause = useCallback(() => {
+    live.setPaused(live.status !== 'paused')
+  }, [live])
 
   const applyFilters = useCallback(
     (next: LogsFilterState) => {
@@ -484,16 +562,19 @@ export function LogsPage() {
               </ToolbarIconButton>
               <div className='ml-1 flex items-center gap-1.5 border-l border-border/40 pl-2'>
                 {isAutoRefresh ? (
-                  <span className='relative flex h-1.5 w-1.5'>
-                    <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75 motion-reduce:animate-none' />
-                    <span className='relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-500' />
-                  </span>
+                  <LiveStatusBadge
+                    status={live.status}
+                    bursting={live.bursting}
+                    pendingCount={live.pendingCount}
+                    isMobile={isMobile}
+                    onTogglePause={toggleLivePause}
+                  />
                 ) : null}
                 <Switch
                   checked={isAutoRefresh}
                   onCheckedChange={setIsAutoRefresh}
                   disabled={isFullscreen}
-                  aria-label={isAutoRefresh ? '停止自动刷新' : '开启自动刷新'}
+                  aria-label={isAutoRefresh ? '暂停实时更新' : '开启实时更新'}
                 />
               </div>
             </div>
@@ -524,6 +605,21 @@ export function LogsPage() {
             onResetColumnWidth={handleResetColumnWidth}
             appearance={appearance}
             onOpenDetail={openDetail}
+            liveStatus={isAutoRefresh ? live.status : undefined}
+            liveActive={live.liveActive}
+            livePollingFallback={
+              isAutoRefresh ? live.pollingFallback : undefined
+            }
+            livePendingCount={live.pendingCount}
+            liveScrolledPastHalfRow={live.scrolledPastHalfRow}
+            livePaginationError={live.paginationError}
+            onLiveFlush={live.flush}
+            onRetryLogs={live.retryLogs}
+            onScrollElementChange={setMainScrollEl}
+            onSnapshotReadyChange={setMainSnapshotReady}
+            onFetchingChange={setMainFetching}
+            liveAnimationBus={liveAnimationBus}
+            onClearFilters={() => void navigate({ search: {} })}
           />
         </div>
       </div>
@@ -559,6 +655,20 @@ export function LogsPage() {
             onAppearanceChange={handleAppearanceChange}
             onOpenDetail={openDetail}
             onExit={exitFullscreen}
+            liveStatus={live.status}
+            liveBursting={live.bursting}
+            liveActive={live.liveActive}
+            livePollingFallback={live.pollingFallback}
+            livePendingCount={live.pendingCount}
+            liveScrolledPastHalfRow={live.scrolledPastHalfRow}
+            livePaginationError={live.paginationError}
+            onLiveFlush={live.flush}
+            onRetryLogs={live.retryLogs}
+            onToggleLivePause={toggleLivePause}
+            onScrollElementChange={setFullscreenScrollEl}
+            onSnapshotReadyChange={setFullscreenSnapshotReady}
+            onFetchingChange={setFullscreenFetching}
+            liveAnimationBus={liveAnimationBus}
           />
         </Suspense>
       ) : null}

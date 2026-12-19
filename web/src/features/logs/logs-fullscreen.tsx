@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import type { UsageLogFilters } from '@/types/panel-usage-logs'
 import { Minimize2, SlidersHorizontal } from 'lucide-react'
 import { formatCurrency } from '@/lib/usage-format'
+import { useIsMobile } from '@/hooks/use-mobile'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -19,6 +20,8 @@ import {
 import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
 import type { LogsTableColumn } from './column-visibility'
+import { LiveStatusBadge } from './live-status-badge'
+import type { LiveLogsStatus } from './live-stream'
 import { LogsAppearanceControls } from './logs-appearance-popover'
 import {
   DEFAULT_LOGS_APPEARANCE,
@@ -27,9 +30,14 @@ import {
   type LogsColumnWidths,
 } from './logs-display-prefs'
 import { usageLogsOverviewQueryOptions } from './queries'
-import { VirtualizedLogsTable, type OpenDetail } from './virtualized-logs-table'
+import {
+  VirtualizedLogsTable,
+  type LiveAnimationBus,
+  type OpenDetail,
+} from './virtualized-logs-table'
 
 const FULLSCREEN_HIDDEN_COLUMNS: readonly LogsTableColumn[] = ['provider']
+const FULLSCREEN_POLL_INTERVAL_MS = 3000
 
 const MS_FORMAT = new Intl.NumberFormat('zh-CN', {
   style: 'unit',
@@ -78,6 +86,20 @@ function LogsFullscreenBody({
   onAppearanceChange,
   onOpenDetail,
   onExit,
+  liveStatus,
+  liveBursting = false,
+  liveActive = false,
+  livePollingFallback,
+  livePendingCount = 0,
+  liveScrolledPastHalfRow = false,
+  livePaginationError = null,
+  onLiveFlush,
+  onRetryLogs,
+  onToggleLivePause,
+  onScrollElementChange,
+  onSnapshotReadyChange,
+  onFetchingChange,
+  liveAnimationBus,
 }: {
   title: string
   filters: UsageLogFilters
@@ -90,11 +112,31 @@ function LogsFullscreenBody({
   onAppearanceChange?: (next: LogsAppearancePrefs) => void
   onOpenDetail: OpenDetail
   onExit: () => void
+  liveStatus?: LiveLogsStatus
+  liveBursting?: boolean
+  liveActive?: boolean
+  livePollingFallback?: boolean
+  livePendingCount?: number
+  liveScrolledPastHalfRow?: boolean
+  livePaginationError?: Error | null
+  onLiveFlush?: () => void
+  onRetryLogs?: (actions: {
+    refetch: () => void
+    fetchNextPage: () => void
+  }) => void
+  onToggleLivePause?: () => void
+  onScrollElementChange?: (el: HTMLDivElement | null) => void
+  onSnapshotReadyChange?: (ready: boolean) => void
+  onFetchingChange?: (fetching: boolean) => void
+  liveAnimationBus?: LiveAnimationBus
 }) {
+  const isMobile = useIsMobile()
   const [hideProvider, setHideProvider] = useState(false)
   const hideProviderSwitchId = useId()
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
-  const overview = useQuery(usageLogsOverviewQueryOptions(tz, 3000))
+  const overview = useQuery(
+    usageLogsOverviewQueryOptions(tz, FULLSCREEN_POLL_INTERVAL_MS)
+  )
   const data = overview.data
 
   return (
@@ -109,6 +151,16 @@ function LogsFullscreenBody({
           </DialogDescription>
         </div>
         <div className='flex shrink-0 items-center gap-2 sm:gap-3'>
+          {liveStatus ? (
+            <LiveStatusBadge
+              status={liveStatus}
+              bursting={liveBursting}
+              pendingCount={livePendingCount}
+              pollIntervalMs={FULLSCREEN_POLL_INTERVAL_MS}
+              isMobile={isMobile}
+              onTogglePause={onToggleLivePause}
+            />
+          ) : null}
           <Popover>
             <PopoverTrigger asChild>
               <Button
@@ -211,7 +263,7 @@ function LogsFullscreenBody({
         <VirtualizedLogsTable
           filters={filters}
           autoRefreshEnabled
-          autoRefreshIntervalMs={3000}
+          autoRefreshIntervalMs={FULLSCREEN_POLL_INTERVAL_MS}
           hideStatusBar
           hideScrollToTop
           hiddenColumns={hideProvider ? FULLSCREEN_HIDDEN_COLUMNS : undefined}
@@ -221,6 +273,18 @@ function LogsFullscreenBody({
           appearance={appearance}
           bodyClassName='h-[calc(100dvh_-_56px_-_16px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))] sm:h-[calc(100dvh_-_56px_-_32px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))] md:h-[calc(100dvh_-_56px_-_32px_-_40px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))]'
           onOpenDetail={onOpenDetail}
+          liveStatus={liveStatus}
+          liveActive={liveActive}
+          livePollingFallback={livePollingFallback}
+          livePendingCount={livePendingCount}
+          liveScrolledPastHalfRow={liveScrolledPastHalfRow}
+          livePaginationError={livePaginationError}
+          onLiveFlush={onLiveFlush}
+          onRetryLogs={onRetryLogs}
+          onScrollElementChange={onScrollElementChange}
+          onSnapshotReadyChange={onSnapshotReadyChange}
+          onFetchingChange={onFetchingChange}
+          liveAnimationBus={liveAnimationBus}
         />
       </div>
     </>
@@ -246,6 +310,23 @@ export function LogsFullscreen({
   onAppearanceChange?: (next: LogsAppearancePrefs) => void
   onOpenDetail: OpenDetail
   onExit: () => void
+  liveStatus?: LiveLogsStatus
+  liveBursting?: boolean
+  liveActive?: boolean
+  livePollingFallback?: boolean
+  livePendingCount?: number
+  liveScrolledPastHalfRow?: boolean
+  livePaginationError?: Error | null
+  onLiveFlush?: () => void
+  onRetryLogs?: (actions: {
+    refetch: () => void
+    fetchNextPage: () => void
+  }) => void
+  onToggleLivePause?: () => void
+  onScrollElementChange?: (el: HTMLDivElement | null) => void
+  onSnapshotReadyChange?: (ready: boolean) => void
+  onFetchingChange?: (fetching: boolean) => void
+  liveAnimationBus?: LiveAnimationBus
 }) {
   return (
     <Dialog

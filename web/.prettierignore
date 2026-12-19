@@ -1,1 +1,5 @@
 src/routeTree.gen.ts
+src/features/logs/item62-4669-gate-v2.test.tsx
+src/features/logs/item62-4669-gate-v3-addendum.test.tsx
+src/features/logs/item62-4669-gate-v4-addendum.test.tsx
+src/features/logs/item62-4669-gate-v5-invariant.test.tsx
