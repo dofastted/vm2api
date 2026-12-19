@@ -45,8 +45,11 @@ fn codex_status_is_down(status: &str) -> bool {
 }
 
 pub fn codex_chatgpt_account_session_key(vm: &Value) -> Option<String> {
-    let id = vm
-        .pointer("/codex/chatgpt_account_id")
+    chatgpt_account_key(vm.pointer("/codex/chatgpt_account_id"))
+}
+
+pub(crate) fn chatgpt_account_key(id: Option<&Value>) -> Option<String> {
+    let id = id
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())?;

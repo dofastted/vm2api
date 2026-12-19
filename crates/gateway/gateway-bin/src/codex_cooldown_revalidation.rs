@@ -22,6 +22,7 @@ use compact_str::CompactString;
 use gateway_upstream::quota_headers::CodexCreditsHeaders;
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
+use scheduler_proto::codex_quota::{QuotaField, Stamped};
 use scheduler_proto::{
     NodeKey, NodeTelemetryUpdate, NodeType, TelemetryBatchRequest, TelemetrySource, UnrestRequest,
 };
@@ -30,6 +31,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 use tracing::{info, warn};
+use vm2_schedcfg::codex::codex_sample_time_ms as to_ms;
+use vm2_schedcfg::codex_quota_record::FieldValue;
 
 const CODEX_NODE_TYPE: &str = "codex_vm";
 const QUOTA_REASON: &str = "quota_exhausted";
@@ -108,28 +111,6 @@ fn num_val(v: Option<&Value>) -> Option<f64> {
             } else {
                 t.parse::<f64>().ok().filter(|x| x.is_finite())
             }
-        }
-        _ => None,
-    }
-}
-
-fn to_ms(v: Option<&Value>) -> Option<i64> {
-    match v? {
-        Value::Null => None,
-        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()).map(|x| x as i64),
-        Value::String(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                return None;
-            }
-            if let Ok(n) = t.parse::<f64>() {
-                if n.is_finite() {
-                    return Some(n as i64);
-                }
-            }
-            vm2_core::jscompat_local::time::date_parse(t)
-                .filter(|x| x.is_finite())
-                .map(|x| x as i64)
         }
         _ => None,
     }
@@ -268,7 +249,6 @@ fn sample_windows(sample: &QuotaSample) -> (SampleWindow, SampleWindow) {
             .filter(|p| p.is_finite())
             .map(|p| p.clamp(0.0, 100.0) as f32);
         let reset_at_ms = to_ms(limits.get(format!("reset_{key}_at")))
-            .map(|ms| if ms < 10_000_000_000 { ms * 1000 } else { ms })
             .or_else(|| {
                 let after = limits
                     .get(format!("reset_{key}_seconds"))
@@ -412,47 +392,14 @@ pub(crate) fn push_persisted_quota_reading(
     )
 }
 
-/// The newest dated reading of window `id` (`"5h"` / `"7d"`) among a slot's persisted readings
-/// (`None` when none of them carries that window with a sample time). A tie keeps the earlier
-/// source.
-fn newest_window(sources: &[&Value], id: &str) -> Option<vm2_schedcfg::codex::CodexWindowReading> {
-    let mut best: Option<vm2_schedcfg::codex::CodexWindowReading> = None;
-    for source in sources {
-        let Some(w) = vm2_schedcfg::codex::codex_window_reading(source, id)
-            .filter(|w| w.sampled_ms.is_some_and(|ms| ms > 0))
-        else {
-            continue;
-        };
-        if best.as_ref().is_none_or(|b| w.sampled_ms > b.sampled_ms) {
-            best = Some(w);
-        }
-    }
-    best
-}
-
-/// The newest credits reading by its own `fetched_at` (`None` when none can be dated). A tie
-/// keeps the earlier source.
-fn newest_credits<'a>(
-    sources: impl IntoIterator<Item = Option<&'a Value>>,
-) -> Option<(&'a Value, i64)> {
-    let mut best: Option<(&Value, i64)> = None;
-    for credits in sources.into_iter().flatten().filter(|c| c.is_object()) {
-        let Some(at) = to_ms(credits.get("fetched_at")).filter(|ms| *ms > 0) else {
-            continue;
-        };
-        if best.is_none_or(|(_, b)| at > b) {
-            best = Some((credits, at));
-        }
-    }
-    best
-}
-
 /// A probe sample carrying only the given standard windows, filed under their canonical roles
 /// (`primary` = 5h, `secondary` = 7d) and dated by their own sample time (the caller groups
 /// windows that share one).
-fn window_sample(windows: &[(&str, &vm2_schedcfg::codex::CodexWindowReading)]) -> QuotaSample {
+fn window_sample(
+    windows: &[(&str, &vm2_schedcfg::codex::CodexWindowReading)],
+    sampled_ms: u64,
+) -> QuotaSample {
     let mut snapshot = serde_json::Map::new();
-    let mut sampled_ms = None;
     for (id, w) in windows {
         let (role, minutes) = if *id == "5h" {
             ("primary", 300)
@@ -461,19 +408,14 @@ fn window_sample(windows: &[(&str, &vm2_schedcfg::codex::CodexWindowReading)]) -
         };
         snapshot.insert(format!("{role}_used_percent"), json!(w.used_percent));
         snapshot.insert(format!("{role}_window_minutes"), json!(minutes));
-        snapshot.insert(format!("{role}_reset_at"), w.reset_at.clone());
-        snapshot.insert(
-            format!("{role}_reset_after_seconds"),
-            json!(w.reset_after_seconds),
-        );
-        sampled_ms = w.sampled_ms;
+        snapshot.insert(format!("{role}_reset_at"), w.absolute_reset());
     }
     snapshot.insert("updated_at".into(), json!(sampled_ms));
     QuotaSample {
         snapshot: Some(Value::Object(snapshot)),
         quota: None,
         credits: None,
-        updated_at_ms: sampled_ms,
+        updated_at_ms: Some(sampled_ms as i64),
     }
 }
 
@@ -493,7 +435,7 @@ fn window_sample(windows: &[(&str, &vm2_schedcfg::codex::CodexWindowReading)]) -
 pub(crate) fn seed_scheduler_from_codex_slots(
     engine: &SchedulerEngine,
     slots: impl IntoIterator<Item = (Value, Option<Value>)>,
-    _now_ms: i64,
+    now_ms: i64,
 ) -> usize {
     let mut seeded = 0;
     for (vm, runtime) in slots {
@@ -507,45 +449,45 @@ pub(crate) fn seed_scheduler_from_codex_slots(
         else {
             continue;
         };
-        let codex = vm.get("codex");
-        fn non_empty(v: Option<&Value>) -> Option<&Value> {
-            v.filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
-        }
-        // `codex.usage` only stands in for a missing `codex.extra`: its snapshot is rebuilt from
-        // the merged extra under one `updated_at`, so a window carried over from an older reading
-        // would look as new as the reading that carried it.
-        let sources: Vec<&Value> = [
-            non_empty(codex.and_then(|c| c.get("extra")))
-                .or_else(|| non_empty(codex.and_then(|c| c.get("usage")))),
-            non_empty(runtime.as_ref().and_then(|rt| rt.get("extra"))),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let w5 = newest_window(&sources, "5h");
-        let w7 = newest_window(&sources, "7d");
+        // Field by field under the one merge rule (#4649 review round 4): each of 5h / 7d /
+        // credits from the stored reading that sampled it last, readings of another account
+        // skipped, a sample time ahead of the clock ranked oldest.
+        let Ok(now_ms) = u64::try_from(now_ms) else {
+            continue;
+        };
+        let picked =
+            vm2_schedcfg::codex_quota_record::newest_codex_reading(&vm, runtime.as_ref(), now_ms);
+        let window = |f: QuotaField| match picked.get(f) {
+            Some(Stamped {
+                value: FieldValue::Window(w),
+                at: Some(at),
+            }) => Some((w, *at)),
+            _ => None,
+        };
+        let (w5, w7) = (window(QuotaField::Window5h), window(QuotaField::Window7d));
         let mut samples = Vec::new();
         match (&w5, &w7) {
-            (Some(a), Some(b)) if a.sampled_ms == b.sampled_ms => {
-                samples.push(window_sample(&[("5h", a), ("7d", b)]));
+            (Some((a, ta)), Some((b, tb))) if ta == tb => {
+                samples.push(window_sample(&[("5h", a), ("7d", b)], *ta));
             }
             _ => {
                 for (id, w) in [("5h", &w5), ("7d", &w7)] {
-                    if let Some(w) = w {
-                        samples.push(window_sample(&[(id, w)]));
+                    if let Some((w, at)) = w {
+                        samples.push(window_sample(&[(id, w)], *at));
                     }
                 }
             }
         }
-        if let Some((credits, fetched_at_ms)) = newest_credits([
-            codex.and_then(|c| c.get("credits")),
-            runtime.as_ref().and_then(|rt| rt.get("credits")),
-        ]) {
+        if let Some(Stamped {
+            value: FieldValue::Credits(credits),
+            at: Some(at),
+        }) = picked.get(QuotaField::Credits)
+        {
             samples.push(QuotaSample {
                 snapshot: None,
                 quota: None,
                 credits: Some(credits.clone()),
-                updated_at_ms: Some(fetched_at_ms),
+                updated_at_ms: Some(*at as i64),
             });
         }
         let node_key = NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}"));
@@ -2918,11 +2860,10 @@ mod tests {
         ));
     }
 
-
     /// #4649 review (round 4): one end-to-end case per finding, each through the real entries (wham
     /// parser + vm.json patch + runtime row, passive persist-event parser + batch coalescing +
     /// write-behind merge, restart / promotion seed, control-plane tick builder, topology builder).
-    /// The per-field rule itself is table-tested in `scheduler_proto::codex_quota_merge`.
+    /// The per-field rule itself is table-tested in `scheduler_proto::codex_quota`.
     mod merge_rule_e2e {
         use super::*;
 
@@ -2958,6 +2899,15 @@ mod tests {
         fn windows(engine: &SchedulerEngine) -> (f32, f32) {
             let node = live_node(engine);
             (node.quota_util_5h_pct, node.quota_util_7d_pct)
+        }
+
+        #[test]
+        fn legacy_usage_seeds_when_extra_is_empty() {
+            let (engine, _) = boot_codex_engine_with_clock();
+            let mut vm = persisted_codex_vm("vm-test", CLOCK_T0 - 60_000, 78.0, 32.0);
+            vm["codex"]["extra"] = json!({});
+            seed_scheduler_from_codex_slots(&engine, [(vm, None)], CLOCK_T0 as i64);
+            assert_eq!(windows(&engine), (78.0, 32.0));
         }
 
         /// P1-1: a probe answer without credits must not clear the newer passive `credits=false` on
@@ -3002,7 +2952,10 @@ mod tests {
             seed_scheduler_from_codex_slots(&engine, [(vm, Some(row))], CLOCK_T0 as i64);
 
             assert_eq!(live_spendable(&engine), Some(false));
-            assert!(gate_reached(&engine), "100% with no spendable credits stays shut");
+            assert!(
+                gate_reached(&engine),
+                "100% with no spendable credits stays shut"
+            );
         }
 
         /// P1-2 (vm.json and the row the probe upserts): a 5h reading sampled between the full
@@ -3045,8 +2998,16 @@ mod tests {
                 vm2_schedcfg::codex::codex_window_reading(&vm["codex"]["extra"], id)
                     .and_then(|w| w.used_percent)
             };
-            assert_eq!((disk("5h"), disk("7d")), (Some(30.0), Some(50.0)), "vm.json");
-            assert_eq!((row.used_5h_pct, row.used_7d_pct), (Some(30.0), Some(50.0)), "row");
+            assert_eq!(
+                (disk("5h"), disk("7d")),
+                (Some(30.0), Some(50.0)),
+                "vm.json"
+            );
+            assert_eq!(
+                (row.used_5h_pct, row.used_7d_pct),
+                (Some(30.0), Some(50.0)),
+                "row"
+            );
 
             let row = serde_json::to_value(row).unwrap();
             let engine = boot_codex_engine();
@@ -3104,7 +3065,10 @@ mod tests {
             crate::wiring::merge_codex_runtime_event(&mut pending, second);
             let (row, _) =
                 crate::wiring::apply_codex_runtime_event_to_record(None, &pending, CLOCK_T0);
-            assert_eq!((row.used_5h_pct, row.used_7d_pct), (Some(100.0), Some(45.0)));
+            assert_eq!(
+                (row.used_5h_pct, row.used_7d_pct),
+                (Some(100.0), Some(45.0))
+            );
 
             let engine = boot_codex_engine();
             seed_scheduler_from_codex_slots(
@@ -3187,7 +3151,10 @@ mod tests {
                 None,
                 "vm.json must not carry account A's 5h into account B"
             );
-            assert_eq!(row.used_5h_pct, None, "the row must not carry account A's 5h");
+            assert_eq!(
+                row.used_5h_pct, None,
+                "the row must not carry account A's 5h"
+            );
             let row = serde_json::to_value(row).unwrap();
             let (engine, _clock) = boot_codex_engine_from_records(&vm, Some(&row));
 
@@ -3325,7 +3292,13 @@ mod tests {
             });
             let (engine, clock) = boot_codex_engine_from_records(&vm, None);
             let (usage, credits) = refreshed_usage(CLOCK_T0, 100.0, 100.0);
-            push_persisted_quota_reading(&engine, "vm-test", &usage, Some(&credits), CLOCK_T0 as i64);
+            push_persisted_quota_reading(
+                &engine,
+                "vm-test",
+                &usage,
+                Some(&credits),
+                CLOCK_T0 as i64,
+            );
             assert_eq!(live_spendable(&engine), Some(true));
             clock.advance_ms(60_000);
 
