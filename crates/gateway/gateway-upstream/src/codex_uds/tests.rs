@@ -115,17 +115,29 @@ fn sample_codex_envelope() -> CodexKernelEnvelope {
 
 #[tokio::test]
 async fn codex_uds_continuation_rechecks_dedicated_workspace_after_dial() {
+    assert_dedicated_workspace_swap_blocked(false).await;
+}
+
+#[tokio::test]
+async fn codex_uds_continuation_blocks_remote_only_workspace_swap_with_stale_fleet() {
+    assert_dedicated_workspace_swap_blocked(true).await;
+}
+
+async fn assert_dedicated_workspace_swap_blocked(remote_only: bool) {
     use gateway_store::{RuntimeViewConfig, RuntimeViewStore};
+    use sha2::{Digest, Sha256};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     let slot = root.join("vms/remote");
     std::fs::create_dir_all(&slot).unwrap();
     let write_workspace = move |workspace: &str| {
-        std::fs::write(
-            slot.join("codex-credentials.json"),
-            serde_json::json!({"accounts":[{"access_token":"test","chatgpt_account_id":workspace}]}).to_string(),
-        ).unwrap();
+        if !remote_only {
+            std::fs::write(
+                slot.join("codex-credentials.json"),
+                serde_json::json!({"accounts":[{"access_token":"test","chatgpt_account_id":workspace}]}).to_string(),
+            ).unwrap();
+        }
         std::fs::write(
             slot.with_extension("json"),
             serde_json::json!({"id":"remote","codex":{"chatgpt_account_id":workspace}}).to_string(),
@@ -174,13 +186,21 @@ async fn codex_uds_continuation_rechecks_dedicated_workspace_after_dial() {
         let mut line = String::new();
         tls.read_line(&mut line).await.unwrap();
         assert!(line.starts_with("KSG1 "));
-        write_workspace("workspace-two");
-        fleet.refresh_files_now();
+        let active_workspace = "W2";
+        if !remote_only {
+            write_workspace(active_workspace);
+            fleet.refresh_files_now();
+        }
         assert_eq!(
             fleet.get_vm("remote").unwrap().account_id.as_deref(),
-            Some("workspace-two")
+            Some(if remote_only { "W1" } else { "W2" })
         );
         tls.write_all(b"OK\n").await.unwrap();
+        if line.ends_with(" codex-continuation\n") {
+            tls.write_all(&Sha256::digest(active_workspace))
+                .await
+                .unwrap();
+        }
         tls.flush().await.unwrap();
         tls.read(&mut [0]).await
     });
@@ -200,6 +220,13 @@ async fn codex_uds_continuation_rechecks_dedicated_workspace_after_dial() {
         .await;
     let read = tokio::time::timeout(timeout, gate).await.unwrap().unwrap();
     std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        matches!(read, Ok(0))
+            || read
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof),
+        "unexpected bytes sent to W2: {read:?}"
+    );
     assert!(matches!(
         result,
         Err(GatewayError::Blocked {
@@ -207,9 +234,6 @@ async fn codex_uds_continuation_rechecks_dedicated_workspace_after_dial() {
             ..
         })
     ));
-    assert!(
-        matches!(read, Ok(0)) || read.is_err_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
-    );
 }
 
 #[tokio::test]

@@ -1679,7 +1679,12 @@ impl CodexUdsClient {
             } else {
                 None
             };
-            let connection = self.checkout_or_dial_vm(vm, &target.socket_path).await?;
+            let remote_workspace = dedicated
+                .filter(|_| credential.is_none())
+                .and_then(|owner| owner.account_id.as_deref());
+            let connection = self
+                .checkout_or_dial_vm(vm, &target.socket_path, remote_workspace)
+                .await?;
             if dedicated.is_some() && self.dedicated_credential_workspace(vm).await? != credential {
                 return Err(stale_response_owner());
             }
@@ -2890,7 +2895,9 @@ impl CodexUdsClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
     ) -> Result<CodexUpstreamResponse, GatewayError> {
-        let connection = self.checkout_or_dial_vm(vm, &target.socket_path).await?;
+        let connection = self
+            .checkout_or_dial_vm(vm, &target.socket_path, None)
+            .await?;
         self.send_uds_request_on_connection(
             connection,
             target,
@@ -3072,18 +3079,47 @@ impl CodexUdsClient {
         &self,
         vm: &VmRuntimeRecord,
         sock_path: &Path,
+        remote_workspace: Option<&str>,
     ) -> Result<(http1::SendRequest<Full<Bytes>>, bool), GatewayError> {
         if let Some(ref dialer) = self.direct_dialer {
+            let kind = if remote_workspace.is_some() {
+                GateSocketKind::CodexContinuation
+            } else {
+                GateSocketKind::Kernel
+            };
             let gate_timeout = self
                 .connect_timeout
                 .min(Duration::from_millis(GATE_DIAL_TIMEOUT_MS))
                 .max(Duration::from_millis(200));
             match dialer
-                .try_dial_vm_slot(&self.project_root, vm, GateSocketKind::Kernel, gate_timeout)
+                .try_dial_vm_slot(&self.project_root, vm, kind, gate_timeout)
                 .await
             {
-                DirectSlotDialOutcome::LocalOnly => {}
-                DirectSlotDialOutcome::Connected { node_id, stream } => {
+                DirectSlotDialOutcome::FallbackLocalUds { .. } if remote_workspace.is_some() => {
+                    return Err(stale_response_owner());
+                }
+                DirectSlotDialOutcome::LocalOnly
+                | DirectSlotDialOutcome::FallbackLocalUds { .. } => {}
+                DirectSlotDialOutcome::Connected {
+                    node_id,
+                    mut stream,
+                } => {
+                    // ABI 1 health only reports an account count. The node reads the
+                    // kernel's credentials after connecting, on this very tunnel.
+                    if let Some(workspace) = remote_workspace {
+                        use sha2::{Digest, Sha256};
+                        use tokio::io::AsyncReadExt;
+
+                        let mut actual = [0u8; 32];
+                        let expected: [u8; 32] = Sha256::digest(workspace).into();
+                        tokio::time::timeout(gate_timeout, stream.read_exact(&mut actual))
+                            .await
+                            .map_err(|_| stale_response_owner())?
+                            .map_err(|_| stale_response_owner())?;
+                        if actual != expected {
+                            return Err(stale_response_owner());
+                        }
+                    }
                     match http1::Builder::new().handshake(TokioIo::new(stream)).await {
                         Ok((sender, conn)) => {
                             tokio::spawn(async move {
@@ -3091,6 +3127,7 @@ impl CodexUdsClient {
                             });
                             return Ok((sender, true));
                         }
+                        Err(_) if remote_workspace.is_some() => return Err(stale_response_owner()),
                         Err(e) => {
                             let hs_err = GateDialError::Unreachable(format!(
                                 "codex gate handshake failed: {e}"
@@ -3100,12 +3137,8 @@ impl CodexUdsClient {
                                 &hs_err,
                                 crate::cluster_direct::current_unix_ms(),
                             );
-                            return self.checkout_or_dial(sock_path).await.map(|s| (s, false));
                         }
                     }
-                }
-                DirectSlotDialOutcome::FallbackLocalUds { .. } => {
-                    return self.checkout_or_dial(sock_path).await.map(|s| (s, false));
                 }
             }
         }
