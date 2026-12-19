@@ -13,9 +13,10 @@ use super::js::{
     string_or_empty, trim, truthy,
 };
 use super::quota::{
-    GATE_OPEN, apply_vm_quota_config, apply_vm_quota_policy, gate_zone, hard_block_of,
-    infer_claude_tier, quota_from_account, quota_gate_of, resolve_credential_schedule_level,
-    resolve_tier_policy, slot_denies_fable_for_plan, vm_quota_view,
+    GATE_OPEN, apply_vm_quota_config, apply_vm_quota_policy, codex_weekly_reset_ms, gate_zone,
+    hard_block_of, infer_claude_tier, parse_reset_ms, quota_from_account, quota_gate_of,
+    resolve_credential_schedule_level_with_reset, resolve_tier_policy, slot_denies_fable_for_plan,
+    vm_quota_view,
 };
 use super::summary::{active_hours_zone_of, evaluate_active_hours};
 use serde_json::{Map, Value, json};
@@ -81,6 +82,9 @@ pub struct ListInputs {
     /// PANELPERF: how long each input took to gather (`(phase, ms)` in gathering order), for the
     /// slow-build log only; never part of a response.
     pub phase_ms: Vec<(&'static str, u64)>,
+    /// [`AccountIndex`] over `account_snapshot.accounts`, built on the first lookup of a build so
+    /// every slot's `find_account` is a hash probe instead of a scan of all accounts.
+    pub account_index: std::sync::OnceLock<AccountIndex>,
 }
 
 fn accounts(i: &ListInputs) -> &[Value] {
@@ -160,6 +164,95 @@ pub fn find_account<'a>(accs: &'a [Value], vm: &Value) -> Option<&'a Value> {
                 && !is_seed_account_row(a)
         })
         .or_else(|| uuid.and_then(|u| accs.iter().find(|a| a.get("account_id") == Some(u))))
+}
+
+/// Positions of the accounts by their string `account_id` / `vm_id`, ascending, so
+/// [`AccountIndex::find`] answers exactly what [`find_account`] answers (first match in snapshot
+/// order) without scanning every account per slot. Keys that are not strings, or a slice that no
+/// longer has the indexed length, take the [`find_account`] scan.
+#[derive(Clone, Debug, Default)]
+pub struct AccountIndex {
+    len: usize,
+    by_account: HashMap<String, Vec<usize>>,
+    by_vm: HashMap<String, Vec<usize>>,
+}
+
+impl AccountIndex {
+    pub fn new(accs: &[Value]) -> Self {
+        let mut ix = Self {
+            len: accs.len(),
+            ..Self::default()
+        };
+        for (n, a) in accs.iter().enumerate() {
+            if let Some(Value::String(id)) = a.get("account_id") {
+                ix.by_account.entry(id.clone()).or_default().push(n);
+            }
+            if let Some(Value::String(id)) = a.get("vm_id") {
+                ix.by_vm.entry(id.clone()).or_default().push(n);
+            }
+        }
+        ix
+    }
+
+    fn first_account<'a>(&self, accs: &'a [Value], id: &str) -> Option<&'a Value> {
+        self.by_account
+            .get(id)
+            .and_then(|v| v.first())
+            .map(|&n| &accs[n])
+    }
+
+    /// [`find_account`] through the index.
+    pub fn find<'a>(&self, accs: &'a [Value], vm: &Value) -> Option<&'a Value> {
+        let uuid = or(&[
+            vm.get("account_uuid"),
+            path(Some(vm), &["claude", "account_uuid"]),
+        ]);
+        let uuid = if truthy(uuid) { uuid } else { None };
+        let (Some(Value::String(id)), None | Some(Value::String(_))) = (vm.get("id"), uuid) else {
+            return find_account(accs, vm);
+        };
+        if accs.len() != self.len {
+            return find_account(accs, vm);
+        }
+        let uuid_s = uuid.and_then(Value::as_str);
+        if let Some(a) = uuid_s.and_then(|u| self.first_account(accs, u)) {
+            if !is_seed_account_row(a) {
+                return Some(a);
+            }
+        }
+        let empty = Vec::new();
+        let by_vm = self.by_vm.get(id.as_str()).unwrap_or(&empty);
+        let by_acc = self.by_account.get(id.as_str()).unwrap_or(&empty);
+        // Walk both ascending position lists merged, i.e. in snapshot order.
+        let (mut x, mut y) = (0, 0);
+        while x < by_vm.len() || y < by_acc.len() {
+            let n = match (by_vm.get(x), by_acc.get(y)) {
+                (Some(&p), Some(&q)) if p == q => {
+                    x += 1;
+                    y += 1;
+                    p
+                }
+                (Some(&p), Some(&q)) if p < q => {
+                    x += 1;
+                    p
+                }
+                (Some(&p), None) => {
+                    x += 1;
+                    p
+                }
+                (_, Some(&q)) => {
+                    y += 1;
+                    q
+                }
+                (None, None) => break,
+            };
+            let a = &accs[n];
+            if !is_leftover_vm_keyed_account(a, vm) && !is_seed_account_row(a) {
+                return Some(a);
+            }
+        }
+        uuid_s.and_then(|u| self.first_account(accs, u))
+    }
 }
 
 static LEFTOVER_KEY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -870,44 +963,84 @@ fn is_anthropic_session_vm(vm: &Value) -> bool {
     true
 }
 
-fn daily_sessions_fallback(vm: &Value, gate_cfg: Option<&Value>, now: f64) -> Value {
+/// Build the `daily_sessions` panel view for one Claude or Codex slot given live `(used, pending)`
+/// counts from `SchedulerEngine`. Returns `None` when the slot does not participate in a daily
+/// session gate (e.g. Codex with `daily_session_limit == 0`).
+pub fn build_daily_session_view(
+    vm: &Value,
+    routing: &Value,
+    used: u32,
+    pending: u32,
+    now: f64,
+) -> Option<Value> {
+    let gate_cfg = path(Some(routing), &["quota", "daily_session_gate"]);
     let (enabled, tz, limits) = daily_gate(gate_cfg);
-    let tier = resolve_anthropic_session_tier(vm);
-    let (active, limit, source) = if !enabled {
-        (false, 0.0, "disabled")
-    } else {
-        let ov = super::quota::vm_quota_override_of(Some(vm));
-        match ov
-            .as_ref()
-            .and_then(|o| o.get("daily_session_limit"))
-            .filter(|v| !v.is_null())
-        {
-            Some(l) => (number(Some(l)) > 0.0, number(Some(l)), "override"),
-            None => {
-                let l = number_or0(limits.get(tier));
-                (l > 0.0, l, "tier")
-            }
+    let is_codex = super::summary::is_codex_vm_val(vm);
+    let (gate_enabled, active, limit_f, tier, source) = if is_codex {
+        let codex_q =
+            super::summary::normalize_openai_quota_policy(path(Some(routing), &["codex", "quota"]));
+        let lim = number_or0(codex_q.get("daily_session_limit"));
+        if lim <= 0.0 {
+            return None;
         }
+        (true, true, lim, "codex", "codex_quota")
+    } else if is_anthropic_session_vm(vm) {
+        let tier = resolve_anthropic_session_tier(vm);
+        let (active, limit, source) = if !enabled {
+            (false, 0.0, "disabled")
+        } else {
+            let ov = super::quota::vm_quota_override_of(Some(vm));
+            match ov
+                .as_ref()
+                .and_then(|o| o.get("daily_session_limit"))
+                .filter(|v| !v.is_null())
+            {
+                Some(l) => (number(Some(l)) > 0.0, number(Some(l)), "override"),
+                None => {
+                    let l = number_or0(limits.get(tier));
+                    (l > 0.0, l, "tier")
+                }
+            }
+        };
+        (enabled, active, limit, tier, source)
+    } else {
+        return None;
     };
     let z = super::tz::zone(&tz);
     let (y, m, d, _, _, _) = super::tz::zoned_parts(&z, now as i64);
     let day_key = format!("{y:04}-{m:02}-{d:02}");
     let reset_ms = super::tz::zoned_day_start_ms(&tz, now as i64, 1) as f64;
-    json!({
-        "enabled": enabled,
+    let total = used.saturating_add(pending);
+    let limit_u = limit_f.max(0.0).floor() as u32;
+    let remaining = if active {
+        num(limit_u.saturating_sub(total) as f64)
+    } else {
+        Value::Null
+    };
+    let blocked = active && total >= limit_u;
+    Some(json!({
+        "enabled": gate_enabled,
         "active": active,
-        "used": 0,
-        "pending": 0,
-        "limit": num(limit),
-        "remaining": if active { num(limit) } else { Value::Null },
-        "blocked": false,
+        "used": used,
+        "pending": pending,
+        "limit": num(limit_f),
+        "remaining": remaining,
+        "blocked": blocked,
         "day_key": day_key,
         "timezone": tz,
         "reset_at": super::js::iso(reset_ms),
         "reset_at_ms": num(reset_ms),
         "tier_key": tier,
         "source": source,
-    })
+    }))
+}
+
+fn daily_sessions_fallback(vm: &Value, gate_cfg: Option<&Value>, now: f64) -> Value {
+    let routing = match gate_cfg {
+        Some(cfg) => json!({ "quota": { "daily_session_gate": cfg } }),
+        None => json!({}),
+    };
+    build_daily_session_view(vm, &routing, 0, 0, now).unwrap_or(Value::Null)
 }
 
 fn inherited_daily_session_limit(vm: &Value, gate_cfg: Option<&Value>) -> f64 {
@@ -1334,7 +1467,10 @@ pub fn enrich_vm_with(
         None
     };
     let accs = accounts(i);
-    let acc = find_account(accs, &v);
+    let acc = i
+        .account_index
+        .get_or_init(|| AccountIndex::new(accs))
+        .find(accs, &v);
     let runtime = find_runtime(i, &v, acc, now);
     let rt = runtime.as_ref();
     let live_owned = live_credential(i, &vid, now);
@@ -1359,6 +1495,29 @@ pub fn enrich_vm_with(
     let q = quota_from_account(Some(&Value::Object(acc_for_q)), Some(&vm_quota_config), now);
     let fable_pool = fable_pool_fields(acc, rt, &i.pool, routing, &v, now);
     let expected_node_type = if is_codex { "codex_vm" } else { "claude_vm" };
+    let node_key = if vid.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{expected_node_type}:{}", trim(&vid))
+    };
+    let seat_row = if is_codex {
+        None
+    } else {
+        path(Some(&i.pool), &["seats", &vid]).filter(|x| truthy(Some(x)))
+    };
+    let codex_seat_row = if is_codex {
+        path(Some(&i.pool), &["codex_seats", &vid]).filter(|x| truthy(Some(x)))
+    } else {
+        None
+    };
+    let active_seat_row = if is_codex { codex_seat_row } else { seat_row };
+    let live_node = i.live_nodes.get(&node_key).or(active_seat_row);
+    let live_reset_7d_ms = at(live_node, "quota_reset_7d_at_ms")
+        .and_then(Value::as_f64)
+        .filter(|ms| ms.is_finite() && *ms > 0.0);
+    let live_weight_tier = at(live_node, "weight_tier")
+        .and_then(Value::as_f64)
+        .filter(|wt| wt.is_finite() && (1.0..=7.0).contains(wt));
     let raw_penalty = i.node_penalties.get(&vid);
     let node_penalty = raw_penalty.filter(|p| {
         !truthy(p.get("node_type"))
@@ -1366,14 +1525,44 @@ pub fn enrich_vm_with(
     });
     let reset_priority =
         path(Some(routing), &["pool", "reset_priority"]) != Some(&Value::Bool(false));
-    let (level, level_mode) = resolve_credential_schedule_level(
+    let manual_level_v = coalesce(&[
         v.get("schedule_level_manual"),
-        at(acc, "unified")
-            .filter(|x| truthy(Some(x)))
-            .or(Some(&json!({}))),
-        reset_priority,
-        now,
-    );
+        path(Some(&v), &["policy", "priority"]),
+    ]);
+    let (level, level_mode) = if is_codex {
+        let codex_reset = codex_weekly_reset_ms(&v, now);
+        let (mut lvl, mode) = resolve_credential_schedule_level_with_reset(
+            manual_level_v,
+            None,
+            codex_reset,
+            live_reset_7d_ms,
+            reset_priority,
+            now,
+        );
+        if mode == "auto"
+            && reset_priority
+            && codex_reset.filter(|&ms| ms > now).is_none()
+            && live_reset_7d_ms.filter(|&ms| ms > now).is_none()
+        {
+            if let Some(wt) = live_weight_tier {
+                lvl = wt;
+            }
+        }
+        (lvl, mode)
+    } else {
+        let vm_reset = {
+            let ms = parse_reset_ms(v.get("reset_7d"));
+            (ms.is_finite() && ms > now).then_some(ms)
+        };
+        resolve_credential_schedule_level_with_reset(
+            manual_level_v,
+            at(acc, "unified").filter(|x| truthy(Some(x))),
+            None,
+            vm_reset.or(live_reset_7d_ms),
+            reset_priority,
+            now,
+        )
+    };
     let codex_q = path(Some(&v), &["codex_usage", "quota"])
         .or_else(|| path(Some(&v), &["codex", "usage", "quota"]));
     let u5 = if is_codex {
@@ -1392,7 +1581,11 @@ pub fn enrich_vm_with(
     };
     let (proxy, proxy_configured, can_import) = merge_vm_proxy(&v, i, role);
     let expires_at = normalize_panel_expires_at(v.get("expires_at"), at(worker_cred, "expires_at"));
-    let has_token = truthy(v.get("has_token")) || truthy(at(worker_cred, "has_access"));
+    let has_token = if is_codex {
+        truthy(v.get("has_token")) || truthy(v.get("has_refresh"))
+    } else {
+        truthy(v.get("has_token")) || truthy(at(worker_cred, "has_access"))
+    };
     let mut tier_vm = Obj::new();
     tier_vm
         .set("has_token", has_token)
@@ -1435,16 +1628,6 @@ pub fn enrich_vm_with(
             .or(Some(&json!(0.8))),
     );
     let quota_gate = quota_gate_of(Some(&policy));
-    let seat_row = if is_codex {
-        None
-    } else {
-        path(Some(&i.pool), &["seats", &vid]).filter(|x| truthy(Some(x)))
-    };
-    let codex_seat_row = if is_codex {
-        path(Some(&i.pool), &["codex_seats", &vid]).filter(|x| truthy(Some(x)))
-    } else {
-        None
-    };
     let hard_block = hard_block_of(rt, now);
     let has_refresh = truthy(v.get("has_refresh")) || truthy(at(worker_cred, "has_refresh"));
     let worker_last_error = or(&[
@@ -1452,35 +1635,118 @@ pub fn enrich_vm_with(
         path(rt, &["worker_status", "last_error"]),
         path(rt, &["worker_status", "error"]),
     ]);
-    let refresh_error = or(&[
-        at(rt, "refresh_error"),
-        v.get("refresh_error"),
-        path(Some(&v), &["claude", "refresh_error"]),
-    ]);
-    let refreshed_at = or(&[
-        v.get("refreshed_at"),
-        path(Some(&v), &["claude", "refreshed_at"]),
-    ]);
+    let refresh_error = if is_codex {
+        or(&[
+            v.get("refresh_error"),
+            path(Some(&v), &["codex", "refresh_error"]),
+        ])
+    } else {
+        or(&[
+            at(rt, "refresh_error"),
+            v.get("refresh_error"),
+            path(Some(&v), &["claude", "refresh_error"]),
+        ])
+    };
+    let refreshed_at = if is_codex {
+        or(&[
+            v.get("refreshed_at"),
+            path(Some(&v), &["codex", "refreshed_at"]),
+        ])
+    } else {
+        or(&[
+            v.get("refreshed_at"),
+            path(Some(&v), &["claude", "refreshed_at"]),
+        ])
+    };
     let penalty_reason =
         node_penalty.map(|p| json!(format!("node_cooldown:{}", string(p.get("reason")))));
-    let cooldown_until = or(&[
-        at(rt, "cooldown_until"),
-        path(Some(&v), &["claude", "temp_unschedulable_until"]),
-        v.get("temp_unschedulable_until"),
-        v.get("cooldown_until"),
-        at(node_penalty, "until"),
-    ]);
-    let cooldown_reason_v = or(&[
-        at(rt, "cooldown_reason"),
-        path(Some(&v), &["claude", "temp_unschedulable_reason"]),
-        v.get("temp_unschedulable_reason"),
-        v.get("cooldown_reason"),
-        penalty_reason.as_ref(),
-    ]);
-    let last_probe = q.get("last_probe").filter(|x| truthy(Some(x)));
+    let cooldown_until = if is_codex {
+        or(&[
+            v.get("temp_unschedulable_until"),
+            v.get("cooldown_until"),
+            at(node_penalty, "until"),
+        ])
+    } else {
+        or(&[
+            at(rt, "cooldown_until"),
+            path(Some(&v), &["claude", "temp_unschedulable_until"]),
+            v.get("temp_unschedulable_until"),
+            v.get("cooldown_until"),
+            at(node_penalty, "until"),
+        ])
+    };
+    let cooldown_reason_v = if is_codex {
+        or(&[
+            v.get("temp_unschedulable_reason"),
+            v.get("cooldown_reason"),
+            penalty_reason.as_ref(),
+        ])
+    } else {
+        or(&[
+            at(rt, "cooldown_reason"),
+            path(Some(&v), &["claude", "temp_unschedulable_reason"]),
+            v.get("temp_unschedulable_reason"),
+            v.get("cooldown_reason"),
+            penalty_reason.as_ref(),
+        ])
+    };
+    let last_probe = if is_codex {
+        None
+    } else {
+        q.get("last_probe").filter(|x| truthy(Some(x)))
+    };
+    let empty_obj = json!({});
+    let codex_eval_q = if is_codex {
+        json!({
+            "utilization_5h": u5.clone(),
+            "utilization_7d": u7.clone(),
+        })
+    } else {
+        Value::Null
+    };
+    let codex_safety = if is_codex {
+        number(
+            coalesce(&[
+                at(open_ai_eff.as_ref(), "limit_5h"),
+                open_ai_global.get("limit_5h"),
+            ])
+            .or(Some(&json!(0.85))),
+        )
+    } else {
+        safety
+    };
+    let codex_weekly_safety = if is_codex {
+        number(
+            coalesce(&[
+                at(open_ai_eff.as_ref(), "limit_7d"),
+                open_ai_global.get("limit_7d"),
+            ])
+            .or(Some(&json!(0.9))),
+        )
+    } else {
+        weekly_safety
+    };
+    let codex_eval_policy = if is_codex {
+        json!({
+            "limit_5h": num(codex_safety),
+            "limit_7d": num(codex_weekly_safety),
+            "critical_band": num(quota_gate.band),
+            "gate_overshoot": num(quota_gate.overshoot),
+            "block_on_5h": true,
+            "block_on_7d": true,
+        })
+    } else {
+        Value::Null
+    };
+    let eval_cooldown_reason = cooldown_reason_v
+        .filter(|x| truthy(Some(x)) && !(is_codex && is_quota_window_reason(Some(x))));
     let mut availability = evaluate_account(&EvalInput {
         vm: &v,
-        account: acc.unwrap_or(&json!({})),
+        account: if is_codex {
+            &empty_obj
+        } else {
+            acc.unwrap_or(&empty_obj)
+        },
         has_token,
         has_refresh,
         schedulable: v.get("schedulable") != Some(&Value::Bool(false)),
@@ -1490,17 +1756,33 @@ pub fn enrich_vm_with(
                 .unwrap_or(&Value::Null),
         ),
         last_probe,
-        probe_source: q.get("probe_source"),
-        worker_last_error: worker_last_error.filter(|x| truthy(Some(x))),
+        probe_source: if is_codex {
+            None
+        } else {
+            q.get("probe_source")
+        },
+        worker_last_error: if is_codex {
+            None
+        } else {
+            worker_last_error.filter(|x| truthy(Some(x)))
+        },
         refresh_error: refresh_error.filter(|x| truthy(Some(x))),
         expires_at: Some(&expires_at),
         refreshed_at: refreshed_at.filter(|x| truthy(Some(x))),
-        worker_credential: worker_cred,
-        quota: &q,
-        policy: &policy,
-        hard_block: hard_block.clone(),
-        cooldown_until: cooldown_until.filter(|x| truthy(Some(x))),
-        cooldown_reason: cooldown_reason_v.filter(|x| truthy(Some(x))),
+        worker_credential: if is_codex { None } else { worker_cred },
+        quota: if is_codex { &codex_eval_q } else { &q },
+        policy: if is_codex {
+            &codex_eval_policy
+        } else {
+            &policy
+        },
+        hard_block: if is_codex { None } else { hard_block.clone() },
+        cooldown_until: if is_codex && eval_cooldown_reason.is_none() {
+            None
+        } else {
+            cooldown_until.filter(|x| truthy(Some(x)))
+        },
+        cooldown_reason: eval_cooldown_reason,
         now,
     });
     let active_hours = v.get("active_hours").filter(|x| truthy(Some(x))).cloned();
@@ -1556,7 +1838,49 @@ pub fn enrich_vm_with(
     } else {
         0.0
     };
-    let codex_active = number_or0(at(codex_seat_row, "seats_used"));
+    let codex_active = number_or0(coalesce(&[
+        at(codex_seat_row, "seats_used"),
+        at(live_node, "active_sessions"),
+    ]));
+    let codex_session_items: Vec<Value> = if is_codex {
+        if let Some(Value::Array(arr)) = at(codex_seat_row, "sessions") {
+            arr.clone()
+        } else if let Some(Value::Array(arr)) = at(live_node, "sessions") {
+            arr.iter()
+                .enumerate()
+                .map(|(idx, s)| {
+                    let inflight = number_or0(s.get("inflight"));
+                    let held = number_or0(coalesce(&[s.get("held_until"), s.get("held_until_ms")]));
+                    let held = (held > 0.0).then_some(held);
+                    let state =
+                        s.get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or(if inflight > 0.0 {
+                                "active"
+                            } else if held.is_some() {
+                                "held"
+                            } else {
+                                "occupied"
+                            });
+                    json!({
+                        "index": idx + 1,
+                        "session_id": string_or_empty(s.get("session_id")),
+                        "state": state,
+                        "inflight": num(inflight),
+                        "is_primary": truthy(s.get("is_primary")),
+                        "subagents_running": 0,
+                        "subagents_queued": 0,
+                        "subagents_max": null,
+                        "held_until": held.map(num).unwrap_or(Value::Null),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let seats_max: Option<f64> = if is_codex {
         None
     } else if lim_sub.is_none() {
@@ -1589,6 +1913,12 @@ pub fn enrich_vm_with(
             Some(map) => map.get(&vid).cloned().unwrap_or(Value::Null),
             None => daily_sessions_fallback(&daily_vm, gate_cfg, now),
         }
+    } else if is_codex {
+        i.daily_sessions
+            .as_ref()
+            .and_then(|map| map.get(&vid))
+            .cloned()
+            .unwrap_or(Value::Null)
     } else {
         Value::Null
     };
@@ -1613,13 +1943,6 @@ pub fn enrich_vm_with(
         daily_sessions: Some(&daily_sessions),
         now,
     });
-    let node_key = if vid.trim().is_empty() {
-        String::new()
-    } else {
-        format!("{expected_node_type}:{}", trim(&vid))
-    };
-    let active_seat_row = if is_codex { codex_seat_row } else { seat_row };
-    let live_node = i.live_nodes.get(&node_key).or(active_seat_row);
     let two = project_two_state_status(&triad, live_node);
     let kernel_ready_slots = at(live_node, "kernel_ready_slots").and_then(Value::as_u64);
     let only_new_kernel_sessions =
@@ -1677,9 +2000,9 @@ pub fn enrich_vm_with(
     };
     let restriction_live = number(Some(&restriction_until)) > now;
     let near_limit = (present(Some(&u5))
-        && gate_zone(number(Some(&u5)), safety, quota_gate) != GATE_OPEN)
+        && gate_zone(number(Some(&u5)), codex_safety, quota_gate) != GATE_OPEN)
         || (present(Some(&u7))
-            && gate_zone(number(Some(&u7)), weekly_safety, quota_gate) != GATE_OPEN);
+            && gate_zone(number(Some(&u7)), codex_weekly_safety, quota_gate) != GATE_OPEN);
     let quota_observations = if at(acc, "account_id")
         != or(&[
             v.get("account_uuid"),
@@ -1981,7 +2304,14 @@ pub fn enrich_vm_with(
                 })
             },
         )
-        .set("warmup", or_null(&[v.get("warmup")]))
+        .set(
+            "warmup",
+            if is_codex {
+                Value::Null
+            } else {
+                or_null(&[v.get("warmup")])
+            },
+        )
         .set("quota_override", quota_override.clone().unwrap_or(Value::Null));
     if is_codex {
         o.set(
@@ -2019,7 +2349,13 @@ pub fn enrich_vm_with(
     )
     .set(
         "rpm",
-        coalesce(&[at(acc, "rpm")]).cloned().unwrap_or(json!(0)),
+        coalesce(&[
+            at(live_node, "recent_rpm"),
+            at(live_node, "rpm"),
+            at(acc, "rpm"),
+        ])
+        .cloned()
+        .unwrap_or(json!(0)),
     )
     .set(
         "allowed_models",
@@ -2303,6 +2639,17 @@ pub fn enrich_vm_with(
     ] {
         o.set(k, two.get(k).cloned().unwrap_or(Value::Null));
     }
+    if let Some(hm) = at(live_node, "health_mode").filter(|x| truthy(Some(x))) {
+        o.set("health_mode", hm.clone());
+    }
+    if let Some(hv) = at(live_node, "health_verdict").filter(|x| truthy(Some(x))) {
+        o.set("health_verdict", hv.clone());
+    }
+    if let Some(Value::Array(cds)) = at(live_node, "model_cooldowns") {
+        if !cds.is_empty() {
+            o.set("model_cooldowns", Value::Array(cds.clone()));
+        }
+    }
     let reasons = two
         .get("restrict_reasons")
         .and_then(Value::as_array)
@@ -2409,20 +2756,34 @@ pub fn enrich_vm_with(
     .set("circuit", circuit)
     .set(
         "refresh_error",
-        or_null(&[
-            v.get("refresh_error"),
-            path(Some(&v), &["claude", "refresh_error"]),
-            at(rt, "refresh_error"),
-        ]),
+        if is_codex {
+            or_null(&[
+                v.get("refresh_error"),
+                path(Some(&v), &["codex", "refresh_error"]),
+            ])
+        } else {
+            or_null(&[
+                v.get("refresh_error"),
+                path(Some(&v), &["claude", "refresh_error"]),
+                at(rt, "refresh_error"),
+            ])
+        },
     )
     .set(
         "refresh_error_at",
-        or_null(&[
-            v.get("refresh_error_at"),
-            path(Some(&v), &["claude", "refresh_error_at"]),
-            at(rt, "refresh_error_at"),
-            at(worker_cred, "observed_at"),
-        ]),
+        if is_codex {
+            or_null(&[
+                v.get("refresh_error_at"),
+                path(Some(&v), &["codex", "refresh_error_at"]),
+            ])
+        } else {
+            or_null(&[
+                v.get("refresh_error_at"),
+                path(Some(&v), &["claude", "refresh_error_at"]),
+                at(rt, "refresh_error_at"),
+                at(worker_cred, "observed_at"),
+            ])
+        },
     )
     .set(
         "revoked_at",
@@ -2437,6 +2798,7 @@ pub fn enrich_vm_with(
                 "active": num(codex_active),
                 "max": num(codex_session_cap),
                 "idle_min": 5,
+                "items": codex_session_items,
             })
         }),
     )
@@ -2456,7 +2818,10 @@ pub fn enrich_vm_with(
     )
     .set(
         "queue_depth",
-        num(number_or0(at(active_seat_row, "queue_depth"))),
+        num(number_or0(coalesce(&[
+            at(active_seat_row, "queue_depth"),
+            at(live_node, "session_queue_depth"),
+        ]))),
     )
     .set(
         "schedule_rank",
@@ -2475,7 +2840,11 @@ pub fn enrich_vm_with(
         num(number_or0(if is_codex {
             coalesce(&[at(codex_seat_row, "inflight"), at(live_node, "in_flight")])
         } else {
-            coalesce(&[at(seat_row, "inflight"), at(acc, "inflight")])
+            coalesce(&[
+                at(seat_row, "inflight"),
+                at(live_node, "in_flight"),
+                at(acc, "inflight"),
+            ])
         })),
     )
     .set(
@@ -2568,7 +2937,6 @@ pub fn enrich_vm_with(
     .set("schedule_hold", or_null(&[v.get("schedule_hold")]))
     .set("created_at", or_null(&[v.get("created_at")]))
     .set("auto_stop", auto_stop_for_role(v.get("auto_stop"), role));
-    let _ = is_quota_window_reason;
     o.build()
 }
 
@@ -2801,5 +3169,283 @@ mod codex_computer_profile_tests {
             enrich_vm(&claude, &i, "admin", 0.0)["openai_degradation"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn codex_auto_schedule_level_uses_codex_reset_7d_and_live_fallback() {
+        let now = 1_800_000_000_000.0;
+        let reset_2d = super::super::js::iso(now + 2.5 * 86_400_000.0);
+        let codex = json!({
+            "id": "vm-c-auto",
+            "platform": "openai",
+            "codex": {},
+            "codex_usage": {
+                "limits": { "reset_7d_at": reset_2d }
+            }
+        });
+        let mut i = ListInputs {
+            routing: json!({ "pool": { "reset_priority": true } }),
+            ..ListInputs::default()
+        };
+        let out = enrich_vm(&codex, &i, "admin", now);
+        // 2.5d remaining -> full_days = 2 -> tier = 7 - 2 = 5 (NOT hardcoded 1!).
+        assert_eq!(out["schedule_level"], json!(5));
+        assert_eq!(out["schedule_level_mode"], json!("auto"));
+
+        // Live node quota_reset_7d_at_ms fallback when summary lacks reset_7d.
+        let codex_live_only = json!({ "id": "vm-c-live", "platform": "openai", "codex": {} });
+        i.live_nodes.insert(
+            "codex_vm:vm-c-live".into(),
+            json!({ "quota_reset_7d_at_ms": (now + 12.0 * 3_600_000.0) as u64 }),
+        );
+        let out_live = enrich_vm(&codex_live_only, &i, "admin", now);
+        assert_eq!(out_live["schedule_level"], json!(7));
+        assert_eq!(out_live["schedule_level_mode"], json!("auto"));
+
+        // Manual override takes precedence.
+        let codex_manual = json!({
+            "id": "vm-c-man",
+            "platform": "openai",
+            "codex": {},
+            "schedule_level_manual": 9,
+            "codex_usage": { "limits": { "reset_7d_at": reset_2d } }
+        });
+        let out_man = enrich_vm(&codex_manual, &i, "admin", now);
+        assert_eq!(out_man["schedule_level"], json!(9));
+        assert_eq!(out_man["schedule_level_mode"], json!("manual"));
+
+        // reset_priority = false flattens auto to 1.
+        i.routing = json!({ "pool": { "reset_priority": false } });
+        let out_off = enrich_vm(&codex, &i, "admin", now);
+        assert_eq!(out_off["schedule_level"], json!(1));
+        assert_eq!(out_off["schedule_level_mode"], json!("auto"));
+    }
+
+    #[test]
+    fn vm_view_projects_health_verdict_mode_model_cooldowns_live_rpm_and_codex_sessions() {
+        let now = 1_800_000_000_000.0;
+        let mut i = ListInputs::default();
+        i.live_nodes.insert(
+            "codex_vm:vm-c9".into(),
+            json!({
+                "in_flight": 1,
+                "active_sessions": 2,
+                "recent_rpm": 19,
+                "health_mode": "enforce",
+                "health_verdict": {
+                    "credential": { "kind": "valid" },
+                    "capacity": [],
+                    "path": { "kind": "ok" },
+                    "schedulability": { "kind": "eligible" },
+                    "findings": []
+                },
+                "model_cooldowns": [{
+                    "model_scope": "model:gpt-5.4",
+                    "reason": "rate_limit_429",
+                    "cooldown_until_ms": (now + 30_000.0) as u64,
+                    "cooldown_left_ms": 30_000
+                }],
+                "sessions": [
+                    { "session_id": "sess-1", "inflight": 1, "is_primary": true, "held_until_ms": null },
+                    { "session_id": "sess-2", "inflight": 0, "is_primary": true, "held_until_ms": (now + 240_000.0) as u64 }
+                ]
+            }),
+        );
+        let codex = json!({
+            "id": "vm-c9",
+            "platform": "openai",
+            "codex": {},
+            "has_refresh": true,
+            "warmup": { "phase": "active" },
+            "policy": { "maxSessions": 6, "sessionsOverride": true }
+        });
+        let out = enrich_vm(&codex, &i, "admin", now);
+        assert_eq!(out["has_token"], json!(true));
+        assert_eq!(out["warmup"], Value::Null);
+        assert_eq!(out["rpm"], json!(19));
+        assert_eq!(out["inflight"], json!(1));
+        assert_eq!(out["session_active"], json!(2));
+        assert_eq!(out["sessions"]["active"], json!(2));
+        assert_eq!(out["sessions"]["max"], json!(6));
+        assert_eq!(out["sessions"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(out["sessions"]["items"][0]["state"], json!("active"));
+        assert_eq!(out["sessions"]["items"][1]["state"], json!("held"));
+        assert_eq!(out["health_mode"], json!("enforce"));
+        assert_eq!(out["health_verdict"]["credential"]["kind"], json!("valid"));
+        assert_eq!(
+            out["model_cooldowns"][0]["model_scope"],
+            json!("model:gpt-5.4")
+        );
+    }
+
+    #[test]
+    fn codex_view_isolates_claude_refresh_error_prefers_future_reset_and_live_queue_depth() {
+        let now = 1_800_000_000_000.0;
+        let expired = super::super::js::iso(now - 3_600_000.0);
+        let fresh = super::super::js::iso(now + 2.5 * 86_400_000.0);
+        let mut i = ListInputs {
+            routing: json!({ "pool": { "reset_priority": true } }),
+            ..ListInputs::default()
+        };
+        i.live_nodes.insert(
+            "codex_vm:vm-cx-iso".into(),
+            json!({ "in_flight": 1, "session_queue_depth": 3 }),
+        );
+        let codex = json!({
+            "id": "vm-cx-iso",
+            "platform": "openai",
+            "codex": {},
+            "claude": { "refresh_error": "credential_required" },
+            "reset_7d": expired,
+            "codex_usage": { "limits": { "reset_7d_at": fresh } }
+        });
+        let out = enrich_vm(&codex, &i, "admin", now);
+        assert_eq!(out["refresh_error"], Value::Null);
+        assert_eq!(out["schedule_level"], json!(5));
+        assert_eq!(out["schedule_level_mode"], json!("auto"));
+        assert_eq!(out["queue_depth"], json!(3));
+    }
+
+    #[test]
+    fn codex_weekly_reset_ms_does_not_treat_5h_secondary_as_7d_reset() {
+        let now = 1_800_000_000_000.0;
+        let reset_2h = super::super::js::iso(now + 2.0 * 3_600_000.0);
+        let reset_4d = super::super::js::iso(now + 4.5 * 86_400_000.0);
+        let i = ListInputs {
+            routing: json!({ "pool": { "reset_priority": true } }),
+            ..ListInputs::default()
+        };
+
+        // Case A: primary is 7d (10080) with null reset, secondary has omitted minutes (defaults to 5h).
+        let codex_5h_secondary = json!({
+            "id": "vm-cx-5h-sec",
+            "platform": "openai",
+            "codex": {
+                "extra": {
+                    "codex_primary_window_minutes": 10080,
+                    "codex_primary_reset_at": null,
+                    "codex_secondary_window_minutes": null,
+                    "codex_secondary_reset_at": reset_2h
+                }
+            }
+        });
+        assert_eq!(
+            super::super::quota::codex_weekly_reset_ms(&codex_5h_secondary, now),
+            None
+        );
+        let out_a = enrich_vm(&codex_5h_secondary, &i, "admin", now);
+        assert_eq!(out_a["schedule_level"], json!(1));
+        assert_eq!(out_a["schedule_level_mode"], json!("auto"));
+
+        // Case B: both primary and secondary explicitly 300m (5h) -> must not be treated as 7d.
+        let codex_both_5h = json!({
+            "id": "vm-cx-both-5h",
+            "platform": "openai",
+            "codex": {
+                "extra": {
+                    "codex_primary_window_minutes": 300,
+                    "codex_secondary_window_minutes": 300,
+                    "codex_secondary_reset_at": reset_2h
+                }
+            }
+        });
+        assert_eq!(
+            super::super::quota::codex_weekly_reset_ms(&codex_both_5h, now),
+            None
+        );
+
+        // Case C: primary is 5h (300) and secondary has omitted minutes -> secondary IS 7d.
+        let codex_inferred_7d = json!({
+            "id": "vm-cx-inf-7d",
+            "platform": "openai",
+            "codex": {
+                "extra": {
+                    "codex_primary_window_minutes": 300,
+                    "codex_primary_reset_at": reset_2h,
+                    "codex_secondary_reset_at": reset_4d
+                }
+            }
+        });
+        assert_eq!(
+            super::super::quota::codex_weekly_reset_ms(&codex_inferred_7d, now),
+            Some(now + 4.5 * 86_400_000.0)
+        );
+        let out_c = enrich_vm(&codex_inferred_7d, &i, "admin", now);
+        // 4.5d -> full_days = 4 -> tier = 7 - 4 = 3
+        assert_eq!(out_c["schedule_level"], json!(3));
+    }
+
+    #[test]
+    fn account_index_answers_exactly_what_the_account_scan_answers() {
+        let probed = json!({ "last_probe": { "ok": true } });
+        let seed = json!({});
+        let row = |id: Value, vm: Value, email: Option<&str>, probe: &Value| {
+            let mut a = json!({ "account_id": id, "vm_id": vm, "unified": probe });
+            if let Some(e) = email {
+                a["email"] = json!(e);
+            }
+            a
+        };
+        let accs = vec![
+            // vm-1: a seed row first, then a leftover vm-keyed row, then the real account.
+            row(json!("acct-seed"), json!("vm-1"), None, &seed),
+            row(json!("vm-1"), Value::Null, None, &probed),
+            row(json!("acct-1"), json!("vm-1"), Some("a@x"), &probed),
+            row(json!("acct-1"), json!("vm-9"), Some("dup@x"), &probed),
+            // vm-2 only matches by account_id == vm id.
+            row(json!("vm-2"), json!("vm-x"), Some("b@x"), &probed),
+            // A seed row reachable only through the uuid fallback.
+            row(json!("acct-3"), Value::Null, None, &seed),
+            // Non-string keys take the scan.
+            row(json!(7), json!(7), Some("n@x"), &probed),
+            row(json!("acct-4"), json!("vm-4"), Some("c@x"), &seed),
+            row(json!("vm-4"), json!("vm-4"), Some("d@x"), &probed),
+            // vm-5: a vm_id match ahead of an account_id match, both usable.
+            row(json!("acct-5"), json!("vm-5"), Some("e@x"), &probed),
+            row(json!("vm-5"), Value::Null, Some("f@x"), &probed),
+        ];
+        let vms = [
+            json!({ "id": "vm-1" }),
+            json!({ "id": "vm-1", "account_uuid": "acct-1" }),
+            json!({ "id": "vm-1", "claude": { "account_uuid": "acct-1" } }),
+            json!({ "id": "vm-1", "account_uuid": "acct-other" }),
+            json!({ "id": "vm-2" }),
+            json!({ "id": "vm-3", "account_uuid": "acct-3" }),
+            json!({ "id": "vm-4" }),
+            json!({ "id": "vm-4", "account_uuid": "acct-4" }),
+            json!({ "id": "vm-5" }),
+            json!({ "id": "vm-none", "account_uuid": "" }),
+            json!({ "id": 7 }),
+            json!({ "id": "vm-1", "account_uuid": 7 }),
+            json!({}),
+        ];
+        let ix = AccountIndex::new(&accs);
+        for vm in &vms {
+            let scan = find_account(&accs, vm).map(|a| a as *const Value);
+            let hit = ix.find(&accs, vm).map(|a| a as *const Value);
+            assert_eq!(hit, scan, "vm {vm}");
+        }
+        // With an unknown uuid the real account wins over the seed and leftover rows ahead of it.
+        assert_eq!(ix.find(&accs, &vms[3]), Some(&accs[2]));
+        // Without a uuid the vm-keyed row is not a leftover and is the first match.
+        assert_eq!(ix.find(&accs, &vms[0]), Some(&accs[1]));
+        // A slice that is not the indexed one falls back to the scan.
+        assert_eq!(
+            ix.find(&accs[..2], &vms[0]),
+            find_account(&accs[..2], &vms[0])
+        );
+        // The list build memoizes the index over the snapshot.
+        let i = ListInputs {
+            account_snapshot: Some(json!({ "accounts": accs.clone() })),
+            ..Default::default()
+        };
+        let out = enrich_vm(
+            &json!({ "id": "vm-2", "platform": "anthropic" }),
+            &i,
+            "admin",
+            0.0,
+        );
+        assert!(i.account_index.get().is_some());
+        assert_eq!(out["id"], "vm-2");
     }
 }

@@ -67,6 +67,65 @@ function elements(
 }
 
 describe('Google system prompt panel', () => {
+  it('inherits the legacy preset and restores the exact server draft on round trip', () => {
+    for (const server of [
+      { persona_preset: 'zero' },
+      {},
+      { persona_preset: 'zero', craggemini_persona_preset: 'official_full' },
+    ]) {
+      let draft: Record<string, unknown> = server
+      const tabs = () =>
+        elements(
+          CragGeminiPanel({
+            compat: draft,
+            server,
+            onChange: (next) => {
+              draft = next
+            },
+          })
+        ).find((el) => el.type === SlidingTabs)!.props
+      const original =
+        'craggemini_persona_preset' in server
+          ? 'official_full'
+          : (server.persona_preset ?? 'official_full')
+      expect(tabs().value).toBe(original)
+      const other = original === 'zero' ? 'official_full' : 'zero'
+      ;(tabs().onChange as (mode: string) => void)(other)
+      expect(tabs().value).toBe(other)
+      ;(tabs().onChange as (mode: string) => void)(original)
+      expect(JSON.stringify(draft)).toBe(JSON.stringify(server))
+    }
+  })
+
+  it.each(['official_full', 'zero'])(
+    'isolates the %s response and usage switch',
+    (preset) => {
+      const compat = {
+        craggemini_persona_preset: preset,
+        craggemini_system_prompt: 'shared operator policy',
+        usage_passthrough_presets: { zero: true, official_full: true },
+      }
+      const onChange = vi.fn()
+      const toggle = elements(CragGeminiPanel({ compat, onChange })).find(
+        (el) => el.props.id === `google-usage-passthrough-${preset}`
+      )
+      expect(toggle?.props.checked).toBe(false)
+      const change = toggle?.props.onCheckedChange as (checked: boolean) => void
+      change(true)
+      const next = onChange.mock.calls[0][0]
+      expect(next).toEqual({
+        ...compat,
+        craggemini_usage_passthrough_presets: { [preset]: true },
+      })
+      const html = renderToStaticMarkup(
+        <CragGeminiPanel compat={next} onChange={onChange} />
+      )
+      expect(html).toContain('打开隐藏system提示词回传,同时扣除计费')
+      expect(html.match(/回包遮罩 · 扣除计费/g)).toHaveLength(1)
+      expect(html).toContain('调用方提示词')
+    }
+  )
+
   it('omits the Google thoughtSignature toggle after moving it to Settings -> Thinking Signatures', () => {
     const toggle = elements(
       CragGeminiPanel({

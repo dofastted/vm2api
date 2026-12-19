@@ -1,6 +1,12 @@
+import { useState } from 'react'
 import type { HostStats } from '@/types/panel-overview'
 import { fmtBytes } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 
 function barColor(p: number): string {
   if (p >= 100) return 'var(--status-bad)'
@@ -56,34 +62,46 @@ export const HERO_HOST_COL_CLASS =
 
 /** 宿主资源列。对齐 index.html 的 `hostCol(host)`。 */
 export function HostColumn({ host }: { host: HostStats | undefined }) {
+  const [pressureOpen, setPressureOpen] = useState(false)
   const h = host || {}
   const cpu = Number(h.cpu_pct || 0)
   const mem = Number(h.mem_pct || 0)
   const heap = h.heap_total ? ((h.heap_used || 0) / h.heap_total) * 100 : 0
-  const title = `${h.cpu_count || 0} 核 · load ${h.load1 != null ? Number(h.load1).toFixed(2) : '—'} · ${fmtBytes(h.mem_used)}/${fmtBytes(h.mem_total)} · up ${relMs((h.proc_uptime || 0) * 1000)}`
+  const metaText = `${h.cpu_count || 0} 核 · load ${h.load1 != null ? Number(h.load1).toFixed(2) : '—'} · ${fmtBytes(h.mem_used)}/${fmtBytes(h.mem_total)} · up ${relMs((h.proc_uptime || 0) * 1000)}`
+  const pressureNote =
+    h.memory_pressure?.level === 'critical'
+      ? '可用内存告急：本机不再接新对话，已有对话照常'
+      : '可用内存低于阈值：新对话优先派到其他机器，已有对话照常'
   return (
-    <div className={HERO_HOST_COL_CLASS} title={title}>
+    <div className={HERO_HOST_COL_CLASS}>
       <HostRow label='CPU' value={cpu} valueText={`${cpu.toFixed(0)}%`} />
       <HostRow label='内存' value={mem} valueText={`${mem.toFixed(0)}%`} />
       {h.memory_pressure && h.memory_pressure.level !== 'ok' ? (
-        <div
-          className={cn(
-            'text-[11px] font-medium',
-            h.memory_pressure.level === 'critical'
-              ? 'text-[color:var(--status-bad)]'
-              : 'text-[color:var(--status-warn)]'
-          )}
-          title={
-            h.memory_pressure.level === 'critical'
-              ? '可用内存告急：本机不再接新对话，已有对话照常'
-              : '可用内存低于阈值：新对话优先派到其他机器，已有对话照常'
-          }
-        >
-          {h.memory_pressure.level === 'critical' ? '内存告急' : '内存紧张'} ·
-          可用 {(h.memory_pressure.ratio * 100).toFixed(0)}%
-        </div>
+        <Tooltip open={pressureOpen} onOpenChange={setPressureOpen}>
+          <TooltipTrigger asChild>
+            <button
+              type='button'
+              onClick={() => setPressureOpen((o) => !o)}
+              className={cn(
+                'relative cursor-help rounded-xs text-left text-[11px] font-medium underline decoration-dotted underline-offset-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:inset-x-0 pointer-coarse:after:-inset-y-2',
+                h.memory_pressure.level === 'critical'
+                  ? 'text-[color:var(--status-bad)]'
+                  : 'text-[color:var(--status-warn)]'
+              )}
+            >
+              {h.memory_pressure.level === 'critical' ? '内存告急' : '内存紧张'}{' '}
+              · 可用 {(h.memory_pressure.ratio * 100).toFixed(0)}%
+            </button>
+          </TooltipTrigger>
+          <TooltipContent className='max-w-xs text-xs'>
+            {pressureNote}
+          </TooltipContent>
+        </Tooltip>
       ) : null}
       <HostRow label='进程' value={heap} valueText={fmtBytes(h.rss)} />
+      <div className='text-[11px] leading-snug text-muted-foreground tabular-nums'>
+        {metaText}
+      </div>
     </div>
   )
 }

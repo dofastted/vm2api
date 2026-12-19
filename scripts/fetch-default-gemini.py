@@ -27,9 +27,12 @@ if str(_SCRIPT_DIR) not in sys.path:
 from gemini_agy_patch import (
     AGY_DEFAULT_VERSION,
     AGY_SUPPORTED,
+    agy_version_ge,
     classify_agy,
     file_sha256,
     patch_agy as apply_agy_eligibility_patch,
+    pin_requires_patch,
+    resolve_payload_agy_requirement,
 )
 
 DEFAULT_BROKER_URL = "https://dl.vm2api.org"
@@ -625,8 +628,63 @@ def download_agy_archive(opener, pin, dest):
             raise RuntimeError(f"download agy {pin['version']} from {url}: {error}") from error
 
 
+def _read_payload_manifest(path, *, strict=True):
+    if path is None:
+        return None
+    target = Path(path)
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if strict:
+            raise ValueError(f"payload manifest not found: {target}") from None
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_MANIFEST_SIZE:
+            raise ValueError(f"invalid payload manifest file: {target}")
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            fd = -1
+            data = json.load(stream)
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        if strict:
+            raise ValueError(f"invalid payload manifest {target}: {error}") from error
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not isinstance(data, dict):
+        if strict:
+            raise ValueError(f"payload manifest must be a JSON object: {target}")
+        return None
+    return data
+
+
+def _resolve_agy_plan(payload_manifest=None, explicit_version=None):
+    min_version, target_version = resolve_payload_agy_requirement(
+        payload_manifest,
+        supported=AGY_SUPPORTED,
+        default_version=AGY_DEFAULT_VERSION,
+    )
+    if explicit_version is not None:
+        if explicit_version not in AGY_SUPPORTED:
+            raise ValueError(f"unsupported agy version: {explicit_version!r}")
+        if min_version is not None and agy_version_ge(explicit_version, min_version) is not True:
+            raise ValueError(
+                f"requested agy version {explicit_version} is below payload min_agy_version {min_version}"
+            )
+        return min_version, explicit_version, explicit_version
+    return min_version, None, target_version
+
+
 def ensure_agy_patched(agy_path):
     agy_path = Path(agy_path)
+    status = classify_agy(agy_path)
+    if status["supported"] and not pin_requires_patch(AGY_SUPPORTED[status["version"]]):
+        print(
+            f"Verified stock Antigravity CLI {status['version']} (unmodified): {agy_path.name}",
+            flush=True,
+        )
+        return {"changed": False, "state": "stock", "version": status["version"]}
     if not _is_elf_file(agy_path):
         return {"changed": False, "state": "skipped"}
     result = apply_agy_eligibility_patch(agy_path, create_backup=False)
@@ -638,7 +696,7 @@ def ensure_agy_patched(agy_path):
     return result
 
 
-def reuse_verified_agy(source_path, dest, *, expected_version=None):
+def reuse_verified_agy(source_path, dest, *, expected_version=None, min_version=None):
     if source_path is None:
         return False
     try:
@@ -664,7 +722,11 @@ def reuse_verified_agy(source_path, dest, *, expected_version=None):
                 digest.update(chunk)
                 output.write(chunk)
         status = classify_agy(dest, sha256=digest.hexdigest())
-        if status["supported"] and (expected_version is None or status["version"] == expected_version):
+        if (
+            status["supported"]
+            and (expected_version is None or status["version"] == expected_version)
+            and (min_version is None or agy_version_ge(status["version"], min_version) is True)
+        ):
             return True
         dest.unlink()
         return False
@@ -703,9 +765,10 @@ def install_pinned_agy(dest, version=None, *, archive=None, opener=None, patch_a
         extract_agy(archive, staged_agy)
         if file_sha256(staged_agy) != pin["unpatched_sha256"]:
             raise ValueError("unpatched agy SHA-256 does not match pin")
-        patch_agy(staged_agy)
-        if file_sha256(staged_agy) != pin["patched_sha256"]:
-            raise ValueError("patched agy SHA-256 does not match pin")
+        if pin_requires_patch(pin):
+            patch_agy(staged_agy)
+            if file_sha256(staged_agy) != pin["patched_sha256"]:
+                raise ValueError("patched agy SHA-256 does not match pin")
         os.chmod(staged_agy, 0o755)
         installed_ver = detect_agy_version(staged_agy)
         if installed_ver is not None and installed_ver != version:
@@ -716,13 +779,180 @@ def install_pinned_agy(dest, version=None, *, archive=None, opener=None, patch_a
     return version
 
 
-def _prepare_agy(dest, reuse_agy, version, archive, opener, patch_agy):
-    if reuse_verified_agy(reuse_agy, dest, expected_version=version):
-        patch_agy(dest)
+def _prepare_agy(dest, reuse_agy, version, archive, opener, patch_agy, *, payload_manifest=None):
+    min_version, expected_version, install_version = _resolve_agy_plan(
+        payload_manifest, version
+    )
+    if reuse_verified_agy(
+        reuse_agy,
+        dest,
+        expected_version=expected_version,
+        min_version=min_version,
+    ):
+        reused = classify_agy(dest)
+        if reused["supported"] and pin_requires_patch(AGY_SUPPORTED[reused["version"]]):
+            patch_agy(dest)
     else:
-        install_pinned_agy(dest, version, archive=archive, opener=opener, patch_agy=patch_agy)
+        install_pinned_agy(
+            dest, install_version, archive=archive, opener=opener, patch_agy=patch_agy
+        )
     # Cached members must satisfy check_cached's private-file policy on reuse.
     os.chmod(dest, 0o700)
+
+
+def _inspect_trusted_agy_candidate(path):
+    if path is None:
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022
+            or not 0 < info.st_size <= MAX_MEMBER_SIZE
+        ):
+            return None
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            while chunk := stream.read(CHUNK_SIZE):
+                digest.update(chunk)
+        return classify_agy(path, sha256=digest.hexdigest())
+    except (OSError, ValueError):
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def sync_payload_agy(
+    dest,
+    *,
+    payload_manifest=None,
+    reuse_agy=None,
+    version=None,
+    archive=None,
+    opener=None,
+    patch_agy=ensure_agy_patched,
+    check_only=False,
+):
+    """Ensure `dest` holds a verified `agy` binary satisfying `payload_manifest`."""
+    dest = Path(dest)
+    if not dest.is_absolute() or not dest.name or ".." in dest.parts:
+        raise ValueError("--dest must be an absolute file path for --agy-only")
+    manifest = (
+        payload_manifest
+        if isinstance(payload_manifest, dict)
+        else _read_payload_manifest(payload_manifest, strict=True)
+        if payload_manifest is not None
+        else None
+    )
+    min_version, expected_version, install_version = _resolve_agy_plan(manifest, version)
+    candidate = Path(reuse_agy) if reuse_agy is not None else dest
+    status = _inspect_trusted_agy_candidate(candidate)
+    present_version = status["version"] if status is not None else None
+    acceptable = (
+        status is not None
+        and status["supported"]
+        and (expected_version is None or status["version"] == expected_version)
+        and (min_version is None or agy_version_ge(status["version"], min_version) is True)
+    )
+    if acceptable:
+        pin = AGY_SUPPORTED[status["version"]]
+        needs_patch = pin_requires_patch(pin) and not status["patched"]
+        if check_only:
+            ok = not needs_patch and status["executable"]
+            return {
+                "ok": ok,
+                "action": "reused" if ok else "needs_patch",
+                "version": status["version"],
+                "previous_version": status["version"],
+                "target_version": install_version,
+                "min_version": min_version,
+            }
+        if not needs_patch:
+            same_file = False
+            try:
+                same_file = os.path.lexists(dest) and os.path.samefile(candidate, dest)
+            except OSError:
+                same_file = False
+            if same_file:
+                if not status["executable"]:
+                    os.chmod(dest, 0o755)
+                return {
+                    "ok": True,
+                    "action": "reused",
+                    "version": status["version"],
+                    "previous_version": status["version"],
+                    "target_version": install_version,
+                    "min_version": min_version,
+                }
+            with tempfile.TemporaryDirectory(prefix=".agy-sync-", dir=dest.parent) as staging:
+                staged_agy = Path(staging) / "agy"
+                if not reuse_verified_agy(
+                    candidate,
+                    staged_agy,
+                    expected_version=status["version"],
+                    min_version=min_version,
+                ):
+                    raise RuntimeError("candidate agy changed during copy")
+                os.chmod(staged_agy, 0o755)
+                os.replace(staged_agy, dest)
+            return {
+                "ok": True,
+                "action": "reused",
+                "version": status["version"],
+                "previous_version": status["version"],
+                "target_version": install_version,
+                "min_version": min_version,
+            }
+        with tempfile.TemporaryDirectory(prefix=".agy-sync-", dir=dest.parent) as staging:
+            staged_agy = Path(staging) / "agy"
+            if not reuse_verified_agy(
+                candidate,
+                staged_agy,
+                expected_version=status["version"],
+                min_version=min_version,
+            ):
+                raise RuntimeError("candidate agy changed during patch staging")
+            patch_agy(staged_agy)
+            if file_sha256(staged_agy) != pin["patched_sha256"]:
+                raise ValueError("patched agy SHA-256 does not match pin")
+            os.chmod(staged_agy, 0o755)
+            os.replace(staged_agy, dest)
+        return {
+            "ok": True,
+            "action": "patched",
+            "version": status["version"],
+            "previous_version": status["version"],
+            "target_version": install_version,
+            "min_version": min_version,
+        }
+
+    if check_only:
+        return {
+            "ok": False,
+            "action": "needs_upgrade" if os.path.lexists(candidate) else "needs_install",
+            "version": present_version,
+            "previous_version": present_version,
+            "target_version": install_version,
+            "min_version": min_version,
+        }
+    installed_version = install_pinned_agy(
+        dest, install_version, archive=archive, opener=opener, patch_agy=patch_agy
+    )
+    return {
+        "ok": True,
+        "action": "upgraded" if os.path.lexists(candidate) else "installed",
+        "version": installed_version,
+        "previous_version": present_version,
+        "target_version": install_version,
+        "min_version": min_version,
+    }
 
 
 def extract_agy(archive, output):
@@ -829,7 +1059,36 @@ def prepare(
         if os.path.lexists(dest):
             try:
                 check_cached(dest, assets)
-                patch_agy(dest / "agy")
+                cached_manifest = _read_payload_manifest(dest / "manifest.json", strict=False)
+                min_version, expected_version, install_version = _resolve_agy_plan(
+                    cached_manifest, agy_version
+                )
+                cached_agy = dest / "agy"
+                cached_status = classify_agy(cached_agy)
+                cached_ok = (
+                    cached_status["supported"]
+                    and (expected_version is None or cached_status["version"] == expected_version)
+                    and (
+                        min_version is None
+                        or agy_version_ge(cached_status["version"], min_version) is True
+                    )
+                )
+                if cached_ok:
+                    if pin_requires_patch(AGY_SUPPORTED[cached_status["version"]]):
+                        patch_agy(cached_agy)
+                        os.chmod(cached_agy, 0o700)
+                else:
+                    active_opener = (
+                        opener if opener is not None else build_opener(HttpsRedirects())
+                    )
+                    install_pinned_agy(
+                        cached_agy,
+                        install_version,
+                        archive=agy_archive,
+                        opener=active_opener,
+                        patch_agy=patch_agy,
+                    )
+                    os.chmod(cached_agy, 0o700)
                 verify(dest, version)
             except (
                 OSError,
@@ -866,7 +1125,16 @@ def prepare(
                     **assets[name],
                     auth_token=resolved_token,
                 )
-            _prepare_agy(stage / "agy", reuse_agy, agy_version, agy_archive, active_opener, patch_agy)
+            staged_manifest = _read_payload_manifest(stage / "manifest.json", strict=False)
+            _prepare_agy(
+                stage / "agy",
+                reuse_agy,
+                agy_version,
+                agy_archive,
+                active_opener,
+                patch_agy,
+                payload_manifest=staged_manifest,
+            )
             verify(stage, version)
             stage.rename(dest)
     finally:
@@ -960,7 +1228,15 @@ def prepare_remote_tag(
                     expected_sha256=sha_map[name],
                     auth_token=resolved_token,
                 )
-            _prepare_agy(stage / "agy", reuse_agy, agy_version, agy_archive, active_opener, patch_agy)
+            _prepare_agy(
+                stage / "agy",
+                reuse_agy,
+                agy_version,
+                agy_archive,
+                active_opener,
+                patch_agy,
+                payload_manifest=manifest,
+            )
             verify(stage, version)
             stage.rename(dest)
     finally:
@@ -980,12 +1256,32 @@ def main():
     parser.add_argument("--agy-only", action="store_true")
     parser.add_argument("--agy-version", choices=AGY_SUPPORTED)
     parser.add_argument("--agy-archive", type=Path)
+    parser.add_argument("--payload-manifest", type=Path, default=None)
+    parser.add_argument("--check-only", action="store_true")
     args = parser.parse_args()
     try:
         if sys.platform != "linux" or platform.machine() not in ("x86_64", "amd64"):
             raise RuntimeError("default Gemini payload requires Linux amd64")
         os.umask(0o077)
         if args.agy_only:
+            if args.payload_manifest is not None or args.reuse_agy is not None or args.check_only:
+                outcome = sync_payload_agy(
+                    args.dest,
+                    payload_manifest=args.payload_manifest,
+                    reuse_agy=args.reuse_agy,
+                    version=args.agy_version,
+                    archive=args.agy_archive,
+                    check_only=args.check_only,
+                )
+                if args.check_only:
+                    return 0 if outcome["ok"] else 10
+                if outcome["action"] == "upgraded" and outcome.get("previous_version"):
+                    print(
+                        f"Upgraded Antigravity CLI {outcome['previous_version']} -> {outcome['version']}: {args.dest}"
+                    )
+                else:
+                    print(f"Verified Antigravity CLI {outcome['version']}: {args.dest}")
+                return 0
             version = install_pinned_agy(args.dest, args.agy_version, archive=args.agy_archive)
             print(f"Verified Antigravity CLI {version}: {args.dest}")
             return 0

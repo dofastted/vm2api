@@ -94,6 +94,9 @@ describe('outbound request header provenance', () => {
     expect(html).toContain('1234')
     expect(html).toContain('槽位入站请求头（中间值）')
     expect(html).toContain('凭证已脱敏')
+    expect(html).toContain('role="group" aria-label="原始数据分段"')
+    expect(html).toContain('aria-pressed="true"')
+    expect(html).toContain('aria-pressed="false"')
   })
 
   it('shows unavailable rather than presenting the envelope as final', () => {

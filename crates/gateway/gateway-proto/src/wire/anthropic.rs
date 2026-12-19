@@ -1338,8 +1338,15 @@ pub fn is_top_system_boilerplate_text(text: &str, _verified_official: bool) -> b
     if core.is_empty() {
         return true;
     }
-    // If stripping official/near-CC sections leaves surviving custom text (mixed block),
-    // classify as CustomSystem so downstream strips ONLY the CC sections and keeps custom text!
+    // Fast pure-official whole-block check BEFORE partial stripping: a pure official CC block
+    // (no clone signature, no custom H1 sections, no non-memory code fences — even containing
+    // `# Memory`'s markdown frontmatter fence) is classified as `TopSystemBoilerplate` directly.
+    if crate::body_prep::is_pure_official_cc_system_block(core) {
+        return true;
+    }
+    // If stripping official/near-CC/Cowork/Desktop sections leaves surviving custom text (mixed
+    // block), classify as CustomSystem so downstream strips ONLY the official sections and keeps
+    // custom text; if nothing survives, classify as TopSystemBoilerplate.
     if let Some(remaining) = crate::body_prep::strip_near_cc_prompts_and_identities(core) {
         if !remaining.trim().is_empty() {
             return false;
@@ -1469,12 +1476,14 @@ fn is_leading_boilerplate_prefix_line(line: &str) -> bool {
     matches!(
         normalized,
         "you are claude code, anthropic's official cli for claude"
+            | "you are an agent for claude code, anthropic's official cli for claude"
             | "you are claude code, anthropic's official cli for claude, running within the claude agent sdk"
             | "you are a claude agent, built on anthropic's claude agent sdk"
             | "you are claude code, built on anthropic's claude agent sdk"
             | "you are anthropic claude agent sdk"
             | "you are claude agent sdk"
             | "you are claude agent sdk running inside claude-desktop"
+            | "you are an interactive agent that helps users according to your \"output style\", which describes how you should respond to user queries"
     )
 }
 
@@ -1567,6 +1576,21 @@ pub fn strip_official_boilerplate_from_text(raw_text: &str) -> Option<String> {
 }
 
 fn strip_official_boilerplate_from_text_uncached(raw_text: &str) -> Option<String> {
+    let billing_cleaned = crate::body_prep::strip_billing_lines_from_text(raw_text);
+    let pre_trimmed = billing_cleaned.trim();
+    if pre_trimmed.is_empty() {
+        return (billing_cleaned != raw_text).then(String::new);
+    }
+    if crate::inbound::text_matches_clone_signature(pre_trimmed).is_none() {
+        let (_, pre_rest) = split_leading_official_prefix_lines(pre_trimmed);
+        let pre_effective = pre_rest.trim();
+        if pre_effective.is_empty()
+            || crate::body_prep::is_pure_official_cc_system_block(pre_effective)
+            || is_agy_cli_identity_text(pre_effective)
+        {
+            return Some(String::new());
+        }
+    }
     let near_cc_cleaned = crate::body_prep::strip_near_cc_prompts_and_identities(raw_text);
     let working = near_cc_cleaned.as_deref().unwrap_or(raw_text);
     let trimmed = working.trim();

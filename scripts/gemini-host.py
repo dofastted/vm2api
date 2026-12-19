@@ -8609,6 +8609,13 @@ class Host:
                 f"请在宿主机运行 prepare-gemini，将自动换为已验证版本（默认 {AGY_DEFAULT_VERSION}）",
                 file=sys.stderr,
             )
+        elif state == "stock":
+            ver = patch_info.get("version") or ""
+            label = f" {ver}" if ver else ""
+            print(
+                f"Gemini agy CLI{label} verified (unmodified official binary)",
+                file=sys.stderr,
+            )
         elif state == "patched":
             print(
                 f"Gemini agy CLI eligibility patch verified (patched @ 0x{patch_info['offset']:x})",

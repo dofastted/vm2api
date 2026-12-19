@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import type {
   NotifyAntiNoiseConfig,
@@ -38,7 +38,7 @@ import {
   notifyEfficiencyQueryOptions,
   notifyQueryOptions,
 } from '@/features/settings/queries'
-import { settleInt, typingInt } from './int-input'
+import { handleRovingKeyDown, settleInt, typingInt } from './int-input'
 import {
   type AuditFilterKey,
   NotifyAuditTable,
@@ -457,6 +457,7 @@ export function NotifyPane({
   defaultTab?: NotifyTabKey
 }) {
   const [activeTab, setActiveTab] = useState<NotifyTabKey>(defaultTab)
+  const tabBaseId = useId()
   const [range, setRange] = useState<'24h' | '7d' | '30d'>('24h')
   const [auditFilter, setAuditFilter] = useState<AuditFilterKey>('')
   const [selectedAudit, setSelectedAudit] = useState<NotifyDeliveryItem | null>(
@@ -696,33 +697,47 @@ export function NotifyPane({
         <Card
           className={
             failedCount > 0
-              ? 'cursor-pointer border-destructive/40 transition-colors hover:bg-destructive/5'
+              ? 'border-destructive/40 transition-colors hover:bg-destructive/5'
               : ''
           }
-          onClick={() => {
-            if (failedCount > 0) {
-              setAuditFilter('failed')
-              setActiveTab('channels')
-            }
-          }}
         >
-          <CardContent className='p-3.5'>
-            <div className='text-xs text-muted-foreground'>送达成功率</div>
-            <div
-              className='mt-1.5 text-xl font-semibold tracking-tight tabular-nums'
-              style={{
-                color:
-                  failedCount > 0 ? 'var(--status-bad)' : 'var(--status-ok)',
+          {failedCount > 0 ? (
+            <button
+              type='button'
+              className='block w-full rounded-xl text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
+              aria-label={`送达成功率 ${successPct.toFixed(1)}%，失败 ${failedCount} 次，点击查看失败日志`}
+              onClick={() => {
+                setAuditFilter('failed')
+                setActiveTab('channels')
               }}
             >
-              {successPct.toFixed(1)}%
-            </div>
-            <div className='mt-1 text-[11px] text-muted-foreground tabular-nums'>
-              {failedCount > 0
-                ? `失败 ${failedCount} 次 · 点击查看失败日志`
-                : '无发送失败记录'}
-            </div>
-          </CardContent>
+              <CardContent className='p-3.5'>
+                <div className='text-xs text-muted-foreground'>送达成功率</div>
+                <div
+                  className='mt-1.5 text-xl font-semibold tracking-tight tabular-nums'
+                  style={{ color: 'var(--status-bad)' }}
+                >
+                  {successPct.toFixed(1)}%
+                </div>
+                <div className='mt-1 text-[11px] text-muted-foreground tabular-nums'>
+                  失败 {failedCount} 次 · 点击查看失败日志
+                </div>
+              </CardContent>
+            </button>
+          ) : (
+            <CardContent className='p-3.5'>
+              <div className='text-xs text-muted-foreground'>送达成功率</div>
+              <div
+                className='mt-1.5 text-xl font-semibold tracking-tight tabular-nums'
+                style={{ color: 'var(--status-ok)' }}
+              >
+                {successPct.toFixed(1)}%
+              </div>
+              <div className='mt-1 text-[11px] text-muted-foreground tabular-nums'>
+                无发送失败记录
+              </div>
+            </CardContent>
+          )}
         </Card>
 
         <Card>
@@ -853,14 +868,26 @@ export function NotifyPane({
         role='tablist'
         aria-label='通知工作台分区'
       >
-        {TABS.map((tab) => (
+        {TABS.map((tab, idx) => (
           <button
             key={tab.key}
+            id={`${tabBaseId}-tab-${tab.key}`}
             type='button'
             role='tab'
+            tabIndex={activeTab === tab.key ? 0 : -1}
+            aria-controls={`${tabBaseId}-panel-${tab.key}`}
             aria-selected={activeTab === tab.key}
             onClick={() => setActiveTab(tab.key)}
-            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring ${
+            onKeyDown={(e) =>
+              handleRovingKeyDown(
+                e,
+                TABS.map((t) => t.key),
+                idx,
+                setActiveTab,
+                false
+              )
+            }
+            className={`min-h-8 rounded-md px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring pointer-coarse:min-h-11 ${
               activeTab === tab.key
                 ? 'bg-primary text-primary-foreground shadow-xs'
                 : 'text-muted-foreground hover:bg-muted hover:text-foreground'
@@ -873,7 +900,12 @@ export function NotifyPane({
 
       {/* Tab 1: Efficiency Overview */}
       {activeTab === 'overview' ? (
-        <div className='animate-settings-pane-in'>
+        <div
+          id={`${tabBaseId}-panel-overview`}
+          role='tabpanel'
+          aria-labelledby={`${tabBaseId}-tab-overview`}
+          className='animate-settings-pane-in'
+        >
           <NotifyEfficiencyPanel
             range={range}
             onRangeChange={setRange}
@@ -895,7 +927,12 @@ export function NotifyPane({
 
       {/* Tab 2: Scheduled Reports & Live Preview */}
       {activeTab === 'reports' ? (
-        <div className='animate-settings-pane-in grid gap-4 xl:grid-cols-12'>
+        <div
+          id={`${tabBaseId}-panel-reports`}
+          role='tabpanel'
+          aria-labelledby={`${tabBaseId}-tab-reports`}
+          className='animate-settings-pane-in grid gap-4 xl:grid-cols-12'
+        >
           <div className='space-y-4 xl:col-span-6'>
             {(
               [
@@ -920,7 +957,7 @@ export function NotifyPane({
               const nextAt = status.data?.next_reports?.[item.key]
               return (
                 <Card key={item.key}>
-                  <CardHeader className='flex flex-row items-center justify-between gap-2 pb-2'>
+                  <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 pb-2'>
                     <div>
                       <CardTitle className='text-sm font-medium'>
                         {item.title}
@@ -940,8 +977,8 @@ export function NotifyPane({
                       disabled={sendReport.isPending}
                       onClick={() => sendReport.mutate(item.key)}
                     >
-                      <Send className='mr-1.5 h-3.5 w-3.5' />
-                      立即发送一次
+                      <Send className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
+                      立即发送一次<span className='sr-only'> {item.title}</span>
                     </Button>
                   </CardHeader>
                   <CardContent className='divide-y'>
@@ -1007,7 +1044,12 @@ export function NotifyPane({
 
       {/* Tab 3: Alert Thresholds & Anti-Noise Policy */}
       {activeTab === 'rules' ? (
-        <div className='animate-settings-pane-in space-y-4'>
+        <div
+          id={`${tabBaseId}-panel-rules`}
+          role='tabpanel'
+          aria-labelledby={`${tabBaseId}-tab-rules`}
+          className='animate-settings-pane-in space-y-4'
+        >
           <Card>
             <CardHeader>
               <CardTitle>通知总闸与 7 级防噪策略</CardTitle>
@@ -1175,7 +1217,7 @@ export function NotifyPane({
               >
                 <Input
                   aria-label='控制台地址'
-                  className='w-full min-w-56 sm:w-80'
+                  className='w-full max-w-full min-w-0 sm:w-80'
                   maxLength={200}
                   placeholder='https://panel.example.com/cc'
                   value={config.console_url}
@@ -1512,9 +1554,14 @@ export function NotifyPane({
 
       {/* Tab 4: Channels & Delivery Audit Log */}
       {activeTab === 'channels' ? (
-        <div className='animate-settings-pane-in space-y-4'>
+        <div
+          id={`${tabBaseId}-panel-channels`}
+          role='tabpanel'
+          aria-labelledby={`${tabBaseId}-tab-channels`}
+          className='animate-settings-pane-in space-y-4'
+        >
           <Card>
-            <CardHeader className='flex flex-row items-center justify-between gap-3'>
+            <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3'>
               <CardTitle>Telegram Bot（单向高质量推送）</CardTitle>
               <Button
                 variant='outline'
@@ -1522,7 +1569,8 @@ export function NotifyPane({
                 loading={testTelegram.isPending}
                 onClick={() => testTelegram.mutate()}
               >
-                发送测试
+                <Send className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
+                发送测试<span className='sr-only'> Telegram</span>
               </Button>
             </CardHeader>
             <CardContent className='divide-y'>
@@ -1546,7 +1594,7 @@ export function NotifyPane({
               >
                 <Input
                   aria-label='Bot token'
-                  className='w-full min-w-56 sm:w-80'
+                  className='w-full max-w-full min-w-0 sm:w-80'
                   type='password'
                   autoComplete='new-password'
                   maxLength={500}
@@ -1565,7 +1613,7 @@ export function NotifyPane({
               >
                 <Input
                   aria-label='Chat ID'
-                  className='w-full min-w-56 sm:w-80'
+                  className='w-full max-w-full min-w-0 sm:w-80'
                   maxLength={80}
                   placeholder='-100…'
                   value={telegram.chat_id}
@@ -1599,7 +1647,7 @@ export function NotifyPane({
               >
                 <Input
                   aria-label='Telegram 代理地址'
-                  className='w-full min-w-56 font-mono text-xs sm:w-80'
+                  className='w-full max-w-full min-w-0 font-mono text-xs sm:w-80'
                   maxLength={500}
                   placeholder='socks5h://127.0.0.1:1080'
                   value={telegram.proxy_url || ''}
@@ -1627,7 +1675,7 @@ export function NotifyPane({
           </Card>
 
           <Card>
-            <CardHeader className='flex flex-row items-center justify-between gap-3'>
+            <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3'>
               <CardTitle>企业微信群机器人</CardTitle>
               <Button
                 variant='outline'
@@ -1635,7 +1683,8 @@ export function NotifyPane({
                 loading={testWecom.isPending}
                 onClick={() => testWecom.mutate()}
               >
-                发送测试
+                <Send className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
+                发送测试<span className='sr-only'> 企业微信</span>
               </Button>
             </CardHeader>
             <CardContent className='divide-y'>
@@ -1656,7 +1705,7 @@ export function NotifyPane({
               >
                 <Input
                   aria-label='企业微信 Webhook'
-                  className='w-full min-w-56 sm:w-80'
+                  className='w-full max-w-full min-w-0 sm:w-80'
                   type='password'
                   autoComplete='new-password'
                   maxLength={500}
@@ -1682,7 +1731,7 @@ export function NotifyPane({
           </Card>
 
           <Card>
-            <CardHeader className='flex flex-row items-center justify-between gap-3'>
+            <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3'>
               <CardTitle>飞书 / Lark 群自定义机器人</CardTitle>
               <Button
                 variant='outline'
@@ -1690,7 +1739,8 @@ export function NotifyPane({
                 loading={testFeishu.isPending}
                 onClick={() => testFeishu.mutate()}
               >
-                发送测试
+                <Send className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
+                发送测试<span className='sr-only'> 飞书</span>
               </Button>
             </CardHeader>
             <CardContent className='divide-y'>
@@ -1711,7 +1761,7 @@ export function NotifyPane({
               >
                 <Input
                   aria-label='飞书 Webhook'
-                  className='w-full min-w-56 sm:w-80'
+                  className='w-full max-w-full min-w-0 sm:w-80'
                   type='password'
                   autoComplete='new-password'
                   maxLength={500}
@@ -1729,7 +1779,7 @@ export function NotifyPane({
               <SettingRow label='签名密钥' desc='群机器人启用签名校验时填写'>
                 <Input
                   aria-label='飞书签名密钥'
-                  className='w-full min-w-56 sm:w-80'
+                  className='w-full max-w-full min-w-0 sm:w-80'
                   type='password'
                   autoComplete='new-password'
                   placeholder={
@@ -1759,7 +1809,7 @@ export function NotifyPane({
           </Card>
 
           <Card>
-            <CardHeader className='flex flex-row items-center justify-between gap-3'>
+            <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3'>
               <CardTitle>钉钉群自定义机器人</CardTitle>
               <Button
                 variant='outline'
@@ -1767,7 +1817,8 @@ export function NotifyPane({
                 loading={testDingtalk.isPending}
                 onClick={() => testDingtalk.mutate()}
               >
-                发送测试
+                <Send className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
+                发送测试<span className='sr-only'> 钉钉</span>
               </Button>
             </CardHeader>
             <CardContent className='divide-y'>
@@ -1788,7 +1839,7 @@ export function NotifyPane({
               >
                 <Input
                   aria-label='钉钉 Webhook'
-                  className='w-full min-w-56 sm:w-80'
+                  className='w-full max-w-full min-w-0 sm:w-80'
                   type='password'
                   autoComplete='new-password'
                   maxLength={500}
@@ -1809,7 +1860,7 @@ export function NotifyPane({
               >
                 <Input
                   aria-label='钉钉加签密钥'
-                  className='w-full min-w-56 sm:w-80'
+                  className='w-full max-w-full min-w-0 sm:w-80'
                   type='password'
                   autoComplete='new-password'
                   placeholder={
@@ -1848,7 +1899,7 @@ export function NotifyPane({
           </Card>
 
           <Card>
-            <CardHeader className='flex flex-row items-center justify-between gap-3'>
+            <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3'>
               <CardTitle>邮件通知（SMTP）</CardTitle>
               <Button
                 variant='outline'
@@ -1856,7 +1907,8 @@ export function NotifyPane({
                 loading={testEmail.isPending}
                 onClick={() => testEmail.mutate()}
               >
-                发送测试
+                <Send className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
+                发送测试<span className='sr-only'> 邮件</span>
               </Button>
             </CardHeader>
             <CardContent className='divide-y'>
@@ -1870,7 +1922,7 @@ export function NotifyPane({
               <SettingRow label='SMTP 服务器' desc='例如 smtp.example.com'>
                 <Input
                   aria-label='SMTP 服务器'
-                  className='w-full min-w-56 sm:w-80'
+                  className='w-full max-w-full min-w-0 sm:w-80'
                   maxLength={200}
                   placeholder='smtp.example.com'
                   value={email.host}
@@ -1903,7 +1955,7 @@ export function NotifyPane({
               <SettingRow label='SMTP 用户名' desc='无需认证的中继服务器可留空'>
                 <Input
                   aria-label='SMTP 用户名'
-                  className='w-full min-w-56 sm:w-80'
+                  className='w-full max-w-full min-w-0 sm:w-80'
                   maxLength={200}
                   placeholder='alerts@example.com'
                   value={email.user}
@@ -1920,7 +1972,7 @@ export function NotifyPane({
               >
                 <Input
                   aria-label='SMTP 密码'
-                  className='w-full min-w-56 sm:w-80'
+                  className='w-full max-w-full min-w-0 sm:w-80'
                   type='password'
                   autoComplete='new-password'
                   maxLength={200}
@@ -1932,7 +1984,7 @@ export function NotifyPane({
               <SettingRow label='发件人地址' desc='留空默认使用 SMTP 用户名'>
                 <Input
                   aria-label='邮件发件人'
-                  className='w-full min-w-56 sm:w-80'
+                  className='w-full max-w-full min-w-0 sm:w-80'
                   maxLength={200}
                   placeholder='KIN 告警 <alerts@example.com>'
                   value={email.from}
@@ -1945,7 +1997,7 @@ export function NotifyPane({
               >
                 <Input
                   aria-label='邮件收件人'
-                  className='w-full min-w-56 sm:w-80'
+                  className='w-full max-w-full min-w-0 sm:w-80'
                   maxLength={500}
                   placeholder='ops@example.com, admin@example.com'
                   value={emailToText ?? email.to.join(', ')}

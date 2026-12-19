@@ -84,7 +84,9 @@ describe('overview cache wording', () => {
     expect(html).toContain('lg:w-55')
     expect(html.match(/mt-2 h-9 w-full/g)).toHaveLength(3)
     expect(html).toContain('sm:grid-cols-3')
-    expect(html).toContain('grid-cols-2 gap-3 xl:grid-cols-4')
+    expect(html).toContain(
+      'grid-cols-1 gap-3 min-[420px]:grid-cols-2 xl:grid-cols-4'
+    )
     expect(html).toContain('grid-cols-2 gap-px bg-border/60 xl:grid-cols-5')
   })
 })

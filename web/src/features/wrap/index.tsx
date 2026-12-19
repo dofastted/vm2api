@@ -38,7 +38,7 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { maintenanceQueryOptions } from '@/features/settings/gemini-maintenance'
 import {

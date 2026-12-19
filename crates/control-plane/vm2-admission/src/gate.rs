@@ -16,12 +16,20 @@ use crate::relay::RelayVerdict;
 use serde_json::{Map, Value, json};
 
 /// `req.apiKeyKind === 'master' && !!pinnedVmIdFromRequest(req)` (admin/resource-owner.mjs:168): a master key
-/// pinning a valid slot id with `x-kin-vm` is the panel's own diagnostics, not an inbound client.
+/// pinning a valid slot id is the panel's own diagnostics, not an inbound client.
 pub fn panel_diagnostics(is_master_key: bool, headers: &NodeHeaders) -> bool {
     if !is_master_key {
         return false;
     }
-    let pin = crate::js::trim(headers.get("x-kin-vm").unwrap_or(""));
+    let pin = ["x-kin-pin-vm", "x-kin-vm-id", "x-kin-vm", "x-vm2api-pin-vm"]
+        .into_iter()
+        .find_map(|name| {
+            headers
+                .get(name)
+                .map(crate::js::trim)
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or("");
     // isValidVmId: filename-safe and not reserved (vm/vm-file.mjs:23-33).
     let lower = pin.to_lowercase();
     !pin.is_empty()
@@ -322,4 +330,28 @@ pub fn desktop_probe_log() -> Value {
         "stop_reason": "end_turn",
         "final_state": "verified",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::panel_diagnostics;
+    use crate::headers::NodeHeaders;
+
+    #[test]
+    fn panel_diagnostics_accepts_all_valid_pin_header_aliases_for_master_only() {
+        for hdr in ["x-kin-pin-vm", "x-kin-vm-id", "x-kin-vm", "x-vm2api-pin-vm"] {
+            let mut headers = NodeHeaders::new();
+            headers.insert(hdr, "gemini-01");
+            assert!(panel_diagnostics(true, &headers), "expected {hdr} accepted");
+            assert!(!panel_diagnostics(false, &headers), "non-master must fail");
+        }
+        for invalid in ["", "create", "vm-chat", "../escape"] {
+            let mut headers = NodeHeaders::new();
+            headers.insert("x-kin-pin-vm", invalid);
+            assert!(
+                !panel_diagnostics(true, &headers),
+                "expected invalid pin {invalid:?} rejected"
+            );
+        }
+    }
 }

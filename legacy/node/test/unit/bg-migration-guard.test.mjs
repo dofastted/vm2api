@@ -664,11 +664,12 @@ test('live PG18 accepts 028_panel_sessions.sql via migration-guard CLI and appli
       })
       assert.equal(cli.status, 0, `stdout=${cli.stdout}\nstderr=${cli.stderr}`)
 
-      // Copy shipped migrations excluding 027_* to prove gap tolerance, then apply cleanly.
+      // Copy shipped migrations up to 028 excluding 027_* to prove gap tolerance, then apply
+      // cleanly (later migrations may index 027's tables, e.g. 041 on hourly_accounts).
       const migDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-mig-gap-'))
       t.after(() => fs.rmSync(migDir, { recursive: true, force: true }))
       for (const f of fs.readdirSync(PG_MIG_DIR)) {
-        if (/^\d+.*\.sql$/.test(f) && !f.startsWith('027_')) {
+        if (/^\d+.*\.sql$/.test(f) && !f.startsWith('027_') && Number(f.split('_')[0]) <= 28) {
           fs.copyFileSync(path.join(PG_MIG_DIR, f), path.join(migDir, f))
         }
       }

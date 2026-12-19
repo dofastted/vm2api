@@ -36,10 +36,13 @@ export function SettingsNav({ active }: { active: SettingsTabId }) {
   }, [active])
 
   useEffect(() => {
+    const reduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
     activeMobileRef.current?.scrollIntoView({
       inline: 'center',
       block: 'nearest',
-      behavior: 'smooth',
+      behavior: reduced ? 'auto' : 'smooth',
     })
   }, [active])
 

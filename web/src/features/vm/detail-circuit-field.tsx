@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { RotateCcw } from 'lucide-react'
@@ -7,11 +8,13 @@ import { cn } from '@/lib/utils'
 import { vmCircuit } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Field } from '@/features/vm/detail-section-primitives'
 
 /** 详情状态板里的 Claude 单元熔断行：状态、连续失败次数、恢复时间、手动重置。 */
 export function CircuitField({ vm, now: pageNow }: { vm: Vm; now: number }) {
   const qc = useQueryClient()
+  const [confirmReset, setConfirmReset] = useState(false)
   // 熔断窗口通常只有几十秒，页面 30s 心跳太粗；打开期间单独按秒走。
   const open = vm.circuit?.state === 'open'
   const tick = useNow(open ? 1000 : 60_000)
@@ -23,6 +26,7 @@ export function CircuitField({ vm, now: pageNow }: { vm: Vm; now: number }) {
         body: JSON.stringify({}),
       }),
     onSuccess: async () => {
+      setConfirmReset(false)
       toast.success('熔断已重置')
       await qc.invalidateQueries({ queryKey: ['panel', 'vms'] })
       await qc.invalidateQueries({ queryKey: ['panel', 'vm', vm.id] })
@@ -56,16 +60,26 @@ export function CircuitField({ vm, now: pageNow }: { vm: Vm; now: number }) {
         {c ? (
           <Button
             size='sm'
-            variant='ghost'
+            variant='destructive-outline'
             className='h-6 px-1.5 text-xs'
-            disabled={reset.isPending}
-            onClick={() => reset.mutate()}
+            loading={reset.isPending}
+            onClick={() => setConfirmReset(true)}
           >
             <RotateCcw className='size-3' />
-            重置
+            重置熔断
           </Button>
         ) : null}
       </div>
+      <ConfirmDialog
+        open={confirmReset}
+        onOpenChange={setConfirmReset}
+        title='重置熔断'
+        desc={`重置 ${vm.id} 熔断并放行，异常会再触发。`}
+        confirmText='重置熔断'
+        destructive
+        isLoading={reset.isPending}
+        handleConfirm={() => reset.mutate()}
+      />
     </Field>
   )
 }

@@ -344,6 +344,10 @@ export function SystemPromptPage() {
             className={brand === 'google' ? 'animate-prompt-pane-in' : 'hidden'}
           >
             <CragGeminiPanel
+              server={
+                routing.data?.compatibility as
+                  Record<string, unknown> | undefined
+              }
               compat={
                 (draft.compatibility as Record<string, unknown> | undefined) ||
                 {}

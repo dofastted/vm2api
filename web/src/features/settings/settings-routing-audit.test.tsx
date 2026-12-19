@@ -6,7 +6,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { LogsPane } from './logs-pane'
 import { SETTINGS_NAV_GROUPS, settingsTabId } from './navigation'
 import { OpenaiPane } from './openai-pane'
+import { PersonaTemplateEditor, VarsHint } from './persona-editors'
 import { PoolLivePanel } from './pool-live-panel'
+import { PoolPane } from './pool-pane'
 import { ProtocolPane } from './protocol-pane'
 import { PlatformAccountList } from './quota-controls'
 import { QuotaTierPane, RequestSizePane } from './quota-tier-pane'
@@ -39,6 +41,12 @@ import {
   validateLoggingDraft,
   validateRedactionDraft,
 } from './routing-draft'
+import {
+  ChipGroup,
+  DraftIntInput,
+  SliderSetting,
+  handleRovingKeyDown,
+} from './scheduler-controls'
 import { SettingsNav } from './settings-nav'
 import { StickyPane } from './sticky-pane'
 import { ThinkingSignaturesPane } from './thinking-signatures-pane'
@@ -482,6 +490,30 @@ describe('P2-06 & P2-07: QuotaTierPane exhaustion ordering and KIN_MAX_BODY ceil
     expect(html).toContain('KIN_MAX_BODY 上限（32 MiB）')
     expect(html).toContain('codex-kernel 在下次空闲请求时应用新上限')
   })
+
+  it.each([
+    [128, 128, true],
+    [128, undefined, true],
+    [128, 64, false],
+    [64, 128, false],
+  ] as const)(
+    'shows the CRAG SHM limit only above 64 MiB (setting %s, process %s)',
+    (configured, ceiling, visible) => {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <RequestSizePane
+            failover={{ max_request_mib: configured }}
+            maxBodyMib={ceiling}
+            onFailoverChange={() => {}}
+          />
+        </QueryClientProvider>
+      )
+      expect(html.includes('Claude CRAG 的 SHM 传输上限为 64 MiB')).toBe(
+        visible
+      )
+      if (visible) expect(html).toContain('128 MiB')
+    }
+  )
 })
 
 describe('P2-08: OpenaiPane catalog version validation and empty-on-blur fallback', () => {
@@ -1692,5 +1724,151 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
     for (const [, targetId] of labels) {
       expect(html).toContain(`id="${targetId}"`)
     }
+  })
+
+  it('wires SliderSetting thumb id/labelledby, ChipGroup roving tabIndex, and handleRovingKeyDown arrows', () => {
+    const sliderHtml = renderToStaticMarkup(
+      <SliderSetting
+        id='slider-test'
+        label='测试阈值'
+        value={30}
+        min={10}
+        max={60}
+        format={(v) => `${v}s`}
+        onChange={() => {}}
+      />
+    )
+    expect(sliderHtml).toContain('id="slider-test-label"')
+    expect(sliderHtml).toMatch(
+      /data-slot="slider-thumb"[^>]*id="slider-test"[^>]*aria-labelledby="slider-test-label"/
+    )
+
+    const chipHtml = renderToStaticMarkup(
+      <ChipGroup
+        label='模式选择'
+        value='b'
+        options={[
+          ['a', '选项 A'],
+          ['b', '选项 B'],
+          ['c', '选项 C'],
+        ]}
+        onChange={() => {}}
+      />
+    )
+    expect(chipHtml).toContain('role="radiogroup"')
+    expect(chipHtml).toMatch(
+      /aria-checked="true"[^>]*tabindex="0"|tabindex="0"[^>]*aria-checked="true"/
+    )
+    expect(chipHtml).toMatch(
+      /aria-checked="false"[^>]*tabindex="-1"|tabindex="-1"[^>]*aria-checked="false"/
+    )
+
+    const selected: string[] = []
+    const focusFirst = vi.fn()
+    const focusLast = vi.fn()
+    const mkEvent = (key: string) =>
+      ({
+        key,
+        preventDefault: vi.fn(),
+        currentTarget: {
+          closest: () => ({
+            querySelectorAll: () => [
+              { focus: focusFirst },
+              { focus: vi.fn() },
+              { focus: focusLast },
+            ],
+          }),
+        },
+      }) as unknown as React.KeyboardEvent<HTMLElement>
+
+    const evRight = mkEvent('ArrowRight')
+    handleRovingKeyDown(evRight, ['a', 'b', 'c'], 1, (v) => selected.push(v))
+    expect(evRight.preventDefault).toHaveBeenCalled()
+    expect(selected[0]).toBe('c')
+    expect(focusLast).toHaveBeenCalled()
+
+    const evWrap = mkEvent('ArrowLeft')
+    handleRovingKeyDown(evWrap, ['a', 'b', 'c'], 0, (v) => selected.push(v))
+    expect(selected[1]).toBe('c')
+  })
+
+  it('renders VarsHint as a definition list, binds PersonaBlockCard switches, and secures QuotaTierPane & PoolPane controls', () => {
+    const varsHtml = renderToStaticMarkup(
+      <VarsHint vars={[['billing', '账单占位']]} />
+    )
+    expect(varsHtml).toContain('<dl')
+    expect(varsHtml).toContain('{{billing}}')
+    expect(varsHtml).toContain('账单占位')
+    expect(varsHtml).not.toContain('title="账单占位"')
+
+    const editorHtml = renderToStaticMarkup(
+      <PersonaTemplateEditor
+        text='[{"id":"b1","type":"text","text":"hi"}]'
+        blocks={[{ id: 'b1', type: 'text', text: 'hi' }]}
+        hasErrors={false}
+        onTextChange={() => {}}
+        onBlocksChange={() => {}}
+      />
+    )
+    expect(editorHtml).toContain('border-destructive/45')
+    expect(editorHtml).toMatch(/<label[^>]*for="[^"]+-hide"[^>]*>遮罩<\/label>/)
+    expect(editorHtml).toMatch(/<label[^>]*for="[^"]+-drop"[^>]*>空丢<\/label>/)
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const poolHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <PoolPane
+          pool={{ strategy: 'balanced', idle_first_window_seconds: 15 }}
+          failover={{}}
+          inference={{}}
+          onPoolChange={() => {}}
+          onFailoverChange={() => {}}
+          onInferenceChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    const quotaHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <QuotaTierPane
+          tiers={{}}
+          quota={{}}
+          onChange={() => {}}
+          onQuotaChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    qc.clear()
+    expect(poolHtml).toContain('会话占位容量')
+    expect(poolHtml).toContain('排队等待')
+    expect(poolHtml).toContain('min-h-11')
+
+    const draftInputHtml = renderToStaticMarkup(
+      <DraftIntInput
+        id='pool-idle-first-window'
+        min={0}
+        max={86400}
+        fallback={0}
+        value={15}
+        onCommit={() => {}}
+      />
+    )
+    expect(draftInputHtml).toContain('id="pool-idle-first-window"')
+    expect(draftInputHtml).toContain('value="15"')
+
+    expect(quotaHtml).toContain('每日新会话闸门')
+    expect(quotaHtml).toContain('min-h-11')
+
+    const reqSizeHtml = renderToStaticMarkup(
+      <RequestSizePane
+        failover={{}}
+        maxBodyMib={16}
+        onFailoverChange={() => {}}
+      />
+    )
+    expect(reqSizeHtml).toContain(
+      '<legend class="sr-only">请求体上限设置</legend>'
+    )
   })
 })

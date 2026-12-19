@@ -550,10 +550,11 @@ impl FailoverRunner {
             Ok(policy) => policy,
             Err(outcome) => return Ok(outcome),
         };
+        let sched_model_owned = sched_model;
         let sched_model = jev_downgrade_model
             .as_deref()
             .filter(|m| ctx.api_key.allows_model(m))
-            .unwrap_or(sched_model);
+            .unwrap_or(sched_model_owned.as_ref());
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
         let can_switch_next = |distinct_count: usize| -> bool {
             pinned_node_key.is_none()

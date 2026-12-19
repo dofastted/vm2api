@@ -8,6 +8,7 @@ import {
   type UseMutationOptions,
 } from '@tanstack/react-query'
 import { api, isApiError } from '@/lib/api'
+import { PROXIES_QUERY_KEY } from '@/features/proxies/queries'
 import type { GeminiOAuthImportPayload } from './gemini-account-import'
 import type { GeminiEnvironment, GeminiInventory } from './gemini-environments'
 
@@ -21,29 +22,44 @@ const TRANSIENT_GEMINI_INVENTORY_ERRORS = new Set([
   'gemini_host_socket_missing',
 ])
 
+/** 常规推理态不再降到 1.5s；仅短时交互授权态保持 1.5s，>50 账号时退避到 10s（实时在途由 SSE 推送）。 */
+export const GEMINI_AUTH_POLL_MS = 1500
+export const GEMINI_NORMAL_POLL_MS = 5000
+export const GEMINI_LARGE_POOL_POLL_MS = 10_000
+export const GEMINI_LARGE_POOL_THRESHOLD = 50
+
+export function geminiInventoryRefetchInterval(
+  status: string,
+  inventory?: GeminiInventory
+): number | false {
+  if (status === 'error') return GEMINI_NORMAL_POLL_MS
+  if (!inventory?.available) {
+    return inventory?.host_error &&
+      TRANSIENT_GEMINI_INVENTORY_ERRORS.has(inventory.host_error)
+      ? GEMINI_NORMAL_POLL_MS
+      : false
+  }
+  if (
+    inventory.environments.some(
+      (environment) => environment.auth_state === 'authorizing'
+    )
+  ) {
+    return GEMINI_AUTH_POLL_MS
+  }
+  return inventory.environments.length > GEMINI_LARGE_POOL_THRESHOLD
+    ? GEMINI_LARGE_POOL_POLL_MS
+    : GEMINI_NORMAL_POLL_MS
+}
+
 export function geminiInventoryOptions() {
   return queryOptions({
     queryKey: GEMINI_INVENTORY_KEY,
     queryFn: ({ signal }) => api<GeminiInventory>(GEMINI_ROOT, { signal }),
     placeholderData: keepPreviousData,
+    refetchOnWindowFocus: false,
     retry: false,
-    refetchInterval: (query) => {
-      const inventory = query.state.data
-      if (query.state.status === 'error') return 5000
-      if (!inventory?.available) {
-        return inventory?.host_error &&
-          TRANSIENT_GEMINI_INVENTORY_ERRORS.has(inventory.host_error)
-          ? 5000
-          : false
-      }
-      return inventory.environments.some(
-        (environment) =>
-          environment.auth_state === 'authorizing' ||
-          environment.last_inference?.state === 'running'
-      )
-        ? 1500
-        : 5000
-    },
+    refetchInterval: (query) =>
+      geminiInventoryRefetchInterval(query.state.status, query.state.data),
   })
 }
 
@@ -71,7 +87,7 @@ export type GeminiProxy = {
 }
 
 export const geminiProxyOptions = queryOptions({
-  queryKey: ['panel', 'gemini-egress-options'],
+  queryKey: PROXIES_QUERY_KEY,
   queryFn: ({ signal }) =>
     api<{
       proxies: GeminiProxy[]
@@ -556,11 +572,11 @@ export async function importGeminiProxyText({
     const resolved = pool.find((p) => p.id === addedItem.id) ?? addedItem
     if (!pool.some((p) => p.id === resolved.id)) {
       client.setQueryData<{
-        proxies: GeminiProxy[]
+        proxies?: GeminiProxy[]
         config?: { bind_limit_gemini?: number | null }
       }>(geminiProxyOptions.queryKey, (current) =>
         current
-          ? { ...current, proxies: [...current.proxies, resolved] }
+          ? { ...current, proxies: [...(current.proxies ?? []), resolved] }
           : { proxies: [resolved] }
       )
     }
@@ -682,4 +698,30 @@ export async function ensureGeminiOAuthImport({
   }
 
   return { environmentId: envId, proxyId: proxy.id }
+}
+
+export const PAYLOAD_ISSUES = {
+  gemini_public_key_missing: '缺少 Gemini 发行公钥。',
+  gemini_payload_source_missing: '缺少 Antigravity 签名载荷安装源。',
+  gemini_agy_missing: '缺少 Antigravity CLI（agy）。',
+  gemini_payload_incomplete: 'Antigravity 签名载荷不完整或不可执行。',
+  gemini_payload_invalid: 'Gemini 载荷校验失败，请检查宿主服务日志。',
+  gemini_payload_not_installed: '请先在宿主机安装签名载荷。',
+  gemini_release_not_configured: '缺少 CRAGGemini 发行授权配置。',
+  gemini_release_invalid: 'CRAGGemini 发行授权配置无效，请联系部署管理员。',
+  gemini_release_payload_mismatch: 'CRAGGemini 发行授权配置与签名载荷不匹配。',
+}
+
+export function geminiPayloadIssue(inventory?: GeminiInventory) {
+  if (inventory?.payload_issue) return PAYLOAD_ISSUES[inventory.payload_issue]
+  if (inventory?.payload_state === 'invalid')
+    return PAYLOAD_ISSUES.gemini_payload_invalid
+  if (inventory?.payload_state === 'not_configured')
+    return '缺少签名载荷安装源或发行公钥。'
+  if (
+    inventory?.available &&
+    (!inventory.payload_state || inventory.payload_state === 'unknown')
+  )
+    return '宿主未报告可识别的载荷状态，请对齐版本。'
+  return null
 }

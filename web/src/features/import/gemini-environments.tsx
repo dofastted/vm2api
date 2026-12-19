@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
@@ -89,12 +89,14 @@ import {
 import {
   GEMINI_INVENTORY_KEY as QUERY_KEY,
   GEMINI_ROOT as ROOT,
+  type PAYLOAD_ISSUES,
   defaultGeminiEnvName,
   enableGeminiEnvironment,
   ensureGeminiOAuthImport,
   fetchGeminiCredentialJson,
   geminiBatchProxyIds,
   geminiInventoryOptions,
+  geminiPayloadIssue,
   geminiProxyHasSeat,
   geminiProxyOptionLabel,
   geminiProxyOptions,
@@ -311,7 +313,10 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   max_concurrency?: number
   effective_max_concurrency?: number
   active_slots?: number
+  active_sessions?: number
   inflight?: number
+  queue_depth?: number
+  rpm?: number
   usage?: GeminiEnvironmentUsage | null
   lifetime_usage?: { cost: number; tokens: number; requests?: number } | null
   credential_lifecycle?: CredentialLifecycleSummary | null
@@ -388,18 +393,6 @@ export type GeminiInventory = {
   environments: GeminiEnvironment[]
 }
 
-const PAYLOAD_ISSUES = {
-  gemini_public_key_missing: '缺少 Gemini 发行公钥。',
-  gemini_payload_source_missing: '缺少 Antigravity 签名载荷安装源。',
-  gemini_agy_missing: '缺少 Antigravity CLI（agy）。',
-  gemini_payload_incomplete: 'Antigravity 签名载荷不完整或不可执行。',
-  gemini_payload_invalid: 'Gemini 载荷校验失败，请检查宿主服务日志。',
-  gemini_payload_not_installed: '请先在宿主机安装签名载荷。',
-  gemini_release_not_configured: '缺少 CRAGGemini 发行授权配置。',
-  gemini_release_invalid: 'CRAGGemini 发行授权配置无效，请联系部署管理员。',
-  gemini_release_payload_mismatch: 'CRAGGemini 发行授权配置与签名载荷不匹配。',
-}
-
 const CRAG_LICENSE_SANDBOX_CODES = new Set([
   'gemini_sandbox_apparmor_restricted',
   'gemini_sandbox_unavailable',
@@ -426,20 +419,6 @@ const OAUTH_ISSUES = {
     '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动，请前往「设置 → Gemini 维护」修复或在宿主机运行 prepare-gemini。',
   gemini_sandbox_unavailable:
     '宿主机非特权沙箱（bwrap）不可用，无法启动 Gemini 隔离进程。',
-}
-
-export function geminiPayloadIssue(inventory?: GeminiInventory) {
-  if (inventory?.payload_issue) return PAYLOAD_ISSUES[inventory.payload_issue]
-  if (inventory?.payload_state === 'invalid')
-    return PAYLOAD_ISSUES.gemini_payload_invalid
-  if (inventory?.payload_state === 'not_configured')
-    return '缺少签名载荷安装源或发行公钥。'
-  if (
-    inventory?.available &&
-    (!inventory.payload_state || inventory.payload_state === 'unknown')
-  )
-    return '宿主未报告可识别的载荷状态，请对齐版本。'
-  return null
 }
 
 export function GeminiStartupStatus({
@@ -964,7 +943,7 @@ function EnvironmentData({
   const account = environment.account
   const perms = useVmPerms()
   const [subDialogOpen, setSubDialogOpen] = useState(false)
-  const envVm = geminiSlot(environment)
+  const envVm = useMemo(() => geminiSlot(environment), [environment])
   const subExpiry = resolveSubscriptionExpiry(envVm, now)
   return (
     <dl className='grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-3'>
@@ -1122,11 +1101,13 @@ function EnvironmentData({
               >
                 {subExpiry ? '修改' : '设置'}
               </Button>
-              <SubscriptionExpiryDialog
-                vm={envVm}
-                open={subDialogOpen}
-                onOpenChange={setSubDialogOpen}
-              />
+              {subDialogOpen ? (
+                <SubscriptionExpiryDialog
+                  vm={envVm}
+                  open={subDialogOpen}
+                  onOpenChange={setSubDialogOpen}
+                />
+              ) : null}
             </>
           ) : null}
         </dd>
@@ -1445,7 +1426,7 @@ function GeminiTerminal({
   )
 }
 
-export { geminiInventoryOptions }
+export { geminiInventoryOptions, geminiPayloadIssue }
 
 function GeminiDetails({
   environment,
@@ -2089,16 +2070,26 @@ export function GeminiEnvironments({
     ...geminiProxyOptions,
     enabled: inventory.data?.available === true,
   })
-  const proxyPool = proxies.data?.proxies ?? []
-  const exits = proxyPool.filter((proxy) => isGeminiProxy(proxy))
+  const proxyPool = useMemo(
+    () => proxies.data?.proxies ?? [],
+    [proxies.data?.proxies]
+  )
+  const exits = useMemo(
+    () => proxyPool.filter((proxy) => isGeminiProxy(proxy)),
+    [proxyPool]
+  )
   // Gemini seats per row (`bind_limit_gemini`), counted from this inventory.
   // A new environment is only offered rows with a free seat.
-  const seats = geminiSeats(
-    proxies.data?.config?.bind_limit_gemini,
-    inventory.data?.environments
+  const seats = useMemo(
+    () =>
+      geminiSeats(
+        proxies.data?.config?.bind_limit_gemini,
+        inventory.data?.environments
+      ),
+    [proxies.data?.config?.bind_limit_gemini, inventory.data?.environments]
   )
   const busy = useGeminiBusy()
-  const now = useNow(60_000)
+  const now = useNow(60_000, !isImport)
   const [proxyId, setProxyId] = useState('')
   const [proxyPasteText, setProxyPasteText] = useState('')
   const [authMethod, setAuthMethod] = useState<'oauth' | 'oauth_file'>('oauth')
@@ -2139,14 +2130,25 @@ export function GeminiEnvironments({
   const environment = inventory.data?.environments.find(
     (item) => item.id === selectedId
   )
+  const boundProxy = useMemo(
+    () =>
+      environment
+        ? (proxyPool.find((item) => item.id === environment.proxy_id) ?? null)
+        : null,
+    [environment, proxyPool]
+  )
   // While an OAuth import is mid-flight/retrying, keep its own seat selectable so
   // retrying with the same proxy or switching to another free proxy both work.
   const retrySeatEnvId =
     isImport && createdDraft && environment?.auth_state !== 'authorized'
       ? createdDraft.id
       : null
-  const openExits = exits.filter((proxy) =>
-    geminiProxyHasSeat(proxy.id, seats, retrySeatEnvId)
+  const openExits = useMemo(
+    () =>
+      exits.filter((proxy) =>
+        geminiProxyHasSeat(proxy.id, seats, retrySeatEnvId)
+      ),
+    [exits, seats, retrySeatEnvId]
   )
 
   // Accounts a batch import would skip for want of a free Gemini seat.
@@ -2530,10 +2532,6 @@ export function GeminiEnvironments({
             ? '请先兑换 CRAGGemini 内核。'
             : null)
 
-  const boundProxy = environment
-    ? (proxyPool.find((item) => item.id === environment.proxy_id) ?? null)
-    : null
-
   const isOAuthInProgress =
     isImport &&
     authMethod === 'oauth' &&
@@ -2628,14 +2626,16 @@ export function GeminiEnvironments({
                 <Download className='size-4' aria-hidden='true' />
                 导出完整包
               </Button>
-              <VmPackageDialog
-                kind='gemini'
-                vmId={environment.id}
-                open={exportPackId === environment.id}
-                onOpenChange={(open) => {
-                  if (!open) setExportPackId(null)
-                }}
-              />
+              {exportPackId === environment.id ? (
+                <VmPackageDialog
+                  kind='gemini'
+                  vmId={environment.id}
+                  open
+                  onOpenChange={(open) => {
+                    if (!open) setExportPackId(null)
+                  }}
+                />
+              ) : null}
             </>
           ) : null}
           {environment.auth_method === 'oauth' &&

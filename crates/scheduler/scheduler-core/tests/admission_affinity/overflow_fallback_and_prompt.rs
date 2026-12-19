@@ -1204,6 +1204,65 @@ pub(crate) async fn legacy_scope_key_and_allowed_node_keys_filtering() {
     release_ok(&eng, &resp.lease_id);
 }
 
+#[tokio::test]
+async fn gemini_acquire_applies_explicit_mixed_pool_text_only() {
+    for mode in [SystemPromptMode::Override, SystemPromptMode::Append] {
+        for scope in [ProviderScope::Mixed, ProviderScope::Google] {
+            let eng = SchedulerEngine::new(EngineOptions::default());
+            eng.bootstrap(BootstrapRequest {
+                controller_epoch: "gemini-mask".into(),
+                role: Role::Leader,
+                config_version: Some(1),
+                config_snapshot: ConfigSnapshot {
+                    config_version: 1,
+                    pools: vec![PoolConfig {
+                        id: "google-test".into(),
+                        provider_scope: scope,
+                        system_prompt_mode: mode,
+                        system_prompt_text: "explicit pool instructions".into(),
+                        prompt_mask_mode: PromptMaskMode::On,
+                        members: vec![member_cfg("gemini_env:g1", NodeType::GeminiEnv, "g1", 1)],
+                        ..Default::default()
+                    }],
+                    nodes: vec![node_cfg(
+                        "gemini_env:g1",
+                        NodeType::GeminiEnv,
+                        "g1",
+                        Provider::Google,
+                        8,
+                        4,
+                        4,
+                    )],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let result = eng
+                .acquire(base_req(
+                    "req",
+                    "google-test",
+                    "gemini-2.5-pro",
+                    ModelFamily::Gemini,
+                    "session",
+                    None,
+                ))
+                .await
+                .unwrap();
+            let policy = result.prompt_policy;
+            assert_eq!(policy.prompt_mask_mode, PromptMaskMode::On);
+            if scope == ProviderScope::Mixed {
+                assert_eq!(policy.source, PromptPolicySource::Pool);
+                assert_eq!(policy.mode, mode);
+                assert_eq!(policy.text.as_deref(), Some("explicit pool instructions"));
+            } else {
+                assert_eq!(policy.source, PromptPolicySource::ProviderExempt);
+                assert!(policy.text.is_none());
+            }
+            release_ok(&eng, &result.lease_id);
+        }
+    }
+}
+
 pub(crate) async fn openai_and_google_provider_scope_pools_always_lock_passthrough_prompt() {
     let eng = SchedulerEngine::new(EngineOptions::default());
     eng.bootstrap(BootstrapRequest {

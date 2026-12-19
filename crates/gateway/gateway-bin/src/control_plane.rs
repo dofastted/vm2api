@@ -139,11 +139,20 @@ fn panel_config_root(project_root: &Path) -> std::path::PathBuf {
 struct GatewayTopologyTrigger {
     cache: Arc<vm2_store::cache::CacheHub>,
     resync_wake: Option<Arc<Notify>>,
+    slots_list_cache: Arc<OnceLock<Arc<ListCache>>>,
 }
 
 impl GatewayTopologyTrigger {
     /// Topology resync after writes to `tables` (`vm2_store::cache::topology_prefixes`).
     fn trigger(&self, tables: &[&str]) {
+        if tables
+            .iter()
+            .any(|t| *t == "codex_slot_runtime" || *t == "vms")
+        {
+            if let Some(cache) = self.slots_list_cache.get() {
+                cache.invalidate();
+            }
+        }
         self.invalidate(vm2_store::cache::Invalidation::prefixes(
             vm2_store::cache::topology_prefixes(tables),
         ));
@@ -158,9 +167,10 @@ impl GatewayTopologyTrigger {
 }
 
 /// Executes [`MutationPlan`]s: the plan's real cache prefixes, plus the scheduler revision when
-/// the route syncs the scheduler.
+/// the route syncs the scheduler, plus billing slot-binding invalidation on VM/account writes.
 struct GatewayMutationObserver {
     trigger: Arc<GatewayTopologyTrigger>,
+    billing: Option<Arc<vm2_panel::billing_stats::BillingStats>>,
 }
 
 impl GatewayMutationObserver {
@@ -189,6 +199,13 @@ impl MutationObserver for GatewayMutationObserver {
         plan: Option<&MutationPlan>,
         sync_scheduler: bool,
     ) {
+        if let (Some(b), Some(p)) = (&self.billing, plan) {
+            if p.clear_billing {
+                b.invalidate();
+            } else if p.tables.contains(&"vms") || p.tables.contains(&"accounts") {
+                b.invalidate_slot_bindings();
+            }
+        }
         let inv = Self::invalidation(plan, sync_scheduler);
         if !inv.is_empty() {
             self.trigger.invalidate(inv);
@@ -392,14 +409,22 @@ impl ControlPlaneRuntime {
         let vm2_store = Vm2Store::from_gateway(&wired.store);
         let lifecycle_flusher = LifecycleFlusher::new(vm2_store.clone());
 
+        let slots_cache_slot: Arc<OnceLock<Arc<ListCache>>> = Arc::new(OnceLock::new());
         let trigger = Arc::new(GatewayTopologyTrigger {
             cache: Arc::clone(vm2_store.cache()),
             resync_wake: wired.topology_resync_wake(),
+            slots_list_cache: Arc::clone(&slots_cache_slot),
         });
         {
             let trigger_for_codex_runtime = Arc::clone(&trigger);
             wired.attach_codex_runtime_topology_trigger(Arc::new(move |tables: &[&str]| {
                 trigger_for_codex_runtime.trigger(tables);
+            }));
+            let slots_cache_for_codex_runtime = Arc::clone(&slots_cache_slot);
+            wired.attach_codex_runtime_list_cache_invalidator(Arc::new(move || {
+                if let Some(cache) = slots_cache_for_codex_runtime.get() {
+                    cache.invalidate();
+                }
             }));
         }
         let trigger_for_slots = Arc::clone(&trigger);
@@ -514,7 +539,6 @@ impl ControlPlaneRuntime {
         let cluster = Arc::clone(&slot_plane.cluster);
 
         // 6. Real `HostPlane` attached to `SlotPlane` + model policy attachment.
-        let slots_cache_slot: Arc<OnceLock<Arc<ListCache>>> = Arc::new(OnceLock::new());
         let slots_cache_for_tags = Arc::clone(&slots_cache_slot);
         let trigger_for_tags = Arc::clone(&trigger);
         let routing_for_persist = Arc::clone(&routing);
@@ -601,9 +625,14 @@ impl ControlPlaneRuntime {
 
         // 6c. Real proxy probe loop (`cp_wire::probe::build`: HelperCheck + ClusterProbeNodes +
         //     uses_host_egress + on_cascade) attached to `SlotPlane` & `EngineSlotRuntime`.
+        let panel_state_slot: Arc<OnceLock<PanelState>> = Arc::new(OnceLock::new());
         let trigger_for_probe = Arc::clone(&trigger);
+        let panel_state_for_probe = Arc::clone(&panel_state_slot);
         let probe_on_change: ResyncCallback = Arc::new(move |_reason: &str| {
             trigger_for_probe.trigger(&["proxies"]);
+            if let Some(ps) = panel_state_for_probe.get() {
+                ps.pool_stream.notify_proxy_change();
+            }
         });
         let _probe_loop = crate::cp_wire::probe::build(&slot_plane, &env_map, probe_on_change);
 
@@ -682,6 +711,7 @@ impl ControlPlaneRuntime {
 
         // 8. Shared `BillingStats` + `PanelShopAuth` + full `GeminiPlane` (`cp_wire::gemini`).
         let billing = vm2_panel::billing_stats::BillingStats::new(Arc::clone(&usage_deps));
+        let _ = p6_runtime.billing.set(Arc::clone(&billing));
         {
             let vm_store_b = Arc::clone(&vm_store);
             let root_b = cfg.project_root.clone();
@@ -698,7 +728,6 @@ impl ControlPlaneRuntime {
             }));
         }
         let shop_auth = build_shop_auth(&env_map, &vm2_store);
-        let panel_state_slot: Arc<OnceLock<PanelState>> = Arc::new(OnceLock::new());
         let gemini_plane = Arc::new(
             crate::cp_wire::gemini::build(GeminiInputs {
                 env: &env_map,
@@ -756,6 +785,7 @@ impl ControlPlaneRuntime {
             desktop: Some(Arc::clone(&host_plane.desktop)),
             handover: Arc::clone(&handover),
             cooldown_revalidator: Arc::clone(&cooldown_revalidator),
+            slots_list_cache: Some(Arc::clone(&slots_cache_slot)),
         });
         // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
         // same `queryOpenaiQuota(rotate)` hop as `openai-quota/refresh`.
@@ -782,6 +812,7 @@ impl ControlPlaneRuntime {
         let gate_rebuild = Arc::new(GateRebuild::new(
             Arc::new(GatewayMutationObserver {
                 trigger: Arc::clone(&trigger),
+                billing: Some(Arc::clone(&billing)),
             }),
             Arc::clone(&wired.store),
             wired.vm2_risk_engine(),
@@ -1693,5 +1724,148 @@ mod tests {
             .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
             .await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn topology_trigger_invalidates_slots_list_cache_for_codex_runtime_and_vms() {
+        let cache = Arc::new(ListCache::new(Arc::new(|| 1_700_000_000_000)));
+        let slot: Arc<OnceLock<Arc<ListCache>>> = Arc::new(OnceLock::new());
+        let _ = slot.set(Arc::clone(&cache));
+        let trigger = GatewayTopologyTrigger {
+            cache: vm2_store::cache::CacheHub::new(vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            }),
+            resync_wake: None,
+            slots_list_cache: Arc::clone(&slot),
+        };
+
+        let (_, status1) = cache
+            .get_or_load("k", false, || Box::pin(async { Ok(json!({ "v": 1 })) }))
+            .await
+            .unwrap();
+        assert_eq!(status1, "miss");
+
+        // Unrelated table should not invalidate slots.list_cache.
+        trigger.trigger(&["proxies"]);
+        let (b2, status2) = cache
+            .get_or_load("k", false, || Box::pin(async { Ok(json!({ "v": 2 })) }))
+            .await
+            .unwrap();
+        assert_eq!(status2, "hit");
+        assert_eq!(*b2.value, json!({ "v": 1 }));
+
+        // codex_slot_runtime must invalidate slots.list_cache immediately.
+        trigger.trigger(&["codex_slot_runtime"]);
+        let (b3, status3) = cache
+            .get_or_load("k", false, || Box::pin(async { Ok(json!({ "v": 3 })) }))
+            .await
+            .unwrap();
+        assert_eq!(status3, "miss");
+        assert_eq!(*b3.value, json!({ "v": 3 }));
+
+        // vms must also invalidate slots.list_cache immediately.
+        trigger.trigger(&["vms"]);
+        let (b4, status4) = cache
+            .get_or_load("k", false, || Box::pin(async { Ok(json!({ "v": 4 })) }))
+            .await
+            .unwrap();
+        assert_eq!(status4, "miss");
+        assert_eq!(*b4.value, json!({ "v": 4 }));
+    }
+
+    #[test]
+    fn schedcfg_gemini_telemetry_json_round_trips_into_dataplane_owned_engine() {
+        let now_ms: u64 = 1_800_000_000_000;
+        let reset_weekly_ms = now_ms + 3 * 86_400_000 + 12 * 3_600_000; // 3.5d -> tier 4
+        let reset_5h_ms = now_ms + 2 * 3_600_000;
+        let iso =
+            |ms: u64| vm2_core::jscompat_local::time::iso_millis(ms as f64).expect("valid iso");
+        let raw_env = json!({
+            "id": "gem-e2e-rt",
+            "proxy_id": "px-1",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "models": ["gemini-2.5-pro"],
+            "models_discovered": true,
+            "account": {
+                "state": "ok",
+                "quota_groups": [{
+                    "name": "gemini",
+                    "windows": [
+                        { "id": "gemini-5h", "period": "5h", "remaining_fraction": 0.85, "reset_at": iso(reset_5h_ms) },
+                        { "id": "gemini-weekly", "period": "weekly", "remaining_fraction": 0.60, "reset_at": iso(reset_weekly_ms) }
+                    ]
+                }]
+            }
+        });
+        let owner_of = |_: &str| -> Option<String> { None };
+        let pool_policy = json!({});
+        let pctx = vm2_schedcfg::gemini_envs::ProjectCtx {
+            prefs: None,
+            owner_of: &owner_of,
+            proxy_ok: None,
+            payload_mode_subscription: false,
+            oauth_runtime_issue: false,
+            pool_policy: &pool_policy,
+            crag_admission: None,
+        };
+        let projected = vm2_schedcfg::gemini_envs::list_environments(&[raw_env], &pctx);
+        let input = vm2_schedcfg::TopologyInput {
+            gemini_envs: projected,
+            routing: json!({ "pool": { "reset_priority": true } }),
+            config_version: 1,
+            now_ms: now_ms as f64,
+            ..Default::default()
+        };
+        let snap = vm2_schedcfg::build_config_snapshot(&input)
+            .config_snapshot()
+            .expect("config snapshot decode");
+        let live_ctx = vm2_schedcfg::telemetry::LiveCtx::default();
+        let slot_live = |_: &Value| vm2_schedcfg::telemetry::SlotLive::default();
+        let gem_ext = |_: &str, _: &str| 0.0;
+        let raw_batch = vm2_schedcfg::telemetry::build_telemetry_batch(
+            &input,
+            &vm2_schedcfg::telemetry::BatchLive {
+                ipv6_enabled: false,
+                proxy_pool: None,
+                ctx: &live_ctx,
+                omit_codex_dynamic: true,
+                slot_live: &slot_live,
+                gemini_external: &gem_ext,
+            },
+        );
+        let decoded_nodes: Vec<scheduler_proto::NodeTelemetryUpdate> = raw_batch
+            .into_iter()
+            .map(|u| serde_json::from_value(u).expect("NodeTelemetryUpdate JSON round-trip"))
+            .collect();
+
+        let clock = Arc::new(scheduler_core::ManualClock::new(now_ms));
+        let engine = SchedulerEngine::with_clock(scheduler_core::EngineOptions::default(), clock);
+        engine.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: compact_str::CompactString::const_new("ep-gem-rt"),
+            role: scheduler_proto::Role::Leader,
+            config_version: Some(1),
+            config_snapshot: snap,
+            ..Default::default()
+        });
+        engine.set_dataplane_owned_node_types(&[scheduler_proto::NodeType::GeminiEnv]);
+        engine.update_telemetry_from(
+            scheduler_proto::TelemetrySource::ControlPlane,
+            scheduler_proto::TelemetryBatchRequest {
+                source: scheduler_proto::TelemetrySource::ControlPlane,
+                nodes: decoded_nodes,
+            },
+        );
+        let live = engine.live_snapshot();
+        let node = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "gemini_env:gem-e2e-rt")
+            .expect("gemini node in live snapshot");
+        assert_eq!(node.quota_reset_7d_at_ms, Some(reset_weekly_ms));
+        assert!((node.quota_util_5h_pct - 15.0).abs() < 0.01);
+        assert!((node.quota_util_7d_pct - 40.0).abs() < 0.01);
+        assert_eq!(node.weight_tier, 4);
     }
 }

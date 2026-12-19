@@ -21,6 +21,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   GEMINI_INVENTORY_KEY,
   type GeminiEnvironmentMutationResponse,
@@ -36,6 +37,62 @@ const PRESETS: ReadonlyArray<[string, number]> = [
   ['+30 天', 30],
   ['+1 年', 365],
 ]
+
+function ClearManualExpiry({
+  vmLabel,
+  isPending,
+  onClear,
+}: {
+  vmLabel: string
+  isPending: boolean
+  onClear: () => Promise<unknown>
+}) {
+  const [err, setErr] = useState<string | null>(null)
+  const clearBtnRef = useRef<HTMLButtonElement>(null)
+  const inflightRef = useRef(false)
+  return (
+    <>
+      <Button
+        ref={clearBtnRef}
+        variant='destructive-outline'
+        size='sm'
+        disabled={isPending}
+        onClick={() => setErr('')}
+      >
+        清除手工日期
+      </Button>
+      <ConfirmDialog
+        open={err !== null}
+        onOpenChange={(next) => !next && setErr(null)}
+        title='清除手工日期？'
+        desc={`清除 ${vmLabel} 手工日期并恢复自动读取。`}
+        confirmText='确认清除'
+        destructive
+        isLoading={isPending}
+        returnFocusRef={clearBtnRef}
+        handleConfirm={() => {
+          if (inflightRef.current) return
+          inflightRef.current = true
+          setErr('')
+          void onClear()
+            .then(
+              () => setErr(null),
+              (e) => setErr(e instanceof Error ? e.message : String(e))
+            )
+            .finally(() => {
+              inflightRef.current = false
+            })
+        }}
+      >
+        {err ? (
+          <p role='alert' className='text-sm text-destructive'>
+            {err}
+          </p>
+        ) : null}
+      </ConfirmDialog>
+    </>
+  )
+}
 
 export function SubscriptionExpiryDialog({
   vm,
@@ -61,7 +118,7 @@ export function SubscriptionExpiryDialog({
     setDateValue(subscriptionDateInputValue(vm))
   }, [open, vm, vmId])
 
-  const { mutate: saveExpiry, isPending } = useMutation({
+  const { mutateAsync: saveExpiry, isPending } = useMutation({
     mutationFn: async (nextValue: string | null) => {
       if (!vm) throw new Error('missing slot')
       if (vm.gemini) {
@@ -116,9 +173,18 @@ export function SubscriptionExpiryDialog({
     setDateValue(shiftCalendarDate(anchor, days))
   }
 
+  const stop = (e: Event) => isPending && e.preventDefault()
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='sm:max-w-md'>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => (next || !isPending) && onOpenChange(next)}
+    >
+      <DialogContent
+        className='sm:max-w-md'
+        onEscapeKeyDown={stop}
+        onPointerDownOutside={stop}
+      >
         <DialogHeader>
           <DialogTitle>设置订阅到期时间</DialogTitle>
           <DialogDescription>
@@ -126,7 +192,7 @@ export function SubscriptionExpiryDialog({
             <span className='font-mono font-medium text-foreground'>
               {vm.name || vm.id}
             </span>
-            {email ? ` (${email})` : ` (${vm.id})`} 登记或校准账号订阅到期日期。
+            {` (${email || vm.id})`} 登记或校准账号订阅到期日期。
           </DialogDescription>
         </DialogHeader>
         <div className='grid gap-3 py-1'>
@@ -170,23 +236,26 @@ export function SubscriptionExpiryDialog({
             </p>
           )}
         </div>
-        <DialogFooter className='gap-2 sm:justify-between'>
+        <DialogFooter
+          className='gap-2 sm:justify-between'
+          onMouseDownCapture={(e) => {
+            if (!(e.target as Element).closest('[role="dialog"],button')) {
+              e.preventDefault()
+            }
+          }}
+        >
           {hasManual ? (
-            <Button
-              type='button'
-              variant='destructive'
-              size='sm'
-              disabled={isPending}
-              onClick={() => saveExpiry(null)}
-            >
-              清除手工日期
-            </Button>
+            <ClearManualExpiry
+              key={vmId}
+              vmLabel={vm.name || vm.id}
+              isPending={isPending}
+              onClear={() => saveExpiry(null)}
+            />
           ) : (
             <span />
           )}
           <div className='flex items-center gap-2'>
             <Button
-              type='button'
               variant='outline'
               size='sm'
               disabled={isPending}
@@ -195,10 +264,10 @@ export function SubscriptionExpiryDialog({
               取消
             </Button>
             <Button
-              type='button'
               size='sm'
-              disabled={isPending || !trimmedDate}
-              onClick={() => saveExpiry(trimmedDate)}
+              disabled={!trimmedDate}
+              loading={isPending}
+              onClick={() => void saveExpiry(trimmedDate).catch(() => {})}
             >
               保存
             </Button>
