@@ -637,6 +637,7 @@ export function cragCustomOsDockerMountArgs(
     computerDir = '',
     sharedStoreHostDir = '',
     storeSource = '',
+    followCurrentCrag = false,
     managedSettingsDir = '',
     runtimeMode,
     capabilities,
@@ -649,7 +650,20 @@ export function cragCustomOsDockerMountArgs(
   const storeDir = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir, storeArch: arch })
   const autoCreateStore = Boolean(projectRoot && storeDir && !sharedStoreHostDir && isCragDebian13Kernel(vm?.kernel))
   if (storeDir && (sharedStoreHostDir || autoCreateStore || fs.lstatSync(storeDir, { throwIfNoEntry: false }))) {
-    if (projectRoot) {
+    if (projectRoot && followCurrentCrag) {
+      // Preflight can migrate current, and another slot can publish during the pull.
+      // Validate the live pair without republishing either pointer from this reader.
+      const current = resolveSharedStoreCragCurrentDir(storeDir)
+      if (
+        !current ||
+        sharedStoreCragWouldChange(current, storeDir, arch, {
+          allowUnbundledStore: true,
+          sharedClaudeStoreRoot: storeDir,
+        })
+      ) {
+        throw new Error('Invalid current CRAG shared store')
+      }
+    } else if (projectRoot) {
       const storeSync = syncSharedStoreCrag(projectRoot, {
         sharedStoreHostDir,
         arch,
@@ -659,11 +673,11 @@ export function cragCustomOsDockerMountArgs(
         requireStore: true,
       })
       if (!storeSync.ok) throw Object.assign(new Error(storeSync.error), { code: storeSync.code })
-      syncSharedStoreGuestBins(projectRoot, { sharedStoreHostDir: storeDir })
     }
     if (arch === 'arm64') checkSharedStorePath(path.dirname(storeDir), ['arm64'])
     checkSharedStorePath(storeDir, ['claude', 'versions'])
     checkSharedStorePath(storeDir, ['crag', 'versions'])
+    if (projectRoot) syncSharedStoreGuestBins(projectRoot, { sharedStoreHostDir: storeDir })
     args.push('--mount', `type=bind,source=${hostOf(storeDir)},target=${CUSTOM_OS_STORE_GUEST_DIR},readonly`)
   }
   return [...args, ...managedSettingsMountArgs(computerDir, managedSettingsDir, hostOf)]
@@ -1975,7 +1989,7 @@ async function startVmRuntimeAdmitted(
 ) {
   const dataplane = resolveKernelDataplane(vm, resolvedRouting)
   const preserveCrag = dataplane === 'crag' && (useInstalledCrag === true || vm.kernel_installation?.kernel === 'crag')
-  let storeSource = ''
+  let installedDir = ''
   if (preserveCrag) {
     const installed = inspectInstalledCragEntry(projectRoot, vm)
     if (!installed.ok) return installed
@@ -1984,9 +1998,9 @@ async function startVmRuntimeAdmitted(
       const autoCreateStore = Boolean(storeHost && isCragDebian13Kernel(vm.kernel))
       if (storeHost && (fs.existsSync(storeHost) || autoCreateStore)) {
         const slotArch = cragSlotArch(projectRoot, vm)
-        const installedDir = installedCragV2Root(projectRoot, vm)
+        installedDir = installedCragV2Root(projectRoot, vm)
         const currentStoreDir = fs.existsSync(storeHost) ? resolveSharedStoreCragCurrentDir(storeHost) : ''
-        storeSource = useInstalledCrag === true ? installedDir : currentStoreDir || installedDir
+        const storeSource = useInstalledCrag === true ? installedDir : currentStoreDir || installedDir
         const needsStoreSync =
           Boolean(storeSource) &&
           (!currentStoreDir ||
@@ -2175,7 +2189,8 @@ async function startVmRuntimeAdmitted(
           routing: resolvedRouting,
           projectRoot,
           hostOf,
-          storeSource,
+          storeSource: useInstalledCrag === true ? installedDir : '',
+          followCurrentCrag: preserveCrag && useInstalledCrag !== true,
           capabilities: activeCragCaps,
         })
       } catch (error) {

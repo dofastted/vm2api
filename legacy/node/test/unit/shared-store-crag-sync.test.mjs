@@ -23,6 +23,7 @@ import {
 import { fixtureAuthority, issueUniversalCode, seedEncryptedPackage } from '../../../../test/fixtures/crag-license.mjs'
 
 const unixTest = process.platform === 'win32' ? test.skip : test
+const linuxTest = process.platform === 'linux' ? test : test.skip
 const sha = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex')
 
 function makeElf(arch = 'amd64', marker = 'crag') {
@@ -170,6 +171,73 @@ function seedSharedClaudeCurrent(storeDir, claudeElf, claudeVersion = '2.1.321')
   fs.rmSync(link, { force: true })
   fs.symlinkSync(`versions/${claudeVersion}/claude`, link)
 }
+
+function dockerRebuildFixture(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kin-store-rebuild-')))
+  const vm = {
+    id: 'vm-52',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    kernel_installation: { kernel: 'crag' },
+    crag_kernel_version: 'v2',
+    runtime: { type: 'docker', arch: 'amd64' },
+    proxy: { id: 'px-local', scheme: 'local' },
+  }
+  const oldPath = process.env.PATH
+  t.after(() => {
+    process.env.PATH = oldPath
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  seedVersionedCragPackage(root)
+  assert.equal(activateCragLicense(root, vm, issueUniversalCode(root).code).license.valid, true)
+  assert.equal(materializeCragV2(root, vm, { select: true }).ok, true)
+  const current = path.join(root, 'store/crag/current')
+  const next = path.join(root, 'publish')
+  const runtime = new URL('../../src/lib/vm/wrap-cli-runtime.mjs', import.meta.url)
+  // Stop at the first destructive operation and report the package selected for the bind mount.
+  fs.writeFileSync(
+    path.join(root, 'docker'),
+    `#!${process.execPath}
+const fs = require('node:fs')
+const op = process.argv[2]
+if (op === 'network') console.log('172.20.0.0/24|172.20.0.1')
+if (op === 'inspect') console.log('false|0|kin-eg-px-local||old|fixture|docker||false|no|[]|true')
+if (op === 'image') console.log('[{"Os":"linux","Architecture":"amd64"}]')
+if (op === 'pull' && fs.existsSync(${JSON.stringify(next)})) {
+  import(${JSON.stringify(runtime.href)}).then(({ syncSharedStoreCrag }) => {
+    const result = syncSharedStoreCrag(${JSON.stringify(root)}, { arch: 'amd64', srcDir: ${JSON.stringify(next)} })
+    if (!result.ok) throw new Error(result.error)
+  })
+}
+if (op === 'rm') {
+  console.error('rm: ' + fs.readlinkSync(${JSON.stringify(current)}))
+  process.exitCode = 1
+}
+`,
+    { mode: 0o755 },
+  )
+  process.env.PATH = `${root}${path.delimiter}${oldPath}`
+  const rebuild = (options) => startVmRuntime(vm, root, { recreate: true, routing: {}, ...options })
+  return { root, current, next, rebuild }
+}
+
+linuxTest('Docker rebuild keeps the shared CRAG version published during image pull', async (t) => {
+  const { root, current, next, rebuild } = dockerRebuildFixture(t)
+  assert.equal(fs.readlinkSync(current), 'versions/3.1.26')
+  seedVersionedCragPackage(root, { destDir: next, softwareVersion: '3.1.27', claudeVersion: '2.1.322' })
+  assert.equal((await rebuild()).error, 'rm: versions/3.1.27')
+  assert.equal(fs.readlinkSync(path.join(root, 'store/claude/current')), 'versions/2.1.322/claude')
+})
+
+linuxTest('Docker rebuild follows migrated CRAG current and honors explicit useInstalledCrag', async (t) => {
+  const { root, current, next, rebuild } = dockerRebuildFixture(t)
+  fs.unlinkSync(current)
+  seedVersionedCragPackage(root, { destDir: current, softwareVersion: '3.1.27', claudeVersion: '2.1.322' })
+  assert.equal((await rebuild()).error, 'rm: versions/3.1.27')
+  seedVersionedCragPackage(root, { destDir: next, softwareVersion: '3.1.28', claudeVersion: '2.1.323' })
+  assert.equal((await rebuild({ useInstalledCrag: true })).error, 'rm: versions/3.1.26')
+  assert.equal(fs.readlinkSync(path.join(root, 'store/crag/previous')), 'versions/3.1.28')
+})
 
 unixTest('ARM prune and Docker recreation reject links into the active amd64 store', async (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kin-store-arch-')))
