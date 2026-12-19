@@ -242,6 +242,7 @@ pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
     pub(super) inflight_token: &'a Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) attempt_outbound_capture: Option<DebugOutboundCapture>,
+    pub(super) codex_degraded_cell: Option<Arc<crate::codex_degraded::CodexDegradedCell>>,
 }
 
 impl FailoverRunner {
@@ -466,6 +467,7 @@ impl FailoverRunner {
                 outbound_capture: attempt_outbound_capture,
                 response_capture,
                 intercept: intercept.clone(),
+                codex_degradation: None,
             },
         )
         .await;
@@ -526,6 +528,7 @@ impl FailoverRunner {
             inflight_token,
             log_cfg,
             attempt_outbound_capture,
+            codex_degraded_cell,
         } = args;
         if !is_official_aux
             && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
@@ -718,6 +721,9 @@ impl FailoverRunner {
         );
         match gemini_log_action {
             GeminiTurnLogAction::Normal => {
+                let codex_degradation = codex_degraded_cell
+                    .as_ref()
+                    .and_then(|cell| cell.finalize_once());
                 let response_capture = log_cfg.is_debug().then(|| {
                     DebugResponseCapture::from_bytes(
                         rendered.status.as_u16(),
@@ -776,6 +782,7 @@ impl FailoverRunner {
                         outbound_capture: attempt_outbound_capture,
                         response_capture,
                         intercept: intercept.clone(),
+                        codex_degradation,
                     },
                 )
                 .await;

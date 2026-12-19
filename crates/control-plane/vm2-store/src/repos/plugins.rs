@@ -36,6 +36,14 @@ pub struct PluginSlotStateRecord {
     pub last_action: Option<String>,
     pub tried_proxies: Vec<String>,
     pub switches: Vec<Value>,
+    /// `'passive' | 'audio_probe' | 'manual_recover'`
+    pub detection_source: Option<String>,
+    /// Structured last-observed signal payload (e.g. `safety_buffering_enabled`, `top_p`, `transport`).
+    pub last_signals: Option<Value>,
+    /// Whether the plugin has placed this slot into scheduling restriction (`openai_degraded`).
+    pub restricted: bool,
+    pub restricted_at: Option<String>,
+    pub restricted_reason: Option<String>,
     pub updated_at: String,
 }
 
@@ -85,6 +93,7 @@ fn decode_plugin_row(row: &tokio_postgres::Row) -> PluginRecord {
 fn decode_slot_state_row(row: &tokio_postgres::Row) -> PluginSlotStateRecord {
     let tried_raw: String = row.get(11);
     let switches_raw: String = row.get(12);
+    let last_signals_raw: Option<String> = row.get(15);
     PluginSlotStateRecord {
         plugin_id: row.get(0),
         vm_id: row.get(1),
@@ -100,6 +109,11 @@ fn decode_slot_state_row(row: &tokio_postgres::Row) -> PluginSlotStateRecord {
         tried_proxies: serde_json::from_str(&tried_raw).unwrap_or_default(),
         switches: serde_json::from_str(&switches_raw).unwrap_or_default(),
         updated_at: row.get(13),
+        detection_source: row.get(14),
+        last_signals: last_signals_raw.and_then(|s| serde_json::from_str(&s).ok()),
+        restricted: row.get(16),
+        restricted_at: row.get(17),
+        restricted_reason: row.get(18),
     }
 }
 
@@ -253,7 +267,8 @@ impl PluginsRepo {
             .query(
                 "SELECT plugin_id, vm_id, status, consecutive_degraded, last_probe_at, \
                  last_probe_result, last_probe_detail, last_error, last_error_at, last_model, \
-                 last_action, tried_proxies_json, switches_json, updated_at \
+                 last_action, tried_proxies_json, switches_json, updated_at, \
+                 detection_source, last_signals_json, restricted, restricted_at, restricted_reason \
                  FROM plugin_slot_states WHERE plugin_id = $1 ORDER BY vm_id ASC",
                 &[&plugin_id],
             )
@@ -284,7 +299,8 @@ impl PluginsRepo {
             .query_opt(
                 "SELECT plugin_id, vm_id, status, consecutive_degraded, last_probe_at, \
                  last_probe_result, last_probe_detail, last_error, last_error_at, last_model, \
-                 last_action, tried_proxies_json, switches_json, updated_at \
+                 last_action, tried_proxies_json, switches_json, updated_at, \
+                 detection_source, last_signals_json, restricted, restricted_at, restricted_reason \
                  FROM plugin_slot_states WHERE plugin_id = $1 AND vm_id = $2",
                 &[&plugin_id, &vm_id],
             )
@@ -312,6 +328,11 @@ impl PluginsRepo {
         let last_error_at = clean_opt_str(rec.last_error_at.as_deref());
         let last_model = clean_opt_str(rec.last_model.as_deref());
         let last_action = clean_opt_str(rec.last_action.as_deref());
+        let detection_source = clean_opt_str(rec.detection_source.as_deref());
+        let last_signals_json = rec.last_signals.as_ref().map(|v| v.to_string());
+        let restricted = rec.restricted;
+        let restricted_at = clean_opt_str(rec.restricted_at.as_deref());
+        let restricted_reason = clean_opt_str(rec.restricted_reason.as_deref());
         let tried_proxies_json =
             serde_json::to_string(&rec.tried_proxies).unwrap_or_else(|_| "[]".to_owned());
         let switches_json =
@@ -322,9 +343,10 @@ impl PluginsRepo {
             "INSERT INTO plugin_slot_states ( \
                plugin_id, vm_id, status, consecutive_degraded, last_probe_at, last_probe_result, \
                last_probe_detail, last_error, last_error_at, last_model, last_action, \
-               tried_proxies_json, switches_json, updated_at \
+               tried_proxies_json, switches_json, updated_at, \
+               detection_source, last_signals_json, restricted, restricted_at, restricted_reason \
              ) VALUES ( \
-               $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14 \
+               $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19 \
              ) \
              ON CONFLICT (plugin_id, vm_id) DO UPDATE SET \
                status = EXCLUDED.status, \
@@ -338,7 +360,12 @@ impl PluginsRepo {
                last_action = EXCLUDED.last_action, \
                tried_proxies_json = EXCLUDED.tried_proxies_json, \
                switches_json = EXCLUDED.switches_json, \
-               updated_at = EXCLUDED.updated_at",
+               updated_at = EXCLUDED.updated_at, \
+               detection_source = EXCLUDED.detection_source, \
+               last_signals_json = EXCLUDED.last_signals_json, \
+               restricted = EXCLUDED.restricted, \
+               restricted_at = EXCLUDED.restricted_at, \
+               restricted_reason = EXCLUDED.restricted_reason",
             &[
                 &plugin_id,
                 &vm_id,
@@ -354,6 +381,11 @@ impl PluginsRepo {
                 &tried_proxies_json,
                 &switches_json,
                 &updated_at,
+                &detection_source,
+                &last_signals_json,
+                &restricted,
+                &restricted_at,
+                &restricted_reason,
             ],
         )
         .await?;
@@ -372,6 +404,11 @@ impl PluginsRepo {
             last_action,
             tried_proxies: rec.tried_proxies.clone(),
             switches: rec.switches.clone(),
+            detection_source,
+            last_signals: rec.last_signals.clone(),
+            restricted,
+            restricted_at,
+            restricted_reason,
             updated_at,
         };
         Ok(committed(saved, &["plugin_slot_states"]))

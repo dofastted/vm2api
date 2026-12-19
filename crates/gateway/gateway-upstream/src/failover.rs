@@ -348,6 +348,7 @@ pub struct FailoverRunner {
     codex_runtime_persist_hook: Option<CodexRuntimePersistHook>,
     anthropic_quota_persist_hook: Option<AnthropicQuotaPersistHook>,
     codex_per_slot_refresh_hook: Option<CodexPerSlotRefreshHook>,
+    codex_degraded_passive_hook: Option<crate::codex_degraded::CodexDegradedPassiveHook>,
     config: FailoverConfig,
 }
 
@@ -431,6 +432,7 @@ impl FailoverRunner {
             codex_runtime_persist_hook: None,
             anthropic_quota_persist_hook: None,
             codex_per_slot_refresh_hook: None,
+            codex_degraded_passive_hook: None,
             config,
         }
     }
@@ -466,6 +468,20 @@ impl FailoverRunner {
     pub fn with_codex_per_slot_refresh_hook(mut self, hook: CodexPerSlotRefreshHook) -> Self {
         self.codex_per_slot_refresh_hook = Some(hook);
         self
+    }
+
+    pub fn with_codex_degraded_passive_hook(
+        mut self,
+        hook: crate::codex_degraded::CodexDegradedPassiveHook,
+    ) -> Self {
+        self.codex_degraded_passive_hook = Some(hook);
+        self
+    }
+
+    pub fn codex_degraded_passive_hook(
+        &self,
+    ) -> Option<&crate::codex_degraded::CodexDegradedPassiveHook> {
+        self.codex_degraded_passive_hook.as_ref()
     }
 
     /// Apply a Codex upstream response to the scheduler node and emit its parsed runtime

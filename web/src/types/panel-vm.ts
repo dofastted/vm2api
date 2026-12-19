@@ -219,6 +219,12 @@ export type OpenAiDegradationState = {
   last_error_at?: string | null
   last_model?: string | null
   last_action?: string | null
+  detection_source?:
+    'passive' | 'audio_probe' | 'manual_recover' | string | null
+  last_signals?: Record<string, unknown> | null
+  restricted?: boolean
+  restricted_at?: string | null
+  restricted_reason?: string | null
 }
 
 export type CragLicenseStatus = {

@@ -2,6 +2,7 @@ import type { UsageLogRow } from '@/types/panel-usage-logs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
+import { ModelDisplayWithRedirect } from '../log-cells'
 import { SummaryTab } from './summary-tab'
 
 vi.mock('@tanstack/react-router', () => ({
@@ -354,5 +355,59 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(nativeUltraHtml).toContain('text-purple-800')
     expect(nativeUltraHtml).toContain('>ultra<')
     expect(nativeUltraHtml).not.toContain('ultra/xhigh')
+  })
+
+  it('renders codex degradation notice card and table badge without showing a fake error section on 200 degraded rows', () => {
+    const degradedRow = baseRow({
+      statusCode: 200,
+      upstreamStatus: 200,
+      finalState: 'verified',
+      errorCode: null,
+      errorMessage: null,
+      upstreamType: null,
+      errorOwner: null,
+      model: 'gpt-6.3-astra',
+      originalModel: 'gpt-6.3-astra',
+      actualResponseModel: 'gpt-6.3-astra',
+      codexDegradation: {
+        degraded: true,
+        reason: 'safety_buffering_absent_and_top_p_098',
+        detail: 'HTTP 响应缺少 x-codex-safety-buffering-enabled 且 top_p=0.98',
+        model: 'gpt-6.3-astra',
+        safetyBufferingEnabled: null,
+        observedTopP: 0.98,
+        transport: 'http-sse',
+      },
+      errorDetails: {
+        codex_degraded: true,
+        codex_degraded_reason: 'safety_buffering_absent_and_top_p_098',
+        codex_degraded_detail:
+          'HTTP 响应缺少 x-codex-safety-buffering-enabled 且 top_p=0.98',
+        codex_observed_top_p: 0.98,
+        codex_transport: 'http-sse',
+      },
+    })
+
+    const summaryHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab row={degradedRow} scrollToRedirect={false} />
+      </TooltipProvider>
+    )
+    expect(summaryHtml).toContain('data-slot="codex-degradation-card"')
+    expect(summaryHtml).toContain('上游模型降级指纹')
+    expect(summaryHtml).toContain('safety_buffering=缺失')
+    expect(summaryHtml).toContain('top_p=0.98')
+    expect(summaryHtml).not.toContain('错误信息')
+
+    const cellHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <ModelDisplayWithRedirect
+          row={degradedRow}
+          onRedirectClick={() => {}}
+        />
+      </TooltipProvider>
+    )
+    expect(cellHtml).toContain('data-codex-degraded="true"')
+    expect(cellHtml).toContain('降级')
   })
 })

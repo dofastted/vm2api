@@ -1764,3 +1764,306 @@ pub(super) async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_
     srv.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn codex_passive_degradation_observes_upstream_before_sanitization_and_avoids_sol_luna_false_positives()
+ {
+    use http_body_util::BodyExt as _;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1 as hyper_http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response};
+    use hyper_util::rt::TokioIo;
+    use serde_json::{Value, json};
+    use std::convert::Infallible;
+    use tokio::net::UnixListener;
+
+    let suffix: String = uuid::Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(8)
+        .collect();
+    let tmp_dir = std::path::PathBuf::from("/tmp").join(format!("v2deg-{suffix}"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("vms").join("vm-deg-e2e")).unwrap();
+    let sock = tmp_dir.join("vms").join("vm-deg-e2e").join("codex.sock");
+
+    // Mock upstream Codex UDS server returning realistic OpenAI headers & SSE frames
+    // per requested model (`gpt-6.3-astra` degraded, `gpt-6.1-sol` normal with top_p=0.98,
+    // `gpt-6-luna` direct with top_p=0.98 and no safety-buffering header).
+    let listener = UnixListener::bind(&sock).unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = hyper_http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<Incoming>| async move {
+                            let bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|b| b.to_bytes())
+                                .unwrap_or_default();
+                            let req_val: Value =
+                                serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                            let model = req_val
+                                .get("model")
+                                .or_else(|| req_val.pointer("/body/model"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("gpt-6.3-astra")
+                                .to_owned();
+                            let sse = format!(
+                                "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_1\",\"model\":\"{model}\",\"top_p\":0.98}}}}\n\nevent: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_1\",\"model\":\"{model}\",\"top_p\":0.98,\"status\":\"completed\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"ok\"}}]}}],\"usage\":{{\"input_tokens\":8,\"output_tokens\":2}}}}}}\n\n"
+                            );
+                            let mut builder = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .header("x-codex-transport", "http-sse")
+                                .header("x-request-id", "req_upstream_e2e");
+                            if model == "gpt-6.1-sol" {
+                                builder = builder
+                                    .header("x-codex-safety-buffering-enabled", "true")
+                                    .header("x-codex-safety-buffering-faster-model", "gpt-6-luna");
+                            }
+                            let resp = builder
+                                .body(http_body_util::Full::new(Bytes::from(sse)))
+                                .unwrap();
+                            Ok::<_, Infallible>(resp)
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        nodes: vec![BackendNodeConfig {
+            node_key: CompactString::const_new("codex_vm:vm-deg-e2e"),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::const_new("vm-deg-e2e"),
+            provider: Provider::Openai,
+            protocol: Some(CompactString::const_new("openai_responses")),
+            owner_id: None,
+            plan_tier: Some(CompactString::const_new("plus")),
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 10,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        }],
+        pools: vec![PoolConfig {
+            id: CompactString::const_new("__virtual_codex__"),
+            members: vec![PoolMemberConfig {
+                node_key: CompactString::const_new("codex_vm:vm-deg-e2e"),
+                node_type: NodeType::CodexVm,
+                node_id: CompactString::const_new("vm-deg-e2e"),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                prompt_mask_override: None,
+                member_order: 1,
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-deg-e2e"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        ..Default::default()
+    });
+
+    let mut fleet_inner = MockFleetStore {
+        routing_raw: json!({
+            "logging": { "mode": "debug" }
+        }),
+        ..MockFleetStore::default()
+    };
+    fleet_inner.vms.insert(
+        "vm-deg-e2e".into(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-deg-e2e"),
+            node_key: CompactString::const_new("codex_vm:vm-deg-e2e"),
+            status: CompactString::const_new("running"),
+            dataplane: CompactString::const_new("codex_uds"),
+            kernel_socket: Some(sock),
+            schedulable: true,
+            ..Default::default()
+        }),
+    );
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet_inner);
+    let log_sink = Arc::new(MockLogSink::default());
+    let api_direct = Arc::new(ApiDirectClient::default());
+    let codex_client = Arc::new(CodexUdsClient::new(
+        tmp_dir.clone(),
+        Arc::clone(&fleet),
+        Arc::clone(&api_direct),
+    ));
+    let crag_client = Arc::new(CragUdsClient::new(
+        tmp_dir.clone(),
+        Arc::clone(&fleet),
+        Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+    ));
+
+    let passive_events = Arc::new(Mutex::new(Vec::<crate::CodexDegradedPassiveEvent>::new()));
+    let passive_hook_events = Arc::clone(&passive_events);
+
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet),
+        log_sink.clone() as Arc<dyn LogSink>,
+        Arc::new(NoopPreDispatchGate),
+        crag_client,
+        api_direct,
+    )
+    .with_codex_client(codex_client)
+    .with_codex_degraded_passive_hook(Arc::new(move |ev| {
+        passive_hook_events.lock().unwrap().push(ev);
+    }));
+
+    let run_req = |req_id: &'static str, model: &str| {
+        let body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": model,
+                "input": "hello",
+                "stream": false
+            }))
+            .unwrap(),
+        );
+        UnifiedRequestContext {
+            request_id: CompactString::const_new(req_id),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: body,
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("k-deg"),
+                rate_multiplier: 1.0,
+                ..ApiKeyAuthRecord::default()
+            },
+            client_ip: Some(CompactString::const_new("127.0.0.1")),
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        }
+    };
+
+    // 1. Degraded gpt-6.3-astra (safety-buffering absent + top_p=0.98) -> passive hook fires degraded=true + logged
+    let out1 = runner
+        .execute_unified(run_req("req-astra-deg", "gpt-6.3-astra"))
+        .await
+        .expect("astra ok");
+    let UnifiedExecutionOutcome::Immediate(resp1) = out1 else {
+        panic!("expected immediate response");
+    };
+    assert_eq!(resp1.status, StatusCode::OK);
+    assert!(
+        resp1
+            .headers
+            .get("x-codex-safety-buffering-enabled")
+            .is_none(),
+        "downstream headers stay sanitized"
+    );
+
+    // 2. Normal gpt-6.1-sol (safety-buffering=true + native top_p=0.98) -> passive hook fires degraded=false (NO false positive!)
+    let out2 = runner
+        .execute_unified(run_req("req-sol-ok", "gpt-6.1-sol"))
+        .await
+        .expect("sol ok");
+    assert!(matches!(out2, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK));
+
+    // 3. Direct gpt-6-luna (no safety-buffering + native top_p=0.98) -> passive hook does NOT fire at all!
+    let out3 = runner
+        .execute_unified(run_req("req-luna-direct", "gpt-6-luna"))
+        .await
+        .expect("luna ok");
+    assert!(matches!(out3, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK));
+
+    {
+        let evs = passive_events.lock().unwrap();
+        assert_eq!(
+            evs.len(),
+            2,
+            "only astra and sol emit passive events; luna is ignored"
+        );
+        assert_eq!(evs[0].vm_id, "vm-deg-e2e");
+        assert_eq!(evs[0].request_id, "req-astra-deg");
+        assert!(evs[0].observation.degraded);
+        assert_eq!(
+            evs[0].observation.reason,
+            "safety_buffering_absent_and_top_p_098"
+        );
+        assert_eq!(evs[0].observation.observed_top_p, Some(0.98));
+
+        assert_eq!(evs[1].request_id, "req-sol-ok");
+        assert!(
+            !evs[1].observation.degraded,
+            "normal sol with top_p=0.98 must not false-positive"
+        );
+        assert_eq!(evs[1].observation.reason, "safety_buffering_enabled");
+    }
+
+    {
+        let usage = log_sink.usage.lock().unwrap();
+        assert_eq!(usage.len(), 3);
+        let astra_row = usage
+            .iter()
+            .find(|r| r.request_id == "req-astra-deg")
+            .unwrap();
+        let err_det: Value =
+            serde_json::from_str(astra_row.error_details.as_deref().unwrap()).unwrap();
+        assert_eq!(err_det["codex_degraded"], true);
+        assert_eq!(err_det["codex_observed_top_p"], 0.98);
+
+        let sol_row = usage.iter().find(|r| r.request_id == "req-sol-ok").unwrap();
+        assert!(
+            sol_row.error_details.is_none(),
+            "healthy sol must not populate error_details"
+        );
+        let luna_row = usage
+            .iter()
+            .find(|r| r.request_id == "req-luna-direct")
+            .unwrap();
+        assert!(
+            luna_row.error_details.is_none(),
+            "direct luna must not populate error_details"
+        );
+
+        let debug = log_sink.debug.lock().unwrap();
+        let astra_dbg = debug
+            .iter()
+            .find(|r| r.request_id == "req-astra-deg")
+            .unwrap();
+        let rec: Value = serde_json::from_str(&astra_dbg.record_json).unwrap();
+        assert_eq!(rec["hop_meta"]["codex_degradation"]["degraded"], true);
+    }
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

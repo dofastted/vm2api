@@ -357,6 +357,8 @@ pub struct NodeMutable {
     pub quota_passive_gen: u64,
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
+    /// OpenAI Codex degraded-model restriction set by the `openai-degraded` plugin.
+    pub openai_degraded_restricted: bool,
     pub daily_sessions_used: u32,
     pub proxy_ready: bool,
     pub crag_license_ok: bool,
@@ -517,6 +519,7 @@ impl Default for NodeMutable {
             quota_passive_gen: 0,
             host_memory_pressure: false,
             new_sessions_blocked: false,
+            openai_degraded_restricted: false,
             daily_sessions_used: 0,
             proxy_ready: true,
             crag_license_ok: true,
@@ -763,6 +766,7 @@ impl NodeMutable {
             || self.quota_5h_fallback_expires_at_ms.is_some()
             || self.quota_7d_fallback_expires_at_ms.is_some()
             || self.quota_fable_7d_fallback_expires_at_ms.is_some()
+            || self.openai_degraded_restricted
         {
             f |= FLAG_COLD_INSPECT;
         }
@@ -1244,6 +1248,12 @@ impl NodeMutable {
             self.model_allowlist_live_authoritative = true;
             self.model_allowlist_live = v.clone().unwrap_or_default();
             became_freer = true;
+        }
+        if let Some(v) = upd.openai_degraded_restricted {
+            if self.openai_degraded_restricted && !v {
+                became_freer = true;
+            }
+            self.openai_degraded_restricted = v;
         }
         if let Some(groups) = &upd.model_group_quotas {
             if source == TelemetrySource::DataPlane {

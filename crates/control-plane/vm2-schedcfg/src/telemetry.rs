@@ -565,7 +565,7 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                 String::new()
             };
             let ready = proxy_ready(vm, live.ipv6_enabled, live.proxy_pool);
-            if let Some(u) = crate::codex::codex_telemetry_update(
+            if let Some(mut u) = crate::codex::codex_telemetry_update(
                 vm,
                 input.codex_runtime.get(&id),
                 acct,
@@ -577,6 +577,14 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                 &sctx,
                 l.daily_sessions_used,
             ) {
+                if let (Some(restricted_ids), Value::Object(m)) =
+                    (input.openai_degraded_restricted_vm_ids.as_ref(), &mut u)
+                {
+                    m.insert(
+                        "openai_degraded_restricted".into(),
+                        Value::Bool(restricted_ids.contains(&id)),
+                    );
+                }
                 out.push(u);
             }
             continue;

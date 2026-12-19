@@ -585,6 +585,20 @@ fn special_settings(row: &Value) -> Value {
     {
         out.push(json!({ "key": "context1m", "label": "1M 上下文" }));
     }
+    let error_details = parse_error_details(row.get("error_details"));
+    if error_details.get("codex_degraded") == Some(&Value::Bool(true)) {
+        let mut item = Map::new();
+        item.insert("key".into(), json!("codex_degraded"));
+        item.insert("label".into(), json!("模型降级"));
+        if let Some(detail) = error_details
+            .get("codex_degraded_detail")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            item.insert("value".into(), json!(detail));
+        }
+        out.push(Value::Object(item));
+    }
     if row.get("via").is_some_and(truthy) && s("via") != Some(DEFAULT_VIA) {
         out.push(json!({ "key": "via", "label": "路由", "value": row["via"] }));
     }
@@ -992,6 +1006,21 @@ pub fn to_usage_log_row(
     o.insert("errorCode".into(), truthy_or_null(row, "error_code"));
     o.insert("errorMessage".into(), truthy_or_null(row, "error_message"));
     o.insert("upstreamType".into(), upstream_type);
+    let codex_degradation = if error_details.get("codex_degraded") == Some(&Value::Bool(true)) {
+        json!({
+            "degraded": true,
+            "reason": error_details.get("codex_degraded_reason").cloned().unwrap_or(Value::Null),
+            "detail": error_details.get("codex_degraded_detail").cloned().unwrap_or(Value::Null),
+            "model": error_details.get("codex_degraded_model").cloned().unwrap_or(Value::Null),
+            "safetyBufferingEnabled": error_details.get("codex_safety_buffering_enabled").cloned().unwrap_or(Value::Null),
+            "safetyBufferingFasterModel": error_details.get("codex_safety_buffering_faster_model").cloned().unwrap_or(Value::Null),
+            "observedTopP": error_details.get("codex_observed_top_p").cloned().unwrap_or(Value::Null),
+            "transport": error_details.get("codex_transport").cloned().unwrap_or(Value::Null),
+        })
+    } else {
+        Value::Null
+    };
+    o.insert("codexDegradation".into(), codex_degradation);
     o.insert("errorDetails".into(), error_details);
     o.insert("blockedBy".into(), blocked);
     o.insert("auditOutcome".into(), Value::from(gate_outcome(row)));
@@ -1076,5 +1105,43 @@ pub fn page_name_ids(rows: &[Value], attempts: &[Value]) -> NameIds {
                 .chain(attempts.iter().map(|a| a.get("vm_id"))),
         ),
         account_ids: uniq_ids(accounts.iter().map(|v| v.as_ref())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_usage_log_row_projects_codex_degradation_and_special_setting() {
+        let row = json!({
+            "id": "log_deg_1",
+            "request_id": "req_deg_1",
+            "created_at": "2026-12-20T00:00:00.000Z",
+            "status": 200,
+            "model": "gpt-6.3-astra",
+            "requested_model": "gpt-6.3-astra",
+            "upstream_model": "gpt-6.3-astra",
+            "error_details": json!({
+                "codex_degraded": true,
+                "codex_degraded_reason": "safety_buffering_absent_and_top_p_098",
+                "codex_degraded_detail": "HTTP 响应缺少 x-codex-safety-buffering-enabled 且 top_p=0.98",
+                "codex_degraded_model": "gpt-6.3-astra",
+                "codex_safety_buffering_enabled": null,
+                "codex_observed_top_p": 0.98,
+                "codex_transport": "http-sse"
+            }).to_string(),
+        });
+        let hydrated = to_usage_log_row(&row, &Names::default(), Vec::new(), &[], &[]);
+        assert_eq!(hydrated["codexDegradation"]["degraded"], true);
+        assert_eq!(hydrated["codexDegradation"]["observedTopP"], 0.98);
+        assert_eq!(hydrated["codexDegradation"]["transport"], "http-sse");
+        let settings = hydrated["specialSettings"].as_array().unwrap();
+        assert!(
+            settings
+                .iter()
+                .any(|s| s["key"] == "codex_degraded" && s["label"] == "模型降级"),
+            "specialSettings must include codex_degraded badge: {settings:?}"
+        );
     }
 }
