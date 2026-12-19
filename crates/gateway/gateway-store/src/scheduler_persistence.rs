@@ -90,7 +90,7 @@ impl SchedulerPersistenceStore {
                 let rows = match client
                     .query(
                         "SELECT scope_kind, pool_id, model_family, identity_id, node_type, node_id,
-                                machine_id, stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id, stand_in_node
+                                machine_id, stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id, stand_in_node, held_until_ms
                          FROM scheduler_binding_hints
                          WHERE expires_at_ms > $1
                          ORDER BY scope_kind, pool_id, model_family, identity_id",
@@ -135,6 +135,7 @@ impl SchedulerPersistenceStore {
                         r.get(14),
                         r.get(15),
                         r.get(16),
+                        r.get(17),
                     ) {
                         out.push(dto);
                     }
@@ -575,6 +576,10 @@ impl SchedulerPersistenceStore {
                         .iter()
                         .map(|s| s.machine_id.as_ref().map(|m| m.to_string()))
                         .collect();
+                    let deadlines: Vec<_> = sticky_upserts
+                        .iter()
+                        .map(|s| s.held_until_ms.map(|ms| ms as i64))
+                        .collect();
                     let roles: Vec<bool> = sticky_upserts.iter().map(|s| s.is_primary).collect();
                     let idle_since: Vec<Option<i64>> = sticky_upserts
                         .iter()
@@ -613,12 +618,12 @@ impl SchedulerPersistenceStore {
                     tx.execute(
                         "INSERT INTO scheduler_seat_bindings (
                             scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
-                            stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id, stand_in_node
+                            stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id, stand_in_node, held_until_ms
                          )
                          SELECT * FROM UNNEST(
                             $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
                             $8::integer[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[],
-                            $14::boolean[], $15::bigint[], $16::text[], $17::text[]
+                            $14::boolean[], $15::bigint[], $16::text[], $17::text[], $18::bigint[]
                          )
                          ON CONFLICT (scope_kind, pool_id, model_family, identity_id, api_key_id) DO UPDATE SET
                             node_type = EXCLUDED.node_type,
@@ -626,6 +631,7 @@ impl SchedulerPersistenceStore {
                             machine_id = COALESCE(EXCLUDED.machine_id, scheduler_seat_bindings.machine_id),
                             is_primary = EXCLUDED.is_primary,
                             idle_since_ms = EXCLUDED.idle_since_ms,
+                            held_until_ms = EXCLUDED.held_until_ms,
                             stood_in = EXCLUDED.stood_in,
                             stand_in_node = EXCLUDED.stand_in_node,
                             bound_at_ms = EXCLUDED.bound_at_ms,
@@ -647,7 +653,7 @@ impl SchedulerPersistenceStore {
                             &expires_at,
                             &hits,
                             &generations,
-                            &roles, &idle_since, &key_ids, &stand_ins,
+                            &roles, &idle_since, &key_ids, &stand_ins, &deadlines,
                         ],
                     )
                     .await
@@ -2104,6 +2110,7 @@ fn decode_sticky_row(
     idle_since_ms: Option<i64>,
     api_key_id: String,
     stand_in_node: Option<String>,
+    held_until_ms: Option<i64>,
 ) -> Option<StickyBindingDto> {
     let scope = parse_sticky_scope(scope_kind)?;
     let family = parse_model_family(model_family)?;
@@ -2111,6 +2118,7 @@ fn decode_sticky_row(
     Some(StickyBindingDto {
         stand_in_node: stand_in_node.map(Into::into),
         is_primary,
+        held_until_ms: held_until_ms.map(|v| v.max(0) as u64),
         idle_since_ms: idle_since_ms.map(|v| v.max(0) as u64),
         api_key_id: api_key_id.into(),
         scope_kind: scope,

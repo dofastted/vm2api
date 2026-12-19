@@ -683,7 +683,7 @@ impl SchedulerEngine {
                         &binding.api_key_id,
                         &binding.identity_id,
                     );
-                    let stick = SessionStick::from_dto(binding);
+                    let mut stick = SessionStick::from_dto(binding);
                     self.record_latest_session_stick(
                         binding.model_family,
                         &key.api_key_id,
@@ -710,7 +710,19 @@ impl SchedulerEngine {
                         .filter(|p| p.session_sticky_enabled)
                         .map(PoolConfig::idle_window_ms)
                         .unwrap_or(0)
-                        .min(stick.expires_at_ms.saturating_sub(idle_since));
+                        .min(stick.expires_at_ms.saturating_sub(idle_since))
+                        .min(
+                            binding
+                                .held_until_ms
+                                .unwrap_or(u64::MAX)
+                                .saturating_sub(idle_since),
+                        );
+                    // A narrower window at bootstrap must survive a later restart too.
+                    let deadline = idle_since.saturating_add(hold_ms);
+                    if binding.held_until_ms.is_some_and(|old| deadline < old) {
+                        stick.held_until_ms = Some(deadline);
+                        self.delta_ring.record_sticky_upsert(stick.to_dto(&key));
+                    }
                     // Legacy rows cannot establish caller ownership or distinguish children.
                     // Keep the read-only routing hint, but never grant it a reserved seat.
                     if !binding.api_key_id.is_empty()
@@ -962,6 +974,7 @@ impl SchedulerEngine {
         for (nk, node_type, max_conc, provider) in merged_nodes {
             let rt = self.get_or_ensure_node_state(&nk);
             let mut revoked = Vec::new();
+            let mut shortened = Vec::new();
             let was_locked = {
                 let mut st = rt.inner.lock();
                 let config = self.config.load();
@@ -981,9 +994,12 @@ impl SchedulerEngine {
                     seat.held_until_ms > now
                 };
                 st.held_seats.retain(|key, seat| {
+                    let previous = seat.held_until_ms;
                     let keep = trim(key, seat, true);
                     if !keep {
                         revoked.push(key.clone());
+                    } else if seat.held_until_ms < previous {
+                        shortened.push((key.clone(), seat.last_seen_ms, seat.held_until_ms));
                     }
                     keep
                 });
@@ -995,6 +1011,16 @@ impl SchedulerEngine {
             };
             for key in revoked {
                 self.revoke_idle_start(&nk, &key);
+            }
+            for (key, start, deadline) in shortened {
+                if let Some(mut stick) = self.session_sticks.get_mut(&key)
+                    && stick.idle_since_ms == Some(start)
+                    && stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) == &nk
+                    && stick.held_until_ms.is_none_or(|old| deadline < old)
+                {
+                    stick.held_until_ms = Some(deadline);
+                    self.delta_ring.record_sticky_upsert(stick.to_dto(&key));
+                }
             }
             self.trim_idle_capacity(&nk, now);
             rt.apply_config_sync(max_conc);

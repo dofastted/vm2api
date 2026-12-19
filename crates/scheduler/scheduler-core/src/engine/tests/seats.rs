@@ -255,6 +255,42 @@ async fn disabled_then_restored_window_does_not_revive_a_seat() {
     );
 }
 
+#[tokio::test]
+async fn expired_or_shortened_hold_stays_expired_after_restart() {
+    for initial in [1, 30] {
+        let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
+        let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+        let mut cfg = boot(1);
+        cfg.config_snapshot.pools[0].unbound_idle_first_window_seconds = initial;
+        engine.bootstrap(cfg.clone());
+        turn(&engine, request("A", "P", None), ReleaseOutcome::Ok).await;
+        for (version, window) in [(2, 1), (3, 30)] {
+            if version == 3 {
+                clock.advance_ms(1350);
+                engine.reap_expired();
+            }
+            cfg.config_snapshot.config_version = version;
+            cfg.config_snapshot.pools[0].unbound_idle_first_window_seconds = window;
+            assert!(
+                engine
+                    .sync_config(scheduler_proto::ConfigSyncRequest {
+                        config_version: version,
+                        config_snapshot: cfg.config_snapshot.clone()
+                    })
+                    .applied
+            );
+        }
+        assert_eq!(engine.live_snapshot().nodes[0].held_sessions, Some(0));
+        cfg.active_sticky_bindings = engine
+            .drain_persistence(DrainRequest::default())
+            .unwrap()
+            .sticky_upserts;
+        let restored = SchedulerEngine::with_clock(EngineOptions::default(), clock);
+        restored.bootstrap(cfg);
+        assert_eq!(restored.live_snapshot().nodes[0].held_sessions, Some(0));
+    }
+}
+
 fn pair() -> BootstrapRequest {
     let mut cfg = boot(3);
     cfg.config_snapshot.nodes[0].capacity.max_concurrency = 1;

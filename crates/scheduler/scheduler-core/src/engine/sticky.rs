@@ -31,6 +31,7 @@ impl SchedulerEngine {
             return;
         }
         stick.idle_since_ms = Some(0);
+        stick.held_until_ms = None;
         self.delta_ring.record_sticky_upsert(stick.to_dto(key));
     }
 
@@ -238,6 +239,7 @@ impl SchedulerEngine {
                     entry.stand_in_node = None;
                     entry.stood_in = false;
                     entry.idle_since_ms = Some(0);
+                    entry.held_until_ms = None;
                     cleared_dto = Some(entry.to_dto(&k));
                 }
             }

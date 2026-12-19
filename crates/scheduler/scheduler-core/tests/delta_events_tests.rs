@@ -10,6 +10,7 @@ fn sample_sticky(id: &str, node: &str, generation: u64) -> StickyBindingDto {
         stand_in_node: None,
         is_primary: true,
         idle_since_ms: None,
+        held_until_ms: None,
         api_key_id: Default::default(),
         scope_kind: StickyScopeKind::Machine,
         pool_id: CompactString::const_new("pool_1"),

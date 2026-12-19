@@ -376,6 +376,7 @@ impl SchedulerEngine {
                             .or_insert_with(|| SessionStick {
                                 is_primary: lease_snapshot.parent_session_key.is_none(),
                                 idle_since_ms: Some(0),
+                                held_until_ms: None,
                                 pinned_node: lease_snapshot.node_key.clone(),
                                 node_type: lease_snapshot.node_type,
                                 node_id: lease_snapshot.node_id.clone(),
@@ -391,6 +392,7 @@ impl SchedulerEngine {
                             });
                     entry.is_primary = lease_snapshot.parent_session_key.is_none();
                     entry.idle_since_ms = Some(0);
+                    entry.held_until_ms = None;
                     let prev_stand_in = entry.stand_in_node.clone();
                     if !lease_snapshot.keep_session_pin {
                         if entry.pinned_node != lease_snapshot.node_key {
@@ -812,6 +814,7 @@ impl SchedulerEngine {
                             return None;
                         }
                         stick.idle_since_ms = Some(now);
+                        stick.held_until_ms = Some(now.saturating_add(window));
                         stick.last_seen_ms = now;
                         stick.expires_at_ms =
                             now.saturating_add(pool?.session_ttl_seconds.saturating_mul(1000));

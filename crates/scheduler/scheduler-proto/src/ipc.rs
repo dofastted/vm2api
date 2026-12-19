@@ -40,6 +40,8 @@ pub struct StickyBindingDto {
     /// Legacy bindings omit this field. Zero means no successful idle transition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "CompactString::is_empty")]
     pub api_key_id: CompactString,
     pub scope_kind: StickyScopeKind,

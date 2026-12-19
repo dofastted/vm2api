@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub struct SessionStick {
     pub is_primary: bool,
     pub idle_since_ms: Option<u64>,
+    pub held_until_ms: Option<u64>,
     pub pinned_node: NodeKey,
     pub node_type: NodeType,
     pub node_id: CompactString,
@@ -37,6 +38,7 @@ impl SessionStick {
             stand_in_node: self.stand_in_node.clone(),
             is_primary: self.is_primary,
             idle_since_ms: self.idle_since_ms,
+            held_until_ms: self.held_until_ms,
             api_key_id: key.api_key_id.clone(),
             scope_kind: StickyScopeKind::Session,
             pool_id: key.pool_id.clone(),
@@ -59,6 +61,7 @@ impl SessionStick {
         Self {
             is_primary: dto.is_primary,
             idle_since_ms: dto.idle_since_ms,
+            held_until_ms: dto.held_until_ms,
             pinned_node: dto.node_key.clone(),
             node_type: dto.node_type,
             node_id: dto.node_id.clone(),
@@ -93,6 +96,7 @@ impl MachineStick {
             stand_in_node: None,
             is_primary: false,
             idle_since_ms: None,
+            held_until_ms: None,
             api_key_id: CompactString::default(),
             scope_kind: StickyScopeKind::Machine,
             pool_id: key.pool_id.clone(),
