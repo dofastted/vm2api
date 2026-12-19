@@ -9,7 +9,8 @@
 //!   (`window_minutes`: 300 = 5h, 10080 = 7d), never by the `primary` / `secondary` role it was
 //!   filed under. Credits are a field of their own.
 //! - **Each value carries its own sample time**; a value replaces the held one only when it was
-//!   sampled strictly later. A tie keeps the held value.
+//!   sampled strictly later. A tie keeps the held value except for ordered traffic frames:
+//!   an opening header and multiple later frames can all arrive in the same millisecond.
 //! - **Missing means no information**, not zero: a field the incoming reading does not carry
 //!   keeps the held value.
 //! - **An account change resets**: the held fields of another account are dropped, a field the
@@ -203,9 +204,21 @@ pub fn held_rank(at: u64, now_ms: u64) -> u64 {
 /// Whether a value sampled at `incoming` (already clamped) replaces the value held with sample
 /// time `held`. Nothing held: it does. An incoming value without a sample time ranks oldest.
 pub fn incoming_wins(incoming: Option<u64>, held: Option<u64>, now_ms: u64) -> bool {
-    match held {
-        None => true,
-        Some(h) => incoming.is_some_and(|at| clamp_sample_time(at, now_ms) > held_rank(h, now_ms)),
+    SampleOrder::Timestamp.accepts(incoming, held, now_ms)
+}
+
+#[derive(Clone, Copy)]
+pub enum SampleOrder {
+    Timestamp,
+    PassiveFrame,
+}
+
+impl SampleOrder {
+    pub fn accepts(self, incoming: Option<u64>, held: Option<u64>, now_ms: u64) -> bool {
+        let Some(old) = held else { return true };
+        let Some(raw) = incoming else { return false };
+        let at = clamp_sample_time(raw, now_ms);
+        at > held_rank(old, now_ms) || (matches!(self, Self::PassiveFrame) && at == old)
     }
 }
 
@@ -282,6 +295,7 @@ pub fn merge_fields<T>(
     held: QuotaFields<T>,
     incoming: QuotaFields<T>,
     now_ms: u64,
+    order: SampleOrder,
 ) -> (QuotaFields<T>, Applied) {
     let mut out = held;
     let switched = matches!((&out.account, &incoming.account), (Some(a), Some(b)) if a != b);
@@ -295,7 +309,7 @@ pub fn merge_fields<T>(
     for (i, inc) in incoming.fields.into_iter().enumerate() {
         let Some(mut inc) = inc else { continue };
         inc.at = inc.at.map(|at| clamp_sample_time(at, now_ms));
-        if incoming_wins(
+        if order.accepts(
             inc.at,
             out.fields[i].as_ref().map(|h| h.at.unwrap_or(0)),
             now_ms,
@@ -372,6 +386,7 @@ mod tests {
 
     /// One row per review finding the rule decides. Credits are `1.0` (spendable) / `0.0`.
     enum Case {
+        OrderedFrames,
         /// Successive writes onto one stored reading at clock `now`; the expected stored values.
         Merge {
             writes: Vec<(QuotaFields<f64>, u64)>,
@@ -589,6 +604,10 @@ mod tests {
             ),
             // ---- #4649 review ----
             (
+                "4649 same-ms ordered frames supersede opening headers",
+                Case::OrderedFrames,
+            ),
+            (
                 "4649 equal timestamps keep held fields and fill missing windows",
                 Case::Merge {
                     writes: vec![
@@ -799,10 +818,23 @@ mod tests {
         let mut failures = Vec::new();
         for (name, case) in table {
             let ok = match case {
+                Case::OrderedFrames => {
+                    let mut held = rec(a, st(90.0, NOW), st(100.0, NOW), None);
+                    for frame in [
+                        rec(a, st(20.0, NOW), st(41.0, NOW), None),
+                        rec(a, st(22.0, NOW), None, None),
+                    ] {
+                        held = merge_fields(held, frame, NOW, SampleOrder::PassiveFrame).0;
+                    }
+                    let got = values(&held);
+                    (got == [Some(22.0), Some(41.0), None])
+                        .then_some(())
+                        .ok_or(format!("{got:?}"))
+                }
                 Case::Merge { writes, expect } => {
                     let mut held = QuotaFields::default();
                     for (w, now) in writes {
-                        held = merge_fields(held, w, now).0;
+                        held = merge_fields(held, w, now, SampleOrder::Timestamp).0;
                     }
                     let got = values(&held);
                     (got == expect)

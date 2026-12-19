@@ -506,6 +506,7 @@ impl FailoverRunner {
         let vm_id = vm_id.to_owned();
         let sink = Arc::clone(&cell);
         let account = codex_node_account_key(&engine, &vm_id);
+        let mut sampled = [None; 3];
         let tap = CodexRateLimitTap::with_delta(Box::new(move |headers, merged| {
             if account != codex_node_account_key(&engine, &vm_id) {
                 return;
@@ -522,11 +523,42 @@ impl FailoverRunner {
                 && let Some(mut ev) = extract_codex_runtime_persist_event(
                     &vm_id,
                     StatusCode::OK,
-                    headers,
+                    merged,
                     None,
                     now_ms,
                 )
             {
+                // The write-behind event includes the whole turn so a dropped earlier event
+                // does not lose a window. Only the delta advances its sampling clock.
+                let delta = crate::quota_headers::parse_codex_ratelimit_headers(headers, now_ms)
+                    .unwrap_or_default();
+                for (i, (id, present)) in [
+                    (
+                        "5h",
+                        delta.quota_util_5h_pct.is_some() || delta.quota_reset_5h_at_ms.is_some(),
+                    ),
+                    (
+                        "7d",
+                        delta.quota_util_7d_pct.is_some() || delta.quota_reset_7d_at_ms.is_some(),
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if present {
+                        sampled[i] = Some(now_ms);
+                    }
+                    if let Some(at) = sampled[i] {
+                        ev.extra_patch
+                            .insert(format!("codex_{id}_sampled_at"), serde_json::json!(at));
+                    }
+                }
+                if crate::quota_headers::parse_codex_credits_headers(headers, now_ms).is_some() {
+                    sampled[2] = Some(now_ms);
+                }
+                if let (Some(c), Some(at)) = (&mut ev.credits, sampled[2]) {
+                    c.fetched_at_ms = at;
+                }
                 ev.account_key = account.clone();
                 hook(ev);
             }

@@ -1258,6 +1258,7 @@ fn patch_vm_quota_record(
                 p.credits,
                 account.as_deref(),
                 u64::try_from(p.wall_now_ms).unwrap_or(0),
+                scheduler_proto::codex_quota::SampleOrder::Timestamp,
             );
             written = merged.applied.contains(&true);
             if !written {
@@ -1422,6 +1423,7 @@ fn probe_runtime_record(
         credits,
         account.as_deref(),
         u64::try_from(wall_now_ms).unwrap_or(0),
+        scheduler_proto::codex_quota::SampleOrder::Timestamp,
     );
     if let Some(row) = existing
         && !merged.applied.contains(&true)

@@ -1883,6 +1883,7 @@ pub(crate) fn merge_codex_runtime_event(
             .as_ref(),
         account.as_deref(),
         clock,
+        scheduler_proto::codex_quota::SampleOrder::PassiveFrame,
     );
     let mut patch = merged.extra;
     if keep_metadata {
@@ -2021,6 +2022,7 @@ pub(crate) fn apply_codex_runtime_event_to_record(
         ev.credits.as_ref().map(passive_credits_value).as_ref(),
         passive_account(ev),
         writer_now_ms,
+        scheduler_proto::codex_quota::SampleOrder::PassiveFrame,
     );
     let [apply_5h, apply_7d, apply_credits] = merged.applied;
     let apply_window = apply_5h || apply_7d;

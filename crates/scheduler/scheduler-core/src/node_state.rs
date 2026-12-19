@@ -1729,6 +1729,11 @@ impl NodeRuntimeState {
         } else {
             [None; 3]
         };
+        let order = if passive {
+            scheduler_proto::codex_quota::SampleOrder::PassiveFrame
+        } else {
+            scheduler_proto::codex_quota::SampleOrder::Timestamp
+        };
         let mut skip = [false; 3];
         for (i, stamp) in stamps.iter_mut().enumerate() {
             if !present[i] {
@@ -1740,7 +1745,7 @@ impl NodeRuntimeState {
             } else {
                 FutureClamp::apply(&mut st.quota_future_clamps[i], raw, now_ms)
             };
-            if codex && !incoming_wins(Some(at), st.quota_reading_sampled_ms[i], now_ms) {
+            if codex && !order.accepts(Some(at), st.quota_reading_sampled_ms[i], now_ms) {
                 skip[i] = true;
                 continue;
             }

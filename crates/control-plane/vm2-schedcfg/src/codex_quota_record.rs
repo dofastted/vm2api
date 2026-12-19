@@ -133,6 +133,7 @@ pub fn merge_codex_reading(
     credits: Option<&Value>,
     account: Option<&str>,
     now_ms: u64,
+    order: scheduler_proto::codex_quota::SampleOrder,
 ) -> MergedReading {
     let held = codex_reading_fields(held_extra, held_credits);
     let patch_value = Value::Object(patch.clone());
@@ -142,7 +143,7 @@ pub fn merge_codex_reading(
         (&held.account, &incoming.account),
         (Some(a), Some(b)) if a != b
     );
-    let (merged, applied) = merge_fields(held, incoming, now_ms);
+    let (merged, applied) = merge_fields(held, incoming, now_ms, order);
 
     let mut extra = held_extra
         .filter(|e| !switched && e.get("snapshot").is_none())

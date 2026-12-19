@@ -489,8 +489,16 @@ pub fn codex_window_reading(reading: &Value, id: &str) -> Option<CodexWindowRead
 /// Compatibility overlay for callers that already supply a newer patch. The latest
 /// windows use the shared snapshot timestamp, older windows keep their individual clocks.
 pub fn merge_codex_extra(older: Option<&Value>, patch: &Map<String, Value>) -> Map<String, Value> {
-    let mut extra =
-        codex_quota_record::merge_codex_reading(older, None, patch, None, None, u64::MAX).extra;
+    let mut extra = codex_quota_record::merge_codex_reading(
+        older,
+        None,
+        patch,
+        None,
+        None,
+        u64::MAX,
+        scheduler_proto::codex_quota::SampleOrder::Timestamp,
+    )
+    .extra;
     let newest = codex_sample_time_ms(extra.get("codex_usage_updated_at"));
     for field in QuotaField::WINDOWS {
         let key = format!("codex_{}_sampled_at", field.id());
