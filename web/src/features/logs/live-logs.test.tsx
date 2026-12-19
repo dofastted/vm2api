@@ -45,10 +45,13 @@ import {
   USAGE_LOGS_BATCH_QUERY_KEY,
   USAGE_LOGS_QUERY_KEY,
   activeSessionsQueryOptions,
+  fetchUsageLogsPage,
+  isUsageLogsFirstPageFetching,
   logStatsQueryOptions,
   mergeFirstUsageLogsPage,
   refreshUsageLogsQueries,
   requestLogQueryOptions,
+  subscribeUsageLogsFirstPageIdle,
   usageLogsBatchQueryOptions,
   usageLogsSummaryQueryOptions,
 } from './queries'
@@ -73,6 +76,7 @@ const mockState = vi.hoisted(() => ({
     error?: Error | null
   },
   lastUseQueryOptions: null as null | Record<string, unknown>,
+  lastInfiniteOptions: null as null | Record<string, unknown>,
   capturedItemKeys: [] as Array<string | number>,
   hookHarness: null as null | {
     values: unknown[]
@@ -239,7 +243,10 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@tanstack/react-query')>()
   return {
     ...actual,
-    useInfiniteQuery: () => mockState.infiniteResult,
+    useInfiniteQuery: (options: Record<string, unknown>) => {
+      mockState.lastInfiniteOptions = options
+      return mockState.infiniteResult
+    },
     useQuery: (options: Record<string, unknown>) => {
       mockState.lastUseQueryOptions = options
       return mockState.activeSessionsResult
@@ -3016,6 +3023,192 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
     expect(lastSeenSet).toBeDefined()
     expect(lastSeenSet!.size).toBeLessThanOrEqual(171)
 
+    unmountTableHarness(harness)
+  })
+
+  it('forwards AbortSignal for query cancellation and prevents overlapping page-1 requests across slow responses and scroll toggles', async () => {
+    setupBrowserTimersStub()
+    // 1. queryFn 透传 AbortSignal 到 api，cancelQueries 时底层 signal 立即 abort；分页游标不占用首页互斥。
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    let resolveSlowNative!: (v: UsageLogsBatchResult) => void
+    const observedSignals: Array<AbortSignal | null | undefined> = []
+    const apiSpy = vi.spyOn(apiModule, 'api').mockImplementation((_p, opts) => {
+      observedSignals.push(opts?.signal)
+      return new Promise((res) => {
+        resolveSlowNative = res as (v: UsageLogsBatchResult) => void
+      })
+    })
+
+    const filters = { model: 'slow-test' }
+    const baseOpts = usageLogsBatchQueryOptions({
+      filters,
+      pollMs: 5000,
+      shouldPoll: () => true,
+    })
+    const queryPromise = qc.fetchInfiniteQuery(baseOpts)
+    expect(isUsageLogsFirstPageFetching(filters)).toBe(true)
+    expect(observedSignals[0]?.aborted).toBe(false)
+
+    await qc.cancelQueries({ queryKey: baseOpts.queryKey, exact: true })
+    expect(observedSignals[0]?.aborted).toBe(true)
+    await expect(queryPromise).rejects.toThrow()
+    // 即使 cancelQueries 已把 query 状态取消，只要底层未监听 signal 的请求仍未返回，首页互斥仍保持为 true。
+    expect(isUsageLogsFirstPageFetching(filters)).toBe(true)
+
+    resolveSlowNative({ logs: [], nextCursor: null, hasMore: false })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(isUsageLogsFirstPageFetching(filters)).toBe(false)
+
+    // 分页 cursor 请求不占用首页互斥。
+    let resolveCursor!: (v: UsageLogsBatchResult) => void
+    apiSpy.mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveCursor = res as (v: UsageLogsBatchResult) => void
+        })
+    )
+    const cursorPromise = fetchUsageLogsPage(filters, {
+      createdAt: '2026-11-28T10:00:00.000Z',
+      id: 'log_cursor',
+    })
+    expect(isUsageLogsFirstPageFetching(filters)).toBe(false)
+    resolveCursor({ logs: [], nextCursor: null, hasMore: false })
+    await cursorPromise
+
+    // 2. 原生慢首页（8.1s）刚被 cancelQueries 设为 idle 但底层仍未返回时，滚下后探测不得重发第二条请求。
+
+    const harness = createStatefulTableHarness()
+    const rowOld = makeLogRow({ id: 'log_s1', requestId: 'req_s1' })
+    const rowNew = makeLogRow({ id: 'log_s2', requestId: 'req_s2' })
+    qc.setQueryData<InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>>(
+      baseOpts.queryKey,
+      {
+        pages: [{ logs: [rowOld], nextCursor: null, hasMore: false }],
+        pageParams: [null],
+      }
+    )
+    mockState.infiniteResult = {
+      data: qc.getQueryData(baseOpts.queryKey),
+      error: null,
+      isLoading: false,
+      isPlaceholderData: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => undefined,
+    }
+    mockState.parentEl = { scrollTop: 0 }
+    mockState.showScrollToTop = false
+    stepTable(
+      harness,
+      { filters, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+
+    let resolveNativePoll!: (v: UsageLogsBatchResult) => void
+    apiSpy.mockReset()
+    apiSpy.mockImplementation(
+      () =>
+        new Promise((res) => {
+          resolveNativePoll = res as (v: UsageLogsBatchResult) => void
+        })
+    )
+    const slowNative = fetchUsageLogsPage(filters, null)
+    expect(apiSpy).toHaveBeenCalledTimes(1)
+    expect(isUsageLogsFirstPageFetching(filters)).toBe(true)
+
+    // 滚下 >500px，经过多个 5s 周期，只要慢原生请求仍在途，探测绝不重发。
+    mockState.parentEl = { scrollTop: 900 }
+    mockState.showScrollToTop = true
+    stepTable(
+      harness,
+      { filters, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(apiSpy).toHaveBeenCalledTimes(1)
+
+    resolveNativePoll({ logs: [rowOld], nextCursor: null, hasMore: false })
+    await slowNative
+
+    // 3. 滚下发出慢探测后反复滚动切换（下 -> 上 -> 下 -> 上），原生 refetchInterval 暂停；
+    //    探测返回后在顶部自动提交并唤醒原生轮询（at most 1 in-flight）。
+    let resolveSlowProbe!: (v: UsageLogsBatchResult) => void
+    apiSpy.mockImplementation(
+      (_p, opts) =>
+        new Promise((res) => {
+          observedSignals.push(opts?.signal)
+          resolveSlowProbe = res as (v: UsageLogsBatchResult) => void
+        })
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(apiSpy).toHaveBeenCalledTimes(2)
+    expect(isUsageLogsFirstPageFetching(filters)).toBe(true)
+
+    // 慢响应期间切回顶部 -> 滚下 -> 再回顶部：原生 refetchInterval 返回 false 不重叠，探测亦不重发。
+    mockState.parentEl = { scrollTop: 0 }
+    mockState.showScrollToTop = false
+    stepTable(
+      harness,
+      { filters, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    const refetchFn = mockState.lastInfiniteOptions?.refetchInterval as (q: {
+      state: { fetchStatus: string; data?: { pages: unknown[] } }
+    }) => number | false
+    expect(
+      refetchFn({ state: { fetchStatus: 'idle', data: { pages: [{}] } } })
+    ).toBe(false)
+
+    mockState.parentEl = { scrollTop: 900 }
+    mockState.showScrollToTop = true
+    stepTable(
+      harness,
+      { filters, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(apiSpy).toHaveBeenCalledTimes(2)
+
+    mockState.parentEl = { scrollTop: 0 }
+    mockState.showScrollToTop = false
+    stepTable(
+      harness,
+      { filters, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    expect(
+      refetchFn({ state: { fetchStatus: 'idle', data: { pages: [{}] } } })
+    ).toBe(false)
+
+    let idleNotified = 0
+    const unsub = subscribeUsageLogsFirstPageIdle(filters, () => {
+      idleNotified += 1
+    })
+    resolveSlowProbe({
+      logs: [rowNew, rowOld],
+      nextCursor: null,
+      hasMore: false,
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    unsub()
+
+    expect(idleNotified).toBe(1)
+    expect(isUsageLogsFirstPageFetching(filters)).toBe(false)
+    expect(
+      qc
+        .getQueryData<
+          InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+        >(baseOpts.queryKey)
+        ?.pages[0]?.logs.map((r) => r.requestId)
+    ).toEqual(['req_s2', 'req_s1'])
+    expect(
+      refetchFn({ state: { fetchStatus: 'idle', data: { pages: [{}] } } })
+    ).toBe(5000)
+
+    apiSpy.mockRestore()
     unmountTableHarness(harness)
   })
 })
