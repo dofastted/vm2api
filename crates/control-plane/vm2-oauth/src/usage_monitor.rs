@@ -126,13 +126,25 @@ pub fn is_usage_probe_target(vm: &Value, ipv6_enabled: bool) -> bool {
         js::get(vm.get("claude"), "refresh_error"),
         vm.get("refresh_error"),
     ]));
-    // `refresh_token_reused` is Rust-only: the data plane's per-slot refresh records it on the
-    // Codex runtime row as a dead grant (`is_grant_dead_oauth_error`); Node never writes it.
     let grant = GRANT.get_or_init(|| {
-        Regex::new(r"(?i)invalid_grant|refresh token not found|oauth_revoked|token_revoked|invalidated oauth token|refresh_token_reused")
+        Regex::new(r"(?i)invalid_grant|refresh token not found|oauth_revoked|token_revoked|invalidated oauth token")
             .expect("static regex")
     });
     if grant.is_match(&grant_err) {
+        return false;
+    }
+    // `refresh_token_reused` is Rust-only and Codex-only: the data plane's per-slot Codex refresh
+    // records it on the runtime row as a dead grant (`is_grant_dead_oauth_error`). Node's regex
+    // does not have it, so a Claude slot keeps Node's behaviour (#4635 review P2-4).
+    // Codex as the crate reads it elsewhere (OpenAI platform / family), or a `codex` block on a
+    // record without a Claude one (`normalizeVmKind`).
+    let is_codex = crate::reset_redeem::is_codex_vm(vm)
+        || (vm.get("codex").is_some_and(Value::is_object) && !truthy(vm.get("claude")));
+    if is_codex
+        && grant_err
+            .to_ascii_lowercase()
+            .contains("refresh_token_reused")
+    {
         return false;
     }
     if js::get(vm.get("unschedulable"), "reason") == Some(&json!("organization_disabled")) {
