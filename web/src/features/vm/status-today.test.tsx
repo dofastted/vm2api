@@ -41,7 +41,6 @@ describe('status board today cost wording', () => {
               }}
               acc={{}}
               proxy={{}}
-              dash={{ data: undefined }}
               now={0}
               cost={{ today: 0, w: 0, tok: 0, total: 0, req: 0 }}
               split={null}
@@ -80,7 +79,6 @@ describe('status board today cost wording', () => {
           vm={vm}
           acc={{ today_cost: 1.25 }}
           proxy={{}}
-          dash={{ data: undefined }}
           now={0}
           cost={{ today: 0, w: 0, tok: 0, total: 0, req: 0 }}
           split={null}
@@ -130,7 +128,6 @@ describe('status board today cost wording', () => {
           }}
           acc={{ today_cost: 1.25 }}
           proxy={{}}
-          dash={{ data: undefined }}
           now={Date.parse('2026-12-01T12:00:00.000Z')}
           cost={{ today: 0, w: 0, tok: 0, total: 0, req: 0 }}
           split={null}

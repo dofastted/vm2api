@@ -629,6 +629,7 @@ function CreateContainerForm({
 
   return (
     <form
+      autoComplete='off'
       onSubmit={(e) => {
         e.preventDefault()
         if (image.trim() && !create.isPending) create.mutate()

@@ -1220,7 +1220,7 @@ export function CreateVmForm({
               </SelectContent>
             </Select>
           </Field>
-          {d.wantsExit ? (
+          {d.wantsExit && d.exit.visible ? (
             <CreateExitField exit={d.exit} remote={remote} />
           ) : null}
         </Section>

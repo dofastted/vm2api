@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useState } from 'react'
+import { lazy, Suspense, useCallback, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
@@ -80,7 +80,12 @@ export function VmActionsProvider({
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
-  const list = useQuery(vmsListQueryOptions())
+  const hasExternalSlots = slots !== undefined
+  const list = useQuery({
+    ...vmsListQueryOptions(),
+    enabled: !hasExternalSlots,
+    subscribed: !hasExternalSlots,
+  })
   const [detailId, setDetailId] = useState<string | null>(null)
   const [geminiTarget, setGeminiTarget] = useState<{
     vm: Vm
@@ -98,12 +103,9 @@ export function VmActionsProvider({
   const [supplierTagId, setSupplierTagId] = useState<string | null>(null)
   const [subExpiryId, setSubExpiryId] = useState<string | null>(null)
   const [reclaimTarget, setReclaimTarget] = useState<Vm | null>(null)
-  const items = list.data?.items
+  const items = hasExternalSlots ? slots : list.data?.items
   const byId = (id: string | null) =>
-    (id &&
-      (slots?.find((vm) => vm.id === id) ||
-        items?.find((vm) => vm.id === id))) ||
-    null
+    (id && items?.find((vm) => vm.id === id)) || null
 
   const invalidate = (vm: Vm) =>
     Promise.all([
@@ -269,87 +271,111 @@ export function VmActionsProvider({
   })
 
   const ownerBusyId = ownerPending ? (ownerVars?.vm.id ?? null) : null
+  const refreshingId = refreshPending ? (refreshVars?.id ?? null) : null
+  const pullingModelsId = pullModelsPending
+    ? (pullModelsVars?.id ?? null)
+    : null
+  const downloadingJsonId = downloadJsonPending
+    ? (downloadJsonVars?.id ?? null)
+    : null
+  const disablingId = disablePending ? (disableVars?.id ?? null) : null
+  const enablingId = enablePending ? (enableVars?.id ?? null) : null
+  const recoveringId = recoverPending ? (recoverVars?.id ?? null) : null
+  const activatingId = activatePending
+    ? (activateVars?.id ?? null)
+    : deactivatePending
+      ? (deactivateVars?.id ?? null)
+      : null
+
+  const openDetail = useCallback((vm: Vm) => {
+    if (vm.gemini) setGeminiTarget({ vm, tab: 'account' })
+    else setDetailId(vm.id)
+  }, [])
+  const openTest = useCallback((vm: Vm) => {
+    if (vm.gemini) setGeminiTarget({ vm, tab: 'test' })
+    else setTestId(vm.id)
+  }, [])
+  const openProxy = useCallback((vm: Vm) => {
+    if (vm.gemini) setGeminiTarget({ vm, tab: 'proxy' })
+  }, [])
+  const openStats = useCallback((vm: Vm) => setStatsId(vm.id), [])
+  const openReauth = useCallback((vm: Vm) => {
+    if (vm.gemini) setGeminiTarget({ vm, tab: 'account', reauthOpen: true })
+    else setReauthId(vm.id)
+  }, [])
+  const openRecovery = useCallback((vm: Vm) => setRecoveryId(vm.id), [])
+  const openAssignOwner = useCallback((vm: Vm) => setAssignId(vm.id), [])
+  const reclaimOwner = useCallback((vm: Vm) => setReclaimTarget(vm), [])
+  const openSupplierTag = useCallback((vm: Vm) => setSupplierTagId(vm.id), [])
+  const openSubscriptionExpiry = useCallback(
+    (vm: Vm) => setSubExpiryId(vm.id),
+    []
+  )
 
   const actions = useMemo<VmActions>(
     () => ({
-      openDetail: (vm) => {
-        if (vm.gemini) setGeminiTarget({ vm, tab: 'account' })
-        else setDetailId(vm.id)
-      },
-      openTest: (vm) => {
-        if (vm.gemini) setGeminiTarget({ vm, tab: 'test' })
-        else setTestId(vm.id)
-      },
-      openProxy: (vm) => {
-        if (vm.gemini) setGeminiTarget({ vm, tab: 'proxy' })
-      },
-      openStats: (vm) => setStatsId(vm.id),
-      openReauth: (vm) => {
-        if (vm.gemini) setGeminiTarget({ vm, tab: 'account', reauthOpen: true })
-        else setReauthId(vm.id)
-      },
-      openRecovery: (vm) => setRecoveryId(vm.id),
+      openDetail,
+      openTest,
+      openProxy,
+      openStats,
+      openReauth,
+      openRecovery,
       refreshToken,
       pullModels,
       ...(isAdmin ? { downloadGeminiJson } : {}),
       disableGemini,
       enableGemini,
       recover: recoverState,
-      refreshingId: refreshPending ? (refreshVars?.id ?? null) : null,
-      pullingModelsId: pullModelsPending ? (pullModelsVars?.id ?? null) : null,
-      downloadingJsonId: downloadJsonPending
-        ? (downloadJsonVars?.id ?? null)
-        : null,
-      disablingId: disablePending ? (disableVars?.id ?? null) : null,
-      enablingId: enablePending ? (enableVars?.id ?? null) : null,
-      recoveringId: recoverPending ? (recoverVars?.id ?? null) : null,
+      refreshingId,
+      pullingModelsId,
+      downloadingJsonId,
+      disablingId,
+      enablingId,
+      recoveringId,
       reset: onReset,
       remove: onDelete,
       activate: activateVm,
       deactivate: deactivateVm,
-      activatingId: activatePending
-        ? (activateVars?.id ?? null)
-        : deactivatePending
-          ? (deactivateVars?.id ?? null)
-          : null,
+      activatingId,
       ...(isAdmin
         ? {
-            openAssignOwner: (vm: Vm) => setAssignId(vm.id),
-            reclaimOwner: (vm: Vm) => setReclaimTarget(vm),
-            openSupplierTag: (vm: Vm) => setSupplierTagId(vm.id),
-            openSubscriptionExpiry: (vm: Vm) => setSubExpiryId(vm.id),
+            openAssignOwner,
+            reclaimOwner,
+            openSupplierTag,
+            openSubscriptionExpiry,
             ownerBusyId,
           }
         : {}),
     }),
     [
+      openDetail,
+      openTest,
+      openProxy,
+      openStats,
+      openReauth,
+      openRecovery,
       refreshToken,
       pullModels,
       downloadGeminiJson,
       disableGemini,
       enableGemini,
       recoverState,
-      refreshPending,
-      refreshVars,
-      pullModelsPending,
-      pullModelsVars,
-      downloadJsonPending,
-      downloadJsonVars,
-      disablePending,
-      disableVars,
-      enablePending,
-      enableVars,
-      recoverPending,
-      recoverVars,
+      refreshingId,
+      pullingModelsId,
+      downloadingJsonId,
+      disablingId,
+      enablingId,
+      recoveringId,
       onReset,
       onDelete,
       activateVm,
-      activatePending,
-      activateVars,
       deactivateVm,
-      deactivatePending,
-      deactivateVars,
+      activatingId,
       isAdmin,
+      openAssignOwner,
+      reclaimOwner,
+      openSupplierTag,
+      openSubscriptionExpiry,
       ownerBusyId,
     ]
   )

@@ -1,24 +1,34 @@
-import { type ReactNode } from 'react'
+import { type ReactElement, type ReactNode } from 'react'
 import {
   QueryClient,
   QueryClientProvider,
+  QueryObserver,
   type UseMutationOptions,
+  environmentManager,
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { api } from '@/lib/api'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError, api } from '@/lib/api'
+import { useCreateExit } from './create-exit-field'
 import { VmDetailBody, VmDetailPage } from './detail-page'
-import { VmListPage } from './list-page'
+import { VmListEmptyState, VmListPage } from './list-page'
 import {
+  geminiCragSubscriptionQueryOptions,
   officialCcBootstrapQueryOptions,
   vmSeedQueryOptions,
   vmSeedUploadLogQueryOptions,
 } from './queries'
+import { VmActionsProvider } from './vm-actions-provider'
 
 const recordedQueries = vi.hoisted(
   () =>
-    [] as Array<{ queryKey?: readonly unknown[]; refetchInterval?: unknown }>
+    [] as Array<{
+      queryKey?: readonly unknown[]
+      refetchInterval?: unknown
+      enabled?: boolean
+      subscribed?: boolean
+    }>
 )
 
 const detailHarness = vi.hoisted(() => ({
@@ -220,7 +230,10 @@ vi.mock('@/components/ui/input', async (importOriginal) => {
   }
 })
 
-vi.mock('@/lib/api', () => ({ api: vi.fn(), isApiError: () => false }))
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>()
+  return { ...actual, api: vi.fn() }
+})
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
   useNavigate: () => vi.fn(),
@@ -365,6 +378,25 @@ describe('VM today sort wording and query convergence', () => {
     ])
   })
 
+  it('keeps default geminiCragSubscriptionQueryOptions queryKey stable and distinguishes sync=true', () => {
+    expect(geminiCragSubscriptionQueryOptions().queryKey).toEqual([
+      'panel',
+      'gemini-environments',
+      'crag-subscription',
+    ])
+    expect(geminiCragSubscriptionQueryOptions(false).queryKey).toEqual([
+      'panel',
+      'gemini-environments',
+      'crag-subscription',
+    ])
+    expect(geminiCragSubscriptionQueryOptions(true).queryKey).toEqual([
+      'panel',
+      'gemini-environments',
+      'crag-subscription',
+      'sync',
+    ])
+  })
+
   // #4052 (@dumplin233): the desktop tab follows the server's capability, so a
   // Docker-backed GPT slot can host a companion. A GPT slot on host runtime —
   // and an older server that sends no `desktop_supported` at all — must keep
@@ -400,6 +432,171 @@ describe('VM today sort wording and query convergence', () => {
         vm: { id: 'vm-01', name: 'slot-01', platform: 'anthropic' },
       })
     ).toContain('桌面')
+  })
+
+  it('gates hidden account and desktop tab queries by active tab while keeping unified desktop queryKey', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'vms'], {
+      items: [{ id: 'vm-01', name: 'slot-01', platform: 'anthropic' }],
+    })
+    client.setQueryData(['panel', 'vm', 'vm-01'], {
+      vm: {
+        id: 'vm-01',
+        name: 'slot-01',
+        platform: 'anthropic',
+        credential_mode: 'oauth',
+        has_token: true,
+        has_refresh: true,
+      },
+    })
+
+    const findQuery = (key: readonly unknown[]) =>
+      recordedQueries.find(
+        (q) => JSON.stringify(q.queryKey) === JSON.stringify(key)
+      )
+
+    recordedQueries.length = 0
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
+      </QueryClientProvider>
+    )
+    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
+      false
+    )
+    expect(findQuery(['panel', 'model-policy', 'anthropic'])?.enabled).toBe(
+      false
+    )
+    expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(false)
+
+    recordedQueries.length = 0
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmDetailBody id='vm-01' tab='account' onTabChange={() => {}} />
+      </QueryClientProvider>
+    )
+    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
+      true
+    )
+    expect(findQuery(['panel', 'model-policy', 'anthropic'])?.enabled).toBe(
+      true
+    )
+    expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(false)
+
+    recordedQueries.length = 0
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmDetailBody id='vm-01' tab='desktop' onTabChange={() => {}} />
+      </QueryClientProvider>
+    )
+    expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(true)
+    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
+      false
+    )
+  })
+
+  it('gates /api/panel/proxies in useCreateExit to admin users only', () => {
+    function Probe() {
+      const exit = useCreateExit('')
+      return (
+        <span data-proxy={exit.proxyId === null ? 'null' : exit.proxyId}>
+          {exit.visible ? 'admin' : 'auto'}
+        </span>
+      )
+    }
+
+    const renderWithRole = (role: string) => {
+      recordedQueries.length = 0
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      })
+      client.setQueryData(['panel', 'me'], { role })
+      client.setQueryData(['panel', 'proxies'], {
+        proxies: [{ id: 'px-1', ok: true, bindable: true, slots: 0 }],
+      })
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <Probe />
+        </QueryClientProvider>
+      )
+      return {
+        html,
+        proxiesQuery: recordedQueries.find(
+          (q) =>
+            JSON.stringify(q.queryKey) === JSON.stringify(['panel', 'proxies'])
+        ),
+      }
+    }
+
+    const userRes = renderWithRole('user')
+    expect(userRes.html).toContain('auto')
+    expect(userRes.html).toContain('data-proxy="null"')
+    expect(userRes.proxiesQuery?.enabled).toBe(false)
+
+    const adminRes = renderWithRole('admin')
+    expect(adminRes.html).toContain('admin')
+    expect(adminRes.proxiesQuery?.enabled).toBe(true)
+  })
+
+  it('skips duplicate vms query subscription in VmActionsProvider when slots are provided', () => {
+    const renderProvider = (withSlots: boolean) => {
+      recordedQueries.length = 0
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      })
+      client.setQueryData(['panel', 'me'], { role: 'admin' })
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmActionsProvider slots={withSlots ? [{ id: 'vm-01' }] : undefined}>
+            <span>ok</span>
+          </VmActionsProvider>
+        </QueryClientProvider>
+      )
+      return recordedQueries.find(
+        (q) => JSON.stringify(q.queryKey) === JSON.stringify(['panel', 'vms'])
+      )
+    }
+
+    expect(renderProvider(true)).toMatchObject({
+      enabled: false,
+      subscribed: false,
+    })
+    expect(renderProvider(false)).toMatchObject({
+      enabled: true,
+      subscribed: true,
+    })
+  })
+
+  it('distinguishes empty VM list from empty filter results with clear-filter action', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'vms'], { items: [] })
+
+    const noDataPage = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmListPage />
+      </QueryClientProvider>
+    )
+    expect(noDataPage).toContain('暂无槽位，创建一个开始使用。')
+    expect(noDataPage).toContain('>创建<')
+    expect(noDataPage).not.toContain('清除筛选')
+
+    const filteredEmpty = renderToStaticMarkup(
+      <VmListEmptyState
+        hasSlots
+        canCreate
+        onClearFilters={() => {}}
+        onCreate={() => {}}
+      />
+    )
+    expect(filteredEmpty).toContain('没有符合当前筛选的槽位。')
+    expect(filteredEmpty).toContain('>清除筛选<')
+    expect(filteredEmpty).not.toContain('>创建<')
   })
 
   it('requires typing the slot ID before deleting from VmDetailBody and disables confirm while isLoading', () => {
@@ -494,6 +691,829 @@ describe('VM today sort wording and query convergence', () => {
       detailHarness.hooks = null
       detailHarness.pendingPredicate = null
       client.clear()
+    }
+  })
+})
+
+describe('OfficialCcCard cross-tab progress tracking', () => {
+  const defaultIsServer = environmentManager.isServer()
+
+  afterEach(() => {
+    environmentManager.setIsServer(() => defaultIsServer)
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    vi.resetModules()
+    vi.doUnmock('react')
+    vi.doUnmock('@tanstack/react-query')
+    vi.doUnmock('sonner')
+    vi.doUnmock('@/lib/api')
+  })
+
+  async function setupStatefulQueryHarness(opts?: {
+    retry?: boolean | number | ((failureCount: number, error: Error) => boolean)
+  }) {
+    vi.resetModules()
+    const states: unknown[] = []
+    const refs: Array<{ current: unknown }> = []
+    const memos: Array<{ value: unknown; deps?: readonly unknown[] }> = []
+    const effects: Array<{
+      deps?: readonly unknown[]
+      cleanup?: (() => void) | void
+      fn: () => void | (() => void)
+    }> = []
+    const stores: Array<{
+      sub?: unknown
+      unsub?: (() => void) | void
+    }> = []
+    let cursor = { s: 0, r: 0, m: 0, e: 0, u: 0 }
+    let rerenderRequested = false
+    const sameDeps = (prev?: readonly unknown[], next?: readonly unknown[]) =>
+      !!prev &&
+      !!next &&
+      prev.length === next.length &&
+      prev.every((v, i) => Object.is(v, next[i]))
+
+    const actualReact = await vi.importActual<typeof import('react')>('react')
+    const seenQueryOpts: Array<{
+      queryKey?: readonly unknown[]
+      enabled?: boolean
+      subscribed?: boolean
+      refetchInterval?: unknown
+    }> = []
+    let hookImpls: {
+      useRef: <T>(v: T) => { current: T }
+      useEffect: (
+        fn: () => void | (() => void),
+        deps?: readonly unknown[]
+      ) => void
+      useSyncExternalStore: <T>(
+        sub: (cb: () => void) => () => void,
+        snap: () => T
+      ) => T
+    } = null!
+    const reactHooks = {
+      ...actualReact,
+      useState: (initial: unknown) => {
+        const idx = cursor.s++
+        if (idx >= states.length) {
+          states[idx] =
+            typeof initial === 'function'
+              ? (initial as () => unknown)()
+              : initial
+        }
+        const setter = (next: unknown) => {
+          const prev = states[idx]
+          const resolved =
+            typeof next === 'function'
+              ? (next as (p: unknown) => unknown)(prev)
+              : next
+          if (!Object.is(prev, resolved)) {
+            states[idx] = resolved
+            rerenderRequested = true
+          }
+        }
+        return [states[idx], setter] as const
+      },
+      useRef: <T,>(initial: T) => {
+        const idx = cursor.r++
+        if (idx >= refs.length) refs[idx] = { current: initial }
+        return refs[idx] as { current: T }
+      },
+      useMemo: (factory: () => unknown, deps?: readonly unknown[]) => {
+        const idx = cursor.m++
+        const prev = memos[idx]
+        if (prev && sameDeps(prev.deps, deps)) return prev.value
+        const value = factory()
+        memos[idx] = { value, deps }
+        return value
+      },
+      useCallback: (fn: unknown, deps?: readonly unknown[]) => {
+        const idx = cursor.m++
+        const prev = memos[idx]
+        if (prev && sameDeps(prev.deps, deps)) return prev.value
+        memos[idx] = { value: fn, deps }
+        return fn
+      },
+      useEffect: (fn: () => void | (() => void), deps?: readonly unknown[]) => {
+        const idx = cursor.e++
+        const prev = effects[idx]
+        if (!prev || !sameDeps(prev.deps, deps)) {
+          effects[idx] = { ...prev, deps, fn }
+        }
+      },
+      useSyncExternalStore: <T,>(
+        subscribe: (cb: () => void) => () => void,
+        getSnapshot: () => T
+      ) => {
+        const idx = cursor.u++
+        const slot = (stores[idx] ??= {})
+        if (slot.sub !== subscribe) {
+          slot.unsub?.()
+          slot.sub = subscribe
+          slot.unsub = subscribe(() => {
+            rerenderRequested = true
+          })
+        }
+        return getSnapshot()
+      },
+    }
+    hookImpls = reactHooks
+    vi.doMock('react', () => reactHooks)
+
+    const actualApi =
+      await vi.importActual<typeof import('@/lib/api')>('@/lib/api')
+    const apiMock = vi.fn()
+    vi.doMock('@/lib/api', () => ({ ...actualApi, api: apiMock }))
+    const toastMock = {
+      success: vi.fn(),
+      error: vi.fn(),
+      info: vi.fn(),
+      warning: vi.fn(),
+    }
+    vi.doMock('sonner', () => ({ toast: toastMock }))
+
+    const actualRQ = await vi.importActual<
+      typeof import('@tanstack/react-query')
+    >('@tanstack/react-query')
+    const client = new actualRQ.QueryClient({
+      defaultOptions: { queries: { retry: opts?.retry ?? false } },
+    })
+    vi.doMock('@tanstack/react-query', () => ({
+      ...actualRQ,
+      useQueryClient: () => client,
+      useQuery: ((opts: {
+        queryKey?: readonly unknown[]
+        enabled?: boolean
+        subscribed?: boolean
+        refetchInterval?: unknown
+      }) => {
+        seenQueryOpts.push(opts)
+        const defaulted = client.defaultQueryOptions(opts as never)
+        const observerRef = hookImpls.useRef<InstanceType<
+          typeof actualRQ.QueryObserver<unknown, Error>
+        > | null>(null)
+        const observer = (observerRef.current ??= new actualRQ.QueryObserver<
+          unknown,
+          Error
+        >(client, defaulted))
+        const subscribe = reactHooks.useCallback(
+          (cb: () => void) =>
+            opts.subscribed === false ? () => {} : observer.subscribe(cb),
+          [observer, opts.subscribed === false]
+        ) as (cb: () => void) => () => void
+        hookImpls.useEffect(() => {
+          observer.setOptions(defaulted)
+        })
+        return hookImpls.useSyncExternalStore(subscribe, () =>
+          observer.getOptimisticResult(defaulted)
+        )
+      }) as typeof actualRQ.useQuery,
+      useMutation: ((opts: Record<string, unknown>) => {
+        const observerRef = hookImpls.useRef<InstanceType<
+          typeof actualRQ.MutationObserver
+        > | null>(null)
+        const observer = (observerRef.current ??= new actualRQ.MutationObserver(
+          client,
+          opts as never
+        ))
+        observer.setOptions(opts as never)
+        const subscribe = reactHooks.useCallback(
+          (cb: () => void) => observer.subscribe(cb),
+          [observer]
+        ) as (cb: () => void) => () => void
+        const result = hookImpls.useSyncExternalStore(subscribe, () =>
+          observer.getCurrentResult()
+        )
+        return {
+          ...result,
+          mutate: (vars: unknown) => {
+            void observer.mutate(vars as never).catch(() => {})
+          },
+        }
+      }) as unknown as typeof actualRQ.useMutation,
+    }))
+
+    const ranEffects = new WeakSet<object>()
+    const render = <P,>(component: (props: P) => ReactNode, props: P) => {
+      cursor = { s: 0, r: 0, m: 0, e: 0, u: 0 }
+      rerenderRequested = false
+      const tree = component(props) as ReactElement
+      for (const eff of effects) {
+        if (!ranEffects.has(eff)) {
+          ranEffects.add(eff)
+          eff.cleanup?.()
+          eff.cleanup = eff.fn()
+        }
+      }
+      return tree
+    }
+
+    const unmount = () => {
+      for (const slot of stores) slot.unsub?.()
+      for (const eff of effects) eff.cleanup?.()
+    }
+
+    return {
+      client,
+      apiMock,
+      toastMock,
+      seenQueryOpts,
+      render,
+      isRerenderRequested: () => rerenderRequested,
+      unmount,
+    }
+  }
+
+  async function setupStatefulOfficialCcCard(opts?: {
+    retry?: boolean | number | ((failureCount: number, error: Error) => boolean)
+  }) {
+    vi.useFakeTimers()
+    environmentManager.setIsServer(() => false)
+    const h = await setupStatefulQueryHarness(opts)
+    const { OfficialCcCard } = await import('./official-cc-card')
+
+    let lastProps = { vmId: 'vm-01', enabled: false }
+    let lastTree: ReactElement | null = null
+
+    const flush = async (props = lastProps) => {
+      lastProps = props
+      let guard = 0
+      do {
+        lastTree = h.render(OfficialCcCard, props)
+        await Promise.resolve()
+        await Promise.resolve()
+      } while (h.isRerenderRequested() && guard++ < 15)
+    }
+
+    const advancePoll = async (ms = 2500, props = lastProps) => {
+      await vi.advanceTimersByTimeAsync(ms)
+      await flush(props)
+    }
+
+    const findElements = (
+      node: ReactNode,
+      pred: (el: ReactElement<Record<string, unknown>>) => boolean
+    ): Array<ReactElement<Record<string, unknown>>> => {
+      if (!node || typeof node !== 'object') return []
+      if (Array.isArray(node)) return node.flatMap((c) => findElements(c, pred))
+      const el = node as ReactElement<Record<string, unknown>>
+      const out = pred(el) ? [el] : []
+      return [...out, ...findElements(el.props?.children as ReactNode, pred)]
+    }
+
+    const textOf = (node: ReactNode): string => {
+      if (node == null || typeof node === 'boolean') return ''
+      if (typeof node === 'string' || typeof node === 'number') {
+        return String(node)
+      }
+      if (Array.isArray(node)) return node.map(textOf).join('')
+      if (typeof node === 'object') {
+        const el = node as ReactElement<Record<string, unknown>>
+        return textOf(el.props?.children as ReactNode)
+      }
+      return ''
+    }
+
+    const latestBootstrapQueryOpts = () =>
+      [...h.seenQueryOpts]
+        .reverse()
+        .find(
+          (q) =>
+            JSON.stringify(q.queryKey) ===
+            JSON.stringify(['panel', 'vm', 'vm-01', 'official-cc'])
+        )
+
+    return {
+      client: h.client,
+      apiMock: h.apiMock,
+      toastMock: h.toastMock,
+      flush,
+      advancePoll,
+      findButtons: findElements,
+      findElements,
+      textOf,
+      latestBootstrapQueryOpts,
+      getTree: () => lastTree,
+      unmount: () => {
+        h.unmount()
+        h.client.clear()
+      },
+    }
+  }
+
+  it('drives officialCcBootstrapQueryOptions polling across transient 503 retries using a real QueryObserver and timers', async () => {
+    vi.useFakeTimers()
+    environmentManager.setIsServer(() => false)
+    const { api } = await import('@/lib/api')
+    const apiMock = vi.mocked(api)
+    apiMock.mockReset()
+    apiMock
+      .mockResolvedValueOnce({ status: { status: 'running', step: 'hello' } })
+      .mockRejectedValueOnce(new ApiError('上游超时', 503))
+      .mockRejectedValueOnce(new ApiError('上游超时', 503))
+      .mockResolvedValueOnce({
+        status: { status: 'ok', subscription_type: 'max' },
+      })
+
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: {
+          // 沿用 main.tsx 全局重试策略：非 401 重试 1 次
+          retry: (failureCount, error) =>
+            error instanceof ApiError && error.status === 401
+              ? false
+              : failureCount < 1,
+        },
+      },
+    })
+    const observer = new QueryObserver(
+      client,
+      officialCcBootstrapQueryOptions('vm-01', true)
+    )
+    const unsub = observer.subscribe(() => {})
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(apiMock).toHaveBeenCalledTimes(1)
+      expect(observer.getCurrentResult().data?.status?.status).toBe('running')
+
+      // 2500ms 触发首次轮询，连遇两次 503（1000ms 重试）耗尽全局重试 -> 进入 isError 但缓存仍为 running
+      await vi.advanceTimersByTimeAsync(2500)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(apiMock).toHaveBeenCalledTimes(3)
+      expect(observer.getCurrentResult().isError).toBe(true)
+      expect(observer.getCurrentResult().data?.status?.status).toBe('running')
+
+      // 再过 2500ms 真实轮询计时器仍触发并恢复为终态 ok，随后自动停表
+      await vi.advanceTimersByTimeAsync(2500)
+      expect(apiMock).toHaveBeenCalledTimes(4)
+      expect(observer.getCurrentResult().isError).toBe(false)
+      expect(observer.getCurrentResult().data?.status?.status).toBe('ok')
+
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(apiMock).toHaveBeenCalledTimes(4)
+    } finally {
+      unsub()
+      client.clear()
+    }
+  })
+
+  it('keeps zero requests when account tab is unvisited, and tracks running job across tabs to ok/error then stops polling', async () => {
+    const h = await setupStatefulOfficialCcCard()
+    try {
+      h.apiMock.mockImplementation(async () => ({
+        status: { status: 'running', step: 'hello' },
+      }))
+
+      // 1. 未访问账号页签（enabled=false）：零请求
+      await h.flush({ vmId: 'vm-01', enabled: false })
+      expect(h.apiMock).not.toHaveBeenCalled()
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+
+      // 2. 切入账号页签（enabled=true），观测到 running
+      await h.flush({ vmId: 'vm-01', enabled: true })
+      await h.advancePoll(0, { vmId: 'vm-01', enabled: true })
+      expect(h.apiMock).toHaveBeenCalledTimes(1)
+      const q = h.client
+        .getQueryCache()
+        .find({ queryKey: ['panel', 'vm', 'vm-01', 'official-cc'] })
+      expect(q).toBeDefined()
+      const intervalFn = h.latestBootstrapQueryOpts()?.refetchInterval as (
+        query: unknown
+      ) => number | false
+      expect(intervalFn(q)).toBe(2500)
+
+      // 3. 切回概览页签（enabled=false）：因为已观测到 running，仍保持 enabled=true 跟踪
+      await h.flush({ vmId: 'vm-01', enabled: false })
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
+      expect(intervalFn(q)).toBe(2500)
+
+      // 4. 真实 2.5s 轮询计时器触发下一次请求返回终态 ok：发完成提示、失效详情/概览、停止轮询并关闭查询
+      h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
+      h.client.setQueryData(['panel', 'dashboard'], { ok: true })
+      h.apiMock.mockImplementation(async () => ({
+        status: {
+          status: 'ok',
+          subscription_type: 'max',
+          telemetry_official: true,
+        },
+      }))
+      await h.advancePoll(2500, { vmId: 'vm-01', enabled: false })
+
+      expect(h.toastMock.success).toHaveBeenCalledWith(
+        '官方初装完成 · max · 遥测已对齐'
+      )
+      expect(
+        h.client.getQueryState(['panel', 'vm', 'vm-01'])?.isInvalidated
+      ).toBe(true)
+      expect(
+        h.client.getQueryState(['panel', 'dashboard'])?.isInvalidated
+      ).toBe(true)
+      expect(intervalFn(q)).toBe(false)
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+      await h.advancePoll(5000, { vmId: 'vm-01', enabled: false })
+      expect(h.apiMock).toHaveBeenCalledTimes(2)
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('tracks cross-tab running job to error terminal state and stops polling', async () => {
+    const h = await setupStatefulOfficialCcCard()
+    try {
+      h.apiMock.mockResolvedValueOnce({
+        status: { status: 'running', step: 'login' },
+      })
+      await h.flush({ vmId: 'vm-01', enabled: true })
+      await h.advancePoll(0, { vmId: 'vm-01', enabled: true })
+
+      await h.flush({ vmId: 'vm-01', enabled: false })
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
+
+      h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
+      h.client.setQueryData(['panel', 'dashboard'], { ok: true })
+      h.apiMock.mockResolvedValueOnce({
+        status: { status: 'error', error: 'timed out' },
+      })
+      const q = h.client
+        .getQueryCache()
+        .find({ queryKey: ['panel', 'vm', 'vm-01', 'official-cc'] })
+      await h.advancePoll(2500, { vmId: 'vm-01', enabled: false })
+
+      expect(h.toastMock.error).toHaveBeenCalledWith(
+        'timed out。首次对话超时，可在本页重新执行一次官方初装。'
+      )
+      expect(
+        h.client.getQueryState(['panel', 'vm', 'vm-01'])?.isInvalidated
+      ).toBe(true)
+      expect(
+        h.client.getQueryState(['panel', 'dashboard'])?.isInvalidated
+      ).toBe(true)
+      const intervalFn = h.latestBootstrapQueryOpts()?.refetchInterval as (
+        query: unknown
+      ) => number | false
+      expect(intervalFn(q)).toBe(false)
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+      await h.advancePoll(5000, { vmId: 'vm-01', enabled: false })
+      expect(h.apiMock).toHaveBeenCalledTimes(2)
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('continues tracking if user switches tab before POST returns and finishes at ok', async () => {
+    const h = await setupStatefulOfficialCcCard()
+    try {
+      let resolvePost: (v: unknown) => void = () => {}
+      const postPromise = new Promise((res) => {
+        resolvePost = res
+      })
+      h.apiMock.mockImplementation(
+        async (path: string, init?: { method?: string }) => {
+          if (init?.method === 'POST') return postPromise
+          if (path.endsWith('/official-cc-bootstrap')) {
+            return { status: { status: 'ok', subscription_type: 'pro' } }
+          }
+          return {}
+        }
+      )
+
+      // 1. 打开账号页签，旧状态为 ok
+      await h.flush({ vmId: 'vm-01', enabled: true })
+      await h.advancePoll(0, { vmId: 'vm-01', enabled: true })
+      expect(h.toastMock.success).not.toHaveBeenCalled()
+
+      // 2. 点击「重新执行官方初装」，POST 尚未返回时就切走页签（enabled=false）
+      const buttons = h.findButtons(
+        h.getTree(),
+        (el) => typeof el.props?.onClick === 'function'
+      )
+      const runBtn = buttons[0]
+      expect(runBtn).toBeDefined()
+      ;(runBtn.props.onClick as () => void)()
+      await h.flush({ vmId: 'vm-01', enabled: false })
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
+
+      // 3. POST 返回已排队，随后 GET 读到 running，再由真实 2.5s 轮询读到 ok
+      h.apiMock.mockImplementation(async (path: string) => {
+        if (path.endsWith('/official-cc-bootstrap')) {
+          return { status: { status: 'running', step: 'hello' } }
+        }
+        return {}
+      })
+      resolvePost({ scheduled: true })
+      await h.advancePoll(0, { vmId: 'vm-01', enabled: false })
+      expect(h.toastMock.success).toHaveBeenCalledWith(
+        '已排入官方初装，正在跟踪进度'
+      )
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
+
+      // 4. 终态 ok 后提示并停止轮询
+      h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
+      h.apiMock.mockImplementation(async (path: string) => {
+        if (path.endsWith('/official-cc-bootstrap')) {
+          return { status: { status: 'ok', subscription_type: 'max' } }
+        }
+        return {}
+      })
+      const q = h.client
+        .getQueryCache()
+        .find({ queryKey: ['panel', 'vm', 'vm-01', 'official-cc'] })
+      await h.advancePoll(2500, { vmId: 'vm-01', enabled: false })
+
+      expect(h.toastMock.success).toHaveBeenCalledWith('官方初装完成 · max')
+      const callsAfterOk = h.apiMock.mock.calls.length
+      const intervalFn = h.latestBootstrapQueryOpts()?.refetchInterval as (
+        query: unknown
+      ) => number | false
+      expect(intervalFn(q)).toBe(false)
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+      await h.advancePoll(5000, { vmId: 'vm-01', enabled: false })
+      expect(h.apiMock).toHaveBeenCalledTimes(callsAfterOk)
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('isolates an in-flight pre-submit GET that resolves after POST while on overview and blocks duplicate submits until first valid status', async () => {
+    const h = await setupStatefulOfficialCcCard()
+    try {
+      let resolveOldGet: (v: unknown) => void = () => {}
+      let resolvePost: (v: unknown) => void = () => {}
+      let resolveNewGet: (v: unknown) => void = () => {}
+      let getCount = 0
+      h.apiMock.mockImplementation(
+        async (_path: string, init?: { method?: string }) => {
+          if (init?.method === 'POST') {
+            return new Promise((res) => {
+              resolvePost = res
+            })
+          }
+          getCount++
+          if (getCount === 1) {
+            return new Promise((res) => {
+              resolveOldGet = res
+            })
+          }
+          if (getCount === 2) {
+            return new Promise((res) => {
+              resolveNewGet = res
+            })
+          }
+          return {
+            status: { status: 'ok', subscription_type: 'NEW' },
+          }
+        }
+      )
+
+      // 1. 打开账号页签：旧 GET 开始并在途（尚未返回）
+      await h.flush({ vmId: 'vm-01', enabled: true })
+      expect(getCount).toBe(1)
+
+      // 2. 旧 GET 尚在途时点击执行，随后切回概览（enabled=false）
+      const findRunBtn = () =>
+        h.findButtons(
+          h.getTree(),
+          (el) => typeof el.props?.onClick === 'function'
+        )[0]
+      const firstRunBtn = findRunBtn()
+      expect(firstRunBtn.props.disabled).toBe(false)
+      ;(firstRunBtn.props.onClick as () => void)()
+      await h.flush({ vmId: 'vm-01', enabled: false })
+      expect(findRunBtn().props.disabled).toBe(true)
+      // 再次点击应被拦截，不发起第二次 POST
+      ;(findRunBtn().props.onClick as () => void)()
+
+      // 3. POST 返回 scheduled: true，但新 GET 尚未返回，按钮仍应禁用且不会跳过状态读取
+      resolvePost({ scheduled: true })
+      await h.advancePoll(0, { vmId: 'vm-01', enabled: false })
+      expect(getCount).toBe(2)
+      expect(findRunBtn().props.disabled).toBe(true)
+      expect(h.toastMock.success).toHaveBeenCalledTimes(1)
+      expect(h.toastMock.success).toHaveBeenCalledWith(
+        '已排入官方初装，正在跟踪进度'
+      )
+
+      // 4. 提交前的旧 GET 晚于 POST 返回 ok/OLD：不得触发旧任务完成提示或停止跟踪
+      resolveOldGet({ status: { status: 'ok', subscription_type: 'OLD' } })
+      await h.advancePoll(0, { vmId: 'vm-01', enabled: false })
+      expect(h.toastMock.success).toHaveBeenCalledTimes(1)
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
+      expect(findRunBtn().props.disabled).toBe(true)
+
+      // 5. 提交后的新 GET 返回 running，下一轮 2.5s 轮询返回 ok/NEW：只提示一次新任务终态并停止轮询
+      h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
+      h.client.setQueryData(['panel', 'dashboard'], { ok: true })
+      resolveNewGet({ status: { status: 'running', step: 'hello' } })
+      await h.advancePoll(0, { vmId: 'vm-01', enabled: false })
+      expect(h.toastMock.success).toHaveBeenCalledTimes(1)
+
+      await h.advancePoll(2500, { vmId: 'vm-01', enabled: false })
+      expect(h.toastMock.success).toHaveBeenCalledTimes(2)
+      expect(h.toastMock.success).toHaveBeenLastCalledWith('官方初装完成 · NEW')
+      expect(h.toastMock.success).not.toHaveBeenCalledWith('官方初装完成 · OLD')
+      expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+      expect(findRunBtn().props.disabled).toBe(false)
+
+      const callsAtStop = h.apiMock.mock.calls.length
+      await h.advancePoll(5000, { vmId: 'vm-01', enabled: false })
+      expect(h.apiMock).toHaveBeenCalledTimes(callsAtStop)
+      expect(
+        h.apiMock.mock.calls.filter(
+          ([, init]) =>
+            (init as { method?: string } | undefined)?.method === 'POST'
+        )
+      ).toHaveLength(1)
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it.each([
+    {
+      name: 'ok',
+      terminal: {
+        status: { status: 'ok', subscription_type: 'max' },
+      },
+      assertToast: (toastMock: { success: ReturnType<typeof vi.fn> }) =>
+        expect(toastMock.success).toHaveBeenCalledWith('官方初装完成 · max'),
+    },
+    {
+      name: 'error',
+      terminal: {
+        status: { status: 'error', error: 'timed out' },
+      },
+      assertToast: (toastMock: { error: ReturnType<typeof vi.fn> }) =>
+        expect(toastMock.error).toHaveBeenCalledWith(
+          'timed out。首次对话超时，可在本页重新执行一次官方初装。'
+        ),
+    },
+  ])(
+    'keeps polling across transient HTTP 503 retries during running and settles on $name',
+    async ({ terminal, assertToast }) => {
+      const h = await setupStatefulOfficialCcCard({
+        retry: (failureCount, error) =>
+          error instanceof ApiError && error.status === 401
+            ? false
+            : failureCount < 1,
+      })
+      try {
+        const { ApiError: RealApiError } = await import('@/lib/api')
+        h.apiMock
+          .mockResolvedValueOnce({
+            status: { status: 'running', step: 'hello' },
+          })
+          .mockRejectedValueOnce(new RealApiError('服务暂不可用', 503))
+          .mockRejectedValueOnce(new RealApiError('服务暂不可用', 503))
+          .mockResolvedValueOnce(terminal)
+
+        // 1. 账号页读取到 running，随后切回概览（enabled=false）
+        await h.flush({ vmId: 'vm-01', enabled: true })
+        await h.advancePoll(0, { vmId: 'vm-01', enabled: true })
+        await h.flush({ vmId: 'vm-01', enabled: false })
+        expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
+
+        // 2. 2500ms 轮询遇连续两次 503（1000ms 重试耗尽）-> 展示读取失败、保持跟踪、刷新按钮可用
+        await h.advancePoll(2500, { vmId: 'vm-01', enabled: false })
+        await h.advancePoll(1000, { vmId: 'vm-01', enabled: false })
+        expect(h.apiMock).toHaveBeenCalledTimes(3)
+        expect(h.latestBootstrapQueryOpts()?.enabled).toBe(true)
+        const buttons = h.findButtons(
+          h.getTree(),
+          (el) => typeof el.props?.onClick === 'function'
+        )
+        expect(buttons[0].props.disabled).toBe(true)
+        expect(buttons[1].props.disabled).toBe(false)
+        expect(h.textOf(buttons[1])).toBe('刷新进度')
+        expect(h.textOf(h.getTree())).toContain('状态读取失败')
+        expect(h.toastMock.error).not.toHaveBeenCalled()
+
+        // 3. 下一次 2500ms 轮询恢复并返回终态 ok/error -> 提示终态、失效详情/概览、清除读取失败并停止轮询
+        h.client.setQueryData(['panel', 'vm', 'vm-01'], { vm: { id: 'vm-01' } })
+        h.client.setQueryData(['panel', 'dashboard'], { ok: true })
+        await h.advancePoll(2500, { vmId: 'vm-01', enabled: false })
+        expect(h.apiMock).toHaveBeenCalledTimes(4)
+        assertToast(h.toastMock)
+        expect(h.textOf(h.getTree())).not.toContain('状态读取失败')
+        expect(
+          h.client.getQueryState(['panel', 'vm', 'vm-01'])?.isInvalidated
+        ).toBe(true)
+        expect(
+          h.client.getQueryState(['panel', 'dashboard'])?.isInvalidated
+        ).toBe(true)
+        expect(h.latestBootstrapQueryOpts()?.enabled).toBe(false)
+
+        await h.advancePoll(5000, { vmId: 'vm-01', enabled: false })
+        expect(h.apiMock).toHaveBeenCalledTimes(4)
+      } finally {
+        h.unmount()
+      }
+    }
+  )
+
+  it('registers zero cache observers in VmActionsProvider when slots are provided and one when omitted', async () => {
+    const mountWithSlots = async (
+      slots?: Array<{ id: string; name?: string }>
+    ) => {
+      const h = await setupStatefulQueryHarness()
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      h.client.setQueryData(['panel', 'vms'], {
+        items: [{ id: 'vm-cache', name: 'from-cache' }],
+      })
+      const { VmActionsProvider } = await import('./vm-actions-provider')
+      const { VmDetailCard } = await import('./vm-detail-card')
+      const findDetailCard = (
+        node: ReactNode
+      ): ReactElement<{ vm: { id: string; name?: string } | null }> | null => {
+        if (!node || typeof node !== 'object') return null
+        if (Array.isArray(node)) {
+          for (const c of node) {
+            const hit = findDetailCard(c)
+            if (hit) return hit
+          }
+          return null
+        }
+        const el = node as ReactElement<{
+          children?: ReactNode
+          vm?: { id: string; name?: string } | null
+        }>
+        if (el.type === VmDetailCard) return el as never
+        return findDetailCard(el.props?.children)
+      }
+      try {
+        let tree = h.render(VmActionsProvider, { slots, children: null })
+        const ctxEl = tree as ReactElement<{
+          value: { openDetail: (vm: { id: string }) => void }
+        }>
+        ctxEl.props.value.openDetail({ id: 'vm-external' })
+        tree = h.render(VmActionsProvider, { slots, children: null })
+        const observers =
+          h.client
+            .getQueryCache()
+            .find({ queryKey: ['panel', 'vms'] })
+            ?.getObserversCount() ?? 0
+        return {
+          observers,
+          detailVm: findDetailCard(tree)?.props.vm ?? null,
+        }
+      } finally {
+        h.unmount()
+      }
+    }
+
+    const withExternal = await mountWithSlots([
+      { id: 'vm-external', name: 'from-prop' },
+    ])
+    expect(withExternal.observers).toBe(0)
+    expect(withExternal.detailVm).toEqual({
+      id: 'vm-external',
+      name: 'from-prop',
+    })
+
+    const withoutExternal = await mountWithSlots(undefined)
+    expect(withoutExternal.observers).toBe(1)
+  })
+
+  it('keeps exit.visible false and proxyId null without proxy_id in non-admin create submission', async () => {
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'user' })
+    h.client.setQueryData(['panel', 'proxies'], {
+      proxies: [{ id: 'px-1', ok: true, bindable: true, slots: 0 }],
+    })
+    h.client.setQueryData(['panel', 'vms', 'create-options'], {
+      vm: { default_runtime: 'docker' },
+      kvm: { available: false },
+    })
+    h.apiMock.mockResolvedValue({ id: 'vm-new' })
+
+    const { useCreateVmDraft } = await import('./create-vm-form')
+    let latestDraft: ReturnType<typeof useCreateVmDraft> = null!
+    function DraftProbe() {
+      latestDraft = useCreateVmDraft({})
+      return null
+    }
+
+    try {
+      h.render(DraftProbe, {})
+      expect(latestDraft.exit.visible).toBe(false)
+      expect(latestDraft.exit.proxyId).toBeNull()
+
+      latestDraft.exit.setValue('px-1')
+      h.render(DraftProbe, {})
+      expect(latestDraft.exit.visible).toBe(false)
+      expect(latestDraft.exit.proxyId).toBeNull()
+
+      latestDraft.create.mutate()
+      await new Promise((r) => setTimeout(r, 0))
+      const createCall = h.apiMock.mock.calls.find(
+        ([path]) => path === '/api/panel/vms/create'
+      )
+      expect(createCall).toBeDefined()
+      const body = JSON.parse(
+        String((createCall?.[1] as { body?: string })?.body || '{}')
+      )
+      expect(body.proxy_id).toBeUndefined()
+    } finally {
+      h.unmount()
     }
   })
 })

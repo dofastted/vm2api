@@ -1,4 +1,3 @@
-import type { BillingSnapshot } from './panel-overview'
 import type { WindowEstimate } from './panel-pricing'
 
 export type UsageAccountRow = {
@@ -37,10 +36,4 @@ export type UsageAccountRow = {
     [key: string]: unknown
   } | null
   [key: string]: unknown
-}
-export type UsagePayload = {
-  accounts?: UsageAccountRow[]
-  totals?: Record<string, unknown>
-  billing?: BillingSnapshot
-  error?: string
 }

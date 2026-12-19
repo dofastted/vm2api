@@ -1014,6 +1014,13 @@ impl UsageMonitorHost for MonitorHost {
 /// The slot as the usage-probe monitor's `listVms` sees it (`summarizeVm`, vm-registry.mjs:171):
 /// a Codex record is overlaid with its `codex_slot_runtime` row first (`mergeVmRuntime`), then
 /// gets its credential presence.
+///
+/// The merge takes the row's `extra` whenever the row has one, even when vm.json holds the newer
+/// window reading (a probe whose PG upsert failed after the file write). The due check then reads
+/// the row's elapsed window and its old sample clock and probes again right away. The window
+/// reading the monitor judges is the newer of the two by window sample time, the same rule the
+/// restart seed uses (`codex_window_reading_sampled_ms`); everything else the merge overlays
+/// (revocation, temp park, credits) still comes from the row.
 fn monitor_slot_view(
     project_root: &std::path::Path,
     vm: Value,
@@ -1021,7 +1028,23 @@ fn monitor_slot_view(
     now: f64,
 ) -> Value {
     let mut vm = if vm2_schedcfg::codex::is_codex_vm(&vm) {
-        vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, runtime, now)
+        let mut merged = vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, runtime, now);
+        let vm_extra = vm.get("codex").and_then(|c| c.get("extra"));
+        let window_at = |e: Option<&Value>| {
+            e.and_then(|e| vm2_schedcfg::codex::codex_window_reading_sampled_ms(e, now))
+        };
+        let merged_extra = merged.get("codex").and_then(|c| c.get("extra"));
+        if let Some(vm_extra) = vm_extra
+            && window_at(Some(vm_extra)) > window_at(merged_extra)
+            && let Some(codex) = merged.get_mut("codex").and_then(Value::as_object_mut)
+        {
+            codex.insert("extra".into(), vm_extra.clone());
+            codex.insert(
+                "usage".into(),
+                vm2_schedcfg::codex::build_codex_usage_view(Some(vm_extra), now),
+            );
+        }
+        merged
     } else {
         vm
     };
@@ -1155,6 +1178,62 @@ mod codex_monitor_tests {
         ));
     }
 
+    /// The data plane's per-slot refresh records a reused refresh token as a dead grant on the
+    /// runtime row (`refresh_token_reused`): the slot is no usage-probe target either.
+    #[test]
+    fn codex_slot_with_a_reused_refresh_token_is_not_a_usage_probe_target() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-reused-{}", std::process::id()));
+        let slot = dir.join("vms").join("vm-cx");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(
+            slot.join("codex-credentials.json"),
+            r#"{"accounts":[{"access_token":"a","refresh_token":"r"}]}"#,
+        )
+        .unwrap();
+        let vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "status": "running",
+            "proxy": { "id": "px-local" },
+            "codex": {},
+        });
+        let runtime = json!({
+            "vm_id": "vm-cx",
+            "extra": {},
+            "refresh_error": "refresh_token_reused",
+            "refresh_error_at": "2027-01-15T04:00:00.000Z",
+        });
+
+        let view = monitor_slot_view(&dir, vm, Some(&runtime), NOW as f64);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(view["refresh_error"], json!("refresh_token_reused"));
+        assert!(!vm2_oauth::usage_monitor::is_usage_probe_target(
+            &view, false
+        ));
+    }
+
+    /// P2-4 (#4635 review): `refresh_token_reused` is only a dead-grant marker on Codex slots (the
+    /// data plane's per-slot refresh writes it). Node's `isUsageProbeTarget` does not know the
+    /// code, so a Claude slot whose refresh failed with an error of that name stays a target.
+    #[test]
+    fn claude_slot_with_a_refresh_token_reused_error_stays_a_usage_probe_target() {
+        let claude = json!({
+            "id": "vm-cl",
+            "status": "running",
+            "proxy": { "id": "px-local" },
+            "claude": { "has_refresh": true, "refresh_error": "refresh_token_reused" },
+        });
+        assert!(vm2_oauth::usage_monitor::is_usage_probe_target(
+            &claude, false
+        ));
+        let mut revoked = claude.clone();
+        revoked["claude"]["refresh_error"] = json!("invalid_grant");
+        assert!(!vm2_oauth::usage_monitor::is_usage_probe_target(
+            &revoked, false
+        ));
+    }
+
     /// A healthy runtime row (the shape `codex_slot_runtime().get` decodes to) keeps the slot a
     /// usage-probe target: merging the row must not drop what `isUsageProbeTarget` reads.
     #[test]
@@ -1232,6 +1311,52 @@ mod codex_monitor_tests {
             acc["unified"]["headers"]["5h"]["reset"],
             json!("2027-01-15T08:30:00.000Z")
         );
+    }
+
+    /// vm.json holds the newer probe reading (its PG upsert failed after the file write) and its
+    /// 5h window has elapsed; the runtime row is older and still shows a future reset. The monitor
+    /// must judge the newer reading: due for an elapsed window, not `probed_recently` off the
+    /// row's old sample clock.
+    #[test]
+    fn codex_monitor_judges_a_newer_vm_reading_over_an_older_runtime_row() {
+        let vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "codex": { "extra": {
+                "codex_usage_updated_at": "2027-01-15T03:55:00.000Z",
+                "codex_primary_used_percent": 100, "codex_primary_window_minutes": 300,
+                "codex_primary_reset_at": "2027-01-15T03:58:00.000Z",
+                "codex_secondary_used_percent": 12, "codex_secondary_window_minutes": 10080,
+                "codex_secondary_reset_at": "2027-01-18T00:00:00.000Z",
+            } },
+        });
+        let runtime = json!({
+            "vm_id": "vm-cx",
+            "usage_updated_at": "2027-01-15T03:50:00.000Z",
+            "extra": {
+                "codex_usage_updated_at": "2027-01-15T03:50:00.000Z",
+                "codex_primary_used_percent": 40, "codex_primary_window_minutes": 300,
+                "codex_primary_reset_at": "2027-01-15T08:50:00.000Z",
+            },
+        });
+        let now = vm2_oauth::js::date_parse("2027-01-15T04:00:00.000Z").unwrap() as f64;
+
+        let view = monitor_slot_view(
+            std::path::Path::new("/nonexistent"),
+            vm,
+            Some(&runtime),
+            now,
+        );
+        let acc = codex_account_for_usage_probe(&view, now);
+        let (due, reason) = vm2_oauth::usage_monitor::is_usage_probe_due(
+            &acc,
+            now,
+            Some(300_000.0),
+            false,
+            Some(&view),
+        );
+
+        assert_eq!((due, reason), (true, "extra_window_elapsed"));
     }
 
     #[test]

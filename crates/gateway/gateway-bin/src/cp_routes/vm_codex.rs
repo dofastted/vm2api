@@ -478,7 +478,15 @@ fn map_upstream_status(status: u16) -> u16 {
 }
 
 fn load_codex_slot(cp: &CpRoutesState, vm_id: &str) -> Result<LoadedCodexSlot, QuotaFail> {
-    let Some(vm_obj) = cp.vm_store.read(vm_id).ok().flatten() else {
+    load_codex_slot_from(&cp.project_root, &cp.vm_store, vm_id)
+}
+
+fn load_codex_slot_from(
+    project_root: &Path,
+    vm_store: &vm2_slot::vm_file::VmStore,
+    vm_id: &str,
+) -> Result<LoadedCodexSlot, QuotaFail> {
+    let Some(vm_obj) = vm_store.read(vm_id).ok().flatten() else {
         return Err(QuotaFail::new(404, "vm_not_found", "VM not found"));
     };
     let vm_js = JsValue::Object(vm_obj);
@@ -486,7 +494,7 @@ fn load_codex_slot(cp: &CpRoutesState, vm_id: &str) -> Result<LoadedCodexSlot, Q
         return Err(QuotaFail::new(400, "not_gpt_slot", "只有 GPT 槽支持重置券"));
     }
     let vm = to_serde(&vm_js);
-    let accounts = read_codex_accounts(&cp.project_root, vm_id);
+    let accounts = read_codex_accounts(project_root, vm_id);
     let first = accounts.first();
     let access = first_non_empty(&[
         first
@@ -546,12 +554,26 @@ pub async fn refresh_codex_access_token(
     proxy_url: Option<&str>,
     user_agent: Option<&str>,
 ) -> Result<RefreshOutcome, (String, u16)> {
+    refresh_codex_access_token_at(
+        cp.codex_per_slot_refresher.token_url(),
+        refresh_token,
+        proxy_url,
+        user_agent,
+    )
+    .await
+}
+
+async fn refresh_codex_access_token_at(
+    token_url: &str,
+    refresh_token: &str,
+    proxy_url: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<RefreshOutcome, (String, u16)> {
     let rt = refresh_token.trim();
     if rt.is_empty() {
         return Err(("missing_refresh_token".into(), 400));
     }
-    let client = cp
-        .build_http_client(proxy_url, OPENAI_QUOTA_TIMEOUT)
+    let client = CpRoutesState::build_http_client_with_proxy(proxy_url, OPENAI_QUOTA_TIMEOUT)
         .map_err(|_| ("fetch_failed".to_owned(), 502))?;
     let form = [
         ("grant_type", "refresh_token"),
@@ -560,7 +582,7 @@ pub async fn refresh_codex_access_token(
         ("scope", CODEX_OAUTH_SCOPE),
     ];
     let resp = client
-        .post(CODEX_OAUTH_TOKEN_URL)
+        .post(token_url)
         .header("accept", "application/json")
         .header("user-agent", user_agent.unwrap_or(CODEX_DEFAULT_USER_AGENT))
         .form(&form)
@@ -645,6 +667,7 @@ pub async fn refresh_codex_slot_tokens(
     cp: &CpRoutesState,
     vm_id: &str,
     vm: &Value,
+    rejected_access: &str,
     refresh_token: &str,
     proxy_url: Option<&str>,
     user_agent: Option<&str>,
@@ -663,8 +686,86 @@ pub async fn refresh_codex_slot_tokens(
         mirror_refreshed_codex_metadata(cp, vm_id, &outcome);
         return Ok(outcome);
     }
-    let outcome = refresh_codex_access_token(cp, refresh_token, proxy_url, user_agent).await?;
-    persist_refreshed_codex_tokens(cp, vm_id, &outcome);
+    // Share the data plane's per-slot refresh mutex so concurrent panel probes/catalog syncs
+    // and inference 401s cannot race on the same rotating refresh grant (#4635 P2-3).
+    refresh_codex_slot_tokens_per_slot(
+        &cp.project_root,
+        &cp.vm_store,
+        Some(&cp.vm2_store),
+        &cp.codex_per_slot_refresher,
+        vm_id,
+        vm,
+        rejected_access,
+        refresh_token,
+        proxy_url,
+        user_agent,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn refresh_codex_slot_tokens_per_slot(
+    project_root: &Path,
+    vm_store: &vm2_slot::vm_file::VmStore,
+    vm2_store: Option<&vm2_store::Store>,
+    refresher: &crate::wiring::CodexPerSlotRefresher,
+    vm_id: &str,
+    vm: &Value,
+    rejected_access: &str,
+    refresh_token: &str,
+    proxy_url: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<RefreshOutcome, (String, u16)> {
+    let lock = refresher.slot_lock(vm_id);
+    let _guard = lock.lock().await;
+    let current =
+        load_codex_slot_from(project_root, vm_store, vm_id).map_err(|e| (e.code, e.status))?;
+    let old_acct = vm
+        .pointer("/codex/chatgpt_account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cur_acct = (!current.account_id.is_empty())
+        .then_some(current.account_id.as_str())
+        .or_else(|| {
+            current
+                .vm
+                .pointer("/codex/chatgpt_account_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let (Some(old), Some(cur)) = (old_acct, cur_acct)
+        && old != cur
+    {
+        return Err(("account_changed".into(), 409));
+    }
+    let effective_refresh = if current.access != rejected_access || current.refresh != refresh_token
+    {
+        if let Ok(outcome) = shared_refresh_outcome(project_root, vm_id, None) {
+            return Ok(outcome);
+        }
+        if !current.access.is_empty() {
+            return Ok(RefreshOutcome {
+                access_token: current.access,
+                refresh_token: current.refresh,
+                id_token: String::new(),
+                expires_at: 0,
+            });
+        }
+        current.refresh.as_str()
+    } else {
+        refresh_token
+    };
+    let outcome = refresh_codex_access_token_at(
+        refresher.token_url(),
+        effective_refresh,
+        proxy_url,
+        user_agent,
+    )
+    .await?;
+    persist_refreshed_codex_tokens_to(project_root, vm_store, vm2_store, vm_id, &outcome);
+    refresher.record_rotation(vm_id, &outcome.access_token);
     Ok(outcome)
 }
 
@@ -712,8 +813,14 @@ fn shared_refresh_error(e: &crate::codex_supervisor::CodexKernelOpError) -> (Str
     (e.code.clone(), if e.status == 0 { 502 } else { e.status })
 }
 
-fn persist_refreshed_codex_tokens(cp: &CpRoutesState, vm_id: &str, outcome: &RefreshOutcome) {
-    let mut accounts = read_codex_accounts(&cp.project_root, vm_id);
+fn persist_refreshed_codex_tokens_to(
+    project_root: &Path,
+    vm_store: &vm2_slot::vm_file::VmStore,
+    vm2_store: Option<&vm2_store::Store>,
+    vm_id: &str,
+    outcome: &RefreshOutcome,
+) {
+    let mut accounts = read_codex_accounts(project_root, vm_id);
     let (jwt_acct, jwt_email, jwt_plan, jwt_until) =
         decode_openai_jwt_claims(&outcome.access_token);
     let (id_acct, id_email, id_plan, id_until) = if outcome.id_token.is_empty() {
@@ -757,16 +864,25 @@ fn persist_refreshed_codex_tokens(cp: &CpRoutesState, vm_id: &str, outcome: &Ref
     } else {
         accounts[0] = Value::Object(first);
     }
-    if let Err(e) = write_codex_accounts(&cp.project_root, vm_id, &accounts) {
+    if let Err(e) = write_codex_accounts(project_root, vm_id, &accounts) {
         tracing::error!(vm_id = %vm_id, error = %e, "persisting refreshed codex tokens failed");
         return;
     }
-    mirror_refreshed_codex_metadata(cp, vm_id, outcome);
+    mirror_refreshed_codex_metadata_to(vm_store, vm2_store, vm_id, outcome);
 }
 
 /// `vm.codex` mirror of a refreshed credential (expiry, email, account, plan) — the credential
 /// file stays the source of truth; the record is what the panel reads.
 fn mirror_refreshed_codex_metadata(cp: &CpRoutesState, vm_id: &str, outcome: &RefreshOutcome) {
+    mirror_refreshed_codex_metadata_to(&cp.vm_store, Some(&cp.vm2_store), vm_id, outcome);
+}
+
+fn mirror_refreshed_codex_metadata_to(
+    vm_store: &vm2_slot::vm_file::VmStore,
+    vm2_store: Option<&vm2_store::Store>,
+    vm_id: &str,
+    outcome: &RefreshOutcome,
+) {
     let (jwt_acct, jwt_email, jwt_plan, jwt_until) =
         decode_openai_jwt_claims(&outcome.access_token);
     let (id_acct, id_email, id_plan, id_until) = if outcome.id_token.is_empty() {
@@ -779,7 +895,7 @@ fn mirror_refreshed_codex_metadata(cp: &CpRoutesState, vm_id: &str, outcome: &Re
     let plan_type = jwt_plan.or(id_plan);
     let active_until = jwt_until.or(id_until);
     let now_iso = CpRoutesState::now_iso();
-    let _ = cp.vm_store.patch(vm_id, |rec| {
+    let _ = vm_store.patch(vm_id, |rec| {
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),
             _ => JsObject::new(),
@@ -810,8 +926,10 @@ fn mirror_refreshed_codex_metadata(cp: &CpRoutesState, vm_id: &str, outcome: &Re
         rec.set("updated_at", JsValue::String(now_iso.clone()));
         Patch::Mutated
     });
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let store = cp.vm2_store.clone();
+    if let Some(vm2_store) = vm2_store
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        let store = vm2_store.clone();
         let vm_id_owned = vm_id.to_owned();
         handle.spawn(async move {
             match store
@@ -1083,10 +1201,181 @@ fn normalize_codex_credits(raw: Option<&Value>, now_ms: i64) -> Option<Value> {
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn persist_quota_snapshot_and_runtime(
-    cp: &CpRoutesState,
+/// What one `openai-quota/refresh` reading writes into the slot's vm.json `codex` block.
+struct QuotaRecordPatch<'a> {
+    extra: &'a Map<String, Value>,
+    usage: &'a Value,
+    reset_credits: &'a Value,
+    credits: Option<&'a Value>,
+    plan_type: Option<&'a str>,
+    email: Option<&'a str>,
+    sampled_at_ms: i64,
+    /// The wall clock at write time (the store's clock, the one stamping `updated_at`): an
+    /// on-disk sample time ahead of it counts as now.
+    wall_now_ms: i64,
+}
+
+/// Write a probe reading into vm.json unless the record already holds a newer window reading
+/// (`codex.extra`, judged like the restart seed by
+/// [`vm2_schedcfg::codex::codex_window_reading_sampled_ms`]): two probes can answer in reverse
+/// order, and the older answer must not replace the newer one on disk. The PG row is guarded by
+/// its `updated_at` (the same sample time) and the scheduler push by the node's own sample clock.
+/// An on-disk sample time ahead of the wall clock (a skewed clock, #4635 review P2-2) counts as
+/// now: kept as is, it would refuse every normal reading until that future instant.
+///
+/// The reading lands window by window ([`vm2_schedcfg::codex::merge_codex_extra`], #4635 review
+/// P1-3): an answer without one of the standard windows keeps the window already on disk instead
+/// of writing it as null. Returns the record as it is on disk afterwards and whether this reading
+/// was written.
+fn patch_vm_quota_record(
+    vm_store: &vm2_slot::vm_file::VmStore,
     vm_id: &str,
+    p: &QuotaRecordPatch<'_>,
+) -> Option<(Value, bool)> {
+    let now_iso = vm2_store::jscompat_local::iso_from_ms(p.sampled_at_ms);
+    let mut written = false;
+    let patched = vm_store
+        .patch(vm_id, |rec| {
+            let mut codex = match rec.get("codex") {
+                Some(JsValue::Object(o)) => o.clone(),
+                _ => JsObject::new(),
+            };
+            let old_extra = codex.get("extra").map(to_serde);
+            let on_disk = old_extra.as_ref().and_then(|e| {
+                vm2_schedcfg::codex::codex_window_reading_sampled_ms(e, p.wall_now_ms as f64)
+            });
+            if on_disk.is_some_and(|at| at.min(p.wall_now_ms) > p.sampled_at_ms) {
+                return Patch::Skip;
+            }
+            let merged_extra = vm2_schedcfg::codex::merge_codex_extra(old_extra.as_ref(), p.extra);
+            let merged_extra = Value::Object(merged_extra);
+            let usage = merged_usage_view(&merged_extra, p.usage, p.sampled_at_ms);
+            codex.set("extra", from_serde(&merged_extra));
+            codex.set("usage", from_serde(&usage));
+            if let Some(c) = p.credits {
+                codex.set("credits", from_serde(c));
+            }
+            if let Some(v) = p.plan_type.map(str::trim).filter(|s| !s.is_empty()) {
+                codex.set("plan_type", JsValue::String(v.to_owned()));
+            }
+            if let Some(v) = p.email.map(str::trim).filter(|s| !s.is_empty()) {
+                codex.set("email", JsValue::String(v.to_owned()));
+            }
+            codex.set("reset_credits", from_serde(p.reset_credits));
+            codex.remove("refresh_error");
+            codex.remove("refresh_error_at");
+            rec.remove("refresh_error");
+            rec.remove("refresh_error_at");
+            rec.set("codex", JsValue::Object(codex));
+            rec.set("updated_at", JsValue::String(now_iso.clone()));
+            written = true;
+            Patch::Mutated
+        })
+        .ok()
+        .flatten()?;
+    Some((to_serde(&JsValue::Object(patched)), written))
+}
+
+/// [`patch_vm_quota_record`] with only the window reading, for the ordering tests.
+#[cfg(test)]
+pub(crate) fn patch_vm_quota_record_for_test(
+    vm_store: &vm2_slot::vm_file::VmStore,
+    extra: &Map<String, Value>,
+    usage: &Value,
+    sampled_at_ms: i64,
+) -> Option<bool> {
+    patch_vm_quota_record(
+        vm_store,
+        "vm-test",
+        &QuotaRecordPatch {
+            extra,
+            usage,
+            reset_credits: &Value::Null,
+            credits: None,
+            plan_type: None,
+            email: None,
+            sampled_at_ms,
+            wall_now_ms: vm_store.now_ms(),
+        },
+    )
+    .map(|(_, written)| written)
+}
+
+/// The usage view of a merged extra, keeping the probe's own `quota.updated_at` / `updated_at`
+/// stamps (the answer's view, `build_extra_and_usage`) when the merge kept every key it wrote.
+fn merged_usage_view(merged_extra: &Value, answer_usage: &Value, sampled_at_ms: i64) -> Value {
+    let mut usage =
+        vm2_schedcfg::codex::build_codex_usage_view(Some(merged_extra), sampled_at_ms as f64);
+    let updated_iso = vm2_store::jscompat_local::iso_from_ms(sampled_at_ms);
+    let limits = usage["limits"].as_object().cloned().unwrap_or_default();
+    if let Some(quota) = usage["quota"].as_object_mut() {
+        quota.extend(limits);
+        quota.insert("updated_at".into(), json!(updated_iso));
+    }
+    usage["updated_at"] = answer_usage
+        .get("updated_at")
+        .cloned()
+        .unwrap_or_else(|| json!(updated_iso));
+    usage
+}
+
+/// The whole post-fetch persistence of one wham answer minus PG and the scheduler push, for the
+/// ordering tests: the real parser (`build_extra_and_usage`, `normalize_codex_credits`), the
+/// vm.json patch and the runtime row the probe upserts. Returns the record on disk afterwards,
+/// the row and the usage view the probe pushes.
+#[cfg(test)]
+pub(crate) fn persist_probe_answer_for_test(
+    vm_store: &vm2_slot::vm_file::VmStore,
+    vm_id: &str,
+    usage_payload: &Value,
+    sampled_at_ms: i64,
+    wall_now_ms: i64,
+    existing_row: Option<&CodexSlotRuntimeRecord>,
+) -> (Option<Value>, CodexSlotRuntimeRecord, Value) {
+    let rate_limit = usage_payload
+        .get("rate_limit")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let (extra, usage) = build_extra_and_usage(&rate_limit, sampled_at_ms);
+    let credits = normalize_codex_credits(usage_payload.get("credits"), sampled_at_ms);
+    let reset_credits = json!({ "available_count": 0, "credits": [] });
+    let patched = patch_vm_quota_record(
+        vm_store,
+        vm_id,
+        &QuotaRecordPatch {
+            extra: &extra,
+            usage: &usage,
+            reset_credits: &reset_credits,
+            credits: credits.as_ref(),
+            plan_type: None,
+            email: None,
+            sampled_at_ms,
+            wall_now_ms,
+        },
+    );
+    let vm_after = patched.map(|(vm, _)| vm);
+    let row_extra = existing_row.map(|r| &r.extra);
+    let rec = probe_runtime_record(
+        vm_id,
+        vm_after.as_ref(),
+        row_extra,
+        &extra,
+        &usage,
+        &reset_credits,
+        credits.as_ref(),
+        None,
+        None,
+        sampled_at_ms,
+    );
+    (vm_after, rec, usage)
+}
+
+/// The `codex_slot_runtime` row one probe answer upserts.
+#[allow(clippy::too_many_arguments)]
+fn probe_runtime_record(
+    vm_id: &str,
+    vm_after: Option<&Value>,
+    row_extra: Option<&Value>,
     extra: &Map<String, Value>,
     usage: &Value,
     reset_credits: &Value,
@@ -1094,50 +1383,22 @@ async fn persist_quota_snapshot_and_runtime(
     plan_type: Option<&str>,
     email: Option<&str>,
     now_ms: i64,
-) {
+) -> CodexSlotRuntimeRecord {
     let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms);
-    let extra_val = Value::Object(extra.clone());
-    let mut updated_vm_opt: Option<Value> = None;
-
-    if let Ok(Some(patched)) = cp.vm_store.patch(vm_id, |rec| {
-        let mut codex = match rec.get("codex") {
-            Some(JsValue::Object(o)) => o.clone(),
-            _ => JsObject::new(),
-        };
-        let mut merged_extra = match codex.get("extra") {
-            Some(JsValue::Object(o)) => o.clone(),
-            _ => JsObject::new(),
-        };
-        for (k, v) in extra {
-            merged_extra.set(k.as_str(), from_serde(v));
-        }
-        codex.set("extra", JsValue::Object(merged_extra));
-        codex.set("usage", from_serde(usage));
-        if let Some(c) = credits {
-            codex.set("credits", from_serde(c));
-        }
-        if let Some(p) = plan_type.map(str::trim).filter(|s| !s.is_empty()) {
-            codex.set("plan_type", JsValue::String(p.to_owned()));
-        }
-        if let Some(e) = email.map(str::trim).filter(|s| !s.is_empty()) {
-            codex.set("email", JsValue::String(e.to_owned()));
-        }
-        codex.set("reset_credits", from_serde(reset_credits));
-        codex.remove("refresh_error");
-        codex.remove("refresh_error_at");
-        rec.remove("refresh_error");
-        rec.remove("refresh_error_at");
-        rec.set("codex", JsValue::Object(codex));
-        rec.set("updated_at", JsValue::String(now_iso.clone()));
-        Patch::Mutated
-    }) {
-        updated_vm_opt = Some(to_serde(&JsValue::Object(patched)));
-    }
-
-    let vm_ref = updated_vm_opt.as_ref();
-    let codex_ref = vm_ref.and_then(|v| v.get("codex"));
+    // The row lands window by window too (#4635 review P1-3): a window the answer lacks keeps
+    // the row's reading. The upsert replaces the whole row, so the merge base is the row read
+    // just before it.
+    let extra_val = Value::Object(vm2_schedcfg::codex::merge_codex_extra(row_extra, extra));
+    let merged_usage;
+    let usage = if row_extra.is_some() {
+        merged_usage = merged_usage_view(&extra_val, usage, now_ms);
+        &merged_usage
+    } else {
+        usage
+    };
+    let codex_ref = vm_after.and_then(|v| v.get("codex"));
     let quota = usage.get("quota");
-    let rec = CodexSlotRuntimeRecord {
+    CodexSlotRuntimeRecord {
         vm_id: vm_id.to_owned(),
         chatgpt_account_id: codex_ref
             .and_then(|c| c.get("chatgpt_account_id"))
@@ -1188,7 +1449,66 @@ async fn persist_quota_snapshot_and_runtime(
         refresh_error_at: None,
         usage_updated_at: Some(now_iso.clone()),
         updated_at: now_iso,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_quota_snapshot_and_runtime(
+    cp: &CpRoutesState,
+    vm_id: &str,
+    extra: &Map<String, Value>,
+    usage: &Value,
+    reset_credits: &Value,
+    credits: Option<&Value>,
+    plan_type: Option<&str>,
+    email: Option<&str>,
+    now_ms: i64,
+) {
+    let mut updated_vm_opt: Option<Value> = None;
+
+    if let Some((patched, written)) = patch_vm_quota_record(
+        &cp.vm_store,
+        vm_id,
+        &QuotaRecordPatch {
+            extra,
+            usage,
+            reset_credits,
+            credits,
+            plan_type,
+            email,
+            sampled_at_ms: now_ms,
+            wall_now_ms: cp.vm_store.now_ms(),
+        },
+    ) {
+        if !written {
+            tracing::info!(
+                vm_id,
+                sampled_at_ms = now_ms,
+                "codex quota reading older than the one on disk; vm.json kept"
+            );
+        }
+        updated_vm_opt = Some(patched);
+    }
+
+    let row_extra = match cp.vm2_store.codex_slot_runtime().get(vm_id).await {
+        Ok(row) => row.map(|r| r.extra),
+        Err(e) => {
+            tracing::warn!(vm_id = %vm_id, error = %e, "codex_slot_runtime read failed before quota upsert");
+            None
+        }
     };
+    let rec = probe_runtime_record(
+        vm_id,
+        updated_vm_opt.as_ref(),
+        row_extra.as_ref(),
+        extra,
+        usage,
+        reset_credits,
+        credits,
+        plan_type,
+        email,
+        now_ms,
+    );
     match cp.vm2_store.codex_slot_runtime().upsert(&rec).await {
         Ok(committed) => {
             committed.publish(cp.vm2_store.cache().as_ref());
@@ -1342,6 +1662,7 @@ async fn query_openai_quota_upstream(
                     cp,
                     vm_id,
                     &slot.vm,
+                    &slot.access,
                     &slot.refresh,
                     slot.proxy_url.as_deref(),
                     user_agent,
@@ -1544,6 +1865,7 @@ async fn openai_quota_reset(
             &cp,
             &id,
             &slot.vm,
+            &slot.access,
             &slot.refresh,
             slot.proxy_url.as_deref(),
             ua.as_deref(),
@@ -3312,6 +3634,182 @@ mod tests {
             "got {:?}",
             reqs
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_codex_slot_tokens_shares_per_slot_lock_with_dataplane_refresher() {
+        use axum::{Router, routing::post};
+        use gateway_store::{FleetSnapshotStore, StoreError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct EmptyFleet;
+        impl FleetSnapshotStore for EmptyFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                Vec::new()
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<gateway_store::ApiEndpointRecord>> {
+                None
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<gateway_store::ApiEndpointRecord>> {
+                Vec::new()
+            }
+            fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
+                Err(StoreError::NotFound("none".into()))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "vm2api-shared-lock-race-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        std::fs::create_dir_all(dir.join("vms")).unwrap();
+        let vm_store = vm2_slot::vm_file::VmStore::new(
+            dir.to_string_lossy().into_owned(),
+            Arc::new(vm2_slot::util::SystemClock),
+        );
+        let vm = json!({
+            "id": "vm-race",
+            "platform": "openai",
+            "codex": { "chatgpt_account_id": "acct-1" },
+        });
+        let JsValue::Object(vm_obj) = from_serde(&vm) else {
+            unreachable!();
+        };
+        vm_store.write("vm-race", &vm_obj).unwrap();
+        write_codex_accounts(
+            &dir,
+            "vm-race",
+            &[json!({
+                "access_token": "at-v1",
+                "refresh_token": "rt-v1",
+                "chatgpt_account_id": "acct-1",
+            })],
+        )
+        .unwrap();
+
+        // Single-use rotating OAuth mock: accepting `rt-v1` once, returning `refresh_token_reused`
+        // if a concurrent racer submits `rt-v1` a second time.
+        let oauth_hits = Arc::new(AtomicUsize::new(0));
+        let spent = Arc::new(std::sync::Mutex::new(
+            std::collections::HashSet::<String>::new(),
+        ));
+        let hits_srv = Arc::clone(&oauth_hits);
+        let spent_srv = Arc::clone(&spent);
+        let app = Router::new().route(
+            "/oauth/token",
+            post(move |body: String| {
+                let hits = Arc::clone(&hits_srv);
+                let spent = Arc::clone(&spent_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let rt = body
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("refresh_token="))
+                        .unwrap_or("")
+                        .to_owned();
+                    let already_spent = !spent.lock().unwrap().insert(rt);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    if already_spent {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({
+                                "error": "invalid_grant",
+                                "error_description": "refresh_token_reused",
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "access_token": "at-v2",
+                                "refresh_token": "rt-v2",
+                                "expires_in": 3600,
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let refresher = Arc::new(
+            crate::wiring::CodexPerSlotRefresher::new(dir.clone(), Arc::new(EmptyFleet), None)
+                .with_token_url(format!("http://{addr}/oauth/token")),
+        );
+
+        let (dp_res, cp_res) = tokio::join!(
+            refresher.refresh_per_slot("vm-race"),
+            refresh_codex_slot_tokens_per_slot(
+                &dir, &vm_store, None, &refresher, "vm-race", &vm, "at-v1", "rt-v1", None, None,
+            )
+        );
+
+        assert_eq!(
+            dp_res,
+            gateway_upstream::CodexAccessRefreshOutcome::Rotated,
+            "data-plane refresh must coalesce instead of hitting refresh_token_reused"
+        );
+        let cp_outcome = cp_res.expect("control-plane refresh must succeed");
+        assert_eq!(cp_outcome.access_token, "at-v2");
+        assert_eq!(cp_outcome.refresh_token, "rt-v2");
+        assert_eq!(
+            oauth_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent control-plane + data-plane refreshes must execute exactly 1 OAuth POST"
+        );
+
+        // Immediate follow-up data-plane 401 right after a control-plane rotation must also
+        // coalesce via `record_rotation` instead of rotating `rt-v2` unnecessarily.
+        let follow_up = refresher.refresh_per_slot("vm-race").await;
+        assert_eq!(
+            follow_up,
+            gateway_upstream::CodexAccessRefreshOutcome::Rotated
+        );
+        assert_eq!(oauth_hits.load(Ordering::SeqCst), 1);
+
+        // Account switch while waiting on the shared lock returns 409 account_changed without
+        // touching OAuth.
+        let guard = refresher.slot_lock("vm-race").lock_owned().await;
+        let switched_vm = json!({
+            "id": "vm-race",
+            "platform": "openai",
+            "codex": { "chatgpt_account_id": "acct-2" },
+        });
+        let JsValue::Object(switched_obj) = from_serde(&switched_vm) else {
+            unreachable!();
+        };
+        vm_store.write("vm-race", &switched_obj).unwrap();
+        write_codex_accounts(
+            &dir,
+            "vm-race",
+            &[json!({
+                "access_token": "at-acct2",
+                "refresh_token": "rt-acct2",
+                "chatgpt_account_id": "acct-2",
+            })],
+        )
+        .unwrap();
+        drop(guard);
+        let switch_err = refresh_codex_slot_tokens_per_slot(
+            &dir, &vm_store, None, &refresher, "vm-race", &vm, "at-v2", "rt-v2", None, None,
+        )
+        .await
+        .err();
+        assert_eq!(switch_err, Some(("account_changed".to_owned(), 409)));
+        assert_eq!(oauth_hits.load(Ordering::SeqCst), 1);
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

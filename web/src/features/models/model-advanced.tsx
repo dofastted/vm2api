@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { type ReactNode, useId } from 'react'
 import { ChevronDown } from 'lucide-react'
 import {
   Collapsible,
@@ -31,27 +31,33 @@ type Props = {
 }
 
 export function ModelAdvanced({ pol, onCatalogMode, onDefaults }: Props) {
+  const uid = useId()
   const defs = pol.defaults || {}
   const mode = isCatalogMode(pol.catalog_mode)
     ? pol.catalog_mode
     : 'worker_intersect_policy'
   const whitelistText = context1mWhitelist(pol).join('\n')
+  const fallbackVal = defs.thinking_fallback_budget ?? 4096
+  const maxTokensVal = defs.max_tokens ?? 16384
 
   return (
     <Collapsible className='mt-4 rounded-lg border border-border/70 bg-card'>
-      <CollapsibleTrigger className='flex w-full cursor-pointer items-center justify-between px-3 py-2.5 text-left text-sm font-medium transition-colors duration-200 hover:bg-muted/40'>
+      <CollapsibleTrigger className='flex w-full cursor-pointer items-center justify-between px-3 py-2.5 text-left text-sm font-medium transition-colors duration-200 hover:bg-muted/40 data-[state=open]:[&_svg]:rotate-180'>
         <span>高级：目录模式 · 默认参数</span>
-        <ChevronDown className='size-4 text-muted-foreground' />
+        <ChevronDown
+          className='size-4 text-muted-foreground transition-transform duration-200 motion-reduce:transition-none'
+          aria-hidden='true'
+        />
       </CollapsibleTrigger>
       <CollapsibleContent className='space-y-3 border-t border-border/40 px-3 py-3 text-sm'>
-        <Row label='目录模式'>
+        <Row label='目录模式' htmlFor={`${uid}-catalog-mode`}>
           <Select
             value={mode}
             onValueChange={(v) => {
               if (isCatalogMode(v)) onCatalogMode(v)
             }}
           >
-            <SelectTrigger className='h-8 w-[260px]'>
+            <SelectTrigger id={`${uid}-catalog-mode`} className='h-8 w-[260px]'>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -63,9 +69,10 @@ export function ModelAdvanced({ pol, onCatalogMode, onDefaults }: Props) {
             </SelectContent>
           </Select>
         </Row>
-        <Row label='过滤 1M beta'>
+        <Row label='过滤 1M beta' htmlFor={`${uid}-strip-1m`}>
           <div className='flex items-center gap-2'>
             <Switch
+              id={`${uid}-strip-1m`}
               checked={defs.strip_context_1m !== false}
               onCheckedChange={(on) => onDefaults({ strip_context_1m: on })}
               aria-label='过滤 1M beta'
@@ -76,8 +83,9 @@ export function ModelAdvanced({ pol, onCatalogMode, onDefaults }: Props) {
           </div>
         </Row>
         <div className='space-y-1'>
-          <Label>未入库通配</Label>
+          <Label htmlFor={`${uid}-whitelist`}>未入库通配</Label>
           <Textarea
+            id={`${uid}-whitelist`}
             className='min-h-[72px] font-mono text-xs'
             rows={3}
             value={whitelistText}
@@ -96,37 +104,75 @@ export function ModelAdvanced({ pol, onCatalogMode, onDefaults }: Props) {
             claude-sonnet-5-日期。不要把 Fable / Opus 写进来。
           </p>
         </div>
-        <Row label='规范化 thinking'>
+        <Row label='规范化 thinking' htmlFor={`${uid}-normalize-thinking`}>
           <div className='flex items-center gap-2'>
             <Switch
+              id={`${uid}-normalize-thinking`}
               checked={defs.normalize_thinking !== false}
               onCheckedChange={(on) => onDefaults({ normalize_thinking: on })}
+              aria-label='规范化 thinking'
             />
             <span className='text-xs text-muted-foreground'>
               {defs.normalize_thinking !== false ? '已开启' : '已关闭'}
             </span>
           </div>
         </Row>
-        <Row label='fallback budget'>
+        <Row label='fallback budget' htmlFor={`${uid}-fallback-budget`}>
           <Input
+            id={`${uid}-fallback-budget`}
             className='h-8 w-[140px]'
             type='number'
-            value={defs.thinking_fallback_budget ?? 4096}
-            onChange={(e) =>
-              onDefaults({
-                thinking_fallback_budget: Number(e.target.value) || 0,
-              })
-            }
+            min={0}
+            defaultValue={String(fallbackVal)}
+            onChange={(e) => {
+              const next = e.target.value
+              if (next.trim() === '') return
+              const parsed = Number(next)
+              if (Number.isFinite(parsed) && parsed >= 0) {
+                onDefaults({ thinking_fallback_budget: parsed })
+              }
+            }}
+            onBlur={(e) => {
+              const raw = e.currentTarget.value
+              const parsed = Number(raw)
+              const clamped =
+                raw.trim() === '' || !Number.isFinite(parsed) || parsed < 0
+                  ? 0
+                  : parsed
+              e.currentTarget.value = String(clamped)
+              if (clamped !== fallbackVal) {
+                onDefaults({ thinking_fallback_budget: clamped })
+              }
+            }}
           />
         </Row>
-        <Row label='默认 max_tokens'>
+        <Row label='默认 max_tokens' htmlFor={`${uid}-max-tokens`}>
           <Input
+            id={`${uid}-max-tokens`}
             className='h-8 w-[140px]'
             type='number'
-            value={defs.max_tokens ?? 16384}
-            onChange={(e) =>
-              onDefaults({ max_tokens: Number(e.target.value) || 0 })
-            }
+            min={0}
+            defaultValue={String(maxTokensVal)}
+            onChange={(e) => {
+              const next = e.target.value
+              if (next.trim() === '') return
+              const parsed = Number(next)
+              if (Number.isFinite(parsed) && parsed >= 0) {
+                onDefaults({ max_tokens: parsed })
+              }
+            }}
+            onBlur={(e) => {
+              const raw = e.currentTarget.value
+              const parsed = Number(raw)
+              const clamped =
+                raw.trim() === '' || !Number.isFinite(parsed) || parsed < 0
+                  ? 0
+                  : parsed
+              e.currentTarget.value = String(clamped)
+              if (clamped !== maxTokensVal) {
+                onDefaults({ max_tokens: clamped })
+              }
+            }}
           />
         </Row>
       </CollapsibleContent>
@@ -134,10 +180,27 @@ export function ModelAdvanced({ pol, onCatalogMode, onDefaults }: Props) {
   )
 }
 
-function Row({ label, children }: { label: string; children: ReactNode }) {
+function Row({
+  label,
+  htmlFor,
+  children,
+}: {
+  label: string
+  htmlFor?: string
+  children: ReactNode
+}) {
   return (
     <div className='flex flex-wrap items-center gap-3'>
-      <span className='w-32 shrink-0 text-muted-foreground'>{label}</span>
+      {htmlFor ? (
+        <Label
+          htmlFor={htmlFor}
+          className='w-32 shrink-0 text-sm font-normal text-muted-foreground'
+        >
+          {label}
+        </Label>
+      ) : (
+        <span className='w-32 shrink-0 text-muted-foreground'>{label}</span>
+      )}
       {children}
     </div>
   )

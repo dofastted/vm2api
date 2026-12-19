@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import {
   QueryClient,
   QueryClientProvider,
+  keepPreviousData,
   type UseMutationOptions,
   type useMutation as UseMutationFn,
 } from '@tanstack/react-query'
@@ -19,7 +20,16 @@ import {
   parseBackupFilename,
 } from './backup-utils'
 import { NotifyPane } from './notify-pane'
+import { NotifyAuditTable } from './notify/notify-audit-table'
 import { NotifyEfficiencyPanel } from './notify/notify-efficiency-panel'
+import {
+  NotifyPreviewCard,
+  type NotifyPreviewMap,
+  rejectPreviewRequest,
+  resolvePreviewRequest,
+  shouldAutoFetchPreview,
+  startPreviewRequest,
+} from './notify/notify-preview-card'
 import { OfficialCcSettingsPane } from './official-cc-pane'
 import {
   backupConfigQueryOptions,
@@ -164,6 +174,7 @@ describe('P3-03: OfficialCcSettingsPane copy and hello placeholder', () => {
       '优先取官方 OAuth profile 等级，缺失时按完整官方 usage 推断'
     )
     expect(html).not.toContain('账号等级以完整官方 usage 为准')
+    expect(html).not.toContain('首次对话后保持常驻')
   })
 })
 
@@ -218,192 +229,434 @@ describe('P2-11 & P3-05: TelemetryPane card separation, retroactive warning, and
 
 describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
   it('renders /cc placeholder, 4th email status pill, and SMTP config card', () => {
-    const html = renderWithClient(
-      <NotifyPane value={undefined} onChange={() => {}} />,
-      (client) => {
-        client.setQueryData(notifyQueryOptions().queryKey, {
-          config: {} as never,
-          channels: {
-            email: true,
-            telegram: false,
-            wecom: false,
-            feishu: false,
-            dingtalk: true,
-            any: true,
-          },
-        })
-      }
+    const seed = (client: QueryClient) => {
+      client.setQueryData(notifyQueryOptions().queryKey, {
+        config: {} as never,
+        channels: {
+          email: true,
+          telegram: false,
+          wecom: false,
+          feishu: false,
+          dingtalk: true,
+          any: true,
+        },
+      })
+    }
+    const rulesHtml = renderWithClient(
+      <NotifyPane value={undefined} onChange={() => {}} defaultTab='rules' />,
+      seed
     )
-    expect(html).toContain('placeholder="https://panel.example.com/cc"')
-    expect(html).toContain('邮件已就绪')
-    expect(html).toContain('钉钉已就绪')
-    expect(html).toContain('钉钉群自定义机器人')
-    expect(html).toContain('aria-label="钉钉 Webhook"')
-    expect(html).toContain('aria-label="钉钉加签密钥"')
-    expect(html).toContain('aria-label="钉钉 @所有人"')
-    expect(html).toContain('邮件通知（SMTP）')
-    expect(html).toContain('aria-label="SMTP 服务器"')
-    expect(html).toContain('aria-label="SMTP 端口"')
-    expect(html).toContain('aria-label="邮件收件人"')
+    expect(rulesHtml).toContain('placeholder="https://panel.example.com/cc"')
+    expect(rulesHtml).toContain('邮件已就绪')
+    expect(rulesHtml).toContain('钉钉已就绪')
+
+    const channelsHtml = renderWithClient(
+      <NotifyPane
+        value={undefined}
+        onChange={() => {}}
+        defaultTab='channels'
+      />,
+      seed
+    )
+    expect(channelsHtml).toContain('钉钉群自定义机器人')
+    expect(channelsHtml).toContain('aria-label="钉钉 Webhook"')
+    expect(channelsHtml).toContain('aria-label="钉钉加签密钥"')
+    expect(channelsHtml).toContain('aria-label="钉钉 @所有人"')
+    expect(channelsHtml).toContain('邮件通知（SMTP）')
+    expect(channelsHtml).toContain('aria-label="SMTP 服务器"')
+    expect(channelsHtml).toContain('aria-label="SMTP 端口"')
+    expect(channelsHtml).toContain('aria-label="邮件收件人"')
   })
 
   it('renders 4-column efficiency KPIs, 3-platform snapshot, Telegram preview, anti-noise rules, and audit log filters', () => {
-    const html = renderWithClient(
-      <NotifyPane value={undefined} onChange={() => {}} />,
-      (client) => {
-        client.setQueryData(notifyQueryOptions().queryKey, {
-          config: { enabled: true } as never,
-          channels: {
-            email: false,
-            telegram: true,
-            wecom: false,
-            feishu: false,
-            any: true,
-          },
-          active_incidents: 1,
-          snapshot: {
-            platforms: {
-              anthropic: {
-                total: 20,
-                with_token: 20,
-                valid: 18,
-                limited: 1,
-                invalid: 1,
-                today_revoked: 1,
-                recoverable: 2,
-                no_token: 0,
-              },
-              openai: {
-                total: 10,
-                with_token: 10,
-                valid: 9,
-                limited: 1,
-                invalid: 0,
-                today_revoked: 0,
-                recoverable: 1,
-                no_token: 0,
-              },
-              google: {
-                total: 8,
-                with_token: 8,
-                valid: 7,
-                limited: 0,
-                invalid: 1,
-                today_revoked: 0,
-                recoverable: 1,
-                no_token: 0,
-              },
+    const seed = (client: QueryClient) => {
+      client.setQueryData(notifyQueryOptions().queryKey, {
+        config: { enabled: true } as never,
+        channels: {
+          email: false,
+          telegram: true,
+          wecom: false,
+          feishu: false,
+          any: true,
+        },
+        active_incidents: 1,
+        snapshot: {
+          platforms: {
+            anthropic: {
+              total: 20,
+              with_token: 20,
+              valid: 18,
+              limited: 1,
+              invalid: 1,
+              today_revoked: 1,
+              recoverable: 2,
+              no_token: 0,
             },
-            periods: {
-              daily: {
-                cost_total: 142.86,
-                cost_by_platform: {
-                  anthropic: 89.2,
-                  openai: 38.16,
-                  google: 15.5,
-                },
-                errors_total: 12,
-                sla_pct: 99.1,
-                anthropic_400: {
-                  upstream_total: 19,
-                  risk_audit: 4,
-                  downstream_total: 5,
-                },
-              },
+            openai: {
+              total: 10,
+              with_token: 10,
+              valid: 9,
+              limited: 1,
+              invalid: 0,
+              today_revoked: 0,
+              recoverable: 1,
+              no_token: 0,
             },
-            rpm: {
-              total: 86,
-              by_platform: { anthropic: 48, openai: 26, google: 12 },
-            },
-            servers: {
-              count: 1,
-              offline_count: 0,
-              nodes: [
-                {
-                  id: 'local',
-                  name: 'local',
-                  online: true,
-                  cpu_pct: 34,
-                  mem_pct: 62,
-                  disk_pct: 48,
-                },
-              ],
+            google: {
+              total: 8,
+              with_token: 8,
+              valid: 7,
+              limited: 0,
+              invalid: 1,
+              today_revoked: 0,
+              recoverable: 1,
+              no_token: 0,
             },
           },
-        })
-        client.setQueryData(notifyEfficiencyQueryOptions('24h').queryKey, {
-          range: '24h',
-          kpi: {
-            total_evaluated: 142,
-            sent: 14,
-            failed: 0,
-            suppressed: 110,
-            suppressed_debounce: 50,
-            suppressed_dedup: 40,
-            suppressed_cooldown: 15,
-            suppressed_quiet_hours: 5,
-            merged: 18,
-            skipped_healthy: 0,
-            noise_reduced: 128,
-            noise_reduction_rate: 0.9014,
-            delivery_success_rate: 1,
-            effective_signal_rate: 0.92,
-            debounce_suppression_rate: 0.35,
-            active_incidents: 1,
+          periods: {
+            daily: {
+              cost_total: 142.86,
+              cost_by_platform: {
+                anthropic: 89.2,
+                openai: 38.16,
+                google: 15.5,
+              },
+              errors_total: 12,
+              sla_pct: 99.1,
+              anthropic_400: {
+                upstream_total: 19,
+                risk_audit: 4,
+                downstream_total: 5,
+              },
+            },
           },
-          series: [],
-          by_decision: [
-            { decision: 'suppressed_debounce', count: 50, pct: 0.352 },
-            { decision: 'merged', count: 18, pct: 0.127 },
-          ],
-          by_event_type: [],
-          by_platform: [],
-          active_incidents: [],
-        })
-        client.setQueryData(
-          notifyDeliveriesQueryOptions({ decision: undefined, limit: 50 })
-            .queryKey,
-          {
-            items: [
+          rpm: {
+            total: 86,
+            by_platform: { anthropic: 48, openai: 26, google: 12 },
+          },
+          servers: {
+            count: 1,
+            offline_count: 0,
+            nodes: [
               {
-                id: 'deliv-1',
-                created_at: '2026-12-03T09:00:00.000Z',
-                category: 'incident',
-                event_type: 'anthropic_400_burst',
-                severity: 'p1',
-                platform: 'anthropic',
-                fingerprint: 'anthropic_400:2026-12-03T09',
-                decision: 'suppressed_debounce',
-                channel: 'all',
-                merged_count: 1,
-                reason: '等待防抖持续 60s',
-                title: 'Anthropic 上游 400 突增',
-                payload_preview: null,
-                latency_ms: null,
-                error_message: null,
+                id: 'local',
+                name: 'local',
+                online: true,
+                cpu_pct: 34,
+                mem_pct: 62,
+                disk_pct: 48,
               },
             ],
-            next_cursor: null,
-            has_more: false,
-          }
-        )
-      }
+          },
+        },
+      })
+      client.setQueryData(notifyEfficiencyQueryOptions('24h').queryKey, {
+        range: '24h',
+        kpi: {
+          total_evaluated: 142,
+          sent: 14,
+          failed: 0,
+          suppressed: 110,
+          suppressed_debounce: 50,
+          suppressed_dedup: 40,
+          suppressed_cooldown: 15,
+          suppressed_quiet_hours: 5,
+          merged: 18,
+          skipped_healthy: 0,
+          noise_reduced: 128,
+          noise_reduction_rate: 0.9014,
+          delivery_success_rate: 1,
+          effective_signal_rate: 0.92,
+          debounce_suppression_rate: 0.35,
+          active_incidents: 1,
+        },
+        series: [],
+        by_decision: [
+          { decision: 'suppressed_debounce', count: 50, pct: 0.352 },
+          { decision: 'merged', count: 18, pct: 0.127 },
+        ],
+        by_event_type: [],
+        by_platform: [],
+        active_incidents: [],
+      })
+      client.setQueryData(
+        notifyDeliveriesQueryOptions({ decision: undefined, limit: 50 })
+          .queryKey,
+        {
+          items: [
+            {
+              id: 'deliv-1',
+              created_at: '2026-12-03T09:00:00.000Z',
+              category: 'incident',
+              event_type: 'anthropic_400_burst',
+              severity: 'p1',
+              platform: 'anthropic',
+              fingerprint: 'anthropic_400:2026-12-03T09',
+              decision: 'suppressed_debounce',
+              channel: 'all',
+              merged_count: 1,
+              reason: '等待防抖持续 60s',
+              title: 'Anthropic 上游 400 突增',
+              payload_preview: null,
+              latency_ms: null,
+              error_message: null,
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        }
+      )
+    }
+
+    const overviewHtml = renderWithClient(
+      <NotifyPane value={undefined} onChange={() => {}} />,
+      seed
     )
-    expect(html).toContain('90.1%')
-    expect(html).toContain('100.0%')
-    expect(html).toContain('Anthropic')
-    expect(html).toContain('OpenAI')
-    expect(html).toContain('Google')
-    expect(html).toContain('上游全量')
-    expect(html).toContain('风控审计')
-    expect(html).toContain('Telegram 实时预览')
-    expect(html).toContain('立即发送一次')
-    expect(html).toContain('aria-label="防抖持续时长（秒）"')
-    expect(html).toContain('aria-label="Anthropic 400 阈值"')
-    expect(html).toContain('aria-label="Telegram 代理地址"')
-    expect(html).toContain('aria-label="Telegram Topic Thread ID"')
-    expect(html).toContain('推送审计日志')
-    expect(html).toContain('等待防抖持续 60s')
+    expect(overviewHtml).toContain('90.1%')
+    expect(overviewHtml).toContain('100.0%')
+    expect(overviewHtml).toContain('Anthropic')
+    expect(overviewHtml).toContain('OpenAI')
+    expect(overviewHtml).toContain('Google')
+    expect(overviewHtml).toContain('上游全量')
+    expect(overviewHtml).toContain('风控审计')
+    // Inactive sub-tabs are not mounted on initial render (no eager preview/deliveries queries).
+    expect(overviewHtml).not.toContain('Telegram 实时预览')
+    expect(overviewHtml).not.toContain('推送审计日志')
+
+    const reportsHtml = renderWithClient(
+      <NotifyPane value={undefined} onChange={() => {}} defaultTab='reports' />,
+      seed
+    )
+    expect(reportsHtml).toContain('Telegram 实时预览')
+    expect(reportsHtml).toContain('立即发送一次')
+
+    const rulesHtml = renderWithClient(
+      <NotifyPane value={undefined} onChange={() => {}} defaultTab='rules' />,
+      seed
+    )
+    expect(rulesHtml).toContain('aria-label="防抖持续时长（秒）"')
+    expect(rulesHtml).toContain('aria-label="Anthropic 400 阈值"')
+
+    const channelsHtml = renderWithClient(
+      <NotifyPane
+        value={undefined}
+        onChange={() => {}}
+        defaultTab='channels'
+      />,
+      seed
+    )
+    expect(channelsHtml).toContain('aria-label="Telegram 代理地址"')
+    expect(channelsHtml).toContain('aria-label="Telegram Topic Thread ID"')
+    expect(channelsHtml).toContain('推送审计日志')
+    expect(channelsHtml).toContain('等待防抖持续 60s')
+
+    expect(notifyEfficiencyQueryOptions('24h').placeholderData).toBe(
+      keepPreviousData
+    )
+    expect(
+      notifyDeliveriesQueryOptions({ decision: undefined, limit: 50 })
+        .placeholderData
+    ).toBe(keepPreviousData)
+
+    const weeklyPreviewHtml = renderWithClient(
+      <NotifyPreviewCard
+        previewType='weekly'
+        onPreviewTypeChange={() => {}}
+        previewEntries={{
+          weekly: {
+            requestId: 1,
+            pending: false,
+            error: null,
+            data: {
+              type: 'weekly',
+              title: '运维周报',
+              html: '<p>周报快照正文 #weekly</p>',
+              text: '周报快照正文 #weekly',
+              char_count: 13,
+              max_chars: 4096,
+              chunks: 1,
+              parse_mode: 'HTML' as const,
+            },
+          },
+        }}
+        onEnsurePreview={() => {}}
+        onRefreshPreview={() => {}}
+      />
+    )
+    expect(weeklyPreviewHtml).toMatch(
+      /aria-selected="true"[^>]*>周报<\/button>/
+    )
+    expect(weeklyPreviewHtml).toMatch(
+      /aria-selected="false"[^>]*>日报<\/button>/
+    )
+    expect(weeklyPreviewHtml).toContain('周报快照正文 #weekly')
+
+    // Re-entering while weekly request is still in flight reuses the active request and ignores stale late responses.
+    let previewMap: NotifyPreviewMap = {}
+    const req1 = startPreviewRequest(previewMap, 'weekly')
+    previewMap = req1.map
+    expect(shouldAutoFetchPreview(previewMap.weekly)).toBe(false)
+    const pendingWeeklyHtml = renderWithClient(
+      <NotifyPreviewCard
+        previewType='weekly'
+        onPreviewTypeChange={() => {}}
+        previewEntries={previewMap}
+        onEnsurePreview={() => {}}
+        onRefreshPreview={() => {}}
+      />
+    )
+    expect(pendingWeeklyHtml).toContain('aria-busy="true"')
+    expect(pendingWeeklyHtml).toContain('role="status"')
+    expect(pendingWeeklyHtml).toContain('data-slot="skeleton"')
+    expect(pendingWeeklyHtml).toMatch(/disabled=""[^>]*>.*刷新预览/s)
+
+    // Out-of-order response: newer refresh #2 resolves first, older #1 arrives later and cannot overwrite #2.
+    const req2 = startPreviewRequest(previewMap, 'weekly')
+    previewMap = req2.map
+    const weekly2 = {
+      type: 'weekly' as const,
+      title: '周报 #2',
+      html: '<p>weekly#2</p>',
+      text: 'weekly#2',
+      char_count: 8,
+      max_chars: 4096,
+      chunks: 1,
+      parse_mode: 'HTML' as const,
+    }
+    const weekly1 = {
+      ...weekly2,
+      title: '周报 #1',
+      html: '<p>weekly#1</p>',
+      text: 'weekly#1',
+    }
+    previewMap = resolvePreviewRequest(
+      previewMap,
+      'weekly',
+      req2.requestId,
+      weekly2
+    )
+    previewMap = resolvePreviewRequest(
+      previewMap,
+      'weekly',
+      req1.requestId,
+      weekly1
+    )
+    previewMap = rejectPreviewRequest(
+      previewMap,
+      'weekly',
+      req1.requestId,
+      new Error('late timeout')
+    )
+    expect(previewMap.weekly?.data?.text).toBe('weekly#2')
+    expect(previewMap.weekly?.error).toBeNull()
+    expect(previewMap.weekly?.pending).toBe(false)
+
+    // Per-template error & pending isolation: weekly 503 never leaks into cached daily, and daily stays refreshable.
+    const dailyPayload = {
+      type: 'daily' as const,
+      title: '日报 #1',
+      html: '<p>daily#1</p>',
+      text: 'daily#1',
+      char_count: 7,
+      max_chars: 4096,
+      chunks: 1,
+      parse_mode: 'HTML' as const,
+    }
+    let isolatedMap: NotifyPreviewMap = {}
+    const dReq1 = startPreviewRequest(isolatedMap, 'daily')
+    isolatedMap = resolvePreviewRequest(
+      dReq1.map,
+      'daily',
+      dReq1.requestId,
+      dailyPayload
+    )
+    const wReq1 = startPreviewRequest(isolatedMap, 'weekly')
+    isolatedMap = rejectPreviewRequest(
+      wReq1.map,
+      'weekly',
+      wReq1.requestId,
+      new Error('HTTP 503 Service Unavailable')
+    )
+
+    const weeklyErrHtml = renderWithClient(
+      <NotifyPreviewCard
+        previewType='weekly'
+        onPreviewTypeChange={() => {}}
+        previewEntries={isolatedMap}
+        onEnsurePreview={() => {}}
+        onRefreshPreview={() => {}}
+      />
+    )
+    expect(weeklyErrHtml).toContain('预览生成失败')
+    expect(weeklyErrHtml).toContain('HTTP 503 Service Unavailable')
+
+    const dailyAfterWeeklyErrHtml = renderWithClient(
+      <NotifyPreviewCard
+        previewType='daily'
+        onPreviewTypeChange={() => {}}
+        previewEntries={isolatedMap}
+        onEnsurePreview={() => {}}
+        onRefreshPreview={() => {}}
+      />
+    )
+    expect(dailyAfterWeeklyErrHtml).toContain('daily#1')
+    expect(dailyAfterWeeklyErrHtml).not.toContain('预览生成失败')
+    expect(dailyAfterWeeklyErrHtml).not.toMatch(/disabled=""[^>]*>.*刷新预览/s)
+
+    // Even when weekly is pending, cached daily remains interactive and refreshable.
+    const wPendingReq = startPreviewRequest(isolatedMap, 'weekly')
+    const dailyWhileWeeklyPendingHtml = renderWithClient(
+      <NotifyPreviewCard
+        previewType='daily'
+        onPreviewTypeChange={() => {}}
+        previewEntries={wPendingReq.map}
+        onEnsurePreview={() => {}}
+        onRefreshPreview={() => {}}
+      />
+    )
+    expect(dailyWhileWeeklyPendingHtml).toContain('daily#1')
+    expect(dailyWhileWeeklyPendingHtml).not.toMatch(
+      /disabled=""[^>]*>.*刷新预览/s
+    )
+    const dReq2 = startPreviewRequest(wPendingReq.map, 'daily')
+    const daily2 = { ...dailyPayload, text: 'daily#2' }
+    const afterDailyRefresh = resolvePreviewRequest(
+      dReq2.map,
+      'daily',
+      dReq2.requestId,
+      daily2
+    )
+    expect(afterDailyRefresh.daily?.data?.text).toBe('daily#2')
+    expect(afterDailyRefresh.weekly?.pending).toBe(true)
+
+    const auditWithSelectedHtml = renderWithClient(
+      <NotifyAuditTable
+        filter=''
+        onFilterChange={() => {}}
+        selected={{
+          id: 'deliv-1',
+          created_at: '2026-12-03T09:00:00.000Z',
+          category: 'incident',
+          event_type: 'anthropic_400_burst',
+          severity: 'p1',
+          platform: 'anthropic',
+          fingerprint: 'anthropic_400:2026-12-03T09',
+          decision: 'suppressed_debounce',
+          channel: 'all',
+          merged_count: 1,
+          reason: '等待防抖持续 60s',
+          title: 'Anthropic 上游 400 突增',
+          payload_preview: null,
+          latency_ms: null,
+          error_message: null,
+        }}
+        onSelect={() => {}}
+      />,
+      seed
+    )
+    expect(auditWithSelectedHtml).toContain(
+      '审计详情 · Anthropic 上游 400 突增'
+    )
   })
 })
 
@@ -755,5 +1008,32 @@ describe('NotifyEfficiencyPanel platform account status table', () => {
     expect(html).toMatch(
       />Anthropic<\/td><td[^>]*>1<\/td><td[^>]*>2<\/td><td[^>]*>1<\/td><td[^>]*>0<\/td>/
     )
+    expect(html).toContain('role="status"')
+    expect(html).toContain('aria-busy="true"')
+    expect(html).toContain('正在加载推送与降噪拦截趋势图表')
+    expect(html).toContain('data-slot="skeleton"')
+  })
+
+  it('renders loading placeholders with status semantics and keeps heights while loading', () => {
+    const html = renderToStaticMarkup(
+      <NotifyEfficiencyPanel
+        range='24h'
+        onRangeChange={() => {}}
+        efficiency={undefined}
+        isLoading={true}
+        isError={false}
+        onRetry={() => {}}
+        enabled={false}
+        onJumpToChannels={() => {}}
+        snapshot={undefined}
+      />
+    )
+    expect(html).toContain('role="status"')
+    expect(html).toContain('aria-busy="true"')
+    expect(html).toContain('正在加载推送与降噪拦截趋势')
+    expect(html).toContain('正在加载拦截原因分布')
+    expect(html).toContain('h-[252px]')
+    expect(html).toContain('h-8')
+    expect(html).toContain('data-slot="skeleton"')
   })
 })

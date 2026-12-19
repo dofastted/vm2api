@@ -454,7 +454,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             .await
             .ok()
             .flatten();
-        if pre_dispatch.has_vm2_engine() {
+        {
             let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
                 || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
             let refusal_body = inbound_clone.raw_json().unwrap_or(&Value::Null);
@@ -1780,7 +1780,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             .await
             .ok()
             .flatten();
-        if pre_dispatch.has_vm2_engine() {
+        {
             let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
                 || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
             let refusal_body = inbound_clone.raw_json().unwrap_or(&Value::Null);

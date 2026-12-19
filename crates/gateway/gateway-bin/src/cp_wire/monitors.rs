@@ -204,11 +204,42 @@ impl Shared {
                         .get("require_codex_terminal")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    extra_input_content: None,
+                    skip_model_policy_check: false,
                 },
             )
             .await;
         self.panel_test_chat_after(vm_id, &mut out).await;
         out
+    }
+
+    /// Minimal-audio Codex degradation probe reusing the in-process `run_vm_test_chat`
+    /// `/v1/responses` slot test interface with an isolated throwaway `x-session-id`.
+    pub async fn probe_codex_audio(
+        &self,
+        vm_id: &str,
+        model: &str,
+        session_id: &str,
+        timeout_ms: u64,
+    ) -> Value {
+        let timeout_val = json!(timeout_ms);
+        let audio_blocks = [vm2_monitors::openai_degraded::audio_probe_content_block()];
+        let extra_hdrs = [("x-session-id", session_id), ("session-id", session_id)];
+        self.test_chat(
+            vm_id,
+            TestArgs {
+                model,
+                prompt: vm2_monitors::openai_degraded::PROBE_PROMPT,
+                max_tokens: None,
+                reasoning_effort: Some(vm2_monitors::openai_degraded::PROBE_REASONING_EFFORT),
+                timeout_ms: Some(&timeout_val),
+                extra: &extra_hdrs,
+                require_codex_terminal: true,
+                extra_input_content: Some(&audio_blocks),
+                skip_model_policy_check: true,
+            },
+        )
+        .await
     }
 
     /// Post-request panel steps of `runVmTestChat`:
@@ -456,6 +487,8 @@ impl Shared {
                     .as_ref()
                     .map(|r| r.as_deref().map_err(|e| *e)),
                 require_codex_terminal: args.require_codex_terminal,
+                extra_input_content: args.extra_input_content,
+                skip_model_policy_check: args.skip_model_policy_check,
             },
             self.chat.as_ref(),
         )
@@ -621,6 +654,8 @@ struct TestArgs<'a> {
     timeout_ms: Option<&'a Value>,
     extra: &'a [(&'a str, &'a str)],
     require_codex_terminal: bool,
+    extra_input_content: Option<&'a [Value]>,
+    skip_model_policy_check: bool,
 }
 
 // ---- warm-up ---------------------------------------------------------------------------------
@@ -894,6 +929,8 @@ impl vm2_monitors::test_schedule::ScheduleWorld for ScheduleWorldImpl {
                             .get("requireCodexTerminal")
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
+                        extra_input_content: None,
+                        skip_model_policy_check: false,
                     },
                 )
                 .await)
@@ -1008,6 +1045,8 @@ impl vm2_monitors::health_probe::HealthWorld for HealthWorldImpl {
                         timeout_ms: real.get("timeout_ms"),
                         extra: &[(vm2_monitors::health_probe::HEALTH_REAL_HEADER, "1")],
                         require_codex_terminal: false,
+                        extra_input_content: None,
+                        skip_model_policy_check: false,
                     },
                 )
                 .await)

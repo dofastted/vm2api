@@ -691,7 +691,6 @@ export function QuotaTierPane({
     Record<'gates' | 'concurrency' | 'rpm' | 'dailySessions', boolean>
   >
 }) {
-  const list = useQuery(vmsListQueryOptions(5000))
   const [tier, setTier] = useState<QuotaTierKey>('default')
   const [draftTiers, setDraftTiers] = useState<
     Record<QuotaTierKey, QuotaTierPolicy>
@@ -709,6 +708,9 @@ export function QuotaTierPane({
       setTier('default')
       setWeeklyExpanded(false)
     }
+  )
+  const list = useQuery(
+    vmsListQueryOptions(dialog === 'details' ? 5000 : undefined)
   )
   const gatesOrderError = exhaustionGuardOrderError(draftQuota)
   const dailySessionError = dailySessionGateError(draftQuota)

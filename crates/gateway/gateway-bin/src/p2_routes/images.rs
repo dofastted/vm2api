@@ -1031,6 +1031,42 @@ async fn execute_images_authorized(
             "Codex routing is disabled",
         ));
     }
+    // Enforce `gpt_model_policy.image_tools` (`handle-codex.mjs:2665-2676`) across both
+    // `/v1/images/*` and `image-model-bridge` (`/v1/chat/completions`, `/v1/responses`).
+    if !raw_model.is_empty() && gateway_ir::canonical_image_tool_model(&raw_model).is_some() {
+        let gpt_policy = match tokio::time::timeout_at(
+            action_deadline,
+            dp.auth_store.read_setting_json("gpt_model_policy"),
+        )
+        .await
+        {
+            Ok(Ok(val)) => val,
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    model = %raw_model,
+                    "failed to read gpt_model_policy for Codex image gate; failing open"
+                );
+                None
+            }
+            Err(_) => {
+                return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                    error_proto,
+                    504,
+                    "gateway_timeout",
+                    "Images pre-commit deadline exceeded before GPT image model policy check",
+                ));
+            }
+        };
+        if gateway_ir::is_image_tool_model_enabled(gpt_policy.as_ref(), &raw_model) == Some(false) {
+            return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                error_proto,
+                400,
+                "model_disabled",
+                format!("image model '{raw_model}' is disabled by gateway GPT model policy"),
+            ));
+        }
+    }
 
     // Exclude Free-plan GPT slots globally (`handle-codex.mjs:2655-2672`).
     let mut free_excluded_nodes: Vec<NodeKey> = Vec::new();

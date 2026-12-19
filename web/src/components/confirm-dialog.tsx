@@ -23,6 +23,7 @@ type ConfirmDialogProps = {
   isLoading?: boolean
   className?: string
   children?: React.ReactNode
+  initialFocusRef?: React.RefObject<HTMLElement | null>
   returnFocusRef?: React.RefObject<HTMLElement | null>
 } & (
   | { form: string; handleConfirm?: undefined }
@@ -44,6 +45,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
     disabled = false,
     form,
     handleConfirm,
+    initialFocusRef,
     returnFocusRef,
   } = props
 
@@ -98,6 +100,9 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
           if (isLoading) {
             event.preventDefault()
             contentRef.current?.focus({ preventScroll: true })
+          } else if (initialFocusRef?.current) {
+            event.preventDefault()
+            initialFocusRef.current.focus({ preventScroll: true })
           }
         }}
         onCloseAutoFocus={(event) => {

@@ -9,6 +9,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { toast } from 'sonner'
+import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { NO_AUTOFILL_TOKEN } from '@/lib/autofill'
 import { Button } from '@/components/ui/button'
@@ -528,7 +529,92 @@ describe('Chrome autofill suppression outside auth', () => {
     expect(allowAutofillFiles).toEqual(['auth/login-page.tsx'])
     expect(formsWithoutOff).toEqual([])
   })
+
+  it('forbids autoFocus JSX attributes inside ConfirmDialog children in account/two-factor-pane.tsx (autoFocus lets Radix skip onOpenAutoFocus, breaking returnFocusRef)', () => {
+    // 正反例校验：仅识别 ConfirmDialog 后代 JSX 属性，不误报注释与文本文案
+    expect(
+      hasAutoFocusAttrInsideConfirmDialog(
+        '<ConfirmDialog>{/* avoid autoFocus */}<span>autoFocus</span></ConfirmDialog>',
+        'comment-and-text.tsx'
+      ).hasConfirmDialogAutoFocus
+    ).toBe(false)
+    expect(
+      hasAutoFocusAttrInsideConfirmDialog(
+        '<ConfirmDialog><input autoFocus /></ConfirmDialog>',
+        'jsx-attr.tsx'
+      ).hasConfirmDialogAutoFocus
+    ).toBe(true)
+
+    const featuresRoot = path.resolve(import.meta.dirname, '../features')
+    const files = collectTsxFiles(featuresRoot)
+    const confirmAutoFocusFiles: string[] = []
+    let checkedTwoFactorPane = false
+
+    for (const file of files) {
+      const rel = path.relative(featuresRoot, file).replace(/\\/g, '/')
+      if (rel !== 'account/two-factor-pane.tsx') continue
+      const source = readFileSync(file, 'utf8')
+      const scan = hasAutoFocusAttrInsideConfirmDialog(source, rel)
+      if (scan.hasConfirmDialogElement) checkedTwoFactorPane = true
+      if (scan.hasConfirmDialogAutoFocus) {
+        confirmAutoFocusFiles.push(rel)
+      }
+    }
+
+    expect(checkedTwoFactorPane).toBe(true)
+    expect(confirmAutoFocusFiles).toEqual([])
+  })
 })
+
+function hasAutoFocusAttrInsideConfirmDialog(
+  source: string,
+  fileName: string
+): { hasConfirmDialogElement: boolean; hasConfirmDialogAutoFocus: boolean } {
+  const sf = ts.createSourceFile(
+    fileName,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX
+  )
+  let hasConfirmDialogElement = false
+  let hasConfirmDialogAutoFocus = false
+
+  const scanChildren = (node: ts.Node) => {
+    if (
+      ts.isJsxAttribute(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'autoFocus'
+    ) {
+      hasConfirmDialogAutoFocus = true
+      return
+    }
+    ts.forEachChild(node, scanChildren)
+  }
+
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isJsxElement(node) &&
+      ts.isIdentifier(node.openingElement.tagName) &&
+      node.openingElement.tagName.text === 'ConfirmDialog'
+    ) {
+      hasConfirmDialogElement = true
+      for (const child of node.children) {
+        scanChildren(child)
+      }
+    } else if (
+      ts.isJsxSelfClosingElement(node) &&
+      ts.isIdentifier(node.tagName) &&
+      node.tagName.text === 'ConfirmDialog'
+    ) {
+      hasConfirmDialogElement = true
+    }
+    ts.forEachChild(node, visit)
+  }
+
+  visit(sf)
+  return { hasConfirmDialogElement, hasConfirmDialogAutoFocus }
+}
 
 describe('web-ux foundation primitives', () => {
   it('adds destructive-outline button variant with destructive semantic classes and standard focus ring', () => {
@@ -667,6 +753,97 @@ describe('web-ux foundation primitives', () => {
     mockAlertDialogState.onCloseAutoFocus?.(closeEvent)
     expect(closeEvent.preventDefault).toHaveBeenCalledTimes(1)
     expect(triggerFocus).toHaveBeenCalledWith({ preventScroll: true })
+  })
+
+  it('focuses ConfirmDialog initialFocusRef on open while keeping returnFocusRef restoration intact and default focus unchanged when omitted', () => {
+    const triggerFocus = vi.fn()
+    const fakeTrigger = {
+      isConnected: true,
+      focus: triggerFocus,
+    } as unknown as HTMLElement
+    const initialInputFocus = vi.fn()
+    const fakeInitialInput = {
+      isConnected: true,
+      focus: initialInputFocus,
+    } as unknown as HTMLElement
+    const doc = {
+      body: {},
+      activeElement: fakeTrigger as unknown,
+    }
+    vi.stubGlobal('HTMLElement', Object)
+    vi.stubGlobal('document', doc)
+
+    // 1) Without initialFocusRef: keeps default AlertDialog open focus behavior
+    hookState.enabled = true
+    hookState.values.length = 0
+    hookState.refs.length = 0
+    hookState.cursor = 0
+    hookState.refCursor = 0
+    hookState.effects.length = 0
+    renderToStaticMarkup(
+      ConfirmDialog({
+        open: true,
+        onOpenChange: () => undefined,
+        title: '默认焦点',
+        desc: '未传 initialFocusRef',
+        handleConfirm: () => undefined,
+      })
+    )
+    const defaultOpenEvent = { preventDefault: vi.fn() }
+    mockAlertDialogState.onOpenAutoFocus?.(defaultOpenEvent)
+    expect(defaultOpenEvent.preventDefault).not.toHaveBeenCalled()
+
+    // 2) With initialFocusRef & !isLoading: focuses initialFocusRef on open and restores trigger on close
+    hookState.cursor = 0
+    hookState.refCursor = 0
+    hookState.effects.length = 0
+    renderToStaticMarkup(
+      ConfirmDialog({
+        open: true,
+        onOpenChange: () => undefined,
+        title: '关闭两步验证',
+        desc: '请输入密码',
+        initialFocusRef: { current: fakeInitialInput },
+        returnFocusRef: { current: fakeTrigger },
+        handleConfirm: () => undefined,
+      })
+    )
+    const customOpenEvent = { preventDefault: vi.fn() }
+    mockAlertDialogState.onOpenAutoFocus?.(customOpenEvent)
+    expect(customOpenEvent.preventDefault).toHaveBeenCalledTimes(1)
+    expect(initialInputFocus).toHaveBeenCalledWith({ preventScroll: true })
+
+    const customCloseEvent = { preventDefault: vi.fn() }
+    mockAlertDialogState.onCloseAutoFocus?.(customCloseEvent)
+    expect(customCloseEvent.preventDefault).toHaveBeenCalledTimes(1)
+    expect(triggerFocus).toHaveBeenCalledWith({ preventScroll: true })
+
+    // 3) While isLoading=true: dialog container focus takes precedence over initialFocusRef
+    initialInputFocus.mockClear()
+    hookState.cursor = 0
+    hookState.refCursor = 0
+    hookState.effects.length = 0
+    renderToStaticMarkup(
+      ConfirmDialog({
+        open: true,
+        isLoading: true,
+        onOpenChange: () => undefined,
+        title: '提交中',
+        desc: '请稍候',
+        initialFocusRef: { current: fakeInitialInput },
+        handleConfirm: () => undefined,
+      })
+    )
+    const contentFocus = vi.fn()
+    ;(mockAlertDialogState.contentRef as { current: unknown }).current = {
+      contains: () => false,
+      focus: contentFocus,
+    }
+    const loadingOpenEvent = { preventDefault: vi.fn() }
+    mockAlertDialogState.onOpenAutoFocus?.(loadingOpenEvent)
+    expect(loadingOpenEvent.preventDefault).toHaveBeenCalledTimes(1)
+    expect(contentFocus).toHaveBeenCalledWith({ preventScroll: true })
+    expect(initialInputFocus).not.toHaveBeenCalled()
   })
 
   it('renders PageHeader with h1 wrapping text, Main with #main-content, SkipToMain in Chinese, and NavGroup aria-current', () => {

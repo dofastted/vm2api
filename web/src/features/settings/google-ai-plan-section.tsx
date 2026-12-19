@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Check,
@@ -19,10 +19,12 @@ import { api, isApiError } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { ConfirmDialog } from '@/components/confirm-dialog'
@@ -266,6 +268,72 @@ export function isGoogleAiPlanUnsupported(raw: unknown): boolean {
     typeof raw === 'object' &&
     (raw as { supported?: unknown }).supported === false
   )
+}
+
+export function formatGoogleAiPlanHeadersJson(
+  customHeaders: Record<string, string> | undefined
+): string {
+  return customHeaders && Object.keys(customHeaders).length > 0
+    ? JSON.stringify(customHeaders, null, 2)
+    : '{}'
+}
+
+export function mergeGoogleAiPlanDraft(
+  currentDraft: GoogleAiPlanConfigView,
+  prevServer: GoogleAiPlanConfigView,
+  nextServer: GoogleAiPlanConfigView,
+  acceptServer = false
+): GoogleAiPlanConfigView {
+  if (acceptServer) return nextServer
+  return {
+    enabled:
+      currentDraft.enabled === prevServer.enabled
+        ? nextServer.enabled
+        : currentDraft.enabled,
+    default_transport:
+      currentDraft.default_transport === prevServer.default_transport
+        ? nextServer.default_transport
+        : currentDraft.default_transport,
+    base_url:
+      currentDraft.base_url === prevServer.base_url
+        ? nextServer.base_url
+        : currentDraft.base_url,
+    oauth_client_id:
+      currentDraft.oauth_client_id === prevServer.oauth_client_id
+        ? nextServer.oauth_client_id
+        : currentDraft.oauth_client_id,
+    oauth_client_secret:
+      currentDraft.oauth_client_secret === prevServer.oauth_client_secret
+        ? nextServer.oauth_client_secret
+        : currentDraft.oauth_client_secret,
+    using_default_oauth_client: nextServer.using_default_oauth_client,
+    has_custom_oauth_secret: nextServer.has_custom_oauth_secret,
+    user_agent:
+      currentDraft.user_agent === prevServer.user_agent
+        ? nextServer.user_agent
+        : currentDraft.user_agent,
+    custom_headers: nextServer.custom_headers,
+    system_prompt_mode:
+      currentDraft.system_prompt_mode === prevServer.system_prompt_mode
+        ? nextServer.system_prompt_mode
+        : currentDraft.system_prompt_mode,
+    system_prompt_text:
+      currentDraft.system_prompt_text === prevServer.system_prompt_text
+        ? nextServer.system_prompt_text
+        : currentDraft.system_prompt_text,
+    header_timeout_ms:
+      currentDraft.header_timeout_ms === prevServer.header_timeout_ms
+        ? nextServer.header_timeout_ms
+        : currentDraft.header_timeout_ms,
+    stream_idle_timeout_ms:
+      currentDraft.stream_idle_timeout_ms === prevServer.stream_idle_timeout_ms
+        ? nextServer.stream_idle_timeout_ms
+        : currentDraft.stream_idle_timeout_ms,
+    oauth_timeout_ms:
+      currentDraft.oauth_timeout_ms === prevServer.oauth_timeout_ms
+        ? nextServer.oauth_timeout_ms
+        : currentDraft.oauth_timeout_ms,
+  }
 }
 
 export function normalizeGoogleAiPlanStatus(
@@ -917,6 +985,137 @@ function GoogleAiPlanAccountCardBody({
   )
 }
 
+const GOOGLE_AI_PLAN_SECTION_TITLE = '官方转发链路（Google AI Plan / pi 协议）'
+const GOOGLE_AI_PLAN_SECTION_DESC =
+  '纯 Rust 网关实现 Google Interactions API (:createPerUserQuota) 与 PKCE + ES256 DPoP 授权，可作为独立接入点使用，也支持每个 Gemini 账号独立选择官方转发或原生 CRAGGemini。'
+
+function StaticSkeleton({
+  className,
+  ...props
+}: React.ComponentProps<typeof Skeleton>) {
+  return <Skeleton className={cn('animate-none', className)} {...props} />
+}
+
+function GoogleAiPlanLoadingSkeleton() {
+  return (
+    <div
+      id='gemini-google-ai-plan'
+      role='status'
+      aria-busy='true'
+      aria-label='正在加载官方转发链路配置'
+    >
+      <PaneSection
+        icon={Link2}
+        title={GOOGLE_AI_PLAN_SECTION_TITLE}
+        desc={GOOGLE_AI_PLAN_SECTION_DESC}
+        aside={
+          <div className='flex items-center gap-1.5'>
+            <Badge variant='secondary'>Rust Native</Badge>
+            <StaticSkeleton className='h-5 w-16 rounded-full' />
+          </div>
+        }
+      >
+        <div className='space-y-4'>
+          <div className='space-y-2 rounded-lg border bg-background/60 p-3'>
+            <div className='flex flex-wrap items-center justify-between gap-2'>
+              <StaticSkeleton className='h-4 w-72 max-w-full' />
+              <StaticSkeleton className='h-4 w-56 max-w-full' />
+            </div>
+            <div className='grid gap-1.5'>
+              {Array.from({ length: 6 }).map((_, index) => (
+                <div
+                  key={`gap-endpoint-skeleton-${index}`}
+                  className='flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5'
+                >
+                  <StaticSkeleton className='h-4 w-64 max-w-full' />
+                  <StaticSkeleton className='h-6 w-12 shrink-0' />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className='flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3'>
+            <div className='min-w-32 flex-1 space-y-1.5'>
+              <StaticSkeleton className='h-4 w-28' />
+              <StaticSkeleton className='h-4 w-96 max-w-full' />
+            </div>
+            <StaticSkeleton className='ms-auto h-5 w-9 shrink-0 rounded-full' />
+          </div>
+
+          <div className='flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3'>
+            <div className='min-w-32 flex-1 space-y-1.5'>
+              <StaticSkeleton className='h-4 w-28' />
+              <StaticSkeleton className='h-4 w-72 max-w-full' />
+            </div>
+            <div className='ms-auto flex flex-wrap gap-1.5'>
+              <StaticSkeleton className='h-7 w-24' />
+              <StaticSkeleton className='h-7 w-24' />
+              <StaticSkeleton className='h-7 w-24' />
+            </div>
+          </div>
+
+          <div className='grid gap-3 md:grid-cols-2'>
+            {Array.from({ length: 4 }).map((_, index) => (
+              <div key={`gap-field-skeleton-${index}`} className='space-y-1.5'>
+                <StaticSkeleton className='h-4 w-44 max-w-full' />
+                <StaticSkeleton className='h-8 w-full' />
+              </div>
+            ))}
+          </div>
+
+          <div className='space-y-2'>
+            <StaticSkeleton className='h-4 w-36' />
+            <div className='flex flex-wrap gap-1.5'>
+              <StaticSkeleton className='h-7 w-20' />
+              <StaticSkeleton className='h-7 w-20' />
+              <StaticSkeleton className='h-7 w-20' />
+              <StaticSkeleton className='h-7 w-20' />
+            </div>
+          </div>
+
+          <div className='space-y-1.5'>
+            <StaticSkeleton className='h-4 w-64 max-w-full' />
+            <StaticSkeleton className='h-16 w-full' />
+          </div>
+
+          <div className='grid gap-3 md:grid-cols-3'>
+            <div className='space-y-1'>
+              <StaticSkeleton className='h-4 w-28' />
+              <StaticSkeleton className='h-3.5 w-48 max-w-full' />
+              <StaticSkeleton className='h-8 w-full' />
+            </div>
+            <div className='space-y-1'>
+              <StaticSkeleton className='h-4 w-28' />
+              <StaticSkeleton className='h-8 w-full' />
+            </div>
+            <div className='space-y-1'>
+              <StaticSkeleton className='h-4 w-28' />
+              <StaticSkeleton className='h-8 w-full' />
+            </div>
+          </div>
+
+          <div className='flex justify-end'>
+            <StaticSkeleton className='h-8 w-32' />
+          </div>
+
+          <div className='space-y-3 border-t pt-4'>
+            <div className='space-y-1.5'>
+              <StaticSkeleton className='h-5 w-72 max-w-full' />
+              <StaticSkeleton className='h-4 w-96 max-w-full' />
+              <StaticSkeleton className='h-14 w-full rounded-md' />
+            </div>
+            <div className='flex flex-wrap gap-2'>
+              <StaticSkeleton className='h-8 min-w-44 flex-1' />
+              <StaticSkeleton className='h-8 min-w-60 flex-1' />
+              <StaticSkeleton className='h-8 w-28' />
+            </div>
+          </div>
+        </div>
+      </PaneSection>
+    </div>
+  )
+}
+
 /**
  * Settings pane section for Google AI Plan (`pi` protocol / Rust Interactions gateway):
  * - Displays standalone access point endpoints
@@ -925,40 +1124,117 @@ function GoogleAiPlanAccountCardBody({
  */
 export function GoogleAiPlanConfigSection() {
   const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
+  const hasCachedStatus = statusQuery.data !== undefined
+  if (statusQuery.isLoading && !hasCachedStatus) {
+    return <GoogleAiPlanLoadingSkeleton />
+  }
+  if (statusQuery.isError && !hasCachedStatus) {
+    return (
+      <div id='gemini-google-ai-plan'>
+        <PaneSection
+          icon={Link2}
+          title={GOOGLE_AI_PLAN_SECTION_TITLE}
+          desc={GOOGLE_AI_PLAN_SECTION_DESC}
+        >
+          <Alert variant='destructive'>
+            <AlertTitle>无法读取官方转发链路状态</AlertTitle>
+            <AlertDescription className='flex flex-wrap items-center justify-between gap-2'>
+              <span>
+                {errorMessage(statusQuery.error, '请检查控制面状态后重试')}
+              </span>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                onClick={() => void statusQuery.refetch()}
+              >
+                重试
+              </Button>
+            </AlertDescription>
+          </Alert>
+        </PaneSection>
+      </div>
+    )
+  }
   if (isGoogleAiPlanUnsupported(statusQuery.data)) return null
-  return <GoogleAiPlanConfigSectionBody />
+  return (
+    <GoogleAiPlanConfigSectionBody
+      data={statusQuery.data}
+      dataUpdatedAt={statusQuery.dataUpdatedAt}
+      refreshError={statusQuery.isError ? statusQuery.error : null}
+      isRefreshing={statusQuery.isFetching}
+      onRetry={() => void statusQuery.refetch()}
+    />
+  )
 }
 
-function GoogleAiPlanConfigSectionBody() {
+function GoogleAiPlanConfigSectionBody({
+  data,
+  dataUpdatedAt,
+  refreshError,
+  isRefreshing,
+  onRetry,
+}: {
+  data: unknown
+  dataUpdatedAt: number
+  refreshError?: unknown
+  isRefreshing?: boolean
+  onRetry?: () => void
+}) {
   const queryClient = useQueryClient()
-  const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
-  const status = normalizeGoogleAiPlanStatus(statusQuery.data)
+  const status = normalizeGoogleAiPlanStatus(data)
   const serverCfg = status?.config ?? DEFAULT_GOOGLE_AI_PLAN_CONFIG
+  const initialHeadersJson = formatGoogleAiPlanHeadersJson(
+    serverCfg.custom_headers
+  )
 
   const [draft, setDraft] = useState<GoogleAiPlanConfigView>(serverCfg)
-  const [headersJson, setHeadersJson] = useState('{}')
+  const [headersJson, setHeadersJson] = useState(initialHeadersJson)
   const [headersError, setHeadersError] = useState<string | null>(null)
   const [newEnvName, setNewEnvName] = useState('')
   const [newEnvProxyUrl, setNewEnvProxyUrl] = useState('')
   const [creatingEnv, setCreatingEnv] = useState(false)
+  const prevServerCfgRef = useRef<GoogleAiPlanConfigView>(serverCfg)
+  const prevHeadersJsonRef = useRef<string>(initialHeadersJson)
+  const headersJsonRef = useRef<string>(initialHeadersJson)
+  const pendingSubmitSnapshotRef = useRef<{
+    draft: GoogleAiPlanConfigView
+    headersJson: string
+  } | null>(null)
   const [deleteTargetId, setDeleteTargetId] = useState('')
   const [deleteInput, setDeleteInput] = useState('')
   const deleteInputId = useId()
 
   useEffect(() => {
-    const nextStatus = normalizeGoogleAiPlanStatus(statusQuery.data)
+    const nextStatus = normalizeGoogleAiPlanStatus(data)
     if (!nextStatus) return
-    setDraft(nextStatus.config)
-    setHeadersJson(
-      Object.keys(nextStatus.config.custom_headers || {}).length > 0
-        ? JSON.stringify(nextStatus.config.custom_headers, null, 2)
-        : '{}'
+    const nextCfg = nextStatus.config
+    const nextHeadersJson = formatGoogleAiPlanHeadersJson(
+      nextCfg.custom_headers
     )
-    setHeadersError(null)
-  }, [statusQuery.data, statusQuery.dataUpdatedAt])
+    const pendingSnapshot = pendingSubmitSnapshotRef.current
+    pendingSubmitSnapshotRef.current = null
+    const prevCfg = pendingSnapshot?.draft ?? prevServerCfgRef.current
+    const prevHeaders =
+      pendingSnapshot?.headersJson ?? prevHeadersJsonRef.current
+
+    setDraft((current) => mergeGoogleAiPlanDraft(current, prevCfg, nextCfg))
+    if (headersJsonRef.current === prevHeaders) {
+      headersJsonRef.current = nextHeadersJson
+      setHeadersJson(nextHeadersJson)
+      setHeadersError(null)
+    }
+    prevServerCfgRef.current = nextCfg
+    prevHeadersJsonRef.current = nextHeadersJson
+  }, [data, dataUpdatedAt])
 
   const saveMutation = useMutation({
-    mutationFn: async (payload: Record<string, unknown>) =>
+    mutationFn: async ({
+      payload,
+    }: {
+      payload: Record<string, unknown>
+      snapshot: { draft: GoogleAiPlanConfigView; headersJson: string }
+    }) =>
       api<{ ok: boolean; config: GoogleAiPlanConfigView }>(
         '/api/panel/gemini/google-ai-plan/config',
         {
@@ -966,8 +1242,27 @@ function GoogleAiPlanConfigSectionBody() {
           body: JSON.stringify(payload),
         }
       ),
-    onSuccess: () => {
+    onSuccess: (res, { snapshot }) => {
       toast.success('Google AI Plan 官方转发配置已保存（Rust 网关实时生效）')
+      if (res?.config) {
+        const mergedCfg = { ...DEFAULT_GOOGLE_AI_PLAN_CONFIG, ...res.config }
+        const mergedHeadersJson = formatGoogleAiPlanHeadersJson(
+          mergedCfg.custom_headers
+        )
+        pendingSubmitSnapshotRef.current = null
+        prevServerCfgRef.current = mergedCfg
+        prevHeadersJsonRef.current = mergedHeadersJson
+        setDraft((current) =>
+          mergeGoogleAiPlanDraft(current, snapshot.draft, mergedCfg)
+        )
+        if (headersJsonRef.current === snapshot.headersJson) {
+          headersJsonRef.current = mergedHeadersJson
+          setHeadersJson(mergedHeadersJson)
+          setHeadersError(null)
+        }
+      } else {
+        pendingSubmitSnapshotRef.current = snapshot
+      }
       void queryClient.invalidateQueries({
         queryKey: GOOGLE_AI_PLAN_STATUS_KEY,
       })
@@ -997,22 +1292,31 @@ function GoogleAiPlanConfigSectionBody() {
       return
     }
 
+    const confirmedServerCfg =
+      pendingSubmitSnapshotRef.current?.draft ?? prevServerCfgRef.current
     saveMutation.mutate({
-      enabled: draft.enabled,
-      default_transport: draft.default_transport,
-      base_url: draft.base_url.trim(),
-      oauth_client_id: draft.oauth_client_id.trim(),
-      oauth_client_secret: draft.oauth_client_secret.trim(),
-      user_agent: draft.user_agent.trim(),
-      custom_headers: parsedHeaders,
-      system_prompt_mode: draft.system_prompt_mode,
-      system_prompt_text: draft.system_prompt_text,
-      // Unchanged = keep following Gemini 首字节超时 (gemini.pool.first_byte_timeout_ms).
-      ...(Number(draft.header_timeout_ms) !== serverCfg.header_timeout_ms
-        ? { header_timeout_ms: Number(draft.header_timeout_ms) || 180_000 }
-        : {}),
-      stream_idle_timeout_ms: Number(draft.stream_idle_timeout_ms) || 180_000,
-      oauth_timeout_ms: Number(draft.oauth_timeout_ms) || 600_000,
+      payload: {
+        enabled: draft.enabled,
+        default_transport: draft.default_transport,
+        base_url: draft.base_url.trim(),
+        oauth_client_id: draft.oauth_client_id.trim(),
+        oauth_client_secret: draft.oauth_client_secret.trim(),
+        user_agent: draft.user_agent.trim(),
+        custom_headers: parsedHeaders,
+        system_prompt_mode: draft.system_prompt_mode,
+        system_prompt_text: draft.system_prompt_text,
+        // Unchanged = keep following Gemini 首字节超时 (gemini.pool.first_byte_timeout_ms).
+        ...(Number(draft.header_timeout_ms) !==
+        confirmedServerCfg.header_timeout_ms
+          ? { header_timeout_ms: Number(draft.header_timeout_ms) || 180_000 }
+          : {}),
+        stream_idle_timeout_ms: Number(draft.stream_idle_timeout_ms) || 180_000,
+        oauth_timeout_ms: Number(draft.oauth_timeout_ms) || 600_000,
+      },
+      snapshot: {
+        draft: { ...draft },
+        headersJson,
+      },
     })
   }
 
@@ -1087,8 +1391,8 @@ function GoogleAiPlanConfigSectionBody() {
     <div id='gemini-google-ai-plan'>
       <PaneSection
         icon={Link2}
-        title='官方转发链路（Google AI Plan / pi 协议）'
-        desc='纯 Rust 网关实现 Google Interactions API (:createPerUserQuota) 与 PKCE + ES256 DPoP 授权，可作为独立接入点使用，也支持每个 Gemini 账号独立选择官方转发或原生 CRAGGemini。'
+        title={GOOGLE_AI_PLAN_SECTION_TITLE}
+        desc={GOOGLE_AI_PLAN_SECTION_DESC}
         aside={
           <div className='flex items-center gap-1.5'>
             <Badge variant='secondary'>Rust Native</Badge>
@@ -1101,6 +1405,30 @@ function GoogleAiPlanConfigSectionBody() {
         }
       >
         <div className='space-y-4'>
+          {refreshError ? (
+            <Alert variant='destructive'>
+              <AlertTitle>刷新官方转发链路状态失败</AlertTitle>
+              <AlertDescription className='flex flex-wrap items-center justify-between gap-2'>
+                <span>
+                  {errorMessage(
+                    refreshError,
+                    '当前保留已加载数据与未保存输入，请检查控制面状态后重试'
+                  )}
+                </span>
+                {onRetry ? (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    disabled={isRefreshing}
+                    onClick={onRetry}
+                  >
+                    {isRefreshing ? '重试中…' : '重试'}
+                  </Button>
+                ) : null}
+              </AlertDescription>
+            </Alert>
+          ) : null}
           {/* Standalone Access Point Endpoints */}
           <div className='space-y-2 rounded-lg border bg-background/60 p-3'>
             <div className='flex items-center justify-between gap-2'>
@@ -1267,7 +1595,10 @@ function GoogleAiPlanConfigSectionBody() {
             <Textarea
               id='gap-custom-headers'
               value={headersJson}
-              onChange={(e) => setHeadersJson(e.target.value)}
+              onChange={(e) => {
+                headersJsonRef.current = e.target.value
+                setHeadersJson(e.target.value)
+              }}
               rows={2}
               className='font-mono text-xs'
             />

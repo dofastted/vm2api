@@ -4,6 +4,7 @@ import { setPresetFlag } from '@/lib/persona-template'
 import { DEFAULT_ANTHROPIC_BRAND_CONFIG } from './anthropic-brand'
 import {
   compatibilityPatch,
+  mergeRoutingDraftFromServer,
   systemPromptSaveBody,
   systemPromptSaveToast,
 } from './compat-patch'
@@ -563,5 +564,82 @@ describe('system prompt save body', () => {
     expect(googleToggle.compatibility.craggemini_persona_preset).toBe(
       'official_full'
     )
+  })
+
+  it('syncs server-normalized values after save to clear dirty state while preserving concurrent edits and dirty fields on background refresh', () => {
+    const prevServer = {
+      compatibility: {
+        persona_preset: 'official_full',
+        craggemini_system_prompt_tag: 'default_tag',
+        craggemini_system_prompt: 'Initial prompt',
+      },
+    }
+    const submittedDraft = {
+      compatibility: {
+        persona_preset: 'official_full',
+        craggemini_system_prompt_tag: '<audit_tag>',
+        craggemini_system_prompt: 'Initial prompt',
+      },
+    }
+    const nextServer = {
+      compatibility: {
+        persona_preset: 'official_full',
+        craggemini_system_prompt_tag: 'audit_tag',
+        craggemini_system_prompt: 'Initial prompt',
+      },
+    }
+
+    // 1. User did not edit during save -> canonical tag `'audit_tag'` replaces `'<audit_tag>'`, clearing dirty diff.
+    const synced = mergeRoutingDraftFromServer({
+      prevDraft: submittedDraft,
+      prevServer,
+      nextServer,
+      submittedDraft,
+    })
+    expect(synced).toEqual(nextServer)
+
+    // 2. User typed a concurrent edit while save was in-flight -> saved key syncs, concurrently edited field is kept.
+    const withConcurrentEdit = mergeRoutingDraftFromServer({
+      prevDraft: {
+        compatibility: {
+          persona_preset: 'official_full',
+          craggemini_system_prompt_tag: '<audit_tag>',
+          craggemini_system_prompt: 'Edited mid-flight',
+        },
+      },
+      prevServer,
+      nextServer,
+      submittedDraft,
+    })
+    expect(withConcurrentEdit.compatibility).toEqual({
+      persona_preset: 'official_full',
+      craggemini_system_prompt_tag: 'audit_tag',
+      craggemini_system_prompt: 'Edited mid-flight',
+    })
+
+    // 3. Background refresh (`submittedDraft == null`): preserves dirty field, adopts updated server value for clean fields.
+    const afterBgRefresh = mergeRoutingDraftFromServer({
+      prevDraft: {
+        compatibility: {
+          persona_preset: 'official_full',
+          craggemini_system_prompt_tag: 'default_tag',
+          craggemini_system_prompt: 'Unsaved local draft',
+        },
+      },
+      prevServer,
+      nextServer: {
+        compatibility: {
+          persona_preset: 'official_full',
+          craggemini_system_prompt_tag: 'server_updated_tag',
+          craggemini_system_prompt: 'Server prompt',
+        },
+      },
+      submittedDraft: null,
+    })
+    expect(afterBgRefresh.compatibility).toEqual({
+      persona_preset: 'official_full',
+      craggemini_system_prompt_tag: 'server_updated_tag',
+      craggemini_system_prompt: 'Unsaved local draft',
+    })
   })
 })

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import type {
   NotifyPreviewPayload,
@@ -17,23 +17,171 @@ const PREVIEW_TYPES: { key: NotifyPreviewType; label: string }[] = [
   { key: 'recovery', label: '恢复通知' },
 ]
 
-export function NotifyPreviewCard() {
+export type NotifyPreviewEntry = {
+  data?: NotifyPreviewPayload
+  pending: boolean
+  error: unknown
+  requestId: number
+}
+
+export type NotifyPreviewMap = Partial<
+  Record<NotifyPreviewType, NotifyPreviewEntry>
+>
+
+export function shouldAutoFetchPreview(entry?: NotifyPreviewEntry): boolean {
+  return !entry?.data && !entry?.pending && entry?.error == null
+}
+
+export function startPreviewRequest(
+  map: NotifyPreviewMap,
+  type: NotifyPreviewType
+): { map: NotifyPreviewMap; requestId: number } {
+  const prev = map[type]
+  const requestId = (prev?.requestId ?? 0) + 1
+  return {
+    requestId,
+    map: {
+      ...map,
+      [type]: {
+        data: prev?.data,
+        pending: true,
+        error: null,
+        requestId,
+      },
+    },
+  }
+}
+
+export function resolvePreviewRequest(
+  map: NotifyPreviewMap,
+  type: NotifyPreviewType,
+  requestId: number,
+  payload: NotifyPreviewPayload
+): NotifyPreviewMap {
+  const cur = map[type]
+  if (!cur || cur.requestId !== requestId) return map
+  return {
+    ...map,
+    [type]: {
+      data: payload,
+      pending: false,
+      error: null,
+      requestId,
+    },
+  }
+}
+
+export function rejectPreviewRequest(
+  map: NotifyPreviewMap,
+  type: NotifyPreviewType,
+  requestId: number,
+  error: unknown
+): NotifyPreviewMap {
+  const cur = map[type]
+  if (!cur || cur.requestId !== requestId) return map
+  return {
+    ...map,
+    [type]: {
+      data: cur.data,
+      pending: false,
+      error,
+      requestId,
+    },
+  }
+}
+
+export function useNotifyPreview() {
   const [previewType, setPreviewType] = useState<NotifyPreviewType>('daily')
-  const [data, setData] = useState<NotifyPreviewPayload | null>(null)
+  const [entries, setEntries] = useState<NotifyPreviewMap>({})
+  const entriesRef = useRef<NotifyPreviewMap>({})
 
   const previewMutation = useMutation({
-    mutationFn: (type: NotifyPreviewType) =>
+    mutationFn: ({ type }: { type: NotifyPreviewType; requestId: number }) =>
       api<NotifyPreviewPayload>('/api/panel/notify/preview', {
         method: 'POST',
         body: JSON.stringify({ type }),
       }),
-    onSuccess: (res) => setData(res),
+    onSuccess: (res, { type, requestId }) => {
+      const next = resolvePreviewRequest(
+        entriesRef.current,
+        type,
+        requestId,
+        res
+      )
+      if (next === entriesRef.current) return
+      entriesRef.current = next
+      setEntries(next)
+    },
+    onError: (err, { type, requestId }) => {
+      const next = rejectPreviewRequest(
+        entriesRef.current,
+        type,
+        requestId,
+        err
+      )
+      if (next === entriesRef.current) return
+      entriesRef.current = next
+      setEntries(next)
+    },
   })
 
+  const mutateRef = useRef(previewMutation.mutate)
+  mutateRef.current = previewMutation.mutate
+
+  const requestPreview = useCallback(
+    (type: NotifyPreviewType, force = false) => {
+      const current = entriesRef.current[type]
+      if (!force && !shouldAutoFetchPreview(current)) return
+      const { map, requestId } = startPreviewRequest(entriesRef.current, type)
+      entriesRef.current = map
+      setEntries(map)
+      mutateRef.current({ type, requestId })
+    },
+    []
+  )
+
+  const ensurePreview = useCallback(
+    (type: NotifyPreviewType) => requestPreview(type, false),
+    [requestPreview]
+  )
+
+  const refreshPreview = useCallback(
+    (type: NotifyPreviewType) => requestPreview(type, true),
+    [requestPreview]
+  )
+
+  return {
+    previewType,
+    setPreviewType,
+    entries,
+    ensurePreview,
+    refreshPreview,
+  }
+}
+
+type Props = {
+  previewType: NotifyPreviewType
+  onPreviewTypeChange: (next: NotifyPreviewType) => void
+  previewEntries: NotifyPreviewMap
+  onEnsurePreview: (type: NotifyPreviewType) => void
+  onRefreshPreview: (type: NotifyPreviewType) => void
+}
+
+export function NotifyPreviewCard({
+  previewType,
+  onPreviewTypeChange: setPreviewType,
+  previewEntries,
+  onEnsurePreview,
+  onRefreshPreview: refreshPreview,
+}: Props) {
+  const entry = previewEntries[previewType]
+  const data = entry?.data ?? null
+  const isPending = Boolean(entry?.pending)
+  const error = entry?.error ?? null
+
   useEffect(() => {
-    previewMutation.mutate(previewType)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [previewType])
+    onEnsurePreview(previewType)
+  }, [previewType, onEnsurePreview])
 
   const charCount = data?.char_count ?? 0
   const maxChars = data?.max_chars ?? 4096
@@ -55,12 +203,10 @@ export function NotifyPreviewCard() {
             type='button'
             size='sm'
             variant='outline'
-            disabled={previewMutation.isPending}
-            onClick={() => previewMutation.mutate(previewType)}
+            disabled={isPending}
+            onClick={() => refreshPreview(previewType)}
           >
-            <RefreshCw
-              className={`mr-1.5 h-3.5 w-3.5 ${previewMutation.isPending ? 'animate-spin' : ''}`}
-            />
+            <RefreshCw className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
             刷新预览
           </Button>
         </div>
@@ -90,20 +236,21 @@ export function NotifyPreviewCard() {
       </CardHeader>
 
       <CardContent className='flex flex-1 flex-col gap-3'>
-        {previewMutation.isError && (
+        {error != null && (
           <div
             role='alert'
             className='rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive'
           >
             预览生成失败：
-            {previewMutation.error instanceof Error
-              ? previewMutation.error.message
-              : '请稍后重试'}
+            {error instanceof Error ? error.message : '请稍后重试'}
           </div>
         )}
 
         {/* Telegram-style bubble */}
-        <div className='flex-1 rounded-xl border bg-muted/30 p-3.5'>
+        <div
+          className='flex-1 rounded-xl border bg-muted/30 p-3.5'
+          aria-busy={isPending || undefined}
+        >
           <div className='mb-2 flex items-center justify-between text-[11px] text-muted-foreground'>
             <span className='inline-flex items-center gap-1.5 font-medium text-foreground'>
               <Send className='h-3 w-3' aria-hidden='true' />
@@ -115,12 +262,28 @@ export function NotifyPreviewCard() {
             </span>
           </div>
 
-          {previewMutation.isPending && !data ? (
-            <div className='space-y-2 py-4'>
-              <div className='h-3.5 w-2/3 animate-pulse rounded bg-muted' />
-              <div className='h-3 w-full animate-pulse rounded bg-muted' />
-              <div className='h-3 w-5/6 animate-pulse rounded bg-muted' />
-              <div className='h-3 w-4/5 animate-pulse rounded bg-muted' />
+          {isPending && !data ? (
+            <div
+              role='status'
+              aria-label='正在生成预览'
+              className='space-y-2 py-4'
+            >
+              <div
+                data-slot='skeleton'
+                className='h-3.5 w-2/3 rounded bg-muted'
+              />
+              <div
+                data-slot='skeleton'
+                className='h-3 w-full rounded bg-muted'
+              />
+              <div
+                data-slot='skeleton'
+                className='h-3 w-5/6 rounded bg-muted'
+              />
+              <div
+                data-slot='skeleton'
+                className='h-3 w-4/5 rounded bg-muted'
+              />
             </div>
           ) : (
             <pre className='max-h-[420px] overflow-auto font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground tabular-nums'>

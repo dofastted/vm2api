@@ -159,11 +159,21 @@ pub struct NodeTelemetryUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_official_probe: Option<bool>,
     /// Epoch ms at which an official probe reading was sampled upstream (not when it is
-    /// pushed). With it, a window that has a newer passive traffic sample for the node's
-    /// current account keeps that sample: a probe that started before a traffic response
-    /// must not overwrite the response's reading. Without it the probe applies unconditionally.
+    /// pushed). With it, each of the 5h / 7d / credits fields that already holds a newer
+    /// reading for the node's current account (a traffic response's ingress time, or another
+    /// official reading's sample time) keeps that reading: a probe that started before a traffic
+    /// response, or a probe answer that arrives after a later one, must not overwrite it.
+    /// Without it the probe applies unconditionally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_sampled_at_ms: Option<u64>,
+    /// Epoch ms at which the credits reading in this update was fetched upstream (an official
+    /// probe's credits, or the vm.json / runtime-row credits a control-plane tick re-reads). With
+    /// it the credits fields are ordered against the node's current credits reading by this time,
+    /// like the windows by `quota_sampled_at_ms`: a "none spendable" reading has no expiry but
+    /// still has a fetch time. An official reading without it orders its credits by
+    /// `quota_sampled_at_ms`; a control-plane tick without it keeps the expiry comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_credits_sampled_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_pressure: Option<bool>,
     /// 238 exhaustion_guard `continuing` band: only sessions already pinned to

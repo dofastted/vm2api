@@ -19,10 +19,7 @@ import {
 } from '@/components/ui/dialog'
 import { ChoiceTiles } from '@/components/choice-tiles'
 import { meQueryOptions } from '@/features/auth/queries'
-import {
-  dashboardQueryOptions,
-  usageQueryOptions,
-} from '@/features/overview/queries'
+import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import type { WrapSyncReport } from '@/features/wrap/queries'
@@ -68,7 +65,6 @@ function errorText(value: unknown): string {
 async function invalidateFleet(qc: QueryClient) {
   await Promise.all([
     qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-    qc.invalidateQueries({ queryKey: usageQueryOptions().queryKey }),
     qc.invalidateQueries({ queryKey: proxiesQueryOptions().queryKey }),
     qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
     qc.invalidateQueries({
@@ -80,7 +76,11 @@ async function invalidateFleet(qc: QueryClient) {
   ])
 }
 
-export function FleetActions() {
+export function FleetActions({
+  onRefresh,
+}: {
+  onRefresh?: (qc: QueryClient) => Promise<void> | void
+} = {}) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
   // 额度探测、全槽更新、重装内核都是管理员接口，其它角色点了只会 403。
@@ -89,7 +89,7 @@ export function FleetActions() {
   const [kernelOpen, setKernelOpen] = useState(false)
   const [kernelMode, setKernelMode] = useState<'keep' | 'traits'>('keep')
   const refresh = useMutation({
-    mutationFn: () => invalidateFleet(qc),
+    mutationFn: () => Promise.all([invalidateFleet(qc), onRefresh?.(qc)]),
     onSuccess: () => toast.success('已刷新'),
   })
   const probe = useMutation({

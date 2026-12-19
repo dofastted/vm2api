@@ -202,6 +202,7 @@ export function ProxyEditDialog({
           </DialogHeader>
           <form
             noValidate
+            autoComplete='off'
             onSubmit={(e) => {
               e.preventDefault()
               handleSubmit()

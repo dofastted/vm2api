@@ -20,6 +20,7 @@ import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
   type PersonaDrafts,
@@ -75,6 +76,7 @@ export function SystemPromptWorkspace({
   const [viewing, setViewing] = useState<PersonaPreset>(active)
   const [editorExpanded, setEditorExpanded] = useState(true)
   const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false)
   const [previewModel, setPreviewModel] = useState('claude-sonnet-5-5')
   const dash = useQuery(dashboardQueryOptions())
   const defaultTimezone = useMemo(() => {
@@ -153,6 +155,7 @@ export function SystemPromptWorkspace({
     <div className='space-y-5'>
       <SlidingTabs
         variant='cards'
+        idPrefix='system-mode'
         ariaLabel='Anthropic 提示词模式'
         items={modeTabs}
         value={viewing}
@@ -160,7 +163,12 @@ export function SystemPromptWorkspace({
         className='grid-cols-2 xl:grid-cols-4'
       />
 
-      <div className='grid items-start gap-5 xl:grid-cols-[minmax(0,25.5rem)_minmax(0,1fr)]'>
+      <div
+        role='tabpanel'
+        id={`system-mode-panel-${viewing}`}
+        aria-labelledby={`system-mode-tab-${viewing}`}
+        className='grid items-start gap-5 xl:grid-cols-[minmax(0,25.5rem)_minmax(0,1fr)]'
+      >
         <aside aria-label='注入控制' className='min-w-0 space-y-4'>
           <div className='overflow-hidden rounded-2xl border border-border/75 bg-card'>
             <div className='flex flex-wrap items-center gap-2 border-b border-border/60 px-5 py-4'>
@@ -198,18 +206,12 @@ export function SystemPromptWorkspace({
                 <Button
                   type='button'
                   size='sm'
-                  variant='ghost'
-                  className='h-8 cursor-pointer gap-1 px-2.5 text-xs text-muted-foreground hover:text-foreground'
-                  onClick={() =>
-                    setDraft(
-                      stringifyPersonaTemplate(
-                        presetSeed(DEFAULT_PERSONA_TEMPLATES, viewing)
-                      )
-                    )
-                  }
+                  variant='destructive-outline'
+                  className='h-8 cursor-pointer gap-1 px-2.5 text-xs'
+                  onClick={() => setResetConfirmOpen(true)}
                 >
                   <RotateCcw className='size-3.5' aria-hidden />
-                  恢复默认
+                  恢复默认模板
                 </Button>
               </div>
             </div>
@@ -377,6 +379,36 @@ export function SystemPromptWorkspace({
             persona_templates: personaTemplatesPayload(drafts),
           })
         }
+      />
+
+      {ANTHROPIC_MODE_OPTIONS.filter((opt) => opt.value !== viewing).map(
+        (opt) => (
+          <div
+            key={opt.value}
+            role='tabpanel'
+            id={`system-mode-panel-${opt.value}`}
+            aria-labelledby={`system-mode-tab-${opt.value}`}
+            hidden
+          />
+        )
+      )}
+
+      <ConfirmDialog
+        open={resetConfirmOpen}
+        onOpenChange={setResetConfirmOpen}
+        title={`恢复「${anthropicPresetLabel(viewing)}」默认模板？`}
+        desc='将把当前查看模式下的模板文本覆盖为内置默认值，未保存的自定义模板内容会丢失。'
+        confirmText='恢复默认模板'
+        isLoading={false}
+        destructive
+        handleConfirm={() => {
+          setDraft(
+            stringifyPersonaTemplate(
+              presetSeed(DEFAULT_PERSONA_TEMPLATES, viewing)
+            )
+          )
+          setResetConfirmOpen(false)
+        }}
       />
     </div>
   )

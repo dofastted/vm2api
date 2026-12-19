@@ -72,7 +72,7 @@ pub(super) enum PreDispatchIngressOutcome {
 }
 
 impl FailoverRunner {
-    pub(super) fn run_pre_dispatch_ingress(
+    pub(super) async fn run_pre_dispatch_ingress(
         &self,
         ctx: &UnifiedRequestContext,
         inbound_proto: WireProtocol,
@@ -550,6 +550,64 @@ impl FailoverRunner {
                 return Ok(PreDispatchIngressOutcome::ShortCircuit(
                     UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
                 ));
+            }
+        }
+
+        // Step 1c1e: Enforce `gpt_model_policy.image_tools` on Codex requests carrying an
+        // `image_generation` / `image_gen` builtin tool (`handle-codex.mjs:456-464, 920-932`),
+        // including continuation turns that omit `tools` and inherit them from `PreviousResponseStore`.
+        if model_family == ModelFamily::Openai && !prefer_virtual_api_pool && key_cat != "api" {
+            if let Some(raw_json) = parsed_inbound.raw_json().filter(|v| v.is_object()) {
+                let mut image_tool_models =
+                    gateway_ir::collect_image_generation_tool_models(raw_json);
+                if raw_json.get("tools").is_none() {
+                    if let Some(prev_id) = raw_json
+                        .get("previous_response_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| is_valid_previous_response_id(s))
+                    {
+                        image_tool_models
+                            .extend(self.previous_responses().lookup_image_tool_models(prev_id));
+                    }
+                }
+                let known_models: Vec<String> = image_tool_models
+                    .into_iter()
+                    .filter(|m| gateway_ir::canonical_image_tool_model(m).is_some())
+                    .collect();
+                if !known_models.is_empty() {
+                    let gpt_policy = match self
+                        .auth_store()
+                        .read_setting_json("gpt_model_policy")
+                        .await
+                    {
+                        Ok(val) => val,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to read gpt_model_policy for image_generation tool check; failing open"
+                            );
+                            None
+                        }
+                    };
+                    if let Some(disabled_model) = known_models.into_iter().find(|m| {
+                        gateway_ir::is_image_tool_model_enabled(gpt_policy.as_ref(), m)
+                            == Some(false)
+                    }) {
+                        let err = CanonicalStreamError {
+                            code: CompactString::const_new("model_disabled"),
+                            message: format!(
+                                "image_generation model '{disabled_model}' is disabled by gateway GPT model policy"
+                            ),
+                            status: 400,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                            UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                        ));
+                    }
+                }
             }
         }
 
@@ -1397,7 +1455,7 @@ impl FailoverRunner {
             tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
                 self.pre_dispatch()
-                    .evaluate_for_selection(&pre_input, &pre_body_ctx),
+                    .evaluate_for_selection_with_guard(&pre_input, &pre_body_ctx),
             )
             .await
             .ok()
@@ -1415,22 +1473,40 @@ impl FailoverRunner {
             ));
         };
 
-        let PreDispatchSelectionOutcome {
-            decision,
-            account_review,
-            intercept: pre_dispatch_intercept,
-        } = pre_dispatch_outcome?;
-        let (jev_downgrade_pool_id, jev_state) = match decision {
-            PreDispatchDecision::Allow => (None, None),
-            PreDispatchDecision::Downgrade { pool_id, reason } => {
-                (Some(pool_id.as_pool_id().clone()), Some(reason.to_string()))
+        let (
+            PreDispatchSelectionOutcome {
+                decision,
+                account_review,
+                intercept: pre_dispatch_intercept,
+            },
+            concurrency_guard,
+        ) = pre_dispatch_outcome?;
+        let (jev_downgrade_pool_id, jev_downgrade_model, jev_state) = match decision {
+            PreDispatchDecision::Allow => (None, None, None),
+            PreDispatchDecision::Downgrade {
+                pool_id,
+                model,
+                reason,
+            } => {
+                let allowed_pool = pool_id.map(|p| p.as_pool_id().clone());
+                let allowed_model = model.filter(|m| ctx.api_key.allows_model(m.as_str()));
+                let state = match (&allowed_pool, &allowed_model) {
+                    (Some(p), Some(m)) => format!("{reason}:pool={p}:model={m}"),
+                    (None, Some(m)) => format!("{reason}:model={m}"),
+                    _ => reason.to_string(),
+                };
+                (allowed_pool, allowed_model, Some(state))
             }
             PreDispatchDecision::Block {
                 http_status,
                 code,
                 message,
             } => {
-                let is_refusal_guard = code == "refusal_guard";
+                drop(concurrency_guard);
+                let is_no_retry = matches!(
+                    code.as_str(),
+                    "refusal_guard" | "duplicate_request_blocked" | "upstream_400_replay"
+                );
                 let err = CanonicalStreamError {
                     code: code.clone(),
                     message: message.clone(),
@@ -1439,8 +1515,14 @@ impl FailoverRunner {
                     is_context_length_exceeded: false,
                 };
                 let mut rendered = write_error_as(inbound_proto, &err);
-                if is_refusal_guard {
+                if is_no_retry {
                     rendered = with_no_retry_header(rendered);
+                }
+                if http_status == 429 {
+                    let retry_after = extract_429_retry_after_secs(&code, &message);
+                    if let Ok(hv) = http::HeaderValue::from_str(&retry_after.to_string()) {
+                        rendered.headers.insert(http::header::RETRY_AFTER, hv);
+                    }
                 }
                 self.record_pre_dispatch_block_log(
                     ctx,
@@ -1473,7 +1555,9 @@ impl FailoverRunner {
                 local_deadline,
                 deadline,
                 jev_downgrade_pool_id,
+                jev_downgrade_model,
                 jev_state,
+                concurrency_guard,
                 account_review,
                 pre_dispatch_intercept,
             },
@@ -1762,9 +1846,27 @@ pub(super) struct PreDispatchGateReady {
     pub(super) local_deadline: Instant,
     pub(super) deadline: Instant,
     pub(super) jev_downgrade_pool_id: Option<PoolId>,
+    pub(super) jev_downgrade_model: Option<CompactString>,
     pub(super) jev_state: Option<String>,
+    pub(super) concurrency_guard: Option<gateway_risk::PreflightConcurrencyGuard>,
     pub(super) account_review: Option<gateway_risk::AccountReview>,
     pub(super) pre_dispatch_intercept: Option<String>,
+}
+
+fn extract_429_retry_after_secs(code: &str, message: &str) -> u64 {
+    if code == "concurrency_limit_exceeded" {
+        return 1;
+    }
+    if let Some(pos) = message.find("请 ") {
+        let rest = &message[pos + "请 ".len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(secs) = digits.parse::<u64>() {
+            if secs >= 1 {
+                return secs.min(3600);
+            }
+        }
+    }
+    60
 }
 
 pub(super) enum PreDispatchGateOutcome {
@@ -1821,4 +1923,49 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) sched_model: &'a str,
     pub(super) scheduler_request_id: CompactString,
     pub(super) turn_session: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_429_retry_after_parses_seconds_and_clamps_bounds() {
+        assert_eq!(
+            extract_429_retry_after_secs(
+                "rate_limit_exceeded",
+                "请求频率超出前置限制，请 17 秒后重试。"
+            ),
+            17
+        );
+        assert_eq!(
+            extract_429_retry_after_secs(
+                "rate_limit_exceeded",
+                "请求频率超出前置限制，请 99999 秒后重试。"
+            ),
+            3600
+        );
+        assert_eq!(
+            extract_429_retry_after_secs("concurrency_limit_exceeded", "too many in flight"),
+            1
+        );
+        assert_eq!(
+            extract_429_retry_after_secs("rate_limit_exceeded", "no digits here"),
+            60
+        );
+    }
+
+    #[test]
+    fn no_retry_header_sets_x_should_retry_false() {
+        let rendered =
+            RenderedClientResponse::json(http::StatusCode::BAD_REQUEST, bytes::Bytes::new());
+        let tagged = with_no_retry_header(rendered);
+        assert_eq!(
+            tagged
+                .headers
+                .get("x-should-retry")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+    }
 }

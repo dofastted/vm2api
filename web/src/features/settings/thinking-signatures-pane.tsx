@@ -2,11 +2,7 @@ import { ShieldCheck, Signature } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
-import {
-  cragDropForeignThinkingFromCompat,
-  cragDropForeignThinkingToCompat,
-} from './protocol-authority'
-import { ChipGroup, PaneSection } from './scheduler-controls'
+import { PaneSection } from './scheduler-controls'
 
 const policies = [
   {
@@ -58,7 +54,6 @@ export function ThinkingSignaturesPane({
   const anthropicKeep = compat.preserve_thinking_signatures === true
   const googleKeep = compat.craggemini_preserve_thought_signatures === true
   const repairEnabled = failover.signature_repair === true
-  const dropForeignMode = cragDropForeignThinkingFromCompat(compat)
 
   const previewRows = [
     { protocol: 'Anthropic', field: 'signature', keep: anthropicKeep },
@@ -173,8 +168,8 @@ export function ThinkingSignaturesPane({
 
       <PaneSection
         icon={ShieldCheck}
-        title='异常修复与旧版兼容'
-        desc='签名报错自动补救，以及旧版 Node 兼容项。'
+        title='异常修复'
+        desc='签名报错自动补救。'
       >
         <SettingRow
           label='思考签名自动修复'
@@ -186,34 +181,6 @@ export function ThinkingSignaturesPane({
             checked={repairEnabled}
             onCheckedChange={(enabled) =>
               onFailoverChange?.({ signature_repair: enabled })
-            }
-          />
-        </SettingRow>
-        <SettingRow
-          label='旧版 Node：CRAG 丢弃外来 thinking'
-          desc={
-            dropForeignMode === 'all'
-              ? '全部：非本账号签发的思考块全丢。'
-              : dropForeignMode === 'foreign_only'
-                ? '仅他账号：只丢其他账号签发的思考块。'
-                : '关：旧版不额外过滤（Rust 网关看上方开关）。'
-          }
-        >
-          <ChipGroup
-            label='旧版 Node：CRAG 丢弃外来 thinking'
-            value={dropForeignMode}
-            options={[
-              ['off', '关'],
-              ['foreign_only', '仅他账号'],
-              ['all', '全部'],
-            ]}
-            onChange={(mode) =>
-              onChange({
-                ...compat,
-                crag_drop_foreign_thinking: cragDropForeignThinkingToCompat(
-                  mode as 'off' | 'foreign_only' | 'all'
-                ),
-              })
             }
           />
         </SettingRow>

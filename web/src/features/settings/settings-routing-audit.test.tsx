@@ -90,9 +90,6 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
     expect(
       defaultHtml.match(/role="switch"[^>]*aria-checked="false"/g)
     ).toHaveLength(3)
-    expect(
-      defaultHtml.match(/role="radio"[^>]*aria-checked="true"/g)
-    ).toHaveLength(1)
     expect(defaultHtml).toContain('实时示范：当前设置下思考签名是否存在')
     expect(defaultHtml).toContain('已移除 signature')
     expect(defaultHtml).toContain('已移除 thoughtSignature')
@@ -101,7 +98,7 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
       compatibility: {
         preserve_thinking_signatures: false,
         craggemini_preserve_thought_signatures: true,
-        crag_drop_foreign_thinking: 'off',
+        crag_drop_foreign_thinking: 'foreign_only',
         count_tokens: true,
       },
       failover: { signature_repair: true, max_same_account_retries: 2 },
@@ -119,11 +116,10 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
     expect(html).toMatch(
       /data-state="checked"[^>]*aria-label="思考签名自动修复"/
     )
-    expect(html).toContain('旧版 Node：CRAG 丢弃外来 thinking')
+    expect(html).not.toContain('旧版 Node：CRAG 丢弃外来 thinking')
     for (const patch of [
       { preserve_thinking_signatures: true },
       { craggemini_preserve_thought_signatures: false },
-      { crag_drop_foreign_thinking: 'foreign_only' },
     ]) {
       const draft = {
         ...server,
@@ -149,6 +145,7 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
     const saved = buildRoutingSavePayload(protocol, server).body.compatibility
     expect(saved).not.toHaveProperty('preserve_thinking_signatures')
     expect(saved).not.toHaveProperty('craggemini_preserve_thought_signatures')
+    expect(saved).toHaveProperty('crag_drop_foreign_thinking', 'foreign_only')
   })
 
   it('derives the visible navigation from the route and reports changes across scopes', () => {

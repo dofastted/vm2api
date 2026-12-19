@@ -1,4 +1,3 @@
-import type { Dashboard } from '@/types/panel-overview'
 import type {
   CredentialLifecycleSummary,
   Vm,
@@ -29,7 +28,6 @@ type VmOverviewTabProps = {
   kernel?: VmKernelSnapshot | null
   acc: Record<string, unknown>
   proxy: VmProxySnap
-  dash: { data: Dashboard | undefined }
   now: number
   cost: VmCostSummary
   split: WeeklySplitSummary | null
