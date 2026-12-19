@@ -43,9 +43,30 @@ pub fn codex_reading_fields(
         ..Default::default()
     };
     if let Some(extra) = extra.filter(|e| e.is_object()) {
-        for f in QuotaField::WINDOWS {
-            if let Some(w) = codex_window_reading(extra, f.id()) {
+        for (f, reset) in QuotaField::WINDOWS.into_iter().zip(QuotaField::RESETS) {
+            if let Some(mut w) = codex_window_reading(extra, f.id()) {
                 let at = w.sampled_ms.and_then(|ms| u64::try_from(ms).ok());
+                if !w.reset_at.is_null() || w.reset_after_seconds.is_some() {
+                    let reset_at = extra
+                        .get(format!("codex_{}_reset_sampled_at", f.id()))
+                        .and_then(parse_sample_time)
+                        .or(at);
+                    let mut boundary = w.clone();
+                    boundary.used_percent = None;
+                    boundary.sampled_ms = reset_at.map(|ms| ms as i64);
+                    out.set(
+                        reset,
+                        Some(Stamped {
+                            value: FieldValue::Window(boundary),
+                            at: reset_at,
+                        }),
+                    );
+                }
+                if w.used_percent.is_none() {
+                    continue;
+                }
+                w.reset_at = Value::Null;
+                w.reset_after_seconds = None;
                 out.set(
                     f,
                     Some(Stamped {
@@ -71,13 +92,17 @@ pub fn codex_reading_fields(
 
 /// Whether `extra` files a window of a length other than 5h / 7d under a role.
 pub fn has_custom_window(extra: &Map<String, Value>) -> bool {
-    ["primary", "secondary"].iter().any(|role| {
-        extra
-            .get(&format!("codex_{role}_window_minutes"))
-            .and_then(Value::as_f64)
-            .and_then(|m| codex_window_id_from_minutes(Some(m)))
-            .is_some_and(|id| id != "5h" && id != "7d")
-    })
+    ["primary", "secondary"]
+        .iter()
+        .any(|role| custom_role(extra, role))
+}
+
+fn custom_role(extra: &Map<String, Value>, role: &str) -> bool {
+    extra
+        .get(&format!("codex_{role}_window_minutes"))
+        .and_then(Value::as_f64)
+        .and_then(|m| codex_window_id_from_minutes(Some(m)))
+        .is_some_and(|id| id != "5h" && id != "7d")
 }
 
 /// Preserve the upstream role layout when a complete pair explicitly reports 7d first.
@@ -106,7 +131,12 @@ pub fn is_window_key(k: &str) -> bool {
     window.is_some_and(|rest| {
         matches!(
             rest,
-            "used_percent" | "window_minutes" | "reset_at" | "reset_after_seconds" | "sampled_at"
+            "used_percent"
+                | "window_minutes"
+                | "reset_at"
+                | "reset_after_seconds"
+                | "sampled_at"
+                | "reset_sampled_at"
         )
     }) || k == "codex_usage_updated_at"
         || k == ACCOUNT_KEY
@@ -117,7 +147,7 @@ pub fn is_window_key(k: &str) -> bool {
 pub struct MergedReading {
     pub extra: Map<String, Value>,
     pub credits: Option<Value>,
-    /// Which of 5h / 7d / credits the incoming reading replaced.
+    /// Which utilization, credits and reset fields the incoming reading replaced.
     pub applied: Applied,
 }
 
@@ -139,10 +169,14 @@ pub fn merge_codex_reading(
     let patch_value = Value::Object(patch.clone());
     let mut incoming = codex_reading_fields(Some(&patch_value), credits);
     incoming.account = account.filter(|a| !a.is_empty()).map(str::to_owned);
-    let switched = matches!(
-        (&held.account, &incoming.account),
-        (Some(a), Some(b)) if a != b
-    );
+    // A pre-marker disk reading has no owner. Assigning the slot's current ID to it
+    // would also assign that account every field missing from its first probe.
+    let switched = incoming.account.is_some() && held.account != incoming.account;
+    let held = if switched {
+        QuotaFields::default()
+    } else {
+        held
+    };
     let (merged, applied) = merge_fields(held, incoming, now_ms, order);
 
     let mut extra = held_extra
@@ -150,18 +184,35 @@ pub fn merge_codex_reading(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    if has_custom_window(patch) {
-        // A non-standard window (24h, …) keeps Node's plain key overlay (DIFFERENCES CODEX-01).
-        for (k, v) in patch {
+    for (k, v) in patch {
+        if !is_window_key(k) {
             extra.insert(k.clone(), v.clone());
         }
-    } else {
+    }
+    // A third window can occupy one of the two upstream roles. Keep that role for
+    // compatibility, but never overlay its sibling or the normalized standard fields.
+    let reversed = weekly_first(patch)
+        || (custom_role(patch, "primary")
+            && patch
+                .get("codex_secondary_window_minutes")
+                .and_then(Value::as_i64)
+                == Some(300))
+        || (custom_role(patch, "secondary")
+            && patch
+                .get("codex_primary_window_minutes")
+                .and_then(Value::as_i64)
+                == Some(10080));
+    write_windows(&mut extra, &merged, applied, reversed);
+    for role in ["primary", "secondary"] {
+        if !custom_role(patch, role) {
+            continue;
+        }
+        let prefix = format!("codex_{role}_");
         for (k, v) in patch {
-            if !is_window_key(k) {
+            if k.starts_with(&prefix) {
                 extra.insert(k.clone(), v.clone());
             }
         }
-        write_windows(&mut extra, &merged, applied, weekly_first(patch));
     }
     if let Some(a) = &merged.account {
         extra.insert(ACCOUNT_KEY.into(), json!(a));
@@ -203,23 +254,31 @@ pub(crate) fn write_windows(
     } else {
         ["primary", "secondary"]
     };
-    for (f, role) in QuotaField::WINDOWS.into_iter().zip(roles) {
+    if QuotaField::WINDOWS
+        .into_iter()
+        .chain(QuotaField::RESETS)
+        .all(|f| merged.get(f).is_none())
+    {
+        return;
+    }
+    for ((f, reset), role) in QuotaField::WINDOWS
+        .into_iter()
+        .zip(QuotaField::RESETS)
+        .zip(roles)
+    {
         let id = f.id();
         let minutes = f.window_minutes().expect("a window");
-        let w = match merged.get(f) {
+        let window = |field| match merged.get(field) {
             Some(Stamped {
                 value: FieldValue::Window(w),
                 at,
             }) => Some((w, *at)),
             _ => None,
         };
-        if w.is_none() && !(0..2).any(|i| merged.fields[i].is_some()) {
-            // No window at all (a 429 that only left `codex_limited_until`, credits only):
-            // write no window keys.
-            continue;
-        }
-        let reset_after = w
-            .filter(|_| applied[f as usize])
+        let w = window(f);
+        let boundary = window(reset);
+        let reset_after = boundary
+            .filter(|_| applied[reset as usize])
             .and_then(|(w, _)| w.reset_after_seconds);
         let fields = [
             (
@@ -229,7 +288,7 @@ pub(crate) fn write_windows(
             ),
             (
                 "window_minutes",
-                if w.is_some() {
+                if w.is_some() || boundary.is_some() {
                     json!(minutes)
                 } else {
                     Value::Null
@@ -237,7 +296,7 @@ pub(crate) fn write_windows(
             ),
             (
                 "reset_at",
-                w.map_or(Value::Null, |(w, _)| w.absolute_reset()),
+                boundary.map_or(Value::Null, |(w, _)| w.absolute_reset()),
             ),
             ("reset_after_seconds", opt_num(reset_after)),
         ];
@@ -245,13 +304,13 @@ pub(crate) fn write_windows(
             extra.insert(format!("codex_{role}_{suffix}"), v.clone());
             extra.insert(format!("codex_{id}_{suffix}"), v);
         }
-        match w.and_then(|(_, at)| at) {
-            Some(at) => {
-                extra.insert(format!("codex_{id}_sampled_at"), json!(at));
+        for (suffix, field) in [("sampled_at", w), ("reset_sampled_at", boundary)] {
+            let key = format!("codex_{id}_{suffix}");
+            if let Some(at) = field.and_then(|(_, at)| at) {
+                extra.insert(key, json!(at));
                 newest = newest.max(Some(at));
-            }
-            None => {
-                extra.remove(&format!("codex_{id}_sampled_at"));
+            } else {
+                extra.remove(&key);
             }
         }
     }
@@ -305,13 +364,14 @@ pub fn newest_codex_reading(
         row.account =
             runtime.and_then(|r| crate::codex::chatgpt_account_key(r.get("chatgpt_account_id")));
     }
-    let account = crate::codex::codex_chatgpt_account_session_key(vm);
-    newest_fields(
-        &[&disk, &row],
-        account
-            .as_deref()
-            .or(row.account.as_deref())
-            .or(disk.account.as_deref()),
-        now_ms,
-    )
+    let owner = crate::codex::codex_chatgpt_account_session_key(vm);
+    let account = owner
+        .as_deref()
+        .or(row.account.as_deref())
+        .or(disk.account.as_deref());
+    let sources: Vec<_> = [&disk, &row]
+        .into_iter()
+        .filter(|src| src.account.as_deref() == account)
+        .collect();
+    newest_fields(&sources, account, now_ms)
 }

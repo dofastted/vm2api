@@ -357,6 +357,35 @@ fn is_codex_snapshot(v: Js<'_>) -> bool {
     matches!(v, Some(Value::Object(m)) if m.contains_key("primary_used_percent"))
 }
 
+// A custom role can hide a third (standard) window. Only the normalized copy written
+// by the field merge has its own clock and can restore that window.
+fn stored_windows_and_roles(input: &Value, snapshot: &Value) -> Vec<Win> {
+    let mut windows = extract_codex_windows(snapshot);
+    if !input
+        .as_object()
+        .is_some_and(codex_quota_record::has_custom_window)
+    {
+        return windows;
+    }
+    for id in ["5h", "7d"] {
+        if windows.iter().any(|w| w.id == id)
+            || (input.get(format!("codex_{id}_sampled_at")).is_none()
+                && input.get(format!("codex_{id}_reset_sampled_at")).is_none())
+        {
+            continue;
+        }
+        let field = |suffix: &str| input.get(format!("codex_{id}_{suffix}"));
+        windows.push(Win {
+            id: id.to_owned(),
+            used: num_of(field("used_percent")),
+            reset_after: int_of(field("reset_after_seconds")),
+            reset_at: truthy_or_null(field("reset_at")),
+            minutes: int_of(field("window_minutes")),
+        });
+    }
+    windows
+}
+
 /// `buildCodexUsageView(extraOrSnapshot, now)` (codex-usage.mjs:410): accepts extra, a snapshot, or
 /// a previously built view.
 pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
@@ -366,7 +395,7 @@ pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
         _ => &empty,
     };
     let snapshot = snapshot_of(input);
-    let extracted = extract_codex_windows(&snapshot);
+    let extracted = stored_windows_and_roles(input, &snapshot);
     let limits = limits_of(&extracted);
     let quota = codex_limits_to_quota(&limits, now);
     let non_standard = extracted.iter().any(|w| w.id != "5h" && w.id != "7d");
@@ -473,7 +502,7 @@ impl CodexWindowReading {
 /// `None` when the reading carries no used percent or reset for it.
 pub fn codex_window_reading(reading: &Value, id: &str) -> Option<CodexWindowReading> {
     let snapshot = snapshot_of(reading);
-    let win = extract_codex_windows(&snapshot)
+    let win = stored_windows_and_roles(reading, &snapshot)
         .into_iter()
         .find(|w| w.id == id)
         .filter(|w| w.used.is_some() || w.reset_after.is_some() || truthy(Some(&w.reset_at)))?;
@@ -556,14 +585,50 @@ fn to_iso(ms: Js<'_>) -> Value {
 /// `mergeCodexRuntimeIntoVm(vm, rt)` (pool/codex-runtime-store.mjs:129): the pure overlay of the
 /// live `codex_slot_runtime` record (see [`build_codex_node`] for its shape) onto a raw record or a
 /// `summarizeVm()` summary. `now` is the clock `buildCodexUsageView` reads (`Date.now()` in Node).
-/// Not a Codex slot, no record: the slot unchanged.
 pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> Value {
-    let Some(rt) = rt.filter(|r| truthy(Some(r))) else {
-        return vm.clone();
-    };
     if !truthy(Some(vm)) || !is_codex_vm(vm) {
         return vm.clone();
     }
+    let owner = codex_chatgpt_account_session_key(vm);
+    let disk_extra = vm.pointer("/codex/extra").or_else(|| vm.get("codex_extra"));
+    let disk_key = disk_extra
+        .and_then(|e| e.get(codex_quota_record::ACCOUNT_KEY))
+        .and_then(Value::as_str);
+    let mut filtered;
+    let vm = if owner.is_some() && disk_key != owner.as_deref() {
+        filtered = vm.clone();
+        if let Some(block) = filtered.get_mut("codex").and_then(Value::as_object_mut) {
+            for key in [
+                "extra",
+                "usage",
+                "credits",
+                "reset_credits",
+                "window_history",
+            ] {
+                block.remove(key);
+            }
+        }
+        if let Some(summary) = filtered.as_object_mut() {
+            for key in [
+                "codex_extra",
+                "codex_usage",
+                "codex_credits",
+                "reset_credits",
+                "utilization_5h",
+                "utilization_7d",
+                "reset_5h",
+                "reset_7d",
+            ] {
+                summary.remove(key);
+            }
+        }
+        &filtered
+    } else {
+        vm
+    };
+    let Some(rt) = rt.filter(|r| truthy(Some(r))) else {
+        return vm.clone();
+    };
     let r = Some(rt);
     let v = Some(vm);
     let picked = newest_codex_reading(vm, r, now as u64);
@@ -582,12 +647,16 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
         {
             continue;
         }
-        merged_extra.extend(js_spread(Some(source)));
+        merged_extra.extend(
+            js_spread(Some(source))
+                .into_iter()
+                .filter(|(k, _)| !codex_quota_record::is_window_key(k)),
+        );
     }
     if let Some(account) = &picked.account {
         merged_extra.insert(codex_quota_record::ACCOUNT_KEY.into(), json!(account));
     }
-    codex_quota_record::write_windows(&mut merged_extra, &picked, [false; 3], false);
+    codex_quota_record::write_windows(&mut merged_extra, &picked, [false; 5], false);
     if !is_nullish(prop(r, "limited_until_ms")) && !truthy(merged_extra.get("codex_limited_until"))
     {
         js_set(
@@ -1493,27 +1562,42 @@ pub fn codex_telemetry_update(
         let mut q = codex_quota_details(vm, acct);
         let picked = newest_codex_reading(raw_vm, runtime, now as u64);
         let stamps = QuotaField::WINDOWS.map(|field| picked.get(field).and_then(|s| s.at));
-        if stamps.iter().any(Option::is_some) {
+        let resets = QuotaField::RESETS.map(|field| picked.get(field).and_then(|s| s.at));
+        if stamps.iter().chain(&resets).any(Option::is_some) {
             m.insert("codex_window_sampled_at_ms".into(), json!(stamps));
-            for (field, used, reset) in [
-                (QuotaField::Window5h, &mut q.u5, &mut q.reset_5h_ms),
-                (QuotaField::Window7d, &mut q.u7, &mut q.reset_7d_ms),
+            m.insert("codex_reset_sampled_at_ms".into(), json!(resets));
+            for (field, boundary, used, reset) in [
+                (
+                    QuotaField::Window5h,
+                    QuotaField::Reset5h,
+                    &mut q.u5,
+                    &mut q.reset_5h_ms,
+                ),
+                (
+                    QuotaField::Window7d,
+                    QuotaField::Reset7d,
+                    &mut q.u7,
+                    &mut q.reset_7d_ms,
+                ),
             ] {
-                if let Some(FieldValue::Window(w)) = picked.get(field).map(|s| &s.value) {
-                    *used = w.used_percent;
-                    *reset = codex_sample_time_ms(Some(&w.absolute_reset())).map(|ms| ms as f64);
-                } else {
-                    *used = None;
-                    *reset = None;
-                }
+                *used = match picked.get(field).map(|s| &s.value) {
+                    Some(FieldValue::Window(w)) => w.used_percent,
+                    _ => None,
+                };
+                *reset = match picked.get(boundary).map(|s| &s.value) {
+                    Some(FieldValue::Window(w)) => {
+                        codex_sample_time_ms(Some(&w.absolute_reset())).map(|ms| ms as f64)
+                    }
+                    _ => None,
+                };
             }
         }
         // `newSessionsBlocked = !codex && dailyGateFailClosed`.
         m.insert("new_sessions_blocked".into(), json!(false));
-        if q.reset_5h_ms.is_some() || q.u5.is_some() {
+        if q.reset_5h_ms.is_some() {
             m.insert("quota_reset_5h_at_ms".into(), opt_num(q.reset_5h_ms));
         }
-        if q.reset_7d_ms.is_some() || q.u7.is_some() {
+        if q.reset_7d_ms.is_some() {
             m.insert("quota_reset_7d_at_ms".into(), opt_num(q.reset_7d_ms));
         }
         if let Some(u5) = q.u5 {

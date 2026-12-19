@@ -316,6 +316,10 @@ fn quota_telemetry_from_sample(
     if w5 == SampleWindow::default() && w7 == SampleWindow::default() && credits.is_none() {
         return None;
     }
+    let sampled_at = sample
+        .updated_at_ms
+        .filter(|ms| *ms > 0)
+        .map(|ms| ms as u64);
     Some(NodeTelemetryUpdate {
         node_key,
         quota_util_5h_pct: w5.used_pct,
@@ -330,10 +334,11 @@ fn quota_telemetry_from_sample(
         // The credits are ordered by their own fetch time, not the windows' (#4635 review P1-1).
         codex_credits_sampled_at_ms: credits.as_ref().map(|c| c.fetched_at_ms),
         quota_official_probe: Some(true),
-        quota_sampled_at_ms: sample
-            .updated_at_ms
-            .filter(|ms| *ms > 0)
-            .map(|ms| ms as u64),
+        quota_sampled_at_ms: sampled_at,
+        codex_reset_sampled_at_ms: Some([
+            w5.reset_at_ms.and(sampled_at),
+            w7.reset_at_ms.and(sampled_at),
+        ]),
         ..Default::default()
     })
 }
@@ -406,9 +411,15 @@ fn window_sample(
         } else {
             ("secondary", 10080)
         };
-        snapshot.insert(format!("{role}_used_percent"), json!(w.used_percent));
+        if let Some(used) = w.used_percent {
+            snapshot.insert(format!("{role}_used_percent"), json!(used));
+        }
         snapshot.insert(format!("{role}_window_minutes"), json!(minutes));
-        snapshot.insert(format!("{role}_reset_at"), w.absolute_reset());
+        if let reset = w.absolute_reset()
+            && !reset.is_null()
+        {
+            snapshot.insert(format!("{role}_reset_at"), reset);
+        }
     }
     snapshot.insert("updated_at".into(), json!(sampled_ms));
     QuotaSample {
@@ -457,27 +468,21 @@ pub(crate) fn seed_scheduler_from_codex_slots(
         };
         let picked =
             vm2_schedcfg::codex_quota_record::newest_codex_reading(&vm, runtime.as_ref(), now_ms);
-        let window = |f: QuotaField| match picked.get(f) {
-            Some(Stamped {
+        // Keep equal-time utilization and reset fields in the same telemetry update.
+        let mut by_time = std::collections::BTreeMap::<u64, Vec<_>>::new();
+        for f in QuotaField::WINDOWS.into_iter().chain(QuotaField::RESETS) {
+            if let Some(Stamped {
                 value: FieldValue::Window(w),
                 at: Some(at),
-            }) => Some((w, *at)),
-            _ => None,
-        };
-        let (w5, w7) = (window(QuotaField::Window5h), window(QuotaField::Window7d));
-        let mut samples = Vec::new();
-        match (&w5, &w7) {
-            (Some((a, ta)), Some((b, tb))) if ta == tb => {
-                samples.push(window_sample(&[("5h", a), ("7d", b)], *ta));
-            }
-            _ => {
-                for (id, w) in [("5h", &w5), ("7d", &w7)] {
-                    if let Some((w, at)) = w {
-                        samples.push(window_sample(&[(id, w)], *at));
-                    }
-                }
+            }) = picked.get(f)
+            {
+                by_time.entry(*at).or_default().push((f.id(), w));
             }
         }
+        let mut samples: Vec<_> = by_time
+            .into_iter()
+            .map(|(at, windows)| window_sample(&windows, at))
+            .collect();
         if let Some(Stamped {
             value: FieldValue::Credits(credits),
             at: Some(at),
@@ -2536,6 +2541,7 @@ mod tests {
             "id": "vm-test", "platform": "openai", "status": "running",
             "codex": {
                 "chatgpt_account_id": "acct-fixture-2",
+                "extra": { "codex_quota_account": vm2_schedcfg::codex::resolve_codex_account_session_key(&codex_vm_with_account("acct-fixture-2")) },
                 "credits": { "has_credits": false, "unlimited": false,
                              "fetched_at": iso(CLOCK_T0 - 30_000) },
             },
@@ -2866,6 +2872,8 @@ mod tests {
     /// The per-field rule itself is table-tested in `scheduler_proto::codex_quota`.
     mod merge_rule_e2e {
         use super::*;
+
+        mod round5;
 
         fn header_map(pairs: &[(&str, &str)]) -> http::HeaderMap {
             let mut headers = http::HeaderMap::new();
@@ -3239,6 +3247,7 @@ mod tests {
                 "id": "vm-test", "platform": "openai", "status": "running",
                 "codex": {
                     "chatgpt_account_id": "acct-fixture-4",
+                    "extra": { "codex_quota_account": vm2_schedcfg::codex::resolve_codex_account_session_key(&codex_vm_with_account("acct-fixture-4")) },
                     "credits": { "has_credits": true, "unlimited": false,
                                  "fetched_at": iso(CLOCK_T0 + 86_400_000) },
                 },
@@ -3286,6 +3295,7 @@ mod tests {
                 "id": "vm-test", "platform": "openai", "status": "running",
                 "codex": {
                     "chatgpt_account_id": "acct-fixture-5",
+                    "extra": { "codex_quota_account": vm2_schedcfg::codex::resolve_codex_account_session_key(&codex_vm_with_account("acct-fixture-5")) },
                     "credits": { "has_credits": false, "unlimited": false,
                                  "fetched_at": (CLOCK_T0 + 30_000).to_string() },
                 },
