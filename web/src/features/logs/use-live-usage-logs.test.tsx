@@ -11,7 +11,11 @@ import {
   HOVER_RELEASE_GRACE_MS,
   MAX_PAUSED_BUFFER,
 } from './live-merge'
-import type { LiveLogsStatus, StartUsageLogsStreamOptions } from './live-stream'
+import {
+  startUsageLogsStream,
+  type LiveLogsStatus,
+  type StartUsageLogsStreamOptions,
+} from './live-stream'
 import {
   useLiveUsageLogs,
   type UseLiveUsageLogsOptions,
@@ -116,6 +120,13 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
     useQueryClient: () => harnessState.queryClient,
   }
 })
+
+vi.mock('@/lib/session', () => ({
+  hasSession: () => true,
+  apiBase: () => '',
+  sessionToken: () => 'tok',
+  expirePanelSession: () => {},
+}))
 
 type FakeListener = (event?: unknown) => void
 
@@ -778,6 +789,655 @@ describe('useLiveUsageLogs', () => {
 
     const ids = qc.getCache()?.pages[0].logs.map((r) => r.requestId)
     expect(ids).toEqual(['req_log_after', 'req_log_dup', 'req_log_old'])
+    hook.unmount()
+  })
+
+  it('does not advance cursor during unfinished handshake and cleans up handshake when toggled off and on', async () => {
+    const qc = makeFakeQueryClient([])
+    const { el } = createFakeScrollEl()
+    const started: StartUsageLogsStreamOptions[] = []
+    const startStream = vi.fn((opts: StartUsageLogsStreamOptions) => {
+      started.push(opts)
+      opts.onStatus('live')
+      return () => {}
+    })
+
+    let resolveFirst!: (page: UsageLogsBatchResult) => void
+    let resolveSecond!: (page: UsageLogsBatchResult) => void
+    let fetchCount = 0
+    const fetchSnapshot = vi.fn(() => {
+      fetchCount++
+      return new Promise<UsageLogsBatchResult>((resolve) => {
+        if (fetchCount === 1) resolveFirst = resolve
+        else resolveSecond = resolve
+      })
+    })
+
+    const hook = mountHook({
+      filters: {},
+      enabled: true,
+      snapshotReady: true,
+      queryKey: ['panel', 'usage-logs', 'batch', {}],
+      scrollRef: { current: el },
+      detailOpen: false,
+      startStream,
+      fetchSnapshot,
+    })
+
+    // Start handshake and receive an uncommitted row with cursor 1:5
+    started[0].onConnected?.({ resumed: false })
+    const ack1 = vi.fn()
+    ;(
+      started[0].onRows as (
+        rows: UsageLogRow[],
+        cursor?: string,
+        ack?: () => void
+      ) => void
+    )([makeRow('log_uncommitted', '2026-12-19T10:00:05.000Z')], '1:5', ack1)
+    expect(ack1).not.toHaveBeenCalled()
+
+    // Toggle off during handshake, then toggle back on
+    hook.rerender({ enabled: false })
+    hook.rerender({ enabled: true })
+
+    // Second stream must start with NO uncommitted cursor (initialCursor === undefined)
+    expect(started).toHaveLength(2)
+    expect(started[1].initialCursor).toBeUndefined()
+
+    // Late resolution of first snapshot must be ignored
+    resolveFirst({
+      logs: [makeRow('log_stale', '2026-12-19T10:00:01.000Z')],
+      nextCursor: null,
+      hasMore: false,
+    })
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+
+    // Second stream completes handshake cleanly and ACKs only after cache write
+    started[1].onConnected?.({ resumed: false })
+    const ack2 = vi.fn()
+    ;(
+      started[1].onRows as (
+        rows: UsageLogRow[],
+        cursor?: string,
+        ack?: () => void
+      ) => void
+    )([makeRow('log_fresh', '2026-12-19T10:00:10.000Z')], '2:1', ack2)
+    expect(ack2).not.toHaveBeenCalled()
+
+    resolveSecond({
+      logs: [makeRow('log_snap', '2026-12-19T10:00:02.000Z')],
+      nextCursor: null,
+      hasMore: false,
+    })
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    flushRaf()
+
+    expect(ack2).toHaveBeenCalledTimes(1)
+    expect(qc.getCache()?.pages[0].logs.map((r) => r.requestId)).toEqual([
+      'req_log_fresh',
+      'req_log_snap',
+    ])
+    hook.unmount()
+  })
+
+  it('retries handshake snapshot on failure without entering live until snapshot succeeds', async () => {
+    const qc = makeFakeQueryClient([])
+    const { el } = createFakeScrollEl()
+    let streamOpts!: StartUsageLogsStreamOptions
+    const startStream = vi.fn((opts: StartUsageLogsStreamOptions) => {
+      streamOpts = opts
+      opts.onStatus('live')
+      return () => {}
+    })
+
+    let attempts = 0
+    const fetchSnapshot = vi.fn(async () => {
+      attempts++
+      if (attempts === 1) {
+        throw new Error('network error')
+      }
+      return {
+        logs: [makeRow('log_snap', '2026-12-19T10:00:01.000Z')],
+        nextCursor: null,
+        hasMore: false,
+      }
+    })
+
+    const hook = mountHook({
+      filters: {},
+      enabled: true,
+      snapshotReady: true,
+      queryKey: ['panel', 'usage-logs', 'batch', {}],
+      scrollRef: { current: el },
+      detailOpen: false,
+      startStream,
+      fetchSnapshot,
+    })
+
+    streamOpts.onConnected?.({ resumed: false })
+    streamOpts.onRows(
+      [makeRow('log_buffered', '2026-12-19T10:00:05.000Z')],
+      '1:1'
+    )
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+
+    // First snapshot failed: must NOT enter live yet and must NOT flush buffer
+    expect(hook.current.status).toBe('reconnecting')
+    expect(hook.current.liveActive).toBe(false)
+    expect(qc.setQueryData).not.toHaveBeenCalled()
+
+    // Advance timer for handshake retry
+    await vi.advanceTimersByTimeAsync(2000)
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    flushRaf()
+
+    expect(attempts).toBe(2)
+    expect(hook.current.status).toBe('live')
+    expect(hook.current.liveActive).toBe(true)
+    expect(qc.getCache()?.pages[0].logs.map((r) => r.requestId)).toEqual([
+      'req_log_buffered',
+      'req_log_snap',
+    ])
+    hook.unmount()
+  })
+
+  it('recovers from HTTP 409 on the same stream instance (hook + real startUsageLogsStream)', async () => {
+    vi.stubGlobal('fetch', vi.fn())
+    const qc = makeFakeQueryClient([
+      makeRow('log_init', '2026-12-19T10:00:00.000Z'),
+    ])
+    const { el } = createFakeScrollEl()
+    const encoder = new TextEncoder()
+    const makeStream = (chunks: string[], close = false) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(encoder.encode(chunk))
+          if (close) controller.close()
+        },
+      })
+
+    let fetchAttempt = 0
+    const paths: string[] = []
+    const fetcher = vi.fn(async (path: string) => {
+      paths.push(path)
+      fetchAttempt++
+      if (fetchAttempt === 1) {
+        return new Response(
+          makeStream(
+            [
+              ': connected\n\n',
+              'id: 1:1\nevent: log\ndata: {"id":"log_1","requestId":"req_log_1","createdAt":"2026-12-19T10:00:05.000Z"}\n\n',
+            ],
+            true
+          ),
+          { status: 200 }
+        )
+      }
+      if (fetchAttempt === 2) {
+        return new Response('gap', { status: 409 })
+      }
+      return new Response(
+        makeStream(
+          [
+            ': connected\n\n',
+            'id: 2:1\nevent: log\ndata: {"id":"log_after_409","requestId":"req_after_409","createdAt":"2026-12-19T10:00:10.000Z"}\n\n',
+          ],
+          false
+        ),
+        { status: 200 }
+      )
+    })
+
+    let snapCall = 0
+    const fetchSnapshot = vi.fn(async () => {
+      snapCall++
+      return {
+        logs: [makeRow(`log_snap_${snapCall}`, '2026-12-19T10:00:02.000Z')],
+        nextCursor: null,
+        hasMore: false,
+      }
+    })
+
+    const hook = mountHook({
+      filters: {},
+      enabled: true,
+      snapshotReady: true,
+      queryKey: ['panel', 'usage-logs', 'batch', {}],
+      scrollRef: { current: el },
+      detailOpen: false,
+      fetchSnapshot,
+      startStream: (opts) =>
+        startUsageLogsStream({ ...opts, fetcher, random: () => 0.5 }),
+    })
+
+    // Initial connect + handshake + commit (ACKs 1:1)
+    for (let i = 0; i < 10; i++) await Promise.resolve()
+    flushRaf()
+    expect(qc.getCache()?.pages[0].logs.map((r) => r.requestId)).toContain(
+      'req_log_1'
+    )
+
+    // Reconnect sends after=1:1 -> gets 409 -> clears cursor -> retries without after=
+    await vi.advanceTimersByTimeAsync(1000)
+    for (let i = 0; i < 10; i++) await Promise.resolve()
+    expect(paths[1]).toContain('after=1%3A1')
+
+    await vi.advanceTimersByTimeAsync(1000)
+    for (let i = 0; i < 12; i++) await Promise.resolve()
+    flushRaf()
+
+    // Same stream instance must release new handshake buffer and commit post-409 row
+    expect(paths[2]).not.toContain('after=')
+    expect(hook.current.status).toBe('live')
+    expect(qc.getCache()?.pages[0].logs.map((r) => r.requestId)).toEqual([
+      'req_after_409',
+      'req_log_snap_2',
+    ])
+    hook.unmount()
+  })
+
+  it('recovers from mid-stream event: snapshot_required on the same stream instance (hook + real startUsageLogsStream)', async () => {
+    const qc = makeFakeQueryClient([
+      makeRow('log_init', '2026-12-19T10:00:00.000Z'),
+    ])
+    const { el } = createFakeScrollEl()
+    const encoder = new TextEncoder()
+    const makeStream = (chunks: string[], close = false) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(encoder.encode(chunk))
+          if (close) controller.close()
+        },
+      })
+
+    let fetchAttempt = 0
+    const paths: string[] = []
+    const fetcher = vi.fn(async (path: string) => {
+      paths.push(path)
+      fetchAttempt++
+      if (fetchAttempt === 1) {
+        return new Response(
+          makeStream(
+            [
+              ': connected\n\n' +
+                'id: 5:1\nevent: log\ndata: {"id":"log_pre_gap","requestId":"req_pre_gap","createdAt":"2026-12-19T10:00:05.000Z"}\n\n' +
+                'event: snapshot_required\ndata: {"code":"snapshot_required"}\n\n',
+            ],
+            true
+          ),
+          { status: 200 }
+        )
+      }
+      return new Response(
+        makeStream(
+          [
+            ': connected\n\n',
+            'id: 6:1\nevent: log\ndata: {"id":"log_post_gap","requestId":"req_post_gap","createdAt":"2026-12-19T10:00:12.000Z"}\n\n',
+          ],
+          false
+        ),
+        { status: 200 }
+      )
+    })
+
+    let snapCall = 0
+    const fetchSnapshot = vi.fn(async () => {
+      snapCall++
+      return {
+        logs: [makeRow(`log_snap_${snapCall}`, '2026-12-19T10:00:03.000Z')],
+        nextCursor: null,
+        hasMore: false,
+      }
+    })
+
+    const hook = mountHook({
+      filters: {},
+      enabled: true,
+      snapshotReady: true,
+      queryKey: ['panel', 'usage-logs', 'batch', {}],
+      scrollRef: { current: el },
+      detailOpen: false,
+      fetchSnapshot,
+      startStream: (opts) =>
+        startUsageLogsStream({ ...opts, fetcher, random: () => 0.5 }),
+    })
+
+    for (let i = 0; i < 10; i++) await Promise.resolve()
+    await vi.advanceTimersByTimeAsync(1000)
+    for (let i = 0; i < 12; i++) await Promise.resolve()
+    flushRaf()
+
+    expect(paths).toHaveLength(2)
+    expect(paths[1]).not.toContain('after=')
+    expect(hook.current.status).toBe('live')
+    const ids = qc.getCache()?.pages[0].logs.map((r) => r.requestId) ?? []
+    expect(ids).not.toContain('req_pre_gap')
+    expect(ids).toContain('req_post_gap')
+    hook.unmount()
+  })
+
+  it('preserves arrival order across pause boundary and prevents in-flight frame from overwriting terminal frame', () => {
+    const qc = makeFakeQueryClient([
+      makeRow('log_base', '2026-12-19T10:00:00.000Z'),
+    ])
+    const { el } = createFakeScrollEl()
+    let streamOpts!: StartUsageLogsStreamOptions
+    const startStream = vi.fn((opts: StartUsageLogsStreamOptions) => {
+      streamOpts = opts
+      opts.onStatus('live')
+      return () => {}
+    })
+
+    const hook = mountHook({
+      filters: {},
+      enabled: true,
+      snapshotReady: true,
+      queryKey: ['panel', 'usage-logs', 'batch', {}],
+      scrollRef: { current: el },
+      detailOpen: false,
+      startStream,
+    })
+
+    // 1. Start frame arrives while NOT paused (queued in pending before rAF)
+    const startFrame: UsageLogRow = {
+      ...makeRow('live_x', '2026-12-19T10:00:10.000Z'),
+      requestId: 'req_x',
+      statusCode: null,
+      inFlight: true,
+      _live: { phase: 'streaming' },
+    }
+    streamOpts.onRows([startFrame], '1:1')
+
+    // 2. User pauses before rAF fires
+    hook.current.setPaused(true)
+
+    // 3. Terminal frame arrives while paused
+    const terminalFrame: UsageLogRow = {
+      ...makeRow('log_x', '2026-12-19T10:00:12.000Z'),
+      requestId: 'req_x',
+      statusCode: 200,
+      inFlight: false,
+      _live: null,
+    }
+    streamOpts.onRows([terminalFrame], '1:2')
+
+    // 4. Scheduled rAF fires while paused (must NOT overwrite terminalFrame with startFrame)
+    flushRaf()
+
+    // 5. Out-of-order late start frame arrives while paused (must NOT regress terminalFrame)
+    streamOpts.onRows([startFrame], '1:3')
+
+    // 6. Flush back to live -> cache must have terminalFrame (inFlight: false, statusCode: 200)
+    hook.current.flush()
+    flushRaf()
+
+    const rowX = qc
+      .getCache()
+      ?.pages[0].logs.find((r) => r.requestId === 'req_x')
+    expect(rowX?.inFlight).toBe(false)
+    expect(rowX?.statusCode).toBe(200)
+    hook.unmount()
+  })
+
+  it('caps handshake buffer and background hidden buffer at MAX_PAUSED_BUFFER instead of unbounded growth', async () => {
+    const qc = makeFakeQueryClient([
+      makeRow('log_base', '2026-12-19T10:00:00.000Z'),
+    ])
+    const { el } = createFakeScrollEl()
+    let streamOpts!: StartUsageLogsStreamOptions
+    const startStream = vi.fn((opts: StartUsageLogsStreamOptions) => {
+      streamOpts = opts
+      opts.onStatus('live')
+      return () => {}
+    })
+
+    const snapshotResolvers: Array<(page: UsageLogsBatchResult) => void> = []
+    const fetchSnapshot = vi.fn(
+      () =>
+        new Promise<UsageLogsBatchResult>((resolve) => {
+          snapshotResolvers.push(resolve)
+        })
+    )
+
+    const hook = mountHook({
+      filters: {},
+      enabled: true,
+      snapshotReady: true,
+      queryKey: ['panel', 'usage-logs', 'batch', {}],
+      scrollRef: { current: el },
+      detailOpen: false,
+      startStream,
+      fetchSnapshot,
+    })
+
+    // Part A: overflow during handshake triggers a fresh snapshot fetch
+    streamOpts.onConnected?.({ resumed: false })
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1)
+
+    const overflowRows = Array.from({ length: MAX_PAUSED_BUFFER + 5 }, (_, i) =>
+      makeRow(
+        `hs_${i}`,
+        new Date(Date.UTC(2026, 11, 19, 10, 1, i)).toISOString()
+      )
+    )
+    streamOpts.onRows(overflowRows, '1:305')
+    expect(fetchSnapshot).toHaveBeenCalledTimes(2)
+
+    snapshotResolvers[1]({
+      logs: [makeRow('log_fresh_hs', '2026-12-19T10:10:00.000Z')],
+      nextCursor: null,
+      hasMore: false,
+    })
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    flushRaf()
+
+    // Part B: overflow while tab is hidden marks stale and reloads page 1 on visibility restore
+    fakeDoc.visibilityState = 'hidden'
+    fakeDoc.dispatch('visibilitychange')
+
+    const bgOverflowRows = Array.from(
+      { length: MAX_PAUSED_BUFFER + 5 },
+      (_, i) =>
+        makeRow(
+          `bg_${i}`,
+          new Date(Date.UTC(2026, 11, 19, 10, 20, i)).toISOString()
+        )
+    )
+    streamOpts.onRows(bgOverflowRows, '2:305')
+    expect(qc.resetQueries).not.toHaveBeenCalled()
+
+    fakeDoc.visibilityState = 'visible'
+    fakeDoc.dispatch('visibilitychange')
+    flushRaf()
+    expect(qc.resetQueries).toHaveBeenCalledTimes(1)
+    hook.unmount()
+  })
+
+  it('defers SSE commit and cursor ACK while pagination fetch is in flight, then merges onto paginated pages', () => {
+    const page1Row = makeRow('log_p1', '2026-12-19T10:00:10.000Z')
+    const page2Row = makeRow('log_p2', '2026-12-19T10:00:05.000Z')
+    let cache:
+      InfiniteData<UsageLogsBatchResult, UsageLogCursor | null> | undefined = {
+      pages: [
+        {
+          logs: [page1Row],
+          nextCursor: { createdAt: page1Row.createdAt, id: page1Row.id },
+          hasMore: true,
+        },
+      ],
+      pageParams: [null],
+    }
+    let fetchStatus: 'idle' | 'fetching' = 'fetching'
+    const cacheListeners = new Set<() => void>()
+
+    const setQueryData = vi.fn(
+      (
+        _key: readonly unknown[],
+        updater: (
+          prev:
+            | InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+            | undefined
+        ) =>
+          InfiniteData<UsageLogsBatchResult, UsageLogCursor | null> | undefined
+      ) => {
+        cache = updater(cache)
+        return cache
+      }
+    )
+
+    harnessState.queryClient = {
+      setQueryData,
+      resetQueries: vi.fn(async () => {}),
+      invalidateQueries: vi.fn(async () => {}),
+      getQueryState: () => ({ fetchStatus }),
+      getQueryCache: () => ({
+        subscribe: (listener: () => void) => {
+          cacheListeners.add(listener)
+          return () => cacheListeners.delete(listener)
+        },
+      }),
+    } as unknown as QueryClient
+
+    const { el } = createFakeScrollEl()
+    let streamOpts!: StartUsageLogsStreamOptions
+    const startStream = vi.fn((opts: StartUsageLogsStreamOptions) => {
+      streamOpts = opts
+      opts.onStatus('live')
+      return () => {}
+    })
+
+    const hook = mountHook({
+      filters: {},
+      enabled: true,
+      snapshotReady: true,
+      queryKey: ['panel', 'usage-logs', 'batch', {}],
+      scrollRef: { current: el },
+      detailOpen: false,
+      startStream,
+    })
+
+    // SSE row arrives while fetchNextPage is in flight -> must defer write & ACK
+    const ack = vi.fn()
+    ;(
+      streamOpts.onRows as (
+        rows: UsageLogRow[],
+        cursor?: string,
+        ack?: () => void
+      ) => void
+    )([makeRow('log_sse', '2026-12-19T10:00:20.000Z')], '3:1', ack)
+    flushRaf()
+    vi.advanceTimersByTime(300)
+    flushRaf()
+
+    expect(setQueryData).not.toHaveBeenCalled()
+    expect(ack).not.toHaveBeenCalled()
+
+    // Pagination resolves, appends page 2, and query transitions to idle
+    cache = {
+      pages: [
+        cache.pages[0],
+        { logs: [page2Row], nextCursor: null, hasMore: false },
+      ],
+      pageParams: [null, { createdAt: page1Row.createdAt, id: page1Row.id }],
+    }
+    fetchStatus = 'idle'
+    for (const listener of cacheListeners) listener()
+    flushRaf()
+
+    expect(setQueryData).toHaveBeenCalledTimes(1)
+    expect(ack).toHaveBeenCalledTimes(1)
+    expect(cache.pages).toHaveLength(2)
+    expect(cache.pages[0].logs.map((r) => r.requestId)).toEqual([
+      'req_log_sse',
+      'req_log_p1',
+    ])
+    expect(cache.pages[1].logs.map((r) => r.requestId)).toEqual(['req_log_p2'])
+    hook.unmount()
+  })
+
+  it('restarts burst cooldown timer when unpausing while bursting', () => {
+    const qc = makeFakeQueryClient([
+      makeRow('log_base', '2026-12-19T10:00:00.000Z'),
+    ])
+    const { el } = createFakeScrollEl()
+    let streamOpts!: StartUsageLogsStreamOptions
+    const startStream = vi.fn((opts: StartUsageLogsStreamOptions) => {
+      streamOpts = opts
+      opts.onStatus('live')
+      return () => {}
+    })
+
+    const hook = mountHook({
+      filters: {},
+      enabled: true,
+      snapshotReady: true,
+      queryKey: ['panel', 'usage-logs', 'batch', {}],
+      scrollRef: { current: el },
+      detailOpen: false,
+      startStream,
+    })
+
+    // Trigger bursting (>40 rows)
+    const burstRows = Array.from({ length: BURST_THRESHOLD + 5 }, (_, i) =>
+      makeRow(
+        `b_${i}`,
+        new Date(Date.UTC(2026, 11, 19, 10, 2, i)).toISOString()
+      )
+    )
+    streamOpts.onRows(burstRows, '1:45')
+    flushRaf()
+    expect(hook.current.bursting).toBe(true)
+
+    // Pause while bursting, let existing burst timer fire & exit early
+    hook.current.setPaused(true)
+    vi.advanceTimersByTime(300)
+    flushRaf()
+
+    // Unpause -> cooldown timer MUST restart and exit bursting after 2 calm windows
+    hook.current.setPaused(false)
+    vi.advanceTimersByTime(300)
+    flushRaf()
+    vi.advanceTimersByTime(300)
+    flushRaf()
+    vi.advanceTimersByTime(300)
+    flushRaf()
+
+    expect(hook.current.bursting).toBe(false)
+    expect(hook.current.pendingCount).toBe(0)
+    expect(qc.setQueryData).toHaveBeenCalled()
+    hook.unmount()
+  })
+
+  it('resamples hover/focus/scroll state when scroll container rebinds so hover pause does not get stuck', () => {
+    makeFakeQueryClient()
+    const { el: el1 } = createFakeScrollEl()
+    const { el: el2 } = createFakeScrollEl()
+    const startStream = vi.fn((opts: StartUsageLogsStreamOptions) => {
+      opts.onStatus('live')
+      return () => {}
+    })
+
+    const hook = mountHook({
+      filters: {},
+      enabled: true,
+      snapshotReady: true,
+      queryKey: ['panel', 'usage-logs', 'batch', {}],
+      scrollRef: { current: el1 },
+      scrollElement: el1,
+      detailOpen: false,
+      startStream,
+    })
+
+    // Hover el1, leave (starts 1.2s grace timer), then switch container before grace expires
+    el1.dispatch('pointerenter')
+    expect(hook.current.status).toBe('paused')
+    el1.dispatch('pointerleave')
+    expect(hook.current.status).toBe('paused')
+
+    hook.rerender({ scrollRef: { current: el2 }, scrollElement: el2 })
+
+    // Rebinding must resample hovered=false instead of staying stuck in paused
+    expect(hook.current.status).toBe('live')
     hook.unmount()
   })
 })

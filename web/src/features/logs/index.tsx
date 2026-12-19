@@ -273,9 +273,12 @@ export function LogsPage() {
   activeScrollRef.current = activeScrollEl
   const [mainSnapshotReady, setMainSnapshotReady] = useState(false)
   const [fullscreenSnapshotReady, setFullscreenSnapshotReady] = useState(false)
+  const [mainFetching, setMainFetching] = useState(false)
+  const [fullscreenFetching, setFullscreenFetching] = useState(false)
   const snapshotReady = isFullscreen
     ? fullscreenSnapshotReady || mainSnapshotReady
     : mainSnapshotReady
+  const listFetching = isFullscreen ? fullscreenFetching : mainFetching
   const rowHeights = getLogsRowHeights(appearance.fontSize)
   const activeRowHeight = isMobile ? rowHeights.mobile : rowHeights.desktop
   const animationListenersRef = useRef<Set<(meta: LiveMergeMeta) => void>>(
@@ -305,6 +308,7 @@ export function LogsPage() {
     filters: apiFilters,
     enabled: isAutoRefresh || isFullscreen,
     snapshotReady,
+    isFetching: listFetching,
     queryKey: batchQueryKey,
     scrollRef: activeScrollRef,
     scrollElement: activeScrollEl,
@@ -608,6 +612,7 @@ export function LogsPage() {
             onLiveFlush={live.flush}
             onScrollElementChange={setMainScrollEl}
             onSnapshotReadyChange={setMainSnapshotReady}
+            onFetchingChange={setMainFetching}
             liveAnimationBus={liveAnimationBus}
             onClearFilters={() => void navigate({ search: {} })}
           />
@@ -654,6 +659,7 @@ export function LogsPage() {
             onToggleLivePause={toggleLivePause}
             onScrollElementChange={setFullscreenScrollEl}
             onSnapshotReadyChange={setFullscreenSnapshotReady}
+            onFetchingChange={setFullscreenFetching}
             liveAnimationBus={liveAnimationBus}
           />
         </Suspense>

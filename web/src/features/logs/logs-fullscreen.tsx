@@ -37,6 +37,7 @@ import {
 } from './virtualized-logs-table'
 
 const FULLSCREEN_HIDDEN_COLUMNS: readonly LogsTableColumn[] = ['provider']
+const FULLSCREEN_POLL_INTERVAL_MS = 3000
 
 const MS_FORMAT = new Intl.NumberFormat('zh-CN', {
   style: 'unit',
@@ -94,6 +95,7 @@ function LogsFullscreenBody({
   onToggleLivePause,
   onScrollElementChange,
   onSnapshotReadyChange,
+  onFetchingChange,
   liveAnimationBus,
 }: {
   title: string
@@ -116,13 +118,16 @@ function LogsFullscreenBody({
   onToggleLivePause?: () => void
   onScrollElementChange?: (el: HTMLDivElement | null) => void
   onSnapshotReadyChange?: (ready: boolean) => void
+  onFetchingChange?: (fetching: boolean) => void
   liveAnimationBus?: LiveAnimationBus
 }) {
   const isMobile = useIsMobile()
   const [hideProvider, setHideProvider] = useState(false)
   const hideProviderSwitchId = useId()
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
-  const overview = useQuery(usageLogsOverviewQueryOptions(tz, 3000))
+  const overview = useQuery(
+    usageLogsOverviewQueryOptions(tz, FULLSCREEN_POLL_INTERVAL_MS)
+  )
   const data = overview.data
 
   return (
@@ -142,6 +147,7 @@ function LogsFullscreenBody({
               status={liveStatus}
               bursting={liveBursting}
               pendingCount={livePendingCount}
+              pollIntervalMs={FULLSCREEN_POLL_INTERVAL_MS}
               isMobile={isMobile}
               onTogglePause={onToggleLivePause}
             />
@@ -248,7 +254,7 @@ function LogsFullscreenBody({
         <VirtualizedLogsTable
           filters={filters}
           autoRefreshEnabled
-          autoRefreshIntervalMs={3000}
+          autoRefreshIntervalMs={FULLSCREEN_POLL_INTERVAL_MS}
           hideStatusBar
           hideScrollToTop
           hiddenColumns={hideProvider ? FULLSCREEN_HIDDEN_COLUMNS : undefined}
@@ -265,6 +271,7 @@ function LogsFullscreenBody({
           onLiveFlush={onLiveFlush}
           onScrollElementChange={onScrollElementChange}
           onSnapshotReadyChange={onSnapshotReadyChange}
+          onFetchingChange={onFetchingChange}
           liveAnimationBus={liveAnimationBus}
         />
       </div>
@@ -300,6 +307,7 @@ export function LogsFullscreen({
   onToggleLivePause?: () => void
   onScrollElementChange?: (el: HTMLDivElement | null) => void
   onSnapshotReadyChange?: (ready: boolean) => void
+  onFetchingChange?: (fetching: boolean) => void
   liveAnimationBus?: LiveAnimationBus
 }) {
   return (

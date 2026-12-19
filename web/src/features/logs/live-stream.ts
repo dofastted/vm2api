@@ -13,15 +13,11 @@ const RETRY_409_MS = 1000
 const RETRY_503_MS = 60_000
 const BACKOFF_STEPS_MS = [1000, 2000, 4000, 8000, 15000] as const
 
-/** 端点返回 404 时本次会话内不再探测，避免反复切回 /logs 刷 404。 */
-let streamUnsupportedInSession = false
-
-export function isUsageLogsStreamUnsupportedInSession(): boolean {
-  return streamUnsupportedInSession
-}
-
+/**
+ * 保留兼容导出（契约第 6 条规定 404 降级为轮询后按退避继续探测，不再做会话级永久禁用）。
+ */
 export function resetUsageLogsStreamSupport(): void {
-  streamUnsupportedInSession = false
+  // no-op
 }
 
 /**
@@ -44,7 +40,11 @@ export type StartUsageLogsStreamOptions = {
   filters: UsageLogFilters
   initialCursor?: string
   signal: AbortSignal
-  onRows: (rows: UsageLogRow[], nextCursor?: string) => void
+  /**
+   * 投递批次；`ack` 需在消费方成功写入 query 缓存后调用才会推进续传游标，
+   * 避免握手缓冲、暂停或并发翻页期间提前推进游标导致漏行。
+   */
+  onRows: (rows: UsageLogRow[], nextCursor?: string, ack?: () => void) => void
   onStatus: (status: LiveLogsStatus, detail?: string) => void
   onSnapshotRequired: () => void
   /** 服务端写出 `: connected`（或首个有效流块到达）时触发，用于首连缓冲握手。 */
@@ -93,9 +93,9 @@ function extractRowsFromFrameData(data: string): {
 /**
  * 订阅 `/api/panel/usage-logs/stream` SSE 实时流：
  * - 首连不带 `after`，等待服务端写出 `: connected` 后由调用方执行首屏快照握手；
- * - 续传用 `after=<上次已应用的 id>`；
- * - 409 或流中 `event: snapshot_required` 清游标并通知重拉首页；
- * - 404 本次会话永久降级为轮询；401/403 直接降级不重连；503 降级并在 60s 后再探；
+ * - 续传用 `after=<上次已 ACK 的 id>`，游标只在消费方写入缓存后经 `ack()` 推进；
+ * - 409 或流中 `event: snapshot_required` 清游标、丢弃同块断档前批次并通知重拉首页；
+ * - 404 降级为轮询并按退避继续探测（契约第 6 条）；401/403 直接降级不重连；503 降级 60s 后再探；
  * - 连续 2 次失败先切 `polling` 保障可见数据，同时后台按指数退避重连；
  * - 40s 没收到任何字节由心跳看门狗主动 abort 并重连。
  */
@@ -103,10 +103,12 @@ export function startUsageLogsStream(
   options: StartUsageLogsStreamOptions
 ): () => void {
   let cursor = options.initialCursor || ''
+  let cursorEpoch = 0
   let retryTimer: ReturnType<typeof setTimeout> | undefined
   let watchdogTimer: ReturnType<typeof setTimeout> | undefined
   let activeAttemptController: AbortController | null = null
   let consecutiveFailures = 0
+  let downgradedToPolling = false
   let stopped = false
 
   const fetcher = options.fetcher ?? panelFetch
@@ -127,6 +129,7 @@ export function startUsageLogsStream(
 
   const cleanup = () => {
     stopped = true
+    cursorEpoch += 1
     clearTimers()
     activeAttemptController?.abort()
     activeAttemptController = null
@@ -144,14 +147,6 @@ export function startUsageLogsStream(
   }
   options.signal.addEventListener('abort', onOuterAbort, { once: true })
 
-  if (streamUnsupportedInSession) {
-    options.onStatus('polling', '日志流端点尚未启用 (404)')
-    return () => {
-      options.signal.removeEventListener('abort', onOuterAbort)
-      cleanup()
-    }
-  }
-
   const scheduleReconnect = (delayMs: number) => {
     if (stopped || options.signal.aborted) return
     if (retryTimer !== undefined) clearTimeout(retryTimer)
@@ -163,17 +158,13 @@ export function startUsageLogsStream(
 
   const connect = async () => {
     if (stopped || options.signal.aborted || !hasSession()) return
-    if (streamUnsupportedInSession) {
-      options.onStatus('polling', '日志流端点尚未启用 (404)')
-      return
-    }
 
     const resumed = Boolean(cursor)
     const path = usageLogsStreamQuery(options.filters, cursor || undefined)
     const attemptController = new AbortController()
     activeAttemptController = attemptController
 
-    if (consecutiveFailures < 2) {
+    if (consecutiveFailures < 2 && !downgradedToPolling) {
       options.onStatus('reconnecting')
     }
 
@@ -204,6 +195,8 @@ export function startUsageLogsStream(
 
       if (res.status === 409) {
         cursor = ''
+        cursorEpoch += 1
+        downgradedToPolling = false
         options.onSnapshotRequired()
         options.onStatus('reconnecting')
         retryOverrideMs = RETRY_409_MS
@@ -215,32 +208,45 @@ export function startUsageLogsStream(
         return
       }
       if (res.status === 404) {
-        fatal = true
-        streamUnsupportedInSession = true
+        consecutiveFailures++
+        downgradedToPolling = true
         options.onStatus('polling', '日志流端点尚未启用 (404)')
         return
       }
       if (res.status === 503) {
+        downgradedToPolling = true
         options.onStatus('polling', '日志流暂不可用 (503)')
         retryOverrideMs = RETRY_503_MS
         return
       }
       if (!res.ok || !res.body) {
         consecutiveFailures++
+        if (consecutiveFailures >= 2) downgradedToPolling = true
         options.onStatus(
-          consecutiveFailures >= 2 ? 'polling' : 'reconnecting',
+          consecutiveFailures >= 2 || downgradedToPolling
+            ? 'polling'
+            : 'reconnecting',
           `HTTP ${res.status}`
         )
         return
       }
 
-      options.onStatus('live')
       const reader = res.body.getReader()
       localReader = reader
       attemptReader = reader
       resetWatchdog()
       const decoder = new TextDecoder()
       let buffer = ''
+
+      const notifyConnectedAndLive = () => {
+        if (connectedNotified) return
+        connectedNotified = true
+        receivedFrame = true
+        consecutiveFailures = 0
+        downgradedToPolling = false
+        options.onConnected?.({ resumed })
+        options.onStatus('live')
+      }
 
       for (;;) {
         const { value, done } = await reader.read()
@@ -256,10 +262,7 @@ export function startUsageLogsStream(
           buffer += text
 
           if (!connectedNotified && hasConnectedComment(buffer)) {
-            connectedNotified = true
-            receivedFrame = true
-            consecutiveFailures = 0
-            options.onConnected?.({ resumed })
+            notifyConnectedAndLive()
           }
 
           const parsed = parseSseFrames(buffer)
@@ -268,9 +271,9 @@ export function startUsageLogsStream(
           if (parsed.frames.length > 0) {
             receivedFrame = true
             consecutiveFailures = 0
+            downgradedToPolling = false
             if (!connectedNotified) {
-              connectedNotified = true
-              options.onConnected?.({ resumed })
+              notifyConnectedAndLive()
             }
           }
 
@@ -283,9 +286,7 @@ export function startUsageLogsStream(
               continue
             }
             if (frame.event === 'snapshot_required') {
-              cursor = ''
               snapshotRequired = true
-              options.onSnapshotRequired()
               break
             }
             if (frame.event === 'log' || frame.event === 'message') {
@@ -295,7 +296,6 @@ export function startUsageLogsStream(
                 )
                 const nextCursor = frame.id || fallbackCursor
                 if (nextCursor) {
-                  cursor = nextCursor
                   batchCursor = nextCursor
                 }
                 if (rows.length > 0) {
@@ -307,14 +307,32 @@ export function startUsageLogsStream(
             }
           }
 
-          if (batchRows.length > 0) {
-            options.onRows(batchRows, batchCursor)
-          }
-
           if (snapshotRequired) {
+            // 同一块中发生断档重置时丢弃断档前批次与旧游标，禁止再投递旧数据。
+            cursor = ''
+            cursorEpoch += 1
             retryOverrideMs = RETRY_409_MS
+            options.onSnapshotRequired()
+            options.onStatus('reconnecting')
             void reader.cancel().catch(() => {})
             break
+          }
+
+          if (batchRows.length > 0) {
+            const ackEpoch = cursorEpoch
+            const ackCursor = batchCursor
+            const ack = () => {
+              if (
+                stopped ||
+                options.signal.aborted ||
+                ackEpoch !== cursorEpoch ||
+                !ackCursor
+              ) {
+                return
+              }
+              cursor = ackCursor
+            }
+            options.onRows(batchRows, batchCursor, ack)
           }
         }
       }
@@ -325,8 +343,13 @@ export function startUsageLogsStream(
           consecutiveFailures = 0
         } else {
           consecutiveFailures++
+          if (consecutiveFailures >= 2) downgradedToPolling = true
         }
-        options.onStatus(consecutiveFailures >= 2 ? 'polling' : 'reconnecting')
+        options.onStatus(
+          consecutiveFailures >= 2 || downgradedToPolling
+            ? 'polling'
+            : 'reconnecting'
+        )
       }
     } catch {
       if (!stopped && !options.signal.aborted) {
@@ -334,8 +357,13 @@ export function startUsageLogsStream(
           consecutiveFailures = 0
         } else {
           consecutiveFailures++
+          if (consecutiveFailures >= 2) downgradedToPolling = true
         }
-        options.onStatus(consecutiveFailures >= 2 ? 'polling' : 'reconnecting')
+        options.onStatus(
+          consecutiveFailures >= 2 || downgradedToPolling
+            ? 'polling'
+            : 'reconnecting'
+        )
       }
     } finally {
       if (watchdogTimer !== undefined) {

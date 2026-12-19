@@ -944,6 +944,7 @@ export function VirtualizedLogsTable({
   onLiveFlush,
   onScrollElementChange,
   onSnapshotReadyChange,
+  onFetchingChange,
   liveAnimationBus,
   onClearFilters,
 }: {
@@ -966,6 +967,7 @@ export function VirtualizedLogsTable({
   onLiveFlush?: () => void
   onScrollElementChange?: (el: HTMLDivElement | null) => void
   onSnapshotReadyChange?: (ready: boolean) => void
+  onFetchingChange?: (fetching: boolean) => void
   liveAnimationBus?: LiveAnimationBus
   onClearFilters?: () => void
 }) {
@@ -1010,13 +1012,18 @@ export function VirtualizedLogsTable({
     data,
     fetchNextPage,
     hasNextPage,
+    isFetching,
     isFetchingNextPage,
     isPlaceholderData,
   } = query
   const snapshotReady = Boolean(data && !isPlaceholderData)
+  const fetchingAny = Boolean(isFetching || isFetchingNextPage)
   useEffect(() => {
     onSnapshotReadyChange?.(snapshotReady)
   }, [snapshotReady, onSnapshotReadyChange])
+  useEffect(() => {
+    onFetchingChange?.(fetchingAny)
+  }, [fetchingAny, onFetchingChange])
   const allLogs = useMemo(
     () => dedupeUsageLogs(data?.pages.flatMap((page) => page.logs) ?? []),
     [data]
@@ -1078,8 +1085,8 @@ export function VirtualizedLogsTable({
   // 实时新行/终态转换动效通过 DOM 属性直接写入，不走 React state，避免整表重渲。
   useEffect(() => {
     if (!liveAnimationBus) return
-    const activeTimers = new Map<HTMLElement, ReturnType<typeof setTimeout>>()
-    const pendingFrames: number[] = []
+    const activeCleanups = new Map<HTMLElement, () => void>()
+    const pendingFrames = new Set<number>()
     const unsubscribe = liveAnimationBus.subscribe((meta) => {
       const container = parentRef.current
       if (!container || typeof requestAnimationFrame === 'undefined') return
@@ -1089,39 +1096,49 @@ export function VirtualizedLogsTable({
       if (kindByKey.size === 0) return
 
       const frameId = requestAnimationFrame(() => {
+        pendingFrames.delete(frameId)
         const rows = container.querySelectorAll<HTMLElement>('[data-logs-row]')
         rows.forEach((el) => {
           const key = el.dataset.rowKey
           if (!key) return
           const kind = kindByKey.get(key)
           if (!kind) return
-          const prevTimer = activeTimers.get(el)
-          if (prevTimer !== undefined) clearTimeout(prevTimer)
+          activeCleanups.get(el)?.()
           delete el.dataset.liveEnter
           // 触发一次属性写入以支持同键连续过渡（例如 enter -> settle）。
           el.dataset.liveEnter = kind
+
+          let cleaned = false
           const clearAttr = () => {
+            if (cleaned) return
+            cleaned = true
+            el.removeEventListener('animationend', onAnimationEnd)
+            clearTimeout(fallbackTimer)
+            if (activeCleanups.get(el) === clearAttr) {
+              activeCleanups.delete(el)
+            }
             if (el.dataset.liveEnter === kind) {
               delete el.dataset.liveEnter
             }
-            const timer = activeTimers.get(el)
-            if (timer !== undefined) {
-              clearTimeout(timer)
-              activeTimers.delete(el)
-            }
           }
-          el.addEventListener('animationend', clearAttr, { once: true })
+          const onAnimationEnd = (event: AnimationEvent) => {
+            // 仅响应外层 ::after 的 logs-live-flash 结束事件，忽略内层 160ms logs-live-enter 冒泡。
+            if (event.animationName !== 'logs-live-flash') return
+            clearAttr()
+          }
+          el.addEventListener('animationend', onAnimationEnd)
           const fallbackTimer = setTimeout(clearAttr, 1800)
-          activeTimers.set(el, fallbackTimer)
+          activeCleanups.set(el, clearAttr)
         })
       })
-      pendingFrames.push(frameId)
+      pendingFrames.add(frameId)
     })
     return () => {
       unsubscribe()
       for (const id of pendingFrames) cancelAnimationFrame(id)
-      for (const timer of activeTimers.values()) clearTimeout(timer)
-      activeTimers.clear()
+      pendingFrames.clear()
+      for (const cleanup of [...activeCleanups.values()]) cleanup()
+      activeCleanups.clear()
     }
   }, [liveAnimationBus, parentRef])
 

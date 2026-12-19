@@ -12,14 +12,22 @@ export type LiveStatusBadgeProps = {
   status: LiveLogsStatus
   bursting?: boolean
   pendingCount?: number
+  /** 降级轮询时的真实轮询间隔（毫秒），默认 5000。 */
+  pollIntervalMs?: number
   isMobile?: boolean
   onTogglePause?: () => void
+}
+
+function formatPollIntervalSeconds(pollIntervalMs: number): string {
+  const seconds = pollIntervalMs / 1000
+  return Number.isInteger(seconds) ? String(seconds) : seconds.toFixed(1)
 }
 
 function formatStatusLabel(
   status: LiveLogsStatus,
   bursting: boolean,
-  pendingCount: number
+  pendingCount: number,
+  pollIntervalMs: number
 ): string {
   if (status === 'live') {
     return bursting ? '实时 · 高频' : '实时'
@@ -30,12 +38,13 @@ function formatStatusLabel(
   if (status === 'paused') {
     return pendingCount > 0 ? `已暂停 · ${pendingCount} 条待插入` : '已暂停'
   }
-  return '轮询中 · 每 5 秒'
+  return `轮询中 · 每 ${formatPollIntervalSeconds(pollIntervalMs)} 秒`
 }
 
 function formatStatusTooltip(
   status: LiveLogsStatus,
-  bursting: boolean
+  bursting: boolean,
+  pollIntervalMs: number
 ): string {
   if (status === 'live') {
     return bursting
@@ -48,19 +57,25 @@ function formatStatusTooltip(
   if (status === 'paused') {
     return '点击恢复实时插入'
   }
-  return '实时流不可用，已自动回退为每 5 秒轮询'
+  return `实时流不可用，已自动回退为每 ${formatPollIntervalSeconds(pollIntervalMs)} 秒轮询`
 }
 
 export function LiveStatusBadge({
   status,
   bursting = false,
   pendingCount = 0,
+  pollIntervalMs = 5000,
   isMobile = false,
   onTogglePause,
 }: LiveStatusBadgeProps) {
   const interactive = status === 'live' || status === 'paused'
-  const label = formatStatusLabel(status, bursting, pendingCount)
-  const tooltip = formatStatusTooltip(status, bursting)
+  const label = formatStatusLabel(
+    status,
+    bursting,
+    pendingCount,
+    pollIntervalMs
+  )
+  const tooltip = formatStatusTooltip(status, bursting, pollIntervalMs)
 
   const handleClick = () => {
     if (!interactive) return

@@ -60,4 +60,13 @@ describe('LiveStatusBadge', () => {
     expect(html).toContain('12')
     expect(html).toContain('sr-only')
   })
+
+  it('renders custom pollIntervalMs in polling label and tooltip', () => {
+    const html = renderToStaticMarkup(
+      <LiveStatusBadge status='polling' pollIntervalMs={3000} />
+    )
+    expect(html).toContain('轮询中 · 每 3 秒')
+    expect(html).toContain('实时流不可用，已自动回退为每 3 秒轮询')
+    expect(html).not.toContain('每 5 秒')
+  })
 })

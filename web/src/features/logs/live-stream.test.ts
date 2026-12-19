@@ -123,11 +123,17 @@ describe('live-stream SSE parsing and lifecycle', () => {
     stop()
   })
 
-  it('falls back to polling permanently in the session on HTTP 404 without retrying', async () => {
+  it('falls back to polling on HTTP 404 and continues probing with exponential backoff until recovery', async () => {
     vi.useFakeTimers()
-    const fetcher = vi.fn(
-      async () => new Response('not found', { status: 404 })
-    )
+    let attempt = 0
+    const fetcher = vi.fn(async () => {
+      attempt++
+      if (attempt <= 2) {
+        return new Response('not found', { status: 404 })
+      }
+      const { stream } = createChunkStream([': connected\n\n'], false)
+      return new Response(stream, { status: 200 })
+    })
     const statuses: LiveLogsStatus[] = []
     const ac = new AbortController()
 
@@ -135,34 +141,30 @@ describe('live-stream SSE parsing and lifecycle', () => {
       filters: {},
       signal: ac.signal,
       fetcher,
+      random: () => 0.5,
       onRows: () => {},
       onStatus: (status) => statuses.push(status),
       onSnapshotRequired: () => {},
     })
 
     await flushMicrotasks()
-    expect(statuses).toContain('polling')
+    expect(statuses[statuses.length - 1]).toBe('polling')
     expect(fetcher).toHaveBeenCalledTimes(1)
 
-    await vi.advanceTimersByTimeAsync(60_000)
-    expect(fetcher).toHaveBeenCalledTimes(1)
+    // 1st retry after 1s -> still 404, stays in polling without flickering to reconnecting
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushMicrotasks()
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(statuses[statuses.length - 1]).toBe('polling')
 
-    // Subsequent start in the same session stays in polling without probing 404 again
-    const statuses2: LiveLogsStatus[] = []
-    const stop2 = startUsageLogsStream({
-      filters: {},
-      signal: ac.signal,
-      fetcher,
-      onRows: () => {},
-      onStatus: (status) => statuses2.push(status),
-      onSnapshotRequired: () => {},
-    })
-    expect(statuses2).toEqual(['polling'])
-    expect(fetcher).toHaveBeenCalledTimes(1)
+    // 2nd retry after 2s -> 200 + : connected -> recovers to live
+    await vi.advanceTimersByTimeAsync(2000)
+    await flushMicrotasks()
+    expect(fetcher).toHaveBeenCalledTimes(3)
+    expect(statuses[statuses.length - 1]).toBe('live')
 
     ac.abort()
     stop()
-    stop2()
   })
 
   it('falls back to polling without reconnecting on HTTP 401', async () => {
@@ -394,6 +396,118 @@ describe('live-stream SSE parsing and lifecycle', () => {
 
     await flushMicrotasks()
     expect(onSnapshotRequired).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushMicrotasks()
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).not.toContain('after=')
+
+    ac.abort()
+    stop()
+  })
+
+  it('does not advance reconnect cursor until consumer calls ack()', async () => {
+    vi.useFakeTimers()
+    const calls: string[] = []
+    const pendingAcks: Array<(() => void) | undefined> = []
+
+    const fetcher = vi.fn(async (path: string) => {
+      calls.push(path)
+      if (calls.length === 1) {
+        const { stream } = createChunkStream(
+          [
+            ': connected\n\n',
+            'id: 9:1\nevent: log\ndata: {"id":"log_1","requestId":"req_1","createdAt":"2026-12-19T10:00:00Z"}\n\n',
+          ],
+          true
+        )
+        return new Response(stream, { status: 200 })
+      }
+      if (calls.length === 2) {
+        const { stream } = createChunkStream(
+          [
+            ': connected\n\n',
+            'id: 9:2\nevent: log\ndata: {"id":"log_2","requestId":"req_2","createdAt":"2026-12-19T10:00:01Z"}\n\n',
+          ],
+          true
+        )
+        return new Response(stream, { status: 200 })
+      }
+      const { stream } = createChunkStream([': connected\n\n'], false)
+      return new Response(stream, { status: 200 })
+    })
+
+    const ac = new AbortController()
+    const stop = startUsageLogsStream({
+      filters: {},
+      signal: ac.signal,
+      fetcher,
+      random: () => 0.5,
+      onRows: (_rows, _cursor, ack?: () => void) => {
+        pendingAcks.push(ack)
+      },
+      onStatus: () => {},
+      onSnapshotRequired: () => {},
+    })
+
+    // Attempt 1 received id 9:1 but did NOT ack -> reconnect must NOT send after=9:1
+    await flushMicrotasks()
+    expect(pendingAcks).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushMicrotasks()
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).not.toContain('after=')
+
+    // Attempt 2 received id 9:2 and DOES ack -> reconnect MUST send after=9:2
+    expect(pendingAcks).toHaveLength(2)
+    expect(typeof pendingAcks[1]).toBe('function')
+    pendingAcks[1]?.()
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushMicrotasks()
+    expect(calls).toHaveLength(3)
+    expect(calls[2]).toContain('after=9%3A2')
+
+    ac.abort()
+    stop()
+  })
+
+  it('discards pre-gap rows and cursor when snapshot_required arrives in the same chunk', async () => {
+    vi.useFakeTimers()
+    const calls: string[] = []
+    const onRows = vi.fn()
+    const onSnapshotRequired = vi.fn()
+
+    const fetcher = vi.fn(async (path: string) => {
+      calls.push(path)
+      if (calls.length === 1) {
+        const { stream } = createChunkStream(
+          [
+            ': connected\n\n' +
+              'id: 5:1\nevent: log\ndata: {"id":"log_stale","requestId":"req_stale","createdAt":"2026-12-19T10:00:00Z"}\n\n' +
+              'event: snapshot_required\ndata: {"code":"snapshot_required"}\n\n',
+          ],
+          true
+        )
+        return new Response(stream, { status: 200 })
+      }
+      const { stream } = createChunkStream([': connected\n\n'], false)
+      return new Response(stream, { status: 200 })
+    })
+
+    const ac = new AbortController()
+    const stop = startUsageLogsStream({
+      filters: {},
+      signal: ac.signal,
+      fetcher,
+      random: () => 0.5,
+      onRows,
+      onStatus: () => {},
+      onSnapshotRequired,
+    })
+
+    await flushMicrotasks()
+    expect(onSnapshotRequired).toHaveBeenCalledTimes(1)
+    expect(onRows).not.toHaveBeenCalled()
 
     await vi.advanceTimersByTimeAsync(1000)
     await flushMicrotasks()

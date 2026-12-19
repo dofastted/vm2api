@@ -404,19 +404,8 @@
   .animate-prompt-layer-in,
   .animate-prompt-json-in,
   .animate-vm-row-detail-in,
-  .animate-logs-live-enter,
-  [data-logs-table]
-    [data-logs-row][data-live-enter='enter']
-    > [data-logs-row-inner] {
+  .animate-logs-live-enter {
     animation: none;
-  }
-  [data-logs-table] [data-logs-row] {
-    transition: none;
-  }
-  [data-logs-table] [data-logs-row][data-live-enter]::after {
-    animation: none;
-    opacity: 0.55;
-    transition: opacity 0s 1.6s;
   }
   .prompt-sliding-thumb,
   .prompt-sliding-thumb[data-animate='true'],
@@ -994,6 +983,26 @@
 [data-logs-table] [data-logs-row][data-live-enter='fail']::after {
   background: var(--logs-live-flash-fail);
   animation: logs-live-flash var(--motion-live-flash-settle) ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-logs-table] [data-logs-row] {
+    transition: none;
+  }
+  [data-logs-table]
+    [data-logs-row][data-live-enter='enter']
+    > [data-logs-row-inner] {
+    animation: none;
+  }
+  [data-logs-table] [data-logs-row][data-live-enter]::after,
+  [data-logs-table] [data-logs-row][data-live-enter='enter']::after,
+  [data-logs-table] [data-logs-row][data-live-enter='settle']::after,
+  [data-logs-table] [data-logs-row][data-live-enter='warn']::after,
+  [data-logs-table] [data-logs-row][data-live-enter='fail']::after {
+    animation: none;
+    opacity: 0.55;
+    transition: opacity 0s 1.6s;
+  }
 }
 
 [data-logs-table]
