@@ -22,9 +22,11 @@ export default defineConfig({
   build: {
     rolldownOptions: {
       output: {
-        // Stable vendor groups for long-lived browser caching, plus entry-aware
-        // merging for small shared UI modules. Keep routeTree/routes out of
-        // common-initial so lazy route hash changes do not cascade.
+        // Stable vendor groups for long-lived browser caching. Split Radix and
+        // Lucide into $initial vs entry-aware chunks so lightweight/public
+        // routes only download primitives they actually import. Keep
+        // routeTree/routes out of common-initial so lazy route hash changes do
+        // not cascade.
         codeSplitting: {
           groups: [
             {
@@ -38,13 +40,29 @@ export default defineConfig({
               priority: 20,
             },
             {
+              name: 'vendor-radix-initial',
+              tags: ['$initial'],
+              test: /[\\/]node_modules[\\/](?:@radix-ui|radix-ui)[\\/]/,
+              priority: 16,
+            },
+            {
               name: 'vendor-radix',
               test: /[\\/]node_modules[\\/](?:@radix-ui|radix-ui)[\\/]/,
+              entriesAware: true,
+              entriesAwareMergeThreshold: 8 * 1024,
               priority: 15,
+            },
+            {
+              name: 'vendor-lucide-initial',
+              tags: ['$initial'],
+              test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+              priority: 11,
             },
             {
               name: 'vendor-lucide',
               test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+              entriesAware: true,
+              entriesAwareMergeThreshold: 4 * 1024,
               priority: 10,
             },
             {
@@ -55,18 +73,6 @@ export default defineConfig({
                 !/[\\/]src[\\/](?:main\.tsx|routeTree\.gen\.ts)$/.test(id) &&
                 !/[\\/]src[\\/]routes[\\/]/.test(id),
               priority: 8,
-            },
-            {
-              name: 'app-ui',
-              test: (id) =>
-                /[\\/]src[\\/]components[\\/]/.test(id) &&
-                !/(?:calendar|chart|command|form|input-otp|novnc-viewer|ws-terminal|model-vendor-icon)\.tsx$/.test(
-                  id
-                ) &&
-                !/[\\/]data-table[\\/]/.test(id),
-              entriesAware: true,
-              entriesAwareMergeThreshold: 16 * 1024,
-              priority: 5,
             },
           ],
         },
