@@ -507,6 +507,12 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     let sessions = live_seat_sessions(node);
     let in_flight = num0(node.get("in_flight"));
     let used = match nn(node.get("active_sessions")) {
+        _ if default_main_pool == "openai"
+            && nn(node.get("online_sessions")).is_some()
+            && nn(node.get("held_sessions")).is_some() =>
+        {
+            num0(node.get("online_sessions")) + num0(node.get("held_sessions"))
+        }
         Some(v) => num0(Some(v)),
         None => sessions.len() as f64,
     };

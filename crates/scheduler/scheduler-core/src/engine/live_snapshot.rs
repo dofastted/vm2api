@@ -179,9 +179,7 @@ impl SchedulerEngine {
                             .cmp(&a.inflight)
                             .then_with(|| a.session_id.cmp(&b.session_id))
                     });
-                    let occupied_sessions_count = st
-                        .occupied_seat_count_at(now)
-                        .saturating_add(codex_recent_count);
+                    let occupied_sessions_count = st.occupied_seat_count_at(now);
                     let occupied_primary_count = st
                         .occupied_primary_seat_count_at(now)
                         .saturating_add(codex_recent_count);
@@ -230,7 +228,8 @@ impl SchedulerEngine {
                         held_sessions: Some(
                             occupied_sessions_count.saturating_sub(st.online_root_count()),
                         ),
-                        active_sessions: occupied_sessions_count,
+                        // Legacy clients include recent history in the list total.
+                        active_sessions: occupied_sessions_count.saturating_add(codex_recent_count),
                         max_sessions: cap.max_sessions,
                         active_primary_sessions: occupied_primary_count,
                         max_primary_sessions: max_primary,

@@ -760,6 +760,30 @@ async fn online_shrink_trims_each_successful_release() {
 }
 
 #[tokio::test]
+async fn codex_recent_history_never_reserves_a_seat() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    let mut cfg = codex_boot(1);
+    cfg.config_snapshot.pools[0].session_sticky_enabled = false;
+    engine.bootstrap(cfg);
+    for id in ["P", "Q"] {
+        turn(&engine, codex_request(id, None), ReleaseOutcome::Ok).await;
+    }
+    let recent = &engine.live_snapshot().nodes[0];
+    assert_eq!(recent.active_sessions, 2);
+    assert_eq!(
+        (recent.online_sessions, recent.held_sessions),
+        (Some(0), Some(0))
+    );
+    engine.acquire(codex_request("R", None)).await.unwrap();
+    let active = &engine.live_snapshot().nodes[0];
+    assert_eq!(active.active_sessions, 3);
+    assert_eq!(
+        (active.online_sessions, active.held_sessions),
+        (Some(1), Some(0))
+    );
+}
+
+#[tokio::test]
 async fn codex_unlimited_window_counts_and_expires_300_sessions() {
     let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
     let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());

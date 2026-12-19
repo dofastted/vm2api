@@ -353,7 +353,10 @@ export function vmSessionOccupancy(vm: Vm): VmSessionOccupancy | null {
     }
   }
   if (isCodexVm(vm)) {
-    const used = Number(vm.sessions?.active ?? vm.session_active ?? 0) || 0
+    const used =
+      vm.online_sessions != null && vm.held_sessions != null
+        ? vm.online_sessions + vm.held_sessions
+        : Number(vm.sessions?.active ?? vm.session_active ?? 0) || 0
     const rawMax =
       Number(vm.sessions?.max ?? vm.session_max ?? vm.max_sessions ?? 0) || 0
     const max = rawMax > 0 ? rawMax : null
