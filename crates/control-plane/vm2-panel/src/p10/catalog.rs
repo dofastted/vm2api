@@ -370,6 +370,17 @@ async fn pricing_overrides(State(state): State<PanelState>, body: Body) -> Respo
     let price = body.get("price").cloned().unwrap_or(Value::Null);
     let pc = need!(d.prices, "price_catalog_unavailable");
     if let Err(message) = pc.set_override(&key, &price) {
+        if message == "image_config_conflict" || message == "price_catalog_unavailable" {
+            let status = if message == "image_config_conflict" {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            return json(
+                status,
+                &json!({"ok":false,"error":{"code":message,"message":"Price catalog could not be updated"}}),
+            );
+        }
         return json(
             StatusCode::BAD_REQUEST,
             &json!({ "ok": false, "error": { "code": "invalid_price", "message": message } }),

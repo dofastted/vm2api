@@ -630,6 +630,10 @@ fn key_failure(e: KeyError, default_code: Option<&str>) -> Response {
 
 fn store_err(e: vm2_store::StoreError) -> KeyError {
     match e {
+        vm2_store::StoreError::Rejected {
+            code: code @ ("image_billing_inflight" | "image_key_binding_conflict"),
+            message,
+        } => KeyError::new(code, message).with_status(409),
         vm2_store::StoreError::Rejected { code, message } => KeyError::new(code, message),
         other => {
             let code = other.sqlstate().map(str::to_owned);
@@ -1220,6 +1224,7 @@ async fn delete_key(
     match data.store.api_keys().remove(&id).await {
         Ok(true) => {}
         Ok(false) => return not_found(),
+        Err(e @ vm2_store::StoreError::Rejected { .. }) => return key_failure(store_err(e), None),
         Err(_) => return crate::response::internal_error(),
     }
     // `try { deleteBindingsForKey } catch {}`
@@ -1827,6 +1832,16 @@ async fn apply_update(
             set(&mut rec, "status", json!("active"));
         }
     }
+    if current["key_mode"] == "image_only" {
+        let record = coerce_record(&Value::Object(rec))?;
+        let updated = data
+            .store
+            .api_keys()
+            .update_metadata(&record, p("reset_quota") == Some(&Value::Bool(true)))
+            .await
+            .map_err(store_err)?;
+        return Ok(updated.as_ref().map(rec_json));
+    }
     let current_v = Value::Object(rec.clone());
     let tier = ks::normalize_multi_tier_key_config(patch, true, Some(&current_v))?;
     set(&mut rec, "category", json!(tier.category));
@@ -1909,6 +1924,33 @@ async fn update_key(
     let body = read_json_body(body, API_KEY_BODY_MAX)
         .await
         .unwrap_or_else(|_| json!({}));
+    if current["key_mode"] == "image_only"
+        && body.as_object().is_some_and(|m| {
+            !m.is_empty()
+                && m.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "quota"
+                            | "quota_requests"
+                            | "rate_limit_5h"
+                            | "rate_limit_1d"
+                            | "rate_limit_7d"
+                            | "reset_quota"
+                            | "status"
+                    )
+                })
+        })
+        && auth.identity().role.as_str() == "admin"
+    {
+        return match apply_update(data, &current, &body).await {
+            Ok(Some(updated)) => json(
+                StatusCode::OK,
+                &json!({"ok":true,"item":public_key_view(&updated,false,data)}),
+            ),
+            Ok(None) => not_found(),
+            Err(e) => key_failure(e, None),
+        };
+    }
     if image_key_issuance_blocked(&body) || current["key_mode"] == "image_only" {
         return image_key_not_ready();
     }

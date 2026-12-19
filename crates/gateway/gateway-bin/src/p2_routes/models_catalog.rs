@@ -965,8 +965,10 @@ pub(crate) async fn image_models_response(
             return response;
         }
     };
+    let now = vm2_jscompat::time::now_millis() as i64;
     let mut models = super::image_routes::visible_image_models(key, &snapshot)
         .into_iter()
+        .filter(|spec| dp.price_catalog.image_quote(key, spec, 1, now).is_some())
         .filter(|spec| !google_only || spec.provider == ImageProvider::Google);
     let render = |spec: &gateway_ir::ImageModelSpec| {
         if google_only {

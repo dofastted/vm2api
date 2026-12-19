@@ -294,6 +294,7 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
                 vm_owner_user_id TEXT,
                 image_model TEXT,
                 image_usage TEXT,
+                image_billing_snapshot JSONB,
                 image_input_tokens BIGINT,
                 image_output_tokens BIGINT,
                 image_cost DOUBLE PRECISION,
