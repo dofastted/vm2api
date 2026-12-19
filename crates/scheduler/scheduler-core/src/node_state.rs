@@ -314,6 +314,13 @@ pub struct QuotaSample {
     pub sampled_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CodexPanelSample {
+    /// (value, ingress time) for the two independently sampled fields.
+    pub used: Option<(f32, u64)>,
+    pub reset: Option<(u64, u64)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct NodeMutable {
     // Telemetry state (updated in-place via /nodes/telemetry without ArcSwap rebuild)

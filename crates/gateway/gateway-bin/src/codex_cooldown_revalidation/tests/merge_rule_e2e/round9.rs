@@ -128,6 +128,48 @@ async fn extra4703_rev_delete() {
 }
 
 #[tokio::test]
+async fn extra4703_panel_reset() {
+    let _guard = PG_SLOT.lock().await;
+    let now = CLOCK_T0 + 2000;
+    let pg = fresh_database(now).await;
+    let vm = codex_vm_with_account("fake-a");
+    let (engine, clock) = boot_standby(&vm, None, CLOCK_T0);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut tap = stream_tap(&engine, &tx);
+    let mut row = None;
+    for (i, primary) in [
+        json!({"window_minutes":300,"used_percent":30,"reset_at":1800003600}),
+        json!({"window_minutes":300,"reset_at":1800004200}),
+        json!({"window_minutes":300,"used_percent":100}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        clock.set(CLOCK_T0 + i as u64 * 1000);
+        stream_frame(&mut tap, json!({"primary":primary}));
+        flush_test_frames(&engine, pg.as_ref(), &mut row, drain(&mut rx)).await;
+    }
+    let saved = committed(pg.as_ref(), &mut row).await;
+    let mut view = vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, Some(&saved), now as f64);
+    let account = vm2_schedcfg::codex::resolve_codex_account_session_key(&view);
+    crate::cp_wire::panel::apply_codex_samples(
+        &mut view,
+        engine.codex_panel_samples(NODE_KEY, &account),
+        now as f64,
+    );
+    let win = view["codex"]["usage"]["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == "5h")
+        .unwrap();
+    assert_eq!(
+        scheduler_proto::codex_quota::parse_sample_time(&win["reset_at"]),
+        Some(CLOCK_T0 + 4200000)
+    );
+}
+
+#[tokio::test]
 async fn extra4703_grant() {
     let _guard = PG_SLOT.lock().await;
     let _pg = fresh_database(CLOCK_T0).await;

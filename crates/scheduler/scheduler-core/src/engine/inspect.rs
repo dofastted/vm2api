@@ -35,6 +35,26 @@ impl SchedulerEngine {
         st.quota_samples
     }
 
+    pub fn codex_panel_samples(
+        &self,
+        key: &str,
+        account: &str,
+    ) -> [crate::node_state::CodexPanelSample; 2] {
+        use crate::node_state::CodexPanelSample;
+        let Some(rt) = self.nodes.get(key) else {
+            return Default::default();
+        };
+        let st = rt.inner.lock();
+        if st.quota_sample_account.as_deref() != Some(account) {
+            return Default::default();
+        }
+        let resets = [st.quota_reset_5h_at_ms, st.quota_reset_7d_at_ms];
+        std::array::from_fn(|i| CodexPanelSample {
+            used: st.quota_samples[i].map(|s| (s.used_pct, s.sampled_ms)),
+            reset: resets[i].zip(st.quota_reading_sampled_ms[i + 3]),
+        })
+    }
+
     /// The node's passive Codex frame counter and per-field reading origins. Read right after a
     /// frame was applied (under the caller's per-slot ordering lock), they name the fields that
     /// frame installed: those whose origin is `Local` above the counter read before it.

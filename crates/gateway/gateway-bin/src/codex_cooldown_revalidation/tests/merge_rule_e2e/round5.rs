@@ -863,7 +863,7 @@ pub(super) fn panel_windows(
 ) -> (Option<f64>, Option<f64>) {
     let mut view = vm2_schedcfg::codex::merge_codex_runtime_into_vm(vm, persisted, now as f64);
     let account = vm2_schedcfg::codex::resolve_codex_account_session_key(&view);
-    let samples = engine.node_quota_samples(NODE_KEY, &account);
+    let samples = engine.codex_panel_samples(NODE_KEY, &account);
     crate::cp_wire::panel::apply_codex_samples(&mut view, samples, now as f64);
     let pct = |id: &str| {
         view["codex"]["usage"]["windows"]
