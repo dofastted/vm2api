@@ -739,6 +739,10 @@ impl SchedulerEngine {
             }
         }
 
+        for node in &self.config.load().raw.nodes {
+            self.trim_idle_capacity(&node.node_key, now);
+        }
+
         for wm in sticky_reset_watermarks {
             if wm.scope_key.is_empty()
                 || wm.reset_generation == 0
@@ -846,6 +850,37 @@ impl SchedulerEngine {
         out
     }
 
+    fn trim_idle_capacity(&self, node: &NodeKey, now: u64) {
+        let config = self.config.load();
+        let Some(cfg) = config.get_node(node) else {
+            return;
+        };
+        let cap = &cfg.capacity;
+        let Some(rt) = self.nodes.get(node) else {
+            return;
+        };
+        let mut st = rt.inner.lock();
+        let mut evicted = Vec::new();
+        while (cap.max_sessions > 0 && st.occupied_seat_count_at(now) > cap.max_sessions)
+            || cap
+                .max_primary_sessions
+                .is_some_and(|max| st.occupied_primary_seat_count_at(now) > max)
+        {
+            let Some(key) = st.evict_oldest_idle_held_seat(now, true) else {
+                break;
+            };
+            evicted.push(key);
+        }
+        if !evicted.is_empty() {
+            st.sync_fast(&rt.fast);
+        }
+        drop(st);
+        drop(rt);
+        for key in evicted {
+            self.revoke_idle_start(node, &key);
+        }
+    }
+
     /// `/internal/v1/config/sync`: Atomic higher-version snapshot replacement via `ArcSwap`.
     pub fn sync_config(&self, mut req: ConfigSyncRequest) -> ConfigSyncResponse {
         let now = self.now_ms();
@@ -913,6 +948,7 @@ impl SchedulerEngine {
         let mut health_locked_evict_nodes: SmallVec<[NodeKey; 4]> = SmallVec::new();
         for (nk, node_type, max_conc, provider) in merged_nodes {
             let rt = self.get_or_ensure_node_state(&nk);
+            let mut revoked = Vec::new();
             let was_locked = {
                 let mut st = rt.inner.lock();
                 let config = self.config.load();
@@ -931,12 +967,22 @@ impl SchedulerEngine {
                         .min(seat.last_seen_ms.saturating_add(pool.idle_window_ms()));
                     seat.held_until_ms > now
                 };
-                st.held_seats.retain(|key, seat| trim(key, seat, true));
+                st.held_seats.retain(|key, seat| {
+                    let keep = trim(key, seat, true);
+                    if !keep {
+                        revoked.push(key.clone());
+                    }
+                    keep
+                });
                 st.codex_recent_sessions
                     .retain(|key, seat| trim(key, seat, false));
                 st.sync_fast(&rt.fast);
                 st.dataplane_locked_unschedulable
             };
+            for key in revoked {
+                self.revoke_idle_start(&nk, &key);
+            }
+            self.trim_idle_capacity(&nk, now);
             rt.apply_config_sync(max_conc);
             if self
                 .replay_enforced_health_verdict(&nk, node_type, &cred_health_policy, now)

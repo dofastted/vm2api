@@ -53,7 +53,9 @@ async fn grandchildren_charge_the_original_root() {
         engine.bootstrap(boot(limit));
         let parent = engine.acquire(request("A", "P", None)).await.unwrap();
         if limit == 1 {
-            engine.commit(scheduler_proto::CommitRequest { lease_id: parent.lease_id });
+            engine.commit(scheduler_proto::CommitRequest {
+                lease_id: parent.lease_id,
+            });
         }
         engine.acquire(request("A", "C", Some("P"))).await.unwrap();
         engine.acquire(request("A", "G", Some("C"))).await.unwrap();
@@ -66,13 +68,30 @@ async fn grandchildren_charge_the_original_root() {
 
 async fn turn(engine: &SchedulerEngine, req: AcquireRequest, outcome: ReleaseOutcome) -> NodeKey {
     let lease = engine.acquire(req).await.unwrap();
-    assert!(engine.commit(scheduler_proto::CommitRequest { lease_id: lease.lease_id.clone() }).committed);
-    assert!(engine.release(ReleaseRequest { lease_id: lease.lease_id, outcome, ..Default::default() }).released);
+    assert!(
+        engine
+            .commit(scheduler_proto::CommitRequest {
+                lease_id: lease.lease_id.clone()
+            })
+            .committed
+    );
+    assert!(
+        engine
+            .release(ReleaseRequest {
+                lease_id: lease.lease_id,
+                outcome,
+                ..Default::default()
+            })
+            .released
+    );
     lease.selected_node.node_key
 }
 
 fn restart(engine: &SchedulerEngine, mut boot: BootstrapRequest) -> SchedulerEngine {
-    boot.active_sticky_bindings = engine.drain_persistence(DrainRequest::default()).unwrap().sticky_upserts;
+    boot.active_sticky_bindings = engine
+        .drain_persistence(DrainRequest::default())
+        .unwrap()
+        .sticky_upserts;
     let next = SchedulerEngine::new(EngineOptions::default());
     next.bootstrap(boot);
     next
@@ -86,7 +105,10 @@ async fn same_name_callers_drain_and_restart_independently() {
         turn(&engine, request("A", "P", None), ReleaseOutcome::Ok).await;
         turn(&engine, request("B", "P", None), outcome).await;
         assert_eq!(engine.live_snapshot().nodes[0].held_sessions, held);
-        assert_eq!(restart(&engine, boot(3)).live_snapshot().nodes[0].held_sessions, held);
+        assert_eq!(
+            restart(&engine, boot(3)).live_snapshot().nodes[0].held_sessions,
+            held
+        );
     }
 }
 
@@ -102,9 +124,109 @@ async fn overloaded_turn_unbinds_only_its_caller() {
     req.request_id = "overload".into();
     let lease = engine.acquire(req).await.unwrap();
     engine.release(ReleaseRequest {
-        lease_id: lease.lease_id, outcome: ReleaseOutcome::Error, http_status: Some(529),
-        error_class: Some(scheduler_proto::ErrorClass::Overloaded529), ..Default::default()
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(529),
+        error_class: Some(scheduler_proto::ErrorClass::Overloaded529),
+        ..Default::default()
     });
     assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 2);
-    assert_eq!(restart(&engine, boot(3)).live_snapshot().nodes[0].held_sessions, 2);
+    assert_eq!(
+        restart(&engine, boot(3)).live_snapshot().nodes[0].held_sessions,
+        2
+    );
+}
+
+#[tokio::test]
+async fn evicted_seat_stays_revoked_and_restore_trims_to_capacity() {
+    for limit in [1, 2] {
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        engine.bootstrap(boot(limit));
+        for id in ["P", "Q"] {
+            turn(&engine, request("A", id, None), ReleaseOutcome::Ok).await;
+        }
+        let rows = engine
+            .drain_persistence(DrainRequest::default())
+            .unwrap()
+            .sticky_upserts;
+        assert_eq!(
+            rows.iter().filter(|s| s.idle_since_ms > Some(0)).count(),
+            limit as usize
+        );
+        let next = SchedulerEngine::new(EngineOptions::default());
+        next.bootstrap(BootstrapRequest {
+            active_sticky_bindings: rows,
+            ..boot(1)
+        });
+        let node = &next.live_snapshot().nodes[0];
+        assert_eq!(node.held_sessions, 1);
+        assert_eq!(node.sessions[0].session_id, "Q");
+    }
+}
+
+#[tokio::test]
+async fn last_abort_clears_idle_start_before_commit_and_after_overlap() {
+    for overlap in [false, true] {
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        engine.bootstrap(boot(1));
+        let first = engine.acquire(request("A", "P", None)).await.unwrap();
+        engine.commit(scheduler_proto::CommitRequest {
+            lease_id: first.lease_id.clone(),
+        });
+        let finish = || {
+            engine.release(ReleaseRequest {
+                lease_id: first.lease_id.clone(),
+                outcome: ReleaseOutcome::Ok,
+                ..Default::default()
+            })
+        };
+        if !overlap {
+            finish();
+        }
+        let mut req = request("A", "P", None);
+        req.request_id = "abort".into();
+        req.skip_session_gate = overlap;
+        let second = engine.acquire(req).await.unwrap();
+        if overlap {
+            engine.commit(scheduler_proto::CommitRequest {
+                lease_id: second.lease_id.clone(),
+            });
+            finish();
+        }
+        engine.release(ReleaseRequest {
+            lease_id: second.lease_id,
+            outcome: ReleaseOutcome::Aborted,
+            ..Default::default()
+        });
+        assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 0);
+        assert_eq!(
+            restart(&engine, boot(1)).live_snapshot().nodes[0].held_sessions,
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn disabled_then_restored_window_does_not_revive_a_seat() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(boot(1));
+    turn(&engine, request("A", "P", None), ReleaseOutcome::Ok).await;
+    for (version, window) in [(2, 0), (3, 30)] {
+        let mut config = boot(1).config_snapshot;
+        config.config_version = version;
+        config.pools[0].unbound_idle_first_window_seconds = window;
+        assert!(
+            engine
+                .sync_config(scheduler_proto::ConfigSyncRequest {
+                    config_version: version,
+                    config_snapshot: config
+                })
+                .applied
+        );
+        assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 0);
+    }
+    assert_eq!(
+        restart(&engine, boot(1)).live_snapshot().nodes[0].held_sessions,
+        0
+    );
 }

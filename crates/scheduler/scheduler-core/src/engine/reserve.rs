@@ -221,6 +221,7 @@ impl SchedulerEngine {
             .unwrap_or(node.sub_weight)
             .clamp(1, 1000);
 
+        let mut evicted = Vec::new();
         let (lease_id, daily_check_info) = {
             let mut st = rt.inner.lock();
 
@@ -412,13 +413,13 @@ impl SchedulerEngine {
                 if !dry_run && need_evict_primary {
                     if let Some(max_primary) = cap.max_primary_sessions {
                         while st.occupied_primary_seat_count_at(now) >= max_primary {
-                            st.evict_oldest_idle_held_seat(now, true)?;
+                            evicted.push(st.evict_oldest_idle_held_seat(now, true)?);
                         }
                     }
                 }
                 if !dry_run && need_evict_any && cap.max_sessions > 0 {
                     while st.occupied_seat_count_at(now) >= cap.max_sessions {
-                        st.evict_oldest_idle_held_seat(now, false)?;
+                        evicted.push(st.evict_oldest_idle_held_seat(now, false)?);
                     }
                 }
             }
@@ -474,6 +475,9 @@ impl SchedulerEngine {
             };
             (lease_id, (daily_limit, node_daily_used))
         }; // `NodeMutable` lock released!
+        for key in evicted {
+            self.revoke_idle_start(&node.node_key, &key);
+        }
 
         // Disarm the raw CAS guard now that `st` and `rt.fast` are in lockstep;
         // if daily ledger fails below, we roll back BOTH `st` and `rt.fast` cleanly.

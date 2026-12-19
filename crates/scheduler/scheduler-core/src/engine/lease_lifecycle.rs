@@ -850,6 +850,9 @@ impl SchedulerEngine {
                 if removed {
                     st.sync_fast(&rt.fast);
                 }
+                drop(st);
+                drop(rt);
+                self.revoke_idle_start(node_key, session_key);
             }
         }
     }

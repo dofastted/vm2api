@@ -15,6 +15,25 @@ use scheduler_proto::{
 use std::collections::BTreeMap;
 
 impl SchedulerEngine {
+    // Call after releasing the node lock. A concurrent successful turn may already
+    // have replaced the victim, so check both the serving VM and current seat.
+    pub(super) fn revoke_idle_start(&self, node: &NodeKey, key: &ScopedSessionKey) {
+        let Some(mut stick) = self.session_sticks.get_mut(key) else {
+            return;
+        };
+        if stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node) != node
+            || stick.idle_since_ms == Some(0)
+            || self
+                .nodes
+                .get(node)
+                .is_some_and(|rt| rt.inner.lock().held_seats.contains_key(key))
+        {
+            return;
+        }
+        stick.idle_since_ms = Some(0);
+        self.delta_ring.record_sticky_upsert(stick.to_dto(key));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_latest_session_stick(
         &self,
@@ -60,13 +79,7 @@ impl SchedulerEngine {
         }
         if let Some(rt) = self.nodes.get(node_key) {
             let mut st = rt.inner.lock();
-            st.record_recent_session(
-                key,
-                machine_id,
-                last_seen_ms,
-                expires_at_ms,
-                &rt.fast,
-            );
+            st.record_recent_session(key, machine_id, last_seen_ms, expires_at_ms, &rt.fast);
         }
     }
 
