@@ -573,7 +573,8 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     }
 
-    if let Some(qh) = &failure.quota_headers
+    if lease.node_type != NodeType::CodexVm
+        && let Some(qh) = &failure.quota_headers
         && !qh.skip_live_telemetry
     {
         apply_quota_headers(&node_rt, qh);
