@@ -3388,6 +3388,11 @@ mod tests {
 
     #[test]
     fn codex_extra_route_telemetry_records_quota_headers_and_runtime_persist_event() {
+        check_codex_extra_telemetry(None);
+        check_codex_extra_telemetry(Some("openai:fake-quota-owner"));
+    }
+
+    fn check_codex_extra_telemetry(account: Option<&str>) {
         use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
         use gateway_store::{
             ApiEndpointRecord, ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit,
@@ -3494,7 +3499,7 @@ mod tests {
                     quota_override: None,
                     model_allowlist: Vec::new(),
                     active_hours_window: None,
-                    account_session_key: None,
+                    account_session_key: account.map(CompactString::from),
                     has_spendable_credits: None,
                     codex_credits_expires_at_ms: None,
                     codex_credits_balance: None,
@@ -3591,8 +3596,14 @@ mod tests {
         assert_eq!(events[0].vm_id, "vm-rt-1");
         assert_eq!(events[0].used_5h_pct, Some(64.0));
         assert_eq!(events[0].used_7d_pct, Some(28.0));
-        assert!(events[0].passive_gens[0] > 0);
-        assert!(events[0].passive_gens[1] > 0);
+        assert_eq!(events[0].account_key, account.unwrap_or_default());
+        if account.is_some() {
+            assert!(events[0].passive_gens[0] > 0);
+            assert!(events[0].passive_gens[1] > 0);
+            assert_eq!(events[0].passive_gens[0], events[0].passive_gens[1]);
+        } else {
+            assert_eq!(events[0].passive_gens, [0; 5]);
+        }
 
         let snap = engine.live_snapshot();
         let node = snap.nodes.iter().find(|n| n.node_key == nk).unwrap();
