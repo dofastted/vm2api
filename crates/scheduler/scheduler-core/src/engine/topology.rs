@@ -1013,7 +1013,16 @@ impl SchedulerEngine {
         source: TelemetrySource,
         req: TelemetryBatchRequest,
     ) -> TelemetryBatchResponse {
-        let now = self.now_ms();
+        self.update_telemetry_from_at(source, req, self.now_ms())
+    }
+
+    /// Passive Codex readings use the ingress clock for parsing, admission and persistence.
+    pub fn update_telemetry_from_at(
+        &self,
+        source: TelemetrySource,
+        req: TelemetryBatchRequest,
+        now: u64,
+    ) -> TelemetryBatchResponse {
         let snap = self.config.load();
         let daily_tz = snap
             .raw

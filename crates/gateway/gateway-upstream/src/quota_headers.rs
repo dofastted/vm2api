@@ -2545,7 +2545,18 @@ pub fn apply_upstream_response_telemetry(
     headers: &HeaderMap,
     body_snippet: Option<&str>,
 ) -> Option<TelemetryBatchResponse> {
-    let now_ms = engine.now_ms();
+    apply_response_at(engine, node_key, status, headers, body_snippet, None)
+}
+
+pub(crate) fn apply_response_at(
+    engine: &SchedulerEngine,
+    node_key: NodeKey,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+    sampled_ms: Option<u64>,
+) -> Option<TelemetryBatchResponse> {
+    let now_ms = sampled_ms.unwrap_or_else(|| engine.now_ms());
     let signals = parse_passive_upstream_signals(status, headers, body_snippet, now_ms);
 
     let util_5h = signals.quota.quota_util_5h_pct.or(if signals.rejected_5h {
@@ -2661,12 +2672,13 @@ pub fn apply_upstream_response_telemetry(
         ..Default::default()
     };
 
-    Some(engine.update_telemetry_from(
+    Some(engine.update_telemetry_from_at(
         TelemetrySource::DataPlane,
         TelemetryBatchRequest {
             source: TelemetrySource::DataPlane,
             nodes: vec![upd],
         },
+        sampled_ms.unwrap_or_else(|| engine.now_ms()),
     ))
 }
 

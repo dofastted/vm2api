@@ -481,18 +481,19 @@ impl FailoverRunner {
         body_snippet: Option<&str>,
     ) {
         let _order = codex_quota_order_lock(vm_id);
+        let now_ms = self.engine.now_ms();
         let before = self.engine.codex_quota_origins(node_key.as_str()).0;
-        let _ = apply_upstream_response_telemetry(
+        let _ = crate::quota_headers::apply_response_at(
             &self.engine,
             node_key.clone(),
             status,
             headers,
             body_snippet,
+            Some(now_ms),
         );
         let Some(ref hook) = self.codex_runtime_persist_hook else {
             return;
         };
-        let now_ms = self.engine.now_ms();
         if let Some(mut ev) =
             extract_codex_runtime_persist_event(vm_id, status, headers, body_snippet, now_ms)
         {
@@ -543,12 +544,13 @@ impl FailoverRunner {
                 }
                 let _order = codex_quota_order_lock(&vm_id);
                 let before = engine.codex_quota_origins(node_key.as_str()).0;
-                let _ = apply_upstream_response_telemetry(
+                let _ = crate::quota_headers::apply_response_at(
                     &engine,
                     node_key.clone(),
                     StatusCode::OK,
                     headers,
                     None,
+                    Some(now_ms),
                 );
                 if let Some(hook) = hook.as_ref()
                     && let Some(mut ev) = extract_codex_runtime_persist_event(
