@@ -25,6 +25,7 @@ pub(crate) async fn flush_test_frames(
             &mut pending,
             None,
             &Arc::default(),
+            &Arc::default(),
             &mut None,
         )
         .await;
