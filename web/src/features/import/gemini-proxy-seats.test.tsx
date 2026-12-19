@@ -195,7 +195,7 @@ function client(
       models: [],
     })),
   })
-  c.setQueryData(['panel', 'gemini-egress-options'], {
+  c.setQueryData(['panel', 'proxies'], {
     proxies,
     ...(bindLimitGemini != null
       ? { config: { bind_limit_gemini: bindLimitGemini } }

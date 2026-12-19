@@ -10,7 +10,8 @@ import {
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
-import type { Vm } from '@/types/panel-vm'
+import type { PoolBriefRef } from '@/types/panel-pools'
+import type { Vm, VmProxySnap } from '@/types/panel-vm'
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
@@ -24,6 +25,7 @@ import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
+import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -59,6 +61,7 @@ import {
   GeminiStartupStatus,
   geminiInventoryOptions,
   geminiPayloadIssue,
+  type GeminiEnvironment,
 } from '@/features/import/gemini-environments'
 import { geminiResource } from '@/features/import/gemini-operations'
 import { buildNodePoolsIndex } from '@/features/pools/node-pool-badges'
@@ -78,7 +81,12 @@ import {
   type VmDeleteResult,
 } from '@/features/vm/delete-vm'
 import { FleetPulse } from '@/features/vm/fleet-pulse'
-import { geminiSlot } from '@/features/vm/gemini-slot'
+import {
+  buildProxyMap,
+  geminiSlot,
+  geminiSlotExpiryEpoch,
+  hasGeminiPendingExpiry,
+} from '@/features/vm/gemini-slot'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
@@ -472,37 +480,137 @@ export function VmListPage() {
       (!geminiInventory.available ||
         !!geminiPayloadIssue(geminiInventory) ||
         !!geminiInventory.oauth_runtime_issue))
-  const poolsByNode = buildNodePoolsIndex(
-    isAdmin ? schedulerPools.data : undefined
+  const proxyById = useMemo(
+    () => buildProxyMap(proxies.data?.proxies),
+    [proxies.data?.proxies]
   )
-  const rawSlots = geminiInventory?.available
-    ? [
-        ...vms,
-        ...geminiInventory.environments.map((environment) =>
-          geminiSlot(environment, geminiInventory, proxies.data?.proxies)
-        ),
-      ]
-    : vms
-  const slots = poolsByNode.size
-    ? rawSlots.map((slot) => {
-        const pools = poolsByNode.get(slot.id)
-        return pools?.length ? { ...slot, pools } : slot
+  const poolsByNode = useMemo(
+    () => buildNodePoolsIndex(isAdmin ? schedulerPools.data : undefined),
+    [isAdmin, schedulerPools.data]
+  )
+  const geminiHostKey = geminiInventory
+    ? `${geminiInventory.available ? 1 : 0}|${geminiInventory.payload_issue ?? ''}|${geminiInventory.payload_state ?? ''}|${geminiInventory.release_activated ?? ''}|${geminiInventory.oauth_runtime_issue ?? ''}`
+    : ''
+  const geminiHasPendingExpiry = useMemo(
+    () =>
+      Boolean(
+        geminiInventory?.available &&
+        hasGeminiPendingExpiry(geminiInventory.environments)
+      ),
+    [geminiInventory]
+  )
+  const geminiClockNow = useNow(60_000, geminiHasPendingExpiry)
+  const geminiSlotCacheRef = useRef<
+    Map<
+      string,
+      {
+        env: GeminiEnvironment
+        proxy: VmProxySnap | undefined
+        hostKey: string
+        expiryEpoch: number
+        slot: Vm
+      }
+    >
+  >(new Map())
+  const rawSlots = useMemo(() => {
+    if (!geminiInventory?.available) {
+      geminiSlotCacheRef.current.clear()
+      return vms
+    }
+    const prevCache = geminiSlotCacheRef.current
+    const nextCache = new Map<
+      string,
+      {
+        env: GeminiEnvironment
+        proxy: VmProxySnap | undefined
+        hostKey: string
+        expiryEpoch: number
+        slot: Vm
+      }
+    >()
+    const geminiSlots = geminiInventory.environments.map((environment) => {
+      const proxy = proxyById.get(environment.proxy_id)
+      const expiryEpoch = geminiSlotExpiryEpoch(environment, geminiClockNow)
+      const cached = prevCache.get(environment.id)
+      if (
+        cached &&
+        cached.env === environment &&
+        cached.proxy === proxy &&
+        cached.hostKey === geminiHostKey &&
+        cached.expiryEpoch === expiryEpoch
+      ) {
+        nextCache.set(environment.id, cached)
+        return cached.slot
+      }
+      const slot = geminiSlot(
+        environment,
+        geminiInventory,
+        proxyById,
+        geminiClockNow
+      )
+      nextCache.set(environment.id, {
+        env: environment,
+        proxy,
+        hostKey: geminiHostKey,
+        expiryEpoch,
+        slot,
       })
-    : rawSlots
+      return slot
+    })
+    geminiSlotCacheRef.current = nextCache
+    return [...vms, ...geminiSlots]
+  }, [vms, geminiInventory, proxyById, geminiHostKey, geminiClockNow])
+  const slotPoolsCacheRef = useRef<
+    Map<string, { raw: Vm; pools: PoolBriefRef[] | undefined; out: Vm }>
+  >(new Map())
+  const slots = useMemo(() => {
+    if (!poolsByNode.size) {
+      slotPoolsCacheRef.current.clear()
+      return rawSlots
+    }
+    const prevCache = slotPoolsCacheRef.current
+    const nextCache = new Map<
+      string,
+      { raw: Vm; pools: PoolBriefRef[] | undefined; out: Vm }
+    >()
+    const next = rawSlots.map((slot) => {
+      const pools = poolsByNode.get(slot.id)
+      const cached = prevCache.get(slot.id)
+      if (cached && cached.raw === slot && cached.pools === pools) {
+        nextCache.set(slot.id, cached)
+        return cached.out
+      }
+      const out = pools?.length ? { ...slot, pools } : slot
+      nextCache.set(slot.id, { raw: slot, pools, out })
+      return out
+    })
+    slotPoolsCacheRef.current = nextCache
+    return next
+  }, [rawSlots, poolsByNode])
   const poolQueue = vmsQ.data?.pool_queue
   const canCreate =
     me.data?.role === 'admin' ||
     (me.data?.role === 'user' && (me.data.vm_create_quota || 0) > 0)
-  const perms = vmPermsFor(me.data?.role)
-  const batchPerms = batchActionPermissions(me.data?.role)
+  const perms = useMemo(() => vmPermsFor(me.data?.role), [me.data?.role])
+  const batchPerms = useMemo(
+    () => batchActionPermissions(me.data?.role),
+    [me.data?.role]
+  )
   const canBatch = canUseVmBatch(me.data?.role)
   const isAfoMode =
     me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
-  const supplierScoped = slots.filter((vm) =>
-    matchesSupplierFilter(vm, supplierFilter)
+  const supplierScoped = useMemo(
+    () => slots.filter((vm) => matchesSupplierFilter(vm, supplierFilter)),
+    [slots, supplierFilter]
   )
-  const scoped = filterVms(supplierScoped, '', 'all', kind)
-  const list = sortVms(filterVms(supplierScoped, q, filter, kind), sort, dir)
+  const scoped = useMemo(
+    () => filterVms(supplierScoped, '', 'all', kind),
+    [supplierScoped, kind]
+  )
+  const list = useMemo(
+    () => sortVms(filterVms(supplierScoped, q, filter, kind), sort, dir),
+    [supplierScoped, q, filter, kind, sort, dir]
+  )
   const slotById = useMemo(
     () => new Map(slots.map((vm) => [vm.id, vm])),
     [slots]
@@ -538,40 +646,58 @@ export function VmListPage() {
       rack.zones.flatMap((z) => z.vms.map((vm) => vm.id))
     )
   }, [list, view, filter, isOpsTheme])
-  const exitBatchMode = () => {
+  const orderedVisibleIdsRef = useRef(orderedVisibleIds)
+  orderedVisibleIdsRef.current = orderedVisibleIds
+  const selectAnchorRef = useRef(selectAnchor)
+  selectAnchorRef.current = selectAnchor
+  const handleToggleSelect = useCallback((id: string, shiftKey = false) => {
+    setSelectedIds((prev) =>
+      toggleRangeSelection(
+        orderedVisibleIdsRef.current,
+        prev,
+        id,
+        selectAnchorRef.current,
+        shiftKey
+      )
+    )
+    setSelectAnchor(id)
+  }, [])
+  const handleToggleManySelect = useCallback(
+    (ids: string[], select: boolean) => {
+      setSelectedIds((prev) => {
+        const next = new Set(prev)
+        for (const id of ids) {
+          if (select) next.add(id)
+          else next.delete(id)
+        }
+        return next
+      })
+    },
+    []
+  )
+  const exitBatchMode = useCallback(() => {
     setBatchMode(false)
     setSelectedIds(new Set())
     setSelectAnchor(null)
     setBatchAction(null)
-  }
-  const batchSelection: VmBatchSelection | undefined =
-    canBatch && batchMode
-      ? {
-          selectedIds: liveSelectedIds,
-          onToggle: (id, shiftKey = false) => {
-            setSelectedIds((prev) =>
-              toggleRangeSelection(
-                orderedVisibleIds,
-                prev,
-                id,
-                selectAnchor,
-                shiftKey
-              )
-            )
-            setSelectAnchor(id)
-          },
-          onToggleMany: (ids, select) => {
-            setSelectedIds((prev) => {
-              const next = new Set(prev)
-              for (const id of ids) {
-                if (select) next.add(id)
-                else next.delete(id)
-              }
-              return next
-            })
-          },
-        }
-      : undefined
+  }, [])
+  const batchSelection: VmBatchSelection | undefined = useMemo(
+    () =>
+      canBatch && batchMode
+        ? {
+            selectedIds: liveSelectedIds,
+            onToggle: handleToggleSelect,
+            onToggleMany: handleToggleManySelect,
+          }
+        : undefined,
+    [
+      canBatch,
+      batchMode,
+      liveSelectedIds,
+      handleToggleSelect,
+      handleToggleManySelect,
+    ]
+  )
   const deletePlan = deleteTarget
     ? planDeleteActiveVm(deleteTarget, vms)
     : { kind: 'normal' as const }

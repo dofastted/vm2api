@@ -1,5 +1,5 @@
 import { memo, type CSSProperties, type ReactNode } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { Download, LifeBuoy, Link2, RefreshCw } from 'lucide-react'
@@ -419,7 +419,7 @@ export function BladeCallout({
   state: BladeState
 }) {
   const actions = useVmActions()
-  const perms = useVmPerms()
+  const perms = useVmPerms(actions.perms)
   const canCred = perms.credential
   if (vm.gemini) {
     const env = vm.gemini
@@ -672,12 +672,16 @@ export const VmBlade = memo(function VmBlade({
   showSlotCode?: boolean
   theme?: VmPageTheme
   selected?: boolean
-  onToggleSelect?: (shiftKey: boolean) => void
+  onToggleSelect?: (id: string, shiftKey: boolean) => void
 }) {
   const actions = useVmActions()
-  const me = useQuery(meQueryOptions())
+  const qc = useQueryClient()
   const isAfoMode =
-    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
+    actions.isAfoMode ??
+    (() => {
+      const me = qc.getQueryData?.(meQueryOptions().queryKey)
+      return me?.backend_mode === 'afo' || me?.afo_mode?.enabled === true
+    })()
   const state = bladeState(vm)
   const large = size === 'l'
   const isOps = theme === 'ops'
@@ -708,7 +712,9 @@ export const VmBlade = memo(function VmBlade({
         selected={selected}
         selectable={Boolean(onToggleSelect)}
         onClick={(shiftKey) =>
-          onToggleSelect ? onToggleSelect(shiftKey) : actions.openDetail(vm)
+          onToggleSelect
+            ? onToggleSelect(vm.id, shiftKey)
+            : actions.openDetail(vm)
         }
       />
       <div className='grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1'>
@@ -732,7 +738,7 @@ export const VmBlade = memo(function VmBlade({
               aria-label={`选择 ${vm.name || vm.id}`}
               onClick={(e) => {
                 e.stopPropagation()
-                onToggleSelect(e.shiftKey)
+                onToggleSelect(vm.id, e.shiftKey)
               }}
             />
           </span>

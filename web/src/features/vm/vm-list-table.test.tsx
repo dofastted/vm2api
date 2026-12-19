@@ -3700,6 +3700,10 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
         memos[idx] = { value: fn, deps }
         return fn
       },
+      useReducer: (_reducer: unknown, initial: unknown) => [initial, () => {}],
+      useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) =>
+        getSnapshot(),
+      useLayoutEffect: () => {},
       useEffect: () => {},
     }))
 
@@ -3711,6 +3715,13 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       useQueryClient: () => ({}),
       useQuery: () => ({ data: undefined }),
       useMutation: () => ({ mutate: vi.fn(), isPending: false }),
+    }))
+    vi.doMock('./vm-actions-context', () => ({
+      useVmActions: () => ({
+        openDetail: vi.fn(),
+        openSupplierTag: vi.fn(),
+        openSubscriptionExpiry: vi.fn(),
+      }),
     }))
 
     const openDetail = vi.fn()
@@ -3734,13 +3745,24 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
         if (!node || typeof node !== 'object') return node
         if (Array.isArray(node)) return node.map(expandFn)
         const el = node as El
+        const fnType =
+          typeof el.type === 'function'
+            ? (el.type as ((p: Record<string, unknown>) => ReactNode) & {
+                name?: string
+              })
+            : el.type &&
+                typeof el.type === 'object' &&
+                'type' in (el.type as Record<string, unknown>) &&
+                typeof (el.type as { type?: unknown }).type === 'function'
+              ? ((el.type as { type: unknown }).type as ((
+                  p: Record<string, unknown>
+                ) => ReactNode) & { name?: string })
+              : null
         if (
-          typeof el.type === 'function' &&
-          (el.type as { name?: string }).name === 'ProdCell'
+          fnType &&
+          (fnType.name === 'ProdCell' || fnType.name === 'VmTableRow')
         ) {
-          const out = (el.type as (p: Record<string, unknown>) => ReactNode)(
-            el.props
-          )
+          const out = fnType(el.props)
           return expandFn(out)
         }
         if (el.props?.children) {
@@ -3875,6 +3897,324 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     } finally {
       vi.resetModules()
       vi.doUnmock('react')
+      vi.doUnmock('@tanstack/react-query')
+      vi.doUnmock('./vm-actions-context')
+    }
+  })
+
+  it('virtualizes VmTable, VmRack, and VmHeatmapMatrix above 40 slots while keeping small lists unvirtualized', () => {
+    const makeSlots = (count: number): Vm[] =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `vm-${String(idx + 1).padStart(3, '0')}`,
+        name: `slot-${idx + 1}`,
+        email: `acct${idx + 1}@example.com`,
+        has_token: true,
+        schedulable: true,
+        availability_state: 'available',
+        schedule_level: 5,
+        schedule_level_mode: 'auto',
+      }))
+
+    const small = makeSlots(10)
+    const large = makeSlots(80)
+    const qc = new QueryClient()
+    const selection = {
+      selectedIds: new Set<string>(['vm-001']),
+      onToggle: vi.fn(),
+      onToggleMany: vi.fn(),
+    }
+
+    // Small list (10 <= 40): no virtualization, all 10 rows rendered
+    const smallTableHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <VmTable vms={small} selection={selection} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(smallTableHtml).not.toContain('data-virtualized="true"')
+    expect(smallTableHtml.match(/data-vm-row="true"/g)?.length).toBe(10)
+
+    // Large list (80 > 40): VmTable virtualizes and bounds rendered DOM rows
+    const largeTableHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <VmTable vms={large} selection={selection} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    const tableRowCount =
+      largeTableHtml.match(/data-vm-row="true"/g)?.length ?? 0
+    expect(largeTableHtml).toContain('data-virtualized="true"')
+    expect(largeTableHtml).toContain('data-virtual-spacer="bottom"')
+    expect(tableRowCount).toBeGreaterThan(0)
+    expect(tableRowCount).toBeLessThan(45)
+    expect(largeTableHtml).toContain('aria-label="选择 slot-1"')
+
+    // Large list (80 > 40): VmRack (l & s) virtualizes into measured per-row grids with locked column counts
+    const largeRackLargeHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <VmRack vms={large} filter='all' size='l' selection={selection} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    const rackLargeCards = largeRackLargeHtml.match(/<article\b/g)?.length ?? 0
+    expect(largeRackLargeHtml).toContain('data-virtualized="true"')
+    expect(largeRackLargeHtml).toContain('data-virtual-row="0"')
+    expect(largeRackLargeHtml).toContain('data-index="0"')
+    expect(largeRackLargeHtml).toContain(
+      'grid-template-columns:repeat(3, minmax(0, 1fr))'
+    )
+    expect(rackLargeCards).toBeGreaterThan(0)
+    expect(rackLargeCards).toBeLessThan(40)
+
+    const largeRackSmallHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <VmRack vms={large} filter='all' size='s' selection={selection} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    const rackSmallCards = largeRackSmallHtml.match(/<article\b/g)?.length ?? 0
+    expect(largeRackSmallHtml).toContain('data-virtualized="true"')
+    expect(largeRackSmallHtml).toContain('data-virtual-row="0"')
+    expect(rackSmallCards).toBeGreaterThan(0)
+    expect(rackSmallCards).toBeLessThan(65)
+
+    // Large list (80 > 40): VmHeatmapMatrix virtualizes into measured rows without grid-flow-row-dense
+    const largeHeatHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <VmHeatmapMatrix vms={large} selection={selection} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    const heatCardCount =
+      largeHeatHtml.match(/data-vm-heat-card="vm-/g)?.length ?? 0
+    expect(largeHeatHtml).toContain('data-virtualized="true"')
+    expect(largeHeatHtml).toContain('data-virtual-row="0"')
+    expect(largeHeatHtml).toContain('data-index="0"')
+    expect(largeHeatHtml).toContain(
+      'grid-template-columns:repeat(3, minmax(0, 1fr))'
+    )
+    expect(largeHeatHtml).not.toContain('grid-flow-row-dense')
+    expect(heatCardCount).toBeGreaterThan(0)
+    expect(heatCardCount).toBeLessThan(45)
+
+    // Zoomed VmTable (zoom=150): spacer height divides out zoomScale so CSS zoom does not double-scale
+    const zoomedTableHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <VmTable vms={large} zoom={150} selection={selection} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    const zoomedRows = zoomedTableHtml.match(/data-vm-row="true"/g)?.length ?? 0
+    const bottomSpacerMatch = zoomedTableHtml.match(
+      /data-virtual-spacer="bottom"[^>]*style="height:([0-9.]+)px"/
+    )
+    expect(bottomSpacerMatch).not.toBeNull()
+    const bottomSpacerHeight = Number(bottomSpacerMatch![1])
+    // Exact unscaled height of remaining rows is (80 - zoomedRows) * 38; double-scaling would be 1.5x larger
+    const expectedUnscaledRemaining = (80 - zoomedRows) * 38
+    expect(bottomSpacerHeight).toBeCloseTo(expectedUnscaledRemaining, 1)
+  })
+
+  it('toggles virtualizer enabled state and triggers re-measurement across >40 -> <=40 -> >40 filter transitions, and subtracts horizontal padding in column calculation', async () => {
+    vi.resetModules()
+    const states: unknown[] = []
+    const refs: Array<{ current: unknown }> = []
+    const memos: Array<{ value: unknown; deps?: readonly unknown[] }> = []
+    const effectDeps: Array<readonly unknown[] | undefined> = []
+    const effects: Array<() => void> = []
+    let cursor = { s: 0, r: 0, m: 0, e: 0 }
+    const sameDeps = (prev?: readonly unknown[], next?: readonly unknown[]) =>
+      !!prev &&
+      !!next &&
+      prev.length === next.length &&
+      prev.every((v, i) => Object.is(v, next[i]))
+    const actualReact = await vi.importActual<typeof import('react')>('react')
+    vi.doMock('react', () => ({
+      ...actualReact,
+      useState: (initial: unknown) => {
+        const idx = cursor.s++
+        if (idx >= states.length) {
+          states[idx] =
+            typeof initial === 'function'
+              ? (initial as () => unknown)()
+              : initial
+        }
+        return [
+          states[idx],
+          (next: unknown) => {
+            states[idx] =
+              typeof next === 'function'
+                ? (next as (p: unknown) => unknown)(states[idx])
+                : next
+          },
+        ] as const
+      },
+      useRef: <T,>(initial: T) => {
+        const idx = cursor.r++
+        if (idx >= refs.length) refs[idx] = { current: initial }
+        return refs[idx] as { current: T }
+      },
+      useMemo: (fn: () => unknown, deps?: readonly unknown[]) => {
+        const idx = cursor.m++
+        const prev = memos[idx]
+        if (prev && sameDeps(prev.deps, deps)) return prev.value
+        const value = fn()
+        memos[idx] = { value, deps }
+        return value
+      },
+      useCallback: (fn: unknown, deps?: readonly unknown[]) => {
+        const idx = cursor.m++
+        const prev = memos[idx]
+        if (prev && sameDeps(prev.deps, deps)) return prev.value
+        memos[idx] = { value: fn, deps }
+        return fn
+      },
+      useReducer: (_r: unknown, init: unknown) => [init, () => {}],
+      useSyncExternalStore: (_sub: unknown, get: () => unknown) => get(),
+      useLayoutEffect: (fn: () => void, deps?: readonly unknown[]) => {
+        const idx = cursor.e++
+        if (!sameDeps(effectDeps[idx], deps)) {
+          effectDeps[idx] = deps
+          effects.push(fn)
+        }
+      },
+      useEffect: (fn: () => void, deps?: readonly unknown[]) => {
+        const idx = cursor.e++
+        if (!sameDeps(effectDeps[idx], deps)) {
+          effectDeps[idx] = deps
+          effects.push(fn)
+        }
+      },
+    }))
+
+    const actualVirt = await vi.importActual<
+      typeof import('@/hooks/use-virtualizer')
+    >('@/hooks/use-virtualizer')
+    const virtualizerCalls: Array<{
+      enabled?: boolean
+      count: number
+      measureElement?: (el: Element) => number
+    }> = []
+    const measureSpy = vi.fn()
+    vi.doMock('@/hooks/use-virtualizer', () => ({
+      ...actualVirt,
+      useWindowVirtualizer: (opts: {
+        enabled?: boolean
+        count: number
+        measureElement?: (el: Element) => number
+      }) => {
+        virtualizerCalls.push({
+          enabled: opts.enabled,
+          count: opts.count,
+          measureElement: opts.measureElement,
+        })
+        return {
+          getVirtualItems: () =>
+            opts.count > 0 ? [{ index: 0, start: 0, end: 38, key: 'k0' }] : [],
+          getTotalSize: () => opts.count * 38,
+          measureElement: vi.fn(),
+          measure: measureSpy,
+        }
+      },
+    }))
+
+    const actualRQ = await vi.importActual<
+      typeof import('@tanstack/react-query')
+    >('@tanstack/react-query')
+    vi.doMock('@tanstack/react-query', () => ({
+      ...actualRQ,
+      useQueryClient: () => ({}),
+      useQuery: () => ({ data: undefined }),
+      useMutation: () => ({ mutate: vi.fn(), isPending: false }),
+    }))
+    vi.doMock('./vm-actions-context', () => ({
+      useVmActions: () => ({
+        openDetail: vi.fn(),
+        openSupplierTag: vi.fn(),
+        openSubscriptionExpiry: vi.fn(),
+      }),
+    }))
+
+    const origWin = globalThis.window
+    const origDoc = globalThis.document
+    ;(globalThis as unknown as { document?: unknown }).document = {}
+    ;(globalThis as unknown as { window?: unknown }).window = {
+      scrollY: 0,
+      matchMedia: undefined,
+      getComputedStyle: () => ({ paddingLeft: '12px', paddingRight: '12px' }),
+    }
+    try {
+      const { VmTable: StatefulVmTable } = await import('./vm-list-table')
+      const makeVms = (n: number): Vm[] =>
+        Array.from({ length: n }, (_, i) => ({ id: `vm-${i + 1}` }))
+
+      // 1) >40 slots -> enabled: true, custom zoom-aware measureElement uses getBoundingClientRect().height
+      cursor = { s: 0, r: 0, m: 0, e: 0 }
+      effects.length = 0
+      StatefulVmTable({ vms: makeVms(60), zoom: 150 })
+      for (const ef of effects) ef()
+      expect(virtualizerCalls[0].enabled).toBe(true)
+      expect(virtualizerCalls[0].count).toBe(60)
+      expect(
+        virtualizerCalls[0].measureElement?.({
+          getBoundingClientRect: () => ({ height: 57.4 }),
+          offsetHeight: 38,
+        } as unknown as Element)
+      ).toBe(57)
+      expect(measureSpy).toHaveBeenCalledTimes(1)
+
+      // 2) Filter down to <=40 slots -> enabled: false
+      cursor = { s: 0, r: 0, m: 0, e: 0 }
+      effects.length = 0
+      StatefulVmTable({ vms: makeVms(10), zoom: 150 })
+      for (const ef of effects) ef()
+      expect(virtualizerCalls[1].enabled).toBe(false)
+      expect(virtualizerCalls[1].count).toBe(0)
+      expect(measureSpy).toHaveBeenCalledTimes(1)
+
+      // 3) Clear filter back to >40 slots -> enabled: true + measure() clears stale cache
+      cursor = { s: 0, r: 0, m: 0, e: 0 }
+      effects.length = 0
+      StatefulVmTable({ vms: makeVms(60), zoom: 150 })
+      for (const ef of effects) ef()
+      expect(virtualizerCalls[2].enabled).toBe(true)
+      expect(measureSpy).toHaveBeenCalledTimes(2)
+
+      // 4) Zoom change while virtualized -> measure() clears stale measurements
+      cursor = { s: 0, r: 0, m: 0, e: 0 }
+      effects.length = 0
+      StatefulVmTable({ vms: makeVms(60), zoom: 120 })
+      for (const ef of effects) ef()
+      expect(measureSpy).toHaveBeenCalledTimes(3)
+
+      // 5) useResponsiveGridColumns subtracts horizontal paddingLeft + paddingRight
+      cursor = { s: 0, r: 0, m: 0, e: 0 }
+      states.length = 0
+      refs.length = 0
+      effectDeps.length = 0
+      effects.length = 0
+      const elRef = {
+        current: {
+          clientWidth: 1160,
+          getBoundingClientRect: () => ({ width: 1160 }),
+        } as unknown as HTMLElement,
+      }
+      // Without deducting 24px padding: floor((1160+8)/388) = 3; with 24px padding deducted: floor((1136+8)/388) = 2
+      actualVirt.useResponsiveGridColumns(elRef, 380, 8, true, 1200)
+      for (const ef of effects) ef()
+      expect(states[0]).toBe(2)
+    } finally {
+      ;(globalThis as unknown as { window?: unknown }).window = origWin
+      ;(globalThis as unknown as { document?: unknown }).document = origDoc
+      vi.resetModules()
+      vi.doUnmock('react')
+      vi.doUnmock('@/hooks/use-virtualizer')
       vi.doUnmock('@tanstack/react-query')
       vi.doUnmock('./vm-actions-context')
     }

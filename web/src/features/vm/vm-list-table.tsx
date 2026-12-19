@@ -1,5 +1,5 @@
 import {
-  Fragment,
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -10,7 +10,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQueryClient } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import {
@@ -87,6 +87,12 @@ import {
 } from '@/lib/vm-usage'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { useNow } from '@/hooks/use-now'
+import {
+  DEFAULT_VIRTUAL_WINDOW_RECT,
+  LIST_VIRTUALIZE_THRESHOLD,
+  useElementScrollMargin,
+  useWindowVirtualizer,
+} from '@/hooks/use-virtualizer'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { GeminiMockBadge, SupplierBadge } from '@/features/afo/supplier-badge'
@@ -607,7 +613,8 @@ function unavailableReasonDetail(
 }
 
 function SchedCell({ vm, now }: { vm: Vm; now: number }) {
-  const perms = useVmPerms()
+  const actions = useVmActions()
+  const perms = useVmPerms(actions.perms)
   const level = Number(vm.schedule_level)
   const levelOk = Number.isInteger(level) && level >= 1 && level <= 10
   const manual = vm.schedule_level_mode === 'manual'
@@ -1386,10 +1393,14 @@ function AccountBadges({
   now: number
   theme: VmPageTheme
 }) {
-  const me = useQuery(meQueryOptions())
   const actions = useVmActions()
+  const qc = useQueryClient()
   const isAfoMode =
-    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
+    actions.isAfoMode ??
+    (() => {
+      const me = qc.getQueryData?.(meQueryOptions().queryKey)
+      return me?.backend_mode === 'afo' || me?.afo_mode?.enabled === true
+    })()
   const crag = (vm.resolved_dataplane ?? vm.dataplane) === 'crag'
   return (
     <>
@@ -1940,6 +1951,237 @@ function ColResizer({
   )
 }
 
+type VmTableRowProps = {
+  r: RowData
+  accounts?: UsageAccountRow[]
+  now: number
+  open: boolean
+  selected: boolean
+  selectable: boolean
+  onToggleSelect?: (id: string, shiftKey: boolean) => void
+  isOps: boolean
+  isMobile: boolean
+  customWidth: boolean
+  accountCol: boolean
+  showSlotCode: boolean
+  theme: VmPageTheme
+  stickyLeft: string
+  detailLeft: string
+  firstLeft: string
+  visibleCols: readonly Col[]
+  colCtx: ColCtx
+  onRowClick: (e: MouseEvent<HTMLElement>, vm: Vm) => void
+  onRowKeyDown: (e: KeyboardEvent<HTMLElement>, vm: Vm) => void
+  onRunRowAction: (e: { shiftKey?: boolean }, vm: Vm) => void
+  onToggleExpand: (id: string) => void
+  onOpenDetail: (vm: Vm) => void
+  virtualIndex?: number
+  measureElement?: (el: HTMLDivElement | null) => void
+}
+
+const VmTableRow = memo(function VmTableRow({
+  r,
+  accounts,
+  now,
+  open,
+  selected,
+  selectable,
+  onToggleSelect,
+  isOps,
+  isMobile,
+  customWidth,
+  accountCol,
+  showSlotCode,
+  theme,
+  stickyLeft,
+  detailLeft,
+  firstLeft,
+  visibleCols,
+  colCtx,
+  onRowClick,
+  onRowKeyDown,
+  onRunRowAction,
+  onToggleExpand,
+  onOpenDetail,
+  virtualIndex,
+  measureElement,
+}: VmTableRowProps) {
+  const vm = r.vm
+  const dim = vmManuallyOff(vm)
+  const detailId = `vm-row-detail-${vm.id}`
+  const max = claudeTier(vm).key === 'max'
+  const edgeShadow = cn(
+    max && 'shadow-[inset_2px_0_0_var(--tier-max-border)]',
+    vm.gemini && 'shadow-[inset_2px_0_0_var(--tier-gemini-border)]'
+  )
+  return (
+    <div
+      ref={measureElement}
+      data-index={virtualIndex}
+      role='rowgroup'
+      className='col-span-full grid grid-cols-subgrid'
+    >
+      <div
+        data-vm-row
+        role='row'
+        aria-expanded={open}
+        aria-selected={selectable ? selected : undefined}
+        onClick={(e) => onRowClick(e, vm)}
+        onKeyDown={(e) => onRowKeyDown(e, vm)}
+        className={cn(
+          'group relative col-span-full grid cursor-pointer grid-cols-subgrid border-b border-[color:var(--hairline)] bg-[var(--row-bg)] [--row-bg:var(--card)] pointer-coarse:h-12',
+          isOps ? 'h-[32px]' : 'h-[38px]',
+          isOps
+            ? 'hover:[--row-bg:var(--ops-row-hover)]'
+            : 'hover:[--row-bg:color-mix(in_oklab,var(--muted)_55%,var(--card))]',
+          open &&
+            (isOps
+              ? '[--row-bg:var(--ops-row-open)]'
+              : '[--row-bg:color-mix(in_oklab,var(--muted)_75%,var(--card))]'),
+          selected &&
+            '[--row-bg:color-mix(in_oklab,var(--primary)_12%,var(--card))]'
+        )}
+      >
+        {selectable ? (
+          <div
+            role='cell'
+            className={cn(
+              stickyLeft,
+              'left-0 flex items-center justify-center',
+              edgeShadow
+            )}
+          >
+            <Checkbox
+              checked={selected}
+              aria-label={`选择 ${vm.name || vm.id}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                onToggleSelect?.(vm.id, e.shiftKey)
+              }}
+            />
+          </div>
+        ) : null}
+        <div
+          role='cell'
+          className={cn(
+            stickyLeft,
+            detailLeft,
+            'flex items-center justify-center',
+            !selectable && edgeShadow
+          )}
+        >
+          <Button
+            type='button'
+            size='icon'
+            variant='ghost'
+            className='size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
+            title='打开详情页（Shift+Enter）'
+            aria-label={`打开 ${vm.id} 详情页`}
+            onClick={() => onOpenDetail(vm)}
+          >
+            <ExternalLink className='size-3.5' />
+          </Button>
+        </div>
+        <div
+          role='cell'
+          className={cn(
+            stickyLeft,
+            firstLeft,
+            'flex min-w-0 items-center overflow-hidden border-r border-[color:var(--hairline)] whitespace-nowrap',
+            isMobile ? 'gap-1 px-1.5' : 'gap-1.5 px-2',
+            dim && 'opacity-50'
+          )}
+        >
+          <ProdCell
+            vm={vm}
+            now={now}
+            customWidth={customWidth}
+            mobile={isMobile}
+            split={accountCol}
+            showSlotCode={showSlotCode}
+            theme={theme}
+            expanded={open}
+            detailId={detailId}
+            selectable={selectable}
+            onPrimaryAction={(e) => onRunRowAction(e, vm)}
+            onPrimaryShiftEnter={() => onOpenDetail(vm)}
+          />
+        </div>
+        {visibleCols.map((c) => (
+          <div
+            key={c.id}
+            role='cell'
+            data-col-id={c.id}
+            data-account-cell={c.id === 'account' || undefined}
+            data-exit-cell={c.id === 'exit' || undefined}
+            className={cn(
+              'flex min-w-0 items-center gap-[7px] overflow-hidden px-2 whitespace-nowrap',
+              c.num && NUM,
+              c.dim && 'text-muted-foreground',
+              // 调度列保持可读，其余在关闭时淡出。
+              dim && c.id !== 'sched' && 'opacity-50'
+            )}
+          >
+            {c.cell(r, now, colCtx)}
+          </div>
+        ))}
+        <div
+          role='cell'
+          className='flex items-center justify-end gap-px pr-1 pointer-coarse:gap-1 pointer-coarse:pr-2'
+        >
+          <Button
+            type='button'
+            size='icon'
+            variant='ghost'
+            className='size-6 text-muted-foreground pointer-coarse:size-11 pointer-coarse:after:right-0 pointer-coarse:after:left-auto pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:translate-x-0'
+            aria-expanded={open}
+            aria-controls={detailId}
+            aria-label={`${open ? '收起' : '展开'} ${vm.id} 明细`}
+            title='展开明细（Enter）'
+            onClick={() => onToggleExpand(vm.id)}
+          >
+            <ChevronDown
+              className={cn(
+                'size-3.5 transition-transform duration-150 motion-reduce:transition-none',
+                open && 'rotate-180'
+              )}
+            />
+          </Button>
+          <span className={SEC}>
+            <VmActionMenu
+              vm={vm}
+              className='pointer-coarse:after:left-0 pointer-coarse:after:translate-x-0'
+            />
+          </span>
+        </div>
+      </div>
+      {open ? (
+        <div
+          role='row'
+          className={cn(
+            'col-span-full',
+            isOps ? 'bg-[color:var(--ops-drawer-bg)]' : 'bg-muted/40'
+          )}
+        >
+          <div
+            role='cell'
+            className='sticky left-0 max-w-[calc(100vw-2rem)] md:static md:max-w-none'
+          >
+            <VmRowDetail
+              id={detailId}
+              vm={vm}
+              accounts={accounts}
+              now={now}
+              theme={theme}
+              onOpenDetail={() => onOpenDetail(vm)}
+            />
+          </div>
+        </div>
+      ) : null}
+    </div>
+  )
+})
+
 export function VmTable({
   vms,
   accounts,
@@ -2034,21 +2276,28 @@ export function VmTable({
   }, [vms, accounts, sort, pureGemini, now])
 
   const total = useMemo(() => aggregate(rows, accounts), [rows, accounts])
-  const colCtx: ColCtx = {
-    pureGemini: total.gemini > 0 && total.gemini === total.n,
-    theme,
-  }
-  const sections = grouped
-    ? ZONES.map(({ key: k }) => {
-        const list = rows.filter((r) => zoneOf(r.vm) === k)
-        return {
-          key: k,
-          rows: list,
-          agg: aggregate(list, accounts),
-          head: true,
-        }
-      }).filter((g) => g.rows.length)
-    : [{ key: 'all' as const, rows, agg: total, head: false }]
+  const colCtx = useMemo<ColCtx>(
+    () => ({
+      pureGemini: total.gemini > 0 && total.gemini === total.n,
+      theme,
+    }),
+    [total.gemini, total.n, theme]
+  )
+  const sections = useMemo(
+    () =>
+      grouped
+        ? ZONES.map(({ key: k }) => {
+            const list = rows.filter((r) => zoneOf(r.vm) === k)
+            return {
+              key: k,
+              rows: list,
+              agg: aggregate(list, accounts),
+              head: true,
+            }
+          }).filter((g) => g.rows.length)
+        : [{ key: 'all' as const, rows, agg: total, head: false }],
+    [grouped, rows, accounts, total]
+  )
 
   const onSort = (key: SortKey) =>
     setSort((prev) =>
@@ -2147,62 +2396,87 @@ export function VmTable({
     setDataColWidth(key, result.next)
   }
 
-  const setOpen = (id: string, open: boolean) =>
-    setExpanded((prev) => {
-      if (prev.has(id) === open) return prev
-      const next = new Set(prev)
-      if (open) next.add(id)
-      else next.delete(id)
-      return next
-    })
-  const toggle = (id: string) => setOpen(id, !expanded.has(id))
-  const runRowAction = (e: { shiftKey?: boolean }, vm: Vm) => {
-    if (String(globalThis.getSelection?.() ?? '')) return
-    if (selection) {
-      selection.onToggle(vm.id, Boolean(e.shiftKey))
-      return
-    }
-    toggle(vm.id)
-  }
-  const onRowClick = (e: MouseEvent<HTMLElement>, vm: Vm) => {
-    if ((e.target as HTMLElement).closest(ROW_INTERACTIVE)) return
-    runRowAction(e, vm)
-  }
-  const onRowKeyDown = (e: KeyboardEvent<HTMLElement>, vm: Vm) => {
-    const target = e.target as HTMLElement
-    if (
-      target.closest(
-        '[role="menu"],[role="dialog"],[role="alertdialog"],[role="listbox"]'
-      )
-    ) {
-      return
-    }
-    if (e.key === 'Escape' && expanded.has(vm.id)) {
-      e.preventDefault()
-      setOpen(vm.id, false)
-      e.currentTarget
-        .querySelector<HTMLElement>('[data-vm-row-trigger]')
-        ?.focus()
-      return
-    }
-    if (
-      (e.key === 'ArrowDown' || e.key === 'ArrowUp') &&
-      target.hasAttribute('data-vm-row-trigger')
-    ) {
-      const list = [
-        ...(e.currentTarget
-          .closest('[role="table"]')
-          ?.querySelectorAll<HTMLElement>('[data-vm-row-trigger]') ?? []),
-      ]
-      const idx = list.indexOf(target)
-      const next =
-        idx >= 0 ? list[idx + (e.key === 'ArrowDown' ? 1 : -1)] : undefined
-      if (next) {
-        e.preventDefault()
-        next.focus()
+  const expandedRef = useRef(expanded)
+  expandedRef.current = expanded
+  const onToggleSelect = selection?.onToggle
+  const openDetail = actions.openDetail
+  const setOpen = useCallback(
+    (id: string, open: boolean) =>
+      setExpanded((prev) => {
+        if (prev.has(id) === open) return prev
+        const next = new Set(prev)
+        if (open) next.add(id)
+        else next.delete(id)
+        return next
+      }),
+    []
+  )
+  const toggle = useCallback(
+    (id: string) =>
+      setExpanded((prev) => {
+        const next = new Set(prev)
+        if (next.has(id)) next.delete(id)
+        else next.add(id)
+        return next
+      }),
+    []
+  )
+  const runRowAction = useCallback(
+    (e: { shiftKey?: boolean }, vm: Vm) => {
+      if (String(globalThis.getSelection?.() ?? '')) return
+      if (onToggleSelect) {
+        onToggleSelect(vm.id, Boolean(e.shiftKey))
+        return
       }
-    }
-  }
+      toggle(vm.id)
+    },
+    [onToggleSelect, toggle]
+  )
+  const onRowClick = useCallback(
+    (e: MouseEvent<HTMLElement>, vm: Vm) => {
+      if ((e.target as HTMLElement).closest(ROW_INTERACTIVE)) return
+      runRowAction(e, vm)
+    },
+    [runRowAction]
+  )
+  const onRowKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLElement>, vm: Vm) => {
+      const target = e.target as HTMLElement
+      if (
+        target.closest(
+          '[role="menu"],[role="dialog"],[role="alertdialog"],[role="listbox"]'
+        )
+      ) {
+        return
+      }
+      if (e.key === 'Escape' && expandedRef.current.has(vm.id)) {
+        e.preventDefault()
+        setOpen(vm.id, false)
+        e.currentTarget
+          .querySelector<HTMLElement>('[data-vm-row-trigger]')
+          ?.focus()
+        return
+      }
+      if (
+        (e.key === 'ArrowDown' || e.key === 'ArrowUp') &&
+        target.hasAttribute('data-vm-row-trigger')
+      ) {
+        const list = [
+          ...(e.currentTarget
+            .closest('[role="table"]')
+            ?.querySelectorAll<HTMLElement>('[data-vm-row-trigger]') ?? []),
+        ]
+        const idx = list.indexOf(target)
+        const next =
+          idx >= 0 ? list[idx + (e.key === 'ArrowDown' ? 1 : -1)] : undefined
+        if (next) {
+          e.preventDefault()
+          next.focus()
+        }
+      }
+    },
+    [setOpen]
+  )
 
   const [coarse, setCoarse] = useState(false)
   useEffect(() => {
@@ -2223,9 +2497,83 @@ export function VmTable({
   const stickyLeft = 'sticky z-[2] bg-[var(--row-bg)]'
   // 账号、出口单独成列只在「次要信息常显」时；不常显时不占槽位格宽度。
   const accountCol = pinSec
-  const visibleCols = visibleColOrder(colOrder, accountCol).map((id) =>
-    COLS.find((c) => c.id === id)!
+  const visibleCols = useMemo(
+    () =>
+      visibleColOrder(colOrder, accountCol).map((id) =>
+        COLS.find((c) => c.id === id)!
+      ),
+    [colOrder, accountCol]
   )
+  const flatItems = useMemo(() => {
+    const out: Array<
+      | {
+          kind: 'group'
+          key: string
+          sec: (typeof sections)[number]
+          isCol: boolean
+        }
+      | { kind: 'row'; key: string; row: RowData }
+    > = []
+    for (const sec of sections) {
+      const isCol = sec.head && collapsed.has(sec.key as VmZone)
+      if (sec.head) {
+        out.push({ kind: 'group', key: `group-${sec.key}`, sec, isCol })
+      }
+      if (!isCol) {
+        for (const r of sec.rows) {
+          out.push({ kind: 'row', key: r.vm.id, row: r })
+        }
+      }
+    }
+    return out
+  }, [sections, collapsed])
+  const tableRef = useRef<HTMLDivElement | null>(null)
+  const shouldVirtualize = flatItems.length > LIST_VIRTUALIZE_THRESHOLD
+  const scrollMargin = useElementScrollMargin(tableRef, shouldVirtualize)
+  const rowBaseHeight = coarse ? 48 : isOps ? 32 : 38
+  const zoomScale = zoom / 100 || 1
+  const rowVirtualizer = useWindowVirtualizer({
+    enabled: shouldVirtualize,
+    count: shouldVirtualize ? flatItems.length : 0,
+    estimateSize: (index) => {
+      const item = flatItems[index]
+      if (!item) return rowBaseHeight * zoomScale
+      if (item.kind === 'group') return 33 * zoomScale
+      return (expanded.has(item.row.vm.id) ? 340 : rowBaseHeight) * zoomScale
+    },
+    measureElement: (el) => {
+      const rectHeight = el.getBoundingClientRect().height
+      if (rectHeight > 0) return Math.round(rectHeight)
+      return Math.round((el as HTMLElement).offsetHeight * zoomScale)
+    },
+    getItemKey: (index) => flatItems[index]?.key ?? index,
+    overscan: 8,
+    scrollMargin,
+    initialRect: DEFAULT_VIRTUAL_WINDOW_RECT,
+  })
+  const rowVirtualizerRef = useRef(rowVirtualizer)
+  rowVirtualizerRef.current = rowVirtualizer
+  useEffect(() => {
+    if (shouldVirtualize) {
+      rowVirtualizerRef.current.measure()
+    }
+  }, [shouldVirtualize, zoomScale])
+  const virtualItems = shouldVirtualize ? rowVirtualizer.getVirtualItems() : []
+  const topPad =
+    shouldVirtualize && virtualItems.length > 0
+      ? Math.max(0, virtualItems[0].start - scrollMargin)
+      : 0
+  const bottomPad =
+    shouldVirtualize && virtualItems.length > 0
+      ? Math.max(
+          0,
+          rowVirtualizer.getTotalSize() -
+            (virtualItems[virtualItems.length - 1].end - scrollMargin)
+        )
+      : 0
+  // spacer 位于带 CSS `zoom: zoomScale` 的表格容器内，按 `zoomScale` 反除避免二次缩放。
+  const topSpacerHeight = topPad / zoomScale
+  const bottomSpacerHeight = bottomPad / zoomScale
   const gridTemplate = buildVmTableGridTemplate(
     Boolean(selection),
     firstColWidth,
@@ -2325,7 +2673,9 @@ export function VmTable({
         ) : null}
       </div>
       <div
+        ref={tableRef}
         data-vm-table
+        data-virtualized={shouldVirtualize ? 'true' : undefined}
         data-vm-theme={theme}
         data-pin={pinSec}
         data-first-col-mode={
@@ -2546,283 +2896,157 @@ export function VmTable({
               <span className='sr-only'>操作</span>
             </div>
           </div>
-          {sections.map((sec) => {
-            const isCol = sec.head && collapsed.has(sec.key as VmZone)
-            const pct = aggPct(sec.agg)
-            return (
-              <Fragment key={sec.key}>
-                {sec.head ? (
+          {topSpacerHeight > 0 ? (
+            <div
+              aria-hidden='true'
+              data-virtual-spacer='top'
+              className='col-span-full'
+              style={{ height: `${topSpacerHeight}px` }}
+            />
+          ) : null}
+          {(shouldVirtualize
+            ? virtualItems.map((vItem) => ({
+                item: flatItems[vItem.index],
+                virtualIndex: vItem.index,
+              }))
+            : flatItems.map((item) => ({
+                item,
+                virtualIndex: undefined,
+              }))
+          ).map(({ item, virtualIndex }) => {
+            if (!item) return null
+            if (item.kind === 'group') {
+              const { sec, isCol } = item
+              const pct = aggPct(sec.agg)
+              return (
+                <div
+                  key={item.key}
+                  ref={
+                    shouldVirtualize ? rowVirtualizer.measureElement : undefined
+                  }
+                  data-index={virtualIndex}
+                  role='row'
+                  className={cn(
+                    'col-span-full grid grid-cols-subgrid border-b',
+                    isOps ? 'bg-[color:var(--ops-group-bg)]' : 'bg-muted/50'
+                  )}
+                >
                   <div
-                    role='row'
-                    className={cn(
-                      'col-span-full grid grid-cols-subgrid border-b',
-                      isOps ? 'bg-[color:var(--ops-group-bg)]' : 'bg-muted/50'
-                    )}
+                    role='cell'
+                    className='sticky left-0 col-span-full flex min-h-8 max-w-[calc(100vw-2rem)] flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1 text-[11.5px] text-muted-foreground md:h-8 md:w-max md:max-w-none md:flex-nowrap md:gap-4 md:py-0 md:whitespace-nowrap'
                   >
-                    <div
-                      role='cell'
-                      className='sticky left-0 col-span-full flex min-h-8 max-w-[calc(100vw-2rem)] flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1 text-[11.5px] text-muted-foreground md:h-8 md:w-max md:max-w-none md:flex-nowrap md:gap-4 md:py-0 md:whitespace-nowrap'
+                    <button
+                      type='button'
+                      aria-expanded={!isCol}
+                      className='inline-flex items-center gap-1.5 rounded-sm font-semibold text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
+                      onClick={() => toggleGroup(sec.key as VmZone)}
                     >
-                      <button
-                        type='button'
-                        aria-expanded={!isCol}
-                        className='inline-flex items-center gap-1.5 rounded-sm font-semibold text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
-                        onClick={() => toggleGroup(sec.key as VmZone)}
-                      >
-                        <ChevronRight
-                          className={cn(
-                            'size-3 transition-transform motion-reduce:transition-none',
-                            !isCol && 'rotate-90'
-                          )}
-                        />
-                        {ZONES.find((z) => z.key === sec.key)?.label}
-                        <span className='font-mono font-normal text-muted-foreground'>
-                          {sec.rows.length} 台
-                        </span>
-                      </button>
-                      <span>
-                        成功率{' '}
-                        <b className='font-mono text-foreground'>
-                          {fmtHealthPct(pct)}
-                        </b>
+                      <ChevronRight
+                        className={cn(
+                          'size-3 transition-transform motion-reduce:transition-none',
+                          !isCol && 'rotate-90'
+                        )}
+                      />
+                      {ZONES.find((z) => z.key === sec.key)?.label}
+                      <span className='font-mono font-normal text-muted-foreground'>
+                        {sec.rows.length} 台
                       </span>
-                      <span>
-                        近 24h 请求{' '}
-                        <b className='font-mono text-foreground'>
-                          {fmtNum(sec.agg.req)}
-                        </b>
+                    </button>
+                    <span>
+                      成功率{' '}
+                      <b className='font-mono text-foreground'>
+                        {fmtHealthPct(pct)}
+                      </b>
+                    </span>
+                    <span>
+                      近 24h 请求{' '}
+                      <b className='font-mono text-foreground'>
+                        {fmtNum(sec.agg.req)}
+                      </b>
+                    </span>
+                    <span>
+                      全周期总消耗{' '}
+                      <b className='font-mono text-foreground'>
+                        {sec.agg.spend ? fmtUsd(sec.agg.spend, 2) : '—'}
+                      </b>
+                    </span>
+                    <span>
+                      会话占位{' '}
+                      <b className='font-mono text-foreground'>
+                        {sec.agg.used}/{sec.agg.cap}
+                      </b>
+                    </span>
+                    {isCol ? (
+                      <span className='text-[color:var(--text-tertiary)]'>
+                        已折叠
                       </span>
-                      <span>
-                        全周期总消耗{' '}
-                        <b className='font-mono text-foreground'>
-                          {sec.agg.spend ? fmtUsd(sec.agg.spend, 2) : '—'}
-                        </b>
-                      </span>
-                      <span>
-                        会话占位{' '}
-                        <b className='font-mono text-foreground'>
-                          {sec.agg.used}/{sec.agg.cap}
-                        </b>
-                      </span>
-                      {isCol ? (
-                        <span className='text-[color:var(--text-tertiary)]'>
-                          已折叠
-                        </span>
-                      ) : null}
-                      {selection?.onToggleMany
-                        ? (() => {
-                            const secIds = sec.rows.map((r) => r.vm.id)
-                            const secAll =
-                              secIds.length > 0 &&
-                              secIds.every((id) =>
-                                selection.selectedIds.has(id)
-                              )
-                            return (
-                              <button
-                                type='button'
-                                className='rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10'
-                                onClick={() =>
-                                  selection.onToggleMany?.(secIds, !secAll)
-                                }
-                              >
-                                {secAll ? '取消本组' : '全选本组'}
-                              </button>
-                            )
-                          })()
-                        : null}
-                    </div>
+                    ) : null}
+                    {selection?.onToggleMany
+                      ? (() => {
+                          const secIds = sec.rows.map((r) => r.vm.id)
+                          const secAll =
+                            secIds.length > 0 &&
+                            secIds.every((id) => selection.selectedIds.has(id))
+                          return (
+                            <button
+                              type='button'
+                              className='rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10'
+                              onClick={() =>
+                                selection.onToggleMany?.(secIds, !secAll)
+                              }
+                            >
+                              {secAll ? '取消本组' : '全选本组'}
+                            </button>
+                          )
+                        })()
+                      : null}
                   </div>
-                ) : null}
-                {isCol
-                  ? null
-                  : sec.rows.map((r) => {
-                      const vm = r.vm
-                      const open = expanded.has(vm.id)
-                      const selected =
-                        selection?.selectedIds.has(vm.id) ?? false
-                      const dim = vmManuallyOff(vm)
-                      const detailId = `vm-row-detail-${vm.id}`
-                      const max = claudeTier(vm).key === 'max'
-                      const edgeShadow = cn(
-                        max && 'shadow-[inset_2px_0_0_var(--tier-max-border)]',
-                        vm.gemini &&
-                          'shadow-[inset_2px_0_0_var(--tier-gemini-border)]'
-                      )
-                      return (
-                        <div
-                          key={vm.id}
-                          role='rowgroup'
-                          className='col-span-full grid grid-cols-subgrid'
-                        >
-                          <div
-                            data-vm-row
-                            role='row'
-                            aria-expanded={open}
-                            aria-selected={selection ? selected : undefined}
-                            onClick={(e) => onRowClick(e, vm)}
-                            onKeyDown={(e) => onRowKeyDown(e, vm)}
-                            className={cn(
-                              'group relative col-span-full grid cursor-pointer grid-cols-subgrid border-b border-[color:var(--hairline)] bg-[var(--row-bg)] [--row-bg:var(--card)] pointer-coarse:h-12',
-                              isOps ? 'h-[32px]' : 'h-[38px]',
-                              isOps
-                                ? 'hover:[--row-bg:var(--ops-row-hover)]'
-                                : 'hover:[--row-bg:color-mix(in_oklab,var(--muted)_55%,var(--card))]',
-                              open &&
-                                (isOps
-                                  ? '[--row-bg:var(--ops-row-open)]'
-                                  : '[--row-bg:color-mix(in_oklab,var(--muted)_75%,var(--card))]'),
-                              selected &&
-                                '[--row-bg:color-mix(in_oklab,var(--primary)_12%,var(--card))]'
-                            )}
-                          >
-                            {selection ? (
-                              <div
-                                role='cell'
-                                className={cn(
-                                  stickyLeft,
-                                  'left-0 flex items-center justify-center',
-                                  edgeShadow
-                                )}
-                              >
-                                <Checkbox
-                                  checked={selected}
-                                  aria-label={`选择 ${vm.name || vm.id}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    selection.onToggle(vm.id, e.shiftKey)
-                                  }}
-                                />
-                              </div>
-                            ) : null}
-                            <div
-                              role='cell'
-                              className={cn(
-                                stickyLeft,
-                                detailLeft,
-                                'flex items-center justify-center',
-                                !selection && edgeShadow
-                              )}
-                            >
-                              <Button
-                                type='button'
-                                size='icon'
-                                variant='ghost'
-                                className='size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
-                                title='打开详情页（Shift+Enter）'
-                                aria-label={`打开 ${vm.id} 详情页`}
-                                onClick={() => actions.openDetail(vm)}
-                              >
-                                <ExternalLink className='size-3.5' />
-                              </Button>
-                            </div>
-                            <div
-                              role='cell'
-                              className={cn(
-                                stickyLeft,
-                                firstLeft,
-                                'flex min-w-0 items-center overflow-hidden border-r border-[color:var(--hairline)] whitespace-nowrap',
-                                isMobile ? 'gap-1 px-1.5' : 'gap-1.5 px-2',
-                                dim && 'opacity-50'
-                              )}
-                            >
-                              <ProdCell
-                                vm={vm}
-                                now={now}
-                                customWidth={customWidth}
-                                mobile={isMobile}
-                                split={accountCol}
-                                showSlotCode={showSlotCode}
-                                theme={theme}
-                                expanded={open}
-                                detailId={detailId}
-                                selectable={Boolean(selection)}
-                                onPrimaryAction={(e) => runRowAction(e, vm)}
-                                onPrimaryShiftEnter={() =>
-                                  actions.openDetail(vm)
-                                }
-                              />
-                            </div>
-                            {visibleCols.map((c) => (
-                              <div
-                                key={c.id}
-                                role='cell'
-                                data-col-id={c.id}
-                                data-account-cell={
-                                  c.id === 'account' || undefined
-                                }
-                                data-exit-cell={c.id === 'exit' || undefined}
-                                className={cn(
-                                  'flex min-w-0 items-center gap-[7px] overflow-hidden px-2 whitespace-nowrap',
-                                  c.num && NUM,
-                                  c.dim && 'text-muted-foreground',
-                                  // 调度列保持可读，其余在关闭时淡出。
-                                  dim && c.id !== 'sched' && 'opacity-50'
-                                )}
-                              >
-                                {c.cell(r, now, colCtx)}
-                              </div>
-                            ))}
-                            <div
-                              role='cell'
-                              className='flex items-center justify-end gap-px pr-1 pointer-coarse:gap-1 pointer-coarse:pr-2'
-                            >
-                              <Button
-                                type='button'
-                                size='icon'
-                                variant='ghost'
-                                className='size-6 text-muted-foreground pointer-coarse:size-11 pointer-coarse:after:right-0 pointer-coarse:after:left-auto pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:translate-x-0'
-                                aria-expanded={open}
-                                aria-controls={detailId}
-                                aria-label={`${open ? '收起' : '展开'} ${vm.id} 明细`}
-                                title='展开明细（Enter）'
-                                onClick={() => toggle(vm.id)}
-                              >
-                                <ChevronDown
-                                  className={cn(
-                                    'size-3.5 transition-transform duration-150 motion-reduce:transition-none',
-                                    open && 'rotate-180'
-                                  )}
-                                />
-                              </Button>
-                              <span className={SEC}>
-                                <VmActionMenu
-                                  vm={vm}
-                                  className='pointer-coarse:after:left-0 pointer-coarse:after:translate-x-0'
-                                />
-                              </span>
-                            </div>
-                          </div>
-                          {open ? (
-                            <div
-                              role='row'
-                              className={cn(
-                                'col-span-full',
-                                isOps
-                                  ? 'bg-[color:var(--ops-drawer-bg)]'
-                                  : 'bg-muted/40'
-                              )}
-                            >
-                              <div
-                                role='cell'
-                                className='sticky left-0 max-w-[calc(100vw-2rem)] md:static md:max-w-none'
-                              >
-                                <VmRowDetail
-                                  id={detailId}
-                                  vm={vm}
-                                  accounts={accounts}
-                                  now={now}
-                                  theme={theme}
-                                  onOpenDetail={() => actions.openDetail(vm)}
-                                />
-                              </div>
-                            </div>
-                          ) : null}
-                        </div>
-                      )
-                    })}
-              </Fragment>
+                </div>
+              )
+            }
+            const r = item.row
+            const vm = r.vm
+            return (
+              <VmTableRow
+                key={vm.id}
+                r={r}
+                accounts={accounts}
+                now={now}
+                open={expanded.has(vm.id)}
+                selected={selection?.selectedIds.has(vm.id) ?? false}
+                selectable={Boolean(selection)}
+                onToggleSelect={onToggleSelect}
+                isOps={isOps}
+                isMobile={isMobile}
+                customWidth={customWidth}
+                accountCol={accountCol}
+                showSlotCode={showSlotCode}
+                theme={theme}
+                stickyLeft={stickyLeft}
+                detailLeft={detailLeft}
+                firstLeft={firstLeft}
+                visibleCols={visibleCols}
+                colCtx={colCtx}
+                onRowClick={onRowClick}
+                onRowKeyDown={onRowKeyDown}
+                onRunRowAction={runRowAction}
+                onToggleExpand={toggle}
+                onOpenDetail={openDetail}
+                virtualIndex={virtualIndex}
+                measureElement={
+                  shouldVirtualize ? rowVirtualizer.measureElement : undefined
+                }
+              />
             )
           })}
+          {bottomSpacerHeight > 0 ? (
+            <div
+              aria-hidden='true'
+              data-virtual-spacer='bottom'
+              className='col-span-full'
+              style={{ height: `${bottomSpacerHeight}px` }}
+            />
+          ) : null}
         </div>
       </div>
       {isOps ? (

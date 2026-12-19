@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
-import { geminiQuotaWindows, geminiSlot } from './gemini-slot'
+import {
+  buildProxyMap,
+  geminiQuotaWindows,
+  geminiSlot,
+  geminiSlotExpiryEpoch,
+  hasGeminiPendingExpiry,
+} from './gemini-slot'
 
 const now = '2026-11-29T12:00:00Z'
 const future = '2026-11-30T12:00:00Z'
@@ -548,5 +554,85 @@ describe('Gemini quota window freshness', () => {
     expect(apiKeySlot.seats_used).toBe(3)
     expect(apiKeySlot.seats_max).toBe(12)
     expect(apiKeySlot.inflight).toBe(3)
+  })
+
+  it('resolves proxies via pre-built Map in O(1) with the same fallback behavior as array lookup', () => {
+    const env = environment()
+    env.proxy_id = 'px-42'
+    const proxyList = Array.from({ length: 100 }, (_, i) => ({
+      id: `px-${i + 1}`,
+      host: `10.0.0.${i + 1}`,
+      status: 'ok',
+    }))
+    const proxyMap = buildProxyMap(proxyList)
+    const viaMap = geminiSlot(env, undefined, proxyMap)
+    const viaArray = geminiSlot(env, undefined, proxyList)
+    expect(viaMap.proxy).toBe(proxyList[41])
+    expect(viaMap.proxy).toEqual(viaArray.proxy)
+
+    const missingEnv = { ...env, proxy_id: 'px-missing' }
+    expect(geminiSlot(missingEnv, undefined, proxyMap).proxy).toEqual({
+      id: 'px-missing',
+    })
+  })
+
+  it('tracks restriction.until and quota reset_at expiry boundaries via geminiSlotExpiryEpoch', () => {
+    const baseNow = Date.parse('2030-01-01T00:00:00Z')
+    const env = environment()
+    env.restriction = {
+      reason: 'rate_limited_429',
+      text: '429 冷却中',
+      until: baseNow + 60_000,
+    }
+    env.account = {
+      state: 'ok',
+      checked_at: '2030-01-01T00:00:00Z',
+      email: 'g@example.test',
+      project_id: 'p1',
+      region: 'us',
+      plan: 'Pro',
+      expires_at: null,
+      quotas: [],
+      quota_groups: [
+        {
+          name: 'Gemini',
+          windows: [
+            {
+              id: 'gemini-5h',
+              period: '5h',
+              remaining_fraction: 0.2,
+              reset_at: '2030-01-01T00:05:00Z',
+            },
+          ],
+        },
+      ],
+      credits: [],
+    }
+    expect(hasGeminiPendingExpiry([env])).toBe(true)
+    expect(hasGeminiPendingExpiry([environment()])).toBe(false)
+
+    // Before restriction.until: epoch stays stable across intermediate ticks
+    const e0 = geminiSlotExpiryEpoch(env, baseNow)
+    const e1 = geminiSlotExpiryEpoch(env, baseNow + 30_000)
+    expect(e1).toBe(e0)
+    expect(
+      geminiSlot(env, undefined, undefined, baseNow).restriction_until
+    ).toBe(baseNow + 60_000)
+
+    // After restriction.until passes: epoch changes and restriction clears
+    const afterRestriction = baseNow + 60_001
+    const e2 = geminiSlotExpiryEpoch(env, afterRestriction)
+    expect(e2).not.toBe(e0)
+    expect(
+      geminiSlot(env, undefined, undefined, afterRestriction).restriction_until
+    ).toBeUndefined()
+
+    // After quota reset_at passes: epoch changes again and expired window is cleared
+    const afterReset = Date.parse('2030-01-01T00:05:01Z')
+    const e3 = geminiSlotExpiryEpoch(env, afterReset)
+    expect(e3).not.toBe(e2)
+    expect(
+      geminiSlot(env, undefined, undefined, afterReset).utilization_5h
+    ).toBeNull()
   })
 })

@@ -4,10 +4,13 @@ import { api } from '@/lib/api'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 
+export const PROXIES_QUERY_KEY = ['panel', 'proxies'] as const
+
 export function proxiesQueryOptions() {
   return queryOptions({
-    queryKey: ['panel', 'proxies'] as const,
-    queryFn: () => api<ProxyPoolPayload>('/api/panel/proxies'),
+    queryKey: PROXIES_QUERY_KEY,
+    queryFn: ({ signal }) =>
+      api<ProxyPoolPayload>('/api/panel/proxies', { signal }),
   })
 }
 

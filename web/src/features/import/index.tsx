@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useSearch } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -13,9 +13,9 @@ import { OnboardFlow } from './onboard-flow'
 import { VmPackageImportCard } from './vm-package-card'
 
 export function ImportPage() {
-  const dash = useQuery(dashboardQueryOptions())
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
+  const meResolved = me.data !== undefined || me.isError
   const requested = useSearch({
     from: '/_authenticated/import',
     select: (search) => search.tab,
@@ -28,14 +28,30 @@ export function ImportPage() {
     selected && selected.requested === requested
       ? selected.tab
       : requested || 'onboard'
+  const activeTab = tab === 'gemini' && meResolved && !isAdmin ? 'onboard' : tab
+  const onboardActive = activeTab === 'onboard'
+  const [onboardVisited, setOnboardVisited] = useState(onboardActive)
+  useEffect(() => {
+    if (onboardActive && !onboardVisited) {
+      setOnboardVisited(true)
+    }
+  }, [onboardActive, onboardVisited])
+  const onboardMounted = onboardVisited || onboardActive
+  const dash = useQuery({
+    ...dashboardQueryOptions(),
+    enabled: onboardMounted,
+  })
   return (
     <PageHeader
       title={VIEW_TITLES.import}
       description='从一台空槽到可调度：建槽、绑出口、导入账号、初装。'
     >
       <Tabs
-        value={tab === 'gemini' && !isAdmin ? 'onboard' : tab}
-        onValueChange={(tab) => setSelected({ requested, tab })}
+        value={activeTab}
+        onValueChange={(nextTab) => {
+          if (nextTab === 'onboard') setOnboardVisited(true)
+          setSelected({ requested, tab: nextTab })
+        }}
         className='max-w-6xl gap-6'
       >
         <TabsList>
@@ -43,32 +59,35 @@ export function ImportPage() {
           <TabsTrigger value='package'>导入 JSON 包</TabsTrigger>
           {isAdmin ? <TabsTrigger value='gemini'>Gemini</TabsTrigger> : null}
         </TabsList>
-        {/* forceMount：保活「上线一台」内的原生授权终端与流程状态，切换标签页时不卸载断联 */}
+        {/* 粘性 forceMount：直达 /import?tab=gemini 时不挂载也不拉取 dashboard；
+            进入过「上线一台」后切走再切回保持原生授权终端与流程状态不断联（PR #3416）。 */}
         <TabsContent
           value='onboard'
-          forceMount
+          forceMount={onboardMounted || undefined}
           className='data-[state=inactive]:hidden'
         >
-          <QueryGate
-            loading={dash.isLoading}
-            error={dash.error}
-            skeleton={
-              <SectionSkeleton
-                titleWidth='w-28'
-                showDescription={false}
-                rows={8}
-              />
-            }
-          >
-            <OnboardFlow />
-          </QueryGate>
+          {onboardMounted ? (
+            <QueryGate
+              loading={dash.isLoading}
+              error={dash.error}
+              skeleton={
+                <SectionSkeleton
+                  titleWidth='w-28'
+                  showDescription={false}
+                  rows={8}
+                />
+              }
+            >
+              <OnboardFlow />
+            </QueryGate>
+          ) : null}
         </TabsContent>
         <TabsContent value='package' className='max-w-2xl'>
-          <VmPackageImportCard />
+          {activeTab === 'package' ? <VmPackageImportCard /> : null}
         </TabsContent>
         {isAdmin ? (
           <TabsContent value='gemini'>
-            <GeminiEnvironments />
+            {activeTab === 'gemini' ? <GeminiEnvironments /> : null}
           </TabsContent>
         ) : null}
       </Tabs>

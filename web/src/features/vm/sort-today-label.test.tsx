@@ -2084,4 +2084,256 @@ describe('VM destructive action confirmations', () => {
       }
     }
   })
+
+  it('mounts VmPackageDialog as a single on-demand instance in VmActionsProvider and registers zero per-row me observers', async () => {
+    const findElements = (
+      node: unknown,
+      predicate: (el: ReactElement<Record<string, unknown>>) => boolean
+    ): ReactElement<Record<string, unknown>>[] => {
+      const out: ReactElement<Record<string, unknown>>[] = []
+      const visit = (n: unknown) => {
+        if (!n || typeof n !== 'object') return
+        if (Array.isArray(n)) {
+          n.forEach(visit)
+          return
+        }
+        const el = n as ReactElement<Record<string, unknown>>
+        if ('type' in el && 'props' in el) {
+          if (predicate(el)) out.push(el)
+          visit(el.props?.children)
+        }
+      }
+      visit(node)
+      return out
+    }
+    const h = await setupStatefulQueryHarness()
+    h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+    const { VmActionsProvider } = await import('./vm-actions-provider')
+    const { VmPackageDialog } = await import('./vm-package-dialog')
+    try {
+      const slots = Array.from({ length: 60 }, (_, idx) => ({
+        id: `vm-${idx + 1}`,
+        name: `slot-${idx + 1}`,
+      }))
+      // 1) Initial closed state: VmActionsProvider mounts ZERO VmPackageDialog instances
+      let providerTree = h.render(VmActionsProvider, {
+        slots,
+        children: null,
+      })
+      expect(
+        findElements(providerTree, (el) => el.type === VmPackageDialog)
+      ).toHaveLength(0)
+
+      // 2) Calling openPackage mounts a single VmPackageDialog on demand for that slot
+      const ctxValue = (
+        providerTree as ReactElement<{
+          value: {
+            openPackage?: (vm: (typeof slots)[number]) => void
+            isAdmin?: boolean
+            isAfoMode?: boolean
+            perms?: ReturnType<typeof import('./vm-perms').vmPermsFor>
+          }
+        }>
+      ).props.value
+      expect(typeof ctxValue.openPackage).toBe('function')
+      ctxValue.openPackage!(slots[42])
+      providerTree = h.render(VmActionsProvider, {
+        slots,
+        children: null,
+      })
+      const dialogs = findElements(
+        providerTree,
+        (el) => el.type === VmPackageDialog
+      )
+      expect(dialogs).toHaveLength(1)
+      expect(dialogs[0].props.vmId).toBe('vm-43')
+      expect(dialogs[0].props.kind).toBe('vm')
+      expect(dialogs[0].props.open).toBe(true)
+
+      // 3) Closing unmounts VmPackageDialog again
+      ;(dialogs[0].props.onOpenChange as (v: boolean) => void)(false)
+      providerTree = h.render(VmActionsProvider, {
+        slots,
+        children: null,
+      })
+      expect(
+        findElements(providerTree, (el) => el.type === VmPackageDialog)
+      ).toHaveLength(0)
+
+      // 4) VmActionMenu never mounts VmPackageDialog and registers zero extra ['panel','me'] observers
+      const hMenu = await setupStatefulQueryHarness()
+      hMenu.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      vi.doMock('./vm-actions-context', () => ({
+        useVmActions: () => ctxValue,
+      }))
+      try {
+        const { DropdownMenuItem } =
+          await import('@/components/ui/dropdown-menu')
+        const { VmPackageDialog: MenuPkgDialog } =
+          await import('./vm-package-dialog')
+        const { VmActionMenu: MockedCtxMenu } = await import('./vm-action-menu')
+        const menuTree = hMenu.render(MockedCtxMenu, { vm: slots[0] })
+        expect(
+          findElements(menuTree, (el) => el.type === MenuPkgDialog)
+        ).toHaveLength(0)
+        expect(
+          findElements(
+            menuTree,
+            (el) =>
+              el.type === DropdownMenuItem &&
+              JSON.stringify(el.props.children).includes('打包 JSON')
+          )
+        ).toHaveLength(1)
+        const meQuery = hMenu.client.getQueryCache().find({
+          queryKey: ['panel', 'me'],
+        })
+        expect(meQuery?.observers.length ?? 0).toBe(0)
+      } finally {
+        vi.doUnmock('./vm-actions-context')
+        hMenu.unmount()
+      }
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('shares one setInterval across 60 pending AutoStopBadge timers and clears it on unmount or non-pending state', async () => {
+    vi.useFakeTimers()
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval')
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval')
+    const useNowMod = await import('@/hooks/use-now')
+    const { AutoStopBadge } = await import('./auto-stop-badge')
+    const useNowSpy = vi.spyOn(useNowMod, 'useNow')
+    try {
+      // 1) AutoStopBadge passes enabled=false for completed/absent and enabled=true only for pending
+      const qc = new QueryClient()
+      const baseAutoStop = {
+        detected_at: new Date().toISOString(),
+        due_at: new Date().toISOString(),
+        remaining_sec: null,
+        stopped_at: null,
+        cancelled_at: null,
+        attempts: 0,
+        last_error: null,
+      }
+      renderToStaticMarkup(
+        <QueryClientProvider client={qc}>
+          <AutoStopBadge vmId='vm-none' autoStop={null} />
+          <AutoStopBadge
+            vmId='vm-done'
+            autoStop={{
+              ...baseAutoStop,
+              state: 'completed',
+              reason: 'quota',
+              stopped_at: new Date().toISOString(),
+            }}
+          />
+          <AutoStopBadge
+            vmId='vm-pending'
+            autoStop={{
+              ...baseAutoStop,
+              state: 'pending',
+              reason: 'quota',
+              due_at: new Date(Date.now() + 120_000).toISOString(),
+              remaining_sec: 120,
+            }}
+          />
+        </QueryClientProvider>
+      )
+      expect(useNowSpy).toHaveBeenNthCalledWith(1, 30_000, false)
+      expect(useNowSpy).toHaveBeenNthCalledWith(2, 30_000, false)
+      expect(useNowSpy).toHaveBeenNthCalledWith(3, 30_000, true)
+
+      // 2) Mounting 60 subscribers with intervalMs=30_000 creates ONLY ONE setInterval
+      useNowSpy.mockRestore()
+      const unsubscribers: Array<() => void> = []
+      const ticks: number[] = []
+      // Drive the real useNow subscription callback via React's useSyncExternalStore contract
+      const actualReact = await vi.importActual<typeof import('react')>('react')
+      const subSpies: Array<(cb: () => void) => () => void> = []
+      vi.resetModules()
+      vi.doMock('react', () => ({
+        ...actualReact,
+        useRef: <T,>(init: T) => ({ current: init }),
+        useCallback: <T,>(fn: T) => fn,
+        useSyncExternalStore: (
+          subscribe: (cb: () => void) => () => void,
+          getSnapshot: () => number
+        ) => {
+          subSpies.push(subscribe)
+          return getSnapshot()
+        },
+      }))
+      try {
+        const freshNow = await import('@/hooks/use-now')
+        for (let i = 0; i < 60; i++) {
+          freshNow.useNow(30_000, true)
+        }
+        for (let i = 0; i < subSpies.length; i++) {
+          const idx = i
+          unsubscribers.push(subSpies[i](() => ticks.push(idx)))
+        }
+        expect(setIntervalSpy).toHaveBeenCalledTimes(1)
+        expect(freshNow.activeSharedClockCount()).toBe(1)
+
+        vi.advanceTimersByTime(30_000)
+        expect(ticks).toHaveLength(60)
+
+        for (const unsub of unsubscribers) unsub()
+        expect(clearIntervalSpy).toHaveBeenCalledTimes(1)
+        expect(freshNow.activeSharedClockCount()).toBe(0)
+
+        // 3) Re-enabling from false -> true refreshes initialNowRef, and joining a stale bucket refreshes bucket.now
+        const stateSlots: Array<{ current: unknown }> = []
+        let refCursor = 0
+        vi.resetModules()
+        vi.doMock('react', () => ({
+          ...actualReact,
+          useRef: <T,>(init: T) => {
+            const idx = refCursor++
+            if (idx >= stateSlots.length) stateSlots[idx] = { current: init }
+            return stateSlots[idx] as { current: T }
+          },
+          useCallback: <T,>(fn: T) => fn,
+          useSyncExternalStore: (
+            subscribe: (cb: () => void) => () => void,
+            getSnapshot: () => number
+          ) => {
+            subSpies.push(subscribe)
+            return getSnapshot()
+          },
+        }))
+        const reenableNow = await import('@/hooks/use-now')
+        subSpies.length = 0
+        refCursor = 0
+        const tDisabled = reenableNow.useNow(30_000, false)
+        vi.advanceTimersByTime(20_000)
+        refCursor = 0
+        const tReenabled = reenableNow.useNow(30_000, true)
+        expect(tReenabled).toBe(tDisabled + 20_000)
+
+        // First subscriber starts bucket at T0; second joins at T0 + 20s (>= 15s = intervalMs/2) -> bucket refreshes
+        const unsubA = subSpies[subSpies.length - 1](() => {})
+        vi.advanceTimersByTime(20_000)
+        const joinSubIdx = subSpies.length
+        refCursor = 100
+        reenableNow.useNow(30_000, true)
+        const unsubB = subSpies[joinSubIdx](() => {})
+        refCursor = 100
+        const joinedSnapshot = reenableNow.useNow(30_000, true)
+        expect(joinedSnapshot).toBe(tReenabled + 20_000)
+        unsubA()
+        unsubB()
+        expect(reenableNow.activeSharedClockCount()).toBe(0)
+      } finally {
+        vi.resetModules()
+        vi.doUnmock('react')
+      }
+    } finally {
+      useNowSpy.mockRestore()
+      setIntervalSpy.mockRestore()
+      clearIntervalSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
 })
