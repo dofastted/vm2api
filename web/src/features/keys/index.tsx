@@ -51,7 +51,7 @@ import { QueryGate } from '@/components/query-gate'
 import { StatusMark } from '@/components/status-mark'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import { meQueryOptions } from '@/features/auth/queries'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
 import {
   SCHEDULER_POOLS_KEY,
