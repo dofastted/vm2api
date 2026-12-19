@@ -455,7 +455,9 @@ async fn run_gateway(
                             on_peer_gone,
                             async move {
                                 if let Some(cp) = cp_promote {
-                                    cp.promote_to_leader().await;
+                                    cp.promote_to_leader().await
+                                } else {
+                                    Ok(())
                                 }
                             },
                         )

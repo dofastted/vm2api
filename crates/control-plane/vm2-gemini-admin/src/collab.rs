@@ -101,7 +101,7 @@ pub trait SupplierTags: Send + Sync {
     fn map(&self) -> HashMap<String, Value>;
     /// `set` (`Some`) or `remove` (`None`).
     fn set(&self, env_id: &str, tag: Option<&Value>) -> Option<Value>;
-    /// `applyFromBody('gemini', id, body, { fallbackOwnerId, afoMode: false, defaultSource })`.
+    /// `applyFromBody('gemini', id, body, { fallbackOwnerId, afoMode, defaultSource })`.
     fn apply_from_body(
         &self,
         env_id: &str,
@@ -109,6 +109,18 @@ pub trait SupplierTags: Send + Sync {
         fallback_owner: Option<&str>,
         default_source: &str,
     ) -> Result<Option<Value>, crate::supplier::TagError>;
+    /// Whether `backend_mode === 'afo'` is currently enabled (`AfoBackendModeStore::getConfig().enabled`).
+    fn afo_mode(&self) -> bool {
+        false
+    }
+    /// Whether platform proxy fallback is allowed (`AfoBackendModeStore::getConfig().allow_platform_proxy_fallback`).
+    fn allow_platform_proxy_fallback(&self) -> bool {
+        true
+    }
+    /// Whether external owner IDs (not present in `panelUsers`) are allowed (`AfoBackendModeStore::getConfig().allow_external_owner_ids`).
+    fn allow_external_owner_ids(&self) -> bool {
+        false
+    }
 }
 
 impl SupplierTags for crate::supplier::SupplierTagStore {

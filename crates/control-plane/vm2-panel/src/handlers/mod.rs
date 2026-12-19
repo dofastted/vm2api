@@ -97,6 +97,7 @@ pub fn registry() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     out.extend(crate::p10::handlers());
     out.extend(slots::handlers());
     out.extend(computer_specs::handlers());
+    out.extend(crate::gemini_viewer::handlers());
     out.extend(plugins::handlers());
     out
 }

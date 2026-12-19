@@ -12,6 +12,7 @@ pub mod pool;
 
 pub use pool::{
     NoPoolSource, PoolHubTiming, PoolSeatSource, PoolStreamHub, PoolSubscription, TenantView,
+    ViewerPolicyDecision,
 };
 
 use crate::sse::{EventHub, HubEvent, SseFrame};

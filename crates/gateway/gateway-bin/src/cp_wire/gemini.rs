@@ -1707,9 +1707,12 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     deps.computers = identity;
 
     deps.routing = Arc::clone(&i.routing);
-    deps.supplier_tags = Some(Arc::new(vm2_hostports::stores::GeminiSupplierTags(
-        Arc::clone(&i.host.tags),
-    )));
+    deps.supplier_tags = Some(Arc::new(
+        vm2_hostports::stores::GeminiSupplierTags::with_afo(
+            Arc::clone(&i.host.tags),
+            Arc::clone(&i.host.afo),
+        ),
+    ));
     let proxy_view = Arc::new(ServiceProxyView {
         svc: Arc::clone(&i.slots.proxies),
     });
@@ -2128,6 +2131,7 @@ mod tests {
             vm_create_quota: None,
             buyer_owner: None,
             token: String::new(),
+            key_scope: None,
         }
     }
 
@@ -2688,6 +2692,174 @@ mod tests {
             "old credential must not replay"
         );
         assert!(batch.credential_health_upserts.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_150_env_gemini_host_list_over_real_uds_succeeds_for_panel_and_suppliers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let tmp = std::path::PathBuf::from(format!("/tmp/kin-gem150-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Build a realistic >1.5 MiB (150-env) `/list` payload matching claudeify's exact
+        // top-level keys and 23 per-environment keys.
+        let pad = "x".repeat(9_600);
+        let envs: Vec<Value> = (0..150)
+            .map(|i| {
+                json!({
+                    "id": format!("gem-{i:03}"),
+                    "name": format!("Gemini Env {i:03}"),
+                    "account": { "email": format!("gem-{i:03}@example.com"), "project": format!("proj-{i:03}") },
+                    "active_slots": 0,
+                    "auth_method": "oauth",
+                    "auth_state": "authorized",
+                    "capabilities": { "tools": true, "images": true, "note": pad },
+                    "computer_profile": { "os": "linux", "arch": "x86_64" },
+                    "crag_license": { "valid": true, "seat": format!("seat-{i:03}") },
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "credential_state": "ready",
+                    "inference_binding": { "mode": "crag_subscription" },
+                    "kernel_version": "6.0.33",
+                    "last_inference": null,
+                    "max_concurrency": 4,
+                    "max_sessions": 8,
+                    "models": ["gemini-2.5-pro", "gemini-2.5-flash"],
+                    "models_discovered": ["gemini-2.5-pro", "gemini-2.5-flash"],
+                    "proxy_id": format!("px-{:02}", i % 10),
+                    "runtime_ready": true,
+                    "slot": { "status": "running" },
+                    "telemetry_enabled": true,
+                    "updated_at": "2026-12-19T10:00:00Z"
+                })
+            })
+            .collect();
+        let payload_bytes = serde_json::to_vec(&json!({
+            "environments": envs,
+            "oauth_runtime_issue": null,
+            "payload_issue": null,
+            "payload_mode": "crag_subscription",
+            "payload_state": "ready",
+            "release_activated": "6.0.33"
+        }))
+        .unwrap();
+        assert!(
+            payload_bytes.len() > 1_500_000,
+            "fixture must exceed 1.5 MiB (was {} bytes)",
+            payload_bytes.len()
+        );
+
+        let sock = tmp.join("control.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let body_for_srv = payload_bytes.clone();
+        let srv = tokio::spawn(async move {
+            // Serve 3 requests: (1) Content-Length for GET /api/panel/gemini,
+            // (2) Transfer-Encoding: chunked for suppliers HostApi::call("list", {}),
+            // (3) Connection: close for extra verification.
+            for req_idx in 0..3usize {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                if req_idx == 1 {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    for chunk in body_for_srv.chunks(65_536) {
+                        let hdr = format!("{:x}\r\n", chunk.len());
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(chunk).await;
+                        let _ = stream.write_all(b"\r\n").await;
+                    }
+                    let _ = stream.write_all(b"0\r\n\r\n").await;
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body_for_srv.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body_for_srv).await;
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let host_client = Arc::new(
+            HostClient::new(&sock)
+                .with_platform_check(false)
+                .with_retry_delays(Vec::new()),
+        );
+        let (svc, _pers) = make_proxy_service(Vec::new());
+        let mut deps = GeminiPanelDeps::new(host_client.clone(), Arc::new(StubMaintenance));
+        deps.proxy_pool = Some(Arc::new(ServiceProxyView { svc }));
+        let panel = Arc::new(GeminiPanel::new(deps));
+
+        // 1. Real `GET /api/panel/gemini` over >1.5 MiB UDS response -> available=true, 150 envs!
+        let auth = admin_auth();
+        let (status, doc) = resp_json(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                &panel,
+                &panel_meta("GET", "/api/panel/gemini"),
+                Some(&auth),
+                "GET",
+                "/api/panel/gemini",
+                Vec::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(doc["ok"], json!(true));
+        assert_eq!(
+            doc["data"]["available"],
+            json!(true),
+            "must NOT fail with gemini_host_protocol_error: {doc}"
+        );
+        assert_eq!(
+            doc["data"]["environments"].as_array().map(Vec::len),
+            Some(150),
+            "GET /api/panel/gemini must return all 150 environments"
+        );
+
+        // 2. Real chunked >1.5 MiB `/list` -> `GET /api/panel/suppliers` aggregation includes all 150 Gemini suppliers!
+        let listed = HostApi::call(host_client.as_ref(), "list", json!({}))
+            .await
+            .expect("chunked >1.5 MiB /list must succeed");
+        let listed_envs = listed["environments"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(listed_envs.len(), 150);
+        let gemini_tags: Vec<(String, Value)> = (0..150)
+            .map(|i| {
+                (
+                    format!("gem-{i:03}"),
+                    json!({
+                        "supplier_id": format!("sup-gem-{i:03}"),
+                        "supplier_name": format!("Supplier {i:03}"),
+                        "updated_at": "2026-12-19T10:00:00Z"
+                    }),
+                )
+            })
+            .collect();
+        let suppliers = vm2_panel::handlers::slots::ops::aggregate_catalog_with_endpoints(
+            &[],
+            &[],
+            &listed_envs,
+            &gemini_tags,
+            &[],
+            &[],
+        );
+        assert_eq!(
+            suppliers.len(),
+            150,
+            "GET /api/panel/suppliers must include all 150 Gemini suppliers"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

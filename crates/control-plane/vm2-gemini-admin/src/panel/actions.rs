@@ -346,6 +346,7 @@ impl GeminiPanel {
                     return Ok(Some(fail(400, "invalid_request", "无效的租户用户 ID")));
                 }
                 if let (Some(n), Some(users)) = (&next, self.deps.panel_users.as_ref())
+                    && !self.allow_external_owner_ids()
                     && !users.exists(n)
                 {
                     return Ok(Some(fail(404, "user_not_found", "user not found")));
@@ -773,6 +774,7 @@ impl GeminiPanel {
             return Err(fail(400, "invalid_request", "无效的租户用户 ID"));
         }
         if let (Some(n), Some(users)) = (&next, self.deps.panel_users.as_ref())
+            && !self.allow_external_owner_ids()
             && !users.exists(n)
         {
             return Err(fail(404, "user_not_found", "user not found"));
@@ -804,9 +806,12 @@ impl GeminiPanel {
             Some(o) => o.clone(),
             None => self.env_owner_of(id),
         };
+        let previous_owner = self.env_owner_of(id);
+        let previous_tag = self.deps.supplier_tags.as_ref().and_then(|s| s.get(id));
         let mut saved: Option<Value> = None;
         if let Some(store) = self.deps.supplier_tags.as_ref() {
-            match store.apply_from_body(id, &body, next_owner.as_deref(), "manual") {
+            match store.apply_from_body(id, &body, next_owner.as_deref(), self.afo_default_source())
+            {
                 Ok(t) => saved = t,
                 Err(e) => return Ok(fail(e.status, e.code, e.message)),
             }
@@ -817,6 +822,15 @@ impl GeminiPanel {
                 None => owners.remove(id),
             }
         }
+        crate::supplier::apply_supplier_default_schedule_level(
+            &self.deps.prefs,
+            id,
+            previous_tag.as_ref(),
+            previous_owner.as_deref(),
+            saved.as_ref(),
+            next_owner.as_deref(),
+            Some(&body),
+        );
         let view = self.to_env_view(
             &existing,
             ToEnvOpts {

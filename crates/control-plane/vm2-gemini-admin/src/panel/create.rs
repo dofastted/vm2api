@@ -111,9 +111,21 @@ pub fn pick_auto_proxy(
             let ip = ip_of(p);
             !ip.is_empty() && ips.contains(&ip)
         };
+        let is_reserved_or_retired = |p: &Value| {
+            let label = p.get("label").and_then(Value::as_str).unwrap_or("");
+            if label.starts_with("供应商占用") {
+                return true;
+            }
+            match p.get("retired_for") {
+                Some(Value::Array(a)) if !a.is_empty() => true,
+                Some(Value::Object(_)) => true,
+                Some(Value::String(s)) if !s.trim().is_empty() && s.trim() != "null" => true,
+                _ => false,
+            }
+        };
         let mut filtered: Vec<Value> = list
             .into_iter()
-            .filter(|p| gc(p) == 0 && !ip_used(p))
+            .filter(|p| gc(p) == 0 && !ip_used(p) && !is_reserved_or_retired(p))
             .collect();
         let score = |p: &Value| match p.get("status").and_then(Value::as_str) {
             Some("ok") => 0,
@@ -199,6 +211,7 @@ impl GeminiPanel {
     pub(super) async fn reserve_auto_proxy(
         &self,
         owner: Option<&str>,
+        allow_fallback: bool,
     ) -> Option<(String, Option<String>)> {
         let mut counts: Vec<(String, usize)> = Vec::new();
         let mut ips: Vec<String> = Vec::new();
@@ -264,7 +277,7 @@ impl GeminiPanel {
             .deps
             .proxy_pool
             .as_deref()
-            .and_then(|p| pick_auto_proxy(p, owner, true, &counts, &ips))?;
+            .and_then(|p| pick_auto_proxy(p, owner, allow_fallback, &counts, &ips))?;
         self.auto_reservations.lock().0.push(picked.clone());
         let mut reserved_ip = None;
         if let Some(pool) = self.deps.proxy_pool.as_deref() {
@@ -342,8 +355,14 @@ impl GeminiPanel {
             .to_owned();
         let mut reserved_auto: Option<String> = None;
         let mut reserved_ip: Option<String> = None;
-        if proxy_id.is_empty() && body.get("auto_allocate_proxy") == Some(&Value::Bool(true)) {
-            let Some((picked, ip)) = self.reserve_auto_proxy(owner.as_deref()).await else {
+        let explicit_auto = body.get("auto_allocate_proxy") == Some(&Value::Bool(true));
+        let global_fallback = self.allow_platform_proxy_fallback();
+        if proxy_id.is_empty() && (explicit_auto || global_fallback) {
+            let allow_fallback = global_fallback || explicit_auto;
+            let Some((picked, ip)) = self
+                .reserve_auto_proxy(owner.as_deref(), allow_fallback)
+                .await
+            else {
                 return Ok(fail(
                     409,
                     "gemini_no_unique_proxy",
@@ -440,8 +459,12 @@ impl GeminiPanel {
             }
         }
         if self.deps.supplier_tags.is_some()
-            && let Err(e) =
-                crate::supplier::parse_tag_input(body, owner.as_deref(), "manual", self.now())
+            && let Err(e) = crate::supplier::parse_tag_input(
+                body,
+                owner.as_deref(),
+                self.afo_default_source(),
+                self.now(),
+            )
         {
             return Ok(fail(e.status, e.code, e.message));
         }
@@ -574,10 +597,24 @@ impl GeminiPanel {
         let mut saved_supplier = None;
         if let Some(s) = self.deps.supplier_tags.as_ref() {
             saved_supplier = s
-                .apply_from_body(&created_id, body, owner.as_deref(), "manual")
+                .apply_from_body(
+                    &created_id,
+                    body,
+                    owner.as_deref(),
+                    self.afo_default_source(),
+                )
                 .ok()
                 .flatten();
         }
+        crate::supplier::apply_supplier_default_schedule_level(
+            &self.deps.prefs,
+            &created_id,
+            None,
+            None,
+            saved_supplier.as_ref(),
+            owner.as_deref(),
+            Some(body),
+        );
         if method == "oauth"
             && let Some(sub) = self.deps.subscription.as_ref()
             && sub.ensure_environment_seat(&created_id, &created).await

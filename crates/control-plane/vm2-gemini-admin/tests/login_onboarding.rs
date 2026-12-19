@@ -1054,3 +1054,221 @@ async fn background_reconcile_warm_and_usage_probe_skip_onboarding_gated_environ
     assert_eq!(check_rep["checked"], json!(0));
     assert_eq!(list_host.calls.lock().as_slice(), ["list", "list"]);
 }
+
+#[tokio::test]
+async fn p1_8_gemini_auto_allocate_proxy_and_platform_fallback_matrix() {
+    use vm2_gemini_admin::collab::SupplierTags;
+    use vm2_gemini_admin::supplier::TagError;
+
+    struct MatrixPool {
+        owned: Vec<Value>,
+        platform: Vec<Value>,
+    }
+    impl ProxyPoolView for MatrixPool {
+        fn proxies(&self, owner: Option<&str>) -> Vec<Value> {
+            match owner {
+                Some(_) => self.owned.clone(),
+                None => self.platform.clone(),
+            }
+        }
+        fn with_auth(&self, id: &str) -> Option<Value> {
+            self.owned
+                .iter()
+                .chain(self.platform.iter())
+                .find(|p| p["id"].as_str() == Some(id))
+                .cloned()
+        }
+    }
+
+    struct MatrixTags {
+        fallback: bool,
+    }
+    impl SupplierTags for MatrixTags {
+        fn get(&self, _id: &str) -> Option<Value> {
+            None
+        }
+        fn map(&self) -> std::collections::HashMap<String, Value> {
+            std::collections::HashMap::new()
+        }
+        fn set(&self, _id: &str, _value: Option<&Value>) -> Option<Value> {
+            None
+        }
+        fn afo_mode(&self) -> bool {
+            true
+        }
+        fn allow_platform_proxy_fallback(&self) -> bool {
+            self.fallback
+        }
+        fn allow_external_owner_ids(&self) -> bool {
+            true
+        }
+        fn apply_from_body(
+            &self,
+            _id: &str,
+            _body: &Value,
+            fallback_owner: Option<&str>,
+            default_source: &str,
+        ) -> Result<Option<Value>, TagError> {
+            assert_eq!(default_source, "afo");
+            assert_eq!(fallback_owner, Some("afo-sup-1"));
+            Ok(Some(json!({ "external_source": "afo" })))
+        }
+    }
+
+    struct CreateCaptureHost {
+        created_proxies: Mutex<Vec<Option<String>>>,
+    }
+    #[async_trait]
+    impl HostApi for CreateCaptureHost {
+        async fn call(&self, op: &str, payload: Value) -> Result<Value, PanelError> {
+            match op {
+                "list" => Ok(json!({ "environments": [] })),
+                "create" => {
+                    let pid = payload
+                        .get("proxy_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    self.created_proxies.lock().push(pid.clone());
+                    Ok(json!({
+                        "id": "gem-created-1",
+                        "name": payload["name"],
+                        "status": "stopped",
+                        "proxy_id": pid,
+                        "auth_state": "unverified",
+                        "auth_method": "oauth",
+                        "computer_profile": {}
+                    }))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+    }
+
+    let make_req = |body: Value| {
+        PanelRequest::new("POST", "/api/panel/gemini/environments")
+            .with_body(serde_json::to_string(&body).unwrap())
+    };
+    let plat_proxy = json!({
+        "id": "px-plat-1",
+        "enabled": true,
+        "status": "online",
+        "geo_ip": "1.2.3.4",
+        "host": "1.2.3.4",
+        "port": 1080,
+        "url": "socks5h://1.2.3.4:1080"
+    });
+    let owned_proxy = json!({
+        "id": "px-own-1",
+        "enabled": true,
+        "status": "online",
+        "owner_user_id": "afo-sup-1",
+        "geo_ip": "5.6.7.8",
+        "host": "5.6.7.8",
+        "port": 1080,
+        "url": "socks5h://5.6.7.8:1080"
+    });
+
+    // Case 1: global fallback=false + external owner + auto_allocate_proxy=true + platform-only proxy
+    // -> Node treats explicit auto_allocate_proxy:true as per-request fallback opt-in -> MUST allocate px-plat-1!
+    let host1 = Arc::new(CreateCaptureHost {
+        created_proxies: Mutex::new(Vec::new()),
+    });
+    let mut deps1 = GeminiPanelDeps::new(host1.clone(), Arc::new(NoMaint));
+    deps1.proxy_pool = Some(Arc::new(MatrixPool {
+        owned: vec![],
+        platform: vec![plat_proxy.clone()],
+    }));
+    deps1.supplier_tags = Some(Arc::new(MatrixTags { fallback: false }));
+    let panel1 = Arc::new(GeminiPanel::new(deps1));
+    let ans1 = panel1
+        .handle(&make_req(json!({
+            "name": "case1",
+            "owner_user_id": "afo-sup-1",
+            "auto_allocate_proxy": true
+        })))
+        .await
+        .unwrap();
+    assert_eq!(ans1.status, 200, "body={:?}", ans1.body);
+    assert_eq!(
+        host1.created_proxies.lock()[0].as_deref(),
+        Some("px-plat-1")
+    );
+
+    // Case 2: global fallback=true + external owner + auto_allocate_proxy OMITTED + platform-only proxy
+    // -> Node allocates automatically (`auto_allocate_proxy === true || allow_platform_proxy_fallback`)!
+    let host2 = Arc::new(CreateCaptureHost {
+        created_proxies: Mutex::new(Vec::new()),
+    });
+    let mut deps2 = GeminiPanelDeps::new(host2.clone(), Arc::new(NoMaint));
+    deps2.proxy_pool = Some(Arc::new(MatrixPool {
+        owned: vec![],
+        platform: vec![plat_proxy.clone()],
+    }));
+    deps2.supplier_tags = Some(Arc::new(MatrixTags { fallback: true }));
+    let panel2 = Arc::new(GeminiPanel::new(deps2));
+    let ans2 = panel2
+        .handle(&make_req(json!({
+            "name": "case2",
+            "owner_user_id": "afo-sup-1"
+        })))
+        .await
+        .unwrap();
+    assert_eq!(ans2.status, 200, "body={:?}", ans2.body);
+    assert_eq!(
+        host2.created_proxies.lock()[0].as_deref(),
+        Some("px-plat-1")
+    );
+
+    // Case 3: owned proxy available -> owned proxy chosen before platform proxy.
+    let host3 = Arc::new(CreateCaptureHost {
+        created_proxies: Mutex::new(Vec::new()),
+    });
+    let mut deps3 = GeminiPanelDeps::new(host3.clone(), Arc::new(NoMaint));
+    deps3.proxy_pool = Some(Arc::new(MatrixPool {
+        owned: vec![owned_proxy],
+        platform: vec![plat_proxy],
+    }));
+    deps3.supplier_tags = Some(Arc::new(MatrixTags { fallback: true }));
+    let panel3 = Arc::new(GeminiPanel::new(deps3));
+    let ans3 = panel3
+        .handle(&make_req(json!({
+            "name": "case3",
+            "owner_user_id": "afo-sup-1"
+        })))
+        .await
+        .unwrap();
+    assert_eq!(ans3.status, 200, "body={:?}", ans3.body);
+    assert_eq!(host3.created_proxies.lock()[0].as_deref(), Some("px-own-1"));
+
+    // Case 4: no exits available with auto_allocate_proxy=true -> 409 gemini_no_unique_proxy.
+    let host4 = Arc::new(CreateCaptureHost {
+        created_proxies: Mutex::new(Vec::new()),
+    });
+    let mut deps4 = GeminiPanelDeps::new(host4.clone(), Arc::new(NoMaint));
+    deps4.proxy_pool = Some(Arc::new(MatrixPool {
+        owned: vec![],
+        platform: vec![],
+    }));
+    deps4.supplier_tags = Some(Arc::new(MatrixTags { fallback: true }));
+    let panel4 = Arc::new(GeminiPanel::new(deps4));
+    let ans4 = panel4
+        .handle(&make_req(json!({
+            "name": "case4",
+            "owner_user_id": "afo-sup-1",
+            "auto_allocate_proxy": true
+        })))
+        .await
+        .unwrap();
+    assert_eq!(ans4.status, 409, "body={:?}", ans4.body);
+
+    // Case 5: global fallback=false + auto_allocate_proxy omitted -> does NOT auto-allocate (400 invalid env).
+    let ans5 = panel1
+        .handle(&make_req(json!({
+            "name": "case5",
+            "owner_user_id": "afo-sup-1"
+        })))
+        .await
+        .unwrap();
+    assert_eq!(ans5.status, 400, "body={:?}", ans5.body);
+}

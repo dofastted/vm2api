@@ -705,3 +705,202 @@ impl VmStore {
             .unwrap_or(false)
     }
 }
+
+/// Serialize `vms/active.json` activation, deactivation, and D3 stale-pointer cleanup (`P1-6 / N2`)
+/// across both in-process threads (via [`with_record_lock`]) and concurrent processes (via OS
+/// `flock(LOCK_EX)` on sibling `.active.json.lock`).
+pub fn with_active_pointer_lock<R>(
+    active_path: &str,
+    f: impl FnOnce(&Path) -> R,
+) -> Result<R, String> {
+    use std::os::fd::AsRawFd;
+    with_record_lock(active_path, || {
+        let active = Path::new(active_path);
+        let parent = active
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("active_pointer_lock_dir_failed: {}: {e}", parent.display()))?;
+        let lock_path = parent.join(".active.json.lock");
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                format!(
+                    "active_pointer_lock_open_failed: {}: {e}",
+                    lock_path.display()
+                )
+            })?;
+        // Acquire blocking exclusive flock (serialized across processes; unlocked automatically on Drop).
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "active_pointer_flock_failed: {}: {err}",
+                lock_path.display()
+            ));
+        }
+        let out = f(active);
+        let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
+        drop(lock_file);
+        Ok(out)
+    })
+}
+
+/// Write `vms/active.json` atomically under [`with_active_pointer_lock`] (`P2-2 / N3`), invoking
+/// `on_activated` ONLY after the pointer write succeeds and returning an explicit `Err` if lock
+/// acquisition or atomic write fails.
+pub fn write_active_pointer_locked(
+    active_path: &str,
+    store: &VmStore,
+    payload: &JsValue,
+    on_activated: impl FnOnce(),
+) -> Result<(), String> {
+    with_active_pointer_lock(active_path, |_| {
+        store
+            .atomic_write_json(active_path, payload, None)
+            .map_err(|e| format!("active_pointer_write_failed: {active_path}: {e}"))?;
+        on_activated();
+        Ok(())
+    })?
+}
+
+/// Conditionally unlink `vms/active.json` under [`with_active_pointer_lock`] (`P2-2 / N3`):
+/// - Checks `read_active() == Some(expected_id)` inside the lock;
+/// - Invokes `on_cleared` ONLY after confirmed removal on disk (`Ok(())`);
+/// - Returns `Ok(false)` when already absent (`NotFound`) or moved to another slot;
+/// - Propagates lock-open and non-`NotFound` unlink errors as `Err` WITHOUT calling `on_cleared`.
+pub fn clear_active_pointer_if_matches(
+    active_path: &str,
+    expected_id: &str,
+    read_active: impl FnOnce() -> Option<String>,
+    on_cleared: impl FnOnce(),
+) -> Result<bool, String> {
+    with_active_pointer_lock(active_path, |locked_path| {
+        if read_active().as_deref() != Some(expected_id) {
+            return Ok(false);
+        }
+        match fs::remove_file(locked_path) {
+            Ok(()) => {
+                on_cleared();
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!(
+                "active_pointer_unlink_failed: {}: {e}",
+                locked_path.display()
+            )),
+        }
+    })?
+}
+
+#[cfg(test)]
+mod p2_2_active_pointer_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn p2_2_active_pointer_propagates_lock_open_and_unlink_errors_without_notifying() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-active-ptr-p22-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vms = tmp.join("vms");
+        fs::create_dir_all(&vms).unwrap();
+        let store = VmStore::new(
+            tmp.to_string_lossy().as_ref(),
+            Arc::new(crate::util::SystemClock),
+        );
+        let active_path = vms.join("active.json");
+        let active_str = active_path.to_string_lossy().to_string();
+
+        // 1. Lock-open failure (`.active.json.lock` is a directory!): BOTH write and clear MUST
+        // return Err AND MUST NOT invoke their callbacks!
+        let lock_dir = vms.join(".active.json.lock");
+        fs::create_dir_all(&lock_dir).unwrap();
+        let activated = AtomicBool::new(false);
+        let mut payload = JsObject::new();
+        payload.set("active_vm", "vm-1");
+        let w_err = write_active_pointer_locked(
+            &active_str,
+            &store,
+            &JsValue::Object(payload.clone()),
+            || activated.store(true, Ordering::Release),
+        )
+        .unwrap_err();
+        assert!(
+            w_err.contains("active_pointer_lock_open_failed"),
+            "expected lock open error, got: {w_err}"
+        );
+        assert!(
+            !activated.load(Ordering::Acquire),
+            "on_activated must NOT fire when lock open fails"
+        );
+
+        let cleared = AtomicBool::new(false);
+        let c_err = clear_active_pointer_if_matches(
+            &active_str,
+            "vm-1",
+            || Some("vm-1".into()),
+            || cleared.store(true, Ordering::Release),
+        )
+        .unwrap_err();
+        assert!(
+            c_err.contains("active_pointer_lock_open_failed"),
+            "expected lock open error on clear, got: {c_err}"
+        );
+        assert!(
+            !cleared.load(Ordering::Acquire),
+            "on_cleared must NOT fire when lock open fails"
+        );
+        fs::remove_dir_all(&lock_dir).unwrap();
+
+        // 2. Unlink failure (`active.json` is a non-empty directory!): clear MUST return Err AND
+        // MUST NOT invoke `on_cleared`!
+        fs::create_dir_all(active_path.join("nested")).unwrap();
+        let u_err = clear_active_pointer_if_matches(
+            &active_str,
+            "vm-1",
+            || Some("vm-1".into()),
+            || cleared.store(true, Ordering::Release),
+        )
+        .unwrap_err();
+        assert!(
+            u_err.contains("active_pointer_unlink_failed"),
+            "expected unlink error, got: {u_err}"
+        );
+        assert!(
+            !cleared.load(Ordering::Acquire),
+            "on_cleared must NOT fire when unlink fails"
+        );
+        fs::remove_dir_all(&active_path).unwrap();
+
+        // 3. Happy path: write notifies `on_activated`, clear notifies `on_cleared` after removal!
+        write_active_pointer_locked(&active_str, &store, &JsValue::Object(payload), || {
+            activated.store(true, Ordering::Release)
+        })
+        .unwrap();
+        assert!(activated.load(Ordering::Acquire));
+        assert!(active_path.is_file());
+        let did_clear = clear_active_pointer_if_matches(
+            &active_str,
+            "vm-1",
+            || Some("vm-1".into()),
+            || cleared.store(true, Ordering::Release),
+        )
+        .unwrap();
+        assert!(did_clear);
+        assert!(cleared.load(Ordering::Acquire));
+        assert!(!active_path.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

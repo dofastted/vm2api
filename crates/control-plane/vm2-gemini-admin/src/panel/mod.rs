@@ -315,6 +315,34 @@ impl GeminiPanel {
         (self.deps.clock)()
     }
 
+    pub(crate) fn afo_default_source(&self) -> &'static str {
+        if self
+            .deps
+            .supplier_tags
+            .as_ref()
+            .is_some_and(|s| s.afo_mode())
+        {
+            "afo"
+        } else {
+            "manual"
+        }
+    }
+
+    pub(crate) fn allow_platform_proxy_fallback(&self) -> bool {
+        self.deps
+            .supplier_tags
+            .as_ref()
+            .map(|s| s.allow_platform_proxy_fallback())
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn allow_external_owner_ids(&self) -> bool {
+        self.deps
+            .supplier_tags
+            .as_ref()
+            .is_some_and(|s| s.allow_external_owner_ids())
+    }
+
     /// Builds the panel's usage-probe monitor (`createGeminiPanelUsageProbeMonitor`) over this
     /// panel's host client, prefs and stores, and keeps it for the `/usage-probe` routes.
     pub fn attach_usage_probe(self: &Arc<Self>) -> Arc<crate::usage_probe::UsageProbeMonitor> {

@@ -1808,7 +1808,7 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
     };
     let si = slot_ident.as_ref();
     let reset_priority =
-        at(Some(&ctx.routing), &["pool", "reset_priority"]) != Some(&Value::Bool(false));
+        at(Some(&ctx.routing), &["pool", "reset_priority"]) == Some(&Value::Bool(true));
     let mut out = member.as_object().cloned().unwrap_or_default();
     let mut put = |k: &str, v: Value| {
         out.insert(k.into(), v);

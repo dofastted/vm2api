@@ -447,7 +447,7 @@ fn cs(v: Option<&Value>, max: usize) -> Option<String> {
 pub fn resource_tag_key(kind: &str, id: &str) -> Option<String> {
     let k = trim(kind).to_lowercase();
     let rid = trim(id);
-    if !matches!(k.as_str(), "vm" | "gemini") || rid.is_empty() {
+    if !matches!(k.as_str(), "vm" | "gemini" | "endpoint") || rid.is_empty() {
         return None;
     }
     Some(format!("{k}:{rid}"))
@@ -635,21 +635,64 @@ impl SupplierTagStore {
 }
 
 /// [`SupplierTagStore`] restricted to Gemini environments, for vm2-gemini-admin's panel
-/// (`SupplierTags`): the same store object, so `afo_supplier_tags` has one writer.
-pub struct GeminiSupplierTags(pub Arc<SupplierTagStore>);
+/// (`SupplierTags`): shares the single `afo_supplier_tags` writer and reads live AFO mode flags
+/// from [`AfoBackendModeStore`] when wired.
+pub struct GeminiSupplierTags {
+    pub tags: Arc<SupplierTagStore>,
+    pub afo: Option<Arc<AfoBackendModeStore>>,
+}
+
+impl GeminiSupplierTags {
+    pub fn new(tags: Arc<SupplierTagStore>) -> Self {
+        Self { tags, afo: None }
+    }
+
+    pub fn with_afo(tags: Arc<SupplierTagStore>, afo: Arc<AfoBackendModeStore>) -> Self {
+        Self {
+            tags,
+            afo: Some(afo),
+        }
+    }
+}
 
 impl vm2_gemini_admin::collab::SupplierTags for GeminiSupplierTags {
     fn get(&self, env_id: &str) -> Option<Value> {
-        self.0.get("gemini", env_id)
+        self.tags.get("gemini", env_id)
     }
     fn map(&self) -> std::collections::HashMap<String, Value> {
-        self.0.map_for("gemini").into_iter().collect()
+        self.tags.map_for("gemini").into_iter().collect()
     }
     fn set(&self, env_id: &str, tag: Option<&Value>) -> Option<Value> {
         match tag {
-            Some(t) => self.0.set("gemini", env_id, t),
-            None => self.0.remove("gemini", env_id),
+            Some(t) => self.tags.set("gemini", env_id, t),
+            None => self.tags.remove("gemini", env_id),
         }
+    }
+    fn afo_mode(&self) -> bool {
+        self.afo
+            .as_ref()
+            .and_then(|a| a.get_config().get("enabled").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+    fn allow_platform_proxy_fallback(&self) -> bool {
+        self.afo
+            .as_ref()
+            .and_then(|a| {
+                a.get_config()
+                    .get("allow_platform_proxy_fallback")
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(true)
+    }
+    fn allow_external_owner_ids(&self) -> bool {
+        self.afo
+            .as_ref()
+            .and_then(|a| {
+                a.get_config()
+                    .get("allow_external_owner_ids")
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false)
     }
     fn apply_from_body(
         &self,
@@ -658,20 +701,42 @@ impl vm2_gemini_admin::collab::SupplierTags for GeminiSupplierTags {
         fallback_owner: Option<&str>,
         default_source: &str,
     ) -> Result<Option<Value>, vm2_gemini_admin::supplier::TagError> {
-        // Gemini panel: `afoMode: false`, explicit default source.
+        let afo_mode = self.afo_mode();
+        let eff_source = if afo_mode && (default_source.is_empty() || default_source == "manual") {
+            "afo"
+        } else {
+            default_source
+        };
         let (present, clear, tag) = vm2_gemini_admin::supplier::parse_tag_input(
             body,
             fallback_owner,
-            default_source,
-            (self.0.now)(),
+            eff_source,
+            (self.tags.now)(),
         )?;
         if present {
             if clear {
-                self.0.remove("gemini", env_id);
+                self.tags.remove("gemini", env_id);
                 return Ok(None);
             }
-            return Ok(tag.and_then(|t| self.0.set("gemini", env_id, &t)));
+            return Ok(tag.and_then(|t| self.tags.set("gemini", env_id, &t)));
         }
-        Ok(self.0.get("gemini", env_id))
+        if let Some(existing) = self.tags.get("gemini", env_id) {
+            return Ok(Some(existing));
+        }
+        let fallback = cs(fallback_owner.map(Value::from).as_ref(), 128);
+        if let (true, Some(f)) = (afo_mode, fallback) {
+            return Ok(self.tags.set(
+                "gemini",
+                env_id,
+                &json!({
+                    "supplier_id": f,
+                    "supplier_name": null,
+                    "supplier_email": null,
+                    "supplier_tier": null,
+                    "external_source": eff_source,
+                }),
+            ));
+        }
+        Ok(None)
     }
 }

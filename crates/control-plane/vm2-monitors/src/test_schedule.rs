@@ -1372,6 +1372,21 @@ impl VmTestScheduleRunner {
         out
     }
 
+    /// All slot IDs that have a saved test schedule in settings (BOTH enabled active jobs AND
+    /// disabled persisted schedules, `P1-1 / D3`).
+    pub fn saved_vm_ids(&self) -> Vec<String> {
+        let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (key, _) in self.settings.all() {
+            if let Some(vm_id) = key.strip_prefix(VM_TEST_SCHEDULE_PREFIX)
+                && !vm_id.is_empty()
+            {
+                ids.insert(vm_id.to_owned());
+            }
+        }
+        ids.extend(self.st.lock().jobs.keys().cloned());
+        ids.into_iter().collect()
+    }
+
     pub fn running(&self) -> Vec<String> {
         let mut v: Vec<String> = self.st.lock().running.iter().cloned().collect();
         v.sort();

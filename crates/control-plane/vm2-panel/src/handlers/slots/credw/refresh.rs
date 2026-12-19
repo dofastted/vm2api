@@ -345,7 +345,7 @@ pub async fn refresh(
 }
 
 #[cfg(test)]
-mod admin_refresh_tests {
+pub(crate) mod admin_refresh_tests {
     use super::*;
     use crate::handlers::slots::credw::port::{
         CodexCredError, Grant, HelperError, ProfileEnsured, ProxyRefusal, ServiceOutcome,
@@ -730,6 +730,31 @@ mod admin_refresh_tests {
         fn nonce_hex(&self) -> String {
             "0123456789abcdef".into()
         }
+    }
+
+    pub(crate) fn stub_lifecycle_for_test(dir: &std::path::Path) -> Arc<SlotLifecycle> {
+        let root_str = dir.to_string_lossy().to_string();
+        let clock = Arc::new(SystemClock);
+        let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
+        let trash = Arc::new(SlotTrash::new(root_str.clone(), clock.clone()));
+        SlotLifecycle::new(Deps {
+            project_root: root_str,
+            store,
+            trash,
+            runtime: Arc::new(NoopRt),
+            exit: Arc::new(NoopExit),
+            mirror: Arc::new(NoopMirror),
+            events: Arc::new(NoopSlotEvents),
+            scheduler: Arc::new(NoopSched),
+            watchdog: Arc::new(NoopWd),
+            credentials: Arc::new(NoopCredPort),
+            panel: Arc::new(NoopPanel),
+            identity: Arc::new(NoopId),
+            clock,
+            env: SlotEnv::empty(),
+            recover_settle_ms: 0,
+            cluster: None,
+        })
     }
 
     fn make_ctx(dir: &std::path::Path, rt: Arc<StubCredRt>) -> CommitCtx {

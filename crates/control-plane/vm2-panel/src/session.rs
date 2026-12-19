@@ -12,8 +12,11 @@
 //! fallback map (Node writes it to that file instead) and promoted to PG on its next successful use.
 
 use crate::jscompat_local::{random_bytes, truthy};
-use crate::security::{PANEL_TOKEN_PREFIX, hash_key};
-use crate::store::{SessionBackend, SessionRow, StoreError, UserStore};
+use crate::security::{
+    PANEL_TOKEN_PREFIX, READ_ONLY_PANEL_TOKEN_PREFIX, STATELESS_PANEL_TOKEN_PREFIX,
+    is_read_only_panel_role, panel_session_key,
+};
+use crate::store::{SessionBackend, SessionRow, SettingsStore, StoreError, UserStore};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -111,11 +114,13 @@ fn from_row(row: SessionRow) -> SessionEntry {
 pub struct SessionService {
     backend: Arc<dyn SessionBackend>,
     users: Arc<dyn UserStore>,
+    settings: Option<Arc<dyn SettingsStore>>,
     /// Env admin username (`getPanelAdmin().username`) for role fallback.
     admin_username: String,
     neg_cache: Mutex<HashMap<String, i64>>,
     fallback: Mutex<HashMap<String, SessionEntry>>,
     last_prune: AtomicI64,
+    pool_share_not_before: AtomicI64,
 }
 
 impl SessionService {
@@ -124,14 +129,32 @@ impl SessionService {
         users: Arc<dyn UserStore>,
         admin_username: impl Into<String>,
     ) -> Self {
+        Self::new_with_settings(backend, users, None, admin_username)
+    }
+
+    pub fn new_with_settings(
+        backend: Arc<dyn SessionBackend>,
+        users: Arc<dyn UserStore>,
+        settings: Option<Arc<dyn SettingsStore>>,
+        admin_username: impl Into<String>,
+    ) -> Self {
         Self {
             backend,
             users,
+            settings,
             admin_username: admin_username.into(),
             neg_cache: Mutex::new(HashMap::new()),
             fallback: Mutex::new(HashMap::new()),
             last_prune: AtomicI64::new(0),
+            pool_share_not_before: AtomicI64::new(0),
         }
+    }
+
+    /// Advance the committed in-process `pool_share.not_before` watermark ONLY after durable PG
+    /// persistence succeeds, ensuring stateless `kin-panel-pv.` verification sees it immediately.
+    pub fn advance_pool_share_not_before(&self, at_ms: i64) {
+        self.pool_share_not_before
+            .fetch_max(at_ms, Ordering::AcqRel);
     }
 
     async fn lookup_role(&self, username: &str) -> Option<String> {
@@ -166,7 +189,23 @@ impl SessionService {
         extra: NewSession,
         now: i64,
     ) -> String {
-        let token = format!("{PANEL_TOKEN_PREFIX}{}", hex::encode(random_bytes::<24>()));
+        let role = match extra.role.clone().filter(|r| !r.is_empty()) {
+            Some(r) => r,
+            None => self
+                .lookup_role(username)
+                .await
+                .unwrap_or_else(|| "admin".to_owned()),
+        };
+        let prefix = if is_read_only_panel_role(&role) {
+            READ_ONLY_PANEL_TOKEN_PREFIX
+        } else {
+            PANEL_TOKEN_PREFIX
+        };
+        let token = format!("{prefix}{}", hex::encode(random_bytes::<24>()));
+        let extra = NewSession {
+            role: Some(role),
+            ..extra
+        };
         self.create_with_token(&token, username, ttl_ms, extra, now)
             .await;
         token
@@ -183,7 +222,7 @@ impl SessionService {
         now: i64,
     ) {
         let ttl = ttl_ms.filter(|t| *t > 0).unwrap_or(SESSION_TTL_MS);
-        let hash = hash_key(token);
+        let hash = panel_session_key(token);
         let role = match extra.role.clone().filter(|r| !r.is_empty()) {
             Some(r) => r,
             None => self
@@ -227,7 +266,30 @@ impl SessionService {
         if !token.starts_with(PANEL_TOKEN_PREFIX) {
             return None;
         }
-        let hash = hash_key(token);
+        if token.starts_with(STATELESS_PANEL_TOKEN_PREFIX) {
+            let settings = self.settings.as_ref()?;
+            let secret = match settings.get(crate::pool_share::POOL_SHARE_SECRET_KEY).await {
+                Ok(Some(Value::String(s))) if s.len() >= 32 => s,
+                _ => return None,
+            };
+            let db_not_before = match settings
+                .get(crate::pool_share::POOL_SHARE_NOT_BEFORE_KEY)
+                .await
+            {
+                Ok(Some(Value::Number(n))) => n.as_i64().unwrap_or(0),
+                Ok(Some(Value::String(s))) => s.trim().parse::<i64>().unwrap_or(0),
+                Ok(_) => 0,
+                // P1-J: Fail closed if revocation cutoff cannot be read from DB.
+                Err(e) => {
+                    tracing::warn!(error = %e, "[session] pool_share.not_before read failed; failing closed");
+                    return None;
+                }
+            };
+            let not_before = db_not_before.max(self.pool_share_not_before.load(Ordering::Acquire));
+            let key = crate::pool_viewer::derive_pool_viewer_key(&secret);
+            return crate::pool_viewer::verify_pool_viewer_token(token, &key, now, not_before);
+        }
+        let hash = panel_session_key(token);
         {
             let mut neg = self.neg_cache.lock();
             match neg.get(&hash).copied() {
@@ -321,7 +383,7 @@ impl SessionService {
         if token.is_empty() {
             return false;
         }
-        let hash = hash_key(token);
+        let hash = panel_session_key(token);
         let existing = self.fallback.lock().remove(&hash).is_some();
         self.neg_cache.lock().remove(&hash);
         let removed = self.revoke_hash(&hash, None).await;
@@ -333,7 +395,9 @@ impl SessionService {
         if username.is_empty() {
             return 0;
         }
-        let except_hash = except_token.filter(|t| !t.is_empty()).map(hash_key);
+        let except_hash = except_token
+            .filter(|t| !t.is_empty())
+            .map(panel_session_key);
         let mut revoked: Vec<String> = Vec::new();
         {
             let mut fb = self.fallback.lock();

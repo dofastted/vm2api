@@ -134,9 +134,12 @@ impl GeminiPanel {
             None => self.env_owner_of(id),
         };
         // Validate the complete request before any host or metadata mutation.
-        if let Err(e) =
-            crate::supplier::parse_tag_input(&body, next_owner.as_deref(), "manual", self.now())
-        {
+        if let Err(e) = crate::supplier::parse_tag_input(
+            &body,
+            next_owner.as_deref(),
+            self.afo_default_source(),
+            self.now(),
+        ) {
             return Ok(fail(e.status, e.code, e.message));
         }
         let mut next_proxy: Option<String> = None;
@@ -346,7 +349,8 @@ impl GeminiPanel {
             }
             meta_attempted = true;
             if let Some(s) = self.deps.supplier_tags.as_ref() {
-                let _ = s.apply_from_body(id, &body, next_owner.as_deref(), "manual");
+                let _ =
+                    s.apply_from_body(id, &body, next_owner.as_deref(), self.afo_default_source());
             }
             let mut merged = previous_prefs.as_object().cloned().unwrap_or_default();
             merged.insert(
@@ -366,6 +370,16 @@ impl GeminiPanel {
                     None => owners.remove(id),
                 }
             }
+            let next_tag_after = self.deps.supplier_tags.as_ref().and_then(|s| s.get(id));
+            crate::supplier::apply_supplier_default_schedule_level(
+                &self.deps.prefs,
+                id,
+                previous_tag.as_ref(),
+                previous_owner.as_deref(),
+                next_tag_after.as_ref(),
+                next_owner.as_deref(),
+                Some(&body),
+            );
             if let (Some((net, geo, ip, true)), Some(i)) = (&synced, self.deps.identity.as_ref())
                 && truthy(net)
             {

@@ -175,7 +175,7 @@ fn find_pool_by_id<'a>(pools: &'a [Value], id: &str) -> Option<&'a Value> {
 /// inherited DB pool strategies).
 pub fn pool_routing_changed(last: &crate::BuildOutput, input: &TopologyInput) -> bool {
     let pool_routing = prop(Some(&input.routing), "pool");
-    let reset_priority = prop(pool_routing, "reset_priority") != Some(&Value::Bool(false));
+    let reset_priority = prop(pool_routing, "reset_priority") == Some(&Value::Bool(true));
     let expected_reset_prefix = if reset_priority { "1|" } else { "0|" };
     if !last.auto_tier_signature.is_empty()
         && !last.auto_tier_signature.starts_with(expected_reset_prefix)

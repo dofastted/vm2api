@@ -1935,3 +1935,317 @@ fn shared_and_per_slot_kernel_config_emit_ws_and_ingress_limits() {
     assert_eq!(ing["body_mib"], 256);
     assert_eq!(ing["images"], 8);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_kin_codex_kernel_blue_green_handover_takeover() {
+    let bin = std::env::var("KIN_CODEX_REAL_KERNEL_TEST_BIN")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| is_executable_file(p));
+    let Some(bin) = bin else {
+        eprintln!(
+            "skipping real_kin_codex_kernel_blue_green_handover_takeover: KIN_CODEX_REAL_KERNEL_TEST_BIN unset"
+        );
+        return;
+    };
+
+    let root_guard = short_test_root("bg-real");
+    let root = root_guard.0.clone();
+    let paths = SharedCodexKernelPaths::for_project(&root);
+    fs::create_dir_all(&paths.run_dir).unwrap();
+
+    // 1. Process A (old color, e.g. Node blue) runs a real `kin-codex-kernel --shared` holding
+    //    `codex-shared-kernel.sock` AND `codex-shared-kernel.sock.lock` with its own token.
+    let old_token = "old-blue-token-0123456789abcdef0123456789abcdef";
+    let old_cfg_path = paths.run_dir.join("old-blue-shared.json");
+    let old_cfg = json!({
+        "socket_path": paths.sock_path.to_string_lossy(),
+        "internal_token": old_token,
+        "max_accounts": 1024,
+        "breaker_cooldown_ms": 30000,
+        "test_endpoints": false,
+    });
+    fs::write(&old_cfg_path, serde_json::to_vec_pretty(&old_cfg).unwrap()).unwrap();
+    let mut old_child = Command::new(&bin)
+        .arg("--shared")
+        .arg(&old_cfg_path)
+        .env_clear()
+        .envs(codex_kernel_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn old color real kin-codex-kernel");
+
+    // Wait until Process A's shared kernel is listening & healthy.
+    let mut old_ready = false;
+    for _ in 0..60 {
+        if paths.sock_path.exists() {
+            let h = codex_uds_json_request(
+                &paths.sock_path,
+                Method::GET,
+                "/internal/health",
+                Some(old_token),
+                None,
+                Duration::from_millis(1_000),
+            )
+            .await;
+            if h.ok {
+                old_ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        old_ready,
+        "Process A real kin-codex-kernel must start cleanly"
+    );
+
+    // 2. Process B (new color Rust green) starts as Standby -> SIGUSR2 promotes while Process A
+    //    is STILL alive with a different token -> Process B must fail closed without unlinking
+    //    Process A's live socket!
+    let mut sup_b = CodexKernelSupervisor::new(root.clone());
+    sup_b.mode = CodexKernelMode::Shared;
+    sup_b.bin_override = Some(bin.clone());
+    let vms = vec![
+        json!({"id": "vm-bg-01", "enabled": true}),
+        json!({"id": "vm-bg-02", "enabled": true}),
+    ];
+    let routing = json!({});
+
+    let overlap_res = sup_b
+        .reconcile_shared_codex_accounts_verified(&vms, &routing, 1)
+        .await;
+    assert!(
+        !overlap_res.ok,
+        "SIGUSR2 overlap while Process A holds socket with old token must fail closed"
+    );
+    sup_b
+        .startup_reconcile_incomplete
+        .store(true, Ordering::Release);
+    assert!(
+        paths.sock_path.exists(),
+        "Process B must NEVER unlink Process A's live shared socket"
+    );
+    let old_still_ok = codex_uds_json_request(
+        &paths.sock_path,
+        Method::GET,
+        "/internal/health",
+        Some(old_token),
+        None,
+        Duration::from_millis(1_000),
+    )
+    .await;
+    assert!(
+        old_still_ok.ok,
+        "Process A's shared kernel must remain healthy during SIGUSR2 overlap"
+    );
+
+    // 3. Process A exits cleanly (SIGTERM -> wait), releasing `codex-shared-kernel.sock.lock`.
+    let _ = send_signal(old_child.id(), libc::SIGTERM);
+    let _ = old_child.wait();
+
+    // 4. SIGHUP exclusive pass fires on Process B (`recycle_stale_codex_kernels`):
+    //    Process B MUST cleanly spawn real `kin-codex-kernel --shared` without colliding on
+    //    `.sock.lock`, pass `/internal/health` + `/internal/v1/describe`, and register all slots!
+    let recycle = sup_b
+        .recycle_stale_codex_kernels(true, 0, &vms, &routing)
+        .await;
+    assert!(
+        recycle.failed.is_empty(),
+        "SIGHUP handover recovery must succeed with zero failures: {recycle:?}, log={:?}",
+        fs::read_to_string(&paths.log_path).ok()
+    );
+    assert!(
+        recycle.recycled_shared,
+        "SIGHUP handover recovery must start and verify shared daemon: {recycle:?}"
+    );
+    let log_text = fs::read_to_string(&paths.log_path).unwrap_or_default();
+    assert!(
+        !log_text.contains("kernel socket is owned by another process"),
+        "real kin-codex-kernel must NEVER hit lock collision with supervisor: {log_text}"
+    );
+
+    // 5. Verify both Codex slots are registered and pass health checks on Process B's daemon.
+    for id in ["vm-bg-01", "vm-bg-02"] {
+        let h = sup_b.account_health(id).await;
+        assert!(
+            h.ok,
+            "registered slot {id} must be healthy after blue->green handover: {}",
+            h.raw
+        );
+    }
+
+    sup_b.stop_all_codex_kernels().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p2_2_premature_exit_classifies_error_without_leaking_raw_kernel_log() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root_guard = short_test_root("redact");
+    let root = root_guard.0.clone();
+    let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::write(
+        &bin,
+        "#!/bin/sh\necho 'kernel socket is owned by another process: Bearer sk-secret-raw-log-token-9999 /etc/shadow' >&2\nexit 1\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut sup = CodexKernelSupervisor::new(root);
+    sup.mode = CodexKernelMode::Shared;
+    sup.bin_override = Some(bin);
+
+    let err = sup.ensure_shared_codex_kernel().await.unwrap_err();
+    assert!(
+        err.contains("socket_owned_by_another_process"),
+        "expected classified reason code in error: {err}"
+    );
+    assert!(
+        !err.contains("sk-secret-raw-log-token-9999") && !err.contains("/etc/shadow"),
+        "P2-2: raw kernel log output must NEVER escape into returned error: {err}"
+    );
+
+    let last_err = sup.shared_kernel_info()["last_error"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    assert!(last_err.contains("socket_owned_by_another_process"));
+    assert!(
+        !last_err.contains("sk-secret-raw-log-token-9999") && !last_err.contains("/etc/shadow"),
+        "P2-2: raw kernel log output must NEVER escape into shared_kernel_info.last_error: {last_err}"
+    );
+
+    assert_eq!(
+        classify_kernel_premature_exit(Some("socket is listening on path")),
+        "socket_already_listening"
+    );
+    assert_eq!(
+        classify_kernel_premature_exit(Some("secret=abcd1234 unexpected crash")),
+        "exited_prematurely"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p2_2_real_kin_codex_kernel_overlap_retry_recovers_while_old_exits_mid_retry() {
+    let bin = std::env::var("KIN_CODEX_REAL_KERNEL_TEST_BIN")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| is_executable_file(p));
+    let Some(bin) = bin else {
+        eprintln!(
+            "skipping p2_2_real_kin_codex_kernel_overlap_retry_recovers_while_old_exits_mid_retry: KIN_CODEX_REAL_KERNEL_TEST_BIN unset"
+        );
+        return;
+    };
+
+    let root_guard = short_test_root("bg-retry");
+    let root = root_guard.0.clone();
+    let paths = SharedCodexKernelPaths::for_project(&root);
+    fs::create_dir_all(&paths.run_dir).unwrap();
+
+    // 1. Spawn real Process A (`kin-codex-kernel --shared`) with old color's token.
+    let old_token = "old-overlap-token-0123456789abcdef0123456789abcdef";
+    let old_cfg_path = paths.run_dir.join("old-overlap-shared.json");
+    let old_cfg = json!({
+        "socket_path": paths.sock_path.to_string_lossy(),
+        "internal_token": old_token,
+        "max_accounts": 1024,
+        "breaker_cooldown_ms": 30000,
+        "test_endpoints": false,
+    });
+    fs::write(&old_cfg_path, serde_json::to_vec_pretty(&old_cfg).unwrap()).unwrap();
+    let mut old_child = Command::new(&bin)
+        .arg("--shared")
+        .arg(&old_cfg_path)
+        .env_clear()
+        .envs(codex_kernel_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn old color real kin-codex-kernel");
+
+    let mut old_ready = false;
+    for _ in 0..60 {
+        if paths.sock_path.exists() {
+            let h = codex_uds_json_request(
+                &paths.sock_path,
+                Method::GET,
+                "/internal/health",
+                Some(old_token),
+                None,
+                Duration::from_millis(1_000),
+            )
+            .await;
+            if h.ok {
+                old_ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        old_ready,
+        "Process A real kin-codex-kernel must start cleanly"
+    );
+
+    // 2. Start Process B's SIGHUP exclusive recovery WHILE Process A is STILL ALIVE!
+    //    Schedule Process A to terminate mid-retry (1650ms, after the first 3-attempt
+    //    `reconcile_shared_codex_accounts_verified` fails with active-peer overlap and enters
+    //    `recycle_stale_codex_kernels`'s transient peer-exit retry loop).
+    let mut sup_b = CodexKernelSupervisor::new(root.clone());
+    sup_b.mode = CodexKernelMode::Shared;
+    sup_b.bin_override = Some(bin.clone());
+    sup_b
+        .startup_reconcile_incomplete
+        .store(true, Ordering::Release);
+    let vms = vec![
+        json!({"id": "vm-retry-01", "enabled": true}),
+        json!({"id": "vm-retry-02", "enabled": true}),
+    ];
+    let routing = json!({});
+
+    let killer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1_650)).await;
+        let _ = send_signal(old_child.id(), libc::SIGTERM);
+        let _ = tokio::task::spawn_blocking(move || old_child.wait()).await;
+    });
+
+    let recycle = sup_b
+        .recycle_stale_codex_kernels(true, 0, &vms, &routing)
+        .await;
+    let _ = killer.await;
+
+    assert!(
+        recycle.failed.is_empty(),
+        "SIGHUP overlap-retry must recover cleanly once old peer exits mid-retry: {recycle:?}"
+    );
+    assert!(
+        recycle.recycled_shared,
+        "SIGHUP overlap-retry must start and verify shared daemon: {recycle:?}"
+    );
+    assert!(
+        sup_b.stats.reconcile_runs.load(Ordering::Relaxed) >= 4,
+        "expected outer overlap retry loop to execute after initial 3-attempt failure, got {} runs",
+        sup_b.stats.reconcile_runs.load(Ordering::Relaxed)
+    );
+    for id in ["vm-retry-01", "vm-retry-02"] {
+        let h = sup_b.account_health(id).await;
+        assert!(
+            h.ok,
+            "slot {id} must be healthy after overlap-retry recovery: {}",
+            h.raw
+        );
+    }
+
+    sup_b.stop_all_codex_kernels().await;
+}

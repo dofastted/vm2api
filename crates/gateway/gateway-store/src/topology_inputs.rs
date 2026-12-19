@@ -22,7 +22,7 @@ use crate::db::StoreDatabase;
 use crate::error::StoreError;
 use crate::scheduler_persistence::SchedulerPersistenceStore;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 async fn query_json_rows(
     client: &deadpool_postgres::Client,
@@ -306,7 +306,13 @@ impl SchedulerPersistenceStore {
             {
                 return Ok(Vec::new());
             }
-            Err(e) => return Err(StoreError::Database(e.to_string())),
+            Err(e) => {
+                return Err(StoreError::Database(
+                    e.as_db_error()
+                        .map(|db| db.to_string())
+                        .unwrap_or_else(|| e.to_string()),
+                ));
+            }
         };
         let parse = |s: Option<String>| -> Option<Map<String, Value>> {
             match s.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
@@ -510,24 +516,21 @@ impl SchedulerPersistenceStore {
         Ok(out)
     }
 
-    /// Cluster node id -> status (`cluster_nodes`) so remote slot `DataPath` detects offline nodes.
-    pub async fn load_topology_cluster_node_statuses(
-        &self,
-    ) -> Result<HashMap<String, String>, StoreError> {
+    /// Registered cluster node IDs (`cluster_nodes.id`) for offline detection when live
+    /// `ClusterManager` state (`live_sources`) is not attached.
+    ///
+    /// Note: PG18 `cluster_nodes` stores static SSH node definitions only (no `status` column).
+    /// Live cluster node reachability (`Ssh` / `Direct` / `Offline`) is owned in-memory by
+    /// `vm2_cluster::manager::ClusterManager::slot_data_path` via `live_sources.cluster`.
+    pub async fn load_topology_cluster_node_ids(&self) -> Result<HashSet<String>, StoreError> {
         let client = self.topology_client().await?;
-        let rows = query_json_rows(&client, "SELECT id, status FROM cluster_nodes").await?;
-        let mut out = HashMap::with_capacity(rows.len());
+        let rows = query_json_rows(&client, "SELECT id FROM cluster_nodes").await?;
+        let mut out = HashSet::with_capacity(rows.len());
         for r in rows {
             let id = r.get("id").map(value_to_key).unwrap_or_default();
-            if id.is_empty() {
-                continue;
+            if !id.is_empty() {
+                out.insert(id);
             }
-            let status = r
-                .get("status")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default();
-            out.insert(id, status);
         }
         Ok(out)
     }

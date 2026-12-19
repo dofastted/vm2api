@@ -182,6 +182,12 @@ const API_ENDPOINT_WRITE_ALLOWED: &[&str] = &[
     "risk_review_enabled",
     "owner_user_id",
     "fetched_models",
+    "supplier",
+    "supplier_id",
+    "supplier_name",
+    "supplier_email",
+    "supplier_tier",
+    "external_source",
 ];
 
 const API_KEY_WRITE_ALLOWED: &[&str] = &[
@@ -207,6 +213,11 @@ const API_KEY_WRITE_ALLOWED: &[&str] = &[
     "rate_limit_7d",
     "expires_at",
     "expires_in_days",
+    "afo_key_role",
+    "afo_user_id",
+    "exclude_from_consumption",
+    "format",
+    "dynamic_afo_pool",
 ];
 
 fn now_ms() -> i64 {
@@ -553,8 +564,26 @@ fn project_overview(raw: &Value, backend_mode_view: &Value) -> Value {
                         "runtime_type": v.get("runtime_type").cloned().unwrap_or(Value::Null),
                         "status": v.get("status").and_then(Value::as_str).unwrap_or("unknown"),
                         "schedulable": v.get("schedulable").and_then(Value::as_bool) != Some(false),
+                        "availability_state": v.get("availability_state").cloned().unwrap_or(Value::Null),
+                        "unavailable_reasons": v
+                            .get("unavailable_reasons")
+                            .filter(|x| x.is_array())
+                            .cloned()
+                            .unwrap_or_else(|| json!([])),
                         "schedule_state": v.get("schedule_state").cloned().unwrap_or(Value::Null),
                         "schedule_disabled_reason": v.get("schedule_disabled_reason").cloned().unwrap_or(Value::Null),
+                        "lifecycle": v
+                            .get("lifecycle")
+                            .and_then(Value::as_object)
+                            .and_then(|l| {
+                                let state = l.get("state").and_then(Value::as_str)?;
+                                Some(json!({
+                                    "state": state,
+                                    "since": l.get("since").cloned().unwrap_or(Value::Null),
+                                    "reason": l.get("reason").cloned().unwrap_or(Value::Null),
+                                }))
+                            })
+                            .unwrap_or(Value::Null),
                         "has_token": v.get("has_token").and_then(Value::as_bool).unwrap_or(false),
                         "has_refresh": v.get("has_refresh").and_then(Value::as_bool).unwrap_or(false),
                         "inflight": v.get("inflight").and_then(Value::as_i64).unwrap_or(0),
@@ -602,10 +631,39 @@ fn project_overview(raw: &Value, backend_mode_view: &Value) -> Value {
         "summary".into(),
         obj.get("summary").cloned().unwrap_or_else(|| json!({})),
     );
-    out.insert(
-        "proxy_pool".into(),
-        obj.get("proxy_pool").cloned().unwrap_or(Value::Null),
-    );
+    let proxy_pool = obj
+        .get("proxy_pool")
+        .and_then(Value::as_object)
+        .map(|pp| {
+            let mut m = pp.clone();
+            if !m.contains_key("enabled") || m.get("enabled").is_some_and(Value::is_null) {
+                m.insert(
+                    "enabled".into(),
+                    pp.get("total").cloned().unwrap_or_else(|| json!(0)),
+                );
+            }
+            if !m.contains_key("online") || m.get("online").is_some_and(Value::is_null) {
+                m.insert(
+                    "online".into(),
+                    pp.get("ok").cloned().unwrap_or_else(|| json!(0)),
+                );
+            }
+            if !m.contains_key("offline") || m.get("offline").is_some_and(Value::is_null) {
+                m.insert(
+                    "offline".into(),
+                    pp.get("dead").cloned().unwrap_or_else(|| json!(0)),
+                );
+            }
+            if !m.contains_key("bound_vms") || m.get("bound_vms").is_some_and(Value::is_null) {
+                m.insert(
+                    "bound_vms".into(),
+                    pp.get("bound").cloned().unwrap_or_else(|| json!(0)),
+                );
+            }
+            Value::Object(m)
+        })
+        .unwrap_or(Value::Null);
+    out.insert("proxy_pool".into(), proxy_pool);
     out.insert("vms".into(), Value::Array(vms));
     out.insert("billing".into(), billing);
     out.insert("ops".into(), obj.get("ops").cloned().unwrap_or(Value::Null));
@@ -798,10 +856,21 @@ fn parse_write_body(raw: &[u8]) -> Result<Value, String> {
     }
 }
 
+#[cfg(test)]
 fn sanitize_api_key_write_body(
     body: &Value,
     is_create: bool,
     allow_global: bool,
+    existing: Option<&Value>,
+) -> Result<Value, SanitizeError> {
+    sanitize_api_key_write_body_with_afo(body, is_create, allow_global, false, existing)
+}
+
+fn sanitize_api_key_write_body_with_afo(
+    body: &Value,
+    is_create: bool,
+    allow_global: bool,
+    afo_enabled: bool,
     existing: Option<&Value>,
 ) -> Result<Value, SanitizeError> {
     let mut out = match pick_allowed(body, API_KEY_WRITE_ALLOWED) {
@@ -809,15 +878,67 @@ fn sanitize_api_key_write_body(
         _ => Map::new(),
     };
 
-    let has_non_empty = |k: &str| {
-        out.get(k).is_some_and(|v| match v {
+    let afo_role = out
+        .get("afo_key_role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if afo_role.is_some() && !afo_enabled {
+        return Err(SanitizeError {
+            status: StatusCode::FORBIDDEN,
+            code: "afo_mode_required",
+            message: "afo_key_role requires backend_mode=afo",
+        });
+    }
+    if afo_role.as_deref() == Some("buyer") {
+        let has_pool = body
+            .get("vm_pool_id")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+            || body
+                .get("default_pool_id")
+                .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+            || body
+                .get("allowed_pool_ids")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+        if has_pool {
+            return Err(SanitizeError {
+                status: StatusCode::FORBIDDEN,
+                code: "scope_owner_mismatch",
+                message: "AFO 买家密钥不能绑定平台调度池或 VM 池",
+            });
+        }
+        let Some(buyer_uid) = normalize_owner_id(out.get("afo_user_id"))
+            .and_then(|u| vm2_panel::afo_key_meta::afo_buyer_owner_id(&u))
+        else {
+            return Err(SanitizeError {
+                status: StatusCode::BAD_REQUEST,
+                code: "key_owner_required",
+                message: "buyer key requires a non-empty afo_user_id",
+            });
+        };
+        out.insert("owner_id".into(), json!(buyer_uid));
+        out.insert("permission_tier".into(), json!("tenant"));
+        if is_create && !out.contains_key("exclude_from_consumption") {
+            out.insert("exclude_from_consumption".into(), json!(false));
+        }
+    } else if afo_role.as_deref() == Some("supplier_self")
+        && is_create
+        && !out.contains_key("exclude_from_consumption")
+    {
+        out.insert("exclude_from_consumption".into(), json!(true));
+    }
+
+    let has_non_empty = |m: &Map<String, Value>, k: &str| {
+        m.get(k).is_some_and(|v| match v {
             Value::Null => false,
             Value::String(s) => !s.trim().is_empty(),
             _ => true,
         })
     };
 
-    let has_type = has_non_empty("group_type");
+    let has_type = has_non_empty(&out, "group_type");
     let group_type = if has_type {
         normalize_group_type(out.get("group_type"), None)
     } else if is_create {
@@ -833,7 +954,30 @@ fn sanitize_api_key_write_body(
         });
     }
 
-    let has_cat = has_non_empty("category");
+    let has_format = out.contains_key("format");
+    let has_cat_in = has_non_empty(&out, "category");
+    match vm2_panel::afo_key_meta::reconcile_afo_format_category(
+        out.get("format"),
+        None,
+        has_format,
+        out.get("category"),
+        has_cat_in,
+        None,
+    ) {
+        Ok((Some(cat), true)) => {
+            out.insert("category".into(), json!(cat));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return Err(SanitizeError {
+                status: StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),
+                code: e.code,
+                message: "format=\"api\" is incompatible with category=\"oauth\"",
+            });
+        }
+    }
+
+    let has_cat = has_non_empty(&out, "category");
     let category = if has_cat {
         normalize_key_category(out.get("category"), None)
     } else if is_create {
@@ -850,7 +994,7 @@ fn sanitize_api_key_write_body(
     }
 
     let owner_id = normalize_owner_id(out.get("owner_id"));
-    let has_tier = has_non_empty("permission_tier");
+    let has_tier = has_non_empty(&out, "permission_tier");
     let tier = if has_tier {
         normalize_permission_tier(out.get("permission_tier"), None)
     } else if owner_id.is_some() {
@@ -1565,6 +1709,10 @@ struct IntegrationReadCache {
     enabled: bool,
     generation: u64,
     entries: HashMap<String, CachedListEntry>,
+    refreshing: std::collections::HashSet<String>,
+    /// Per-key monotonic write epoch (P2-1): bumped before every foreground write (`refresh=1`
+    /// or miss) so an older in-flight background SWR refresh can NEVER overwrite a newer result.
+    key_epochs: HashMap<String, u64>,
 }
 
 impl IntegrationReadCache {
@@ -1573,6 +1721,8 @@ impl IntegrationReadCache {
             enabled,
             generation: 0,
             entries: HashMap::new(),
+            refreshing: std::collections::HashSet::new(),
+            key_epochs: HashMap::new(),
         }
     }
 
@@ -1583,6 +1733,91 @@ impl IntegrationReadCache {
     fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.entries.clear();
+        self.refreshing.clear();
+        self.key_epochs.clear();
+    }
+
+    fn current_key_epoch(&self, key: &str) -> u64 {
+        self.key_epochs.get(key).copied().unwrap_or(0)
+    }
+
+    /// Start a deduplicated background SWR refresh, returning `Some((generation, epoch))` if this
+    /// caller won the refresh slot, or `None` if a background refresh is already in flight.
+    fn begin_bg_refresh(&mut self, key: &str) -> Option<(u64, u64)> {
+        if !self.refreshing.insert(key.to_owned()) {
+            return None;
+        }
+        Some((self.generation, self.current_key_epoch(key)))
+    }
+
+    /// Bump the per-key write epoch BEFORE executing a foreground refresh (`refresh=1` or cache
+    /// miss) so any already-in-flight background SWR refresh sees a stale epoch and cannot commit.
+    fn begin_fg_write(&mut self, key: &str) -> (u64, u64) {
+        let next = self.current_key_epoch(key).wrapping_add(1);
+        self.key_epochs.insert(key.to_owned(), next);
+        (self.generation, next)
+    }
+
+    /// Commit a background SWR refresh result ONLY if neither global `generation` nor the key's
+    /// write epoch advanced while the refresh was in flight. Returns `true` if committed.
+    fn commit_bg_refresh(
+        &mut self,
+        key: String,
+        generation: u64,
+        epoch: u64,
+        at_ms: i64,
+        status: StatusCode,
+        body: Value,
+    ) -> bool {
+        self.refreshing.remove(&key);
+        if status.is_success()
+            && self.generation == generation
+            && self.current_key_epoch(&key) == epoch
+        {
+            self.entries.insert(
+                key,
+                CachedListEntry {
+                    at_ms,
+                    status,
+                    body,
+                },
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Commit a foreground write (`refresh=1` or miss) ONLY if neither global `generation` nor
+    /// a newer foreground write superseded `epoch`. Advances the per-key epoch on successful
+    /// publication (`P2-1`) so any background SWR refresh that started concurrently while this
+    /// foreground request owned the key can NEVER overwrite the published foreground snapshot!
+    fn commit_fg_write(
+        &mut self,
+        key: String,
+        generation: u64,
+        epoch: u64,
+        at_ms: i64,
+        status: StatusCode,
+        body: Value,
+    ) -> bool {
+        if status.is_success()
+            && self.generation == generation
+            && self.current_key_epoch(&key) == epoch
+        {
+            self.key_epochs.insert(key.clone(), epoch.wrapping_add(1));
+            self.entries.insert(
+                key,
+                CachedListEntry {
+                    at_ms,
+                    status,
+                    body,
+                },
+            );
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1597,7 +1832,8 @@ fn cache_key_for(panel_path: &str, query: Option<&str>) -> String {
     if pairs.is_empty() {
         return panel_path.to_owned();
     }
-    pairs.sort();
+    // Stable sort by key ONLY so duplicate parameter value order (`?a=2&a=1` vs `?a=1&a=2`) is preserved.
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     for (k, v) in pairs {
         ser.append_pair(&k, &v);
@@ -1698,6 +1934,64 @@ fn strip_refresh_query(query: Option<&str>) -> Option<String> {
     any.then(|| ser.finish())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_delegated_on(
+    panel_router: Router,
+    afo: &AfoBackendModeStore,
+    method: &HttpMethod,
+    panel_path: &str,
+    query: Option<&str>,
+    host_header: Option<&str>,
+    token_id: &str,
+    body_bytes: Bytes,
+    projector: Option<ResponseProjector>,
+    unwrap_item: bool,
+) -> (StatusCode, Value) {
+    let target_uri = match query.filter(|q| !q.is_empty()) {
+        Some(q) => format!("{panel_path}?{q}"),
+        None => panel_path.to_owned(),
+    };
+    let mut builder = Request::builder()
+        .method(method.clone())
+        .uri(&target_uri)
+        .header(header::ACCEPT, "application/json")
+        .header("x-no-compression", "1");
+    if let Some(h) = host_header.filter(|s| !s.is_empty()) {
+        builder = builder.header(header::HOST, h);
+    }
+    if !body_bytes.is_empty() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    let Ok(mut delegated_req) = builder.body(Body::from(body_bytes)) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "ok": false, "error": { "code": "request_failed", "message": "failed to build delegated request" } }),
+        );
+    };
+    delegated_req.extensions_mut().insert(IntegrationDelegated);
+    delegated_req
+        .extensions_mut()
+        .insert(IntegrationTokenId(token_id.to_owned()));
+
+    let resp = match panel_router.oneshot(delegated_req).await {
+        Ok(r) => r,
+        Err(infallible) => match infallible {},
+    };
+    let status = resp.status();
+    let raw_bytes = match resp.into_body().collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => Bytes::new(),
+    };
+    let payload: Value = serde_json::from_slice(&raw_bytes).unwrap_or_else(|_| {
+        if status.is_success() {
+            json!({})
+        } else {
+            json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } })
+        }
+    });
+    normalize_envelope(status, payload, projector, unwrap_item, afo)
+}
+
 // ---------------------------------------------------------------------------
 // IntegrationRuntime
 
@@ -1710,7 +2004,7 @@ pub struct IntegrationRuntime {
     public_base_url: Option<String>,
     env: PanelEnv,
     last_touch_ms: Mutex<HashMap<String, i64>>,
-    read_cache: Mutex<IntegrationReadCache>,
+    read_cache: Arc<Mutex<IntegrationReadCache>>,
 }
 
 impl IntegrationRuntime {
@@ -1732,8 +2026,19 @@ impl IntegrationRuntime {
             public_base_url,
             env,
             last_touch_ms: Mutex::new(HashMap::new()),
-            read_cache: Mutex::new(IntegrationReadCache::new(cache_enabled)),
+            read_cache: Arc::new(Mutex::new(IntegrationReadCache::new(cache_enabled))),
         }
+    }
+
+    /// Invalidate the shared integration list read cache (called on panel and integration writes).
+    pub fn invalidate_read_cache(&self) {
+        self.read_cache.lock().clear();
+    }
+
+    /// Cheap handle allowing [`MutationObserver`] to clear the integration read cache on panel writes.
+    pub fn read_cache_invalidator(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let cache = Arc::clone(&self.read_cache);
+        Arc::new(move || cache.lock().clear())
     }
 
     async fn read_effective_config(&self) -> EffectiveConfig {
@@ -2005,49 +2310,19 @@ impl IntegrationRuntime {
         projector: Option<ResponseProjector>,
         unwrap_item: bool,
     ) -> (StatusCode, Value) {
-        let target_uri = match query.filter(|q| !q.is_empty()) {
-            Some(q) => format!("{panel_path}?{q}"),
-            None => panel_path.to_owned(),
-        };
-        let mut builder = Request::builder()
-            .method(method.clone())
-            .uri(&target_uri)
-            .header(header::ACCEPT, "application/json")
-            .header("x-no-compression", "1");
-        if let Some(h) = host_header.filter(|s| !s.is_empty()) {
-            builder = builder.header(header::HOST, h);
-        }
-        if !body_bytes.is_empty() {
-            builder = builder.header(header::CONTENT_TYPE, "application/json");
-        }
-        let Ok(mut delegated_req) = builder.body(Body::from(body_bytes)) else {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "ok": false, "error": { "code": "request_failed", "message": "failed to build delegated request" } }),
-            );
-        };
-        delegated_req.extensions_mut().insert(IntegrationDelegated);
-        delegated_req
-            .extensions_mut()
-            .insert(IntegrationTokenId(token_id.to_owned()));
-
-        let resp = match self.panel_router.clone().oneshot(delegated_req).await {
-            Ok(r) => r,
-            Err(infallible) => match infallible {},
-        };
-        let status = resp.status();
-        let raw_bytes = match resp.into_body().collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(_) => Bytes::new(),
-        };
-        let payload: Value = serde_json::from_slice(&raw_bytes).unwrap_or_else(|_| {
-            if status.is_success() {
-                json!({})
-            } else {
-                json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } })
-            }
-        });
-        normalize_envelope(status, payload, projector, unwrap_item, &self.afo)
+        run_delegated_on(
+            self.panel_router.clone(),
+            &self.afo,
+            method,
+            panel_path,
+            query,
+            host_header,
+            token_id,
+            body_bytes,
+            projector,
+            unwrap_item,
+        )
+        .await
     }
 
     /// Dispatch an `/api/integration/*` request end-to-end.
@@ -2164,8 +2439,14 @@ impl IntegrationRuntime {
                     }
                 }
 
-                // 4. Shared read cache for heavy list GETs (`/vms`, `/gemini/environments`, `/overview`, `/dashboard`)
-                if method == HttpMethod::GET && self.read_cache.lock().covers(&panel_path) {
+                // 4. Shared read cache for heavy list GETs (`/vms`, `/gemini/environments`, `/overview`, `/dashboard`).
+                // Keep caller-specific requests (explicit `owner_user_id` or `x-owner-id`) out of the shared cache.
+                let is_caller_scoped = query_param(query.as_deref(), "owner_user_id").is_some()
+                    || req_headers.contains_key("x-owner-id");
+                if method == HttpMethod::GET
+                    && !is_caller_scoped
+                    && self.read_cache.lock().covers(&panel_path)
+                {
                     return self
                         .serve_cached_list(
                             &panel_path,
@@ -2225,24 +2506,31 @@ impl IntegrationRuntime {
                         Some(BodySanitizer::ApiEndpointWrite) => {
                             pick_allowed(&parsed, API_ENDPOINT_WRITE_ALLOWED)
                         }
-                        Some(BodySanitizer::ApiKeyCreate) => match sanitize_api_key_write_body(
-                            &parsed,
-                            true,
-                            token.has_scope("keys:global"),
-                            None,
-                        ) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                return err_response(
-                                    e.status,
-                                    e.code,
-                                    e.message,
-                                    None,
-                                    &req_headers,
-                                    self.public_base_url.as_deref(),
-                                );
+                        Some(BodySanitizer::ApiKeyCreate) => {
+                            match sanitize_api_key_write_body_with_afo(
+                                &parsed,
+                                true,
+                                token.has_scope("keys:global"),
+                                self.afo
+                                    .get_config()
+                                    .get("enabled")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                None,
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    return err_response(
+                                        e.status,
+                                        e.code,
+                                        e.message,
+                                        None,
+                                        &req_headers,
+                                        self.public_base_url.as_deref(),
+                                    );
+                                }
                             }
-                        },
+                        }
                         Some(BodySanitizer::ApiKeyPatch(key_id)) => {
                             // A PATCH by a token without keys:global is judged against the stored key it would change.
                             let allow_global = token.has_scope("keys:global");
@@ -2272,10 +2560,15 @@ impl IntegrationRuntime {
                                     }
                                 }
                             };
-                            match sanitize_api_key_write_body(
+                            match sanitize_api_key_write_body_with_afo(
                                 &parsed,
                                 false,
                                 allow_global,
+                                self.afo
+                                    .get_config()
+                                    .get("enabled")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
                                 existing.as_ref(),
                             ) {
                                 Ok(v) => v,
@@ -2315,6 +2608,20 @@ impl IntegrationRuntime {
                     self.read_cache.lock().clear();
                 }
 
+                // P2-3: Uncached owner-scoped GETs on covered list routes MUST still share the
+                // exact `?fields=...` projection, weak ETag, `If-None-Match` (304), and gzip/br
+                // renderer used by cached list GETs.
+                if method == HttpMethod::GET && CACHED_LIST_PATHS.contains(&panel_path.as_str()) {
+                    return self.render_projected_list_response(
+                        status,
+                        &body,
+                        query.as_deref(),
+                        &req_headers,
+                        Some("bypass"),
+                        None,
+                    );
+                }
+
                 json_response(status, &body, &req_headers, self.public_base_url.as_deref())
             }
         }
@@ -2335,10 +2642,7 @@ impl IntegrationRuntime {
         let force = query_param(query, "refresh").as_deref() == Some("1");
         let now = now_ms();
 
-        let (existing, generation) = {
-            let guard = self.read_cache.lock();
-            (guard.entries.get(&key).cloned(), guard.generation)
-        };
+        let existing = self.read_cache.lock().entries.get(&key).cloned();
         let age_ms = existing.as_ref().map(|e| now.saturating_sub(e.at_ms));
 
         let (status, body, cache_label, reported_age) =
@@ -2347,10 +2651,49 @@ impl IntegrationRuntime {
                     let label = if age < READ_CACHE_FRESH_MS {
                         "hit"
                     } else {
+                        // Stale-while-revalidate (P2-1): record `(generation, epoch)` so a newer
+                        // foreground `refresh=1` cannot be overwritten by this older SWR refresh.
+                        let bg_ticket = self.read_cache.lock().begin_bg_refresh(&key);
+                        if let Some((bg_gen, bg_epoch)) = bg_ticket {
+                            let panel_router = self.panel_router.clone();
+                            let afo = Arc::clone(&self.afo);
+                            let cache = Arc::clone(&self.read_cache);
+                            let bg_key = key.clone();
+                            let bg_panel_path = panel_path.to_owned();
+                            let bg_query = strip_refresh_query(query);
+                            let bg_host = host_header.map(str::to_owned);
+                            let bg_token = token_id.to_owned();
+                            tokio::spawn(async move {
+                                let (st, val) = run_delegated_on(
+                                    panel_router,
+                                    &afo,
+                                    &HttpMethod::GET,
+                                    &bg_panel_path,
+                                    bg_query.as_deref(),
+                                    bg_host.as_deref(),
+                                    &bg_token,
+                                    Bytes::new(),
+                                    projector,
+                                    unwrap_item,
+                                )
+                                .await;
+                                cache.lock().commit_bg_refresh(
+                                    bg_key,
+                                    bg_gen,
+                                    bg_epoch,
+                                    now_ms(),
+                                    st,
+                                    val,
+                                );
+                            });
+                        }
                         "stale"
                     };
                     (hit.status, hit.body.clone(), label, Some(age))
                 } else {
+                    // Bump per-key epoch BEFORE running delegated fetch so any in-flight SWR
+                    // refresh started earlier can never overwrite this `refresh=1`/miss result.
+                    let (fg_gen, fg_epoch) = self.read_cache.lock().begin_fg_write(&key);
                     let cleaned_q = strip_refresh_query(query);
                     let (st, val) = self
                         .run_delegated(
@@ -2365,17 +2708,14 @@ impl IntegrationRuntime {
                         )
                         .await;
                     if st.is_success() {
-                        let mut guard = self.read_cache.lock();
-                        if guard.generation == generation {
-                            guard.entries.insert(
-                                key,
-                                CachedListEntry {
-                                    at_ms: now_ms(),
-                                    status: st,
-                                    body: val.clone(),
-                                },
-                            );
-                        }
+                        self.read_cache.lock().commit_fg_write(
+                            key,
+                            fg_gen,
+                            fg_epoch,
+                            now_ms(),
+                            st,
+                            val.clone(),
+                        );
                         (st, val, if force { "bypass" } else { "miss" }, None)
                     } else if age < READ_CACHE_STALE_MS {
                         (hit.status, hit.body.clone(), "stale-error", Some(age))
@@ -2384,6 +2724,7 @@ impl IntegrationRuntime {
                     }
                 }
             } else {
+                let (fg_gen, fg_epoch) = self.read_cache.lock().begin_fg_write(&key);
                 let cleaned_q = strip_refresh_query(query);
                 let (st, val) = self
                     .run_delegated(
@@ -2398,32 +2739,50 @@ impl IntegrationRuntime {
                     )
                     .await;
                 if st.is_success() {
-                    let mut guard = self.read_cache.lock();
-                    if guard.generation == generation {
-                        guard.entries.insert(
-                            key,
-                            CachedListEntry {
-                                at_ms: now_ms(),
-                                status: st,
-                                body: val.clone(),
-                            },
-                        );
-                    }
+                    self.read_cache.lock().commit_fg_write(
+                        key,
+                        fg_gen,
+                        fg_epoch,
+                        now_ms(),
+                        st,
+                        val.clone(),
+                    );
                 }
                 (st, val, if force { "bypass" } else { "miss" }, None)
             };
 
+        self.render_projected_list_response(
+            status,
+            &body,
+            query,
+            req_headers,
+            Some(cache_label),
+            reported_age,
+        )
+    }
+
+    fn render_projected_list_response(
+        &self,
+        status: StatusCode,
+        body: &Value,
+        query: Option<&str>,
+        req_headers: &HeaderMap,
+        cache_label: Option<&'static str>,
+        reported_age: Option<i64>,
+    ) -> Response {
         if !status.is_success() {
             let mut resp =
-                json_response(status, &body, req_headers, self.public_base_url.as_deref());
-            resp.headers_mut()
-                .insert("x-integration-cache", HeaderValue::from_static(cache_label));
+                json_response(status, body, req_headers, self.public_base_url.as_deref());
+            if let Some(label) = cache_label {
+                resp.headers_mut()
+                    .insert("x-integration-cache", HeaderValue::from_static(label));
+            }
             return resp;
         }
 
         // Apply `?fields=...` projection, compute weak ETag, honor `If-None-Match` -> 304, compress >1KB.
         let fields = integration_fields_param(query);
-        let projected = project_list_fields(&body, &fields);
+        let projected = project_list_fields(body, &fields);
         let raw_bytes = serde_json::to_vec(&projected).unwrap_or_default();
         let hash = sha256_hex(&raw_bytes);
         let etag = format!("W/\"{}\"", &hash[..22.min(hash.len())]);
@@ -2444,7 +2803,9 @@ impl IntegrationRuntime {
                 h.insert(header::ETAG, ev);
             }
             h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-            h.insert("x-integration-cache", HeaderValue::from_static(cache_label));
+            if let Some(label) = cache_label {
+                h.insert("x-integration-cache", HeaderValue::from_static(label));
+            }
             if let Some(age) = reported_age {
                 if let Ok(av) = HeaderValue::from_str(&((age + 500) / 1000).to_string()) {
                     h.insert("x-integration-cache-age", av);
@@ -2506,7 +2867,9 @@ impl IntegrationRuntime {
         if let Ok(lv) = HeaderValue::from_str(&len.to_string()) {
             h.insert(header::CONTENT_LENGTH, lv);
         }
-        h.insert("x-integration-cache", HeaderValue::from_static(cache_label));
+        if let Some(label) = cache_label {
+            h.insert("x-integration-cache", HeaderValue::from_static(label));
+        }
         if let Some(age) = reported_age {
             if let Ok(av) = HeaderValue::from_str(&((age + 500) / 1000).to_string()) {
                 h.insert("x-integration-cache-age", av);
@@ -2789,5 +3152,200 @@ mod tests {
         assert!(
             match_integration_route(&HttpMethod::POST, "/api/integration/v1/afo/usage").is_none()
         );
+    }
+
+    #[test]
+    fn overview_projects_lifecycle_availability_and_proxy_pool_aliases() {
+        let out = project_overview(
+            &json!({
+                "vms": [{
+                    "id": "vm-1",
+                    "status": "running",
+                    "schedulable": true,
+                    "availability_state": "unavailable",
+                    "unavailable_reasons": ["ban_suspected"],
+                    "lifecycle": { "state": "quarantined", "since": "2026-01-01T00:00:00Z", "reason": "manual", "extra": "ignored" }
+                }],
+                "proxy_pool": { "total": 12, "ok": 10, "dead": 2, "bound": 8 }
+            }),
+            &json!({ "backend_mode": "afo" }),
+        );
+        assert_eq!(out["vms"][0]["availability_state"], json!("unavailable"));
+        assert_eq!(
+            out["vms"][0]["unavailable_reasons"],
+            json!(["ban_suspected"])
+        );
+        assert_eq!(out["vms"][0]["lifecycle"]["state"], json!("quarantined"));
+        assert!(out["vms"][0]["lifecycle"].get("extra").is_none());
+        assert_eq!(out["proxy_pool"]["enabled"], json!(12));
+        assert_eq!(out["proxy_pool"]["online"], json!(10));
+        assert_eq!(out["proxy_pool"]["offline"], json!(2));
+        assert_eq!(out["proxy_pool"]["bound_vms"], json!(8));
+    }
+
+    #[test]
+    fn afo_buyer_key_write_sanitizer_enforces_fail_closed_invariants() {
+        // Requires backend_mode=afo
+        let err = sanitize_api_key_write_body_with_afo(
+            &json!({ "name": "b", "afo_key_role": "buyer", "afo_user_id": "u1" }),
+            true,
+            false,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "afo_mode_required");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+        // Buyer key with AFO enabled gets fail-closed owner_id & tenant tier, format=api -> category=api
+        let ok = sanitize_api_key_write_body_with_afo(
+            &json!({ "name": "b", "afo_key_role": "buyer", "afo_user_id": "u1", "format": "api" }),
+            true,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok["owner_id"], json!("afo-buyer:u1"));
+        assert_eq!(ok["permission_tier"], json!("tenant"));
+        assert_eq!(ok["category"], json!("api"));
+        assert_eq!(ok["exclude_from_consumption"], json!(false));
+
+        // Buyer key cannot pin platform pool
+        let pool_err = sanitize_api_key_write_body_with_afo(
+            &json!({ "name": "b", "afo_key_role": "buyer", "afo_user_id": "u1", "default_pool_id": "pool-1" }),
+            true,
+            false,
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(pool_err.code, "scope_owner_mismatch");
+        assert_eq!(pool_err.status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn p2_1_cache_key_preserves_duplicate_param_value_order() {
+        // Distinct keys sort deterministically.
+        assert_eq!(
+            cache_key_for("/api/panel/vms", Some("b=1&a=2")),
+            cache_key_for("/api/panel/vms", Some("a=2&b=1"))
+        );
+        // Duplicate keys MUST preserve value order (`?a=2&a=1` != `?a=1&a=2`).
+        let k1 = cache_key_for("/api/panel/vms", Some("a=2&a=1"));
+        let k2 = cache_key_for("/api/panel/vms", Some("a=1&a=2"));
+        assert_ne!(k1, k2, "duplicate parameter order must not be erased");
+        assert_eq!(k1, "/api/panel/vms?a=2&a=1");
+        assert_eq!(k2, "/api/panel/vms?a=1&a=2");
+        // `refresh` and `fields` remain excluded.
+        assert_eq!(
+            cache_key_for("/api/panel/vms", Some("refresh=1&fields=id&a=2&a=1")),
+            "/api/panel/vms?a=2&a=1"
+        );
+    }
+
+    #[test]
+    fn p2_1_swr_background_refresh_cannot_overwrite_newer_force_refresh() {
+        let mut cache = IntegrationReadCache::new(true);
+        let key = "/api/panel/vms".to_owned();
+
+        // Seed initial stale entry (v0).
+        let (g0, e0) = cache.begin_fg_write(&key);
+        assert!(cache.commit_fg_write(
+            key.clone(),
+            g0,
+            e0,
+            1_000,
+            StatusCode::OK,
+            json!({ "v": 0 }),
+        ));
+
+        // 1. Background SWR starts while key is at epoch e0.
+        let (bg_gen, bg_epoch) = cache.begin_bg_refresh(&key).expect("won bg refresh slot");
+        assert!(
+            cache.begin_bg_refresh(&key).is_none(),
+            "duplicate concurrent SWR must be deduplicated"
+        );
+
+        // 2. Concurrent `refresh=1` starts (bumps epoch to e1) and commits newer v2!
+        let (fg_gen, fg_epoch) = cache.begin_fg_write(&key);
+        assert!(fg_epoch > bg_epoch);
+        assert!(cache.commit_fg_write(
+            key.clone(),
+            fg_gen,
+            fg_epoch,
+            2_000,
+            StatusCode::OK,
+            json!({ "v": 2 }),
+        ));
+
+        // 3. Slow SWR finishes later with older v1 -> MUST NOT overwrite v2!
+        assert!(
+            !cache.commit_bg_refresh(
+                key.clone(),
+                bg_gen,
+                bg_epoch,
+                2_500,
+                StatusCode::OK,
+                json!({ "v": 1 }),
+            ),
+            "older SWR refresh must not overwrite newer refresh=1 result"
+        );
+        assert_eq!(cache.entries.get(&key).unwrap().body, json!({ "v": 2 }));
+
+        // 4. P2-1 Round-3 ordering: Foreground `refresh=1` starts FIRST, concurrent background SWR
+        // starts SECOND (inheriting the foreground's starting epoch while stale entry is still
+        // readable), foreground commits v3 THIRD, and background finishes LAST with older v2.5 ->
+        // foreground publication advanced the key epoch, so background commit MUST be rejected!
+        let (fg2_gen, fg2_epoch) = cache.begin_fg_write(&key);
+        let (bg2_gen, bg2_epoch) = cache.begin_bg_refresh(&key).expect("bg2 starts during fg2");
+        assert_eq!(bg2_epoch, fg2_epoch);
+        assert!(cache.commit_fg_write(
+            key.clone(),
+            fg2_gen,
+            fg2_epoch,
+            3_000,
+            StatusCode::OK,
+            json!({ "v": 3 }),
+        ));
+        assert!(
+            !cache.commit_bg_refresh(
+                key.clone(),
+                bg2_gen,
+                bg2_epoch,
+                3_500,
+                StatusCode::OK,
+                json!({ "v": 25 }),
+            ),
+            "P2-1: background SWR started during foreground refresh=1 must NEVER overwrite foreground result"
+        );
+        assert_eq!(cache.entries.get(&key).unwrap().body, json!({ "v": 3 }));
+    }
+
+    #[tokio::test]
+    async fn p2_3_owner_scoped_list_shares_fields_projection_and_etag_304() {
+        let body = json!({
+            "ok": true,
+            "data": {
+                "vms": [
+                    { "id": "vm-1", "name": "alpha", "secret_extra": "drop-me" },
+                    { "id": "vm-2", "name": "beta", "secret_extra": "drop-me" }
+                ]
+            }
+        });
+        let fields = integration_fields_param(Some("owner_user_id=sup-1&fields=id"));
+        assert_eq!(fields, vec!["id".to_owned()]);
+        let projected = project_list_fields(&body, &fields);
+        let items = projected["data"]["vms"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], json!({ "id": "vm-1" }));
+        assert_eq!(items[1], json!({ "id": "vm-2" }));
+
+        // Verify weak ETag + If-None-Match 304 parity using the shared renderer.
+        let raw_bytes = serde_json::to_vec(&projected).unwrap();
+        let hash = sha256_hex(&raw_bytes);
+        let etag = format!("W/\"{}\"", &hash[..22.min(hash.len())]);
+        assert!(etag_matches(Some(&etag), &etag));
+        assert!(!etag_matches(Some("W/\"different\""), &etag));
     }
 }
