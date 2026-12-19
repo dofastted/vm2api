@@ -1425,7 +1425,7 @@ mod tests {
                 let auth = Arc::clone(&auth_for_node);
                 async move {
                     let now_ms = crate::proxy::current_time_ms();
-                    let rpm_seen = auth.peek_rpm_count("ak_rpm1_gem", now_ms).await;
+                    let rpm_seen = auth.peek_rpm_count("ak_rpm1_all", now_ms).await;
                     axum::Json(json!({ "via": "node-chat-fallback", "rpm_seen": rpm_seen }))
                 }
             }),
@@ -1439,6 +1439,20 @@ mod tests {
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
         let app = build_gateway_router(
             GatewayHttpState::new(
+                Arc::clone(&handover),
+                DataplaneMode::All,
+                node_addr.to_string(),
+                Some(dp.clone()),
+            )
+            .with_dataplane_platforms(DataplanePlatforms {
+                anthropic: true,
+                codex: true,
+                gemini: false,
+                api: false,
+            }),
+        );
+        let app_codex_off = build_gateway_router(
+            GatewayHttpState::new(
                 handover,
                 DataplaneMode::All,
                 node_addr.to_string(),
@@ -1446,8 +1460,8 @@ mod tests {
             )
             .with_dataplane_platforms(DataplanePlatforms {
                 anthropic: true,
-                codex: true,
-                gemini: false,
+                codex: false,
+                gemini: true,
                 api: false,
             }),
         );
@@ -1541,9 +1555,9 @@ mod tests {
         let now_ms = crate::proxy::current_time_ms();
         assert_eq!(auth_store.peek_rpm_count("ak_rpm1_all", now_ms).await, 0);
 
-        // 2. Unified HTTP `FallbackToNode` (`group_type=gemini` on `/v1/chat/completions` with
-        //    `codex=true, gemini=false`) must roll back RPM before proxying to hosted Node.
-        let r_fb = app
+        // 2a. `group_type=gemini` calling an OpenAI model (`gpt-4o`) on `/v1/chat/completions`
+        //     must be rejected with `403 key_group_mismatch` (never misclassified as Gemini).
+        let r_gem_mismatch = app
             .clone()
             .oneshot(
                 http::Request::builder()
@@ -1553,6 +1567,34 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_gem_mismatch.status(), StatusCode::FORBIDDEN);
+        let mm_json: Value = serde_json::from_slice(
+            &r_gem_mismatch
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(mm_json["error"]["code"], "key_group_mismatch");
+
+        // 2b. Unified HTTP `FallbackToNode` (`codex-auto-review` -> `gpt-6-luna` inside
+        //     `execute_unified` with `codex=false`) must roll back RPM before proxying to Node.
+        let r_fb = app_codex_off
+            .oneshot(
+                http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header("x-api-key", "sk-rpm1-all")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"codex-auto-review","messages":[{"role":"user","content":"hi"}]}"#,
                     ))
                     .unwrap(),
             )
