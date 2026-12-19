@@ -203,6 +203,7 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
                 expires_at_ms BIGINT NOT NULL,
                 hits BIGINT NOT NULL DEFAULT 1,
                 generation BIGINT NOT NULL DEFAULT 1,
+                is_primary BOOLEAN NOT NULL DEFAULT TRUE, idle_since_ms BIGINT, api_key_id TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (scope_kind, pool_id, model_family, identity_id)
             );
             CREATE TABLE IF NOT EXISTS scheduler_node_penalties (

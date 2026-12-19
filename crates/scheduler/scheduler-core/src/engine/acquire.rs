@@ -196,8 +196,9 @@ impl SchedulerEngine {
                     .unwrap_or(normal_wait_ms);
                 match self
                     .session_gates
-                    .acquire(
+                    .acquire_for_parent(
                         &gate_key,
+                        req.parent_session_id.as_deref(),
                         false,
                         start_pool.session_queue_max,
                         first_wait_ms,
@@ -233,8 +234,9 @@ impl SchedulerEngine {
                         } else if remaining_ms > 0 {
                             match self
                                 .session_gates
-                                .acquire(
+                                .acquire_for_parent(
                                     &gate_key,
+                                    req.parent_session_id.as_deref(),
                                     false,
                                     start_pool.session_queue_max,
                                     remaining_ms,
@@ -339,7 +341,13 @@ impl SchedulerEngine {
             }
             gate_guard = Some(
                 self.session_gates
-                    .acquire(&gate_key, false, start_pool.session_queue_max, remaining_ms)
+                    .acquire_for_parent(
+                        &gate_key,
+                        req.parent_session_id.as_deref(),
+                        false,
+                        start_pool.session_queue_max,
+                        remaining_ms,
+                    )
                     .await?,
             );
             gate_wait_ms = t_gate.elapsed().as_millis() as u64;

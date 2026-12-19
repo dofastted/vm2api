@@ -4,7 +4,7 @@
 //! `#persistDrainBatch` / `saveResetWatermarks*`), `src/lib/db/repos/scheduler-pools-repo.mjs`,
 //! `src/lib/db/repos/settings-repo.mjs`, and `src/lib/db/repos/cluster-nodes-repo.mjs`:
 //! - PostgreSQL 18 (`UNNEST` inside a transaction).
-//! - Persists `scheduler_sticky_bindings` (13 cols), `scheduler_node_penalties` (7 cols), and
+//! - Persists `scheduler_sticky_bindings` (16 cols), `scheduler_node_penalties` (7 cols), and
 //!   `settings['scheduler_sticky_reset_watermarks']` (7d TTL, max 4096 entries).
 //! - Reads `settings['model_price_overrides']` & `settings['price_catalog_modelsdev']` for
 //!   3-layer `PriceCatalog` hot-reload, and `cluster_node_direct_links` for `ClusterDirectDialer`.
@@ -86,7 +86,7 @@ impl SchedulerPersistenceStore {
                 let rows = match client
                     .query(
                         "SELECT scope_kind, pool_id, model_family, identity_id, node_type, node_id,
-                                machine_id, stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation
+                                machine_id, stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id
                          FROM scheduler_sticky_bindings
                          WHERE expires_at_ms > $1
                          ORDER BY scope_kind, pool_id, model_family, identity_id",
@@ -127,6 +127,9 @@ impl SchedulerPersistenceStore {
                         expires_at_ms,
                         hits,
                         generation,
+                        r.get(13),
+                        r.get(14),
+                        r.get(15),
                     ) {
                         out.push(dto);
                     }
@@ -506,6 +509,15 @@ impl SchedulerPersistenceStore {
                         .iter()
                         .map(|s| s.machine_id.as_ref().map(|m| m.to_string()))
                         .collect();
+                    let roles: Vec<bool> = sticky_upserts.iter().map(|s| s.is_primary).collect();
+                    let idle_since: Vec<Option<i64>> = sticky_upserts
+                        .iter()
+                        .map(|s| s.idle_since_ms.map(|v| v as i64))
+                        .collect();
+                    let key_ids: Vec<&str> = sticky_upserts
+                        .iter()
+                        .map(|s| s.api_key_id.as_str())
+                        .collect();
                     let stood_ins: Vec<i32> = sticky_upserts
                         .iter()
                         .map(|s| i32::from(s.stood_in))
@@ -531,16 +543,20 @@ impl SchedulerPersistenceStore {
                     tx.execute(
                         "INSERT INTO scheduler_sticky_bindings (
                             scope_kind, pool_id, model_family, identity_id, node_type, node_id, machine_id,
-                            stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation
+                            stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation, is_primary, idle_since_ms, api_key_id
                          )
                          SELECT * FROM UNNEST(
                             $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
-                            $8::integer[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[]
+                            $8::integer[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[],
+                            $14::boolean[], $15::bigint[], $16::text[]
                          )
                          ON CONFLICT (scope_kind, pool_id, model_family, identity_id) DO UPDATE SET
                             node_type = EXCLUDED.node_type,
                             node_id = EXCLUDED.node_id,
                             machine_id = COALESCE(EXCLUDED.machine_id, scheduler_sticky_bindings.machine_id),
+                            is_primary = EXCLUDED.is_primary,
+                            idle_since_ms = EXCLUDED.idle_since_ms,
+                            api_key_id = EXCLUDED.api_key_id,
                             stood_in = EXCLUDED.stood_in,
                             bound_at_ms = EXCLUDED.bound_at_ms,
                             last_seen_ms = EXCLUDED.last_seen_ms,
@@ -561,6 +577,7 @@ impl SchedulerPersistenceStore {
                             &expires_at,
                             &hits,
                             &generations,
+                            &roles, &idle_since, &key_ids,
                         ],
                     )
                     .await
@@ -2013,11 +2030,17 @@ fn decode_sticky_row(
     expires_at_ms: i64,
     hits: i64,
     generation: i64,
+    is_primary: bool,
+    idle_since_ms: Option<i64>,
+    api_key_id: String,
 ) -> Option<StickyBindingDto> {
     let scope = parse_sticky_scope(scope_kind)?;
     let family = parse_model_family(model_family)?;
     let nt = parse_node_type(node_type)?;
     Some(StickyBindingDto {
+        is_primary,
+        idle_since_ms: idle_since_ms.map(|v| v.max(0) as u64),
+        api_key_id: api_key_id.into(),
         scope_kind: scope,
         pool_id: CompactString::from(pool_id),
         model_family: family,

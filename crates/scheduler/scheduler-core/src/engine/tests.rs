@@ -324,6 +324,9 @@ async fn set_role_gates_persistence_drain_and_admin_mutations_wake_flusher() {
     let node_key = NodeKey::from("claude_vm:vm-wake");
     engine.hydrate_persisted_state(
         &[StickyBindingDto {
+            is_primary: true,
+            idle_since_ms: None,
+            api_key_id: Default::default(),
             scope_kind: StickyScopeKind::Session,
             pool_id: PoolId::from("pool_wake"),
             model_family: ModelFamily::Claude,
@@ -494,8 +497,7 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         (0, 2)
     );
 
-    // Commit and release sess-alpha: even with unbound_idle_first_window_seconds == 0, sess-alpha
-    // stays visible as a held session within the 5-minute window while in_flight drops to 1!
+    // A zero idle window disables recent-session retention on Codex too.
     let ca = engine.commit(scheduler_proto::CommitRequest {
         lease_id: lease_a.lease_id.clone(),
     });
@@ -512,15 +514,8 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         .find(|n| n.node_key == node_key)
         .expect("codex node");
     assert_eq!(n2.in_flight, 1);
-    assert_eq!(n2.active_sessions, 2);
-    assert_eq!(n2.sessions.len(), 2);
-    let sa = n2
-        .sessions
-        .iter()
-        .find(|s| s.session_id == "sess-alpha")
-        .expect("sess-alpha retained");
-    assert_eq!(sa.inflight, 0);
-    assert!(sa.held_until_ms.is_some());
+    assert_eq!(n2.active_sessions, 1);
+    assert_eq!(n2.sessions.len(), 1);
     let sb = n2
         .sessions
         .iter()
@@ -532,7 +527,7 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         (1, 1)
     );
 
-    // Commit and release sess-beta: in_flight == 0, both sessions still retained inside 5 min window.
+    // Accounting survives seat release.
     let cb = engine.commit(scheduler_proto::CommitRequest {
         lease_id: lease_b.lease_id.clone(),
     });
@@ -549,13 +544,13 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         .find(|n| n.node_key == node_key)
         .expect("codex node");
     assert_eq!(n3.in_flight, 0);
-    assert_eq!(n3.active_sessions, 2);
+    assert_eq!(n3.active_sessions, 0);
     assert_eq!(
         engine.daily_session_counts("acct-c1", node_key.as_str(), "UTC", clock.current_ms()),
         (2, 0)
     );
 
-    // Advance clock past 5 minutes -> both recent Codex sessions expire and recent_rpm drops to 0.
+    // Advance past the RPM window.
     clock.advance_ms(5 * 60 * 1_000 + 1);
     let live4 = engine.live_snapshot();
     let n4 = live4
@@ -614,7 +609,7 @@ async fn codex_live_snapshot_does_not_double_count_stand_in_session() {
             main_pool: Some(MainPoolKind::Openai),
             session_sticky_enabled: true,
             session_ttl_seconds: 86_400,
-            unbound_idle_first_window_seconds: 0,
+            unbound_idle_first_window_seconds: 15,
             members: vec![
                 PoolMemberConfig {
                     node_key: key_a.clone(),
@@ -750,7 +745,7 @@ async fn codex_live_snapshot_retains_uncommitted_ok_release_and_non_sticky_sessi
             main_pool: Some(MainPoolKind::Openai),
             session_sticky_enabled: false,
             session_ttl_seconds: 86_400,
-            unbound_idle_first_window_seconds: 0,
+            unbound_idle_first_window_seconds: 15,
             members: vec![PoolMemberConfig {
                 node_key: key.clone(),
                 node_type: NodeType::CodexVm,
@@ -833,9 +828,13 @@ async fn codex_live_snapshot_retains_uncommitted_ok_release_and_non_sticky_sessi
     let n1 = live1.nodes.iter().find(|n| n.node_key == key).unwrap();
     assert_eq!(n1.in_flight, 0);
     assert_eq!(n1.active_sessions, 1);
+    assert!(serde_json::to_value(n1).unwrap()["max_subagents_per_session"].is_null());
     assert_eq!(n1.sessions[0].session_id, "sess-uncommitted");
     assert_eq!(n1.sessions[0].inflight, 0);
-    assert!(n1.sessions[0].held_until_ms.is_some());
+    assert_eq!(
+        n1.sessions[0].held_until_ms,
+        Some(clock.current_ms() + 15_000)
+    );
 
     // delete_sticky by node_key clears retained Codex sessions too.
     engine.delete_sticky(&scheduler_proto::StickyQuery {
@@ -863,7 +862,7 @@ async fn codex_recent_sessions_excludes_synthetic_one_shot_ids_and_retains_stabl
             main_pool: Some(MainPoolKind::Openai),
             session_sticky_enabled: true,
             session_ttl_seconds: 86_400,
-            unbound_idle_first_window_seconds: 0,
+            unbound_idle_first_window_seconds: 15,
             members: vec![PoolMemberConfig {
                 node_key: key.clone(),
                 node_type: NodeType::CodexVm,
@@ -1121,6 +1120,195 @@ fn seat_test_node(
 }
 
 #[tokio::test]
+async fn self_parent_is_primary_and_queue_depth_tracks_cancelled_children() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    let key = "claude_vm:seat1";
+    let mut pool = seat_test_pool("p", key, "seat1", 10, 60);
+    pool.queue_wait_ms = 5_000;
+    pool.queue_max = 8;
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep-1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![seat_test_node(key, "seat1", 2, 1, Some(1), Some(3))],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut root = minimal_acquire_req("p", "claude-sonnet-4-6");
+    root.parent_session_id = Some(root.session_id.clone());
+    let parent = engine.acquire(root.clone()).await.unwrap();
+    assert!(engine.live_snapshot().nodes[0].sessions[0].is_primary);
+    engine.commit(scheduler_proto::CommitRequest {
+        lease_id: parent.lease_id.clone(),
+    });
+    let mut child = root.clone();
+    child.request_id = "child".into();
+    child.session_id = "child".into();
+    child.no_queue = false;
+    let running = engine.acquire(child.clone()).await.unwrap();
+    let queued = || {
+        let snapshot = engine.live_snapshot();
+        let row = snapshot.nodes[0]
+            .sessions
+            .iter()
+            .find(|s| s.session_id == root.session_id)
+            .unwrap();
+        serde_json::to_value(row).unwrap()["subagents_queued"].clone()
+    };
+    {
+        child.request_id = "gate".into();
+        let mut gate = std::pin::pin!(engine.acquire(child.clone()));
+        tokio::select! {biased; result = &mut gate => panic!("unexpected {result:?}"), _ = tokio::task::yield_now() => {}}
+        assert_eq!(queued(), 1);
+        child.request_id = "pool".into();
+        child.session_id = "other".into();
+        let mut pool = std::pin::pin!(engine.acquire(child));
+        tokio::select! {biased; result = &mut pool => panic!("unexpected {result:?}"), _ = tokio::task::yield_now() => {}}
+        assert_eq!(queued(), 2);
+        engine.release(ReleaseRequest {
+            lease_id: running.lease_id,
+            outcome: ReleaseOutcome::Aborted,
+            ..Default::default()
+        });
+    }
+    assert_eq!(queued(), 0);
+    let n = &engine.live_snapshot().nodes[0];
+    assert_eq!((n.in_flight, n.sessions[0].subagents_running), (1, 0));
+    engine.release(ReleaseRequest {
+        lease_id: parent.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    let n = serde_json::to_value(&engine.live_snapshot().nodes[0]).unwrap();
+    assert_eq!(n["online_sessions"], 0);
+    assert_eq!(n["held_sessions"], 1);
+    let mut config_snapshot = engine.config_snapshot().raw.clone();
+    config_snapshot.pools[0].unbound_idle_first_window_seconds = 0;
+    engine.sync_config(scheduler_proto::ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot,
+    });
+    assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 0);
+}
+
+#[tokio::test]
+async fn children_keep_one_online_root_after_parent_exit_and_release_on_switch() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    let key = "claude_vm:seat1";
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep-1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![seat_test_pool("p", key, "seat1", 0, 60)],
+            nodes: vec![seat_test_node(key, "seat1", 8, 1, Some(1), Some(3))],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let root = minimal_acquire_req("p", "claude-sonnet-4-6");
+    let parent = engine.acquire(root.clone()).await.unwrap();
+    let mut children = Vec::new();
+    for id in ["first", "second", "third"] {
+        let mut child = root.clone();
+        child.request_id = id.into();
+        child.session_id = id.into();
+        child.parent_session_id = Some(root.session_id.clone());
+        children.push(engine.acquire(child).await.unwrap());
+    }
+    let mut parallel = root.clone();
+    parallel.request_id = "parallel-child-turn".into();
+    parallel.session_id = "first".into();
+    parallel.parent_session_id = Some(root.session_id.clone());
+    parallel.skip_session_gate = true;
+    let concurrent = engine
+        .acquire(parallel)
+        .await
+        .expect("the same agent reuses its child slot");
+    engine.release(ReleaseRequest {
+        lease_id: concurrent.lease_id,
+        outcome: ReleaseOutcome::Timeout,
+        ..Default::default()
+    });
+    engine.release(ReleaseRequest {
+        lease_id: parent.lease_id,
+        outcome: ReleaseOutcome::Aborted,
+        ..Default::default()
+    });
+    let n = &engine.live_snapshot().nodes[0];
+    assert_eq!((n.active_sessions, n.active_primary_sessions), (1, 1));
+    let row = n
+        .sessions
+        .iter()
+        .find(|s| s.session_id == root.session_id)
+        .unwrap();
+    assert_eq!(row.subagents_running, 3);
+    let mut next_turn = root;
+    next_turn.request_id = "next-turn".into();
+    let next = engine.acquire(next_turn).await.unwrap();
+    for child in children {
+        engine
+            .release_node_slot_keeping_gate(&child.lease_id)
+            .unwrap();
+    }
+    engine
+        .release_node_slot_keeping_gate(&next.lease_id)
+        .unwrap();
+    let n = &engine.live_snapshot().nodes[0];
+    assert_eq!(
+        (n.in_flight, n.active_sessions, n.active_primary_sessions),
+        (0, 0, 0)
+    );
+}
+
+#[tokio::test]
+async fn child_sticky_survives_restart_without_a_separate_seat() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    let key = "claude_vm:seat1";
+    let boot = BootstrapRequest {
+        controller_epoch: "ep-1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![seat_test_pool("p", key, "seat1", 30, 60)],
+            nodes: vec![seat_test_node(key, "seat1", 8, 2, Some(2), Some(3))],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    engine.bootstrap(boot.clone());
+    let mut child = minimal_acquire_req("p", "claude-sonnet-4-6");
+    child.parent_session_id = Some("root".into());
+    let lease = engine.acquire(child).await.unwrap();
+    engine.commit(scheduler_proto::CommitRequest {
+        lease_id: lease.lease_id.clone(),
+    });
+    engine.release(ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    let bindings: Vec<_> = engine
+        .session_sticks
+        .iter()
+        .map(|s| s.value().to_dto(s.key()))
+        .collect();
+    assert_eq!(bindings.len(), 1);
+    let restored = SchedulerEngine::new(EngineOptions::default());
+    restored.bootstrap(BootstrapRequest {
+        active_sticky_bindings: bindings,
+        ..boot
+    });
+    assert_eq!(restored.live_snapshot().nodes[0].active_sessions, 0);
+}
+
+#[tokio::test]
 async fn primary_plus_three_subagents_counts_one_primary_and_shares_parent_seat() {
     let clock = Arc::new(crate::ManualClock::new(1_700_100_000_000));
     let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
@@ -1189,7 +1377,7 @@ async fn primary_plus_three_subagents_counts_one_primary_and_shares_parent_seat(
         "P1+3 subagents + P2 = 2 occupied seats"
     );
     assert_eq!(n.active_primary_sessions, 2);
-    assert_eq!(n.max_subagents_per_session, 3);
+    assert_eq!(n.max_subagents_per_session, Some(3));
     let p1_entry = n
         .sessions
         .iter()
@@ -1394,6 +1582,21 @@ async fn abnormal_releases_clear_committed_held_seat() {
     );
 
     // 2. Request-scoped 400 error after commit
+    let bindings = engine
+        .session_sticks
+        .iter()
+        .map(|s| s.value().to_dto(s.key()))
+        .collect();
+    let restored = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    restored.bootstrap(BootstrapRequest {
+        controller_epoch: "ep-seat-c".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: engine.config_snapshot().raw.clone(),
+        active_sticky_bindings: bindings,
+        ..Default::default()
+    });
+    assert_eq!(restored.live_snapshot().nodes[0].active_sessions, 0);
     let mut r2 = minimal_acquire_req("p_seat", "claude-sonnet-4-6");
     r2.request_id = CompactString::const_new("req-err400");
     r2.session_id = CompactString::const_new("sess-err400");
@@ -1472,6 +1675,9 @@ async fn topology_rebuild_respects_sticky_enabled_and_session_ttl_cap() {
             ..Default::default()
         },
         active_sticky_bindings: vec![scheduler_proto::StickyBindingDto {
+            is_primary: true,
+            idle_since_ms: None,
+            api_key_id: Default::default(),
             scope_kind: scheduler_proto::StickyScopeKind::Session,
             pool_id: CompactString::const_new("p_off"),
             model_family: ModelFamily::Claude,
@@ -1520,6 +1726,9 @@ async fn topology_rebuild_respects_sticky_enabled_and_session_ttl_cap() {
             ..Default::default()
         },
         active_sticky_bindings: vec![scheduler_proto::StickyBindingDto {
+            is_primary: true,
+            idle_since_ms: None,
+            api_key_id: Default::default(),
             scope_kind: scheduler_proto::StickyScopeKind::Session,
             pool_id: CompactString::const_new("p_cap"),
             model_family: ModelFamily::Claude,

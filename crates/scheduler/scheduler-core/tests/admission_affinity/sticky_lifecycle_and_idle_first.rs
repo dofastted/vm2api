@@ -835,6 +835,9 @@ pub(crate) async fn sticky_session_disconnects_when_node_becomes_unschedulable_d
             ..Default::default()
         },
         active_sticky_bindings: vec![StickyBindingDto {
+            is_primary: true,
+            idle_since_ms: None,
+            api_key_id: Default::default(),
             scope_kind: StickyScopeKind::Session,
             pool_id: CompactString::const_new("pool_primary"),
             model_family: ModelFamily::Claude,

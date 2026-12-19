@@ -206,7 +206,7 @@ impl SchedulerEngine {
         let parent_key = req
             .parent_session_id
             .as_deref()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && *s != req.session_id.as_str())
             .map(|pid| {
                 ScopedSessionKey::for_api_key(
                     &pool.id,
@@ -353,18 +353,19 @@ impl SchedulerEngine {
                 }
 
                 let mut need_evict_any = false;
-                let parent_has_seat = parent_key
-                    .as_ref()
-                    .is_some_and(|pk| st.has_seat_for(pk, now));
+                let existing_turn = st.active_sessions.contains_key(session_key);
+                if existing_turn
+                    && st.active_session_parents.get(session_key) != parent_key.as_ref()
+                {
+                    return None;
+                }
+                let root = parent_key.as_ref().unwrap_or(session_key);
+                let already_active = st.has_online_root(root);
                 if cap.max_sessions > 0 {
-                    let already_active = st.active_sessions.contains_key(session_key);
-                    if !already_active
-                        && !parent_has_seat
-                        && st.active_seat_count_at(now) >= cap.max_sessions
-                    {
+                    if !already_active && st.online_root_count() >= cap.max_sessions {
                         return None;
                     }
-                    let has_own_seat = st.has_seat_for(session_key, now) || parent_has_seat;
+                    let has_own_seat = st.has_seat_for(root, now);
                     if !has_own_seat && st.occupied_seat_count_at(now) >= cap.max_sessions {
                         if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, false) {
                             return None;
@@ -374,32 +375,27 @@ impl SchedulerEngine {
                 }
 
                 let mut need_evict_primary = false;
-                if parent_key.is_none() {
-                    if let Some(max_primary) = cap.max_primary_sessions {
-                        let already_active = st.active_primary_sessions.contains_key(session_key);
-                        if !already_active
-                            && (st.active_primary_sessions.len() as u32) >= max_primary
-                        {
+                if let Some(max_primary) = cap.max_primary_sessions {
+                    if !already_active && st.online_root_count() >= max_primary {
+                        return None;
+                    }
+                    let has_own_primary = already_active
+                        || st
+                            .held_seats
+                            .get(root)
+                            .is_some_and(|h| h.is_primary && h.held_until_ms > now);
+                    if !has_own_primary && st.occupied_primary_seat_count_at(now) >= max_primary {
+                        if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, true) {
                             return None;
                         }
-                        let has_own_primary = already_active
-                            || st
-                                .held_seats
-                                .get(session_key)
-                                .is_some_and(|h| h.is_primary && h.held_until_ms > now);
-                        if !has_own_primary && st.occupied_primary_seat_count_at(now) >= max_primary
-                        {
-                            if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, true) {
-                                return None;
-                            }
-                            need_evict_primary = true;
-                        }
+                        need_evict_primary = true;
                     }
-                } else if let (Some(max_sub), Some(pk)) =
+                }
+                if let (Some(max_sub), Some(pk)) =
                     (cap.max_subagents_per_session, parent_key.as_ref())
                 {
                     let cur_subs = st.active_subagents.get(pk).copied().unwrap_or(0);
-                    if cur_subs >= max_sub {
+                    if !existing_turn && cur_subs >= max_sub {
                         return None;
                     }
                 }
@@ -457,9 +453,13 @@ impl SchedulerEngine {
                             .insert(session_key.clone(), CompactString::from(mid));
                     }
                     if let Some(pk) = parent_key.as_ref() {
-                        st.active_session_parents
-                            .insert(session_key.clone(), pk.clone());
-                        *st.active_subagents.entry(pk.clone()).or_insert(0) += 1;
+                        if st
+                            .active_session_parents
+                            .insert(session_key.clone(), pk.clone())
+                            .is_none()
+                        {
+                            *st.active_subagents.entry(pk.clone()).or_insert(0) += 1;
+                        }
                     } else {
                         *st.active_primary_sessions
                             .entry(session_key.clone())
@@ -593,11 +593,11 @@ impl SchedulerEngine {
         account_key: Option<&CompactString>,
     ) {
         let mut st = rt.inner.lock();
-        let released = st.live_leases.remove(lease_id);
-        if released {
-            st.in_flight = st.in_flight.saturating_sub(1);
-            rt.fast.dec_inflight();
+        if !st.live_leases.remove(lease_id) {
+            return;
         }
+        st.in_flight = st.in_flight.saturating_sub(1);
+        rt.fast.dec_inflight();
         st.committed_leases.remove(lease_id);
         if is_probe_one {
             st.probe_in_flight = false;
@@ -607,20 +607,21 @@ impl SchedulerEngine {
                 if *cnt <= 1 {
                     st.active_sessions.remove(session_key);
                     st.active_session_machines.remove(session_key);
-                    st.active_session_parents.remove(session_key);
+                    if let Some(pk) = st.active_session_parents.remove(session_key) {
+                        if let Some(count) = st.active_subagents.get_mut(&pk) {
+                            *count -= 1;
+                            if *count == 0 {
+                                st.active_subagents.remove(&pk);
+                            }
+                        }
+                    }
                 } else {
                     *cnt -= 1;
                 }
             }
-            if let Some(pk) = parent_session_key {
-                if let Some(cnt) = st.active_subagents.get_mut(pk) {
-                    if *cnt <= 1 {
-                        st.active_subagents.remove(pk);
-                    } else {
-                        *cnt -= 1;
-                    }
-                }
-            } else if let Some(cnt) = st.active_primary_sessions.get_mut(session_key) {
+            if parent_session_key.is_none()
+                && let Some(cnt) = st.active_primary_sessions.get_mut(session_key)
+            {
                 if *cnt <= 1 {
                     st.active_primary_sessions.remove(session_key);
                 } else {
@@ -630,10 +631,8 @@ impl SchedulerEngine {
         }
         st.sync_fast(&rt.fast);
         drop(st);
-        if released {
-            if let Some(key) = account_key {
-                self.account_caps.release(key);
-            }
+        if let Some(key) = account_key {
+            self.account_caps.release(key);
         }
     }
 
