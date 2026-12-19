@@ -731,15 +731,89 @@ impl ApiKeysRepo {
         row.as_ref().map(ApiKeyRecord::from_row).transpose()
     }
 
+    /// The validator sees the locked pool rows and members. Only the binding and model
+    /// policy are patched on existing keys, preserving live usage, status and credentials.
+    pub async fn write_image_policy(
+        &self,
+        rec: &ApiKeyRecord,
+        pools: &[String],
+        create: bool,
+        validate: impl FnOnce(&ApiKeyRecord, &[super::scheduler_pools::SchedulerPool]) -> Result<()>,
+    ) -> Result<ApiKeyRecord> {
+        let invalid =
+            || StoreError::rejected("invalid_image_pool_binding", "请检查生图密钥用途与默认池");
+        if rec.key_mode != "image_only"
+            || rec.vm_pool_id.is_some()
+            || rec.pool_binding_mode.as_deref() != Some("strict_pool")
+            || !rec
+                .default_pool_id
+                .as_ref()
+                .is_some_and(|d| pools.contains(d))
+            || pools
+                .iter()
+                .any(|p| p.trim().is_empty() || p.starts_with("__virtual_"))
+        {
+            return Err(invalid());
+        }
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        if !create {
+            let row = tx.query_opt("SELECT * FROM api_keys WHERE id=$1 AND key_mode='image_only' AND deleted_at IS NULL FOR UPDATE", &[&rec.id]).await?.ok_or_else(invalid)?;
+            let old = ApiKeyRecord::from_row(&row)?;
+            if old.owner_id != rec.owner_id
+                || old.permission_tier != rec.permission_tier
+                || old.image_billing != rec.image_billing
+                || old.updated_at != rec.updated_at
+            {
+                return Err(StoreError::rejected(
+                    "image_key_binding_conflict",
+                    "密钥已更新，请重新加载",
+                ));
+            }
+        }
+        let locked =
+            super::scheduler_pools::SchedulerPoolsRepo::lock_image_pools(&tx, pools).await?;
+        validate(rec, &locked)?;
+        let now = self.store.now_iso();
+        let row = if create {
+            let mut columns = WRITE_COLUMNS.to_vec();
+            columns.extend(["pool_binding_mode", "default_pool_id"]);
+            let params: Vec<_> = columns.iter().map(|col| column_param(rec, col)).collect();
+            let refs: Vec<_> = params
+                .iter()
+                .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+                .collect();
+            tx.query_one(&insert_sql(&columns), &refs).await?
+        } else {
+            tx.query_one("UPDATE api_keys SET default_pool_id=$1, vm_pool_id=NULL, allowed_models=$2, updated_at=$3 WHERE id=$4 RETURNING *", &[&rec.default_pool_id, &rec.allowed_models, &now, &rec.id]).await?
+        };
+        let result = ApiKeyRecord::from_row(&row)?;
+        super::scheduler_pools::replace_bindings(
+            &tx,
+            &rec.id,
+            pools,
+            rec.default_pool_id.as_deref(),
+            &now,
+        )
+        .await?;
+        tx.commit().await?;
+        self.store
+            .cache()
+            .on_tables_mutated(&["api_keys", "api_key_pool_bindings"]);
+        Ok(result)
+    }
+
     /// `insertAsync`.
     pub async fn insert(&self, rec: &ApiKeyRecord) -> Result<Option<ApiKeyRecord>> {
-        let mut columns = WRITE_COLUMNS.to_vec();
-        // The image policy CHECK requires a strict default pool in the INSERT itself.
         if rec.key_mode == "image_only" {
-            columns.extend(["pool_binding_mode", "default_pool_id"]);
+            return Err(StoreError::rejected(
+                "image_key_binding_conflict",
+                "生图密钥须与账号池绑定一起写入",
+            ));
         }
+        let columns = WRITE_COLUMNS;
         let params = columns.iter().map(|col| column_param(rec, col)).collect();
-        self.write_with_pool_check(rec, &insert_sql(&columns), params, false)
+        self.write_with_pool_check(rec, &insert_sql(columns), params, false)
             .await
     }
 

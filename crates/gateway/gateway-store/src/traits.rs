@@ -124,6 +124,15 @@ pub trait AuthStore: Send + Sync {
         Ok(KeyRecentRequestsPage::default())
     }
 
+    async fn image_model_policies(
+        &self,
+    ) -> Result<(Option<serde_json::Value>, Option<serde_json::Value>), StoreError> {
+        Ok((
+            self.read_setting_json("gpt_model_policy").await?,
+            self.read_setting_json("gemini_model_policy").await?,
+        ))
+    }
+
     async fn read_setting_json(&self, _key: &str) -> Result<Option<serde_json::Value>, StoreError> {
         Ok(None)
     }
