@@ -43,6 +43,26 @@ type PanelSessionExpiredListener = () => void
 const panelSessionExpiredListeners = new Set<PanelSessionExpiredListener>()
 let panelSessionExpiredHandled = false
 
+type PanelSessionChangedListener = () => void
+const panelSessionChangedListeners = new Set<PanelSessionChangedListener>()
+let currentSessionEpoch = 0
+
+function bumpSessionEpoch() {
+  currentSessionEpoch += 1
+  for (const listener of panelSessionChangedListeners) listener()
+}
+
+/** Monotonic counter incremented on every login, logout, or session change. */
+export function sessionEpoch(): number {
+  return currentSessionEpoch
+}
+
+/** Register handler invoked whenever the panel session token changes or clears. */
+export function onPanelSessionChanged(listener: PanelSessionChangedListener) {
+  panelSessionChangedListeners.add(listener)
+  return () => panelSessionChangedListeners.delete(listener)
+}
+
 /** Register UI handler: toast + redirect after panel 401 (see panelFetch). */
 export function onPanelSessionExpired(listener: PanelSessionExpiredListener) {
   panelSessionExpiredListeners.add(listener)
@@ -57,6 +77,8 @@ export function expirePanelSession() {
 }
 
 export function setSession(token: string, user?: string) {
+  const prev = sessionToken()
+  const next = token.trim()
   clearClientCookie(COOKIE)
   clearClientCookie('kin_console_token')
   if (token) {
@@ -64,6 +86,7 @@ export function setSession(token: string, user?: string) {
     localStorage.setItem(LS_TOKEN, token)
   } else localStorage.removeItem(LS_TOKEN)
   if (user) localStorage.setItem(LS_USER, user)
+  if (prev !== next) bumpSessionEpoch()
 }
 
 export function clearSession() {
@@ -71,6 +94,7 @@ export function clearSession() {
   localStorage.removeItem(LS_USER)
   clearClientCookie(COOKIE)
   clearClientCookie('kin_console_token')
+  bumpSessionEpoch()
 }
 
 export function storedUser(): string {

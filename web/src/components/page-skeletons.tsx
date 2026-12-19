@@ -1,3 +1,4 @@
+import type { ComponentPropsWithoutRef } from 'react'
 import { cn } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
 
@@ -142,12 +143,15 @@ export function TableSkeleton({
 export function CardGridSkeleton({
   cards = 4,
   className,
-}: {
+  ...props
+}: ComponentPropsWithoutRef<'div'> & {
   cards?: number
-  className?: string
 }) {
   return (
-    <div className={cn('grid gap-3 sm:grid-cols-2 xl:grid-cols-4', className)}>
+    <div
+      {...props}
+      className={cn('grid gap-3 sm:grid-cols-2 xl:grid-cols-4', className)}
+    >
       {Array.from({ length: cards }).map((_, index) => (
         <div
           key={`card-skeleton-${index}`}

@@ -43,12 +43,17 @@ export type GateStats = {
   }[]
 }
 
-const LIVE = { refetchInterval: 30_000, refetchOnWindowFocus: false } as const
+const LIVE = {
+  refetchInterval: 30_000,
+  refetchOnWindowFocus: false,
+  meta: { silent: true },
+} as const
 
 export function gateStatsQueryOptions() {
   return queryOptions({
     queryKey: ['panel', 'protocol-entry'] as const,
-    queryFn: () => api<GateStats>('/api/panel/protocol-entry'),
+    queryFn: ({ signal }) =>
+      api<GateStats>('/api/panel/protocol-entry', { signal }),
     ...LIVE,
   })
 }
@@ -58,14 +63,16 @@ export type RiskFeed = { rows: UsageLogRow[]; more: boolean }
 export function upstream400QueryOptions(since: string | undefined) {
   return queryOptions({
     queryKey: ['panel', 'risk-upstream-400', since] as const,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const params = new URLSearchParams({
         upstream_risk_errors: '1',
         include_muted: '1',
         limit: '100',
       })
       if (since) params.set('start_time', since)
-      return api<UsageLogsBatchResult>(`/api/panel/usage-logs?${params}`)
+      return api<UsageLogsBatchResult>(`/api/panel/usage-logs?${params}`, {
+        signal,
+      })
     },
     enabled: !!since,
     ...LIVE,
@@ -81,7 +88,7 @@ export function upstream400QueryOptions(since: string | undefined) {
 export function riskFeedQueryOptions(since: string | undefined, via?: string) {
   return queryOptions({
     queryKey: ['panel', 'risk-feed', since, via || 'all'] as const,
-    queryFn: async (): Promise<RiskFeed> => {
+    queryFn: async ({ signal }): Promise<RiskFeed> => {
       const pull = (errorClass: string) => {
         const qs = usageLogFiltersQuery({
           errorClass,
@@ -89,7 +96,9 @@ export function riskFeedQueryOptions(since: string | undefined, via?: string) {
           via: via || undefined,
         })
         qs.set('limit', '100')
-        return api<UsageLogsBatchResult>(`/api/panel/usage-logs?${qs}`)
+        return api<UsageLogsBatchResult>(`/api/panel/usage-logs?${qs}`, {
+          signal,
+        })
       }
       if (via === 'distill-detect') {
         const distill = await pull('distill')
@@ -124,7 +133,9 @@ export function distillQueryOptions() {
 export function refusalGuardsQueryOptions() {
   return queryOptions({
     queryKey: ['panel', 'refusal-guards'] as const,
-    queryFn: () => api<RefusalGuardConfig>('/api/panel/refusal-guards'),
+    queryFn: ({ signal }) =>
+      api<RefusalGuardConfig>('/api/panel/refusal-guards', { signal }),
+    meta: { silent: true },
   })
 }
 
@@ -153,14 +164,15 @@ export function aggregatedRiskLogsQueryOptions(params: {
       q,
       limit,
     ] as const,
-    queryFn: () => {
+    queryFn: ({ signal }) => {
       const qs = new URLSearchParams()
       if (params.since) qs.set('since', params.since)
       if (source) qs.set('source', source)
       if (q) qs.set('q', q)
       qs.set('limit', String(limit))
       return api<AggregatedRiskLogsResponse>(
-        `/api/panel/risk/aggregated-logs?${qs}`
+        `/api/panel/risk/aggregated-logs?${qs}`,
+        { signal }
       )
     },
     placeholderData: keepPreviousData,

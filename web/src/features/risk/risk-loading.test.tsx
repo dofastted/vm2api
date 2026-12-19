@@ -189,6 +189,113 @@ describe('risk table skeletons and placeholder data (§4.6 ③)', () => {
     expect(placeholderHtml).not.toContain('data-slot="skeleton"')
   })
 
+  it('marks old aggregated data as stale and disables disposal write actions during filter switch (P2③)', () => {
+    const qc = new QueryClient()
+    riskState.aggregated = {
+      data: {
+        since: '2026-12-19T00:00:00Z',
+        total_events: 99,
+        truncated: false,
+        clusters: [
+          {
+            cluster_id: 'cluster-stale-1',
+            stage: 'tier2_auto',
+            category: 'auto_rule',
+            category_label: '自动规则拦截',
+            hit_count: 5,
+            last_seen_at: '2026-12-19T08:00:00Z',
+            first_seen_at: '2026-12-19T07:50:00Z',
+            sample_request_id: 'req-stale-1',
+            device_id: 'dev-stale-1',
+            session_id: 'sess-stale-1',
+            auto_rule_id: 'rule-stale-1',
+            auto_rule_status: 'active',
+            content_preview: 'stale-preview',
+          },
+        ],
+      },
+      error: null,
+      isLoading: false,
+      isFetching: true,
+      isPlaceholderData: true,
+      refetch: vi.fn(),
+    }
+
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <RiskLogsView onOpen={() => {}} onNavigateBans={() => {}} />
+      </QueryClientProvider>
+    )
+
+    // Must not pair stale total_events ("共 99 条原始事件") with an in-flight filter change
+    expect(html).not.toContain('共 99 条原始事件')
+    expect(html).toContain('data-stale="true"')
+    // All write / disposal action buttons inside the stale cluster row must be disabled
+    expect(html).toMatch(
+      /<button[^>]*disabled=""[^>]*><span class="contents">停用自动规则<\/span><\/button>/
+    )
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>永久<\/button>/)
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>10分钟<\/button>/)
+  })
+
+  it('silences background polling and prefetch errors while allowing foreground user-facing errors (P2⑦)', async () => {
+    const {
+      aggregatedRiskLogsQueryOptions,
+      gateStatsQueryOptions,
+      riskFeedQueryOptions,
+      upstream400QueryOptions,
+    } = await import('./queries')
+    expect(aggregatedRiskLogsQueryOptions({}).meta).toMatchObject({
+      silent: true,
+    })
+    expect(gateStatsQueryOptions().meta).toMatchObject({ silent: true })
+    expect(riskFeedQueryOptions('2026-12-19T00:00:00Z').meta).toMatchObject({
+      silent: true,
+    })
+    expect(upstream400QueryOptions('2026-12-19T00:00:00Z').meta).toMatchObject({
+      silent: true,
+    })
+
+    const { shouldNotifyQueryError } = await import('@/lib/query-error-policy')
+    const err = new Error('network hiccup')
+
+    // Prefetch (no active observers) -> silent
+    expect(
+      shouldNotifyQueryError(err, {
+        meta: undefined,
+        state: { data: undefined },
+        getObserversCount: () => 0,
+      })
+    ).toBe(false)
+
+    // Background refresh / polling with existing cached data -> silent
+    expect(
+      shouldNotifyQueryError(err, {
+        meta: undefined,
+        state: { data: { ok: true } },
+        getObserversCount: () => 1,
+      })
+    ).toBe(false)
+
+    // Explicit meta.silent -> silent
+    expect(
+      shouldNotifyQueryError(err, {
+        meta: { silent: true },
+        state: { data: undefined },
+        getObserversCount: () => 1,
+      })
+    ).toBe(false)
+
+    // Active foreground query without cached data and without silent -> notify
+    expect(
+      shouldNotifyQueryError(err, {
+        meta: undefined,
+        state: { data: undefined },
+        getObserversCount: () => 1,
+      })
+    ).toBe(true)
+  })
+
   it('uses TableSkeleton in RiskFeed while loading', () => {
     const html = renderToStaticMarkup(
       <RiskFeed

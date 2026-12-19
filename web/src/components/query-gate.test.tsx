@@ -131,8 +131,8 @@ describe('QueryGate skeleton, placeholder, and SWR rules (§4.2, §4.3, §4.5)',
   })
 })
 
-describe('_authenticated route pending shell (§4.4)', () => {
-  it('uses pendingMinMs=200 and preserves AuthenticatedLayout in pendingComponent', async () => {
+describe('_authenticated route pending shell (§4.4, P2⑥, perf)', () => {
+  it('keeps pendingMinMs=0 (no artificial 200ms hold) and preserves real AuthenticatedLayout in pendingComponent', async () => {
     const { Route } = await import('@/routes/_authenticated/route')
     const opts = Route.options as {
       pendingMs?: number
@@ -140,14 +140,14 @@ describe('_authenticated route pending shell (§4.4)', () => {
       pendingComponent?: () => ReactNode
     }
     expect(opts.pendingMs).toBe(150)
-    expect(opts.pendingMinMs).toBe(200)
+    expect(opts.pendingMinMs).toBe(0)
 
     const Pending = opts.pendingComponent!
     const html = renderToStaticMarkup(<Pending />)
-    expect(html).toContain('data-shell="authenticated-pending-shell"')
-    expect(html).toContain('<aside')
-    expect(html).toContain('<header')
+    expect(html).toContain('data-shell="authenticated-layout"')
+    expect(html).not.toContain('data-shell="authenticated-pending-shell"')
     expect(html).toContain('<main')
     expect(html).toContain('aria-busy="true"')
+    expect(html).toContain('data-slot="skeleton"')
   })
 })

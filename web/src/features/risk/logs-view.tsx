@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { handleServerError } from '@/lib/handle-server-error'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -223,6 +224,10 @@ export function RiskLogsView({
     sessionBlockMutation.isPending ||
     sessionUnblockMutation.isPending ||
     disableAutoRuleMutation.isPending
+  const aggregatedStale = Boolean(aggregated.isPlaceholderData)
+  const displayedClusters = aggregatedStale
+    ? (aggregated.data?.clusters ?? [])
+    : clusters
 
   const nowMs = Date.now()
   const dynamicRules = guards.data?.dynamic_rules ?? []
@@ -253,20 +258,16 @@ export function RiskLogsView({
             size='sm'
             className='cursor-pointer'
             disabled={refreshing}
-            onClick={() => {
-              void qc.invalidateQueries({
-                queryKey: gateStatsQueryOptions().queryKey,
-              })
-              void qc.invalidateQueries({
-                queryKey: refusalGuardsQueryOptions().queryKey,
-              })
-              void qc.invalidateQueries({
-                queryKey: ['panel', 'risk-aggregated-logs'],
-              })
-              void qc.invalidateQueries({ queryKey: ['panel', 'risk-feed'] })
-              void qc.invalidateQueries({
-                queryKey: ['panel', 'risk-upstream-400'],
-              })
+            onClick={async () => {
+              const results = await Promise.all([
+                stats.refetch(),
+                guards.refetch(),
+                ...(mode === 'aggregated'
+                  ? [aggregated.refetch()]
+                  : [rawFeed.refetch(), rawUpstream400.refetch()]),
+              ])
+              const failed = results.find((result) => result.error)
+              if (failed?.error) handleServerError(failed.error)
             }}
           >
             <RefreshCw
@@ -287,7 +288,10 @@ export function RiskLogsView({
         ) : null}
         {stats.isLoading && !stats.data && guards.isLoading && !guards.data ? (
           <div className='p-4' aria-busy='true'>
-            <CardGridSkeleton cards={4} />
+            <CardGridSkeleton
+              cards={4}
+              className='grid-cols-2 lg:grid-cols-4 xl:grid-cols-4'
+            />
           </div>
         ) : (
           <dl className='grid grid-cols-2 gap-px bg-[var(--hairline)] lg:grid-cols-4'>
@@ -433,9 +437,11 @@ export function RiskLogsView({
         title={mode === 'aggregated' ? '聚合观察日志' : '逐条拦截与 4xx 明细'}
         hint={
           mode === 'aggregated'
-            ? aggregated.data
-              ? `共 ${aggregated.data.total_events.toLocaleString()} 条原始事件，聚合为 ${clusters.length} 组${aggregated.data.truncated ? '（已截断展示前 300 组）' : ''}。`
-              : '按层级、400 类型、规则与设备/会话聚合，避免重试刷屏。'
+            ? aggregatedStale
+              ? '正在按新筛选条件加载，当前暂显上次筛选结果（已暂停处置操作）…'
+              : aggregated.data
+                ? `共 ${aggregated.data.total_events.toLocaleString()} 条原始事件，聚合为 ${clusters.length} 组${aggregated.data.truncated ? '（已截断展示前 300 组）' : ''}。`
+                : '按层级、400 类型、规则与设备/会话聚合，避免重试刷屏。'
             : '按时间倒序展示每条触发风控或上游 4xx 的原始请求。'
         }
         action={
@@ -537,7 +543,7 @@ export function RiskLogsView({
             staleError={
               aggregated.error && aggregated.data ? aggregated.error : undefined
             }
-            isPlaceholderData={aggregated.isPlaceholderData}
+            isPlaceholderData={aggregatedStale}
             onRetry={() => void aggregated.refetch()}
             skeleton={
               <div className='p-4' aria-busy='true'>
@@ -545,23 +551,38 @@ export function RiskLogsView({
               </div>
             }
           >
-            {clusters.length === 0 ? (
-              <EmptyNotice
-                icon={Layers}
-                message={
-                  searchText || source !== 'all'
-                    ? '没有匹配当前筛选条件的聚合事件。'
-                    : '今日暂无风控拦截或上游 400 观察事件。'
-                }
-              />
+            {displayedClusters.length === 0 ? (
+              aggregatedStale ? (
+                <div
+                  role='status'
+                  data-stale='true'
+                  className='px-4 py-8 text-center text-xs text-muted-foreground'
+                >
+                  正在按新筛选条件加载…
+                </div>
+              ) : (
+                <EmptyNotice
+                  icon={Layers}
+                  message={
+                    searchText || source !== 'all'
+                      ? '没有匹配当前筛选条件的聚合事件。'
+                      : '今日暂无风控拦截或上游 400 观察事件。'
+                  }
+                />
+              )
             ) : (
-              <ul className='divide-y divide-[var(--hairline)]'>
-                {clusters.map((cluster) => (
+              <ul
+                data-stale={aggregatedStale ? 'true' : undefined}
+                className='divide-y divide-[var(--hairline)]'
+              >
+                {displayedClusters.map((cluster) => (
                   <AggregatedClusterRow
                     key={cluster.cluster_id}
                     cluster={cluster}
                     nowMs={nowMs}
-                    pending={mutating || openSource.isPending}
+                    pending={
+                      mutating || openSource.isPending || aggregatedStale
+                    }
                     onOpenRequest={(requestId, sessionId) =>
                       openSource.mutate({ requestId, sessionId })
                     }

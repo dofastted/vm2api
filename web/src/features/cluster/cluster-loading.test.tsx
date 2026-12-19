@@ -270,10 +270,72 @@ describe('cluster tiered polling (§4.6 ②)', () => {
   })
 })
 
-describe('cluster QueryGate coverage (§4.6 ②)', () => {
+describe('cluster QueryGate & progressive secondary skeletons (P2①, perf)', () => {
+  it('shows ClusterSkeleton only while primary dash data is still loading on initial load', () => {
+    clusterTestState.responses.dash = {
+      data: undefined,
+      isLoading: true,
+      isPending: true,
+      error: null,
+    }
+    const qc = new QueryClient()
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <ClusterPage />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('data-slot="skeleton"')
+    expect(html).not.toContain('每 30 秒体检一次')
+  })
+
+  it('disables and does not retry vm-pools for super role without blocking initial render (P2①)', () => {
+    clusterTestState.responses.me = {
+      data: { role: 'super', user: 'ops' },
+      isLoading: false,
+      error: null,
+    }
+    clusterTestState.responses.pools = {
+      data: undefined,
+      isLoading: true,
+      isPending: true,
+      error: null,
+    }
+    const qc = new QueryClient()
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <ClusterPage />
+      </QueryClientProvider>
+    )
+    const poolsQuery = clusterTestState.capturedQueries.find(
+      (q) => q.queryKey[0] === 'panel' && q.queryKey[1] === 'vm-pools'
+    ) as
+      | { queryKey: readonly unknown[]; enabled?: boolean; retry?: unknown }
+      | undefined
+    expect(poolsQuery).toBeDefined()
+    expect(poolsQuery?.enabled).toBe(false)
+    expect(poolsQuery?.retry).toBe(false)
+    expect(html).toContain('每 30 秒体检一次')
+    expect(html).not.toContain('data-slot="skeleton"')
+  })
+
   it.each(['cluster', 'localLink', 'pools'] as const)(
-    'shows ClusterSkeleton while %s is still loading on initial load',
+    'renders primary KPI cards immediately when slow secondary %s is still loading and shows a local skeleton',
     (pendingKey) => {
+      clusterTestState.responses.dash = {
+        data: {
+          vms: [
+            {
+              id: 'vm-local-1',
+              name: 'slot-1',
+              status: 'running',
+              runtime_type: 'docker',
+            },
+          ],
+          host: null,
+        },
+        isLoading: false,
+        error: null,
+      }
       clusterTestState.responses[pendingKey] = {
         data: undefined,
         isLoading: true,
@@ -286,8 +348,8 @@ describe('cluster QueryGate coverage (§4.6 ②)', () => {
           <ClusterPage />
         </QueryClientProvider>
       )
+      expect(html).toContain('每 30 秒体检一次')
       expect(html).toContain('data-slot="skeleton"')
-      expect(html).not.toContain('每 30 秒体检一次')
     }
   )
 

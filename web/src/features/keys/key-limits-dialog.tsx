@@ -24,6 +24,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Skeleton } from '@/components/ui/skeleton'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import {
   PoolModelsBadge,
@@ -1054,63 +1055,23 @@ export function KeyLimitsDialog({
                           {selection.removed.join(', ')}。请确认可用 VM 后保存。
                         </p>
                       ) : null}
-                      <div className='max-h-40 space-y-1 overflow-y-auto rounded-md border p-2'>
-                        {listed.length === 0 ? (
-                          <p className='text-xs text-muted-foreground'>
-                            该分组下没有 VM
-                          </p>
-                        ) : (
-                          listed.map((vm) => {
-                            const vmCbId = `${uid}-vm-${vm.id}`
-                            return (
-                              <label
-                                key={vm.id}
-                                htmlFor={vmCbId}
-                                className={CHK_SM}
-                              >
-                                <input
-                                  id={vmCbId}
-                                  type='checkbox'
-                                  className='size-3.5'
-                                  checked={selection.draft.allowed_vms.includes(
-                                    vm.id
-                                  )}
-                                  disabled={!vmsReady}
-                                  onChange={(e) =>
-                                    updateDraft((d) => ({
-                                      ...d,
-                                      allowed_vms: toggleInList(
-                                        d.allowed_vms,
-                                        vm.id,
-                                        e.target.checked
-                                      ),
-                                    }))
-                                  }
-                                />
-                                {(() => {
-                                  const title = slotDisplayTitle(vm)
-                                  const codeLabel = slotCodeOf(vm) || vm.id
-                                  return (
-                                    <>
-                                      <span
-                                        className='truncate'
-                                        title={slotRawEmail(vm) || undefined}
-                                      >
-                                        {title}
-                                      </span>
-                                      {codeLabel && codeLabel !== title ? (
-                                        <span className='font-mono text-xs text-muted-foreground'>
-                                          {codeLabel}
-                                        </span>
-                                      ) : null}
-                                    </>
-                                  )
-                                })()}
-                              </label>
-                            )
-                          })
-                        )}
-                      </div>
+                      <KeyLimitsVmList
+                        uid={uid}
+                        listed={listed}
+                        selectedIds={selection.draft.allowed_vms}
+                        vmsReady={vmsReady}
+                        vmsError={vmsError}
+                        onToggle={(vmId, checked) =>
+                          updateDraft((d) => ({
+                            ...d,
+                            allowed_vms: toggleInList(
+                              d.allowed_vms,
+                              vmId,
+                              checked
+                            ),
+                          }))
+                        }
+                      />
                     </fieldset>
                   ))}
               </div>
@@ -1253,4 +1214,67 @@ function groupOf(value: string | undefined): KeyGroupType {
   if (value === 'anthropic' || value === 'openai' || value === 'gemini')
     return value
   return 'all'
+}
+
+export function KeyLimitsVmList({
+  uid,
+  listed,
+  selectedIds,
+  vmsReady,
+  vmsError,
+  onToggle,
+}: {
+  uid: string
+  listed: Vm[]
+  selectedIds: string[]
+  vmsReady: boolean
+  vmsError: boolean
+  onToggle: (vmId: string, checked: boolean) => void
+}) {
+  return (
+    <div className='max-h-40 space-y-1 overflow-y-auto rounded-md border p-2'>
+      {!vmsReady && !vmsError && listed.length === 0 ? (
+        <div
+          data-slot='vms-loading-skeleton'
+          aria-busy='true'
+          aria-label='正在加载可用 VM 列表'
+          className='space-y-1.5 py-0.5'
+        >
+          <Skeleton className='h-5 w-full' />
+          <Skeleton className='h-5 w-4/5' />
+          <Skeleton className='h-5 w-3/4' />
+        </div>
+      ) : vmsError && listed.length === 0 ? (
+        <p className='text-xs text-destructive'>可用 VM 加载失败</p>
+      ) : listed.length === 0 ? (
+        <p className='text-xs text-muted-foreground'>该分组下没有 VM</p>
+      ) : (
+        listed.map((vm) => {
+          const vmCbId = `${uid}-vm-${vm.id}`
+          const title = slotDisplayTitle(vm)
+          const codeLabel = slotCodeOf(vm) || vm.id
+          return (
+            <label key={vm.id} htmlFor={vmCbId} className={CHK_SM}>
+              <input
+                id={vmCbId}
+                type='checkbox'
+                className='size-3.5'
+                checked={selectedIds.includes(vm.id)}
+                disabled={!vmsReady}
+                onChange={(e) => onToggle(vm.id, e.target.checked)}
+              />
+              <span className='truncate' title={slotRawEmail(vm) || undefined}>
+                {title}
+              </span>
+              {codeLabel && codeLabel !== title ? (
+                <span className='font-mono text-xs text-muted-foreground'>
+                  {codeLabel}
+                </span>
+              ) : null}
+            </label>
+          )
+        })
+      )}
+    </div>
+  )
 }

@@ -14,17 +14,22 @@ import { toast } from 'sonner'
 import { useAuthStore } from '@/stores/auth-store'
 import { ApiError } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
-import { onPanelSessionExpired } from '@/lib/session'
-import { meQueryOptions } from '@/features/auth/queries'
+import { shouldNotifyQueryError } from '@/lib/query-error-policy'
+import { resetPanelQuerySession } from '@/lib/query-session'
+import { onPanelSessionChanged, onPanelSessionExpired } from '@/lib/session'
 import { DirectionProvider } from './context/direction-provider'
 import { FontProvider } from './context/font-provider'
 import { ThemeProvider } from './context/theme-provider'
 import { routeTree } from './routeTree.gen'
 import './styles/index.css'
 
+onPanelSessionChanged(() => {
+  void resetPanelQuerySession(queryClient)
+})
+
 onPanelSessionExpired(() => {
   useAuthStore.setState({ token: '', user: '', me: null })
-  queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
+  void resetPanelQuerySession(queryClient)
   toast.error('登录已过期')
   if (!window.location.hash.startsWith('#/login')) {
     window.location.hash = '/login'
@@ -35,7 +40,12 @@ const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       retry: (failureCount, error) => {
-        if (error instanceof ApiError && error.status === 401) return false
+        if (
+          error instanceof ApiError &&
+          (error.status === 401 || error.status === 403)
+        ) {
+          return false
+        }
         return failureCount < 1
       },
       refetchOnWindowFocus: false,
@@ -46,8 +56,7 @@ const queryClient = new QueryClient({
   },
   queryCache: new QueryCache({
     onError: (error, query) => {
-      if (error instanceof ApiError && error.status === 401) return
-      if (query.meta?.silent) return
+      if (!shouldNotifyQueryError(error, query)) return
       handleServerError(error)
     },
   }),

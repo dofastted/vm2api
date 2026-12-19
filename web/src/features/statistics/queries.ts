@@ -31,9 +31,9 @@ export function statisticsQueryOptions(
 ) {
   return queryOptions({
     queryKey: [...STATS_KEY, 'chart', range, dimension, tz] as const,
-    queryFn: () => {
+    queryFn: ({ signal }) => {
       const qs = new URLSearchParams({ range, dimension, tz })
-      return api<StatisticsData>(`/api/panel/statistics?${qs}`)
+      return api<StatisticsData>(`/api/panel/statistics?${qs}`, { signal })
     },
     staleTime: 30_000,
     placeholderData: keepPreviousData,
@@ -51,14 +51,16 @@ export function leaderboardQueryOptions(
 ) {
   return queryOptions({
     queryKey: [...STATS_KEY, 'leaderboard', range, scope, limit, tz] as const,
-    queryFn: () => {
+    queryFn: ({ signal }) => {
       const qs = new URLSearchParams({
         range,
         scope,
         limit: String(limit),
         tz,
       })
-      return api<LeaderboardData>(`/api/panel/statistics/leaderboard?${qs}`)
+      return api<LeaderboardData>(`/api/panel/statistics/leaderboard?${qs}`, {
+        signal,
+      })
     },
     staleTime: 60_000,
     placeholderData: keepPreviousData,

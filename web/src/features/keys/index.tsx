@@ -458,6 +458,7 @@ export function KeysPage() {
           <KeyStatsDialog
             item={keys.find((k) => k.id === statsId) || null}
             vms={vmItems}
+            vmsLoading={Boolean(statsId) && vms.isPending && !vms.data}
             onOpenChange={(open) => {
               if (!open) {
                 statsReturnFocusRef.current.closing = true

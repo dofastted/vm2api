@@ -12,12 +12,25 @@ import type {
   VmActiveHours,
   VmQuotaOverride,
 } from '@/types/panel-vm'
+import * as panelSession from '@/lib/session'
 import {
   apiBase,
   expirePanelSession,
   hasSession,
   sessionToken,
 } from '@/lib/session'
+
+function readSessionStamp(): string {
+  let epoch: number | string = ''
+  try {
+    if (typeof panelSession.sessionEpoch === 'function') {
+      epoch = panelSession.sessionEpoch()
+    }
+  } catch {
+    // Partial test mocks of `@/lib/session` only stub token/base helpers.
+  }
+  return `${epoch}:${sessionToken()}`
+}
 
 export type PanelErrorMetadata = {
   type?: string
@@ -191,10 +204,14 @@ export async function api<T = unknown>(
   opts: RequestInit = {}
 ): Promise<T> {
   if (!hasSession()) throw new ApiError('未登录', 401)
+  const stamp = readSessionStamp()
   const res = await panelFetch(path, opts)
   const json = (await res.json().catch(() => ({}))) as Json
   if (res.status === 401) {
     throw apiErrorFrom(json, res.status, '登录已过期')
+  }
+  if (isPanelApiPath(path) && readSessionStamp() !== stamp) {
+    throw new DOMException('Session changed', 'AbortError')
   }
   if (!res.ok) {
     throw apiErrorFrom(

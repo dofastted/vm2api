@@ -258,3 +258,71 @@ describe('keys route loader (§4.4)', () => {
     vi.unstubAllGlobals()
   })
 })
+
+describe('keys dialogs VM loading placeholders (P2④, slow VM request)', () => {
+  it('shows local skeleton instead of false empty state in KeyLimitsDialog while VMs are loading', async () => {
+    const { KeyLimitsVmList } = await import('./key-limits-dialog')
+    const loadingHtml = renderToStaticMarkup(
+      <KeyLimitsVmList
+        uid='test'
+        listed={[]}
+        selectedIds={[]}
+        vmsReady={false}
+        vmsError={false}
+        onToggle={() => {}}
+      />
+    )
+    expect(loadingHtml).toContain('data-slot="skeleton"')
+    expect(loadingHtml).toContain('aria-busy="true"')
+    expect(loadingHtml).not.toContain('该分组下没有 VM')
+
+    const emptyHtml = renderToStaticMarkup(
+      <KeyLimitsVmList
+        uid='test'
+        listed={[]}
+        selectedIds={[]}
+        vmsReady={true}
+        vmsError={false}
+        onToggle={() => {}}
+      />
+    )
+    expect(emptyHtml).toContain('该分组下没有 VM')
+    expect(emptyHtml).not.toContain('data-slot="skeleton"')
+  })
+
+  it('shows local skeleton instead of raw VM IDs in KeyStatsDialog while VMs are still loading', async () => {
+    const { KeyStatsVmDistribution } = await import('./key-stats-dialog')
+    const loadingHtml = renderToStaticMarkup(
+      <KeyStatsVmDistribution
+        vmsLoading={true}
+        rows={[
+          {
+            name: 'vm-raw-id-001',
+            requests: 12,
+            total_cost: 0.5,
+            tokens: 1000,
+          },
+        ]}
+      />
+    )
+    expect(loadingHtml).toContain('data-slot="skeleton"')
+    expect(loadingHtml).toContain('aria-busy="true"')
+    expect(loadingHtml).not.toContain('vm-raw-id-001')
+
+    const loadedHtml = renderToStaticMarkup(
+      <KeyStatsVmDistribution
+        vmsLoading={false}
+        rows={[
+          {
+            name: 'Friendly Slot A',
+            requests: 12,
+            total_cost: 0.5,
+            tokens: 1000,
+          },
+        ]}
+      />
+    )
+    expect(loadedHtml).toContain('Friendly Slot A')
+    expect(loadedHtml).not.toContain('data-slot="skeleton"')
+  })
+})

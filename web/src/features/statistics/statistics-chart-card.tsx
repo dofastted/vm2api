@@ -1,4 +1,8 @@
 import {
+  Component,
+  type ComponentType,
+  createElement,
+  type ReactNode,
   Suspense,
   lazy,
   useContext,
@@ -16,13 +20,16 @@ import type {
 } from '@/types/panel-statistics'
 import { formatCurrency, formatTokenAmount } from '@/lib/usage-format'
 import { cn } from '@/lib/utils'
+import { Button } from '@/components/ui/button'
 import { ModelVendorIcon } from '@/components/model-vendor-icon'
 import { ChartSkeleton } from '@/components/page-skeletons'
 import { BentoCard } from './bento'
 import { statisticsQueryOptions } from './queries'
+import type { StatisticsAreaChartProps } from './statistics-area-chart'
 import {
   getResolvedStatisticsAreaChart,
   preloadStatisticsAreaChart,
+  warmStatisticsAreaChart,
 } from './statistics-area-chart-loader'
 import {
   COARSE_TAP,
@@ -33,9 +40,121 @@ import {
 
 const LazyChartTable = lazy(() => import('./statistics-chart-table'))
 
-const LazyAreaChart = lazy(() => preloadStatisticsAreaChart())
-// 模块加载时并行拉取 recharts 分包，既避免阻塞 /statistics 首屏渲染，也不延迟图表首帧可用。
-void preloadStatisticsAreaChart()
+// 模块加载时静默预热 recharts 分包，既避免阻塞 /statistics 首屏渲染，也不产生未捕获拒绝。
+void warmStatisticsAreaChart()
+
+export function ChartChunkFallback({
+  height,
+  onRetry,
+}: {
+  height: number
+  onRetry: () => void
+}) {
+  return (
+    <div
+      role='alert'
+      className='flex flex-col items-center justify-center gap-2 text-sm text-destructive'
+      style={{ height }}
+    >
+      <span>图表组件加载失败</span>
+      <Button type='button' size='sm' variant='outline' onClick={onRetry}>
+        重试
+      </Button>
+    </div>
+  )
+}
+
+function AsyncStatisticsAreaChart(props: StatisticsAreaChartProps) {
+  const [attempt, setAttempt] = useState(0)
+  const [loaded, setLoaded] =
+    useState<ComponentType<StatisticsAreaChartProps> | null>(() =>
+      getResolvedStatisticsAreaChart()
+    )
+  const [failed, setFailed] = useState(false)
+  const Resolved = loaded ?? getResolvedStatisticsAreaChart()
+
+  useEffect(() => {
+    if (Resolved) return
+    let cancelled = false
+    preloadStatisticsAreaChart()
+      .then((mod) => {
+        if (!cancelled) {
+          setLoaded(() => mod.default)
+          setFailed(false)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [Resolved, attempt])
+
+  if (Resolved) {
+    return (
+      <ChartChunkErrorBoundary
+        height={props.chartHeight}
+        onRetry={() => {
+          setFailed(false)
+          setAttempt((n) => n + 1)
+        }}
+      >
+        {createElement(Resolved, props)}
+      </ChartChunkErrorBoundary>
+    )
+  }
+
+  if (failed) {
+    return (
+      <ChartChunkFallback
+        height={props.chartHeight}
+        onRetry={() => {
+          setFailed(false)
+          setAttempt((n) => n + 1)
+        }}
+      />
+    )
+  }
+
+  return (
+    <div role='status' aria-busy='true' aria-label='加载图表'>
+      <ChartSkeleton height={props.chartHeight} showTabs={false} />
+    </div>
+  )
+}
+
+class ChartChunkErrorBoundary extends Component<
+  {
+    height: number
+    onRetry: () => void
+    children: ReactNode
+  },
+  { hasError: boolean }
+> {
+  state = { hasError: false }
+
+  static getDerivedStateFromError() {
+    return { hasError: true }
+  }
+
+  private handleRetry = () => {
+    this.setState({ hasError: false })
+    this.props.onRetry()
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <ChartChunkFallback
+          height={this.props.height}
+          onRetry={this.handleRetry}
+        />
+      )
+    }
+    return this.props.children
+  }
+}
 
 const METRIC_TABS: { id: StatsMetric; label: string }[] = [
   { id: 'cost', label: '总消耗金额' },
@@ -369,53 +488,23 @@ export function StatisticsChartCard({
               formatValue={(v) => formatMetric(metric, v)}
             />
           </Suspense>
-        ) : getResolvedStatisticsAreaChart() ? (
-          (() => {
-            const AreaChartImpl = getResolvedStatisticsAreaChart()!
-            return (
-              <AreaChartImpl
-                ariaLabel={`${dimLabel}统计图`}
-                chartHeight={chartHeight}
-                rows={data?.metrics[metric] ?? []}
-                series={series}
-                drawOrder={drawOrder}
-                byDataKey={byDataKey}
-                metric={metric}
-                chartMode={chartMode}
-                resolution={resolution}
-                tz={tz}
-                activeDimension={activeDimension}
-                tooltipScrollRef={tooltipScrollRef}
-                seriesLabel={seriesLabel}
-                formatMetric={formatMetric}
-              />
-            )
-          })()
         ) : (
-          <Suspense
-            fallback={
-              <div role='status' aria-busy='true' aria-label='加载图表'>
-                <ChartSkeleton height={chartHeight} showTabs={false} />
-              </div>
-            }
-          >
-            <LazyAreaChart
-              ariaLabel={`${dimLabel}统计图`}
-              chartHeight={chartHeight}
-              rows={data?.metrics[metric] ?? []}
-              series={series}
-              drawOrder={drawOrder}
-              byDataKey={byDataKey}
-              metric={metric}
-              chartMode={chartMode}
-              resolution={resolution}
-              tz={tz}
-              activeDimension={activeDimension}
-              tooltipScrollRef={tooltipScrollRef}
-              seriesLabel={seriesLabel}
-              formatMetric={formatMetric}
-            />
-          </Suspense>
+          <AsyncStatisticsAreaChart
+            ariaLabel={`${dimLabel}统计图`}
+            chartHeight={chartHeight}
+            rows={data?.metrics[metric] ?? []}
+            series={series}
+            drawOrder={drawOrder}
+            byDataKey={byDataKey}
+            metric={metric}
+            chartMode={chartMode}
+            resolution={resolution}
+            tz={tz}
+            activeDimension={activeDimension}
+            tooltipScrollRef={tooltipScrollRef}
+            seriesLabel={seriesLabel}
+            formatMetric={formatMetric}
+          />
         )}
         {stats.error && data ? (
           <p className='pt-2 text-xs text-destructive'>获取统计数据失败</p>

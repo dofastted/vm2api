@@ -97,7 +97,11 @@ function StatisticsDashboard({
   return (
     <div className='space-y-6'>
       {overviewLoading ? (
-        <CardGridSkeleton cards={4} />
+        <CardGridSkeleton
+          cards={4}
+          aria-busy='true'
+          className='auto-rows-[minmax(140px,auto)] grid-cols-1 gap-4 sm:grid-cols-2 md:gap-6 lg:grid-cols-4 xl:grid-cols-4'
+        />
       ) : (
         <BentoGrid>
           <BentoMetricCard

@@ -51,11 +51,12 @@ export function clusterNodesQueryOptions(
     queryKey: creatorAccount
       ? [...CLUSTER_NODES_KEY, 'creators', creatorAccount]
       : CLUSTER_NODES_KEY,
-    queryFn: () =>
+    queryFn: ({ signal }): Promise<ClusterApiNode[]> =>
       api<{ items: ClusterApiNode[] }>(
         creatorAccount
           ? `${CLUSTER_NODES_PATH}?include_created_by=1`
-          : CLUSTER_NODES_PATH
+          : CLUSTER_NODES_PATH,
+        { signal }
       ).then((d) => d.items),
     placeholderData: keepPreviousData,
     refetchInterval:
@@ -74,7 +75,8 @@ export const CLUSTER_LOCAL_KEY = ['panel', 'cluster', 'local'] as const
 export function clusterLocalQueryOptions() {
   return queryOptions({
     queryKey: CLUSTER_LOCAL_KEY,
-    queryFn: () => api<ClusterLocalStatus>('/api/panel/cluster/local'),
+    queryFn: ({ signal }) =>
+      api<ClusterLocalStatus>('/api/panel/cluster/local', { signal }),
     refetchInterval: 30_000,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,

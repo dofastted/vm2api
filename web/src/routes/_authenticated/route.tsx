@@ -8,8 +8,8 @@ import {
 } from '@tanstack/react-router'
 import { useAuthStore } from '@/stores/auth-store'
 import { ApiError } from '@/lib/api'
+import { resetPanelQuerySession } from '@/lib/query-session'
 import { hasSession } from '@/lib/session'
-import { Skeleton } from '@/components/ui/skeleton'
 import { AuthenticatedLayout } from '@/components/layout/authenticated-layout'
 import {
   CardGridSkeleton,
@@ -21,12 +21,35 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { guardPanelRoute } from '@/features/auth/route-guard'
 import { FleetActions } from '@/features/fleet/fleet-actions'
 
+function AuthenticatedPending() {
+  return (
+    <AuthenticatedLayout>
+      <main
+        id='main-content'
+        tabIndex={-1}
+        aria-busy='true'
+        className='mx-auto w-full max-w-7xl space-y-4 p-4'
+      >
+        <PageHeaderSkeleton />
+        <CardGridSkeleton cards={4} />
+        <SectionSkeleton rows={4} />
+      </main>
+    </AuthenticatedLayout>
+  )
+}
+
 export const Route = createFileRoute('/_authenticated')({
   beforeLoad: async ({ context, location, preload }) => {
     if (!hasSession()) {
       // Bare console entry is the public welcome; deep links go to the sign-in page.
       if (location.pathname === '/') throw redirect({ to: '/welcome' })
       throw redirect({ to: '/login', search: { redirect: location.href } })
+    }
+    // 静态图表分包不含敏感数据，可在 ACL 校验（me）期间并行预热，不绕过任何接口权限检查。
+    if (location.pathname === '/statistics') {
+      void import('@/features/statistics/statistics-area-chart-loader')
+        .then((m) => m.warmStatisticsAreaChart())
+        .catch(() => undefined)
     }
     await guardPanelRoute({
       queryClient: context.queryClient,
@@ -35,47 +58,8 @@ export const Route = createFileRoute('/_authenticated')({
     })
   },
   pendingMs: 150,
-  pendingMinMs: 200,
-  pendingComponent: () => (
-    <div
-      data-shell='authenticated-pending-shell'
-      className='flex min-h-dvh w-full bg-background'
-    >
-      <aside
-        aria-hidden='true'
-        className='hidden w-64 shrink-0 flex-col gap-3 border-r bg-sidebar p-4 md:flex'
-      >
-        <Skeleton className='h-8 w-36' />
-        <div className='mt-2 space-y-2'>
-          {Array.from({ length: 8 }).map((_, i) => (
-            <Skeleton key={i} className='h-8 w-full' />
-          ))}
-        </div>
-      </aside>
-      <div className='flex min-w-0 flex-1 flex-col'>
-        <header
-          aria-hidden='true'
-          className='flex h-14 items-center justify-between border-b px-4'
-        >
-          <Skeleton className='h-6 w-32' />
-          <div className='flex items-center gap-2'>
-            <Skeleton className='h-8 w-24' />
-            <Skeleton className='size-8 rounded-full' />
-          </div>
-        </header>
-        <main
-          id='main-content'
-          tabIndex={-1}
-          aria-busy='true'
-          className='mx-auto w-full max-w-7xl space-y-4 p-4'
-        >
-          <PageHeaderSkeleton />
-          <CardGridSkeleton cards={4} />
-          <SectionSkeleton rows={4} />
-        </main>
-      </div>
-    </div>
-  ),
+  pendingMinMs: 0,
+  pendingComponent: AuthenticatedPending,
   errorComponent: AuthenticatedError,
   component: Authenticated,
 })
@@ -102,7 +86,7 @@ function Authenticated() {
   useEffect(() => {
     if (meQuery.error instanceof ApiError && meQuery.error.status === 401) {
       signOut()
-      queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
+      void resetPanelQuerySession(queryClient)
       navigate({ to: '/login' })
     }
   }, [meQuery.error, signOut, queryClient, navigate])

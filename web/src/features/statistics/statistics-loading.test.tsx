@@ -245,3 +245,72 @@ describe('statistics route loader (§4.6 ④)', () => {
     vi.unstubAllGlobals()
   })
 })
+
+describe('statistics chunk loader failure recovery & fallback UI (P2⑤)', () => {
+  it('clears cached promise on dynamic import failure so retry succeeds, and warm preload catches silently', async () => {
+    const loader = await import('./statistics-area-chart-loader')
+    let calls = 0
+    const FakeChart = () => null
+    loader.setStatisticsAreaChartImporterForTest(async () => {
+      calls += 1
+      if (calls === 1) throw new Error('chunk 404')
+      return { default: FakeChart as never }
+    })
+
+    // Silent preload must not cause unhandled rejection
+    await expect(loader.warmStatisticsAreaChart()).resolves.toBeUndefined()
+    expect(calls).toBe(1)
+    expect(loader.getResolvedStatisticsAreaChart()).toBeNull()
+
+    // Second attempt retries instead of reusing rejected promise
+    const mod = await loader.preloadStatisticsAreaChart()
+    expect(calls).toBe(2)
+    expect(mod.default).toBe(FakeChart)
+    expect(loader.getResolvedStatisticsAreaChart()).toBe(FakeChart)
+
+    loader.resetStatisticsAreaChartLoaderForTest()
+  })
+
+  it('renders error fallback UI with retry button when chart chunk fails to load', async () => {
+    const { ChartChunkFallback } = await import('./statistics-chart-card')
+    const html = renderToStaticMarkup(
+      <ChartChunkFallback height={240} onRetry={() => {}} />
+    )
+    expect(html).toContain('图表组件加载失败')
+    expect(html).toContain('重试')
+  })
+})
+
+describe('statistics skeleton layout alignment and aria-busy forwarding (P2⑧)', () => {
+  it('forwards aria-busy on BentoCard and aligns overview skeleton grid columns with BentoGrid (lg:grid-cols-4)', async () => {
+    const { BentoCard, BentoGrid } = await import('./bento')
+    const cardHtml = renderToStaticMarkup(
+      <BentoCard aria-busy='true'>
+        <span>loading</span>
+      </BentoCard>
+    )
+    expect(cardHtml).toContain('aria-busy="true"')
+
+    const gridHtml = renderToStaticMarkup(
+      <BentoGrid aria-busy='true'>
+        <div>cell</div>
+      </BentoGrid>
+    )
+    expect(gridHtml).toContain('aria-busy="true"')
+    expect(gridHtml).toContain('lg:grid-cols-4')
+
+    const qc = new QueryClient()
+    statsTestState.meLoading = true
+    statsTestState.overviewLoading = true
+    const pageHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <StatisticsPage />
+      </QueryClientProvider>
+    )
+    // Overview card skeleton must match BentoGrid lg:grid-cols-4 and expose aria-busy="true"
+    expect(pageHtml).toContain('lg:grid-cols-4')
+    expect(
+      pageHtml.match(/aria-busy="true"/g)?.length ?? 0
+    ).toBeGreaterThanOrEqual(5)
+  })
+})
