@@ -690,8 +690,11 @@ const CONFIG_SYNC_RETRY_MAX_MS: u64 = 60_000;
 const HANDOVER_LOAD_MAX_AGE_MS: u64 = 15_000;
 #[cfg(unix)]
 const DEFAULT_GEMINI_HOST_SOCKET: &str = "/run/vm2api-gemini/control.sock";
-#[cfg(unix)]
-const GEMINI_HOST_LIST_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_GEMINI_HOST_LIST_TIMEOUT_MS: u64 = 10_000;
+const MIN_GEMINI_HOST_LIST_TIMEOUT_MS: u64 = 500;
+const MAX_GEMINI_HOST_LIST_TIMEOUT_MS: u64 = 30_000;
+const GEMINI_HOST_LIST_RETRY_MIN_MS: u64 = 5_000;
+const GEMINI_HOST_LIST_RETRY_MAX_MS: u64 = 60_000;
 #[cfg(unix)]
 const GEMINI_HOST_LIST_MAX_BYTES: usize = 8 * 1024 * 1024;
 
@@ -787,10 +790,89 @@ struct DiskTopologyScan {
     external_in_flight: Map<String, Value>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct GeminiHostListView {
     environments: Vec<Value>,
     payload_mode_subscription: bool,
     oauth_runtime_issue: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum GeminiHostListFetch {
+    Loaded(GeminiHostListView),
+    SocketAbsent,
+    TransientError(&'static str),
+}
+
+/// Retains the last authoritative Gemini host `/list` snapshot across transient `control.sock`
+/// failures (timeout, refused, IO/HTTP/JSON error) with bounded exponential backoff, matching
+/// legacy Node `GeminiScheduler.listEnvironments()` so high-density Gemini nodes are never
+/// wiped out of `SchedulerEngine` on a slow `/list` reply.
+///
+/// Only `SocketAbsent` (`ErrorKind::NotFound`, e.g. `vm2api-gemini` not installed or cleanly
+/// stopped and unlinked) or a valid HTTP 200 payload with an explicit `environments: []` array
+/// clears the retained environments.
+#[derive(Clone, Debug, Default)]
+struct GeminiHostCache {
+    last_view: Option<GeminiHostListView>,
+    next_retry_at_ms: u64,
+    backoff_ms: u64,
+    consecutive_errors: u32,
+}
+
+impl GeminiHostCache {
+    fn should_fetch(&self, now_ms: u64) -> bool {
+        self.next_retry_at_ms == 0 || now_ms >= self.next_retry_at_ms
+    }
+
+    fn cached_view(&self) -> Option<GeminiHostListView> {
+        self.last_view.clone()
+    }
+
+    fn pending_retry(&self) -> Option<(u64, u64)> {
+        (self.next_retry_at_ms > 0 && self.backoff_ms > 0)
+            .then_some((self.next_retry_at_ms, self.backoff_ms))
+    }
+
+    /// Apply a `fetch_gemini_host_list` outcome, returning `(effective_view, transient_stage, retry_schedule)`.
+    fn apply_fetch(
+        &mut self,
+        fetch: GeminiHostListFetch,
+        now_ms: u64,
+    ) -> (
+        Option<GeminiHostListView>,
+        Option<&'static str>,
+        Option<(u64, u64)>,
+    ) {
+        match fetch {
+            GeminiHostListFetch::Loaded(view) => {
+                self.last_view = Some(view.clone());
+                self.next_retry_at_ms = 0;
+                self.backoff_ms = 0;
+                self.consecutive_errors = 0;
+                (Some(view), None, None)
+            }
+            GeminiHostListFetch::SocketAbsent => {
+                self.last_view = None;
+                self.next_retry_at_ms = 0;
+                self.backoff_ms = 0;
+                self.consecutive_errors = 0;
+                (None, None, None)
+            }
+            GeminiHostListFetch::TransientError(stage) => {
+                self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                let delay = if self.backoff_ms == 0 {
+                    GEMINI_HOST_LIST_RETRY_MIN_MS
+                } else {
+                    (self.backoff_ms.saturating_mul(2)).min(GEMINI_HOST_LIST_RETRY_MAX_MS)
+                };
+                self.backoff_ms = delay;
+                let retry_at = now_ms.saturating_add(delay);
+                self.next_retry_at_ms = retry_at;
+                (self.last_view.clone(), Some(stage), Some((retry_at, delay)))
+            }
+        }
+    }
 }
 
 struct GatheredTopology {
@@ -809,6 +891,7 @@ struct GatheredTopology {
     codex_daily_gate_enabled: bool,
     cluster_node_statuses: HashMap<String, String>,
     pg_ok: bool,
+    gemini_retry: Option<(u64, u64)>,
 }
 
 fn current_epoch_ms() -> u64 {
@@ -963,88 +1046,199 @@ fn is_proxy_usable_for_gemini(proxy_id: &str, proxy_rows: &[JsObject], ipv6_enab
     enabled && row.get("status").and_then(JsValue::as_str) != Some("dead")
 }
 
-#[cfg(unix)]
-async fn fetch_gemini_host_list() -> Option<GeminiHostListView> {
-    use bytes::Bytes;
-    use http_body_util::{BodyExt, Full};
-    use hyper_util::rt::TokioIo;
+fn parse_gemini_host_list_timeout_ms(raw: Option<&str>) -> Duration {
+    let ms = raw
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| {
+            v.clamp(
+                MIN_GEMINI_HOST_LIST_TIMEOUT_MS,
+                MAX_GEMINI_HOST_LIST_TIMEOUT_MS,
+            )
+        })
+        .unwrap_or(DEFAULT_GEMINI_HOST_LIST_TIMEOUT_MS);
+    Duration::from_millis(ms)
+}
 
-    let socket_path = std::env::var("KIN_GEMINI_HOST_SOCKET")
+fn resolve_gemini_host_list_timeout() -> Duration {
+    let raw = std::env::var("KIN_GEMINI_HOST_LIST_TIMEOUT_MS").ok();
+    parse_gemini_host_list_timeout_ms(raw.as_deref())
+}
+
+#[cfg(unix)]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+#[cfg(unix)]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(unix)]
+fn resolve_gemini_host_socket_path() -> PathBuf {
+    let raw = std::env::var("KIN_GEMINI_HOST_SOCKET")
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_GEMINI_HOST_SOCKET.to_owned());
-    if !Path::new(&socket_path).exists() {
-        return None;
-    }
+    PathBuf::from(raw)
+}
 
-    let stream = tokio::time::timeout(
-        GEMINI_HOST_LIST_TIMEOUT,
-        tokio::net::UnixStream::connect(&socket_path),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let (mut sender, conn) = tokio::time::timeout(
-        GEMINI_HOST_LIST_TIMEOUT,
-        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+#[cfg(unix)]
+async fn fetch_gemini_host_list_from(socket_path: &Path, timeout: Duration) -> GeminiHostListFetch {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
 
-    let req = http::Request::builder()
-        .method("POST")
-        .uri("/list")
-        .header("host", "localhost")
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from_static(b"{}")))
-        .ok()?;
-    let resp = tokio::time::timeout(GEMINI_HOST_LIST_TIMEOUT, sender.send_request(req))
-        .await
-        .ok()?
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-
-    let mut body_bytes = Vec::new();
-    let mut body = resp.into_body();
-    while let Some(frame_res) = tokio::time::timeout(GEMINI_HOST_LIST_TIMEOUT, body.frame())
-        .await
-        .ok()?
-    {
-        let frame = frame_res.ok()?;
-        if let Some(chunk) = frame.data_ref() {
-            if body_bytes.len().saturating_add(chunk.len()) > GEMINI_HOST_LIST_MAX_BYTES {
-                return None;
+    let fut = async {
+        let stream = match tokio::net::UnixStream::connect(socket_path).await {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return GeminiHostListFetch::SocketAbsent;
             }
-            body_bytes.extend_from_slice(chunk);
-        }
-    }
+            Err(_) => return GeminiHostListFetch::TransientError("connect"),
+        };
+        let (mut sender, conn) =
+            match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
+                Ok(pair) => pair,
+                Err(_) => return GeminiHostListFetch::TransientError("handshake"),
+            };
+        let _conn_guard = AbortOnDrop(tokio::spawn(async move {
+            let _ = conn.await;
+        }));
 
-    let parsed: Value = serde_json::from_slice(&body_bytes).ok()?;
-    let environments = parsed
-        .get("environments")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let payload_mode_subscription =
-        parsed.get("payload_mode").and_then(Value::as_str) == Some("crag_subscription");
-    let oauth_runtime_issue = parsed.get("oauth_runtime_issue") == Some(&Value::Bool(true));
-    Some(GeminiHostListView {
-        environments,
-        payload_mode_subscription,
-        oauth_runtime_issue,
-    })
+        let req = match http::Request::builder()
+            .method("POST")
+            .uri("/list")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header("content-length", "2")
+            .header("connection", "close")
+            .body(Full::new(Bytes::from_static(b"{}")))
+        {
+            Ok(r) => r,
+            Err(_) => return GeminiHostListFetch::TransientError("request_build"),
+        };
+        let resp = match sender.send_request(req).await {
+            Ok(r) => r,
+            Err(_) => return GeminiHostListFetch::TransientError("send_request"),
+        };
+        if !resp.status().is_success() {
+            return GeminiHostListFetch::TransientError("http_status");
+        }
+
+        let mut body_bytes = Vec::new();
+        let mut body = resp.into_body();
+        while let Some(frame_res) = body.frame().await {
+            let frame = match frame_res {
+                Ok(f) => f,
+                Err(_) => return GeminiHostListFetch::TransientError("body_read"),
+            };
+            if let Some(chunk) = frame.data_ref() {
+                if body_bytes.len().saturating_add(chunk.len()) > GEMINI_HOST_LIST_MAX_BYTES {
+                    return GeminiHostListFetch::TransientError("body_too_large");
+                }
+                body_bytes.extend_from_slice(chunk);
+            }
+        }
+        drop(_conn_guard);
+
+        let parsed: Value = match serde_json::from_slice(&body_bytes) {
+            Ok(v) => v,
+            Err(_) => return GeminiHostListFetch::TransientError("json_parse"),
+        };
+        if parsed.get("ok") == Some(&Value::Bool(false)) {
+            return GeminiHostListFetch::TransientError("host_error");
+        }
+        let Some(environments) = parsed
+            .get("environments")
+            .and_then(Value::as_array)
+            .cloned()
+        else {
+            return GeminiHostListFetch::TransientError("invalid_payload");
+        };
+        let payload_mode_subscription =
+            parsed.get("payload_mode").and_then(Value::as_str) == Some("crag_subscription");
+        let oauth_runtime_issue = parsed.get("oauth_runtime_issue") == Some(&Value::Bool(true));
+        GeminiHostListFetch::Loaded(GeminiHostListView {
+            environments,
+            payload_mode_subscription,
+            oauth_runtime_issue,
+        })
+    };
+
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res,
+        Err(_) => GeminiHostListFetch::TransientError("timeout"),
+    }
+}
+
+#[cfg(unix)]
+async fn fetch_gemini_host_list() -> GeminiHostListFetch {
+    let socket_path = resolve_gemini_host_socket_path();
+    let timeout = resolve_gemini_host_list_timeout();
+    fetch_gemini_host_list_from(&socket_path, timeout).await
 }
 
 #[cfg(not(unix))]
-async fn fetch_gemini_host_list() -> Option<GeminiHostListView> {
-    None
+async fn fetch_gemini_host_list() -> GeminiHostListFetch {
+    GeminiHostListFetch::SocketAbsent
+}
+
+fn project_gemini_envs_from_host(
+    host: Option<&GeminiHostListView>,
+    routing: &Value,
+    gemini_owners: Option<&[(String, String)]>,
+    gemini_prefs: &Map<String, Value>,
+    proxy_rows: &[JsObject],
+    ipv6_enabled: bool,
+) -> Vec<Value> {
+    let Some(host) = host else {
+        return Vec::new();
+    };
+    let gemini_routing =
+        vm2_core::routing::normalize::normalize_gemini_routing(routing.get("gemini"));
+    let empty_pool = Value::Object(Map::new());
+    let pool_policy = gemini_routing.get("pool").unwrap_or(&empty_pool);
+    let owner_slice = gemini_owners.unwrap_or(&[]);
+    let owner_of = |id: &str| -> Option<String> {
+        owner_slice
+            .iter()
+            .rev()
+            .find(|(env_id, _)| env_id == id)
+            .map(|(_, o)| o.clone())
+    };
+    let prefs_fn = |id: &str| -> Value {
+        match gemini_prefs.get(id) {
+            Some(Value::Object(raw)) => {
+                let mut resolved = raw.clone();
+                if !resolved.contains_key("unschedulable_reason") {
+                    if let Some(reason) = raw
+                        .get("unschedulable")
+                        .and_then(|u| u.get("reason"))
+                        .cloned()
+                    {
+                        resolved.insert("unschedulable_reason".into(), reason);
+                    }
+                }
+                Value::Object(resolved)
+            }
+            _ => Value::Null,
+        }
+    };
+    let proxy_check = |pid: &str, _owner: Option<&str>| -> bool {
+        is_proxy_usable_for_gemini(pid, proxy_rows, ipv6_enabled)
+    };
+    let pctx = vm2_schedcfg::gemini_envs::ProjectCtx {
+        prefs: Some(&prefs_fn),
+        owner_of: &owner_of,
+        proxy_ok: Some(&proxy_check),
+        payload_mode_subscription: host.payload_mode_subscription,
+        oauth_runtime_issue: host.oauth_runtime_issue,
+        pool_policy,
+        crag_admission: None,
+    };
+    vm2_schedcfg::gemini_envs::list_environments(&host.environments, &pctx)
 }
 
 /// Authoritative Rust scheduler topology & telemetry controller (`KIN_SCHEDULER_TOPOLOGY_OWNER=rust`).
@@ -1072,6 +1266,7 @@ struct RustTopologyInner {
     live_sources: OnceLock<Arc<LiveSources>>,
     version: AtomicU64,
     last: Mutex<Option<LastTopologyBuild>>,
+    gemini_host: Mutex<GeminiHostCache>,
     auto_tier_checked_at: AtomicU64,
     retry: Mutex<Option<(u64, u64)>>,
     pushed: Mutex<PushedTelemetryState>,
@@ -1107,6 +1302,7 @@ impl RustTopologyController {
                 live_sources: OnceLock::new(),
                 version: AtomicU64::new(initial_ver),
                 last: Mutex::new(None),
+                gemini_host: Mutex::new(GeminiHostCache::default()),
                 auto_tier_checked_at: AtomicU64::new(0),
                 retry: Mutex::new(None),
                 pushed: Mutex::new(PushedTelemetryState::default()),
@@ -1120,7 +1316,7 @@ impl RustTopologyController {
         self.inner.pushed.lock().reset();
     }
 
-    async fn gather(&self, config_version: u64) -> GatheredTopology {
+    async fn gather(&self, config_version: u64, force_gemini_probe: bool) -> GatheredTopology {
         let now_u64 = current_epoch_ms();
         let now_f64 = now_u64 as f64;
         let routing_snap = self.inner.store.runtime_view.routing();
@@ -1150,6 +1346,16 @@ impl RustTopologyController {
             .to_owned();
         let day_key = resolve_day_key_in_tz(now_u64, &reset_tz);
 
+        let should_fetch_gemini =
+            force_gemini_probe || self.inner.gemini_host.lock().should_fetch(now_u64);
+        let gemini_fetch_fut = async {
+            if should_fetch_gemini {
+                Some(fetch_gemini_host_list().await)
+            } else {
+                None
+            }
+        };
+
         let (
             disk_res,
             pools_res,
@@ -1164,7 +1370,7 @@ impl RustTopologyController {
             cred_health_setting_res,
             daily_used_res,
             cluster_nodes_res,
-            gemini_host_opt,
+            gemini_fetch_opt,
         ) = tokio::join!(
             disk_fut,
             sched_store.load_topology_db_pools(),
@@ -1179,7 +1385,7 @@ impl RustTopologyController {
             sched_store.load_setting_json("credential_health_policy"),
             sched_store.load_topology_daily_sessions_used(&day_key),
             sched_store.load_topology_cluster_node_statuses(),
-            fetch_gemini_host_list(),
+            gemini_fetch_fut,
         );
 
         let disk = disk_res.unwrap_or(DiskTopologyScan {
@@ -1252,54 +1458,40 @@ impl RustTopologyController {
             }
         }
 
-        // Project Gemini host environments through `vm2_schedcfg::gemini_envs::list_environments`.
-        let gemini_envs = if let Some(host) = gemini_host_opt {
-            let gemini_routing =
-                vm2_core::routing::normalize::normalize_gemini_routing(routing.get("gemini"));
-            let empty_pool = Value::Object(Map::new());
-            let pool_policy = gemini_routing.get("pool").unwrap_or(&empty_pool);
-            let owner_slice = gemini_owners.as_deref().unwrap_or(&[]);
-            let owner_of = |id: &str| -> Option<String> {
-                owner_slice
-                    .iter()
-                    .rev()
-                    .find(|(env_id, _)| env_id == id)
-                    .map(|(_, o)| o.clone())
-            };
-            let prefs_fn = |id: &str| -> Value {
-                match gemini_prefs.get(id) {
-                    Some(Value::Object(raw)) => {
-                        let mut resolved = raw.clone();
-                        if !resolved.contains_key("unschedulable_reason") {
-                            if let Some(reason) = raw
-                                .get("unschedulable")
-                                .and_then(|u| u.get("reason"))
-                                .cloned()
-                            {
-                                resolved.insert("unschedulable_reason".into(), reason);
-                            }
-                        }
-                        Value::Object(resolved)
+        // Resolve Gemini host snapshot: retain last authoritative view on transient `control.sock`
+        // failure (still re-projected against freshly loaded PG owners/prefs/proxies/routing!).
+        let (gemini_host_opt, gemini_retry) = {
+            let mut cache = self.inner.gemini_host.lock();
+            match gemini_fetch_opt {
+                Some(fetch) => {
+                    let (view, transient_stage, retry_sched) =
+                        cache.apply_fetch(fetch, current_epoch_ms());
+                    if let Some(stage) = transient_stage {
+                        let retained_envs = view.as_ref().map_or(0, |v| v.environments.len());
+                        warn!(
+                            stage,
+                            has_cached = view.is_some(),
+                            retained_envs,
+                            consecutive_errors = cache.consecutive_errors,
+                            retry_in_ms = retry_sched.map_or(0, |(_, d)| d),
+                            "rust topology: gemini control.sock /list transient error; retaining cached environments"
+                        );
                     }
-                    _ => Value::Null,
+                    (view, retry_sched)
                 }
-            };
-            let proxy_check = |pid: &str, _owner: Option<&str>| -> bool {
-                is_proxy_usable_for_gemini(pid, &proxy_rows, ipv6_enabled)
-            };
-            let pctx = vm2_schedcfg::gemini_envs::ProjectCtx {
-                prefs: Some(&prefs_fn),
-                owner_of: &owner_of,
-                proxy_ok: Some(&proxy_check),
-                payload_mode_subscription: host.payload_mode_subscription,
-                oauth_runtime_issue: host.oauth_runtime_issue,
-                pool_policy,
-                crag_admission: None,
-            };
-            vm2_schedcfg::gemini_envs::list_environments(&host.environments, &pctx)
-        } else {
-            Vec::new()
+                None => (cache.cached_view(), cache.pending_retry()),
+            }
         };
+
+        // Project Gemini host environments through `vm2_schedcfg::gemini_envs::list_environments`.
+        let gemini_envs = project_gemini_envs_from_host(
+            gemini_host_opt.as_ref(),
+            &routing,
+            gemini_owners.as_deref(),
+            &gemini_prefs,
+            &proxy_rows,
+            ipv6_enabled,
+        );
 
         let vms = vm2_schedcfg::list_vms(&disk.raw_vms, &routing, now_f64);
         let daily_gate = Some(gate_cfg);
@@ -1345,6 +1537,15 @@ impl RustTopologyController {
             codex_daily_gate_enabled,
             cluster_node_statuses,
             pg_ok,
+            gemini_retry,
+        }
+    }
+
+    fn schedule_retry_at(&self, retry_at_ms: u64, delay_ms: u64) {
+        let mut r = self.inner.retry.lock();
+        match *r {
+            Some((cur_at, _)) if cur_at <= retry_at_ms => {}
+            _ => *r = Some((retry_at_ms, delay_ms)),
         }
     }
 
@@ -1557,7 +1758,7 @@ impl RustTopologyController {
             .load(Ordering::Acquire)
             .max(cur_engine_ver)
             .saturating_add(1);
-        let gathered = self.gather(next_ver).await;
+        let gathered = self.gather(next_ver, reason == "config_sync_retry").await;
         let now_u64 = gathered.input.now_ms as u64;
         if !gathered.pg_ok && gathered.input.db_pools.is_empty() && gathered.input.vms.is_empty() {
             warn!(
@@ -1566,6 +1767,23 @@ impl RustTopologyController {
             );
             self.mark_dirty(now_u64);
             return false;
+        }
+        // Avoid redundant ConfigSnapshot churn during bounded `config_sync_retry` probes when
+        // Gemini `control.sock` is still transiently failing and nothing else drifted.
+        if reason == "config_sync_retry" && gathered.gemini_retry.is_some() {
+            let prev = self.inner.last.lock().clone();
+            if let Some(prev) = prev {
+                let drifted = drift::detect(&prev.out, &gathered.input, false).is_some()
+                    || gathered.records_fingerprint != prev.records_fingerprint
+                    || gathered.routing_version != prev.routing_version;
+                if !drifted {
+                    if let Some((at, delay)) = gathered.gemini_retry {
+                        *self.inner.retry.lock() = Some((at, delay));
+                    }
+                    let _ = self.push_telemetry(&gathered, true);
+                    return false;
+                }
+            }
         }
         let out = vm2_schedcfg::build_config_snapshot(&gathered.input);
         let snap = match out.config_snapshot() {
@@ -1587,7 +1805,7 @@ impl RustTopologyController {
             self.inner
                 .version
                 .store(res.config_version, Ordering::Release);
-            *self.inner.retry.lock() = None;
+            *self.inner.retry.lock() = gathered.gemini_retry;
             self.inner.pushed.lock().reset();
             self.inner
                 .auto_tier_checked_at
@@ -1639,7 +1857,10 @@ impl RustTopologyController {
             .get("config_version")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let gathered = self.gather(last_ver).await;
+        let gathered = self.gather(last_ver, false).await;
+        if let Some((at, delay)) = gathered.gemini_retry {
+            self.schedule_retry_at(at, delay);
+        }
         let now_u64 = gathered.input.now_ms as u64;
         let prev_checked = self.inner.auto_tier_checked_at.load(Ordering::Acquire);
         let auto_tier_due = now_u64.saturating_sub(prev_checked) >= AUTO_TIER_CHECK_INTERVAL_MS;
@@ -4147,5 +4368,327 @@ mod tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn gemini_host_list_timeout_clamping_and_default() {
+        assert_eq!(
+            parse_gemini_host_list_timeout_ms(None),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            parse_gemini_host_list_timeout_ms(Some("not-a-number")),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            parse_gemini_host_list_timeout_ms(Some("100")),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            parse_gemini_host_list_timeout_ms(Some("999999")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_gemini_host_list_timeout_ms(Some(" 7500 ")),
+            Duration::from_millis(7500)
+        );
+    }
+
+    #[test]
+    fn gemini_host_cache_retains_envs_reprojects_pg_metadata_and_backs_off() {
+        let routing = serde_json::json!({});
+        let make_env = |id: &str, proxy_id: &str| {
+            serde_json::json!({
+                "id": id,
+                "name": format!("Gemini {id}"),
+                "email": format!("{id}@example.com"),
+                "proxy_id": proxy_id,
+                "enabled": true,
+                "healthy": true,
+                "schedulable": true,
+                "models": ["gemini-2.5-pro"]
+            })
+        };
+        let proxy_ok = json_proxy_rows_to_js_objects(&[serde_json::json!({
+            "id": "px-1",
+            "enabled": true,
+            "status": "ok",
+            "url": "socks5://127.0.0.1:1080"
+        })]);
+        let proxy_dead = json_proxy_rows_to_js_objects(&[serde_json::json!({
+            "id": "px-1",
+            "enabled": true,
+            "status": "dead",
+            "url": "socks5://127.0.0.1:1080"
+        })]);
+
+        let mut cache = GeminiHostCache::default();
+
+        // 1. Cold-start TransientError projects empty safely and schedules bounded retry.
+        let (view0, stage0, retry0) =
+            cache.apply_fetch(GeminiHostListFetch::TransientError("timeout"), 1_000);
+        assert!(view0.is_none());
+        assert_eq!(stage0, Some("timeout"));
+        assert_eq!(retry0, Some((6_000, 5_000)));
+        assert!(!cache.should_fetch(5_999));
+        assert!(cache.should_fetch(6_000));
+        let envs0 = project_gemini_envs_from_host(
+            view0.as_ref(),
+            &routing,
+            None,
+            &Map::new(),
+            &proxy_ok,
+            false,
+        );
+        assert!(envs0.is_empty());
+
+        // 2. Loaded(2 envs) updates cache and clears retry/backoff.
+        let loaded_view = GeminiHostListView {
+            environments: vec![make_env("g-1", "px-1"), make_env("g-2", "px-1")],
+            payload_mode_subscription: false,
+            oauth_runtime_issue: false,
+        };
+        let (view1, stage1, retry1) =
+            cache.apply_fetch(GeminiHostListFetch::Loaded(loaded_view.clone()), 6_000);
+        assert_eq!(view1.as_ref().map(|v| v.environments.len()), Some(2));
+        assert_eq!(stage1, None);
+        assert_eq!(retry1, None);
+        assert!(cache.should_fetch(6_001));
+
+        // 3. TransientError after Loaded retains BOTH environments AND re-projects against updated
+        //    PG metadata (manual schedulable=false, owner change, proxy dead), with bounded backoff.
+        let (view2, stage2, retry2) =
+            cache.apply_fetch(GeminiHostListFetch::TransientError("timeout"), 10_000);
+        assert_eq!(view2.as_ref().map(|v| v.environments.len()), Some(2));
+        assert_eq!(stage2, Some("timeout"));
+        assert_eq!(retry2, Some((15_000, 5_000)));
+        assert!(!cache.should_fetch(12_000));
+        // Second consecutive error doubles backoff to 10s (bounded up to 60s).
+        let (view2b, stage2b, retry2b) =
+            cache.apply_fetch(GeminiHostListFetch::TransientError("http_status"), 15_000);
+        assert_eq!(view2b.as_ref().map(|v| v.environments.len()), Some(2));
+        assert_eq!(stage2b, Some("http_status"));
+        assert_eq!(retry2b, Some((25_000, 10_000)));
+
+        let mut prefs = Map::new();
+        prefs.insert("g-1".into(), serde_json::json!({ "schedulable": false }));
+        let owners = vec![
+            ("g-1".to_owned(), "owner-a".to_owned()),
+            ("g-2".to_owned(), "owner-b".to_owned()),
+        ];
+        let projected = project_gemini_envs_from_host(
+            view2b.as_ref(),
+            &routing,
+            Some(&owners),
+            &prefs,
+            &proxy_dead,
+            false,
+        );
+        assert_eq!(
+            projected.len(),
+            2,
+            "transient error must NOT wipe retained Gemini environments"
+        );
+        let g1 = projected
+            .iter()
+            .find(|e| e.get("id").and_then(Value::as_str) == Some("g-1"))
+            .unwrap();
+        let g2 = projected
+            .iter()
+            .find(|e| e.get("id").and_then(Value::as_str) == Some("g-2"))
+            .unwrap();
+        assert_eq!(
+            g1.get("owner_user_id").and_then(Value::as_str),
+            Some("owner-a")
+        );
+        assert_eq!(g1.get("schedulable").and_then(Value::as_bool), Some(false));
+        assert_eq!(
+            g2.get("owner_user_id").and_then(Value::as_str),
+            Some("owner-b")
+        );
+        assert_eq!(g2.get("proxy_ready").and_then(Value::as_bool), Some(false));
+
+        // 4. Legitimate Loaded(empty) replaces cached view authoritatively and clears backoff.
+        let (view3, stage3, retry3) = cache.apply_fetch(
+            GeminiHostListFetch::Loaded(GeminiHostListView {
+                environments: Vec::new(),
+                payload_mode_subscription: false,
+                oauth_runtime_issue: false,
+            }),
+            25_000,
+        );
+        assert_eq!(view3.as_ref().map(|v| v.environments.len()), Some(0));
+        assert_eq!(stage3, None);
+        assert_eq!(retry3, None);
+
+        // 5. Re-load 2 envs, then SocketAbsent clears cache completely to None/empty.
+        let _ = cache.apply_fetch(GeminiHostListFetch::Loaded(loaded_view), 30_000);
+        assert_eq!(cache.cached_view().map(|v| v.environments.len()), Some(2));
+        let (view4, stage4, retry4) = cache.apply_fetch(GeminiHostListFetch::SocketAbsent, 32_000);
+        assert!(view4.is_none());
+        assert_eq!(stage4, None);
+        assert_eq!(retry4, None);
+        assert!(cache.cached_view().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetch_gemini_host_list_uds_large_payload_and_error_classification() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "kin-gemini-list-uds-{}-{}",
+            std::process::id(),
+            current_epoch_ms()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Nonexistent socket path -> SocketAbsent (not TransientError).
+        let missing = tmp.join("missing.sock");
+        assert_eq!(
+            fetch_gemini_host_list_from(&missing, Duration::from_millis(500)).await,
+            GeminiHostListFetch::SocketAbsent
+        );
+
+        // 2. Unlistening (stale/closed) socket file -> TransientError("connect"), NOT SocketAbsent!
+        let stale = tmp.join("stale.sock");
+        {
+            let _l = UnixListener::bind(&stale).unwrap();
+        }
+        assert_eq!(
+            fetch_gemini_host_list_from(&stale, Duration::from_millis(500)).await,
+            GeminiHostListFetch::TransientError("connect")
+        );
+
+        // Helper to spawn a one-shot Unix HTTP server responding with `raw_response` after `delay`.
+        async fn serve_once(sock: PathBuf, delay: Duration, raw_response: Vec<u8>) {
+            let _ = std::fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let _ = stream.write_all(&raw_response).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+        }
+
+        // 3. Valid HTTP 200 JSON with realistic 125-env payload -> Loaded(125 envs).
+        let ok_sock = tmp.join("ok125.sock");
+        let envs_125: Vec<Value> = (0..125)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("gem-{i:03}"),
+                    "name": format!("Gemini Env {i:03}"),
+                    "email": format!("gem-{i:03}@example.com"),
+                    "proxy_id": format!("px-{:02}", i % 10),
+                    "enabled": true,
+                    "healthy": true,
+                    "schedulable": true,
+                    "models": ["gemini-2.5-pro", "gemini-2.5-flash"]
+                })
+            })
+            .collect();
+        let body_ok = serde_json::to_vec(&serde_json::json!({
+            "ok": true,
+            "payload_mode": "crag_subscription",
+            "oauth_runtime_issue": false,
+            "environments": envs_125
+        }))
+        .unwrap();
+        let mut resp_ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body_ok.len()
+        )
+        .into_bytes();
+        resp_ok.extend_from_slice(&body_ok);
+        serve_once(ok_sock.clone(), Duration::ZERO, resp_ok).await;
+        match fetch_gemini_host_list_from(&ok_sock, Duration::from_secs(2)).await {
+            GeminiHostListFetch::Loaded(view) => {
+                assert_eq!(view.environments.len(), 125);
+                assert!(view.payload_mode_subscription);
+                assert!(!view.oauth_runtime_issue);
+            }
+            other => panic!("expected Loaded(125 envs), got {other:?}"),
+        }
+
+        // 4. Slow response beyond timeout -> TransientError("timeout").
+        let slow_sock = tmp.join("slow.sock");
+        serve_once(
+            slow_sock.clone(),
+            Duration::from_millis(600),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"environments\":[]}".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            fetch_gemini_host_list_from(&slow_sock, Duration::from_millis(120)).await,
+            GeminiHostListFetch::TransientError("timeout")
+        );
+
+        // 5. Non-200 HTTP -> TransientError("http_status").
+        let err503_sock = tmp.join("err503.sock");
+        serve_once(
+            err503_sock.clone(),
+            Duration::ZERO,
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                .to_vec(),
+        )
+        .await;
+        assert_eq!(
+            fetch_gemini_host_list_from(&err503_sock, Duration::from_secs(2)).await,
+            GeminiHostListFetch::TransientError("http_status")
+        );
+
+        // 6. Malformed JSON -> TransientError("json_parse").
+        let badjson_sock = tmp.join("badjson.sock");
+        serve_once(
+            badjson_sock.clone(),
+            Duration::ZERO,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{corrupt!!"
+                .to_vec(),
+        )
+        .await;
+        assert_eq!(
+            fetch_gemini_host_list_from(&badjson_sock, Duration::from_secs(2)).await,
+            GeminiHostListFetch::TransientError("json_parse")
+        );
+
+        // 7. HTTP 200 with missing `environments` array -> TransientError("invalid_payload")
+        //    (NEVER silently treated as authoritative empty!).
+        let noenvs_sock = tmp.join("noenvs.sock");
+        let body_noenvs = br#"{"ok":true}"#;
+        let resp_noenvs = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body_noenvs.len(),
+            std::str::from_utf8(body_noenvs).unwrap()
+        )
+        .into_bytes();
+        serve_once(noenvs_sock.clone(), Duration::ZERO, resp_noenvs).await;
+        assert_eq!(
+            fetch_gemini_host_list_from(&noenvs_sock, Duration::from_secs(2)).await,
+            GeminiHostListFetch::TransientError("invalid_payload")
+        );
+
+        // 8. HTTP 200 with `ok: false` -> TransientError("host_error").
+        let hosterr_sock = tmp.join("hosterr.sock");
+        let body_hosterr = br#"{"ok":false,"environments":[]}"#;
+        let resp_hosterr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body_hosterr.len(),
+            std::str::from_utf8(body_hosterr).unwrap()
+        )
+        .into_bytes();
+        serve_once(hosterr_sock.clone(), Duration::ZERO, resp_hosterr).await;
+        assert_eq!(
+            fetch_gemini_host_list_from(&hosterr_sock, Duration::from_secs(2)).await,
+            GeminiHostListFetch::TransientError("host_error")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
