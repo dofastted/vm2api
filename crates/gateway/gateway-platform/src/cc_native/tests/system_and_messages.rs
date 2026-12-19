@@ -1357,3 +1357,106 @@ pub(super) fn stage3_crag_shm_zero_leaks_builtin_tasks_presets_and_delegated_cou
         "caller compact-2026-01-12 beta override must be ignored on CRAG: {no_compact_betas}"
     );
 }
+
+pub(super) fn cc_native_merges_stripped_env_output_config_into_sibling_tool_addition_without_empty_message()
+ {
+    use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-018");
+    let headers = HeaderMap::new();
+    let advisor_tool = json!({
+        "defer_loading": true,
+        "model": "claude-opus-5.5",
+        "name": "advisor",
+        "type": "advisor_20260301"
+    });
+    let env_text = "# Environment\nYou have been invoked in the following environment:\n - Primary working directory: /Users/dev/workspace\n - Platform: darwin\n - Shell: zsh\n";
+    let tool_add_block = json!({
+        "type": "tool_addition",
+        "tool": { "type": "tool_reference", "name": "advisor" },
+        "cache_control": { "type": "ephemeral" }
+    });
+
+    // Cover all three orderings inside `messages[1]` (`role: "system"` + `output_config`):
+    // 1) `[# Environment, tool_addition]` (real CC 2.1.348 mixed system turn shape)
+    // 2) `[tool_addition, # Environment]` (reverse order)
+    // 3) `[tool_addition]` only with `output_config`
+    for (label, sys_blocks) in [
+        (
+            "env_then_tool_addition",
+            vec![
+                json!({ "type": "text", "text": env_text }),
+                tool_add_block.clone(),
+            ],
+        ),
+        (
+            "tool_addition_then_env",
+            vec![
+                tool_add_block.clone(),
+                json!({ "type": "text", "text": env_text }),
+            ],
+        ),
+        ("tool_addition_only", vec![tool_add_block.clone()]),
+    ] {
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 128000,
+            "stream": true,
+            "thinking": { "type": "adaptive", "display": "updates" },
+            "output_config": { "effort": "medium" },
+            "context_management": { "edits": [{ "type": "clear_thinking_20251015", "keep": "all" }] },
+            "tools": [advisor_tool],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "<system-reminder>\nProject rules\n</system-reminder>" },
+                        { "type": "text", "text": "接手服务器升级任务" }
+                    ]
+                },
+                {
+                    "role": "system",
+                    "output_config": { "effort": "medium" },
+                    "content": sys_blocks
+                }
+            ]
+        }))
+        .unwrap();
+        let parsed = AnthropicWireParser
+            .parse_normalized(&raw, &headers)
+            .unwrap();
+        let out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(parsed)), &ctx)
+            .unwrap();
+        let msgs = &out.payload.messages;
+        assert_eq!(
+            msgs.len(),
+            2,
+            "{label}: must emit exactly 2 messages without a dangling empty messages[2]: {msgs:?}"
+        );
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[1]["role"], "system");
+        assert_eq!(
+            msgs[1]["output_config"],
+            json!({ "effort": "medium" }),
+            "{label}: output_config must be preserved on messages[1]"
+        );
+        let m1_blocks = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(
+            m1_blocks.len(),
+            1,
+            "{label}: messages[1].content must contain only the tool_addition block: {m1_blocks:?}"
+        );
+        assert_eq!(m1_blocks[0]["type"], "tool_addition");
+        assert_eq!(m1_blocks[0]["tool"]["name"], "advisor");
+        for (i, msg) in msgs.iter().enumerate() {
+            assert!(
+                msg["content"].as_array().is_some_and(|a| !a.is_empty()),
+                "{label}: messages[{i}] must have non-empty content: {msg}"
+            );
+        }
+        // Advisor tool's dotted model alias is normalized too.
+        let wire_adv = &out.payload.tools.as_ref().unwrap()[0];
+        assert_eq!(wire_adv["model"], "claude-opus-5-5");
+    }
+}
