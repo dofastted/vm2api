@@ -2129,6 +2129,28 @@ pub(crate) fn build_codex_runtime_persist_hook(
     })
 }
 
+#[cfg(test)]
+mod quota_pg_tests;
+
+async fn persist_refresh_result(
+    store: vm2_store::Store,
+    vm_id: String,
+    reason: Option<String>,
+    at: String,
+) {
+    let repo = store.codex_slot_runtime();
+    let result = match reason {
+        Some(code) => repo.set_refresh_error(&vm_id, &code, &at).await,
+        None => repo.clear_refresh_error(&vm_id, &at).await,
+    };
+    match result {
+        Ok(committed) => {
+            committed.publish(store.cache().as_ref());
+        }
+        Err(e) => warn!(vm_id, error = %e, "persisting Codex refresh status failed"),
+    }
+}
+
 async fn flush_codex_runtime_batch(
     vm2_store: &vm2_store::Store,
     pending: &mut HashMap<String, CodexRuntimePersistEvent>,
@@ -2446,30 +2468,12 @@ impl CodexPerSlotRefresher {
 
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
             if let Some(ref store) = self.vm2_store {
-                let store = store.clone();
-                let vm_id_owned = vm_id.to_owned();
-                let reason_owned = reason.to_string();
-                tokio::spawn(async move {
-                    let repo = store.codex_slot_runtime();
-                    if let Ok(existing) = repo.get(&vm_id_owned).await {
-                        let now_iso = store.now_iso();
-                        let mut rec = existing.unwrap_or_else(|| {
-                            vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
-                                vm_id: vm_id_owned.clone(),
-                                extra: Value::Object(Map::new()),
-                                ..Default::default()
-                            }
-                        });
-                        rec.refresh_error = Some(reason_owned);
-                        rec.refresh_error_at = Some(now_iso.clone());
-                        if rec.updated_at.as_str() < now_iso.as_str() {
-                            rec.updated_at = now_iso;
-                        }
-                        if let Ok(committed) = repo.upsert(&rec).await {
-                            committed.publish(store.cache().as_ref());
-                        }
-                    }
-                });
+                tokio::spawn(persist_refresh_result(
+                    store.clone(),
+                    vm_id.to_owned(),
+                    Some(reason.to_string()),
+                    store.now_iso(),
+                ));
             }
             return CodexAccessRefreshOutcome::GrantDead { reason };
         }
@@ -2568,24 +2572,12 @@ impl CodexPerSlotRefresher {
 
         // Best-effort async clear of stale `refresh_error` in PG `codex_slot_runtime`.
         if let Some(ref store) = self.vm2_store {
-            let store = store.clone();
-            let vm_id_owned = vm_id.to_owned();
-            tokio::spawn(async move {
-                let repo = store.codex_slot_runtime();
-                if let Ok(Some(mut rec)) = repo.get(&vm_id_owned).await {
-                    if rec.refresh_error.is_some() || rec.refresh_error_at.is_some() {
-                        rec.refresh_error = None;
-                        rec.refresh_error_at = None;
-                        let now_iso = store.now_iso();
-                        if rec.updated_at.as_str() < now_iso.as_str() {
-                            rec.updated_at = now_iso;
-                        }
-                        if let Ok(committed) = repo.upsert(&rec).await {
-                            committed.publish(store.cache().as_ref());
-                        }
-                    }
-                }
-            });
+            tokio::spawn(persist_refresh_result(
+                store.clone(),
+                vm_id.to_owned(),
+                None,
+                store.now_iso(),
+            ));
         }
 
         CodexAccessRefreshOutcome::Rotated
