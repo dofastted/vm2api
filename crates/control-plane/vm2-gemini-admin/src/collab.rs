@@ -260,6 +260,10 @@ pub trait SchedulerView: Send + Sync {
     }
     /// `geminiScheduler?.clearPermanentBan?.(id)`.
     async fn clear_permanent_ban(&self, _env_id: &str) {}
+    /// Whether global `routing.pool.reset_priority` is enabled (defaults to `true`).
+    fn reset_priority(&self) -> bool {
+        true
+    }
     /// `geminiScheduler.syncAccountQuotaState(id, account)` (`None`: no such method) ->
     /// `{ clearedModels, clearedGroups }`.
     fn sync_account_quota_state(&self, _env_id: &str, _account: &Value) -> Option<Value> {

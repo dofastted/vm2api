@@ -1935,6 +1935,40 @@ mod tests {
         assert!(gate_reached(&engine));
     }
 
+    #[test]
+    fn restart_seed_accepts_sql_only_codex_slot_runtime_window_columns() {
+        let (engine, _clock) = boot_codex_engine_with_clock();
+        let now = engine.now_ms();
+        let reset_7d_ms = now + 2 * 86_400_000 + 12 * 3_600_000;
+        let reset_7d_iso = vm2_core::jscompat_local::time::iso_millis(reset_7d_ms as f64).unwrap();
+        let sampled_iso =
+            vm2_core::jscompat_local::time::iso_millis((now - 30_000) as f64).unwrap();
+        let vm = json!({
+            "id": "vm-test",
+            "platform": "openai",
+            "status": "running",
+            "schedulable": true,
+            "codex": { "chatgpt_account_id": "acct-sql-seed" }
+        });
+        let row = json!({
+            "vm_id": "vm-test",
+            "chatgpt_account_id": "acct-sql-seed",
+            "extra": {
+                "codex_primary_reset_at": null,
+                "codex_secondary_reset_at": null
+            },
+            "used_7d_pct": 44.0,
+            "reset_7d_at": reset_7d_iso,
+            "usage_updated_at": sampled_iso
+        });
+
+        let seeded = seed_scheduler_from_codex_slots(&engine, [(vm, Some(row))], now as i64);
+        assert_eq!(seeded, 1);
+        let node = live_node(&engine);
+        assert_eq!(node.quota_util_7d_pct, 44.0);
+        assert_eq!(node.quota_reset_7d_at_ms, Some(reset_7d_ms));
+    }
+
     /// Two probes answer in reverse order: the older answer's vm.json write is skipped, so the
     /// file keeps the newer reading the restart / promotion seed reads back.
     #[test]

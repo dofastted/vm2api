@@ -110,6 +110,32 @@ impl SchedulerEngine {
         }
     }
 
+    pub(super) fn record_node_codex_recent_session(
+        &self,
+        node_key: &NodeKey,
+        session_id: &str,
+        held_until_ms: u64,
+        now_ms: u64,
+    ) {
+        if session_id.is_empty() || held_until_ms <= now_ms {
+            return;
+        }
+        if let Some(rt) = self.nodes.get(node_key) {
+            rt.inner
+                .lock()
+                .record_codex_recent_session(session_id, held_until_ms, now_ms);
+        }
+    }
+
+    pub(super) fn remove_node_codex_recent_session(&self, node_key: &NodeKey, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        if let Some(rt) = self.nodes.get(node_key) {
+            rt.inner.lock().remove_codex_recent_session(session_id);
+        }
+    }
+
     pub(super) fn is_node_hard_exclude_unavailable(
         &self,
         node_key: &NodeKey,
@@ -712,6 +738,22 @@ impl SchedulerEngine {
                             now,
                             &mut bumped,
                         );
+                    }
+                }
+            }
+            if q.pool_id.is_none() && q.model_family.is_none() && q.machine_id.is_none() {
+                if let Some(nk) = q.node_key.as_ref().filter(|n| !n.is_empty()) {
+                    if let Some(rt) = self.nodes.get(nk) {
+                        let mut st = rt.inner.lock();
+                        if let Some(sid) = q.session_id.as_deref().filter(|s| !s.is_empty()) {
+                            st.remove_codex_recent_session(sid);
+                        } else {
+                            st.clear_codex_recent_sessions();
+                        }
+                    }
+                } else if let Some(sid) = q.session_id.as_deref().filter(|s| !s.is_empty()) {
+                    for rt in self.nodes.iter() {
+                        rt.value().inner.lock().remove_codex_recent_session(sid);
                     }
                 }
             }

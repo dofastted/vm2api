@@ -927,6 +927,8 @@ pub struct LiveNodeSnapshot {
     /// used to project onto every member.
     #[serde(default)]
     pub session_queue_depth: u32,
+    #[serde(default)]
+    pub recent_rpm: u32,
     pub weight_tier: u16,
     pub sub_weight: u16,
     pub quota_util_5h_pct: f32,

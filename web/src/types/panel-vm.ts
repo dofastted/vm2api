@@ -1047,7 +1047,12 @@ export type Vm = {
    * Codex 会话上限快照；`session_active`/`session_max` 是它的扁平化镜像。
    * Claude 行不带这三项，会话占位看 `seats_*`。
    */
-  sessions?: { active?: number; max?: number }
+  sessions?: {
+    active?: number
+    max?: number
+    idle_min?: number
+    items?: SeatOccupant[]
+  }
   session_active?: number
   session_max?: number
   /** Warm-up ramp segment summary; null when the slot is not warming (codex rows are null). */
@@ -1118,6 +1123,12 @@ export type PoolSeatLive = {
   unavailable_reasons?: string[]
   /** 正在这台 VM 上执行的请求数（含无会话占位探测与 pin）。 */
   inflight?: number
+  /** 当前 60s 滑动窗口 RPM（来自 Rust 调度器实时快照）。 */
+  rpm?: number
+  /** 当前活跃会话数（Gemini / Codex 实时快照）。 */
+  active_sessions?: number
+  /** Rust 调度器当前生效权重等级（1–10，自动模式实时投影）。 */
+  weight_tier?: number
   /** 占着槽位的 session；旧帧可能没有。 */
   sessions?: SeatOccupant[]
 }

@@ -956,10 +956,245 @@ fn weekly_reset_at(unified: Option<&Value>, now: f64) -> Value {
     }
 }
 
-/// `resolveCredentialScheduleLevel({ manualLevel, unified, resetPriority })` → `(level, mode)`.
-pub fn resolve_credential_schedule_level(
+/// Automatic schedule level (`1..=7`) from a future reset timestamp in ms
+/// (`7 - floor((reset - now) / 24h)`). Returns `1` when `reset_priority` is off or reset is unknown/elapsed.
+pub fn automatic_schedule_level_from_ms(
+    reset_ms: Option<f64>,
+    reset_priority: bool,
+    now: f64,
+) -> f64 {
+    if !reset_priority {
+        return 1.0;
+    }
+    let Some(ms) = reset_ms.filter(|ms| ms.is_finite() && *ms > now) else {
+        return 1.0;
+    };
+    let full_days = ((ms - now) / 86_400_000.0).floor();
+    (7.0 - full_days).clamp(1.0, 7.0)
+}
+
+/// Extract a Codex / OpenAI slot's 7-day quota reset timestamp (epoch ms) from summary,
+/// `codex_usage` (`limits` / `quota` / `windows`), or raw `codex.extra` fields.
+/// Prefers the first valid future (`> now`) candidate so a stale expired `vm.reset_7d` cannot
+/// shadow a fresh `codex_usage` reading.
+pub fn codex_weekly_reset_ms(vm: &Value, now: f64) -> Option<f64> {
+    let v = Some(vm);
+    fn win_7d(arr: Option<&Value>) -> Option<&Value> {
+        arr.and_then(Value::as_array)?
+            .iter()
+            .find(|w| w.get("id").and_then(Value::as_str) == Some("7d"))
+            .and_then(|w| w.get("reset_at"))
+    }
+    fn extra_7d_reset(extra: Option<&Value>) -> Option<&Value> {
+        let m = extra.and_then(Value::as_object)?;
+        let p_mins = m
+            .get("codex_primary_window_minutes")
+            .and_then(Value::as_f64);
+        let s_mins = m
+            .get("codex_secondary_window_minutes")
+            .and_then(Value::as_f64);
+        if p_mins == Some(10080.0) {
+            if let Some(r) = m.get("codex_primary_reset_at").filter(|v| !v.is_null()) {
+                return Some(r);
+            }
+        }
+        if s_mins == Some(10080.0) {
+            if let Some(r) = m.get("codex_secondary_reset_at").filter(|v| !v.is_null()) {
+                return Some(r);
+            }
+        }
+        if let Some(r) = m.get("codex_7d_reset_at").filter(|v| !v.is_null()) {
+            return Some(r);
+        }
+        if p_mins.is_none() && s_mins != Some(10080.0) {
+            if let Some(r) = m.get("codex_primary_reset_at").filter(|v| !v.is_null()) {
+                return Some(r);
+            }
+        }
+        if s_mins.is_none() && p_mins == Some(300.0) {
+            if let Some(r) = m
+                .get("codex_secondary_reset_at")
+                .or_else(|| m.get("secondary_reset_at"))
+                .filter(|v| !v.is_null())
+            {
+                return Some(r);
+            }
+        }
+        None
+    }
+    let candidates = [
+        v.and_then(|o| o.get("reset_7d")),
+        path(v, &["codex_usage", "limits", "reset_7d_at"]),
+        path(v, &["codex_usage", "quota", "reset_7d"]),
+        win_7d(path(v, &["codex_usage", "windows"])),
+        path(v, &["codex", "usage", "limits", "reset_7d_at"]),
+        path(v, &["codex", "usage", "quota", "reset_7d"]),
+        win_7d(path(v, &["codex", "usage", "windows"])),
+        extra_7d_reset(path(v, &["codex", "extra"])),
+        extra_7d_reset(v.and_then(|o| o.get("codex_extra"))),
+    ];
+    let mut fallback: Option<f64> = None;
+    for c in candidates {
+        let ms = parse_reset_ms(c);
+        if ms.is_finite() && ms > 0.0 {
+            if ms > now {
+                return Some(ms);
+            }
+            if fallback.is_none() {
+                fallback = Some(ms);
+            }
+        }
+    }
+    fallback
+}
+
+static GEMINI_DEDICATED_QUOTA_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+    || {
+        regex::Regex::new(
+            r"(?i)(?:^|[^a-z0-9])(?:3p|third[ _-]party|anthropic|openai|claude|gpt|argon)(?:[^a-z0-9]|$)",
+        )
+        .expect("gemini dedicated regex")
+    },
+);
+
+fn gemini_window_period(win: &Value) -> Option<&'static str> {
+    let p = trim(&string_or_empty(or(&[
+        win.get("period"),
+        win.get("window"),
+    ])))
+    .to_ascii_lowercase();
+    match p.as_str() {
+        "5h" | "5hr" | "300m" => return Some("5h"),
+        "weekly" | "week" | "7d" | "1w" | "168h" => return Some("weekly"),
+        _ => {}
+    }
+    let id = trim(&string_or_empty(win.get("id"))).to_ascii_lowercase();
+    if id.ends_with("-5h") || id.ends_with("_5h") {
+        Some("5h")
+    } else if id.ends_with("-weekly")
+        || id.ends_with("_weekly")
+        || id.ends_with("-7d")
+        || id.ends_with("_7d")
+    {
+        Some("weekly")
+    } else {
+        None
+    }
+}
+
+/// Extract a Gemini environment's automatic weight reset timestamp (epoch ms), preferring weekly /
+/// long-horizon (> 6h) future resets before falling back to the earliest future quota reset.
+/// Aligned with `vm2_schedcfg::tier::resolve_gemini_auto_reset_at_ms`.
+pub fn gemini_auto_reset_ms(env: &Value, now: f64) -> Option<f64> {
+    const LONG_HORIZON_MS: f64 = 6.0 * 3_600_000.0;
+    let e = Some(env);
+    let push_min = |slot: &mut Option<f64>, raw: Option<&Value>| {
+        let ms = parse_reset_ms(raw);
+        if ms.is_finite() && ms > now {
+            let f = ms.floor();
+            *slot = Some(slot.map_or(f, |cur: f64| cur.min(f)));
+        }
+    };
+    let is_dedicated = |text: &str| GEMINI_DEDICATED_QUOTA_RE.is_match(text);
+
+    let mut weekly_shared: Option<f64> = None;
+    let mut weekly_any: Option<f64> = None;
+    let mut long_shared: Option<f64> = None;
+    let mut long_any: Option<f64> = None;
+    let mut earliest: Option<f64> = None;
+
+    push_min(&mut weekly_shared, env.get("reset_7d"));
+    let account = env.get("account");
+    push_min(&mut weekly_shared, at(account, "reset_7d"));
+    if let Some(Value::Array(groups)) = path(e, &["account", "quota_groups"]) {
+        for group in groups {
+            if !group.is_object() {
+                continue;
+            }
+            let (group_name, windows): (&str, Vec<&Value>) = match group.get("windows") {
+                Some(Value::Array(ws)) => (
+                    group.get("name").and_then(Value::as_str).unwrap_or(""),
+                    ws.iter().collect(),
+                ),
+                _ if group
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()) =>
+                {
+                    (
+                        group.get("group").and_then(Value::as_str).unwrap_or(""),
+                        vec![group],
+                    )
+                }
+                _ => continue,
+            };
+            for win in windows {
+                if !win.is_object() {
+                    continue;
+                }
+                let raw_reset = win.get("reset_at");
+                let ms = parse_reset_ms(raw_reset);
+                if !ms.is_finite() || ms <= now {
+                    continue;
+                }
+                push_min(&mut earliest, raw_reset);
+                let period = gemini_window_period(win);
+                let id = win.get("id").and_then(Value::as_str).unwrap_or("");
+                if period == Some("weekly") {
+                    let shared = id.eq_ignore_ascii_case("gemini-weekly")
+                        || (!is_dedicated(group_name) && !is_dedicated(id));
+                    if shared {
+                        push_min(&mut weekly_shared, raw_reset);
+                    } else {
+                        push_min(&mut weekly_any, raw_reset);
+                    }
+                } else if period != Some("5h") && ms - now > LONG_HORIZON_MS {
+                    if !is_dedicated(group_name) && !is_dedicated(id) {
+                        push_min(&mut long_shared, raw_reset);
+                    } else {
+                        push_min(&mut long_any, raw_reset);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ms) = weekly_shared.or(weekly_any) {
+        return Some(ms);
+    }
+
+    if let Some(Value::Array(qs)) = at(account, "quotas") {
+        for q in qs {
+            let ms = parse_reset_ms(q.get("reset_at"));
+            if !ms.is_finite() || ms <= now {
+                continue;
+            }
+            push_min(&mut earliest, q.get("reset_at"));
+            if ms - now > LONG_HORIZON_MS {
+                let model = q.get("model").and_then(Value::as_str).unwrap_or("");
+                if model.to_ascii_lowercase().starts_with("gemini-") && !is_dedicated(model) {
+                    push_min(&mut long_shared, q.get("reset_at"));
+                } else {
+                    push_min(&mut long_any, q.get("reset_at"));
+                }
+            }
+        }
+    }
+    if let Some(ms) = long_shared.or(long_any) {
+        return Some(ms);
+    }
+
+    push_min(&mut earliest, path(e, &["account", "quota", "reset_at"]));
+    push_min(&mut earliest, env.get("quota_reset_at"));
+    push_min(&mut earliest, env.get("reset_at"));
+    earliest
+}
+
+/// `resolveCredentialScheduleLevel({ manualLevel, unified, resetAt, resetPriority })` → `(level, mode)`.
+pub fn resolve_credential_schedule_level_with_reset(
     manual: Option<&Value>,
     unified: Option<&Value>,
+    explicit_reset_ms: Option<f64>,
+    fallback_reset_ms: Option<f64>,
     reset_priority: bool,
     now: f64,
 ) -> (f64, &'static str) {
@@ -969,13 +1204,28 @@ pub fn resolve_credential_schedule_level(
     if !reset_priority {
         return (1.0, "auto");
     }
-    let reset = weekly_reset_at(unified, now);
-    let reset_ms = parse_reset_ms(Some(&reset));
-    if !reset_ms.is_finite() || reset_ms <= now {
-        return (1.0, "auto");
-    }
-    let full_days = ((reset_ms - now) / 86_400_000.0).floor();
-    ((7.0 - full_days).clamp(1.0, 7.0), "auto")
+    let reset_ms = explicit_reset_ms
+        .filter(|ms| ms.is_finite() && *ms > now)
+        .or_else(|| {
+            let u = weekly_reset_at(unified, now);
+            let ms = parse_reset_ms(Some(&u));
+            (ms.is_finite() && ms > now).then_some(ms)
+        })
+        .or_else(|| fallback_reset_ms.filter(|ms| ms.is_finite() && *ms > now));
+    (
+        automatic_schedule_level_from_ms(reset_ms, reset_priority, now),
+        "auto",
+    )
+}
+
+/// `resolveCredentialScheduleLevel({ manualLevel, unified, resetPriority })` → `(level, mode)`.
+pub fn resolve_credential_schedule_level(
+    manual: Option<&Value>,
+    unified: Option<&Value>,
+    reset_priority: bool,
+    now: f64,
+) -> (f64, &'static str) {
+    resolve_credential_schedule_level_with_reset(manual, unified, None, None, reset_priority, now)
 }
 
 // -------------------------------------------------------------------------- slot-model-gate.mjs

@@ -64,6 +64,7 @@ import {
   vmCredDead,
   vmManuallyOff,
   vmRequestingCount,
+  vmSessionOccupancy,
 } from '@/lib/vm-status'
 import {
   sumVmLifetimeUsage,
@@ -201,6 +202,7 @@ type CardMetrics = {
   hTone: ReturnType<typeof healthSummary>['tone']
   win: Partial<Record<WindowKey, WindowReadout>>
   today: number
+  hasSeats: boolean
   seatsUsed: number | null
   seatsMax: number | null
   queue: number | null
@@ -223,6 +225,7 @@ function buildCardMetrics(
   const nonAutoId = !code && vm.id && !isAutoSlotName(vm.id) ? vm.id : ''
   const displayName =
     email || customName || nonAutoId || code || slotUnboundLabel(vm)
+  const occ = vmSessionOccupancy(vm)
   return {
     vm,
     health: h.pct,
@@ -232,9 +235,9 @@ function buildCardMetrics(
     hTone: h.tone,
     win,
     today: vmTodayStats(vm, accounts).req,
-    seatsUsed:
-      vm.gemini && vm.seats_used == null ? null : Number(vm.seats_used) || 0,
-    seatsMax: vm.seats_max == null ? null : Number(vm.seats_max),
+    hasSeats: occ !== null,
+    seatsUsed: occ ? occ.used : null,
+    seatsMax: occ ? occ.max : null,
     queue:
       vm.gemini && vm.queue_depth == null ? null : Number(vm.queue_depth) || 0,
     inflight: vm.gemini && vm.inflight == null ? null : vmRequestingCount(vm),
@@ -820,11 +823,11 @@ const HeatCard = memo(function HeatCard({
               title={`今日请求 ${fmtNum(m.today)}`}
               value={m.today}
             />
-            {m.seatsMax != null ? (
+            {m.hasSeats ? (
               <HeatStat
                 label='席'
                 title={seatTitle(vm)}
-                value={`${m.seatsUsed ?? '—'}/${m.seatsMax}`}
+                value={`${m.seatsUsed ?? '—'}/${m.seatsMax ?? '∞'}`}
                 tone={seatsFull ? 'text-[color:var(--status-warn)]' : undefined}
               />
             ) : null}
