@@ -402,6 +402,7 @@ pub struct NodeMutable {
     pub committed_leases: HashSet<LeaseId>,
     pub active_sessions: HashMap<ScopedSessionKey, u32>,
     pub active_session_machines: HashMap<ScopedSessionKey, CompactString>,
+    pub active_session_parents: HashMap<ScopedSessionKey, ScopedSessionKey>,
     pub active_primary_sessions: HashMap<ScopedSessionKey, u32>,
     pub active_subagents: HashMap<ScopedSessionKey, u32>,
     /// Sticky execution seats held across turns until idle TTL expiry (evictable via LRU when full).
@@ -549,6 +550,7 @@ impl Default for NodeMutable {
             committed_leases: HashSet::new(),
             active_sessions: HashMap::new(),
             active_session_machines: HashMap::new(),
+            active_session_parents: HashMap::new(),
             active_primary_sessions: HashMap::new(),
             active_subagents: HashMap::new(),
             held_seats: HashMap::new(),
@@ -777,7 +779,7 @@ impl NodeMutable {
             self.compute_flags(),
         );
         fast.active_sessions_count
-            .store(self.active_sessions.len() as u32, Ordering::Release);
+            .store(self.active_seat_count_unpruned(), Ordering::Release);
         fast.active_primary_sessions_count
             .store(self.active_primary_sessions.len() as u32, Ordering::Release);
         let (occ_count, oldest_idle, earliest_exp) = self.held_seat_summary_unpruned();
@@ -1391,6 +1393,16 @@ impl NodeMutable {
         self.held_seats.len() != before
     }
 
+    pub fn prune_expired_codex_recent_sessions(&mut self, now_ms: u64) -> bool {
+        let before = self.codex_recent_sessions.len();
+        if before == 0 {
+            return false;
+        }
+        self.codex_recent_sessions
+            .retain(|_, until_ms| *until_ms > now_ms);
+        self.codex_recent_sessions.len() != before
+    }
+
     pub fn upsert_held_seat(
         &mut self,
         session_key: ScopedSessionKey,
@@ -1439,8 +1451,31 @@ impl NodeMutable {
                 .is_some_and(|h| h.held_until_ms > now_ms)
     }
 
+    pub fn active_seat_count_at(&self, now_ms: u64) -> u32 {
+        self.active_sessions
+            .keys()
+            .filter(|sk| {
+                !self
+                    .active_session_parents
+                    .get(*sk)
+                    .is_some_and(|pk| self.has_seat_for(pk, now_ms))
+            })
+            .count() as u32
+    }
+
+    pub fn active_seat_count_unpruned(&self) -> u32 {
+        self.active_sessions
+            .keys()
+            .filter(|sk| {
+                !self.active_session_parents.get(*sk).is_some_and(|pk| {
+                    self.active_sessions.contains_key(pk) || self.held_seats.contains_key(pk)
+                })
+            })
+            .count() as u32
+    }
+
     pub fn occupied_seat_count_at(&self, now_ms: u64) -> u32 {
-        let mut total = self.active_sessions.len() as u32;
+        let mut total = self.active_seat_count_at(now_ms);
         for (sk, h) in &self.held_seats {
             if h.held_until_ms > now_ms && !self.active_sessions.contains_key(sk) {
                 total = total.saturating_add(1);
@@ -1504,7 +1539,7 @@ impl NodeMutable {
     }
 
     fn held_seat_summary_unpruned(&self) -> (u32, u64, u64) {
-        let mut total = self.active_sessions.len() as u32;
+        let mut total = self.active_seat_count_unpruned();
         let mut oldest_idle = u64::MAX;
         let mut earliest_exp = u64::MAX;
         for (sk, h) in &self.held_seats {
@@ -1680,7 +1715,7 @@ impl NodeMutable {
             max_concurrency: self.effective_max_concurrency(cap),
             account_in_flight: 0,
             account_max_concurrency: 0,
-            active_sessions: self.active_sessions.len() as u32,
+            active_sessions: self.active_seat_count_at(now_ms),
             occupied_seats: self.occupied_seat_count_at(now_ms),
             oldest_idle_held_ms: self.oldest_idle_held_last_seen_ms(now_ms),
             max_sessions: cap.max_sessions,
@@ -1704,7 +1739,7 @@ impl NodeMutable {
             max_concurrency: self.effective_max_concurrency(cap),
             account_in_flight: 0,
             account_max_concurrency: 0,
-            active_sessions: self.active_sessions.len() as u32,
+            active_sessions: self.active_seat_count_unpruned(),
             occupied_seats,
             oldest_idle_held_ms,
             max_sessions: cap.max_sessions,

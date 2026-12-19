@@ -893,6 +893,10 @@ pub struct LiveSessionEntry {
     pub session_id: CompactString,
     pub inflight: u32,
     pub is_primary: bool,
+    #[serde(default)]
+    pub subagents_running: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<CompactString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_until_ms: Option<u64>,
 }
@@ -927,6 +931,8 @@ pub struct LiveNodeSnapshot {
     pub max_sessions: u32,
     pub active_primary_sessions: u32,
     pub max_primary_sessions: u32,
+    #[serde(default)]
+    pub max_subagents_per_session: u32,
     pub sessions: Vec<LiveSessionEntry>,
     /// Requests currently waiting on THIS node's sticky session gate (a session pinned to
     /// this node is in-flight and later turns of the same session queue behind it).

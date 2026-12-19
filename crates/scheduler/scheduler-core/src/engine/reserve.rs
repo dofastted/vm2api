@@ -353,15 +353,18 @@ impl SchedulerEngine {
                 }
 
                 let mut need_evict_any = false;
+                let parent_has_seat = parent_key
+                    .as_ref()
+                    .is_some_and(|pk| st.has_seat_for(pk, now));
                 if cap.max_sessions > 0 {
                     let already_active = st.active_sessions.contains_key(session_key);
-                    if !already_active && (st.active_sessions.len() as u32) >= cap.max_sessions {
+                    if !already_active
+                        && !parent_has_seat
+                        && st.active_seat_count_at(now) >= cap.max_sessions
+                    {
                         return None;
                     }
-                    let has_own_seat = st.has_seat_for(session_key, now)
-                        || parent_key
-                            .as_ref()
-                            .is_some_and(|pk| st.has_seat_for(pk, now));
+                    let has_own_seat = st.has_seat_for(session_key, now) || parent_has_seat;
                     if !has_own_seat && st.occupied_seat_count_at(now) >= cap.max_sessions {
                         if !allow_lru_evict || !st.has_evictable_idle_held_seat(now, false) {
                             return None;
@@ -454,6 +457,8 @@ impl SchedulerEngine {
                             .insert(session_key.clone(), CompactString::from(mid));
                     }
                     if let Some(pk) = parent_key.as_ref() {
+                        st.active_session_parents
+                            .insert(session_key.clone(), pk.clone());
                         *st.active_subagents.entry(pk.clone()).or_insert(0) += 1;
                     } else {
                         *st.active_primary_sessions
@@ -602,6 +607,7 @@ impl SchedulerEngine {
                 if *cnt <= 1 {
                     st.active_sessions.remove(session_key);
                     st.active_session_machines.remove(session_key);
+                    st.active_session_parents.remove(session_key);
                 } else {
                     *cnt -= 1;
                 }

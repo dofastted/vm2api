@@ -41,6 +41,7 @@ impl SchedulerEngine {
             .map(|cfg| {
                 let cap = &cfg.capacity;
                 let max_primary = cap.max_primary_sessions.unwrap_or(0);
+                let max_subagents = cap.max_subagents_per_session.unwrap_or(0);
                 let effective_sub_weight = cfg.sub_weight.clamp(1, 1000);
                 let sub_weight = effective_sub_weight.min(u16::MAX as u32) as u16;
                 let main_pool = cfg.resolved_main_pool();
@@ -86,6 +87,11 @@ impl SchedulerEngine {
                             session_id: sk.session_id.clone(),
                             inflight: cnt,
                             is_primary: st.active_primary_sessions.contains_key(sk),
+                            subagents_running: st.active_subagents.get(sk).copied().unwrap_or(0),
+                            parent_session_id: st
+                                .active_session_parents
+                                .get(sk)
+                                .map(|pk| pk.session_id.clone()),
                             held_until_ms: st
                                 .held_seats
                                 .get(sk)
@@ -93,12 +99,15 @@ impl SchedulerEngine {
                                 .map(|h| h.held_until_ms),
                         })
                         .collect();
+                    let mut codex_recent_count = 0u32;
                     for (sk, h) in &st.held_seats {
                         if h.held_until_ms > now && !st.active_sessions.contains_key(sk) {
                             sessions.push(LiveSessionEntry {
                                 session_id: sk.session_id.clone(),
                                 inflight: 0,
                                 is_primary: h.is_primary,
+                                subagents_running: 0,
+                                parent_session_id: None,
                                 held_until_ms: Some(h.held_until_ms),
                             });
                         }
@@ -108,10 +117,13 @@ impl SchedulerEngine {
                             sessions.iter().map(|s| s.session_id.clone()).collect();
                         for (sid, &until_ms) in &st.codex_recent_sessions {
                             if until_ms > now && !seen.contains(sid) {
+                                codex_recent_count = codex_recent_count.saturating_add(1);
                                 sessions.push(LiveSessionEntry {
                                     session_id: sid.clone(),
                                     inflight: 0,
                                     is_primary: true,
+                                    subagents_running: 0,
+                                    parent_session_id: None,
                                     held_until_ms: Some(until_ms),
                                 });
                             }
@@ -122,9 +134,12 @@ impl SchedulerEngine {
                             .cmp(&a.inflight)
                             .then_with(|| a.session_id.cmp(&b.session_id))
                     });
-                    let occupied_sessions_count = sessions.len() as u32;
-                    let occupied_primary_count =
-                        sessions.iter().filter(|s| s.is_primary).count() as u32;
+                    let occupied_sessions_count = st
+                        .occupied_seat_count_at(now)
+                        .saturating_add(codex_recent_count);
+                    let occupied_primary_count = st
+                        .occupied_primary_seat_count_at(now)
+                        .saturating_add(codex_recent_count);
                     let mut model_cooldowns: Vec<LiveModelCooldownEntry> = st
                         .model_cooldowns
                         .iter()
@@ -170,6 +185,7 @@ impl SchedulerEngine {
                         max_sessions: cap.max_sessions,
                         active_primary_sessions: occupied_primary_count,
                         max_primary_sessions: max_primary,
+                        max_subagents_per_session: max_subagents,
                         sessions,
                         session_queue_depth: node_gate_waiters
                             .get(&cfg.node_key)
@@ -237,6 +253,7 @@ impl SchedulerEngine {
                         max_sessions: cap.max_sessions,
                         active_primary_sessions: active_sessions,
                         max_primary_sessions: max_primary,
+                        max_subagents_per_session: max_subagents,
                         sessions,
                         session_queue_depth: 0,
                         recent_rpm: 0,

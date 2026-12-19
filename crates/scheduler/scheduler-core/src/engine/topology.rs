@@ -719,7 +719,12 @@ impl SchedulerEngine {
                     let snap_cur = self.config.load();
                     let hold_ttl_ms = snap_cur
                         .get_pool(&binding.pool_id)
-                        .map(|p| p.unbound_idle_first_window_seconds.saturating_mul(1000))
+                        .filter(|p| p.session_sticky_enabled)
+                        .map(|p| {
+                            p.unbound_idle_first_window_seconds
+                                .saturating_mul(1000)
+                                .min(p.session_ttl_seconds.saturating_mul(1000))
+                        })
                         .unwrap_or(0);
                     if hold_ttl_ms > 0
                         && stick.last_seen_ms.saturating_add(hold_ttl_ms) > now

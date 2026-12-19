@@ -416,6 +416,7 @@ impl SchedulerEngine {
                     self.remove_node_codex_recent_session(&pinned_node, &s_key.session_id);
                 }
                 let allow_held_seat = hold_ttl_ms > 0
+                    && lease_snapshot.parent_session_key.is_none()
                     && (lease_snapshot.node_type != NodeType::CodexVm
                         || is_codex_recent_session_trackable(
                             lease_snapshot.session_id_source.as_deref(),
@@ -632,6 +633,9 @@ impl SchedulerEngine {
         };
 
         // Release node slot (NodeMutable lock only, never nested with SessionGate!)
+        if lease.committed && !lease.is_ephemeral_probe {
+            self.clear_held_seat_if_last_turn(&lease.node_key, &lease.session_key, lease.node_type);
+        }
         self.decrement_node_slot(&lease, failed_probe_ts);
 
         let gate_guard = lease
@@ -798,6 +802,7 @@ impl SchedulerEngine {
                         .min(pool_cfg.session_ttl_seconds.saturating_mul(1000));
                     let allow_held_seat = pool_cfg.session_sticky_enabled
                         && hold_ttl_ms > 0
+                        && lease.parent_session_key.is_none()
                         && (lease.node_type != NodeType::CodexVm
                             || is_codex_recent_session_trackable(
                                 lease.session_id_source.as_deref(),
@@ -806,7 +811,7 @@ impl SchedulerEngine {
                         self.record_node_held_seat(
                             &lease.node_key,
                             lease.session_key.clone(),
-                            lease.parent_session_key.is_none(),
+                            true,
                             now,
                             hold_ttl_ms,
                         );
@@ -833,6 +838,10 @@ impl SchedulerEngine {
                     now,
                 );
             }
+        } else if !lease.is_ephemeral_probe && lease.committed {
+            // Aborted / timed-out / errored committed lease must not leave a ghost held seat
+            // written at commit() time when no other concurrent turn owns this session on the node.
+            self.clear_held_seat_if_last_turn(&lease.node_key, &lease.session_key, lease.node_type);
         }
         self.decrement_node_slot(&lease, failed_probe_ts);
         self.try_handoff_for_node(&lease.node_key);
@@ -856,6 +865,26 @@ impl SchedulerEngine {
         );
 
         true
+    }
+
+    fn clear_held_seat_if_last_turn(
+        &self,
+        node_key: &NodeKey,
+        session_key: &ScopedSessionKey,
+        node_type: NodeType,
+    ) {
+        if let Some(rt) = self.nodes.get(node_key) {
+            let mut st = rt.inner.lock();
+            if st.active_sessions.get(session_key).copied().unwrap_or(0) <= 1 {
+                let removed = st.remove_held_seat(session_key);
+                if node_type == NodeType::CodexVm {
+                    st.remove_codex_recent_session(&session_key.session_id);
+                }
+                if removed {
+                    st.sync_fast(&rt.fast);
+                }
+            }
+        }
     }
 
     fn decrement_node_slot(&self, lease: &ActiveLease, failed_probe_at_ms: Option<u64>) {
