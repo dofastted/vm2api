@@ -959,6 +959,12 @@ fn stale_response_owner() -> GatewayError {
     }
 }
 
+fn json_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers
+}
+
 struct PooledUdsSender {
     sender: http1::SendRequest<Full<Bytes>>,
     returned_at: Instant,
@@ -1493,14 +1499,73 @@ impl CodexUdsClient {
             .as_deref()
             .map(str::trim)
             .filter(|id| !id.is_empty());
+        let same_account = match (owner.kernel_account.as_ref(), account) {
+            (None, None) => true,
+            (Some(expected), Some(actual)) => {
+                expected.account_ref == actual.account_ref
+                    && expected.env_generation == actual.env_generation
+                    && matches!((expected.binding_generation, actual.binding_generation),
+                        (Some(a), Some(b)) if a == b)
+            }
+            _ => false,
+        };
         if active.node_key != owner.node_key
             || workspace.is_none()
             || workspace != owner.account_id.as_deref()
-            || account != owner.kernel_account.as_ref()
+            || !same_account
         {
             return Err(stale_response_owner());
         }
         Ok(())
+    }
+
+    async fn dedicated_credential_workspace(
+        &self,
+        vm: &VmRuntimeRecord,
+    ) -> Result<Option<CompactString>, GatewayError> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let path = self
+            .project_root
+            .join("vms")
+            .join(&vm.vm_id)
+            .join("codex-credentials.json");
+        // Remote slots can keep credentials exclusively on the node. Where a local
+        // copy exists, bypass the fleet cache: its watcher can lag a credential swap.
+        let bytes = match tokio::fs::read(path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(stale_response_owner()),
+        };
+        let file: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| stale_response_owner())?;
+        // Match the dedicated kernel's first usable account and workspace precedence.
+        let account = file["accounts"]
+            .as_array()
+            .ok_or_else(stale_response_owner)?
+            .iter()
+            .find(|account| {
+                account["access_token"]
+                    .as_str()
+                    .is_some_and(|token| !token.trim().is_empty())
+            })
+            .ok_or_else(stale_response_owner)?;
+        let workspace = |value: &serde_json::Value| {
+            value["chatgpt_account_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(CompactString::from)
+        };
+        let id = workspace(account).or_else(|| {
+            ["id_token", "access_token"].into_iter().find_map(|key| {
+                let payload = account[key].as_str()?.split('.').nth(1)?;
+                let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+                let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+                workspace(&claims["https://api.openai.com/auth"])
+            })
+        });
+        id.map(Some).ok_or_else(stale_response_owner)
     }
 
     /// Keep the actual account generation visible to the caller, including after a safe retry.
@@ -1604,11 +1669,30 @@ impl CodexUdsClient {
             let payload = serde_json::to_vec(prepared_envelope)
                 .map_err(|e| GatewayError::Upstream(format!("serialize codex envelope: {e}")))?;
             self.verify_response_owner(vm, owner, prepared_envelope.account.as_ref())?;
+            let dedicated = owner.filter(|_| !shared);
+            let credential = if let Some(owner) = dedicated {
+                let credential = self.dedicated_credential_workspace(vm).await?;
+                if credential.is_some() && credential != owner.account_id {
+                    return Err(stale_response_owner());
+                }
+                credential
+            } else {
+                None
+            };
+            let connection = self.checkout_or_dial_vm(vm, &target.socket_path).await?;
+            if dedicated.is_some() && self.dedicated_credential_workspace(vm).await? != credential {
+                return Err(stale_response_owner());
+            }
+            // A gate handshake or pooled sender checkout can outlive the slot binding.
+            // Keep the original target/token and leave no await before send_request.
+            self.verify_response_owner(vm, owner, prepared_envelope.account.as_ref())?;
             let mut resp = self
-                .send_uds_post_bytes_resolved(
-                    vm,
+                .send_uds_request_on_connection(
+                    connection,
                     &target,
+                    Method::POST,
                     path,
+                    json_headers(),
                     Bytes::from(payload),
                     first_byte_timeout,
                     stream_idle_timeout,
@@ -2781,14 +2865,12 @@ impl CodexUdsClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
     ) -> Result<CodexUpstreamResponse, GatewayError> {
-        let mut hdrs = HeaderMap::new();
-        hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         self.send_uds_request_resolved(
             vm,
             target,
             Method::POST,
             path,
-            hdrs,
+            json_headers(),
             payload_bytes,
             first_byte_timeout,
             stream_idle_timeout,
@@ -2808,10 +2890,34 @@ impl CodexUdsClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
     ) -> Result<CodexUpstreamResponse, GatewayError> {
+        let connection = self.checkout_or_dial_vm(vm, &target.socket_path).await?;
+        self.send_uds_request_on_connection(
+            connection,
+            target,
+            method,
+            path,
+            extra_headers,
+            payload_bytes,
+            first_byte_timeout,
+            stream_idle_timeout,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_uds_request_on_connection(
+        &self,
+        (mut sender, via_direct_gate): (http1::SendRequest<Full<Bytes>>, bool),
+        target: &ResolvedCodexTarget,
+        method: Method,
+        path: &str,
+        extra_headers: HeaderMap,
+        payload_bytes: Bytes,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) -> Result<CodexUpstreamResponse, GatewayError> {
         let sock_path = &target.socket_path;
         let token_opt = target.token.as_deref();
-
-        let (mut sender, via_direct_gate) = self.checkout_or_dial_vm(vm, sock_path).await?;
         let mut req_builder = Request::builder()
             .method(&method)
             .uri(path)

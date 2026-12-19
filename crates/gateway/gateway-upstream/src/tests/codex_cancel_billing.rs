@@ -317,11 +317,21 @@ fn responses_sse_request(request_id: &str) -> UnifiedRequestContext {
 
 #[tokio::test]
 async fn codex_uds_continuation_rejects_workspace_swap_before_generation_retry() {
+    check_shared_continuation(&[
+        (409, "account_generation_mismatch", true),
+        (404, "account_not_found", true),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn codex_uds_continuation_rejects_missing_binding_generation() {
+    check_shared_continuation(&[(404, "account_not_found", false)]).await;
+}
+
+async fn check_shared_continuation(cases: &[(u16, &'static str, bool)]) {
     use serde_json::{Value, json};
-    for (status, code) in [
-        (409, "account_generation_mismatch"),
-        (404, "account_not_found"),
-    ] {
+    for &(status, code, with_binding) in cases {
         let root = PathBuf::from("/tmp").join(uuid::Uuid::new_v4().simple().to_string());
         let run = root.join("vms/run");
         std::fs::create_dir_all(&run).unwrap();
@@ -341,8 +351,17 @@ async fn codex_uds_continuation_rejects_workspace_swap_before_generation_retry()
                         let mut response = Response::builder();
                         let body = if accounts {
                             // The kernel swaps to W2 while the fleet still reports W1.
-                            let generation = if posts.len() < 2 { 1 } else { 2 };
-                            json!({"accounts":[{"ref":"cvm-cancel-1", "env_generation":generation, "binding_generation":generation}]}).to_string()
+                            let generation = if with_binding && posts.len() >= 2 {
+                                2
+                            } else {
+                                1
+                            };
+                            let mut account =
+                                json!({"ref":"cvm-cancel-1", "env_generation":generation});
+                            if with_binding {
+                                account["binding_generation"] = json!(generation);
+                            }
+                            json!({"accounts":[account]}).to_string()
                         } else {
                             posts.push(serde_json::from_slice::<Value>(&bytes).unwrap());
                             if posts.len() == 1 {
@@ -382,10 +401,15 @@ async fn codex_uds_continuation_rejects_workspace_swap_before_generation_retry()
             assert!(String::from_utf8_lossy(&error.body).contains("previous_response_not_found"));
         }
         let posts = posts.lock().unwrap();
-        assert_eq!(posts.len(), 2);
-        assert_eq!(posts[1]["account"]["env_generation"], 1);
-        assert_eq!(posts[1]["account"]["binding_generation"], 1);
-        assert!(posts[1]["body"]["input"].to_string().contains("hello"));
+        if with_binding {
+            assert_eq!(posts.len(), 2);
+            assert_eq!(posts[1]["account"]["env_generation"], 1);
+            assert_eq!(posts[1]["account"]["binding_generation"], 1);
+            assert!(posts[1]["body"]["input"].to_string().contains("hello"));
+        } else {
+            assert_eq!(posts.len(), 1);
+            assert!(posts[0]["account"].get("binding_generation").is_none());
+        }
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
