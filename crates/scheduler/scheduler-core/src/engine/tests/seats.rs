@@ -294,3 +294,95 @@ async fn stand_in_survives_restart_and_home_return_clears_it() {
         assert_eq!(holds(current), [1, 0]);
     }
 }
+
+#[tokio::test]
+async fn heartbeat_keeps_long_stream_and_idle_ttl_starts_at_success() {
+    for (ttl, elapsed) in [(60, 61_000), (2, 1_450)] {
+        let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
+        let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+        let mut cfg = boot(1);
+        cfg.config_snapshot.pools[0].session_ttl_seconds = ttl;
+        engine.bootstrap(cfg.clone());
+        let lease = engine.acquire(request("A", "P", None)).await.unwrap();
+        engine.commit(scheduler_proto::CommitRequest {
+            lease_id: lease.lease_id.clone(),
+        });
+        if ttl == 60 {
+            for _ in 0..4 {
+                clock.advance_ms(elapsed / 4);
+                assert_eq!(
+                    engine
+                        .heartbeat(scheduler_proto::HeartbeatRequest {
+                            controller_epoch: "ep-1".into(),
+                            lease_ids: vec![lease.lease_id.clone()]
+                        })
+                        .renewed,
+                    1
+                );
+                engine.reap_expired();
+            }
+        } else {
+            clock.advance_ms(elapsed);
+        }
+        engine.release(ReleaseRequest {
+            lease_id: lease.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+        assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 1);
+        clock.advance_ms(800);
+        cfg.active_sticky_bindings = engine
+            .drain_persistence(DrainRequest::default())
+            .unwrap()
+            .sticky_upserts;
+        let row = &cfg.active_sticky_bindings[0];
+        assert_eq!(row.expires_at_ms - row.idle_since_ms.unwrap(), ttl * 1000);
+        let restored = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+        restored.bootstrap(cfg);
+        assert_eq!(restored.live_snapshot().nodes[0].held_sessions, 1);
+        clock.advance_ms(ttl.min(30) * 1000 - 800);
+        restored.reap_expired();
+        assert_eq!(restored.live_snapshot().nodes[0].held_sessions, 0);
+    }
+}
+
+#[tokio::test]
+async fn release_waits_for_commit_to_publish_sticky() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(boot(1));
+    let lease = engine.acquire(request("A", "P", None)).await.unwrap();
+    let (paused, ready) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let (done, released) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let engine = &engine;
+        let id = lease.lease_id.clone();
+        scope.spawn(move || {
+            engine.commit_with_hook(scheduler_proto::CommitRequest { lease_id: id }, || {
+                paused.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            })
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        scope.spawn(move || {
+            done.send(engine.release(ReleaseRequest {
+                lease_id: lease.lease_id,
+                outcome: ReleaseOutcome::Ok,
+                ..Default::default()
+            }))
+            .unwrap()
+        });
+        let premature = released.recv_timeout(Duration::from_millis(100));
+        resume.send(()).unwrap();
+        assert!(premature.is_err());
+        assert!(
+            released
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .released
+        );
+    });
+    assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 1);
+}

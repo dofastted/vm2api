@@ -102,6 +102,7 @@ impl SchedulerEngine {
         };
 
         let lease = ActiveLease {
+            lifecycle: Default::default(),
             lease_id: slot.lease_id.clone(),
             request_id: req.request_id.clone(),
             attempt_no: req.attempt_no,
@@ -246,7 +247,20 @@ impl SchedulerEngine {
     /// bindings, committing daily session reservation, updating O(1) recent-session cache,
     /// and clearing Sink/failures.
     pub fn commit(&self, req: CommitRequest) -> CommitResponse {
+        self.commit_with_hook(req, || {})
+    }
+
+    pub(super) fn commit_with_hook(
+        &self,
+        req: CommitRequest,
+        before_publish: impl FnOnce(),
+    ) -> CommitResponse {
         let now = self.now_ms();
+        let lifecycle = self
+            .leases
+            .get(&req.lease_id)
+            .map(|lease| lease.lifecycle.clone());
+        let _publishing = lifecycle.as_ref().map(|lock| lock.lock());
         let (lease_snapshot, already_committed) = match self.leases.get_mut(&req.lease_id) {
             Some(mut entry) => {
                 let already = entry.committed;
@@ -272,6 +286,7 @@ impl SchedulerEngine {
             };
         }
 
+        before_publish();
         // Clear node Sink, consecutive failures, and expired/probed cooldown state on confirmed success.
         let mut cleared_cooldown = false;
         if let Some(rt) = self.nodes.get(&lease_snapshot.node_key) {
@@ -575,13 +590,19 @@ impl SchedulerEngine {
         ReleaseResponse { ok: true, released }
     }
 
+    fn take_lease(&self, lease_id: &str) -> Option<ActiveLease> {
+        let lifecycle = self.leases.get(lease_id)?.lifecycle.clone();
+        let _published = lifecycle.lock();
+        self.leases.remove(lease_id).map(|(_, lease)| lease)
+    }
+
     /// Release ONLY the node concurrency/session slot while extracting the immutable
     /// `(gate_key, gate_token)` back into a live `GateHoldGuard` for `/schedule/switch`.
     pub(super) fn release_node_slot_keeping_gate(
         &self,
         lease_id: &str,
     ) -> Result<(ActiveLease, Option<GateHoldGuard>), ScheduleError> {
-        let Some((_, lease)) = self.leases.remove(lease_id) else {
+        let Some(lease) = self.take_lease(lease_id) else {
             return Err(ScheduleError::LeaseNotFound(format!(
                 "lease '{lease_id}' not found"
             )));
@@ -631,7 +652,7 @@ impl SchedulerEngine {
         failure: Option<&FailureReport>,
         ttft_ms: Option<u64>,
     ) -> bool {
-        let Some((_, lease)) = self.leases.remove(lease_id) else {
+        let Some(lease) = self.take_lease(lease_id) else {
             return false;
         };
 
@@ -781,9 +802,29 @@ impl SchedulerEngine {
                             return None;
                         }
                         stick.idle_since_ms = Some(now);
+                        stick.last_seen_ms = now;
+                        stick.expires_at_ms =
+                            now.saturating_add(pool?.session_ttl_seconds.saturating_mul(1000));
                         Some(stick.to_dto(&lease.session_key))
                     });
                 if let Some(dto) = dto {
+                    self.record_latest_session_stick(
+                        dto.model_family,
+                        &dto.api_key_id,
+                        &dto.identity_id,
+                        &dto.pool_id,
+                        &dto.node_key,
+                        dto.generation,
+                        now,
+                        dto.expires_at_ms,
+                    );
+                    self.record_node_recent_session(
+                        &lease.node_key,
+                        &lease.session_key,
+                        lease.machine_id.as_deref(),
+                        now,
+                        dto.expires_at_ms,
+                    );
                     self.record_node_held_seat(
                         &lease.node_key,
                         lease.session_key.clone(),

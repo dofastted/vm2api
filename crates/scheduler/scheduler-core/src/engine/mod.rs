@@ -529,7 +529,15 @@ impl SchedulerEngine {
 
         self.idempotency.retain(|_, v| now <= v.expires_at_ms);
         self.poison_tracker.retain(|_, v| now <= v.expires_at_ms);
-        self.session_sticks.retain(|_, v| now <= v.expires_at_ms);
+        // Release removes the lease before publishing the new idle start. The node
+        // still owns the turn until both operations are complete.
+        self.session_sticks.retain(|key, stick| {
+            now <= stick.expires_at_ms
+                || self
+                    .nodes
+                    .get(stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node))
+                    .is_some_and(|node| node.inner.lock().active_sessions.contains_key(key))
+        });
         self.session_latest_stick
             .retain(|_, v| now <= v.expires_at_ms);
         self.machine_sticks.retain(|_, v| now <= v.expires_at_ms);
