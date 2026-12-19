@@ -43,12 +43,6 @@ impl UnifiedInflightGuard {
         }
     }
 
-    pub(super) fn refresh(&self) {
-        if let Some(meta) = self.meta.lock().as_ref() {
-            self.log_sink.mark_inflight(meta.request_id.as_str(), meta);
-        }
-    }
-
     pub(super) fn clear_now(&mut self) {
         if let Some(meta) = self.meta.lock().take() {
             self.log_sink.clear_inflight(meta.request_id.as_str());
@@ -63,7 +57,7 @@ impl Drop for UnifiedInflightGuard {
 }
 
 /// RAII background heartbeat keeping an acquired scheduler lease AND Redis `live:req:{id}` TTL
-/// alive across long pre-TTFB waits (up to 600s) and non-streaming upstream body reads.
+/// alive through pre-TTFB, upstream reads and downstream backpressure.
 pub(super) struct ActiveLeaseHeartbeatGuard {
     pub(super) handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -156,8 +150,6 @@ impl StreamKeepalive {
         &mut self,
         read: impl Future<Output = T>,
         tx: &mpsc::Sender<Bytes>,
-        lease_heartbeat: &mut tokio::time::Interval,
-        mut renew: impl FnMut(),
         mut target: KeepaliveTarget<'_>,
     ) -> Result<T, ()> {
         tokio::pin!(read);
@@ -165,7 +157,6 @@ impl StreamKeepalive {
             tokio::select! {
                 biased;
                 _ = tx.closed() => return Err(()),
-                _ = lease_heartbeat.tick() => renew(),
                 _ = self.tick() => {
                     match &mut target {
                         KeepaliveTarget::Raw(processor, protocol, ua) => {

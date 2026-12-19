@@ -49,6 +49,13 @@ async fn usage_logs(
     let filters = usage_log_filters(&auth, &q);
     match list_batch(&d, &filters).await {
         Ok(data) => json(StatusCode::OK, &ok(data)),
+        Err(vm2_store::StoreError::Rejected {
+            code: "cursor_expired",
+            message,
+        }) => json(
+            StatusCode::BAD_REQUEST,
+            &crate::response::fail_body("cursor_expired", &message),
+        ),
         Err(e) => store_failed(&e),
     }
 }
@@ -96,7 +103,8 @@ pub async fn list_batch(
     d: &UsageDeps,
     filters: &serde_json::Map<String, Value>,
 ) -> vm2_store::Result<Value> {
-    use vm2_store::jscompat_local::{to_js_string, truthy};
+    use crate::live_logs::{PageKeys, in_page, page_key, resume_page};
+    use vm2_store::jscompat_local::to_js_string;
     let limit = {
         let v = filters
             .get("limit")
@@ -108,39 +116,98 @@ pub async fn list_batch(
     };
     let now = d.store.now_ms();
     let view = d.store.usage_logs_view(Some(d.muted()));
+    let mut query = filters.clone();
+    let snapshot = resume_page(d, &mut query)?;
+    let filters = &query;
     let (sessions, raw_live, owner_keys) = session_context(d, &view, filters, true, now).await?;
-    let page = view.list_batch_with_sessions(filters, &sessions).await?;
-    let pg_ids: std::collections::HashSet<String> = page
-        .rows
-        .iter()
-        .filter_map(|r| r.get("request_id").filter(|v| truthy(v)).map(to_js_string))
-        .collect();
-    let mut filtered_live: Vec<(Value, Value)> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
     let muted = d.muted();
-    for e in raw_live {
-        let id = e
-            .get("request_id")
-            .filter(|v| truthy(v))
-            .map(to_js_string)
-            .unwrap_or_default();
-        if id.is_empty() || pg_ids.contains(&id) || seen.contains(&id) {
-            continue;
-        }
-        let Some(row) =
-            crate::live_logs::match_with_sessions(&e, filters, &muted, now, &owner_keys, &sessions)
-        else {
+    let mut candidates = std::collections::HashMap::new();
+    for entry in raw_live {
+        let Some(id) = entry.get("request_id").and_then(Value::as_str) else {
             continue;
         };
-        if crate::live_logs::in_page(&row, filters, page.next_cursor.as_ref()) {
-            seen.insert(id);
-            filtered_live.push((e, row));
+        if snapshot.as_ref().is_some_and(|keys| !keys.contains_key(id)) {
+            continue;
+        }
+        if let Some(row) = crate::live_logs::match_with_sessions(
+            &entry,
+            filters,
+            &muted,
+            now,
+            &owner_keys,
+            &sessions,
+        ) {
+            candidates.insert(id.to_owned(), (entry, row));
         }
     }
-    filtered_live.sort_by(|(_, a), (_, b)| {
-        crate::live_logs::page_key(b).cmp(&crate::live_logs::page_key(a))
+    let ids = match &snapshot {
+        Some(keys) => keys
+            .iter()
+            .filter(|(_, (at, flight, id))| in_page((at, *flight, id), filters, None))
+            .map(|(req, _)| req.clone())
+            .collect(),
+        None => candidates.keys().cloned().collect(),
+    };
+    // Probe before reading history so a concurrent insert is either in PG or pinned
+    // at the position seen in the live snapshot, never between the two reads.
+    let persisted = view
+        .persisted_live_rows(filters, ids, snapshot.is_some())
+        .await?;
+    let mut completed = HashSet::new();
+    // Ownership was checked by SQL, including API keys when no live entries remain.
+    let mut scoped = filters.clone();
+    scoped.remove("owner_user_id");
+    for entry in persisted {
+        let Some(id) = entry.get("request_id").and_then(Value::as_str) else {
+            continue;
+        };
+        candidates.remove(id);
+        if snapshot.is_some() {
+            if let Some(row) = crate::live_logs::match_with_sessions(
+                &entry,
+                &scoped,
+                &muted,
+                now,
+                &owner_keys,
+                &sessions,
+            ) {
+                completed.insert(id.to_owned());
+                candidates.insert(id.to_owned(), (entry, row));
+            }
+        }
+    }
+    let keys = snapshot.unwrap_or_else(|| {
+        let mut keys = PageKeys::new();
+        for (req, (_, row)) in &candidates {
+            let (at, flight, id) = page_key(row, &keys);
+            keys.insert(req.clone(), (at.to_owned(), flight, id.to_owned()));
+        }
+        keys
     });
+    let pinned: Vec<_> = keys.keys().cloned().collect();
+    let mut page = view
+        .list_batch_excluding(filters, &sessions, &pinned)
+        .await?;
+    let mut filtered_live: Vec<_> = candidates
+        .into_values()
+        .filter(|(_, row)| in_page(page_key(row, &keys), filters, page.next_cursor.as_ref()))
+        .collect();
+    filtered_live.sort_by(|(_, a), (_, b)| page_key(b, &keys).cmp(&page_key(a, &keys)));
     filtered_live.truncate(limit + 1);
+    let completed_rows: Vec<_> = filtered_live
+        .extract_if(.., |(_, row)| {
+            row["request_id"]
+                .as_str()
+                .is_some_and(|id| completed.contains(id))
+        })
+        .map(|(_, row)| row)
+        .collect();
+    if !completed_rows.is_empty() {
+        let conn = d.store.db().heavy().await?;
+        page.attempts
+            .extend(UsageLogsView::page_attempts(&conn, &completed_rows).await?);
+        page.rows.extend(completed_rows);
+    }
     let mut ids = logview::page_name_ids(&page.rows, &page.attempts);
     for (e, _) in &filtered_live {
         let live = e.get("_live");
@@ -184,18 +251,12 @@ pub async fn list_batch(
         .next_cursor
         .map(|c| json!({ "createdAt": c.created_at, "id": c.id }))
         .unwrap_or(Value::Null);
-    if filtered_live.is_empty() {
-        return Ok(json!({ "logs": logs, "nextCursor": cursor, "hasMore": page.has_more }));
-    }
-    Ok(crate::live_logs::merge_page(
-        logs,
-        &filtered_live,
-        &names,
-        limit,
-        cursor,
-        page.has_more,
-        now,
-    ))
+    logs.extend(
+        filtered_live
+            .iter()
+            .map(|(entry, row)| crate::live_logs::live_entry_to_row(entry, &names, now, row)),
+    );
+    crate::live_logs::merge_page(d, logs, &keys, limit, cursor, page.has_more)
 }
 
 #[cfg(test)]
@@ -328,12 +389,30 @@ mod tests {
             let page = list_batch(&d, filters.as_object().unwrap()).await.unwrap();
             assert_eq!(page["logs"][0]["requestId"], id);
             assert_eq!(page["hasMore"], id != "H");
-            if id != "H" {
+            if id == "L2" {
                 assert_eq!(page["logs"][0]["durationMs"], 300_001);
+                // Both the emitted and the pending request move above the boundary.
+                // Keep L2 in the gateway snapshot to simulate delayed removal.
+                d.live.finish("L1", None, d.store.now_ms());
+                d.store.db().heavy().await.unwrap().execute(
+                    "INSERT INTO usage_logs (id, request_id, created_at, user_id, session_id, status) VALUES
+                    ('done1','L1',$1,'A','C',200), ('done2','L2',$1,'A','C',200)",
+                    &[&d.store.now_iso()],
+                ).await.unwrap();
+            } else {
+                assert_eq!(page["logs"][0]["inFlight"], false);
             }
             filters["cursor_created_at"] = page["nextCursor"]["createdAt"].clone();
             filters["cursor_id"] = page["nextCursor"]["id"].clone();
         }
+        assert_eq!(
+            list(json!({"owner_user_id":"A","session_id":"S"})).await,
+            [
+                json!(["L2", false]),
+                json!(["L1", false]),
+                json!(["H", false])
+            ]
+        );
         clock.advance(300_001);
         assert_eq!(d.live.inflight_count(d.store.now_ms()), 1); // only the gateway's foreign request
         conn.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))

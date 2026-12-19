@@ -9,6 +9,8 @@
  * Shape: `web/src/types/panel-usage-logs.ts`.
  */
 
+import { createHash } from 'node:crypto'
+import { BoundedLruCache } from '../../cache/cache-client.mjs'
 import { getDb, isDbOpen } from '../database.mjs'
 import { resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { getCacheRuntime } from '../../cache/index.mjs'
@@ -39,6 +41,8 @@ const LIST_LIMIT_DEFAULT = 50
 const LIST_LIMIT_MAX = 100
 // A live cursor precedes every persisted row with the same timestamp.
 const INFLIGHT_CURSOR = '~inflight:'
+const PAGE_TTL_MS = 900_000
+const localPages = new BoundedLruCache(128)
 /** Rows read per round trip when classes must be filtered in JS. */
 const SCAN_CHUNK = 500
 /** Rows one list call may read before handing the cursor back to the client. */
@@ -879,6 +883,11 @@ function buildFilter(filters, defaultMuted, { splitOr = false, pg = false, sessi
     params.push(val)
     return pg ? `$${params.length}` : '?'
   }
+  if (filters._pinned?.length) {
+    const ids = filters._pinned
+    const exclude = pg ? `<> ALL(${bind(ids)}::text[])` : `NOT IN (${ids.map(bind).join(',')})`
+    where.push(`(request_id IS NULL OR request_id ${exclude})`)
+  }
   let orSplit = null
   const own = pg ? ownerPredPg(filters.owner_user_id, params.length + 1) : ownerPred(filters.owner_user_id)
   if (own.sql) {
@@ -1705,6 +1714,23 @@ export class UsageLogsView {
     }
   }
 
+  async _pageAttempts(pool, rows) {
+    const ids = uniq(rows.map((row) => row.request_id))
+    if (!ids.length) return []
+    if (pool) {
+      const result = await pool.query(
+        'SELECT * FROM request_attempts WHERE request_id = ANY($1::text[]) ORDER BY request_id, attempt_no',
+        [ids.map(String)],
+      )
+      return result.rows
+    }
+    return this.db
+      .prepare(
+        `SELECT * FROM request_attempts WHERE request_id IN (${placeholders(ids)}) ORDER BY request_id, attempt_no`,
+      )
+      .all(...ids)
+  }
+
   async _listBatchPgAsync(pgPool, filters = {}) {
     const limit = clampInt(filters.limit, 1, LIST_LIMIT_MAX, LIST_LIMIT_DEFAULT)
     const sessions =
@@ -1804,15 +1830,7 @@ export class UsageLogsView {
     }
 
     const { page, nextCursor, hasMore } = finalizeListPage(matches, limit, exhausted, lastScanned)
-    const requestIds = uniq(page.map((r) => r.request_id))
-    let attempts = []
-    if (requestIds.length) {
-      const attRes = await pgPool.query(
-        'SELECT * FROM request_attempts WHERE request_id = ANY($1::text[]) ORDER BY request_id, attempt_no',
-        [requestIds.map(String)],
-      )
-      attempts = attRes?.rows || []
-    }
+    let attempts = await this._pageAttempts(pgPool, page)
     if (attempts.length === 0 && evidenceAttempts.length > 0) {
       attempts = evidenceAttempts
     }
@@ -1837,6 +1855,17 @@ export class UsageLogsView {
     { baseLoader = null, cache = this._cache, now = Date.now(), pgPool = this._pgPool } = {},
   ) {
     const limit = clampInt(filters.limit, 1, LIST_LIMIT_MAX, LIST_LIMIT_DEFAULT)
+    const runtime = resolveCacheRuntime(cache)
+    const client = runtime?.client ?? runtime?.liveLogs?.cache
+    const token = /^~page:([a-f0-9]{64}):/.exec(filters.cursor_id || '')
+    let snapshot = null
+    if (token) {
+      const key = `log-page:${token[1]}`
+      const saved = localPages.get(key).value ?? (await client?.get(key))?.value
+      if (!saved) throw new Error('usage log cursor expired')
+      snapshot = new Map(saved)
+      filters = { ...filters, cursor_id: filters.cursor_id.slice(token[0].length) }
+    }
     const cursorId = String(filters.cursor_id || '')
     const cursor =
       filters.cursor_created_at && cursorId
@@ -1847,63 +1876,71 @@ export class UsageLogsView {
           }
         : null
     const pool = this._resolvePgPool(pgPool)
-
-    const loadBase = async (sessions) => {
-      const rawFilters = { ...filters, _rawRows: true, _sessions: sessions }
-      if (typeof baseLoader === 'function') return baseLoader(rawFilters)
-      if (pool) return this._listBatchPgAsync(pool, rawFilters)
-      return this.listBatch(rawFilters)
+    const { live, getOwnerKeyIds, sessions } = await this._liveContext(filters, pool, cache, now, true)
+    const candidates = new Map()
+    const add = (entry, persisted = false) => {
+      const id = entry?.request_id
+      if (!id || (snapshot && !snapshot.has(id))) return
+      const row = matchAndNormalizeLiveEntry(entry, filters, this.mutedErrorClasses, { now, getOwnerKeyIds, sessions })
+      if (row) candidates.set(id, { entry, row, persisted })
     }
+    for (const entry of live) add(entry)
 
-    // Only a session query needs mappings before it can fetch its PG page.
-    const context = this._liveContext(filters, pool, cache, now, true)
-    const [baseRes, { live: rawLiveEntries, getOwnerKeyIds, sessions }] = await Promise.all([
-      filters.session_id || filters.session_key ? context.then(({ sessions }) => loadBase(sessions)) : loadBase(null),
-      context,
-    ])
-
-    // Deduplicate against persisted PG page request_ids BEFORE filtering/normalizing live
-    // entries, and keep each normalized row so the merge never enriches twice.
-    const pgRequestIds = new Set()
-    if (baseRes && baseRes._rawRows === true) {
-      for (const r of Array.isArray(baseRes.rows) ? baseRes.rows : []) {
-        const reqId = String(r?.request_id || '')
-        if (reqId) pgRequestIds.add(reqId)
-      }
-    } else {
-      for (const r of Array.isArray(baseRes?.logs) ? baseRes.logs : []) {
-        const reqId = String(r?.requestId || r?.request_id || '')
-        if (reqId) pgRequestIds.add(reqId)
+    // Probe the tenant's full history before the keyset read. A persisted row wins
+    // even when the cursor or a display filter puts it outside the current page.
+    const ids = [...(snapshot ?? candidates).keys()].filter(
+      (id) => !snapshot || !cursor || comparePageRows(snapshot.get(id), cursor) > 0,
+    )
+    if (ids.length) {
+      const owner = pool ? ownerPredPg(filters.owner_user_id, 1) : ownerPred(filters.owner_user_id)
+      const params = [...owner.params]
+      const predicate = pool ? `= ANY($${params.push(ids)}::text[])` : `IN (${placeholders(ids)})`
+      const sql = `SELECT ${snapshot ? '*' : 'request_id'} FROM usage_logs WHERE ${owner.sql ? `(${owner.sql}) AND ` : ''}request_id ${predicate}`
+      const persisted = pool ? (await pool.query(sql, params)).rows : this.db.prepare(sql).all(...params, ...ids)
+      for (const entry of persisted) {
+        candidates.delete(entry.request_id)
+        if (snapshot) add(entry, true)
       }
     }
-
-    const filteredLive = []
-    if (rawLiveEntries.length) {
-      const seenLive = new Set()
-      for (const entry of rawLiveEntries) {
-        const reqId = String(entry?.request_id || '')
-        if (!reqId || pgRequestIds.has(reqId) || seenLive.has(reqId)) continue
-        const normalizedRow = matchAndNormalizeLiveEntry(entry, filters, this.mutedErrorClasses, {
-          now,
-          getOwnerKeyIds,
-          sessions,
-        })
-        if (!normalizedRow) continue
-        if (cursor && comparePageRows(normalizedRow, cursor) <= 0) continue
-        // A partially scanned DB page may still have unseen matches before older live rows.
-        if (baseRes?.nextCursor && comparePageRows(normalizedRow, baseRes.nextCursor) > 0) continue
-        seenLive.add(reqId)
-        filteredLive.push({ entry, row: normalizedRow })
-      }
-      filteredLive.sort((a, b) => comparePageRows(a.row, b.row))
-      filteredLive.splice(limit + 1)
+    // Freeze positions only. Payloads, status and tenant visibility are evaluated anew on every page.
+    const keys =
+      snapshot ??
+      new Map(
+        [...candidates].map(([req, { row }]) => [
+          req,
+          {
+            createdAt: row.created_at,
+            in_flight: Boolean(row.in_flight),
+            id: row.id,
+          },
+        ]),
+      )
+    const rawFilters = { ...filters, _rawRows: true, _sessions: sessions, _pinned: [...keys.keys()] }
+    const baseRes =
+      typeof baseLoader === 'function'
+        ? await baseLoader(rawFilters)
+        : pool
+          ? await this._listBatchPgAsync(pool, rawFilters)
+          : this.listBatch(rawFilters)
+    const loadedIds = new Set((baseRes?.rows ?? baseRes?.logs ?? []).map((r) => r.request_id ?? r.requestId))
+    let filteredLive = []
+    for (const [req, item] of candidates) {
+      if (loadedIds.has(req)) continue
+      const key = keys.get(req)
+      if (cursor && comparePageRows(key, cursor) <= 0) continue
+      if (baseRes?.nextCursor && comparePageRows(key, baseRes.nextCursor) > 0) continue
+      filteredLive.push({ ...item, key })
     }
+    filteredLive.sort((a, b) => comparePageRows(a.key, b.key))
+    filteredLive.splice(limit + 1)
 
     // Hydrate DB rows + deduplicated filtered live/recent entries using ONE batched EntityCache lookup.
     let pgLogs
     if (baseRes && baseRes._rawRows === true) {
-      const rows = Array.isArray(baseRes.rows) ? baseRes.rows : []
-      const attempts = Array.isArray(baseRes.attempts) ? baseRes.attempts : []
+      const completed = filteredLive.filter((item) => item.persisted).map((item) => item.row)
+      filteredLive = filteredLive.filter((item) => !item.persisted)
+      const rows = [...baseRes.rows, ...completed]
+      const attempts = [...(baseRes.attempts ?? []), ...(await this._pageAttempts(pool, completed))]
       const [names, continuations] = await Promise.all([
         lookupNamesAsync(
           this.db,
@@ -1932,7 +1969,7 @@ export class UsageLogsView {
         in_flight: false,
         inFlight: false,
       }))
-      if (!filteredLive.length) {
+      if (!keys.size) {
         return {
           logs: pgLogs,
           nextCursor: baseRes.nextCursor ?? null,
@@ -1940,6 +1977,8 @@ export class UsageLogsView {
         }
       }
       return this._mergePageWithLive({
+        keys,
+        client,
         pgLogs,
         filteredLive,
         names,
@@ -1955,7 +1994,7 @@ export class UsageLogsView {
       in_flight: row.in_flight === true,
       inFlight: row.in_flight === true || row.inFlight === true,
     }))
-    if (!filteredLive.length) {
+    if (!keys.size) {
       return {
         logs: pgLogs,
         nextCursor: baseRes?.nextCursor ?? null,
@@ -1975,6 +2014,8 @@ export class UsageLogsView {
       { cache, pgPool: pool },
     )
     return this._mergePageWithLive({
+      keys,
+      client,
       pgLogs,
       filteredLive,
       names: liveNames,
@@ -1984,17 +2025,29 @@ export class UsageLogsView {
     })
   }
 
-  _mergePageWithLive({ pgLogs, filteredLive, names, limit, baseRes, now }) {
+  async _mergePageWithLive({ pgLogs, filteredLive, names, limit, baseRes, now, keys, client }) {
     const logs = filteredLive.map(({ entry, row }) => liveEntryToUsageLogRow(entry, names, now, row))
     logs.push(...pgLogs)
-    logs.sort(comparePageRows)
-    if (logs.length <= limit) {
-      return { logs, nextCursor: baseRes?.nextCursor ?? null, hasMore: Boolean(baseRes?.hasMore) }
+    const keyOf = (row) => keys.get(row.requestId) ?? row
+    logs.sort((a, b) => comparePageRows(keyOf(a), keyOf(b)))
+    let nextCursor = baseRes?.nextCursor ?? null
+    let hasMore = Boolean(baseRes?.hasMore)
+    if (logs.length > limit) {
+      logs.length = limit
+      const last = keyOf(logs.at(-1))
+      const id = last.in_flight ? `${INFLIGHT_CURSOR}${last.id}` : last.id
+      nextCursor = { createdAt: last.createdAt, id }
+      hasMore = true
     }
-    logs.length = limit
-    const last = logs.at(-1)
-    const id = last.in_flight ? `${INFLIGHT_CURSOR}${last.id}` : last.id
-    return { logs, nextCursor: { createdAt: last.createdAt, id }, hasMore: true }
+    if (nextCursor && [...keys.values()].some((key) => key.createdAt <= nextCursor.createdAt)) {
+      const positions = [...keys]
+      const token = createHash('sha256').update(JSON.stringify(positions)).digest('hex')
+      const key = `log-page:${token}`
+      localPages.set(key, positions, PAGE_TTL_MS)
+      if (client?.hasRedis) await client.set(key, positions, { ttlMs: PAGE_TTL_MS })
+      nextCursor = { ...nextCursor, id: `~page:${token}:${nextCursor.id}` }
+    }
+    return { logs, nextCursor, hasMore }
   }
 
   _hydrateWithNames(rows, attempts, names, continuations = null) {

@@ -1102,9 +1102,45 @@ pub fn live_entry_to_row(raw: &Value, names: &Names, now: i64, row: &Value) -> V
     view
 }
 
-/// Canonical ISO timestamps sort the same way as the indexed TEXT column in PG.
-/// Use one ordering before and after hydration, including same-millisecond ties.
-pub(crate) fn page_key(row: &Value) -> (&str, bool, &str) {
+/// Keep only sort keys in the cursor snapshot. Recheck visibility and fetch current
+/// data on every page, including rows whose DB id and completion time have changed.
+pub(crate) type PageKeys = std::collections::BTreeMap<String, (String, bool, String)>;
+const SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(900);
+
+pub(crate) fn resume_page(
+    d: &UsageDeps,
+    filters: &mut Filters,
+) -> vm2_store::Result<Option<PageKeys>> {
+    let Some((token, id)) = filters
+        .get("cursor_id")
+        .and_then(Value::as_str)
+        .and_then(|id| id.strip_prefix("~page:"))
+        .and_then(|id| id.split_once(':'))
+    else {
+        return Ok(None);
+    };
+    let keys = d
+        .store
+        .cache()
+        .gateway()
+        .get_l1(&format!("log-page:{token}"))
+        .ok_or_else(|| vm2_store::StoreError::Rejected {
+            code: "cursor_expired",
+            message: "日志游标已过期，请刷新列表".into(),
+        })?;
+    filters.insert("cursor_id".into(), json!(id));
+    Ok(Some(keys))
+}
+
+pub(crate) fn page_key<'a>(row: &'a Value, keys: &'a PageKeys) -> (&'a str, bool, &'a str) {
+    if let Some((at, live, id)) = row
+        .get("request_id")
+        .or_else(|| row.get("requestId"))
+        .and_then(Value::as_str)
+        .and_then(|req| keys.get(req))
+    {
+        return (at, *live, id);
+    }
     let at = row
         .get("created_at")
         .or_else(|| row.get("createdAt"))
@@ -1114,8 +1150,11 @@ pub(crate) fn page_key(row: &Value) -> (&str, bool, &str) {
     (at, row.get("in_flight").is_some_and(truthy), id)
 }
 
-pub(crate) fn in_page(row: &Value, filters: &Filters, scanned: Option<&Cursor>) -> bool {
-    let key = page_key(row);
+pub(crate) fn in_page(
+    key: (&str, bool, &str),
+    filters: &Filters,
+    scanned: Option<&Cursor>,
+) -> bool {
     if let (Some(at), Some(id)) = (
         filters.get("cursor_created_at").and_then(Value::as_str),
         filters.get("cursor_id").and_then(Value::as_str),
@@ -1135,26 +1174,21 @@ pub(crate) fn in_page(row: &Value, filters: &Filters, scanned: Option<&Cursor>) 
     })
 }
 
-/// PG request IDs and repeated live entries have been deduplicated before hydration.
 pub(crate) fn merge_page(
+    d: &UsageDeps,
     mut logs: Vec<Value>,
-    live: &[(Value, Value)],
-    names: &Names,
+    keys: &PageKeys,
     limit: usize,
     mut next_cursor: Value,
     mut has_more: bool,
-    now: i64,
-) -> Value {
-    logs.extend(
-        live.iter()
-            .map(|(entry, row)| live_entry_to_row(entry, names, now, row)),
-    );
-    logs.sort_by(|a, b| page_key(b).cmp(&page_key(a)));
+) -> vm2_store::Result<Value> {
+    use sha2::{Digest, Sha256};
+    logs.sort_by(|a, b| page_key(b, keys).cmp(&page_key(a, keys)));
     if logs.len() > limit {
         logs.truncate(limit);
         has_more = true;
         if let Some(last) = logs.last() {
-            let (at, flight, id) = page_key(last);
+            let (at, flight, id) = page_key(last, keys);
             let id = if flight {
                 format!("{INFLIGHT_CURSOR}{id}")
             } else {
@@ -1163,7 +1197,21 @@ pub(crate) fn merge_page(
             next_cursor = json!({"createdAt": at, "id": id});
         }
     }
-    json!({ "logs": logs, "nextCursor": next_cursor, "hasMore": has_more })
+    if let (Some(at), Some(id)) = (
+        next_cursor["createdAt"].as_str(),
+        next_cursor["id"].as_str(),
+    ) {
+        // Once history is strictly older than every pinned start, the normal keyset suffices.
+        if keys.values().any(|key| key.0.as_str() <= at) {
+            let token = hex::encode(Sha256::digest(serde_json::to_vec(keys)?));
+            d.store
+                .cache()
+                .gateway()
+                .set_l1(format!("log-page:{token}"), keys, SNAPSHOT_TTL);
+            next_cursor["id"] = json!(format!("~page:{token}:{id}"));
+        }
+    }
+    Ok(json!({ "logs": logs, "nextCursor": next_cursor, "hasMore": has_more }))
 }
 
 /// `conversationKeyOf(entry)`.
