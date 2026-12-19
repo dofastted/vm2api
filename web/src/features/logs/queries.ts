@@ -211,6 +211,8 @@ export function usageLogsBatchQueryOptions({
   /** 明确降级为轮询时才开启周期 GET；传入后优先生效，隔离 SSE 建连/重连/握手重试。 */
   pollingFallback?: boolean
 }) {
+  const pollingAllowed =
+    pollingFallback !== undefined ? pollingFallback : !liveActive
   return infiniteQueryOptions({
     queryKey: [...USAGE_LOGS_QUERY_KEY, 'batch', filters] as const,
     queryFn: ({ pageParam, signal }) =>
@@ -221,10 +223,12 @@ export function usageLogsBatchQueryOptions({
     staleTime: 30_000,
     placeholderData: keepPreviousData,
     refetchOnWindowFocus: false,
+    refetchOnReconnect: (query) =>
+      pollingAllowed ? true : !query.state.data?.pages.length,
+    refetchOnMount: (query) =>
+      pollingAllowed ? true : !query.state.data?.pages.length,
     refetchIntervalInBackground: false,
     refetchInterval: (query) => {
-      const pollingAllowed =
-        pollingFallback !== undefined ? pollingFallback : !liveActive
       if (
         !pollingAllowed ||
         !shouldPoll() ||

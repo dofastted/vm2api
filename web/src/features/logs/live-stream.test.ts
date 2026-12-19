@@ -568,4 +568,60 @@ describe('live-stream SSE parsing and lifecycle', () => {
     ac.abort()
     stop()
   })
+
+  it('aborts ping-only streams that never send : connected after 40s watchdog', async () => {
+    vi.useFakeTimers()
+    let attempt = 0
+    let firstAborted = false
+    const onConnected = vi.fn()
+
+    const fetcher = vi.fn(async (_path: string, init?: RequestInit) => {
+      attempt++
+      if (attempt === 1) {
+        init?.signal?.addEventListener('abort', () => {
+          firstAborted = true
+        })
+        const s = createChunkStream([], false)
+        const timer = setInterval(() => s.push(': ping\n\n'), 15_000)
+        init?.signal?.addEventListener('abort', () => clearInterval(timer), {
+          once: true,
+        })
+        return new Response(s.stream, { status: 200 })
+      }
+      const { stream } = createChunkStream([': connected\n\n'], false)
+      return new Response(stream, { status: 200 })
+    })
+
+    const ac = new AbortController()
+    const stop = startUsageLogsStream({
+      filters: {},
+      signal: ac.signal,
+      fetcher,
+      random: () => 0.5,
+      onConnected,
+      onRows: () => {},
+      onStatus: () => {},
+      onSnapshotRequired: () => {},
+    })
+
+    await flushMicrotasks()
+    expect(attempt).toBe(1)
+
+    // Two : ping comments at 15s and 30s must NOT keep an unestablished stream alive past 40s
+    await vi.advanceTimersByTimeAsync(39_999)
+    expect(firstAborted).toBe(false)
+    expect(onConnected).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(1)
+    await flushMicrotasks()
+    expect(firstAborted).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushMicrotasks()
+    expect(attempt).toBe(2)
+    expect(onConnected).toHaveBeenCalledTimes(1)
+
+    ac.abort()
+    stop()
+  })
 })

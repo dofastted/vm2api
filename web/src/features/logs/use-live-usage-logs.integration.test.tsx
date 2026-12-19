@@ -10,9 +10,13 @@ import type {
   UsageLogsBatchResult,
 } from '@/types/panel-usage-logs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { MAX_PAUSED_BUFFER } from './live-merge'
+import { MAX_PAUSED_BUFFER, HIDDEN_DISCONNECT_MS } from './live-merge'
 import { startUsageLogsStream } from './live-stream'
-import { USAGE_LOGS_BATCH_QUERY_KEY, mergeFirstUsageLogsPage } from './queries'
+import {
+  USAGE_LOGS_BATCH_QUERY_KEY,
+  mergeFirstUsageLogsPage,
+  usageLogsBatchQueryOptions,
+} from './queries'
 import {
   useLiveUsageLogs,
   type UseLiveUsageLogsOptions,
@@ -906,6 +910,250 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
     ])
 
     unsubObserver()
+    hook.unmount()
+  })
+
+  it('Round-7 P2-1: long tab hide (>30s) preserves applied cursor and discards old uncommitted buffer on return', async () => {
+    const qc = createRealQueryClient()
+    const baseRow = makeRow('log_base', '2026-12-19T10:00:00.000Z')
+    qc.setQueryData<InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>>(
+      QUERY_KEY,
+      {
+        pages: [{ logs: [baseRow], nextCursor: null, hasMore: false }],
+        pageParams: [null],
+      }
+    )
+
+    const paths: string[] = []
+    const streams: ReturnType<typeof createControllableSseStream>[] = []
+    const fetcher = vi.fn(async (path: string) => {
+      paths.push(path)
+      const s = createControllableSseStream()
+      streams.push(s)
+      return new Response(s.stream, { status: 200 })
+    })
+    const fetchSnapshot = vi.fn(async () => ({
+      logs: [baseRow],
+      nextCursor: null,
+      hasMore: false,
+    }))
+
+    const el = createFakeScrollEl()
+    const hook = mountHook({
+      filters: {},
+      enabled: true,
+      snapshotReady: true,
+      queryKey: QUERY_KEY,
+      scrollRef: { current: el },
+      detailOpen: false,
+      fetchSnapshot,
+      startStream: (opts) =>
+        startUsageLogsStream({ ...opts, fetcher, random: () => 0.5 }),
+    })
+
+    // 1. Initial connect & commit cursor 1:1
+    await flushMicrotasks()
+    streams[0].push(': connected\n\n')
+    await flushMicrotasks()
+    streams[0].push(
+      makeSseFrame('1:1', makeRow('log_applied', '2026-12-19T10:00:05.000Z'))
+    )
+    await flushMicrotasks()
+    flushRaf()
+    expect(
+      qc
+        .getQueryData<
+          InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+        >(QUERY_KEY)
+        ?.pages[0].logs.map((r) => r.requestId)
+    ).toEqual(['req_log_applied', 'req_log_base'])
+
+    // 2. Hide tab; receive an uncommitted frame 1:2 before 30s disconnect
+    fakeDoc.visibilityState = 'hidden'
+    fakeDoc.dispatch('visibilitychange')
+    streams[0].push(
+      makeSseFrame(
+        '1:2',
+        makeRow('log_uncommitted_old', '2026-12-19T10:00:10.000Z')
+      )
+    )
+    await flushMicrotasks()
+    flushRaf()
+    expect(
+      qc
+        .getQueryData<
+          InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+        >(QUERY_KEY)
+        ?.pages[0].logs.map((r) => r.requestId)
+    ).toEqual(['req_log_applied', 'req_log_base'])
+
+    // 3. Advance 31s (> HIDDEN_DISCONNECT_MS) so SSE disconnects
+    await vi.advanceTimersByTimeAsync(HIDDEN_DISCONNECT_MS + 1000)
+    await flushMicrotasks()
+
+    // 4. Return to visible: old uncommitted buffer must NOT flush early, and
+    // reconnect MUST preserve applied cursor 1:1 (not cleared, not 1:2)
+    fakeDoc.visibilityState = 'visible'
+    fakeDoc.dispatch('visibilitychange')
+    await flushMicrotasks()
+    flushRaf()
+
+    expect(
+      qc
+        .getQueryData<
+          InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+        >(QUERY_KEY)
+        ?.pages[0].logs.map((r) => r.requestId)
+    ).toEqual(['req_log_applied', 'req_log_base'])
+    expect(paths).toHaveLength(2)
+    expect(paths[1]).toContain('after=1%3A1')
+
+    // 5. Server replays from 1:1 cleanly
+    streams[1].push(': connected\n\n')
+    streams[1].push(
+      makeSseFrame('1:2', makeRow('log_replayed', '2026-12-19T10:00:12.000Z'))
+    )
+    await flushMicrotasks()
+    await vi.advanceTimersByTimeAsync(300)
+    flushRaf()
+    expect(
+      qc
+        .getQueryData<
+          InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+        >(QUERY_KEY)
+        ?.pages[0].logs.map((r) => r.requestId)
+    ).toEqual(['req_log_replayed', 'req_log_applied', 'req_log_base'])
+
+    hook.unmount()
+  })
+
+  it('Round-7 P2-2: suppresses stale refetchOnMount and refetchOnReconnect when stream is active', () => {
+    const qc = createRealQueryClient()
+    const baseRow = makeRow('log_base', '2026-12-19T10:00:00.000Z')
+    qc.setQueryData<InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>>(
+      QUERY_KEY,
+      {
+        pages: [{ logs: [baseRow], nextCursor: null, hasMore: false }],
+        pageParams: [null],
+      }
+    )
+    const populatedQuery = qc.getQueryCache().find({ queryKey: QUERY_KEY })!
+    const emptyQuery = {
+      state: { data: undefined },
+    } as unknown as typeof populatedQuery
+    const evalRefetch = (
+      opt: unknown,
+      query: typeof populatedQuery
+    ): boolean | 'always' =>
+      typeof opt === 'function'
+        ? (opt as (q: typeof populatedQuery) => boolean | 'always')(query)
+        : (opt as boolean | 'always')
+
+    const activeOpts = usageLogsBatchQueryOptions({
+      filters: {},
+      pollMs: 5000,
+      shouldPoll: () => false,
+      liveActive: true,
+      pollingFallback: false,
+    })
+    expect(typeof activeOpts.refetchOnMount).toBe('function')
+    expect(typeof activeOpts.refetchOnReconnect).toBe('function')
+    expect(evalRefetch(activeOpts.refetchOnMount, populatedQuery)).toBe(false)
+    expect(evalRefetch(activeOpts.refetchOnReconnect, populatedQuery)).toBe(
+      false
+    )
+    // When no cached pages exist yet, initial mount/reconnect fetch is still allowed
+    expect(evalRefetch(activeOpts.refetchOnMount, emptyQuery)).toBe(true)
+    expect(evalRefetch(activeOpts.refetchOnReconnect, emptyQuery)).toBe(true)
+
+    const fallbackOpts = usageLogsBatchQueryOptions({
+      filters: {},
+      pollMs: 5000,
+      shouldPoll: () => true,
+      liveActive: false,
+      pollingFallback: true,
+    })
+    expect(evalRefetch(fallbackOpts.refetchOnMount, populatedQuery)).toBe(true)
+    expect(evalRefetch(fallbackOpts.refetchOnReconnect, populatedQuery)).toBe(
+      true
+    )
+  })
+
+  it('Round-7 P2-3: ignores QueryCache added event and waits for new filter key readiness without double subscription', () => {
+    const qc = createRealQueryClient()
+    const key1 = [...USAGE_LOGS_BATCH_QUERY_KEY, { model: 'm1' }] as const
+    const key2 = [...USAGE_LOGS_BATCH_QUERY_KEY, { model: 'm2' }] as const
+    qc.setQueryData<InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>>(
+      key1,
+      {
+        pages: [
+          {
+            logs: [makeRow('log_m1', '2026-12-19T10:00:00.000Z')],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+        pageParams: [null],
+      }
+    )
+
+    const subscribedFilters: Array<Record<string, unknown>> = []
+    const startStream = vi.fn((opts) => {
+      subscribedFilters.push({ ...opts.filters })
+      opts.onStatus('live')
+      return () => {}
+    })
+
+    const el = createFakeScrollEl()
+    const hook = mountHook({
+      filters: { model: 'm1' },
+      enabled: true,
+      snapshotReady: true,
+      queryKey: key1,
+      scrollRef: { current: el },
+      detailOpen: false,
+      startStream,
+    })
+    expect(subscribedFilters).toEqual([{ model: 'm1' }])
+
+    // Switch filters to m2 while parent snapshotReady still lags at true:
+    // key2 has no cached data yet, so SSE must NOT subscribe prematurely.
+    hook.rerender({
+      filters: { model: 'm2' },
+      queryKey: key2,
+      snapshotReady: true,
+    })
+    expect(subscribedFilters).toEqual([{ model: 'm1' }])
+
+    // Building key2 in QueryCache (emits 'added') must NOT trigger state updates
+    // or subscribe SSE before key2 has data.
+    const setExitedSpy = vi.fn()
+    const prevRerender = harnessState.onRerender
+    harnessState.onRerender = () => {
+      setExitedSpy()
+      prevRerender?.()
+    }
+    qc.getQueryCache().build(qc, { queryKey: key2 })
+    expect(setExitedSpy).not.toHaveBeenCalled()
+    expect(subscribedFilters).toEqual([{ model: 'm1' }])
+    harnessState.onRerender = prevRerender
+
+    // Once key2 receives its first page, SSE subscribes exactly once for m2.
+    qc.setQueryData<InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>>(
+      key2,
+      {
+        pages: [
+          {
+            logs: [makeRow('log_m2', '2026-12-19T10:00:05.000Z')],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+        pageParams: [null],
+      }
+    )
+    expect(subscribedFilters).toEqual([{ model: 'm1' }, { model: 'm2' }])
+
     hook.unmount()
   })
 })

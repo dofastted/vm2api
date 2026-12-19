@@ -33,6 +33,10 @@ export type { LiveLogsStatus } from './live-stream'
 const DEFAULT_ROW_HEIGHT = 36
 const MOBILE_SCROLL_IDLE_MS = 300
 const DEFAULT_SNAPSHOT_TIMEOUT_MS = 30_000
+/** 累计非 confirmed-live 超过 45s 后进入轮询降级，同时保留后台退避 SSE 探针。 */
+const NON_LIVE_POLLING_THRESHOLD_MS = 45_000
+/** 建连并完成当前代次快照/续传同步后，持续稳定该时长才确认 confirmed-live 并清零累计非 live 时长。 */
+const LIVE_CONFIRM_STABLE_MS = 1_500
 
 export type UseLiveUsageLogsOptions = {
   filters: UsageLogFilters
@@ -194,6 +198,8 @@ export function useLiveUsageLogs(
   const [hovered, setHovered] = useState(false)
   const [hasSelection, setHasSelection] = useState(false)
   const [hiddenDisconnected, setHiddenDisconnected] = useState(false)
+  const [nonLiveFallback, setNonLiveFallback] = useState(false)
+  const [, setKeyDataRevision] = useState(0)
   const [streamResetSeq, setStreamResetSeq] = useState(0)
   const [paginationError, setPaginationError] = useState<Error | null>(null)
 
@@ -228,8 +234,19 @@ export function useLiveUsageLogs(
   streamStatusRef.current = streamStatus
   const enabledRef = useRef(enabled)
   enabledRef.current = enabled
-  const snapshotReadyRef = useRef(snapshotReady)
-  snapshotReadyRef.current = snapshotReady
+  const hasCurrentKeyData =
+    typeof qc.getQueryData !== 'function' ||
+    qc.getQueryData(queryKey) !== undefined
+  const effectiveSnapshotReady = snapshotReady && hasCurrentKeyData
+  const snapshotReadyRef = useRef(effectiveSnapshotReady)
+  snapshotReadyRef.current = effectiveSnapshotReady
+  const hiddenDisconnectedRef = useRef(hiddenDisconnected)
+  hiddenDisconnectedRef.current = hiddenDisconnected
+  const nonLiveFallbackRef = useRef(nonLiveFallback)
+  nonLiveFallbackRef.current = nonLiveFallback
+  const unconfirmedSinceRef = useRef<number | null>(null)
+  const nonLiveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const confirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const unmountedRef = useRef(false)
   const isOwnCacheWriteRef = useRef(false)
@@ -384,14 +401,19 @@ export function useLiveUsageLogs(
     setPaginationError(next)
   }, [])
 
-  const invalidateGeneration = useCallback(() => {
-    generationRef.current += 1
-    cursorRef.current = ''
-    abortActiveSnapshot()
-    handshakeActiveRef.current = false
-    setHandshakePending(false)
-    setHandshakeFailed(false)
-  }, [abortActiveSnapshot])
+  const invalidateGeneration = useCallback(
+    (preserveCursor = false) => {
+      generationRef.current += 1
+      if (!preserveCursor) {
+        cursorRef.current = ''
+      }
+      abortActiveSnapshot()
+      handshakeActiveRef.current = false
+      setHandshakePending(false)
+      setHandshakeFailed(false)
+    },
+    [abortActiveSnapshot]
+  )
 
   const capturePaginationErrorIfForward = useCallback(() => {
     const state = qc.getQueryState?.(queryKeyRef.current)
@@ -852,7 +874,7 @@ export function useLiveUsageLogs(
   const capturePaginationErrorRef = useRef(capturePaginationErrorIfForward)
   capturePaginationErrorRef.current = capturePaginationErrorIfForward
 
-  // 监听 QueryCache 状态变化：维护实时资格（单页+idle）与分页错误状态。
+  // 监听 QueryCache 状态变化：维护实时资格（单页+idle）、当前 key 数据就绪态与分页错误状态。
   useEffect(() => {
     const cache = qc.getQueryCache?.()
     if (!cache || typeof cache.subscribe !== 'function') return
@@ -865,7 +887,9 @@ export function useLiveUsageLogs(
             action?: { type?: string }
           }
         | undefined
-      if (ev?.query?.queryKey !== undefined) {
+      // 忽略 added / observer* 等会在子组件渲染期同步触发的事件，避免渲染期更新父组件状态。
+      if (ev?.type !== 'updated' && ev?.type !== 'removed') return
+      if (ev.query?.queryKey !== undefined) {
         let sameKey = false
         try {
           sameKey =
@@ -874,6 +898,10 @@ export function useLiveUsageLogs(
           sameKey = false
         }
         if (sameKey) {
+          const prevReady = snapshotReadyRef.current
+          const nextHasData =
+            typeof qc.getQueryData !== 'function' ||
+            qc.getQueryData(queryKeyRef.current) !== undefined
           if (ev.type === 'removed') {
             updatePaginationError(null)
           } else if (ev.type === 'updated') {
@@ -896,6 +924,9 @@ export function useLiveUsageLogs(
             }
           }
           if (!isOwnCacheWriteRef.current) {
+            if (prevReady !== nextHasData) {
+              setKeyDataRevision((n) => n + 1)
+            }
             syncEligibilityRef.current()
           }
         }
@@ -1050,7 +1081,7 @@ export function useLiveUsageLogs(
     }
   }, [scrollRef, scrollElement, snapshotReady, rowHeight, isMobile])
 
-  // 页签可见性：隐藏超 30s 断连（保留游标），恢复可见时 flush 或重载。
+  // 页签可见性：隐藏超 30s 断连（保留已应用游标并丢弃未提交缓冲），恢复可见时仅在未断连时 flush。
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onVisibilityChange = () => {
@@ -1060,6 +1091,8 @@ export function useLiveUsageLogs(
         }
         hiddenTimerRef.current = setTimeout(() => {
           hiddenTimerRef.current = null
+          hiddenDisconnectedRef.current = true
+          clearBuffers(true)
           setHiddenDisconnected(true)
         }, HIDDEN_DISCONNECT_MS)
       } else {
@@ -1067,7 +1100,14 @@ export function useLiveUsageLogs(
           clearTimeout(hiddenTimerRef.current)
           hiddenTimerRef.current = null
         }
+        const wasHiddenDisconnected = hiddenDisconnectedRef.current
+        hiddenDisconnectedRef.current = false
         setHiddenDisconnected(false)
+        if (wasHiddenDisconnected) {
+          // 长隐藏断连后旧未提交缓冲已作废，禁止提前写回，交由保留游标的续传重放。
+          clearBuffers(true)
+          return
+        }
         if (!pausedRef.current && !exitedLiveRef.current) {
           if (burstingRef.current) {
             calmWindowsRef.current = 0
@@ -1093,9 +1133,9 @@ export function useLiveUsageLogs(
         hiddenTimerRef.current = null
       }
     }
-  }, [scheduleBurstCheck, scheduleFlush])
+  }, [clearBuffers, scheduleBurstCheck, scheduleFlush])
 
-  // 筛选条件变更时清代次、游标与缓冲。
+  // 筛选条件变更时清代次、游标、缓冲与非 confirmed-live 累计计时。
   const lastFiltersKeyRef = useRef(filtersKey)
   useEffect(() => {
     if (lastFiltersKeyRef.current !== filtersKey) {
@@ -1108,6 +1148,19 @@ export function useLiveUsageLogs(
       updatePaginationError(null)
       clearExitedCounts()
       clearOverflowTimer()
+      if (nonLiveTimerRef.current !== null) {
+        clearTimeout(nonLiveTimerRef.current)
+        nonLiveTimerRef.current = null
+      }
+      if (confirmTimerRef.current !== null) {
+        clearTimeout(confirmTimerRef.current)
+        confirmTimerRef.current = null
+      }
+      unconfirmedSinceRef.current = null
+      if (nonLiveFallbackRef.current) {
+        nonLiveFallbackRef.current = false
+        setNonLiveFallback(false)
+      }
       invalidateGeneration()
       clearBuffers(true)
     }
@@ -1119,6 +1172,86 @@ export function useLiveUsageLogs(
     invalidateGeneration,
     updatePaginationError,
   ])
+
+  const syncedLive =
+    enabled &&
+    effectiveSnapshotReady &&
+    !hiddenDisconnected &&
+    streamStatus === 'live' &&
+    !handshakePending &&
+    !handshakeFailed
+
+  // 累计非 confirmed-live 时长超 45s 后进入轮询降级，后台探针继续；
+  // 仅当当前代次已连接且完成快照/续传并持续稳定后，才确认 confirmed-live 并退出轮询。
+  useEffect(() => {
+    const clearNonLiveTimer = () => {
+      if (nonLiveTimerRef.current !== null) {
+        clearTimeout(nonLiveTimerRef.current)
+        nonLiveTimerRef.current = null
+      }
+    }
+    const clearConfirmTimer = () => {
+      if (confirmTimerRef.current !== null) {
+        clearTimeout(confirmTimerRef.current)
+        confirmTimerRef.current = null
+      }
+    }
+
+    if (!enabled || hiddenDisconnected) {
+      clearNonLiveTimer()
+      clearConfirmTimer()
+      unconfirmedSinceRef.current = null
+      if (nonLiveFallbackRef.current) {
+        nonLiveFallbackRef.current = false
+        setNonLiveFallback(false)
+      }
+      return
+    }
+
+    if (syncedLive) {
+      clearNonLiveTimer()
+      if (unconfirmedSinceRef.current === null && !nonLiveFallbackRef.current) {
+        return
+      }
+      if (confirmTimerRef.current === null) {
+        confirmTimerRef.current = setTimeout(() => {
+          confirmTimerRef.current = null
+          if (unmountedRef.current) return
+          unconfirmedSinceRef.current = null
+          if (nonLiveFallbackRef.current) {
+            nonLiveFallbackRef.current = false
+            setNonLiveFallback(false)
+          }
+        }, LIVE_CONFIRM_STABLE_MS)
+      }
+      return
+    }
+
+    clearConfirmTimer()
+    const now = Date.now()
+    if (unconfirmedSinceRef.current === null) {
+      unconfirmedSinceRef.current = now
+    }
+    if (nonLiveFallbackRef.current) {
+      clearNonLiveTimer()
+      return
+    }
+    const elapsed = now - unconfirmedSinceRef.current
+    const remaining = NON_LIVE_POLLING_THRESHOLD_MS - elapsed
+    if (remaining <= 0) {
+      clearNonLiveTimer()
+      nonLiveFallbackRef.current = true
+      setNonLiveFallback(true)
+      return
+    }
+    clearNonLiveTimer()
+    nonLiveTimerRef.current = setTimeout(() => {
+      nonLiveTimerRef.current = null
+      if (unmountedRef.current) return
+      nonLiveFallbackRef.current = true
+      setNonLiveFallback(true)
+    }, remaining)
+  }, [enabled, hiddenDisconnected, syncedLive, filtersKey])
 
   const handleIncomingOpsRef = useRef(handleIncomingOps)
   handleIncomingOpsRef.current = handleIncomingOps
@@ -1154,6 +1287,14 @@ export function useLiveUsageLogs(
       if (hiddenTimerRef.current !== null) {
         clearTimeout(hiddenTimerRef.current)
         hiddenTimerRef.current = null
+      }
+      if (nonLiveTimerRef.current !== null) {
+        clearTimeout(nonLiveTimerRef.current)
+        nonLiveTimerRef.current = null
+      }
+      if (confirmTimerRef.current !== null) {
+        clearTimeout(confirmTimerRef.current)
+        confirmTimerRef.current = null
       }
     }
   }, [])
@@ -1362,10 +1503,18 @@ export function useLiveUsageLogs(
 
   // 主 SSE 连接与握手生命周期。
   useEffect(() => {
-    if (!enabled || !snapshotReady || hiddenDisconnected) {
+    if (!enabled || !effectiveSnapshotReady || hiddenDisconnected) {
+      const preserveCursor =
+        hiddenDisconnected &&
+        enabled &&
+        effectiveSnapshotReady &&
+        lastFiltersKeyRef.current === filtersKey
       clearOverflowTimerRef.current()
-      invalidateGenerationRef.current()
-      if (!enabled || !snapshotReady) {
+      invalidateGenerationRef.current(preserveCursor)
+      if (hiddenDisconnected) {
+        clearBuffersRef.current(true)
+      }
+      if (!enabled || !effectiveSnapshotReady) {
         exitedLiveRef.current = false
         recoveringToSinglePageRef.current = false
         pendingRecoveryRef.current = false
@@ -1377,6 +1526,9 @@ export function useLiveUsageLogs(
         streamStatusRef.current = 'polling'
         setStreamStatus('polling')
         clearBuffersRef.current(true)
+      } else if (streamStatusRef.current === 'live') {
+        streamStatusRef.current = 'reconnecting'
+        setStreamStatus('reconnecting')
       }
       return
     }
@@ -1485,12 +1637,20 @@ export function useLiveUsageLogs(
     return () => {
       controller.abort()
       stop()
-      invalidateGenerationRef.current()
+      const preserveCursor =
+        hiddenDisconnectedRef.current &&
+        enabledRef.current &&
+        snapshotReadyRef.current &&
+        lastFiltersKeyRef.current === filtersKey
+      invalidateGenerationRef.current(preserveCursor)
+      if (preserveCursor) {
+        clearBuffersRef.current(true)
+      }
       clearScheduledFlush()
     }
   }, [
     enabled,
-    snapshotReady,
+    effectiveSnapshotReady,
     hiddenDisconnected,
     filtersKey,
     qc,
@@ -1569,19 +1729,25 @@ export function useLiveUsageLogs(
 
   const liveActive =
     enabled &&
-    snapshotReady &&
+    effectiveSnapshotReady &&
     !hiddenDisconnected &&
     streamStatus === 'live' &&
-    !handshakeFailed
+    !handshakeFailed &&
+    !nonLiveFallback
 
-  const pollingFallback = !enabled || streamStatus === 'polling'
+  const pollingFallback =
+    !enabled || streamStatus === 'polling' || nonLiveFallback
 
   let status: LiveLogsStatus
   if (!enabled) {
     status = 'polling'
-  } else if (streamStatus === 'polling') {
+  } else if (streamStatus === 'polling' || nonLiveFallback) {
     status = 'polling'
-  } else if (streamStatus === 'reconnecting' || handshakePending) {
+  } else if (
+    streamStatus === 'reconnecting' ||
+    handshakePending ||
+    !effectiveSnapshotReady
+  ) {
     status = 'reconnecting'
   } else if (isPaused || exitedLive) {
     status = 'paused'

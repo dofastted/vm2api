@@ -268,7 +268,6 @@ export function startUsageLogsStream(
         if (done) break
 
         if (value && value.byteLength > 0) {
-          resetWatchdog()
           buffer += decoder.decode(value, { stream: true })
 
           if (!connectedNotified && hasConnectedComment(buffer)) {
@@ -278,13 +277,22 @@ export function startUsageLogsStream(
           const parsed = parseSseFrames(buffer)
           buffer = parsed.rest
 
-          if (parsed.frames.length > 0) {
+          const hasSubstantiveFrame = parsed.frames.some(
+            (frame) => frame.event !== 'heartbeat' && frame.event !== 'ping'
+          )
+          if (hasSubstantiveFrame) {
             receivedFrame = true
             consecutiveFailures = 0
             downgradedToPolling = false
             if (!connectedNotified) {
               notifyConnectedAndLive()
             }
+          }
+
+          // 仅在收到 : connected 或真实事件帧建立连接后，后续心跳/数据字节才续期 40s 看门狗；
+          // 防止只推 : ping 却永不完成握手的半死流永久占住连接。
+          if (connectedNotified) {
+            resetWatchdog()
           }
 
           let snapshotRequired = false
