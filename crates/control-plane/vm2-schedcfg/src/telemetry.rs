@@ -662,6 +662,9 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                     if let Some(pct) = u7 {
                         m.insert("quota_util_7d_pct".into(), crate::js::n(pct));
                     }
+                    if let Some(reset_ms) = crate::tier::resolve_gemini_auto_reset_at_ms(e, now) {
+                        m.insert("quota_reset_7d_at_ms".into(), crate::js::n(reset_ms));
+                    }
                 }
             }
             out.push(u);

@@ -1010,7 +1010,10 @@ describe('Google Gemini model row', () => {
 
       // 5. Route leave blocker opens ConfirmDialog and invokes proceed / reset
       modelsHarness.blockerStatus = 'blocked'
-      renderPage()
+      const pageHtml = renderPage()
+      expect(pageHtml).toContain('aria-label="按模型系列筛选"')
+      expect(pageHtml).toContain('aria-pressed="true"')
+      expect(pageHtml).toContain('border-destructive/45')
       const leaveDialog = modelsHarness.confirmDialogs.find(
         (d) => d.title === '放弃未保存更改？'
       )
@@ -1020,6 +1023,13 @@ describe('Google Gemini model row', () => {
       expect(modelsHarness.resetSpy).toHaveBeenCalledTimes(1)
       leaveDialog?.handleConfirm?.()
       expect(modelsHarness.proceedSpy).toHaveBeenCalledTimes(1)
+
+      // 6. Slow platform response (q.isLoading=true) keeps platform TabsList mounted so returnFocusRef never falls back to CopyChip
+      modelsHarness.blockerStatus = 'idle'
+      client.removeQueries({ queryKey: ['panel', 'model-policy', 'openai'] })
+      const loadingPageHtml = renderPage()
+      expect(loadingPageHtml).toContain('aria-label="模型平台"')
+      expect(loadingPageHtml).toContain('data-platform="openai"')
     } finally {
       modelsHarness.hooks = null
       modelsHarness.runEffects = false

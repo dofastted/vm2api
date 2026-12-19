@@ -7,7 +7,7 @@
 
 use crate::claude::format_node_key;
 use crate::js::{Js, clamp_int, coalesce, is_nullish, n, opt_num, prop, to_js_string, truthy};
-use crate::tier::gemini_schedule_level;
+use crate::tier::gemini_schedule_level_at;
 use serde_json::{Map, Value, json};
 use vm2_core::jscompat_local::string::js_trim;
 
@@ -76,6 +76,7 @@ pub fn build_gemini_node(
     i: usize,
     ctx: &GeminiCtx<'_>,
     allowlist: Option<&[String]>,
+    live_reset_7d_ms: Option<f64>,
 ) -> Option<EnvOut> {
     let node_id = env_node_id(env);
     if node_id.is_empty() {
@@ -110,8 +111,11 @@ pub fn build_gemini_node(
         256.0,
         ctx.default_sessions,
     );
-    let (level, auto) = gemini_schedule_level(e, pref, ctx.now, ctx.reset_priority);
-    let auto_tier_part = auto.then(|| format!("{node_key}:{}", to_js_string(Some(&n(level)))));
+    let (level, auto) =
+        gemini_schedule_level_at(e, pref, live_reset_7d_ms, ctx.now, ctx.reset_priority);
+    let auto_reset = auto && ctx.reset_priority;
+    let auto_tier_part =
+        auto_reset.then(|| format!("{node_key}:{}", to_js_string(Some(&n(level)))));
     let sub_weight = clamp_int(
         coalesce(&[prop(pref, "weight"), prop(e, "weight")]),
         1.0,
@@ -136,7 +140,7 @@ pub fn build_gemini_node(
     node.insert("plan_tier".into(), plan_tier);
     node.insert(
         "weight_tier_mode".into(),
-        json!(if auto { "auto7d_reset" } else { "manual" }),
+        json!(if auto_reset { "auto7d_reset" } else { "manual" }),
     );
     node.insert(
         "weight_tier".into(),
@@ -149,7 +153,7 @@ pub fn build_gemini_node(
     );
     node.insert(
         "auto_weight_tier".into(),
-        if auto {
+        if auto_reset {
             n(clamp_int(Some(&n(level)), 1.0, 7.0, 1.0))
         } else {
             Value::Null

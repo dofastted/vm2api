@@ -1,5 +1,4 @@
-import { useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useRef } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import {
   Ban,
@@ -21,7 +20,6 @@ import {
   Undo2,
   UserRoundPlus,
 } from 'lucide-react'
-import { toast } from 'sonner'
 import { canRefreshCredential, credTypeOf } from '@/lib/cred-type'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -32,18 +30,15 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { meQueryOptions } from '@/features/auth/queries'
 import {
-  GEMINI_INVENTORY_KEY,
-  probeGeminiEnvironmentUsage,
-  syncGeminiEnvironment,
-  unwrapGeminiEnvironment,
-} from '@/features/import/gemini-operations'
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import { canReclaimVm } from '@/features/vm/vm-owner'
-import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
 import { useVmPerms } from '@/features/vm/vm-perms'
 
 /** 无法刷新时给出原因，与详情页 refreshBlocked 文案一致。 */
@@ -52,6 +47,43 @@ export function refreshBlockedReason(vm: Vm): string {
   return credTypeOf(vm) === 'apikey'
     ? 'Console API Key 不能刷新'
     : '没有 refresh 令牌，无法刷新'
+}
+
+function AdminOwnerMenuItems({
+  admin,
+  vm,
+  actions,
+}: {
+  admin: boolean
+  vm: Vm
+  actions: ReturnType<typeof useVmActions>
+}) {
+  if (!admin) return null
+  return (
+    <>
+      {actions.openAssignOwner ? (
+        <DropdownMenuItem
+          disabled={actions.ownerBusyId === vm.id}
+          onSelect={() => actions.openAssignOwner?.(vm)}
+        >
+          <UserRoundPlus />
+          分配给租户
+        </DropdownMenuItem>
+      ) : null}
+      {actions.openSupplierTag ? (
+        <DropdownMenuItem onSelect={() => actions.openSupplierTag?.(vm)}>
+          <Tag />
+          标记供应商
+        </DropdownMenuItem>
+      ) : null}
+      {actions.openSubscriptionExpiry ? (
+        <DropdownMenuItem onSelect={() => actions.openSubscriptionExpiry?.(vm)}>
+          <CalendarClock />
+          设置订阅到期
+        </DropdownMenuItem>
+      ) : null}
+    </>
+  )
 }
 
 /**
@@ -65,23 +97,9 @@ export function VmActionMenu({
   vm: Vm
   className?: string
 }) {
-  const qc = useQueryClient()
   const actions = useVmActions()
-  const me = useQuery(meQueryOptions())
-  const [packOpen, setPackOpen] = useState(false)
-  const usageProbe = useMutation({
-    mutationFn: (target: Vm) => probeGeminiEnvironmentUsage(target.id),
-    onSuccess: async (payload, target) => {
-      const updated = unwrapGeminiEnvironment(payload)
-      if (updated) {
-        await syncGeminiEnvironment(qc, updated)
-      } else {
-        await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
-      }
-      toast.success(`已通过 agy /usage 更新额度 ${target.name || target.id}`)
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
+  const perms = useVmPerms(actions.perms)
+  const admin = actions.isAdmin ?? perms.admin
   const blocked = refreshBlockedReason(vm)
   const restricted = restrictionTitle(vm)
   const restrictedHint =
@@ -90,8 +108,33 @@ export function VmActionMenu({
     (vm.restriction_reason === 'kernel_faulted'
       ? '内核故障：自动恢复预算已耗尽'
       : '当前没有冷却或熔断')
-  const admin = me.data?.role === 'admin'
-  const perms = useVmPerms()
+  const moreBtnRef = useRef<HTMLButtonElement>(null)
+  const withTrigger = (fn?: (vm: Vm, trigger?: HTMLElement | null) => void) =>
+    fn?.(vm, moreBtnRef.current)
+  const moreTrigger = (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <DropdownMenuTrigger asChild>
+          <Button
+            ref={moreBtnRef}
+            type='button'
+            size='icon'
+            variant='ghost'
+            className={cn(
+              'relative size-7 text-muted-foreground pointer-coarse:size-9 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11',
+              className
+            )}
+            aria-label={`更多操作 ${vm.gemini ? vm.name || vm.id : vm.id}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <MoreHorizontal className='size-4' />
+          </Button>
+        </DropdownMenuTrigger>
+      </TooltipTrigger>
+      <TooltipContent>更多操作</TooltipContent>
+    </Tooltip>
+  )
+
   if (vm.gemini) {
     const env = vm.gemini
     const canUsage =
@@ -107,21 +150,7 @@ export function VmActionMenu({
     return (
       <>
         <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              type='button'
-              size='icon'
-              variant='ghost'
-              className={cn(
-                'relative size-7 text-muted-foreground pointer-coarse:size-9',
-                className
-              )}
-              aria-label={`更多操作 ${vm.name || vm.id}`}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <MoreHorizontal className='size-4' />
-            </Button>
-          </DropdownMenuTrigger>
+          {moreTrigger}
           <DropdownMenuContent
             align='end'
             className='w-44'
@@ -163,19 +192,21 @@ export function VmActionMenu({
                 下载原始 JSON
               </DropdownMenuItem>
             ) : null}
-            {admin ? (
-              <DropdownMenuItem onSelect={() => setPackOpen(true)}>
+            {admin && actions.openPackage ? (
+              <DropdownMenuItem onSelect={() => actions.openPackage?.(vm)}>
                 <Download />
                 打包 JSON
               </DropdownMenuItem>
             ) : null}
-            <DropdownMenuItem
-              disabled={!canUsage || usageProbe.isPending}
-              onSelect={() => usageProbe.mutate(vm)}
-            >
-              <Gauge />
-              探测额度 (agy /usage)
-            </DropdownMenuItem>
+            {actions.probeGeminiUsage ? (
+              <DropdownMenuItem
+                disabled={!canUsage || actions.probingUsageId === vm.id}
+                onSelect={() => actions.probeGeminiUsage?.(vm)}
+              >
+                <Gauge />
+                探测额度 (agy /usage)
+              </DropdownMenuItem>
+            ) : null}
             <DropdownMenuItem
               disabled={!canRefresh || actions.refreshingId === vm.id}
               onSelect={() => actions.refreshToken(vm)}
@@ -192,29 +223,7 @@ export function VmActionMenu({
                 拉取模型
               </DropdownMenuItem>
             ) : null}
-            {admin && actions.openAssignOwner ? (
-              <DropdownMenuItem
-                disabled={actions.ownerBusyId === vm.id}
-                onSelect={() => actions.openAssignOwner?.(vm)}
-              >
-                <UserRoundPlus />
-                分配给租户
-              </DropdownMenuItem>
-            ) : null}
-            {admin && actions.openSupplierTag ? (
-              <DropdownMenuItem onSelect={() => actions.openSupplierTag?.(vm)}>
-                <Tag />
-                标记供应商
-              </DropdownMenuItem>
-            ) : null}
-            {admin && actions.openSubscriptionExpiry ? (
-              <DropdownMenuItem
-                onSelect={() => actions.openSubscriptionExpiry?.(vm)}
-              >
-                <CalendarClock />
-                设置订阅到期
-              </DropdownMenuItem>
-            ) : null}
+            <AdminOwnerMenuItems admin={admin} vm={vm} actions={actions} />
             {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
               <DropdownMenuItem
                 disabled={actions.ownerBusyId === vm.id}
@@ -225,17 +234,6 @@ export function VmActionMenu({
               </DropdownMenuItem>
             ) : null}
             <DropdownMenuSeparator />
-            <DropdownMenuItem
-              disabled={!restricted || actions.recoveringId === vm.id}
-              title={restrictedHint}
-              onSelect={() => actions.recover(vm)}
-            >
-              <RotateCcw />
-              恢复状态
-            </DropdownMenuItem>
-            {actions.disableGemini || actions.enableGemini || actions.remove ? (
-              <DropdownMenuSeparator />
-            ) : null}
             {actions.enableGemini && env.auth_state === 'disabled' ? (
               <DropdownMenuItem
                 disabled={actions.enablingId === vm.id}
@@ -245,8 +243,18 @@ export function VmActionMenu({
                 启用
               </DropdownMenuItem>
             ) : null}
+            <DropdownMenuItem
+              variant='destructive'
+              disabled={!restricted || actions.recoveringId === vm.id}
+              title={restrictedHint}
+              onSelect={() => withTrigger(actions.recover)}
+            >
+              <RotateCcw />
+              恢复状态
+            </DropdownMenuItem>
             {actions.disableGemini ? (
               <DropdownMenuItem
+                variant='destructive'
                 disabled={
                   env.auth_state === 'disabled' || actions.disablingId === vm.id
                 }
@@ -259,7 +267,7 @@ export function VmActionMenu({
             {actions.remove ? (
               <DropdownMenuItem
                 variant='destructive'
-                onSelect={() => actions.remove?.(vm)}
+                onSelect={() => withTrigger(actions.remove)}
               >
                 <Trash2 />
                 删除
@@ -267,34 +275,13 @@ export function VmActionMenu({
             ) : null}
           </DropdownMenuContent>
         </DropdownMenu>
-        {admin ? (
-          <VmPackageDialog
-            kind='gemini'
-            vmId={env.id}
-            open={packOpen}
-            onOpenChange={setPackOpen}
-          />
-        ) : null}
       </>
     )
   }
   return (
     <>
       <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            size='icon'
-            variant='ghost'
-            className={cn(
-              'relative size-7 text-muted-foreground pointer-coarse:size-9',
-              className
-            )}
-            aria-label={`更多操作 ${vm.id}`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <MoreHorizontal className='size-4' />
-          </Button>
-        </DropdownMenuTrigger>
+        {moreTrigger}
         <DropdownMenuContent
           align='end'
           className='w-44'
@@ -326,35 +313,13 @@ export function VmActionMenu({
               </DropdownMenuItem>
             </>
           ) : null}
-          {admin ? (
-            <DropdownMenuItem onSelect={() => setPackOpen(true)}>
+          {admin && actions.openPackage ? (
+            <DropdownMenuItem onSelect={() => actions.openPackage?.(vm)}>
               <Download />
               打包 JSON
             </DropdownMenuItem>
           ) : null}
-          {admin && actions.openAssignOwner ? (
-            <DropdownMenuItem
-              disabled={actions.ownerBusyId === vm.id}
-              onSelect={() => actions.openAssignOwner?.(vm)}
-            >
-              <UserRoundPlus />
-              分配给租户
-            </DropdownMenuItem>
-          ) : null}
-          {admin && actions.openSupplierTag ? (
-            <DropdownMenuItem onSelect={() => actions.openSupplierTag?.(vm)}>
-              <Tag />
-              标记供应商
-            </DropdownMenuItem>
-          ) : null}
-          {admin && actions.openSubscriptionExpiry ? (
-            <DropdownMenuItem
-              onSelect={() => actions.openSubscriptionExpiry?.(vm)}
-            >
-              <CalendarClock />
-              设置订阅到期
-            </DropdownMenuItem>
-          ) : null}
+          <AdminOwnerMenuItems admin={admin} vm={vm} actions={actions} />
           {admin && actions.reclaimOwner && canReclaimVm(vm) ? (
             <DropdownMenuItem
               disabled={actions.ownerBusyId === vm.id}
@@ -385,24 +350,30 @@ export function VmActionMenu({
               {isActiveVmPointer(vm) ? '取消活跃' : '设为活跃'}
             </DropdownMenuItem>
           ) : null}
+          {perms.power ? (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={() => actions.openRecovery(vm)}>
+                <LifeBuoy />
+                恢复服务
+              </DropdownMenuItem>
+            </>
+          ) : null}
           <DropdownMenuSeparator />
           <DropdownMenuItem
+            variant='destructive'
             disabled={!restricted || actions.recoveringId === vm.id}
             title={restrictedHint}
-            onSelect={() => actions.recover(vm)}
+            onSelect={() => withTrigger(actions.recover)}
           >
             <RotateCcw />
             恢复状态
           </DropdownMenuItem>
-          {perms.power ? (
-            <DropdownMenuItem onSelect={() => actions.openRecovery(vm)}>
-              <LifeBuoy />
-              恢复服务
-            </DropdownMenuItem>
-          ) : null}
-          {actions.reset || actions.remove ? <DropdownMenuSeparator /> : null}
           {actions.reset ? (
-            <DropdownMenuItem onSelect={() => actions.reset?.(vm)}>
+            <DropdownMenuItem
+              variant='destructive'
+              onSelect={() => withTrigger(actions.reset)}
+            >
               <RotateCcw />
               重置实例
             </DropdownMenuItem>
@@ -410,7 +381,7 @@ export function VmActionMenu({
           {actions.remove ? (
             <DropdownMenuItem
               variant='destructive'
-              onSelect={() => actions.remove?.(vm)}
+              onSelect={() => withTrigger(actions.remove)}
             >
               <Trash2 />
               删除
@@ -418,13 +389,6 @@ export function VmActionMenu({
           ) : null}
         </DropdownMenuContent>
       </DropdownMenu>
-      {admin ? (
-        <VmPackageDialog
-          vmId={vm.id}
-          open={packOpen}
-          onOpenChange={setPackOpen}
-        />
-      ) : null}
     </>
   )
 }

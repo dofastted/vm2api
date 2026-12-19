@@ -9,11 +9,24 @@ import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { toast } from 'sonner'
+import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { NO_AUTOFILL_TOKEN } from '@/lib/autofill'
+import { AlertDialogOverlay } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Select, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { CopyButton, CopyChip } from '@/components/copy-chip'
@@ -21,6 +34,7 @@ import { Main } from '@/components/layout/main'
 import { NavGroup } from '@/components/layout/nav-group'
 import { PageHeader } from '@/components/page-header'
 import { PasswordInput } from '@/components/password-input'
+import { QueryGate } from '@/components/query-gate'
 import { SettingRow } from '@/components/setting-row'
 import { SkipToMain } from '@/components/skip-to-main'
 import { ThemeSwitch } from '@/components/theme-switch'
@@ -94,6 +108,11 @@ const mockAlertDialogState = vi.hoisted(() => ({
     ((event: { preventDefault: () => void }) => void) | undefined,
   onCloseAutoFocus: undefined as
     ((event: { preventDefault: () => void }) => void) | undefined,
+  onMouseDown: undefined as
+    | ((event: { target: unknown; preventDefault: () => void }) => void)
+    | undefined,
+  onBlur: undefined as
+    ((event: { relatedTarget: unknown }) => void) | undefined,
   contentRef: undefined as unknown,
   tabIndex: undefined as number | undefined,
 }))
@@ -143,6 +162,8 @@ vi.mock('@radix-ui/react-alert-dialog', () => ({
     onEscapeKeyDown,
     onOpenAutoFocus,
     onCloseAutoFocus,
+    onMouseDown,
+    onBlur,
     tabIndex,
     ref,
   }: {
@@ -150,12 +171,19 @@ vi.mock('@radix-ui/react-alert-dialog', () => ({
     onEscapeKeyDown?: (event: { preventDefault: () => void }) => void
     onOpenAutoFocus?: (event: { preventDefault: () => void }) => void
     onCloseAutoFocus?: (event: { preventDefault: () => void }) => void
+    onMouseDown?: (event: {
+      target: unknown
+      preventDefault: () => void
+    }) => void
+    onBlur?: (event: { relatedTarget: unknown }) => void
     tabIndex?: number
     ref?: unknown
   }) => {
     mockAlertDialogState.onEscapeKeyDown = onEscapeKeyDown
     mockAlertDialogState.onOpenAutoFocus = onOpenAutoFocus
     mockAlertDialogState.onCloseAutoFocus = onCloseAutoFocus
+    mockAlertDialogState.onMouseDown = onMouseDown
+    mockAlertDialogState.onBlur = onBlur
     mockAlertDialogState.tabIndex = tabIndex
     mockAlertDialogState.contentRef = ref
     return <div data-slot='alert-dialog-content'>{children}</div>
@@ -336,6 +364,8 @@ afterEach(() => {
   mockAlertDialogState.onEscapeKeyDown = undefined
   mockAlertDialogState.onOpenAutoFocus = undefined
   mockAlertDialogState.onCloseAutoFocus = undefined
+  mockAlertDialogState.onMouseDown = undefined
+  mockAlertDialogState.onBlur = undefined
   mockAlertDialogState.contentRef = undefined
   mockAlertDialogState.tabIndex = undefined
   vi.restoreAllMocks()
@@ -528,7 +558,91 @@ describe('Chrome autofill suppression outside auth', () => {
     expect(allowAutofillFiles).toEqual(['auth/login-page.tsx'])
     expect(formsWithoutOff).toEqual([])
   })
+
+  it('forbids autoFocus JSX attributes inside ConfirmDialog children across all features (autoFocus lets Radix skip onOpenAutoFocus, breaking returnFocusRef)', () => {
+    // 正反例校验：仅识别 ConfirmDialog 后代 JSX 属性，不误报注释与文本文案
+    expect(
+      hasAutoFocusAttrInsideConfirmDialog(
+        '<ConfirmDialog>{/* avoid autoFocus */}<span>autoFocus</span></ConfirmDialog>',
+        'comment-and-text.tsx'
+      ).hasConfirmDialogAutoFocus
+    ).toBe(false)
+    expect(
+      hasAutoFocusAttrInsideConfirmDialog(
+        '<ConfirmDialog><input autoFocus /></ConfirmDialog>',
+        'jsx-attr.tsx'
+      ).hasConfirmDialogAutoFocus
+    ).toBe(true)
+
+    const featuresRoot = path.resolve(import.meta.dirname, '../features')
+    const files = collectTsxFiles(featuresRoot)
+    const confirmAutoFocusFiles: string[] = []
+    let checkedConfirmDialogs = 0
+
+    for (const file of files) {
+      const rel = path.relative(featuresRoot, file).replace(/\\/g, '/')
+      const source = readFileSync(file, 'utf8')
+      const scan = hasAutoFocusAttrInsideConfirmDialog(source, rel)
+      if (scan.hasConfirmDialogElement) checkedConfirmDialogs += 1
+      if (scan.hasConfirmDialogAutoFocus) {
+        confirmAutoFocusFiles.push(rel)
+      }
+    }
+
+    expect(checkedConfirmDialogs).toBeGreaterThan(0)
+    expect(confirmAutoFocusFiles).toEqual([])
+  })
 })
+
+function hasAutoFocusAttrInsideConfirmDialog(
+  source: string,
+  fileName: string
+): { hasConfirmDialogElement: boolean; hasConfirmDialogAutoFocus: boolean } {
+  const sf = ts.createSourceFile(
+    fileName,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX
+  )
+  let hasConfirmDialogElement = false
+  let hasConfirmDialogAutoFocus = false
+
+  const scanChildren = (node: ts.Node) => {
+    if (
+      ts.isJsxAttribute(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'autoFocus'
+    ) {
+      hasConfirmDialogAutoFocus = true
+      return
+    }
+    ts.forEachChild(node, scanChildren)
+  }
+
+  const visit = (node: ts.Node) => {
+    if (
+      ts.isJsxElement(node) &&
+      ts.isIdentifier(node.openingElement.tagName) &&
+      node.openingElement.tagName.text === 'ConfirmDialog'
+    ) {
+      hasConfirmDialogElement = true
+      for (const child of node.children) {
+        scanChildren(child)
+      }
+    } else if (
+      ts.isJsxSelfClosingElement(node) &&
+      ts.isIdentifier(node.tagName) &&
+      node.tagName.text === 'ConfirmDialog'
+    ) {
+      hasConfirmDialogElement = true
+    }
+    ts.forEachChild(node, visit)
+  }
+
+  visit(sf)
+  return { hasConfirmDialogElement, hasConfirmDialogAutoFocus }
+}
 
 describe('web-ux foundation primitives', () => {
   it('adds destructive-outline button variant with destructive semantic classes and standard focus ring', () => {
@@ -667,6 +781,97 @@ describe('web-ux foundation primitives', () => {
     mockAlertDialogState.onCloseAutoFocus?.(closeEvent)
     expect(closeEvent.preventDefault).toHaveBeenCalledTimes(1)
     expect(triggerFocus).toHaveBeenCalledWith({ preventScroll: true })
+  })
+
+  it('focuses ConfirmDialog initialFocusRef on open while keeping returnFocusRef restoration intact and default focus unchanged when omitted', () => {
+    const triggerFocus = vi.fn()
+    const fakeTrigger = {
+      isConnected: true,
+      focus: triggerFocus,
+    } as unknown as HTMLElement
+    const initialInputFocus = vi.fn()
+    const fakeInitialInput = {
+      isConnected: true,
+      focus: initialInputFocus,
+    } as unknown as HTMLElement
+    const doc = {
+      body: {},
+      activeElement: fakeTrigger as unknown,
+    }
+    vi.stubGlobal('HTMLElement', Object)
+    vi.stubGlobal('document', doc)
+
+    // 1) Without initialFocusRef: keeps default AlertDialog open focus behavior
+    hookState.enabled = true
+    hookState.values.length = 0
+    hookState.refs.length = 0
+    hookState.cursor = 0
+    hookState.refCursor = 0
+    hookState.effects.length = 0
+    renderToStaticMarkup(
+      ConfirmDialog({
+        open: true,
+        onOpenChange: () => undefined,
+        title: '默认焦点',
+        desc: '未传 initialFocusRef',
+        handleConfirm: () => undefined,
+      })
+    )
+    const defaultOpenEvent = { preventDefault: vi.fn() }
+    mockAlertDialogState.onOpenAutoFocus?.(defaultOpenEvent)
+    expect(defaultOpenEvent.preventDefault).not.toHaveBeenCalled()
+
+    // 2) With initialFocusRef & !isLoading: focuses initialFocusRef on open and restores trigger on close
+    hookState.cursor = 0
+    hookState.refCursor = 0
+    hookState.effects.length = 0
+    renderToStaticMarkup(
+      ConfirmDialog({
+        open: true,
+        onOpenChange: () => undefined,
+        title: '关闭两步验证',
+        desc: '请输入密码',
+        initialFocusRef: { current: fakeInitialInput },
+        returnFocusRef: { current: fakeTrigger },
+        handleConfirm: () => undefined,
+      })
+    )
+    const customOpenEvent = { preventDefault: vi.fn() }
+    mockAlertDialogState.onOpenAutoFocus?.(customOpenEvent)
+    expect(customOpenEvent.preventDefault).toHaveBeenCalledTimes(1)
+    expect(initialInputFocus).toHaveBeenCalledWith({ preventScroll: true })
+
+    const customCloseEvent = { preventDefault: vi.fn() }
+    mockAlertDialogState.onCloseAutoFocus?.(customCloseEvent)
+    expect(customCloseEvent.preventDefault).toHaveBeenCalledTimes(1)
+    expect(triggerFocus).toHaveBeenCalledWith({ preventScroll: true })
+
+    // 3) While isLoading=true: dialog container focus takes precedence over initialFocusRef
+    initialInputFocus.mockClear()
+    hookState.cursor = 0
+    hookState.refCursor = 0
+    hookState.effects.length = 0
+    renderToStaticMarkup(
+      ConfirmDialog({
+        open: true,
+        isLoading: true,
+        onOpenChange: () => undefined,
+        title: '提交中',
+        desc: '请稍候',
+        initialFocusRef: { current: fakeInitialInput },
+        handleConfirm: () => undefined,
+      })
+    )
+    const contentFocus = vi.fn()
+    ;(mockAlertDialogState.contentRef as { current: unknown }).current = {
+      contains: () => false,
+      focus: contentFocus,
+    }
+    const loadingOpenEvent = { preventDefault: vi.fn() }
+    mockAlertDialogState.onOpenAutoFocus?.(loadingOpenEvent)
+    expect(loadingOpenEvent.preventDefault).toHaveBeenCalledTimes(1)
+    expect(contentFocus).toHaveBeenCalledWith({ preventScroll: true })
+    expect(initialInputFocus).not.toHaveBeenCalled()
   })
 
   it('renders PageHeader with h1 wrapping text, Main with #main-content, SkipToMain in Chinese, and NavGroup aria-current', () => {
@@ -923,5 +1128,151 @@ describe('web-ux foundation primitives', () => {
       expect(errorSpy).toHaveBeenCalledWith('复制失败，请手动复制')
     })
     expect(successSpy).not.toHaveBeenCalled()
+  })
+})
+
+describe('shared components accessibility (Group K)', () => {
+  it('keeps focus inside ConfirmDialog when clicking overlay or content while loading', () => {
+    const contentFocus = vi.fn()
+    const doc = {
+      body: {},
+      activeElement: null as unknown,
+      hasFocus: () => true,
+    }
+    vi.stubGlobal('document', doc)
+
+    hookState.enabled = true
+    hookState.values.length = 0
+    hookState.refs.length = 0
+    hookState.cursor = 0
+    hookState.refCursor = 0
+    hookState.effects.length = 0
+
+    renderToStaticMarkup(
+      ConfirmDialog({
+        open: true,
+        isLoading: true,
+        onOpenChange: () => undefined,
+        title: '删除中',
+        desc: '请等待完成',
+        handleConfirm: () => undefined,
+      })
+    )
+
+    const contentRefObj = mockAlertDialogState.contentRef as {
+      current: unknown
+    }
+    contentRefObj.current = {
+      contains: (node: unknown) => node === contentRefObj.current,
+      focus: contentFocus,
+    }
+    doc.activeElement = contentRefObj.current
+
+    const mouseEvent = {
+      target: contentRefObj.current,
+      preventDefault: vi.fn(),
+    }
+    mockAlertDialogState.onMouseDown?.(mouseEvent)
+    expect(mouseEvent.preventDefault).toHaveBeenCalledTimes(1)
+
+    const overlayEl = AlertDialogOverlay({})
+    const overlayEvent = { defaultPrevented: false, preventDefault: vi.fn() }
+    ;(overlayEl.props.onMouseDown as (e: typeof overlayEvent) => void)(
+      overlayEvent
+    )
+    expect(overlayEvent.preventDefault).toHaveBeenCalledTimes(1)
+
+    contentFocus.mockClear()
+    mockAlertDialogState.onBlur?.({ relatedTarget: null })
+    expect(contentFocus).toHaveBeenCalledWith({ preventScroll: true })
+  })
+
+  it('upgrades Table, Dialog, Sheet, PasswordInput, QueryGate, and Tabs shared accessibility primitives', () => {
+    const tableHtml = renderToStaticMarkup(
+      <Table aria-label='测试表格'>
+        <TableHeader>
+          <TableRow>
+            <TableHead>名称</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          <TableRow>
+            <TableCell>行1</TableCell>
+          </TableRow>
+        </TableBody>
+      </Table>
+    )
+    expect(tableHtml).toContain('role="region"')
+    expect(tableHtml).toContain('tabindex="0"')
+    expect(tableHtml).toContain('aria-label="测试表格"')
+    expect(tableHtml).toContain('<th data-slot="table-head" scope="col"')
+
+    const defaultTableHtml = renderToStaticMarkup(
+      <Table>
+        <TableBody>
+          <TableRow>
+            <TableCell>1</TableCell>
+          </TableRow>
+        </TableBody>
+      </Table>
+    )
+    expect(defaultTableHtml).toContain('aria-label="数据表格"')
+
+    const pwHtml = renderToStaticMarkup(<PasswordInput id='pw-audit' />)
+    expect(pwHtml).toContain('aria-pressed="false"')
+    expect(pwHtml).toContain('>显示密码<')
+    expect(pwHtml).not.toContain('Show password')
+
+    const gateWithoutRetry = renderToStaticMarkup(
+      <QueryGate loading={false} error={new Error('网络超时')}>
+        <div>ok</div>
+      </QueryGate>
+    )
+    expect(gateWithoutRetry).toContain('加载失败')
+    expect(gateWithoutRetry).toContain('网络超时')
+    expect(gateWithoutRetry).not.toContain('>重试<')
+
+    const onRetry = vi.fn()
+    const gateEl = QueryGate({
+      loading: false,
+      error: new Error('网络超时'),
+      onRetry,
+      children: <div>ok</div>,
+    }) as ReactElement
+    const gateWithRetry = renderToStaticMarkup(gateEl)
+    expect(gateWithRetry).toContain('>重试<')
+    ;(
+      findElement(gateEl, (el) => el.type === Button)!.props
+        .onClick as () => void
+    )()
+    expect(onRetry).toHaveBeenCalledTimes(1)
+
+    const tabsHtml = renderToStaticMarkup(
+      <Tabs value='a'>
+        <TabsList aria-label='测试页签'>
+          <TabsTrigger value='a'>页签 A</TabsTrigger>
+          <TabsTrigger value='b'>页签 B</TabsTrigger>
+        </TabsList>
+      </Tabs>
+    )
+    expect(tabsHtml).toContain('scroll-px-5')
+    expect(tabsHtml).toContain('shrink-0')
+    expect(tabsHtml).toContain('no-repeat local')
+    expect(tabsHtml).toContain(
+      'forced-colors:data-[state=active]:border-[Highlight]'
+    )
+
+    expect(
+      readFileSync(path.resolve(import.meta.dirname, './ui/dialog.tsx'), 'utf8')
+    ).toContain('关闭')
+    expect(
+      readFileSync(path.resolve(import.meta.dirname, './ui/sheet.tsx'), 'utf8')
+    ).toContain('关闭')
+    expect(typeof Dialog).toBe('function')
+    expect(typeof DialogContent).toBe('function')
+    expect(typeof DialogTitle).toBe('function')
+    expect(typeof Sheet).toBe('function')
+    expect(typeof SheetContent).toBe('function')
+    expect(typeof SheetTitle).toBe('function')
   })
 })

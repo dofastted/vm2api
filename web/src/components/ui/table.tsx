@@ -6,17 +6,25 @@ const DensityContext = React.createContext<'default' | 'compact'>('default')
 function Table({
   className,
   density = 'default',
+  'aria-label': ariaLabel,
+  'aria-labelledby': ariaLabelledBy,
   ...props
 }: React.ComponentProps<'table'> & { density?: 'default' | 'compact' }) {
   return (
     <DensityContext.Provider value={density}>
       <div
         data-slot='table-container'
-        className='relative w-full overflow-x-auto'
+        role='region'
+        tabIndex={0}
+        aria-label={ariaLabel ?? (ariaLabelledBy ? undefined : '数据表格')}
+        aria-labelledby={ariaLabelledBy}
+        className='relative w-full overflow-x-auto focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
       >
         <table
           data-slot='table'
           data-density={density}
+          aria-label={ariaLabel}
+          aria-labelledby={ariaLabelledBy}
           className={cn('w-full caption-bottom text-sm', className)}
           {...props}
         />
@@ -73,11 +81,16 @@ function TableRow({ className, ...props }: React.ComponentProps<'tr'>) {
   )
 }
 
-function TableHead({ className, ...props }: React.ComponentProps<'th'>) {
+function TableHead({
+  className,
+  scope = 'col',
+  ...props
+}: React.ComponentProps<'th'>) {
   const density = React.useContext(DensityContext)
   return (
     <th
       data-slot='table-head'
+      scope={scope}
       className={cn(
         'px-2 text-start align-middle font-medium whitespace-nowrap text-foreground *:[[role=checkbox]]:translate-y-0.5',
         density === 'compact' ? 'h-8 text-xs' : 'h-10',

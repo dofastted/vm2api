@@ -1813,3 +1813,264 @@ pub(super) async fn gemini_control_plane_dynamic_telemetry_applies_until_datapla
             .kernel_busy
     );
 }
+
+pub(super) async fn gemini_control_plane_shared_quota_and_reset_7d_applies_until_dataplane_reports()
+{
+    let clock = std::sync::Arc::new(scheduler_core::ManualClock::new(1_700_000_000_000));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let now = clock.current_ms();
+    let day_ms = scheduler_proto::AUTO_WEIGHT_TIER_DAY_MS;
+
+    let mut g_soon = node_cfg("gemini_env:g_soon", "g_soon", 1, 10, 4, 10);
+    g_soon.node_type = NodeType::GeminiEnv;
+    g_soon.provider = Provider::Google;
+    g_soon.protocol = Some(CompactString::const_new("gemini"));
+    g_soon.weight_tier_mode = WeightTierMode::Auto7dReset;
+    g_soon.auto_weight_tier = Some(1);
+
+    let mut g_far = node_cfg("gemini_env:g_far", "g_far", 1, 10, 4, 10);
+    g_far.node_type = NodeType::GeminiEnv;
+    g_far.provider = Provider::Google;
+    g_far.protocol = Some(CompactString::const_new("gemini"));
+    g_far.weight_tier_mode = WeightTierMode::Auto7dReset;
+    g_far.auto_weight_tier = Some(1);
+
+    let mut c1 = node_cfg("claude_vm:c1", "c1", 1, 10, 4, 10);
+    c1.weight_tier_mode = WeightTierMode::Auto7dReset;
+    c1.auto_weight_tier = Some(1);
+
+    let mut x1 = node_cfg("codex_vm:x1", "x1", 1, 10, 4, 10);
+    x1.node_type = NodeType::CodexVm;
+    x1.provider = Provider::Openai;
+    x1.protocol = Some(CompactString::const_new("openai"));
+    x1.weight_tier_mode = WeightTierMode::Auto7dReset;
+    x1.auto_weight_tier = Some(1);
+
+    let mut m_soon = member("gemini_env:g_soon", "g_soon", MemberRole::Active, 0);
+    m_soon.node_type = NodeType::GeminiEnv;
+    let mut m_far = member("gemini_env:g_far", "g_far", MemberRole::Active, 1);
+    m_far.node_type = NodeType::GeminiEnv;
+
+    let pool = PoolConfig {
+        id: CompactString::const_new("pool_gem_auto"),
+        slug: CompactString::const_new("pool_gem_auto"),
+        name: CompactString::const_new("Pool Gem Auto"),
+        main_pool: Some(MainPoolKind::Google),
+        provider_scope: ProviderScope::Google,
+        queue_wait_ms: 0,
+        members: vec![m_soon, m_far],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-gem-auto"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes: vec![g_soon, g_far, c1, x1],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    // Mirror production: GeminiEnv, ClaudeVm, and CodexVm are all dataplane-owned.
+    eng.set_dataplane_owned_node_types(&[
+        NodeType::GeminiEnv,
+        NodeType::ClaudeVm,
+        NodeType::CodexVm,
+    ]);
+
+    let reset_soon = now + 12 * 3_600_000; // <1d remaining -> auto tier 7
+    let reset_far = now + 5 * day_ms + 3_600_000; // 5d remaining -> auto tier 2
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![
+                NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("gemini_env:g_soon"),
+                    quota_util_5h_pct: Some(15.0),
+                    quota_util_7d_pct: Some(25.0),
+                    quota_reset_7d_at_ms: Some(Some(reset_soon)),
+                    ..Default::default()
+                },
+                NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("gemini_env:g_far"),
+                    quota_util_5h_pct: Some(10.0),
+                    quota_util_7d_pct: Some(20.0),
+                    quota_reset_7d_at_ms: Some(Some(reset_far)),
+                    ..Default::default()
+                },
+                NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:c1"),
+                    quota_util_5h_pct: Some(33.0),
+                    quota_util_7d_pct: Some(44.0),
+                    quota_reset_7d_at_ms: Some(Some(reset_soon)),
+                    ..Default::default()
+                },
+                NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("codex_vm:x1"),
+                    quota_util_5h_pct: Some(35.0),
+                    quota_util_7d_pct: Some(45.0),
+                    quota_reset_7d_at_ms: Some(Some(reset_soon)),
+                    ..Default::default()
+                },
+            ],
+        },
+    );
+
+    let snap = eng.live_snapshot();
+    let n_soon = snap
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:g_soon")
+        .unwrap();
+    let n_far = snap
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:g_far")
+        .unwrap();
+    let n_claude = snap
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "claude_vm:c1")
+        .unwrap();
+    let n_codex = snap
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "codex_vm:x1")
+        .unwrap();
+
+    // 1. GeminiEnv accepts ControlPlane shared quota + quota_reset_7d_at_ms & drives auto tier.
+    assert!((n_soon.quota_util_5h_pct - 15.0).abs() < 0.01);
+    assert!((n_soon.quota_util_7d_pct - 25.0).abs() < 0.01);
+    assert_eq!(n_soon.quota_reset_7d_at_ms, Some(reset_soon));
+    assert_eq!(n_soon.weight_tier, 7);
+    assert_eq!(n_far.quota_reset_7d_at_ms, Some(reset_far));
+    assert_eq!(n_far.weight_tier, 2);
+
+    // 2. ClaudeVm and CodexVm keep DataPlane-only authority (CP shared quota dropped).
+    assert_eq!(n_claude.quota_util_5h_pct, 0.0);
+    assert_eq!(n_claude.quota_util_7d_pct, 0.0);
+    assert_eq!(n_claude.quota_reset_7d_at_ms, None);
+    assert_eq!(n_codex.quota_util_5h_pct, 0.0);
+    assert_eq!(n_codex.quota_util_7d_pct, 0.0);
+    assert_eq!(n_codex.quota_reset_7d_at_ms, None);
+
+    // 3. Admission selects g_soon (live tier 7) over g_far (live tier 2).
+    let mut gem_req = req("gem_auto_1", "pool_gem_auto", "gemini-2.5-pro", "s_auto_1");
+    gem_req.model_family = ModelFamily::Gemini;
+    gem_req.protocol = CompactString::const_new("gemini");
+    gem_req.no_queue = true;
+    let lease = eng.acquire(gem_req).await.expect("acquire g_soon");
+    assert_eq!(lease.selected_node.node_key.as_str(), "gemini_env:g_soon");
+    release_ok(&eng, &lease.lease_id);
+
+    // 4. Non-quota DataPlane updates (e.g. kernel_busy) do NOT lock out CP shared quota updates.
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:g_soon"),
+                kernel_busy: Some(false),
+                ..Default::default()
+            }],
+        },
+    );
+    let reset_mid = now + 2 * day_ms + 3_600_000; // 2d remaining -> auto tier 5
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:g_soon"),
+                quota_util_7d_pct: Some(30.0),
+                quota_reset_7d_at_ms: Some(Some(reset_mid)),
+                ..Default::default()
+            }],
+        },
+    );
+    let snap2 = eng.live_snapshot();
+    let n_soon2 = snap2
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:g_soon")
+        .unwrap();
+    assert_eq!(n_soon2.quota_reset_7d_at_ms, Some(reset_mid));
+    assert_eq!(n_soon2.weight_tier, 5);
+
+    // 4b. A 5h-only DataPlane update locks 5h against CP overwrite while still allowing CP 7d /
+    //     quota_reset_7d_at_ms updates until DataPlane reports 7d.
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:g_soon"),
+                quota_util_5h_pct: Some(66.0),
+                ..Default::default()
+            }],
+        },
+    );
+    let reset_3d = now + 3 * day_ms + 3_600_000; // 3d remaining -> auto tier 4
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:g_soon"),
+                quota_util_5h_pct: Some(12.0),
+                quota_util_7d_pct: Some(38.0),
+                quota_reset_7d_at_ms: Some(Some(reset_3d)),
+                ..Default::default()
+            }],
+        },
+    );
+    let snap2b = eng.live_snapshot();
+    let n_soon2b = snap2b
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:g_soon")
+        .unwrap();
+    assert!((n_soon2b.quota_util_5h_pct - 66.0).abs() < 0.01);
+    assert!((n_soon2b.quota_util_7d_pct - 38.0).abs() < 0.01);
+    assert_eq!(n_soon2b.quota_reset_7d_at_ms, Some(reset_3d));
+    assert_eq!(n_soon2b.weight_tier, 4);
+
+    // 5. Once DataPlane reports 7d shared quota on GeminiEnv, subsequent CP 7d updates cannot clobber it.
+    let reset_dp = now + 6 * day_ms + 3_600_000; // 6d remaining -> auto tier 1
+    eng.update_telemetry_from(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:g_soon"),
+                quota_util_7d_pct: Some(77.0),
+                quota_reset_7d_at_ms: Some(Some(reset_dp)),
+                ..Default::default()
+            }],
+        },
+    );
+    eng.update_telemetry_from(
+        TelemetrySource::ControlPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: CompactString::const_new("gemini_env:g_soon"),
+                quota_util_7d_pct: Some(5.0),
+                quota_reset_7d_at_ms: Some(Some(reset_soon)),
+                ..Default::default()
+            }],
+        },
+    );
+    let snap3 = eng.live_snapshot();
+    let n_soon3 = snap3
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:g_soon")
+        .unwrap();
+    assert!((n_soon3.quota_util_7d_pct - 77.0).abs() < 0.01);
+    assert_eq!(n_soon3.quota_reset_7d_at_ms, Some(reset_dp));
+    assert_eq!(n_soon3.weight_tier, 1);
+}

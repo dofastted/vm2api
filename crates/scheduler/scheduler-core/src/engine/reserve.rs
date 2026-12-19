@@ -460,6 +460,7 @@ impl SchedulerEngine {
                             .entry(session_key.clone())
                             .or_insert(0) += 1;
                     }
+                    st.prune_rpm(now);
                     st.rpm_ring.push_back(now);
                 }
                 st.sync_fast(&rt.fast);

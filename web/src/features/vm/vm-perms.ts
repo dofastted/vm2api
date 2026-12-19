@@ -72,9 +72,14 @@ export function vmPermsFor(
   return NONE
 }
 
-export function useVmPerms(): VmPerms {
-  const me = useQuery(meQueryOptions())
-  return vmPermsFor(me.data?.role)
+export function useVmPerms(override?: VmPerms): VmPerms {
+  const hasOverride = override !== undefined
+  const me = useQuery({
+    ...meQueryOptions(),
+    enabled: !hasOverride,
+    subscribed: !hasOverride,
+  })
+  return override ?? vmPermsFor(me.data?.role)
 }
 
 export type VmDetailTab =

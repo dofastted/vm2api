@@ -133,6 +133,7 @@ pub fn account_windows_for_billing(accounts: &[Value], vms: &[Value], now: f64) 
         seen.insert(format!("{}\0{}", s(acc.get("account_id")), s(vm_id)));
         out.push(billing_window_of(acc.get("account_id"), vm_id, vm, &q));
     }
+    let index = super::view::AccountIndex::new(accounts);
     for vm in vms {
         let key_a = format!(
             "{}\0{}",
@@ -143,7 +144,7 @@ pub fn account_windows_for_billing(accounts: &[Value], vms: &[Value], now: f64) 
         if seen.contains(&key_a) || seen.contains(&key_b) {
             continue;
         }
-        let acc = super::view::find_account(accounts, vm);
+        let acc = index.find(accounts, vm);
         let q = quota_from_account(acc, None, now);
         let id = or(&[
             super::js::at(acc, "account_id"),

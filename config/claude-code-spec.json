@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "spec_revision": "2026-12-06.1",
+  "spec_revision": "2026-12-19.1",
   "claude_version": "2.1.337",
   "version_policy": {
     "min_supported_version": "2.1.296",
-    "max_supported_version": "2.1.337",
+    "max_supported_version": "2.1.348",
     "clamp_above_ceiling": true
   },
   "source": {
@@ -174,9 +174,13 @@
       "context-1m-2025-08-07",
       "context-hint-2026-04-09",
       "context-management-2025-06-27",
+      "cyber-verification-status-2026-10-26",
       "dangerous-tool-use-2026-09-03",
+      "dangerous-tool-use-2026-10-15",
+      "dangerous-tool-use-classifier-tool-calls-2026-11-23",
       "effort-2025-11-24",
       "environments-2025-11-01",
+      "evaluate-safeguards-2026-11-21",
       "extended-cache-ttl-2025-04-11",
       "fallback-credit-2026-06-01",
       "fast-mode-2026-02-01",
@@ -186,6 +190,7 @@
       "mcp-client-2025-11-20",
       "mcp-servers-2025-12-04",
       "message-threads-2026-08-12",
+      "message-threads-2026-12-01",
       "mid-conversation-output-config-2026-07-01",
       "mid-conversation-system-clear-at-2026-08-21",
       "mid-conversation-tool-changes-2026-07-01",
@@ -205,6 +210,8 @@
       "thinking-resumption-2026-07-17",
       "thinking-token-count-2026-05-13",
       "timing-2026-09-09",
+      "token-counting-2024-11-01",
+      "tool-call-token-2026-12-09",
       "tool-provenance-2026-10-26",
       "tool-search-tool-2025-10-19",
       "web-search-2025-03-05"
@@ -461,7 +468,8 @@
       "text_editor_code_execution_tool_result",
       "tool_search_tool_result",
       "container_upload",
-      "advisor_tool_result"
+      "advisor_tool_result",
+      "advisor_redacted_result"
     ],
     "block_keys_by_type": {
       "text": [

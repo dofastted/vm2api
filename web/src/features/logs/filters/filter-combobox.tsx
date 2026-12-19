@@ -18,6 +18,7 @@ import {
 
 /** hub 用户/供应商下拉的 Popover + Command 组合，按名称在客户端过滤。 */
 export function FilterCombobox({
+  id,
   value,
   options,
   allLabel,
@@ -27,6 +28,7 @@ export function FilterCombobox({
   loading,
   onChange,
 }: {
+  id?: string
   value: string | undefined
   options: { id: string; name: string; searchText?: string }[]
   allLabel: string
@@ -48,6 +50,7 @@ export function FilterCombobox({
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <Button
+          id={id}
           type='button'
           variant='outline'
           role='combobox'

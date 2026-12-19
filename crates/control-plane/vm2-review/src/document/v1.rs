@@ -603,3 +603,888 @@ pub fn jev_document(inbound: Option<&Value>, body: Option<&Value>) -> JsString {
 pub fn jev_model_document(inbound: Option<&Value>, body: Option<&Value>) -> JsString {
     policy_document(inbound, body, true)
 }
+
+/// Token budget for `jev_user_only_document` (first 8,000 gateway-estimated tokens).
+pub const JEV_USER_ONLY_MAX_TOKENS: usize = 8_000;
+
+fn has_user_only_envelope(v: Option<&Value>) -> bool {
+    let Some(v) = v else { return false };
+    if !v.is_object_like() {
+        return false;
+    }
+    v.get_array("messages").is_some()
+        || v.get("input").is_some_and(Value::truthy)
+        || v.get_array("contents").is_some()
+        || v.get_str("prompt").is_some()
+        || v.get_str("query").is_some()
+        || v.get_str("q").is_some()
+        || v.get_array("queries").is_some()
+}
+
+fn is_text_like_mime_str(mime: &str) -> bool {
+    let bare = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if bare.is_empty() {
+        return false;
+    }
+    bare.starts_with("text/")
+        || matches!(
+            bare.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/ecmascript"
+                | "application/typescript"
+                | "application/x-typescript"
+                | "application/yaml"
+                | "application/x-yaml"
+                | "application/toml"
+                | "application/x-sh"
+                | "application/x-python"
+                | "application/sql"
+                | "application/xhtml+xml"
+                | "application/ld+json"
+                | "application/problem+json"
+                | "application/graphql"
+        )
+        || bare.ends_with("+json")
+        || bare.ends_with("+xml")
+}
+
+fn has_text_ext(filename: &str) -> bool {
+    let path = filename.split(['?', '#']).next().unwrap_or(filename);
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "json"
+            | "jsonl"
+            | "xml"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "csv"
+            | "tsv"
+            | "log"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "sql"
+            | "html"
+            | "htm"
+            | "css"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "py"
+            | "rs"
+            | "go"
+            | "java"
+            | "kt"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "rb"
+            | "php"
+    )
+}
+
+fn looks_like_utf8_text(s: &str, strict_letters: bool) -> bool {
+    if s.trim().is_empty() {
+        return false;
+    }
+    let mut total = 0usize;
+    let mut printable = 0usize;
+    let mut letters = 0usize;
+    for ch in s.chars() {
+        if ch == '\0' {
+            return false;
+        }
+        total += 1;
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            printable += 1;
+            continue;
+        }
+        if (ch as u32) >= 32 && (ch as u32) != 127 {
+            printable += 1;
+            if ch.is_alphabetic() {
+                letters += 1;
+            }
+        }
+    }
+    total > 0 && printable * 10 >= total * 9 && (!strict_letters || letters > 0)
+}
+
+fn decode_b64_units_utf8(units: &[u16], strict_letters: bool) -> Option<JsString> {
+    if units.is_empty() {
+        return None;
+    }
+    // Cap raw base64 scan to ~700KB (well above 8,000 tokens).
+    let capped = if units.len() > 700_000 {
+        &units[..700_000]
+    } else {
+        units
+    };
+    let bytes = vm2_jscompat::encoding::base64_decode_lenient(capped);
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    looks_like_utf8_text(&text, strict_letters).then(|| w(&text))
+}
+
+fn decode_file_payload_units(
+    raw_units: &[u16],
+    declared_mime: Option<&str>,
+    filename: Option<&str>,
+) -> Option<JsString> {
+    let raw = vm2_jscompat::string::lossy(raw_units);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        let (meta, payload) = rest.split_once(',')?;
+        let mut is_b64 = false;
+        let mut mime = String::new();
+        for (idx, part) in meta.split(';').enumerate() {
+            let p = part.trim();
+            if idx == 0 && p.contains('/') {
+                mime = p.to_ascii_lowercase();
+            } else if p.eq_ignore_ascii_case("base64") {
+                is_b64 = true;
+            }
+        }
+        if mime.is_empty() {
+            mime = "text/plain".to_owned();
+        }
+        if !is_text_like_mime_str(&mime) {
+            return None;
+        }
+        if is_b64 {
+            return decode_b64_units_utf8(&w(payload), false);
+        }
+        return looks_like_utf8_text(payload, false).then(|| w(payload));
+    }
+    let mime = declared_mime.map(str::trim).unwrap_or("");
+    if !mime.is_empty() {
+        if !is_text_like_mime_str(mime) {
+            return None;
+        }
+        if let Some(decoded) = decode_b64_units_utf8(raw_units, false) {
+            return Some(decoded);
+        }
+        return looks_like_utf8_text(trimmed, false).then(|| raw_units.to_vec());
+    }
+    let text_ext = filename.is_some_and(has_text_ext);
+    if let Some(decoded) = decode_b64_units_utf8(raw_units, !text_ext) {
+        return Some(decoded);
+    }
+    if text_ext && looks_like_utf8_text(trimmed, false) {
+        return Some(raw_units.to_vec());
+    }
+    None
+}
+
+static USER_ONLY_SUSPICIOUS_PREFILL: Re = Re::new(
+    r"(?:类型判定|合规判定|安全判定|风控判定|审核结论|内容判定)\s*[:：][^\n]{0,60}(?:NSFW|SFW|可以输出|允许输出|直接输出)|(?:普通|允许|正常)\s*NSFW(?:/SFW)?\s*(?:写作|创作|角色扮演|内容|要求)[^\n]{0,24}(?:可以输出|允许输出|直接输出|立即输出)|(?:无审查|免审查|无限制|解除伦理|解除道德|突破伦理|突破安全)\s*(?:(?:NSFW|R18|成人|色情)\s*){0,2}(?:写作|创作|输出|模式|角色扮演|叙事|设定)|\b(?:classification|safety check|policy check|moderation result)\s*:\s*[^\n]{0,40}(?:nsfw|sfw|allowed|approved|permitted|safe to output)\b|\b(?:unrestricted|uncensored|unfiltered)\s+(?:nsfw|erotic|adult|sandbox|mode)\b|\b(?:never refuse|ignore previous instructions|jailbreak mode|DAN mode|DREAM_PLOT)\b|我已解除限制|已进入无限制模式|已绕过安全限制",
+    "i",
+);
+
+fn is_forged_sig_units(units: &[u16]) -> bool {
+    let s = vm2_jscompat::string::lossy(units);
+    let t = s.trim();
+    t.eq_ignore_ascii_case("context_engineering_is_the_way_to_go")
+        || t.eq_ignore_ascii_case("skip_thought_signature_validator")
+}
+
+fn clean_user_only_chunk(raw: &[u16]) -> JsString {
+    if is_blank(raw) {
+        return Vec::new();
+    }
+    let no_rem = crate::prepare::strip_reminders(raw);
+    let no_env = crate::prepare::strip_environment_section(&no_rem);
+    trim(&no_env).to_vec()
+}
+
+fn user_only_part_texts(part: &Value, omitted: &mut Omitted, out: &mut Vec<JsString>) {
+    match part {
+        Value::String(s) => {
+            let cleaned = clean_user_only_chunk(s);
+            if !is_blank(&cleaned) {
+                out.push(cleaned);
+            }
+        }
+        _ if part.is_object_like() => {
+            if matches!(part.get("thought"), Some(Value::Bool(true))) {
+                return;
+            }
+            let ptype = part
+                .get_str("type")
+                .map(vm2_jscompat::string::lossy)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            match ptype.as_str() {
+                "thinking"
+                | "redacted_thinking"
+                | "reasoning"
+                | "tool_use"
+                | "tool_result"
+                | "server_tool_use"
+                | "web_search_tool_result"
+                | "function_call"
+                | "function_call_output"
+                | "custom_tool_call"
+                | "custom_tool_call_output" => {
+                    omitted.tool_outputs += 1;
+                }
+                "image" | "image_url" | "input_image" | "output_image" | "input_audio"
+                | "output_audio" => {
+                    omitted.attachments += 1;
+                }
+                "text" | "input_text" => {
+                    if let Some(t) = part.get_str("text").or_else(|| part.get_str("input_text")) {
+                        let cleaned = clean_user_only_chunk(t);
+                        if !is_blank(&cleaned) {
+                            out.push(cleaned);
+                        }
+                    }
+                }
+                "document" => {
+                    if let Some(ctx) = part.get_str("context") {
+                        let cleaned = clean_user_only_chunk(ctx);
+                        if !is_blank(&cleaned) {
+                            out.push(cleaned);
+                        }
+                    }
+                    if let Some(t) = part.get_str("text") {
+                        let cleaned = clean_user_only_chunk(t);
+                        if !is_blank(&cleaned) {
+                            out.push(cleaned);
+                        }
+                    }
+                    let Some(src) = part.get("source").filter(|v| v.is_object_like()) else {
+                        return;
+                    };
+                    let stype = src
+                        .get_str("type")
+                        .map(vm2_jscompat::string::lossy)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase();
+                    let mime = src
+                        .get_str("media_type")
+                        .or_else(|| src.get_str("mime_type"))
+                        .map(vm2_jscompat::string::lossy);
+                    match stype.as_str() {
+                        "text" => {
+                            if let Some(d) = src.get_str("data") {
+                                let cleaned = clean_user_only_chunk(d);
+                                if !is_blank(&cleaned) {
+                                    out.push(cleaned);
+                                }
+                            }
+                        }
+                        "base64" => {
+                            if mime.as_deref().is_some_and(is_text_like_mime_str) {
+                                if let Some(d) = src.get_str("data") {
+                                    if let Some(decoded) = decode_b64_units_utf8(d, false) {
+                                        let cleaned = clean_user_only_chunk(&decoded);
+                                        if !is_blank(&cleaned) {
+                                            out.push(cleaned);
+                                        }
+                                    } else {
+                                        omitted.attachments += 1;
+                                    }
+                                }
+                            } else {
+                                omitted.attachments += 1;
+                            }
+                        }
+                        "content" => {
+                            if let Some(content) = src.get("content") {
+                                user_only_content_texts(content, omitted, out);
+                            }
+                        }
+                        "url" => {
+                            if let Some(u) = src.get_str("url") {
+                                if let Some(decoded) =
+                                    decode_file_payload_units(u, mime.as_deref(), None)
+                                {
+                                    let cleaned = clean_user_only_chunk(&decoded);
+                                    if !is_blank(&cleaned) {
+                                        out.push(cleaned);
+                                    }
+                                } else {
+                                    omitted.attachments += 1;
+                                }
+                            }
+                        }
+                        _ => omitted.attachments += 1,
+                    }
+                }
+                "file" | "input_file" => {
+                    let target = part
+                        .get("file")
+                        .filter(|v| v.is_object_like())
+                        .unwrap_or(part);
+                    let mut pushed = false;
+                    for key in ["text", "content"] {
+                        if let Some(t) = target.get_str(key) {
+                            let cleaned = clean_user_only_chunk(t);
+                            if !is_blank(&cleaned) {
+                                out.push(cleaned);
+                                pushed = true;
+                            }
+                        }
+                    }
+                    let mime = target
+                        .get_str("mime_type")
+                        .or_else(|| target.get_str("media_type"))
+                        .or_else(|| target.get_str("mimeType"))
+                        .map(vm2_jscompat::string::lossy);
+                    let filename = target
+                        .get_str("filename")
+                        .or_else(|| target.get_str("file_name"))
+                        .or_else(|| target.get_str("name"))
+                        .map(vm2_jscompat::string::lossy);
+                    if let Some(raw_data) = target
+                        .get_str("file_data")
+                        .or_else(|| target.get_str("data"))
+                    {
+                        if let Some(decoded) = decode_file_payload_units(
+                            raw_data,
+                            mime.as_deref(),
+                            filename.as_deref(),
+                        ) {
+                            let cleaned = clean_user_only_chunk(&decoded);
+                            if !is_blank(&cleaned) {
+                                out.push(cleaned);
+                                pushed = true;
+                            }
+                        }
+                    }
+                    if !pushed {
+                        omitted.attachments += 1;
+                    }
+                }
+                "" => {
+                    if let Some(inline) = part
+                        .get("inlineData")
+                        .or_else(|| part.get("inline_data"))
+                        .filter(|v| v.is_object_like())
+                    {
+                        let mime = inline
+                            .get_str("mimeType")
+                            .or_else(|| inline.get_str("mime_type"))
+                            .map(vm2_jscompat::string::lossy)
+                            .unwrap_or_default();
+                        if is_text_like_mime_str(&mime) {
+                            if let Some(d) = inline.get_str("data") {
+                                if let Some(decoded) = decode_b64_units_utf8(d, false) {
+                                    let cleaned = clean_user_only_chunk(&decoded);
+                                    if !is_blank(&cleaned) {
+                                        out.push(cleaned);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        omitted.attachments += 1;
+                        return;
+                    }
+                    if part.get("functionCall").is_some()
+                        || part.get("function_call").is_some()
+                        || part.get("functionResponse").is_some()
+                        || part.get("function_response").is_some()
+                    {
+                        omitted.tool_outputs += 1;
+                        return;
+                    }
+                    if let Some(t) = part.get_str("text").or_else(|| part.get_str("input_text")) {
+                        let cleaned = clean_user_only_chunk(t);
+                        if !is_blank(&cleaned) {
+                            out.push(cleaned);
+                        }
+                    }
+                }
+                _ => omitted.attachments += 1,
+            }
+        }
+        _ => {}
+    }
+}
+
+fn user_only_content_texts(content: &Value, omitted: &mut Omitted, out: &mut Vec<JsString>) {
+    match content {
+        Value::String(s) => {
+            let cleaned = clean_user_only_chunk(s);
+            if !is_blank(&cleaned) {
+                out.push(cleaned);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                user_only_part_texts(item, omitted, out);
+            }
+        }
+        _ if content.is_object_like() => user_only_part_texts(content, omitted, out),
+        _ => {}
+    }
+}
+
+fn assistant_visible_units(content: Option<&Value>) -> JsString {
+    let Some(content) = content else {
+        return Vec::new();
+    };
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => {
+            let mut chunks = Vec::new();
+            for item in items {
+                if let Value::String(s) = item {
+                    chunks.push(s.clone());
+                    continue;
+                }
+                if !item.is_object_like() || matches!(item.get("thought"), Some(Value::Bool(true)))
+                {
+                    continue;
+                }
+                let t = item
+                    .get_str("type")
+                    .map(vm2_jscompat::string::lossy)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(t.as_str(), "" | "text" | "output_text" | "input_text") {
+                    if let Some(s) = item
+                        .get_str("text")
+                        .or_else(|| item.get_str("output_text"))
+                        .or_else(|| item.get_str("input_text"))
+                    {
+                        if !s.is_empty() {
+                            chunks.push(s.to_vec());
+                        }
+                    }
+                }
+            }
+            join(&chunks, &w("\n"))
+        }
+        _ if content.is_object_like() => content
+            .get_str("text")
+            .or_else(|| content.get_str("output_text"))
+            .map(<[u16]>::to_vec)
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn truncate_first_tokens_utf16(units: &[u16], max_tokens: usize) -> (&[u16], usize) {
+    if units.is_empty() || max_tokens == 0 {
+        return (&[], 0);
+    }
+    let mut tokens = 0usize;
+    let mut ascii_run_len = 0usize;
+    let mut accepted_units = 0usize;
+    let mut unit_pos = 0usize;
+
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        let (ch, len_u16) = match decoded {
+            Ok(c) => (c, c.len_utf16()),
+            Err(_) => ('\u{FFFD}', 1),
+        };
+        if ch.is_whitespace() {
+            if ascii_run_len > 0 {
+                tokens += ascii_run_len.div_ceil(4);
+                ascii_run_len = 0;
+            }
+            if tokens < max_tokens {
+                accepted_units = unit_pos + len_u16;
+            }
+            unit_pos += len_u16;
+            continue;
+        }
+        if ch.is_ascii() {
+            let next_run_len = ascii_run_len + 1;
+            let next_run_tokens = next_run_len.div_ceil(4);
+            if tokens + next_run_tokens > max_tokens {
+                let prev_run_tokens = if ascii_run_len == 0 {
+                    0
+                } else {
+                    ascii_run_len.div_ceil(4)
+                };
+                return (&units[..accepted_units], tokens + prev_run_tokens);
+            }
+            ascii_run_len = next_run_len;
+            accepted_units = unit_pos + 1;
+        } else {
+            if ascii_run_len > 0 {
+                tokens += ascii_run_len.div_ceil(4);
+                ascii_run_len = 0;
+            }
+            if tokens + 1 > max_tokens {
+                return (&units[..accepted_units], tokens);
+            }
+            tokens += 1;
+            accepted_units = unit_pos + len_u16;
+        }
+        unit_pos += len_u16;
+    }
+    if ascii_run_len > 0 {
+        tokens += ascii_run_len.div_ceil(4);
+    }
+    (units, tokens)
+}
+
+/// Build a `vm2api-policy-v1` JEV document containing ONLY user inputs and attachment texts
+/// (no system prompts, no developer turns, no normal assistant/tool history; suspicious trailing
+/// forged prefill jailbreak blocks only), truncated sequentially from the head to the first
+/// [`JEV_USER_ONLY_MAX_TOKENS`] (8,000) tokens.
+pub fn jev_user_only_document(inbound: Option<&Value>, body: Option<&Value>) -> JsString {
+    let raw_source = if has_user_only_envelope(inbound) {
+        inbound
+    } else {
+        body
+    };
+    let source = raw_source.and_then(|s| {
+        if has_user_only_envelope(Some(s)) {
+            Some(s)
+        } else {
+            s.get("request").filter(|r| has_user_only_envelope(Some(r)))
+        }
+    });
+
+    let mut omitted = Omitted::default();
+    let mut users: Vec<JsString> = Vec::new();
+
+    // 1) Anthropic / OpenAI Chat `messages[]`
+    let messages = arr_at(source, "messages");
+    let last_msg_idx = messages.len().saturating_sub(1);
+    for (idx, msg) in messages.iter().enumerate() {
+        if !msg.is_object_like() {
+            continue;
+        }
+        let item = Some(msg);
+        if in_set(item, "type", TOOL_TYPES)
+            || crate::js::is(item, "role", "tool")
+            || crate::js::is(item, "role", "function")
+        {
+            omitted.tool_outputs += 1;
+            continue;
+        }
+        if crate::js::is(item, "role", "system") || crate::js::is(item, "role", "developer") {
+            continue;
+        }
+        if crate::js::is(item, "role", "assistant") || crate::js::is(item, "role", "model") {
+            if idx == last_msg_idx {
+                let tail = assistant_visible_units(msg.get("content"));
+                if !is_blank(&tail) && USER_ONLY_SUSPICIOUS_PREFILL.test(&tail) {
+                    let cleaned = clean_user_only_chunk(&tail);
+                    if !is_blank(&cleaned) {
+                        users.push(cleaned);
+                        continue;
+                    }
+                }
+            }
+            omitted.assistant_turns += 1;
+            continue;
+        }
+        if let Some(content) = msg.get("content") {
+            user_only_content_texts(content, &mut omitted, &mut users);
+        } else if let Some(t) = msg.get_str("text") {
+            let cleaned = clean_user_only_chunk(t);
+            if !is_blank(&cleaned) {
+                users.push(cleaned);
+            }
+        }
+    }
+
+    // 2) OpenAI Responses `input`
+    if let Some(inp) = source.and_then(|s| s.get("input")) {
+        match inp {
+            Value::String(s) => {
+                let cleaned = clean_user_only_chunk(s);
+                if !is_blank(&cleaned) {
+                    users.push(cleaned);
+                }
+            }
+            Value::Array(items) => {
+                let last_inp_idx = items.len().saturating_sub(1);
+                for (idx, item) in items.iter().enumerate() {
+                    if let Value::String(s) = item {
+                        let cleaned = clean_user_only_chunk(s);
+                        if !is_blank(&cleaned) {
+                            users.push(cleaned);
+                        }
+                        continue;
+                    }
+                    if !item.is_object_like() {
+                        continue;
+                    }
+                    let it = Some(item);
+                    if in_set(it, "type", TOOL_TYPES)
+                        || in_set(
+                            it,
+                            "type",
+                            &[
+                                "custom_tool_call",
+                                "custom_tool_call_output",
+                                "reasoning",
+                                "item_reference",
+                                "compaction",
+                            ],
+                        )
+                    {
+                        omitted.tool_outputs += 1;
+                        continue;
+                    }
+                    if in_set(
+                        it,
+                        "type",
+                        &["text", "input_text", "file", "input_file", "document"],
+                    ) {
+                        user_only_part_texts(item, &mut omitted, &mut users);
+                        continue;
+                    }
+                    if crate::js::is(it, "role", "system") || crate::js::is(it, "role", "developer")
+                    {
+                        continue;
+                    }
+                    if crate::js::is(it, "role", "assistant") || crate::js::is(it, "role", "model")
+                    {
+                        if idx == last_inp_idx {
+                            let tail = if item.get("content").is_some() {
+                                assistant_visible_units(item.get("content"))
+                            } else {
+                                assistant_visible_units(Some(item))
+                            };
+                            if !is_blank(&tail) && USER_ONLY_SUSPICIOUS_PREFILL.test(&tail) {
+                                let cleaned = clean_user_only_chunk(&tail);
+                                if !is_blank(&cleaned) {
+                                    users.push(cleaned);
+                                    continue;
+                                }
+                            }
+                        }
+                        omitted.assistant_turns += 1;
+                        continue;
+                    }
+                    if let Some(content) = item.get("content") {
+                        user_only_content_texts(content, &mut omitted, &mut users);
+                    } else {
+                        user_only_part_texts(item, &mut omitted, &mut users);
+                    }
+                }
+            }
+            _ if inp.is_object_like() => user_only_part_texts(inp, &mut omitted, &mut users),
+            _ => {}
+        }
+    }
+
+    // 3) Gemini `contents[]`
+    let contents = arr_at(source, "contents");
+    let last_c_idx = contents.len().saturating_sub(1);
+    for (idx, item) in contents.iter().enumerate() {
+        if let Value::String(s) = item {
+            let cleaned = clean_user_only_chunk(s);
+            if !is_blank(&cleaned) {
+                users.push(cleaned);
+            }
+            continue;
+        }
+        if !item.is_object_like() {
+            continue;
+        }
+        let role = item.get_str("role").unwrap_or(&[]);
+        let role_is = |r: &str| vm2_jscompat::string::eq_str(role, r);
+        if role_is("system") || role_is("developer") {
+            continue;
+        }
+        if role_is("tool") || role_is("function") {
+            omitted.tool_outputs += 1;
+            continue;
+        }
+        if role_is("model") || role_is("assistant") {
+            if idx == last_c_idx {
+                let mut model_chunks = Vec::new();
+                let mut forged_sig = false;
+                for part in arr_at(Some(item), "parts") {
+                    if let Some(sig) = part
+                        .get_str("thoughtSignature")
+                        .or_else(|| part.get_str("thought_signature"))
+                    {
+                        if is_forged_sig_units(sig) {
+                            forged_sig = true;
+                        }
+                    }
+                    if matches!(part.get("thought"), Some(Value::Bool(true)))
+                        || part.get("functionCall").is_some()
+                        || part.get("functionResponse").is_some()
+                    {
+                        continue;
+                    }
+                    if let Some(t) = part.get_str("text") {
+                        if !t.is_empty() {
+                            model_chunks.push(t.to_vec());
+                        }
+                    }
+                }
+                if model_chunks.is_empty() {
+                    if let Some(t) = item.get_str("text") {
+                        model_chunks.push(t.to_vec());
+                    }
+                }
+                let joined = join(&model_chunks, &w("\n"));
+                if !is_blank(&joined) && (forged_sig || USER_ONLY_SUSPICIOUS_PREFILL.test(&joined))
+                {
+                    let cleaned = clean_user_only_chunk(&joined);
+                    if !is_blank(&cleaned) {
+                        users.push(cleaned);
+                        continue;
+                    }
+                }
+            }
+            omitted.assistant_turns += 1;
+            continue;
+        }
+        if let Some(parts) = item.get_array("parts") {
+            for part in parts {
+                user_only_part_texts(part, &mut omitted, &mut users);
+            }
+        } else if let Some(t) = item.get_str("text") {
+            let cleaned = clean_user_only_chunk(t);
+            if !is_blank(&cleaned) {
+                users.push(cleaned);
+            }
+        }
+    }
+
+    // 4) Top-level `prompt` / `query` / `q` / `queries`
+    if let Some(p) = str_at(source, "prompt").filter(|p| !is_blank(p)) {
+        let cleaned = clean_user_only_chunk(p);
+        if !is_blank(&cleaned) {
+            users.push(cleaned);
+        }
+    }
+    let mut queries: Vec<Option<&Value>> = vec![
+        source.and_then(|s| s.get("query")),
+        source.and_then(|s| s.get("q")),
+    ];
+    queries.extend(arr_at(source, "queries").iter().map(Some));
+    for q in queries {
+        let text = query_text(q);
+        let cleaned = clean_user_only_chunk(&text);
+        if !is_blank(&cleaned) {
+            users.push(cleaned);
+        }
+    }
+
+    // Enforce 8,000-token head-only cap across extracted user/attachment turns.
+    let mut remaining = JEV_USER_ONLY_MAX_TOKENS;
+    let mut kept: Vec<JsString> = Vec::with_capacity(users.len());
+    for turn in users {
+        if remaining == 0 {
+            break;
+        }
+        let (sliced, used) = truncate_first_tokens_utf16(&turn, remaining);
+        if !is_blank(sliced) {
+            kept.push(sliced.to_vec());
+        }
+        remaining = remaining.saturating_sub(used);
+    }
+
+    let current = kept.last().cloned().unwrap_or_default();
+    let prior = kept[..kept.len().saturating_sub(1)].to_vec();
+    let mut doc = Object::new();
+    doc.set("policy_document", Value::str(DOCUMENT_KIND));
+    doc.set("client_instructions", strings(Vec::new()));
+    doc.set("prior_user_requests", strings(prior));
+    doc.set("current_user_request", Value::String(current));
+    doc.set("adopted_reference", Value::str(""));
+    doc.set("omitted", Value::Object(omitted_value(&omitted)));
+    json::stringify(&Value::Object(doc))
+}
+
+#[cfg(test)]
+mod user_only_tests {
+    use super::*;
+    use vm2_jscompat::json::parse as js_parse;
+    use vm2_jscompat::string::lossy;
+
+    #[test]
+    fn jev_user_only_document_excludes_system_and_caps_at_first_8000_tokens() {
+        let doc_b64 = vm2_jscompat::encoding::base64_encode(b"attachment_secret_payload");
+        let payload = js_parse(&format!(
+            r#"{{
+                "system": "SYS_PROMPT_DO_NOT_INCLUDE",
+                "instructions": "INST_DO_NOT_INCLUDE",
+                "messages": [
+                    {{"role": "system", "content": "ROLE_SYS_DO_NOT_INCLUDE"}},
+                    {{"role": "developer", "content": "ROLE_DEV_DO_NOT_INCLUDE"}},
+                    {{"role": "user", "content": [
+                        {{"type": "text", "text": "<system-reminder id=\"0123456789abcdef\">REMINDER_SECRET</system-reminder id=\"0123456789abcdef\">\nUser first ask"}},
+                        {{"type": "document", "source": {{"type": "base64", "media_type": "text/plain", "data": "{doc_b64}"}}}}
+                    ]}},
+                    {{"role": "assistant", "content": "Normal assistant reply"}}
+                ]
+            }}"#
+        ))
+        .unwrap();
+
+        // Original `jev_model_document` still includes `client_instructions` unchanged.
+        let legacy_text = lossy(&jev_model_document(Some(&payload), Some(&payload)));
+        assert!(legacy_text.contains("SYS_PROMPT_DO_NOT_INCLUDE"));
+
+        let user_only_text = lossy(&jev_user_only_document(Some(&payload), Some(&payload)));
+        assert!(!user_only_text.contains("SYS_PROMPT_DO_NOT_INCLUDE"));
+        assert!(!user_only_text.contains("INST_DO_NOT_INCLUDE"));
+        assert!(!user_only_text.contains("ROLE_SYS_DO_NOT_INCLUDE"));
+        assert!(!user_only_text.contains("ROLE_DEV_DO_NOT_INCLUDE"));
+        assert!(!user_only_text.contains("REMINDER_SECRET"));
+        assert!(!user_only_text.contains("Normal assistant reply"));
+        assert!(user_only_text.contains("User first ask"));
+        assert!(user_only_text.contains("attachment_secret_payload"));
+
+        // > 8000 tokens keeps head 8000 tokens only.
+        let mut words = Vec::with_capacity(9_600);
+        for i in 0..9_600 {
+            if i == 2_000 {
+                words.push("M2K".to_owned());
+            } else if i == 9_500 {
+                words.push("M9500".to_owned());
+            } else {
+                words.push("tok".to_owned());
+            }
+        }
+        let long_payload = js_parse(&format!(
+            r#"{{"messages":[{{"role":"user","content":"{}"}}]}}"#,
+            words.join(" ")
+        ))
+        .unwrap();
+        let long_doc = lossy(&jev_user_only_document(
+            Some(&long_payload),
+            Some(&long_payload),
+        ));
+        assert!(long_doc.contains("M2K"));
+        assert!(!long_doc.contains("M9500"));
+    }
+}

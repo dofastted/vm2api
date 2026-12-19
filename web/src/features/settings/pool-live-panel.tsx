@@ -307,7 +307,12 @@ export function PoolLivePanel({
                 这是当前运行态势；页面中的设置草稿只会在全局保存后生效。
               </DialogDescription>
             </DialogHeader>
-            <div className='min-h-0 flex-1 space-y-4 overflow-y-auto pr-1'>
+            <div
+              role='region'
+              aria-label='实时会话占位与排队详情'
+              tabIndex={0}
+              className='min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain rounded-sm pr-1 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+            >
               <div className='grid grid-cols-2 gap-2 sm:grid-cols-4'>
                 <Kpi
                   label='会话占位占用'
@@ -321,7 +326,14 @@ export function PoolLivePanel({
                   }
                   hint={`可用 ${availableRows.length}/${rows.length} 台`}
                 >
-                  <div className='mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted'>
+                  <div
+                    role='progressbar'
+                    aria-label='会话占位占用率'
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Math.round(seatFill)}
+                    className='mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted'
+                  >
                     <div
                       className='h-full rounded-full bg-primary transition-[width] duration-300'
                       style={{ width: `${seatFill}%` }}
@@ -365,7 +377,14 @@ export function PoolLivePanel({
                         : '队列满时新请求将返回 529 过载保护'
                   }
                 >
-                  <div className='mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted'>
+                  <div
+                    role='progressbar'
+                    aria-label='排队占用率'
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Math.round(queueFill)}
+                    className='mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted'
+                  >
                     <div
                       className={cn(
                         'h-full rounded-full transition-[width] duration-300',

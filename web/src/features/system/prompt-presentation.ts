@@ -205,6 +205,27 @@ export function handleSlidingTabKeyDown<T extends string>(
   return true
 }
 
+export function handleRovingKeyDown<T>(
+  event: {
+    key: string
+    preventDefault: () => void
+    currentTarget: HTMLElement
+  },
+  index: number,
+  values: readonly T[],
+  onSelect: (value: T) => void,
+  selector: '[role="radio"]' | '[role="tab"]' = '[role="radio"]'
+): boolean {
+  const nextIdx = nextTabIndexForKey(event.key, index, values.length)
+  if (nextIdx === null) return false
+  event.preventDefault()
+  onSelect(values[nextIdx])
+  const siblings =
+    event.currentTarget.parentElement?.querySelectorAll<HTMLElement>(selector)
+  siblings?.[nextIdx]?.focus()
+  return true
+}
+
 function displayNote(note: string): string {
   return sanitizeTemplateVarNote(note)
 }

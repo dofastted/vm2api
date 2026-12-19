@@ -231,36 +231,81 @@ export function TrafficOps({
       </PanelCard>
       {models.length ? (
         <PanelCard title='模型家族' meta='近 1 小时'>
-          <div className='flex h-8 items-center bg-muted/30 px-4 text-[11px] font-medium text-muted-foreground/80'>
-            <div className='flex-[2]'>模型家族</div>
-            <div className='flex-1 text-right'>请求</div>
-            <div className='flex-1 text-right'>错误</div>
-            <div className='flex-1 text-right'>首字 avg</div>
-            <div className='flex-1 text-right'>耗时 avg</div>
+          <div
+            tabIndex={0}
+            role='region'
+            aria-label='模型家族统计表'
+            className='overflow-x-auto focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset'
+          >
+            <table className='w-full min-w-[420px] caption-bottom text-xs'>
+              <caption className='sr-only'>
+                近 1 小时各模型家族请求、错误与延迟统计
+              </caption>
+              <thead>
+                <tr className='h-8 border-b bg-muted/30 text-[11px] font-medium text-muted-foreground/80'>
+                  <th
+                    scope='col'
+                    className='px-4 text-left font-medium whitespace-nowrap'
+                  >
+                    模型家族
+                  </th>
+                  <th
+                    scope='col'
+                    className='px-4 text-right font-medium whitespace-nowrap'
+                  >
+                    请求
+                  </th>
+                  <th
+                    scope='col'
+                    className='px-4 text-right font-medium whitespace-nowrap'
+                  >
+                    错误
+                  </th>
+                  <th
+                    scope='col'
+                    className='px-4 text-right font-medium whitespace-nowrap'
+                  >
+                    首字 avg
+                  </th>
+                  <th
+                    scope='col'
+                    className='px-4 text-right font-medium whitespace-nowrap'
+                  >
+                    耗时 avg
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {models.map((m) => (
+                  <tr key={m.model} className='h-9 border-t'>
+                    <th
+                      scope='row'
+                      className='px-4 text-left font-mono font-normal whitespace-nowrap'
+                    >
+                      {m.model}
+                    </th>
+                    <td className='px-4 text-right whitespace-nowrap tabular-nums'>
+                      {fmtNum(m.requests)}
+                    </td>
+                    <td
+                      className='px-4 text-right whitespace-nowrap tabular-nums'
+                      style={
+                        m.errors ? { color: 'var(--status-bad)' } : undefined
+                      }
+                    >
+                      {fmtNum(m.errors)}
+                    </td>
+                    <td className='px-4 text-right whitespace-nowrap tabular-nums'>
+                      {fmtMs(m.avg_first_token_ms)}
+                    </td>
+                    <td className='px-4 text-right whitespace-nowrap tabular-nums'>
+                      {fmtMs(m.avg_duration_ms)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-          {models.map((m) => (
-            <div
-              key={m.model}
-              className='flex h-9 items-center border-t px-4 text-xs'
-            >
-              <div className='flex-[2] font-mono'>{m.model}</div>
-              <div className='flex-1 text-right tabular-nums'>
-                {fmtNum(m.requests)}
-              </div>
-              <div
-                className='flex-1 text-right tabular-nums'
-                style={m.errors ? { color: 'var(--status-bad)' } : undefined}
-              >
-                {fmtNum(m.errors)}
-              </div>
-              <div className='flex-1 text-right tabular-nums'>
-                {fmtMs(m.avg_first_token_ms)}
-              </div>
-              <div className='flex-1 text-right tabular-nums'>
-                {fmtMs(m.avg_duration_ms)}
-              </div>
-            </div>
-          ))}
         </PanelCard>
       ) : null}
     </div>

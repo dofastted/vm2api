@@ -2,7 +2,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { Tabs } from '@/components/ui/tabs'
-import { TooltipProvider } from '@/components/ui/tooltip'
 import { CodexKernelHealthFields } from './codex-kernel-health-card'
 import {
   CRAG_DEBIAN13_SLOT_NOTICE,
@@ -93,6 +92,46 @@ describe('slot name wording', () => {
       '名称会显示在列表中；可用的字母或数字也会用于生成槽位 ID。留空或只填中文时自动编号'
     )
     expect(html).toContain('并发跟随设置里的全局默认')
+  })
+
+  it('hides the exit selector for non-admin users in the create dialog', () => {
+    const exitDraft = {
+      ...draft,
+      pinnedAfter: false,
+      after: 'proxy',
+      setAfter: () => {},
+      wantsExit: true,
+      exit: {
+        visible: false,
+        value: '__auto__',
+        setValue: () => {},
+        options: [],
+        poolLimit: 5,
+        labelOpts: { revealNode: false },
+        proxyId: null,
+      },
+    }
+    const userHtml = renderToStaticMarkup(
+      <CreateVmForm
+        draft={{ ...exitDraft, isAdmin: false } as never}
+        variant='dialog'
+      />
+    )
+    expect(userHtml).not.toContain('aria-label="出口"')
+
+    const adminHtml = renderToStaticMarkup(
+      <CreateVmForm
+        draft={
+          {
+            ...exitDraft,
+            isAdmin: true,
+            exit: { ...exitDraft.exit, visible: true },
+          } as never
+        }
+        variant='dialog'
+      />
+    )
+    expect(adminHtml).toContain('aria-label="出口"')
   })
 
   it('lists crag-debian13 in import flow with explicit CRAG slot occupancy notice and locks CRAG dataplane when selected', () => {
@@ -268,10 +307,6 @@ describe('Codex host runtime UI', () => {
   it('hides container card for host Codex and shows migration button for legacy Docker/KVM Codex in VmOpsTab', () => {
     const baseProps = {
       proxy: {},
-      officialCc: false,
-      credType: 'oauth' as const,
-      canRefresh: true,
-      refreshBlocked: '',
       savingTimezone: false,
       onAction: () => {},
       busy: () => false,
@@ -286,11 +321,9 @@ describe('Codex host runtime UI', () => {
       const qc = new QueryClient()
       return renderToStaticMarkup(
         <QueryClientProvider client={qc}>
-          <TooltipProvider>
-            <Tabs defaultValue='ops'>
-              <VmOpsTab {...baseProps} vm={vm} />
-            </Tabs>
-          </TooltipProvider>
+          <Tabs defaultValue='ops'>
+            <VmOpsTab {...baseProps} vm={vm} />
+          </Tabs>
         </QueryClientProvider>
       )
     }
@@ -316,7 +349,19 @@ describe('Codex host runtime UI', () => {
     })
     expect(legacyHtml).toContain('迁移至宿主机并清理空壳容器')
     expect(legacyHtml).toContain('kin-vm-c-02')
-    expect(legacyHtml).not.toContain('采集特征')
+    expect(legacyHtml).not.toContain('>采集特征<')
+    expect(legacyHtml).not.toContain('>刷新凭证<')
+    expect(legacyHtml).not.toContain('>执行官方初装<')
+
+    const claudeOpsHtml = renderOps({
+      id: 'vm-a-01',
+      platform: 'anthropic',
+      runtime_type: 'docker',
+    })
+    expect(claudeOpsHtml).toContain('对齐官方指纹')
+    expect(claudeOpsHtml).not.toContain('>采集特征<')
+    expect(claudeOpsHtml).not.toContain('>刷新凭证<')
+    expect(claudeOpsHtml).not.toContain('>执行官方初装<')
   })
 
   it('lets GPT/Codex choose host service (default, no container/KVM) or switch to Docker/KVM in import flow', () => {

@@ -1,7 +1,6 @@
 import { type ComponentProps, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
-import { ArrowRight, Plus, RefreshCw, X } from 'lucide-react'
+import { Plus, RefreshCw, X } from 'lucide-react'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -10,6 +9,11 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { SettingRow } from '@/components/setting-row'
 import {
   healthProbeQueryOptions,
@@ -25,10 +29,8 @@ type Obj = Record<string, unknown>
 
 type HealthPaneProps = {
   title: string
-  failover: Obj
   healthProbe: Obj | undefined
   compatibility: Obj
-  onFailoverChange?: (next: Obj) => void
   onHealthProbeChange: (next: Obj) => void
   onCompatibilityChange: (next: Obj) => void
 }
@@ -327,7 +329,6 @@ function DeferredIntInput({
 export function HealthPane(props: HealthPaneProps) {
   const {
     title,
-    failover,
     healthProbe,
     compatibility,
     onHealthProbeChange,
@@ -450,7 +451,6 @@ export function HealthPane(props: HealthPaneProps) {
         probe={probe}
         onProbeReplace={onHealthProbeChange}
       />
-      <SignatureRepairCard failover={failover} />
     </>
   )
 }
@@ -749,14 +749,19 @@ function ProbeDefaultsAndMatchCard({
               >
                 <span>{item}</span>
                 {prompts.length > 1 ? (
-                  <button
-                    type='button'
-                    className='rounded-sm hover:text-destructive focus:ring-1 focus:ring-ring focus:outline-none'
-                    aria-label={`移除探针词 ${item}`}
-                    onClick={() => removePromptKeyword(item)}
-                  >
-                    <X className='size-3' aria-hidden />
-                  </button>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type='button'
+                        className='relative inline-flex size-6 items-center justify-center rounded-sm hover:text-destructive focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+                        aria-label={`移除探针词 ${item}`}
+                        onClick={() => removePromptKeyword(item)}
+                      >
+                        <X className='size-3' aria-hidden />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent>移除探针词 {item}</TooltipContent>
+                  </Tooltip>
                 ) : null}
               </Badge>
             ))}
@@ -901,7 +906,7 @@ function PlatformHealthCacheSection({
             onClick={() => probeNow.mutate({ platform: 'all' })}
           >
             <RefreshCw
-              className={`mr-1.5 size-3.5 ${probingTarget === 'all' ? 'animate-spin' : ''}`}
+              className={`mr-1.5 size-3.5 ${probingTarget === 'all' ? 'motion-safe:animate-spin' : ''}`}
               aria-hidden
             />
             {probingTarget === 'all' ? '探测中…' : '立即探测全部'}
@@ -1070,7 +1075,7 @@ function PlatformHealthCard({
           onClick={onProbePlatform}
         >
           <RefreshCw
-            className={`mr-1.5 size-3.5 ${isThisPlatformProbing ? 'animate-spin' : ''}`}
+            className={`mr-1.5 size-3.5 ${isThisPlatformProbing ? 'motion-safe:animate-spin' : ''}`}
             aria-hidden
           />
           {isThisPlatformProbing ? '探测中…' : '立即探测'}
@@ -1164,7 +1169,7 @@ function PlatformHealthCard({
                   disabled={effectiveAllCatalog.length === 0}
                   onClick={selectAllCatalog}
                 >
-                  全选目录
+                  全选目录<span className='sr-only'>（{meta.name}）</span>
                 </Button>
                 <Button
                   type='button'
@@ -1173,7 +1178,7 @@ function PlatformHealthCard({
                   disabled={draft.models.length === 0}
                   onClick={() => onChange({ models: [] })}
                 >
-                  清空
+                  清空<span className='sr-only'> {meta.name} 模型</span>
                 </Button>
               </div>
             ) : null}
@@ -1257,14 +1262,19 @@ function PlatformHealthCard({
                       className='gap-1 font-mono text-[11px] font-normal'
                     >
                       <span>{id}</span>
-                      <button
-                        type='button'
-                        className='rounded-sm hover:text-destructive focus:ring-1 focus:ring-ring focus:outline-none'
-                        aria-label={`移除模型 ${id}`}
-                        onClick={() => toggleModel(id, false)}
-                      >
-                        <X className='size-3' aria-hidden />
-                      </button>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type='button'
+                            className='relative inline-flex size-6 items-center justify-center rounded-sm hover:text-destructive focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+                            aria-label={`移除模型 ${id}`}
+                            onClick={() => toggleModel(id, false)}
+                          >
+                            <X className='size-3' aria-hidden />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent>移除模型 {id}</TooltipContent>
+                      </Tooltip>
                     </Badge>
                   ))}
                 </div>
@@ -1373,71 +1383,35 @@ function ModelSnapshotRow({
           ) : null}
         </div>
         {detailErr ? (
-          <p
-            className='truncate text-[11px] text-destructive'
-            title={detailErr}
-          >
+          <p className='text-[11px] leading-4 break-words text-destructive'>
             {detailErr}
           </p>
         ) : null}
       </div>
       <div className='flex items-center gap-2'>
-        <Badge variant={tone} title={detailErr}>
-          {statusText}
-        </Badge>
+        <Badge variant={tone}>{statusText}</Badge>
         {item.model ? (
-          <Button
-            type='button'
-            size='sm'
-            variant='ghost'
-            className='h-7 px-2 text-xs'
-            disabled={disabled}
-            aria-label={`重新探测 ${platform} ${item.model}`}
-            onClick={onReprobe}
-          >
-            <RefreshCw
-              className={`size-3 ${probing ? 'animate-spin' : ''}`}
-              aria-hidden
-            />
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type='button'
+                size='icon'
+                variant='ghost'
+                className='size-7 text-xs'
+                disabled={disabled}
+                aria-label={`重新探测 ${platform} ${item.model}`}
+                onClick={onReprobe}
+              >
+                <RefreshCw
+                  className={`size-3 ${probing ? 'motion-safe:animate-spin' : ''}`}
+                  aria-hidden
+                />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>重新探测 {item.model}</TooltipContent>
+          </Tooltip>
         ) : null}
       </div>
     </div>
-  )
-}
-
-function SignatureRepairCard({ failover }: { failover: Obj }) {
-  // 默认值在 gateway HEAD 与工作区之间相反（!== false vs === true），
-  // 所以不硬编码默认态，严格按 GET /routing 的实际值回显。
-  const enabled = failover.signature_repair === true
-  return (
-    <Card>
-      <CardHeader className='flex flex-row items-center justify-between gap-3'>
-        <CardTitle>签名修复</CardTitle>
-        <Badge variant={enabled ? 'default' : 'secondary'}>
-          {enabled ? '当前：已开启' : '当前：已关闭'}
-        </Badge>
-      </CardHeader>
-      <CardContent className='space-y-3'>
-        <div className='space-y-1 text-sm text-muted-foreground'>
-          <p>
-            上游因思考签名返回 400
-            时，清理思考历史后重试一次；最终结果取决于重试。
-          </p>
-          <p>
-            关闭自动修复时不因签名错误重试。入站和切槽时是否保留历史签名，请在「设置
-            → 思考签名」中分别配置。
-          </p>
-        </div>
-        <Link
-          to='/settings/$tab'
-          params={{ tab: 'thinking-signatures' }}
-          className='inline-flex items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline'
-        >
-          前往「设置 → 思考签名」调整
-          <ArrowRight className='size-3' aria-hidden />
-        </Link>
-      </CardContent>
-    </Card>
   )
 }

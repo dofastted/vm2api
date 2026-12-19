@@ -1,6 +1,7 @@
 import { ApiError } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 
 export function errorMessage(error: unknown): string {
@@ -12,11 +13,13 @@ export function errorMessage(error: unknown): string {
 export function QueryGate({
   loading,
   error,
+  onRetry,
   skeleton,
   children,
 }: {
   loading: boolean
   error: unknown
+  onRetry?: () => void
   /**
    * 与本页结构匹配的骨架屏。不传则回落到通用两块灰条 ——
    * 那个默认值跟任何真实页面都不像，会造成「白屏 → 灰条 → 内容」三段跳，
@@ -39,7 +42,20 @@ export function QueryGate({
     return (
       <Alert variant='destructive'>
         <AlertTitle>加载失败</AlertTitle>
-        <AlertDescription>{errorMessage(error)}</AlertDescription>
+        <AlertDescription className='flex w-full flex-wrap items-center justify-between gap-2'>
+          <span>{errorMessage(error)}</span>
+          {onRetry ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='shrink-0'
+              onClick={onRetry}
+            >
+              重试
+            </Button>
+          ) : null}
+        </AlertDescription>
       </Alert>
     )
   }

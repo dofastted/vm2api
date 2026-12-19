@@ -18,6 +18,7 @@
 pub mod cron;
 pub mod health_probe;
 pub mod js;
+pub mod openai_degraded;
 pub mod test_chat;
 pub mod test_schedule;
 pub mod warmup;

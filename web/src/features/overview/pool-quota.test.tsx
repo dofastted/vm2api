@@ -17,8 +17,20 @@ describe('overview pool quota', () => {
         ]}
       />
     )
-    expect(html).toContain('title="paid · 已用 42% · 全周期总消耗 $33.50"')
-    expect(html).toContain('title="paid · 未探测 · 全周期总消耗 $33.50"')
-    expect(html).toContain('title="zero · 已用 0%"')
+    expect(html).toContain('role="group"')
+    expect(html).toContain('aria-label="paid · 已用 42% · 全周期总消耗 $33.50"')
+    expect(html).toContain('aria-label="paid · 未探测 · 全周期总消耗 $33.50"')
+    expect(html).toContain('aria-label="zero · 已用 0%"')
+    expect(html).not.toContain('title=')
+    expect(html).toContain('scaleY(')
+    expect(html).toContain('motion-reduce:transition-none')
+    expect(html).not.toContain('transition-[height]')
+  })
+
+  it('uses Fable empty wording only for Fable and credential wording for 5h/7d', () => {
+    const html = renderToStaticMarkup(<PoolQuota vms={[]} />)
+    expect(html.match(/无 Fable 窗口数据/g)).toHaveLength(1)
+    expect(html.match(/暂无有效凭证/g)).toHaveLength(2)
+    expect(html.match(/mt-2 h-9/g)).toHaveLength(3)
   })
 })

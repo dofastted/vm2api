@@ -50,6 +50,18 @@ function fmtUsd(v: number | undefined): string {
   return Number.isFinite(n) ? `$${n.toFixed(2)}` : '$0.00'
 }
 
+function NotifyEfficiencyChartPlaceholder({ label }: { label: string }) {
+  return (
+    <div
+      role='status'
+      aria-busy='true'
+      aria-label={label}
+      data-slot='skeleton'
+      className='h-[252px] rounded-md bg-muted/50'
+    />
+  )
+}
+
 export function NotifyEfficiencyPanel({
   range,
   onRangeChange,
@@ -137,8 +149,9 @@ export function NotifyEfficiencyPanel({
                 <button
                   key={r}
                   type='button'
+                  aria-pressed={range === r}
                   onClick={() => onRangeChange(r)}
-                  className={`rounded-xs px-2.5 py-1 text-xs font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring ${
+                  className={`min-h-7 rounded-xs px-2.5 py-1 text-xs font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring pointer-coarse:min-h-11 ${
                     range === r
                       ? 'bg-background text-foreground shadow-xs'
                       : 'text-muted-foreground hover:text-foreground'
@@ -151,11 +164,11 @@ export function NotifyEfficiencyPanel({
           </CardHeader>
           <CardContent>
             {isLoading ? (
-              <div className='h-[252px] animate-pulse rounded-md bg-muted/50' />
+              <NotifyEfficiencyChartPlaceholder label='正在加载推送与降噪拦截趋势' />
             ) : (
               <Suspense
                 fallback={
-                  <div className='h-[252px] animate-pulse rounded-md bg-muted/50' />
+                  <NotifyEfficiencyChartPlaceholder label='正在加载推送与降噪拦截趋势图表' />
                 }
               >
                 <NotifyEfficiencyChart series={efficiency?.series || []} />
@@ -178,11 +191,17 @@ export function NotifyEfficiencyPanel({
           </CardHeader>
           <CardContent className='space-y-3'>
             {isLoading ? (
-              <div className='space-y-2.5'>
+              <div
+                role='status'
+                aria-busy='true'
+                aria-label='正在加载拦截原因分布'
+                className='space-y-2.5'
+              >
                 {[1, 2, 3, 4].map((i) => (
                   <div
                     key={i}
-                    className='h-8 animate-pulse rounded bg-muted/50'
+                    data-slot='skeleton'
+                    className='h-8 rounded bg-muted/50'
                   />
                 ))}
               </div>
@@ -240,13 +259,37 @@ export function NotifyEfficiencyPanel({
             </div>
             <div className='overflow-x-auto rounded-md border'>
               <table className='w-full text-xs'>
+                <caption className='sr-only'>三主池账号现状汇总</caption>
                 <thead>
                   <tr className='border-b bg-muted/35 text-muted-foreground'>
-                    <th className='px-2.5 py-2 text-left font-medium'>主池</th>
-                    <th className='px-2 py-2 text-right font-medium'>可用</th>
-                    <th className='px-2 py-2 text-right font-medium'>不可用</th>
-                    <th className='px-2 py-2 text-right font-medium'>今封</th>
-                    <th className='px-2.5 py-2 text-right font-medium'>
+                    <th
+                      scope='col'
+                      className='px-2.5 py-2 text-left font-medium'
+                    >
+                      主池
+                    </th>
+                    <th
+                      scope='col'
+                      className='px-2 py-2 text-right font-medium'
+                    >
+                      可用
+                    </th>
+                    <th
+                      scope='col'
+                      className='px-2 py-2 text-right font-medium'
+                    >
+                      不可用
+                    </th>
+                    <th
+                      scope='col'
+                      className='px-2 py-2 text-right font-medium'
+                    >
+                      今封
+                    </th>
+                    <th
+                      scope='col'
+                      className='px-2.5 py-2 text-right font-medium'
+                    >
                       可恢复
                     </th>
                   </tr>

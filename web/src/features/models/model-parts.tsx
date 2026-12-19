@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import { cn } from '@/lib/utils'
+import { Label } from '@/components/ui/label'
 
 export function Panel({
   title,
@@ -25,14 +26,27 @@ export function Panel({
 
 export function EditorRow({
   label,
+  htmlFor,
   children,
 }: {
   label: string
+  htmlFor?: string
   children: ReactNode
 }) {
   return (
     <div className='grid gap-1.5 sm:grid-cols-[8rem_minmax(0,1fr)] sm:items-center'>
-      <span className='text-xs font-medium text-muted-foreground'>{label}</span>
+      {htmlFor ? (
+        <Label
+          htmlFor={htmlFor}
+          className='text-xs font-medium text-muted-foreground'
+        >
+          {label}
+        </Label>
+      ) : (
+        <span className='text-xs font-medium text-muted-foreground'>
+          {label}
+        </span>
+      )}
       <div className='flex min-w-0 flex-wrap items-center gap-2'>
         {children}
       </div>

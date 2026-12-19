@@ -221,6 +221,81 @@ mod tests {
         );
         assert_eq!(view["account"]["validation_url"], json!(verify_url));
     }
+
+    #[test]
+    fn gemini_envview_auto_schedule_level_reads_live_weight_tier_and_falls_back_to_weekly_reset() {
+        let now: i64 = 1_800_000_000_000;
+        let iso = |delta_ms: f64| -> String { crate::jsv::iso(now as f64 + delta_ms).unwrap() };
+        let env = json!({
+            "id": "gemini-auto-1",
+            "proxy_id": "proxy-01",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "models_discovered": true,
+            "models": ["gemini-3-flash"],
+            "account": {
+                "state": "ok",
+                "quota_groups": [{
+                    "name": "gemini",
+                    "windows": [
+                        { "id": "gemini-5h", "period": "5h", "remaining_fraction": 0.9, "reset_at": iso(2.0 * 3_600_000.0) },
+                        { "id": "gemini-weekly", "period": "weekly", "remaining_fraction": 0.5, "reset_at": iso(3.2 * 86_400_000.0) }
+                    ]
+                }]
+            }
+        });
+        let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, now);
+        opts.slot_pref = Some(json!({ "schedule_level": 5, "schedule_level_mode": "auto" }));
+        opts.live_node = json!({
+            "weight_tier": 6,
+            "session_queue_depth": 2,
+            "recent_rpm": 14,
+            "active_sessions": 3,
+            "model_cooldowns": [{ "model_scope": "model:gemini-3-pro", "reason": "rate_limit_429", "cooldown_until_ms": now + 60_000, "cooldown_left_ms": 60_000 }],
+            "source": "rust-live"
+        });
+        let live_view = environment_view(&env, &opts).unwrap();
+        // Fresh weekly reset (3.2d -> P4) takes precedence over stale live_node weight_tier (6).
+        assert_eq!(live_view["schedule_level"], json!(4));
+        assert_eq!(live_view["schedule_level_mode"], json!("auto"));
+        assert_eq!(live_view["queue_depth"], json!(2));
+        assert_eq!(live_view["rpm"], json!(14));
+        assert_eq!(live_view["active_sessions"], json!(3));
+        assert_eq!(live_view["model_cooldowns"].as_array().unwrap().len(), 1);
+
+        // When env lacks quota reset timestamps, fall back to live_node.weight_tier (6).
+        let env_no_quota = json!({
+            "id": "gemini-auto-noquota",
+            "proxy_id": "proxy-01",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "models_discovered": true,
+            "models": ["gemini-3-flash"],
+            "account": { "state": "ok" }
+        });
+        let live_fallback_view = environment_view(&env_no_quota, &opts).unwrap();
+        assert_eq!(live_fallback_view["schedule_level"], json!(6));
+        assert_eq!(live_fallback_view["schedule_level_mode"], json!("auto"));
+
+        // Without live_node, fallback computes weekly auto tier: 3.2d -> full_days = 3 -> P4.
+        opts.live_node = Value::Null;
+        let fallback_view = environment_view(&env, &opts).unwrap();
+        assert_eq!(fallback_view["schedule_level"], json!(4));
+        assert_eq!(fallback_view["schedule_level_mode"], json!("auto"));
+
+        // Raw manual pref (schedule_level without schedule_level_mode) is respected as manual.
+        opts.slot_pref = Some(json!({ "schedule_level": 8 }));
+        let raw_manual_view = environment_view(&env, &opts).unwrap();
+        assert_eq!(raw_manual_view["schedule_level"], json!(8));
+        assert_eq!(raw_manual_view["schedule_level_mode"], json!("manual"));
+
+        // Manual override stays manual regardless of live_node.
+        opts.slot_pref = Some(json!({ "schedule_level": 9, "schedule_level_mode": "manual" }));
+        opts.live_node = json!({ "weight_tier": 2 });
+        let manual_view = environment_view(&env, &opts).unwrap();
+        assert_eq!(manual_view["schedule_level"], json!(9));
+        assert_eq!(manual_view["schedule_level_mode"], json!("manual"));
+    }
 }
 
 static CAPABILITY: LazyLock<Regex> =
@@ -334,13 +409,9 @@ pub fn proxy_record_for(
         return None;
     }
     let target = normalize_owner_id(owner);
-    let find = |list: Vec<Value>| {
-        list.into_iter()
-            .find(|e| e.get("id").and_then(Value::as_str) == Some(proxy_id))
-    };
-    let mut proxy = find(pool.proxies(target.as_deref()));
+    let mut proxy = pool.proxy_row(target.as_deref(), proxy_id);
     if proxy.is_none() && target.is_some() {
-        proxy = find(pool.proxies(None));
+        proxy = pool.proxy_row(None, proxy_id);
     }
     proxy
 }
@@ -1502,19 +1573,51 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
         );
         m.insert("restriction_until".into(), restriction_until);
     }
-    put(
-        &mut m,
-        "schedule_level",
-        safe_int(f(pref, "schedule_level")).unwrap_or(5),
-    );
+    let pref_mode = f(pref, "schedule_level_mode").and_then(Value::as_str);
+    let pref_manual = if pref_mode == Some("auto") {
+        None
+    } else {
+        safe_int(f(pref, "schedule_level")).filter(|n| (1..=10).contains(n))
+    };
+    let env_manual = if pref_mode == Some("auto")
+        || value.get("schedule_level_mode").and_then(Value::as_str) == Some("auto")
+    {
+        None
+    } else {
+        safe_int(value.get("schedule_level")).filter(|n| (1..=10).contains(n))
+    };
+    let explicit_manual = pref_manual.or(env_manual);
+    let is_manual_level = pref_mode == Some("manual") || explicit_manual.is_some();
+    let reset_priority = o.scheduler.is_none_or(|s| s.reset_priority());
+    let resolved_schedule_level: i64 = if is_manual_level {
+        explicit_manual.unwrap_or(5)
+    } else if !reset_priority {
+        1
+    } else {
+        let now_f = o.now_ms as f64;
+        let reset_ms = vm2_panel::handlers::slots::quota::gemini_auto_reset_ms(value, now_f)
+            .or_else(|| {
+                f(live_node, "quota_reset_7d_at_ms")
+                    .and_then(Value::as_f64)
+                    .filter(|ms| ms.is_finite() && *ms > now_f)
+            });
+        if reset_ms.is_some() {
+            vm2_panel::handlers::slots::quota::automatic_schedule_level_from_ms(
+                reset_ms,
+                reset_priority,
+                now_f,
+            ) as i64
+        } else {
+            safe_int(f(live_node, "weight_tier"))
+                .filter(|n| (1..=7).contains(n))
+                .unwrap_or(1)
+        }
+    };
+    put(&mut m, "schedule_level", resolved_schedule_level);
     put(
         &mut m,
         "schedule_level_mode",
-        if f(pref, "schedule_level_mode").and_then(Value::as_str) == Some("manual") {
-            "manual"
-        } else {
-            "auto"
-        },
+        if is_manual_level { "manual" } else { "auto" },
     );
     put(
         &mut m,
@@ -1578,6 +1681,20 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     }
     if let Some(hm) = f(live_node, "health_mode").filter(|v| truthy(v)) {
         m.insert("health_mode".into(), hm.clone());
+    }
+    if let Some(Value::Array(cds)) = f(live_node, "model_cooldowns") {
+        if !cds.is_empty() {
+            m.insert("model_cooldowns".into(), Value::Array(cds.clone()));
+        }
+    }
+    if let Some(q) = safe_int(f(live_node, "session_queue_depth")).filter(|n| *n >= 0) {
+        put(&mut m, "queue_depth", q);
+    }
+    if let Some(rpm) = safe_int(f(live_node, "recent_rpm")).filter(|n| *n >= 0) {
+        put(&mut m, "rpm", rpm);
+    }
+    if let Some(asess) = safe_int(f(live_node, "active_sessions")).filter(|n| *n >= 0) {
+        put(&mut m, "active_sessions", asess);
     }
     if oauth_imported {
         put(&mut m, "oauth_imported", true);

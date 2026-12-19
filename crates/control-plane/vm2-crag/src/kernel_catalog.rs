@@ -27,8 +27,33 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.19-crag-6.0.39",
+        label: Some(
+            "6.0.39（推荐）绑定 CC 2.1.348、内置版本锚定 Repair-First 门禁与 vm2api 协议全对齐（crag#131），密钥零轮换",
+        ),
+        size: 169089093,
+        manifest_sha256: "85368a96ec373584706f92dd898e0ac6cd25592d74843a84f13f7448c5315197",
+        sha256: "b4f9573ce558b351375fcfe58f0d0af30f73b41c3a43f9625c9a4d318cfbb689",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.19-crag-6.0.36",
+        label: Some(
+            "6.0.36 自举 AOT SHM 内存全接管、16MiB Bulk Arena 与 SHM count_tokens 辅助契约对齐（crag#127），密钥零轮换",
+        ),
+        size: 205151325,
+        manifest_sha256: "dbc935bc5860751c27f61535d26fca72ce9fd3ca1461bb3f6574787676b21931",
+        sha256: "39f81745affccadd68d681e3cd04e2fbc5ba565a318b0f00805b9aa3849eaa7e",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.19-crag-6.0.35",
+        label: Some("6.0.35 同步 manifest caller_cwd 能力并对齐 # Memory 目录路径"),
+        size: 204594252,
+        manifest_sha256: "5f7f3adfc3ac59c397fca4a3aece84d40e55233a8bac4a15d7456655c38d791d",
+        sha256: "5f12583319da4f11287836f2ea6f2d85168d3c2bc6b33965387bac5f7ee789b7",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.18-crag-6.0.34",
-        label: Some("6.0.34（推荐）macOS 槽位对 Claude Code 和遥测按 macOS 呈现，修复语言环境告警"),
+        label: Some("6.0.34 macOS 槽位对 Claude Code 和遥测按 macOS 呈现，修复语言环境告警"),
         size: 204591824,
         manifest_sha256: "5d627c7f4bdae520bbdcd65e3cee118c99c2bcd9fadfc0108fd4380393c0fdc7",
         sha256: "ff2c2a64d6166eacd11c9a4b81ae64075331b656b9114b037a7afd8ff3a4fa85",

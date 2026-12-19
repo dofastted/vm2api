@@ -1671,7 +1671,7 @@ prepare_gemini_host() (
   fi
 
   local -a files=(deploy/gemini-host.service.example scripts/gemini-host.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py
-    scripts/gemini_host_account.py scripts/gemini_host_inference.py scripts/gemini_host_native.py
+    scripts/fetch-default-gemini.py scripts/gemini_host_account.py scripts/gemini_host_inference.py scripts/gemini_host_native.py
     scripts/gemini-host-egress.sh legacy/scripts/install-gemini-payload.mjs legacy/node/src/lib/gemini/payload.mjs)
   for file in "${files[@]}"; do
     if ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
@@ -1691,7 +1691,7 @@ prepare_gemini_host() (
   local default_manifest_sha="" default_pubkey_sha="" pinned_egress_sha=""
   if [ "$use_default" = 1 ]; then
     for file in "${GEMINI_DEFAULT_FETCH_FILES[@]}"; do
-      if ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
+      if [ ! -f "${staging}/${file}" ] && ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
         err "${tag} 缺少 Gemini 默认载荷下载脚本或服务模板配置"
         return 1
       fi
@@ -1830,13 +1830,67 @@ PY
     render_gemini_unit_apparmor "${staging}/vm2api-gemini.service" || return 1
   fi
 
-  # When an older default payload is already installed in share/gemini/current, /install-payload
-  # does not overwrite current. Stage-verify and atomically swap current so prepare-gemini and
-  # install.sh upgrade actually advance CRAGGemini to the latest pinned version.
-  local swapped_old=""
+  sync_gemini_agy_for_payload() {
+    local target_dir="$1" stop_service="${2:-0}"
+    local manifest_file="${target_dir}/manifest.json" agy_file="${target_dir}/agy"
+    local fetcher_script="${staging}/scripts/fetch-default-gemini.py"
+    [ -f "$manifest_file" ] && [ ! -L "$manifest_file" ] || return 0
+    [ -f "$fetcher_script" ] || return 0
+    if grep -Fq -- '--payload-manifest' "$fetcher_script"; then
+      local check_rc=0
+      python3 -I "$fetcher_script" --agy-only --check-only \
+        --payload-manifest "$manifest_file" --dest "$agy_file" >/dev/null 2>&1 || check_rc=$?
+      if [ "$check_rc" -eq 0 ]; then
+        return 0
+      fi
+      if [ "$check_rc" -ne 10 ]; then
+        err "Antigravity CLI (agy) 与载荷清单校验失败，请检查 ${manifest_file}"
+        return 1
+      fi
+      local staged_agy
+      staged_agy="$(mktemp "${target_dir}/.agy-sync.XXXXXX")" || return 1
+      local -a sync_args=(--agy-only --payload-manifest "$manifest_file" --dest "$staged_agy")
+      if [ -f "$agy_file" ] && [ ! -L "$agy_file" ]; then
+        sync_args+=(--reuse-agy "$agy_file")
+      fi
+      if ! python3 -I "$fetcher_script" "${sync_args[@]}"; then
+        rm -f -- "$staged_agy"
+        err "无法按载荷清单自动升级或验证 Antigravity CLI (agy)，已保留原文件"
+        return 1
+      fi
+      if [ "$stop_service" = 1 ]; then
+        systemctl stop vm2api-gemini.service 2>/dev/null || true
+      fi
+      if ! chmod 755 "$staged_agy" || ! mv -f -- "$staged_agy" "$agy_file"; then
+        rm -f -- "$staged_agy"
+        err "无法原子替换 Antigravity CLI (agy)"
+        return 1
+      fi
+      return 2
+    fi
+    return 0
+  }
+
+  # When an older payload is already installed in share/gemini/current, /install-payload
+  # does not overwrite current. Stage-verify and atomically swap current when upgrading
+  # from a newer default or explicit --gemini-payload-source, and auto-upgrade agy to
+  # satisfy the payload manifest.
+  local swapped_old="" swap_source="" swap_pubkey="$public_key_path"
   if [ "$use_default" = 1 ] && [ "$installed" = 1 ] && [ ! -L "$current" ] && [ -d "$current" ] &&
     { [ ! -f "${current}/manifest.json" ] || ! cmp -s -- "${current}/manifest.json" "${default_source}/manifest.json" ||
-      ! python3 -I "${staging}/scripts/gemini_agy_patch.py" status --require-patched --path "${current}/agy" >/dev/null 2>&1; }; then
+      [ ! -f "${current}/agy" ] || ! cmp -s -- "${current}/agy" "${default_source}/agy" ||
+      ! python3 -I "${staging}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" >/dev/null 2>&1; }; then
+    swap_source="$default_source"
+  elif [ -n "$GEMINI_PAYLOAD_SOURCE" ] && [ "$installed" = 1 ] && [ ! -L "$current" ] && [ -d "$current" ] &&
+    [ -f "${GEMINI_PAYLOAD_SOURCE}/manifest.json" ] &&
+    { [ ! -f "${current}/manifest.json" ] || ! cmp -s -- "${current}/manifest.json" "${GEMINI_PAYLOAD_SOURCE}/manifest.json"; }; then
+    swap_source="$GEMINI_PAYLOAD_SOURCE"
+    if [ ! -f "$swap_pubkey" ] && [ -f "${GEMINI_PAYLOAD_SOURCE}/crag-license-public.pem" ]; then
+      swap_pubkey="${GEMINI_PAYLOAD_SOURCE}/crag-license-public.pem"
+    fi
+  fi
+
+  if [ -n "$swap_source" ]; then
     if [ -e /var/lib/vm2api-gemini/maintenance.pending ] || [ -L /var/lib/vm2api-gemini/maintenance.pending ]; then
       err "Gemini 上次维护未完成；请先在面板恢复后再升级载荷"
       return 1
@@ -1847,9 +1901,15 @@ PY
     local installer_script="${staging}/legacy/scripts/install-gemini-payload.mjs"
     [ -f "$installer_script" ] || installer_script="${staging}/scripts/install-gemini-payload.mjs"
     if ! node "$installer_script" \
-      --source "$default_source" --public-key "$public_key_path" --dest "$staged_payload"; then
+      --source "$swap_source" --public-key "$swap_pubkey" --dest "$staged_payload"; then
       rm -rf -- "$staged_payload"
       err "新版本 CRAGGemini 签名载荷校验失败，已保留现有版本"
+      return 1
+    fi
+    local staged_sync_rc=0
+    sync_gemini_agy_for_payload "$staged_payload" 0 || staged_sync_rc=$?
+    if [ "$staged_sync_rc" -eq 1 ]; then
+      rm -rf -- "$staged_payload"
       return 1
     fi
     systemctl stop vm2api-gemini.service 2>/dev/null || true
@@ -1877,23 +1937,31 @@ PY
       return 1
     fi
     swapped_old="$staged_payload"
-  elif [ "$installed" = 1 ] && [ ! -L "$current" ] && [ -f "${current}/agy" ] && [ ! -L "${current}/agy" ]; then
-    local agy_patch_rc=0
-    python3 -I "${staging}/scripts/gemini_agy_patch.py" status --require-patched --path "${current}/agy" >/dev/null 2>&1 || agy_patch_rc=$?
-    if [ "$agy_patch_rc" -eq 1 ]; then
-      local staged_agy
-      staged_agy="$(mktemp "${current}/.agy-patch.XXXXXX")" || return 1
-      if ! cp -p -- "${current}/agy" "$staged_agy" ||
-        ! python3 -I "${staging}/scripts/gemini_agy_patch.py" patch --no-backup --path "$staged_agy" >/dev/null; then
-        rm -f -- "$staged_agy"
-        err "无法为已安装的 Antigravity CLI (agy) 自动应用资格补丁，已保留原文件"
-        return 1
-      fi
-      systemctl stop vm2api-gemini.service 2>/dev/null || true
-      if ! chmod 755 "$staged_agy" || ! mv -f -- "$staged_agy" "${current}/agy"; then
-        rm -f -- "$staged_agy"
-        err "无法原子替换已打补丁的 Antigravity CLI (agy)"
-        return 1
+  elif [ "$installed" = 1 ] && [ ! -L "$current" ] && [ -d "$current" ]; then
+    local agy_sync_rc=0
+    sync_gemini_agy_for_payload "$current" 1 || agy_sync_rc=$?
+    if [ "$agy_sync_rc" -eq 1 ]; then
+      return 1
+    elif [ "$agy_sync_rc" -eq 2 ]; then
+      ok "已按当前载荷清单自动对齐 Antigravity CLI (agy)"
+    elif [ -f "${current}/agy" ] && [ ! -L "${current}/agy" ]; then
+      local agy_patch_rc=0
+      python3 -I "${staging}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" >/dev/null 2>&1 || agy_patch_rc=$?
+      if [ "$agy_patch_rc" -eq 1 ]; then
+        local staged_agy
+        staged_agy="$(mktemp "${current}/.agy-patch.XXXXXX")" || return 1
+        if ! cp -p -- "${current}/agy" "$staged_agy" ||
+          ! python3 -I "${staging}/scripts/gemini_agy_patch.py" patch --no-backup --path "$staged_agy" >/dev/null; then
+          rm -f -- "$staged_agy"
+          err "无法为已安装的旧版 Antigravity CLI (agy) 自动应用资格补丁，已保留原文件"
+          return 1
+        fi
+        systemctl stop vm2api-gemini.service 2>/dev/null || true
+        if ! chmod 755 "$staged_agy" || ! mv -f -- "$staged_agy" "${current}/agy"; then
+          rm -f -- "$staged_agy"
+          err "无法原子替换已打补丁的 Antigravity CLI (agy)"
+          return 1
+        fi
       fi
     fi
   fi
@@ -1956,11 +2024,34 @@ PY
     else
       ok "Gemini 签名载荷 ${version} 已安装；CLI 出口状态请在面板检查"
     fi
+    if [ "$installed" = 0 ] && [ -d "$current" ] && [ ! -L "$current" ]; then
+      local post_sync_rc=0
+      sync_gemini_agy_for_payload "$current" 1 || post_sync_rc=$?
+      if [ "$post_sync_rc" -eq 1 ]; then
+        return 1
+      elif [ "$post_sync_rc" -eq 2 ]; then
+        systemctl restart vm2api-gemini.service || {
+          err "升级 Antigravity CLI (agy) 后重启 Gemini 宿主服务失败"
+          return 1
+        }
+        ok "已按新装载荷清单自动对齐 Antigravity CLI (agy)"
+      fi
+    fi
     if [ -f "${current}/agy" ] && [ ! -L "${current}/agy" ]; then
-      if python3 -I "${host_dir}/scripts/gemini_agy_patch.py" status --require-patched --path "${current}/agy" >/dev/null 2>&1; then
-        ok "Antigravity CLI (agy) 资格补丁已验证生效"
+      local agy_ok=1
+      if ! python3 -I "${host_dir}/scripts/gemini_agy_patch.py" status --require-verified --path "${current}/agy" >/dev/null 2>&1; then
+        agy_ok=0
+      elif [ -f "${current}/manifest.json" ] && [ ! -L "${current}/manifest.json" ] &&
+        [ -f "${host_dir}/scripts/fetch-default-gemini.py" ] &&
+        grep -Fq -- '--payload-manifest' "${host_dir}/scripts/fetch-default-gemini.py" &&
+        ! python3 -I "${host_dir}/scripts/fetch-default-gemini.py" --agy-only --check-only \
+          --payload-manifest "${current}/manifest.json" --dest "${current}/agy" >/dev/null 2>&1; then
+        agy_ok=0
+      fi
+      if [ "$agy_ok" = 1 ]; then
+        ok "Antigravity CLI (agy) 已按载荷要求验证通过"
       else
-        err "Antigravity CLI (agy) 资格补丁校验未通过，请检查 ${current}/agy 后重试 prepare-gemini"
+        err "Antigravity CLI (agy) 校验未通过，请检查 ${current}/agy 后重试 prepare-gemini"
         return 1
       fi
     fi

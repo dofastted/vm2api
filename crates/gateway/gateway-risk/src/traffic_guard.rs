@@ -1,0 +1,1402 @@
+use compact_str::CompactString;
+use dashmap::DashMap;
+use gateway_store::{RiskPrincipal, canonical_principal_id};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+pub const DEFAULT_HARD_RULES_ENABLED: bool = true;
+pub const DEFAULT_MAX_RPM: usize = 120;
+pub const MAX_CONFIGURABLE_RPM: usize = 100_000;
+pub const DEFAULT_MAX_CONCURRENCY: usize = 16;
+pub const MAX_CONFIGURABLE_CONCURRENCY: usize = 10_000;
+pub const DEFAULT_DUPLICATE_WINDOW_SEC: u64 = 60;
+pub const MAX_DUPLICATE_WINDOW_SEC: u64 = 3_600;
+pub const DEFAULT_DUPLICATE_MAX_REPEATS: usize = 5;
+pub const MAX_DUPLICATE_REPEATS: usize = 1_000;
+
+const RPM_WINDOW_MS: u64 = 60_000;
+const MAX_RPM_BUCKETS: usize = 16_384;
+const MAX_CONCURRENCY_KEYS: usize = 16_384;
+const MAX_DUPLICATE_BUCKETS: usize = 32_768;
+const MAX_DUPLICATE_HASH_DEPTH: usize = 32;
+
+/// Fine-grained configuration for Tier-2 preflight hard rules (`risk_audit_policy.hard_rules`
+/// + top-level `risk_audit_policy.hard_rules_enabled`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HardRulesPolicy {
+    pub hard_rules_enabled: bool,
+    pub distill_enabled: bool,
+    pub nsfw_enabled: bool,
+    pub malicious_enabled: bool,
+    pub rpm_enabled: bool,
+    pub max_rpm: usize,
+    pub concurrency_enabled: bool,
+    pub max_concurrency: usize,
+    pub duplicate_enabled: bool,
+    pub duplicate_window_sec: u64,
+    pub duplicate_max_repeats: usize,
+}
+
+impl Default for HardRulesPolicy {
+    fn default() -> Self {
+        Self {
+            hard_rules_enabled: DEFAULT_HARD_RULES_ENABLED,
+            distill_enabled: true,
+            nsfw_enabled: true,
+            malicious_enabled: true,
+            rpm_enabled: true,
+            max_rpm: DEFAULT_MAX_RPM,
+            concurrency_enabled: true,
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            duplicate_enabled: true,
+            duplicate_window_sec: DEFAULT_DUPLICATE_WINDOW_SEC,
+            duplicate_max_repeats: DEFAULT_DUPLICATE_MAX_REPEATS,
+        }
+    }
+}
+
+impl HardRulesPolicy {
+    pub fn from_settings(settings: &BTreeMap<String, serde_json::Value>) -> Self {
+        let mut policy = Self::default();
+        let Some(audit) = settings
+            .get("risk_audit_policy")
+            .and_then(serde_json::Value::as_object)
+        else {
+            return policy;
+        };
+        if let Some(enabled) = audit.get("hard_rules_enabled").and_then(parse_bool_like) {
+            policy.hard_rules_enabled = enabled;
+        }
+        let sub = audit
+            .get("hard_rules")
+            .and_then(serde_json::Value::as_object);
+        let read_bool = |key: &str| -> Option<bool> {
+            sub.and_then(|m| m.get(key))
+                .and_then(parse_bool_like)
+                .or_else(|| audit.get(key).and_then(parse_bool_like))
+        };
+        let read_usize = |key: &str| -> Option<usize> {
+            sub.and_then(|m| m.get(key))
+                .and_then(parse_u64_like)
+                .or_else(|| audit.get(key).and_then(parse_u64_like))
+                .and_then(|n| usize::try_from(n).ok())
+        };
+        let read_u64 = |key: &str| -> Option<u64> {
+            sub.and_then(|m| m.get(key))
+                .and_then(parse_u64_like)
+                .or_else(|| audit.get(key).and_then(parse_u64_like))
+        };
+
+        if let Some(v) = read_bool("distill_enabled") {
+            policy.distill_enabled = v;
+        }
+        if let Some(v) = read_bool("nsfw_enabled") {
+            policy.nsfw_enabled = v;
+        }
+        if let Some(v) = read_bool("malicious_enabled") {
+            policy.malicious_enabled = v;
+        }
+        if let Some(v) = read_bool("rpm_enabled") {
+            policy.rpm_enabled = v;
+        }
+        if let Some(v) = read_usize("max_rpm") {
+            policy.max_rpm = v.clamp(1, MAX_CONFIGURABLE_RPM);
+        }
+        if let Some(v) = read_bool("concurrency_enabled") {
+            policy.concurrency_enabled = v;
+        }
+        if let Some(v) = read_usize("max_concurrency") {
+            policy.max_concurrency = v.clamp(1, MAX_CONFIGURABLE_CONCURRENCY);
+        }
+        if let Some(v) = read_bool("duplicate_enabled") {
+            policy.duplicate_enabled = v;
+        }
+        if let Some(v) = read_u64("duplicate_window_sec") {
+            policy.duplicate_window_sec = v.clamp(1, MAX_DUPLICATE_WINDOW_SEC);
+        }
+        if let Some(v) = read_usize("duplicate_max_repeats") {
+            policy.duplicate_max_repeats = v.clamp(1, MAX_DUPLICATE_REPEATS);
+        }
+        policy
+    }
+
+    pub fn is_distill_active(&self) -> bool {
+        self.hard_rules_enabled && self.distill_enabled
+    }
+
+    pub fn is_nsfw_active(&self) -> bool {
+        self.hard_rules_enabled && self.nsfw_enabled
+    }
+
+    pub fn is_malicious_active(&self) -> bool {
+        self.hard_rules_enabled && self.malicious_enabled
+    }
+
+    pub fn is_rpm_active(&self) -> bool {
+        self.hard_rules_enabled && self.rpm_enabled
+    }
+
+    pub fn is_concurrency_active(&self) -> bool {
+        self.hard_rules_enabled && self.concurrency_enabled
+    }
+
+    pub fn is_duplicate_active(&self) -> bool {
+        self.hard_rules_enabled && self.duplicate_enabled
+    }
+}
+
+fn parse_bool_like(v: &serde_json::Value) -> Option<bool> {
+    match v {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::Number(n) => Some(n.as_i64() != Some(0)),
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if t == "0" || t.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else if t == "1" || t.eq_ignore_ascii_case("true") {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_u64_like(v: &serde_json::Value) -> Option<u64> {
+    match v {
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_i64().filter(|&x| x >= 0).map(|x| x as u64)),
+        serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+/// RAII concurrency guard held across the request / streaming lifecycle and decremented on Drop.
+#[derive(Debug)]
+pub struct PreflightConcurrencyGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl PreflightConcurrencyGuard {
+    pub fn active_count(&self) -> usize {
+        self.counter.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for PreflightConcurrencyGuard {
+    fn drop(&mut self) {
+        let prev = self.counter.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "PreflightConcurrencyGuard underflow");
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrafficRejection {
+    pub http_status: u16,
+    pub code: CompactString,
+    pub message: String,
+    pub retry_after_sec: Option<u64>,
+    pub no_retry: bool,
+}
+
+#[derive(Default)]
+struct SlidingWindowBucket {
+    timestamps_ms: VecDeque<u64>,
+    last_seen_ms: u64,
+}
+
+struct ConcurrencyEntry {
+    active: Arc<AtomicUsize>,
+    last_seen_ms: AtomicU64,
+}
+
+/// Process-local bounded traffic guard implementing Tier-2 preflight controls:
+/// - 60s sliding-window RPM limiting (`429 rate_limit_exceeded`)
+/// - Atomic in-flight concurrency limiting with RAII [`PreflightConcurrencyGuard`] (`429 concurrency_limit_exceeded`)
+/// - Duplicate request flood detection over `(principal, device/key, model_family, canonical_request_sha256)` (`400 duplicate_request_blocked`)
+pub struct TrafficGuard {
+    rpm_windows: DashMap<String, SlidingWindowBucket>,
+    concurrency: DashMap<String, ConcurrencyEntry>,
+    duplicate_windows: DashMap<String, SlidingWindowBucket>,
+}
+
+impl Default for TrafficGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for TrafficGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrafficGuard")
+            .field("rpm_buckets", &self.rpm_windows.len())
+            .field("concurrency_keys", &self.concurrency.len())
+            .field("duplicate_buckets", &self.duplicate_windows.len())
+            .finish()
+    }
+}
+
+impl TrafficGuard {
+    pub fn new() -> Self {
+        Self {
+            rpm_windows: DashMap::new(),
+            concurrency: DashMap::new(),
+            duplicate_windows: DashMap::new(),
+        }
+    }
+
+    pub fn clear(&self) {
+        self.rpm_windows.clear();
+        self.concurrency.clear();
+        self.duplicate_windows.clear();
+    }
+
+    pub fn active_concurrency_for(&self, principal: &RiskPrincipal) -> usize {
+        let key = traffic_subject_key(principal);
+        self.concurrency
+            .get(&key)
+            .map(|entry| entry.active.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    pub fn check_rpm_at(
+        &self,
+        principal: &RiskPrincipal,
+        policy: &HardRulesPolicy,
+        now_ms: u64,
+    ) -> Result<(), TrafficRejection> {
+        if !policy.is_rpm_active() {
+            return Ok(());
+        }
+        let key = traffic_subject_key(principal);
+        let cutoff = now_ms.saturating_sub(RPM_WINDOW_MS);
+
+        if !self.rpm_windows.contains_key(&key) && self.rpm_windows.len() >= MAX_RPM_BUCKETS {
+            evict_sliding_window_map(&self.rpm_windows, cutoff, MAX_RPM_BUCKETS);
+        }
+
+        let mut bucket = self.rpm_windows.entry(key).or_default();
+        while bucket.timestamps_ms.front().is_some_and(|&ts| ts <= cutoff) {
+            bucket.timestamps_ms.pop_front();
+        }
+        bucket.last_seen_ms = now_ms;
+
+        if bucket.timestamps_ms.len() >= policy.max_rpm {
+            let oldest = bucket.timestamps_ms.front().copied().unwrap_or(now_ms);
+            let remaining_ms = oldest.saturating_add(RPM_WINDOW_MS).saturating_sub(now_ms);
+            let retry_after_sec = remaining_ms.div_ceil(1000).clamp(1, 60);
+            return Err(TrafficRejection {
+                http_status: 429,
+                code: CompactString::const_new("rate_limit_exceeded"),
+                message: format!(
+                    "请求频率过高，已触发每分钟 {} 次限流，请 {} 秒后重试。",
+                    policy.max_rpm, retry_after_sec
+                ),
+                retry_after_sec: Some(retry_after_sec),
+                no_retry: false,
+            });
+        }
+
+        bucket.timestamps_ms.push_back(now_ms);
+        Ok(())
+    }
+
+    pub fn acquire_concurrency_at(
+        &self,
+        principal: &RiskPrincipal,
+        policy: &HardRulesPolicy,
+        now_ms: u64,
+    ) -> Result<Option<PreflightConcurrencyGuard>, TrafficRejection> {
+        if !policy.is_concurrency_active() {
+            return Ok(None);
+        }
+        let key = traffic_subject_key(principal);
+        if !self.concurrency.contains_key(&key) && self.concurrency.len() >= MAX_CONCURRENCY_KEYS {
+            let mut idle_keys = Vec::new();
+            for item in self.concurrency.iter() {
+                if item.value().active.load(Ordering::Acquire) == 0 {
+                    idle_keys.push(item.key().clone());
+                    if idle_keys.len() >= 1024 {
+                        break;
+                    }
+                }
+            }
+            for k in idle_keys {
+                self.concurrency.remove(&k);
+            }
+            if self.concurrency.len() >= MAX_CONCURRENCY_KEYS {
+                let oldest = self
+                    .concurrency
+                    .iter()
+                    .min_by_key(|item| item.value().last_seen_ms.load(Ordering::Relaxed))
+                    .map(|item| item.key().clone());
+                if let Some(k) = oldest {
+                    self.concurrency.remove(&k);
+                }
+            }
+        }
+
+        let entry = self
+            .concurrency
+            .entry(key)
+            .or_insert_with(|| ConcurrencyEntry {
+                active: Arc::new(AtomicUsize::new(0)),
+                last_seen_ms: AtomicU64::new(now_ms),
+            });
+        entry.last_seen_ms.store(now_ms, Ordering::Relaxed);
+        let counter = Arc::clone(&entry.active);
+        drop(entry);
+
+        loop {
+            let cur = counter.load(Ordering::Acquire);
+            if cur >= policy.max_concurrency {
+                return Err(TrafficRejection {
+                    http_status: 429,
+                    code: CompactString::const_new("concurrency_limit_exceeded"),
+                    message: format!(
+                        "并发请求数超限（上限 {}，当前在途 {}），请稍后重试。",
+                        policy.max_concurrency, cur
+                    ),
+                    retry_after_sec: Some(1),
+                    no_retry: false,
+                });
+            }
+            if counter
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(Some(PreflightConcurrencyGuard { counter }));
+            }
+        }
+    }
+
+    pub fn check_duplicate_at(
+        &self,
+        principal: &RiskPrincipal,
+        model_family: &str,
+        user_text: &str,
+        policy: &HardRulesPolicy,
+        now_ms: u64,
+    ) -> Result<(), TrafficRejection> {
+        self.check_duplicate_request_at(principal, model_family, None, user_text, policy, now_ms)
+    }
+
+    pub fn check_duplicate_request_at(
+        &self,
+        principal: &RiskPrincipal,
+        model_family: &str,
+        inbound_body: Option<&serde_json::Value>,
+        fallback_text: &str,
+        policy: &HardRulesPolicy,
+        now_ms: u64,
+    ) -> Result<(), TrafficRejection> {
+        if !policy.is_duplicate_active() {
+            return Ok(());
+        }
+        let Some(request_hash) = duplicate_request_fingerprint(inbound_body, fallback_text) else {
+            return Ok(());
+        };
+        let key = format!(
+            "{}|{}|{}",
+            traffic_subject_key(principal),
+            model_family.trim().to_ascii_lowercase(),
+            request_hash
+        );
+        let window_ms = policy.duplicate_window_sec.saturating_mul(1000);
+        let cutoff = now_ms.saturating_sub(window_ms);
+
+        if !self.duplicate_windows.contains_key(&key)
+            && self.duplicate_windows.len() >= MAX_DUPLICATE_BUCKETS
+        {
+            evict_sliding_window_map(&self.duplicate_windows, cutoff, MAX_DUPLICATE_BUCKETS);
+        }
+
+        let mut bucket = self.duplicate_windows.entry(key).or_default();
+        while bucket.timestamps_ms.front().is_some_and(|&ts| ts <= cutoff) {
+            bucket.timestamps_ms.pop_front();
+        }
+        bucket.last_seen_ms = now_ms;
+
+        if bucket.timestamps_ms.len() >= policy.duplicate_max_repeats {
+            return Err(TrafficRejection {
+                http_status: 400,
+                code: CompactString::const_new("duplicate_request_blocked"),
+                message: format!(
+                    "相同请求在 {} 秒内已重复发送超过 {} 次，已被前置拦截，请勿继续重复重试。",
+                    policy.duplicate_window_sec, policy.duplicate_max_repeats
+                ),
+                retry_after_sec: None,
+                no_retry: true,
+            });
+        }
+
+        bucket.timestamps_ms.push_back(now_ms);
+        Ok(())
+    }
+}
+
+/// Compute the canonical SHA-256 fingerprint for duplicate request flood detection.
+///
+/// Unlike `refusal_user_text` / `tail_text_8kb` (which intentionally strip assistant turns,
+/// `tool_use`/`tool_result`, `function_call`/`function_call_output`, `functionResponse`,
+/// multimodal attachments, and `previous_response_id` for content-safety matching), duplicate
+/// request detection fingerprints the full semantic conversation state so that:
+/// - Legitimate multi-step agentic tool loops (Anthropic `tool_use`/`tool_result`, OpenAI Chat
+///   `tool_calls`/`role:"tool"`, OpenAI Responses `function_call`/`function_call_output` +
+///   `previous_response_id`, Gemini `functionCall`/`functionResponse`), advancing multi-turn
+///   chats, and distinct multimodal attachments with the same prompt never collide.
+/// - Repeated floods of the exact same logical request (even while varying `session_id`,
+///   `metadata`, `temperature`, `max_tokens`, `stream`, `cache_control`, `system`/`instructions`,
+///   JSON key order, or user-text whitespace/casing) still hash identically and get blocked.
+pub fn duplicate_request_fingerprint(
+    inbound_body: Option<&serde_json::Value>,
+    fallback_text: &str,
+) -> Option<String> {
+    if let Some(body) = inbound_body {
+        if let Some(digest) = fingerprint_inbound_body(body) {
+            return Some(digest);
+        }
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"dup_text_v2\0");
+    if !hash_normalized_text_streaming(&mut hasher, fallback_text) {
+        return None;
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn fingerprint_inbound_body(body: &serde_json::Value) -> Option<String> {
+    let obj = body.as_object()?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"dup_body_v2\0");
+    let mut has_semantic = false;
+
+    let prev_resp_id = obj
+        .get("previous_response_id")
+        .or_else(|| {
+            obj.get("request")
+                .and_then(|r| r.get("previous_response_id"))
+        })
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(prev_id) = prev_resp_id {
+        hasher.update(b"prev\0");
+        hash_len_bytes(&mut hasher, prev_id.as_bytes());
+        has_semantic = true;
+    }
+
+    let gemini_contents = obj
+        .get("contents")
+        .or_else(|| obj.get("request").and_then(|r| r.get("contents")));
+
+    if let Some(messages) = obj.get("messages") {
+        hasher.update(b"kind:messages\0");
+        if hash_conversation_field(&mut hasher, messages, "content", false) {
+            has_semantic = true;
+        }
+    } else if let Some(input) = obj.get("input") {
+        hasher.update(b"kind:input\0");
+        if hash_conversation_field(&mut hasher, input, "content", true) {
+            has_semantic = true;
+        }
+    } else if let Some(contents) = gemini_contents {
+        hasher.update(b"kind:contents\0");
+        if hash_conversation_field(&mut hasher, contents, "parts", true) {
+            has_semantic = true;
+        }
+    } else if let Some(prompt) = obj.get("prompt") {
+        hasher.update(b"kind:prompt\0");
+        if hash_conversation_field(&mut hasher, prompt, "content", true) {
+            has_semantic = true;
+        }
+        for extra_key in ["image", "images", "mask", "reference_images"] {
+            if let Some(extra_val) = obj.get(extra_key) {
+                hasher.update(b"extra:");
+                hash_len_bytes(&mut hasher, extra_key.as_bytes());
+                hash_canonical_value(&mut hasher, extra_val, 0);
+                has_semantic = true;
+            }
+        }
+    }
+
+    has_semantic.then(|| hex::encode(hasher.finalize()))
+}
+
+fn is_system_only_turn(item: &serde_json::Value) -> bool {
+    item.get("role")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|r| r.eq_ignore_ascii_case("system") || r.eq_ignore_ascii_case("developer"))
+}
+
+fn hash_conversation_field(
+    hasher: &mut Sha256,
+    field: &serde_json::Value,
+    content_key: &str,
+    allow_roleless: bool,
+) -> bool {
+    match field {
+        serde_json::Value::String(s) => {
+            hasher.update(b"S1\0");
+            hash_normalized_text_streaming(hasher, s)
+        }
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                return false;
+            }
+            let has_non_system = items.iter().any(|item| !is_system_only_turn(item));
+            let effective: Vec<&serde_json::Value> = if has_non_system {
+                items
+                    .iter()
+                    .filter(|item| !is_system_only_turn(item))
+                    .collect()
+            } else {
+                items.iter().collect()
+            };
+            if effective.is_empty() {
+                return false;
+            }
+            hasher.update(b"ARR");
+            hasher.update((effective.len() as u64).to_le_bytes());
+            let mut any_non_empty = false;
+            for item in effective {
+                if hash_canonical_turn(hasher, item, content_key, allow_roleless) {
+                    any_non_empty = true;
+                }
+            }
+            any_non_empty
+        }
+        other => {
+            hasher.update(b"V\0");
+            hash_canonical_value(hasher, other, 0);
+            !other.is_null()
+        }
+    }
+}
+
+fn hash_canonical_turn(
+    hasher: &mut Sha256,
+    item: &serde_json::Value,
+    content_key: &str,
+    allow_roleless: bool,
+) -> bool {
+    match item {
+        serde_json::Value::String(s) => {
+            hasher.update(b"TSTR\0");
+            hash_normalized_text_streaming(hasher, s)
+        }
+        serde_json::Value::Object(map) => {
+            let role = map.get("role").and_then(serde_json::Value::as_str);
+            let item_type = map.get("type").and_then(serde_json::Value::as_str);
+            let is_user_msg = match role {
+                Some(r) if r.eq_ignore_ascii_case("user") => true,
+                None if allow_roleless && matches!(item_type, None | Some("message")) => true,
+                _ => false,
+            };
+            if !is_user_msg {
+                hasher.update(b"TURN_RAW\0");
+                hash_canonical_value(hasher, item, 0);
+                return true;
+            }
+            hasher.update(b"TURN_USER\0");
+            let mut keys: Vec<&str> = map
+                .keys()
+                .map(String::as_str)
+                .filter(|k| *k != "cache_control")
+                .collect();
+            keys.sort_unstable();
+            hasher.update((keys.len() as u64).to_le_bytes());
+            let mut any_non_empty = false;
+            for k in keys {
+                hash_len_bytes(hasher, k.as_bytes());
+                if let Some(v) = map.get(k) {
+                    if k == content_key {
+                        if hash_user_content(hasher, v) {
+                            any_non_empty = true;
+                        }
+                    } else {
+                        hash_canonical_value(hasher, v, 0);
+                        if k != "role" && k != "type" && !v.is_null() {
+                            any_non_empty = true;
+                        }
+                    }
+                }
+            }
+            any_non_empty
+        }
+        other => {
+            hasher.update(b"TURN_RAW\0");
+            hash_canonical_value(hasher, other, 0);
+            !other.is_null()
+        }
+    }
+}
+
+fn hash_user_content(hasher: &mut Sha256, content: &serde_json::Value) -> bool {
+    match content {
+        serde_json::Value::String(s) => {
+            hasher.update(b"UPARTS");
+            hasher.update(1u64.to_le_bytes());
+            hasher.update(b"UT");
+            let non_empty = hash_normalized_text_streaming(hasher, s);
+            hasher.update(b"\0");
+            non_empty
+        }
+        serde_json::Value::Array(parts) => {
+            hasher.update(b"UPARTS");
+            hasher.update((parts.len() as u64).to_le_bytes());
+            let mut any_non_empty = false;
+            for part in parts {
+                if let Some(s) = part.as_str() {
+                    hasher.update(b"UT");
+                    if hash_normalized_text_streaming(hasher, s) {
+                        any_non_empty = true;
+                    }
+                    hasher.update(b"\0");
+                } else if let Some(text_str) = is_pure_user_text_block(part) {
+                    hasher.update(b"UT");
+                    if hash_normalized_text_streaming(hasher, text_str) {
+                        any_non_empty = true;
+                    }
+                    hasher.update(b"\0");
+                } else {
+                    hasher.update(b"UPV");
+                    hash_canonical_value(hasher, part, 0);
+                    any_non_empty = true;
+                }
+            }
+            any_non_empty
+        }
+        other => {
+            hasher.update(b"UPV");
+            hash_canonical_value(hasher, other, 0);
+            !other.is_null()
+        }
+    }
+}
+
+fn is_pure_user_text_block(part: &serde_json::Value) -> Option<&str> {
+    let map = part.as_object()?;
+    let mut text_val: Option<&str> = None;
+    for (k, v) in map {
+        match k.as_str() {
+            "cache_control" => continue,
+            "type" => {
+                let ty = v.as_str()?;
+                if ty != "text" && ty != "input_text" {
+                    return None;
+                }
+            }
+            "text" => {
+                text_val = Some(v.as_str()?);
+            }
+            _ => return None,
+        }
+    }
+    text_val
+}
+
+fn hash_canonical_value(hasher: &mut Sha256, val: &serde_json::Value, depth: usize) {
+    if depth >= MAX_DUPLICATE_HASH_DEPTH {
+        hasher.update(b"MAXD\0");
+        return;
+    }
+    match val {
+        serde_json::Value::Null => hasher.update(b"N"),
+        serde_json::Value::Bool(b) => hasher.update(if *b { b"B1" } else { b"B0" }),
+        serde_json::Value::Number(n) => {
+            hasher.update(b"D");
+            let s = n.to_string();
+            hash_len_bytes(hasher, s.as_bytes());
+        }
+        serde_json::Value::String(s) => {
+            hasher.update(b"S");
+            hash_len_bytes(hasher, s.as_bytes());
+        }
+        serde_json::Value::Array(arr) => {
+            hasher.update(b"A");
+            hasher.update((arr.len() as u64).to_le_bytes());
+            for item in arr {
+                hash_canonical_value(hasher, item, depth + 1);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&str> = map
+                .keys()
+                .map(String::as_str)
+                .filter(|k| *k != "cache_control")
+                .collect();
+            keys.sort_unstable();
+            hasher.update(b"O");
+            hasher.update((keys.len() as u64).to_le_bytes());
+            for k in keys {
+                hash_len_bytes(hasher, k.as_bytes());
+                if let Some(v) = map.get(k) {
+                    hash_canonical_value(hasher, v, depth + 1);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn hash_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// Stream lowercase + whitespace-collapsed normalization (matching `text_prepare::normalize_text`)
+/// directly into `Sha256` without allocating a heap `String`. Returns `true` if any non-whitespace
+/// character was emitted.
+fn hash_normalized_text_streaming(hasher: &mut Sha256, input: &str) -> bool {
+    let mut buf = [0u8; 1024];
+    let mut len = 0usize;
+    let mut saw_non_ws = false;
+    let mut pending_ws = false;
+    let mut prev_was_backslash = false;
+
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            if saw_non_ws && !prev_was_backslash {
+                pending_ws = true;
+            }
+            continue;
+        }
+        if pending_ws {
+            if len >= buf.len() {
+                hasher.update(&buf[..len]);
+                len = 0;
+            }
+            buf[len] = b' ';
+            len += 1;
+            pending_ws = false;
+        }
+        saw_non_ws = true;
+        for lc in ch.to_lowercase() {
+            let need = lc.len_utf8();
+            if len + need > buf.len() {
+                hasher.update(&buf[..len]);
+                len = 0;
+            }
+            lc.encode_utf8(&mut buf[len..len + need]);
+            len += need;
+        }
+        prev_was_backslash = ch == '\\';
+    }
+    if len > 0 {
+        hasher.update(&buf[..len]);
+    }
+    saw_non_ws
+}
+
+fn evict_sliding_window_map(map: &DashMap<String, SlidingWindowBucket>, cutoff: u64, cap: usize) {
+    let mut expired = Vec::new();
+    for item in map.iter() {
+        if item
+            .value()
+            .timestamps_ms
+            .back()
+            .is_none_or(|&ts| ts <= cutoff)
+        {
+            expired.push(item.key().clone());
+        }
+    }
+    for k in expired {
+        map.remove(&k);
+    }
+    if map.len() >= cap {
+        let mut candidates: Vec<(String, u64)> = map
+            .iter()
+            .take(1024)
+            .map(|item| (item.key().clone(), item.value().last_seen_ms))
+            .collect();
+        candidates.sort_by_key(|(_, ts)| *ts);
+        let remove_n = (candidates.len() / 4).max(1);
+        for (k, _) in candidates.into_iter().take(remove_n) {
+            map.remove(&k);
+        }
+    }
+}
+
+fn traffic_subject_key(principal: &RiskPrincipal) -> String {
+    let scope = canonical_principal_id(principal);
+    let actor = principal
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            principal
+                .api_key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            principal
+                .client_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("anon");
+    format!("{scope}|{actor}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_principal(dev: &str, key: &str) -> RiskPrincipal {
+        RiskPrincipal {
+            api_key_id: (!key.is_empty()).then(|| CompactString::from(key)),
+            owner_id: Some(CompactString::const_new("user-1")),
+            session_id: Some(CompactString::const_new("sess-1")),
+            device_id: (!dev.is_empty()).then(|| CompactString::from(dev)),
+            client_ip: Some(CompactString::const_new("127.0.0.1")),
+        }
+    }
+
+    #[test]
+    fn hard_rules_policy_supports_single_toggle_and_subfields() {
+        let default_p = HardRulesPolicy::from_settings(&BTreeMap::new());
+        assert!(default_p.hard_rules_enabled);
+        assert!(default_p.is_distill_active());
+        assert!(default_p.is_nsfw_active());
+        assert!(default_p.is_malicious_active());
+        assert!(default_p.is_rpm_active());
+        assert!(default_p.is_concurrency_active());
+        assert!(default_p.is_duplicate_active());
+        assert_eq!(default_p.max_rpm, 120);
+        assert_eq!(default_p.max_concurrency, 16);
+        assert_eq!(default_p.duplicate_window_sec, 60);
+        assert_eq!(default_p.duplicate_max_repeats, 5);
+
+        let mut settings = BTreeMap::new();
+        settings.insert(
+            "risk_audit_policy".to_owned(),
+            serde_json::json!({
+                "hard_rules_enabled": false,
+                "hard_rules": {
+                    "max_rpm": 30,
+                    "max_concurrency": 4,
+                    "duplicate_window_sec": 45,
+                    "duplicate_max_repeats": 3,
+                    "nsfw_enabled": true
+                }
+            }),
+        );
+        let disabled = HardRulesPolicy::from_settings(&settings);
+        assert!(!disabled.hard_rules_enabled);
+        assert!(!disabled.is_distill_active());
+        assert!(!disabled.is_nsfw_active());
+        assert!(!disabled.is_malicious_active());
+        assert!(!disabled.is_rpm_active());
+        assert!(!disabled.is_concurrency_active());
+        assert!(!disabled.is_duplicate_active());
+        assert_eq!(disabled.max_rpm, 30);
+        assert_eq!(disabled.max_concurrency, 4);
+        assert_eq!(disabled.duplicate_window_sec, 45);
+        assert_eq!(disabled.duplicate_max_repeats, 3);
+    }
+
+    #[test]
+    fn rpm_sliding_window_enforces_limit_and_recovers_after_60s() {
+        let guard = TrafficGuard::new();
+        let policy = HardRulesPolicy {
+            max_rpm: 3,
+            ..HardRulesPolicy::default()
+        };
+        let p = test_principal("dev-rpm", "ak-1");
+        assert!(guard.check_rpm_at(&p, &policy, 10_000).is_ok());
+        assert!(guard.check_rpm_at(&p, &policy, 20_000).is_ok());
+        assert!(guard.check_rpm_at(&p, &policy, 30_000).is_ok());
+        let rej = guard.check_rpm_at(&p, &policy, 40_000).unwrap_err();
+        assert_eq!(rej.http_status, 429);
+        assert_eq!(rej.code.as_str(), "rate_limit_exceeded");
+        assert_eq!(rej.retry_after_sec, Some(30));
+
+        // After oldest timestamp (10_000) ages past 60s window at 70_001, one slot frees up.
+        assert!(guard.check_rpm_at(&p, &policy, 70_001).is_ok());
+    }
+
+    #[test]
+    fn concurrency_guard_raii_releases_on_drop() {
+        let guard = TrafficGuard::new();
+        let policy = HardRulesPolicy {
+            max_concurrency: 2,
+            ..HardRulesPolicy::default()
+        };
+        let p = test_principal("dev-conc", "ak-1");
+        let g1 = guard
+            .acquire_concurrency_at(&p, &policy, 1_000)
+            .unwrap()
+            .unwrap();
+        let g2 = guard
+            .acquire_concurrency_at(&p, &policy, 1_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(guard.active_concurrency_for(&p), 2);
+        let rej = guard
+            .acquire_concurrency_at(&p, &policy, 1_000)
+            .unwrap_err();
+        assert_eq!(rej.http_status, 429);
+        assert_eq!(rej.code.as_str(), "concurrency_limit_exceeded");
+
+        drop(g1);
+        assert_eq!(guard.active_concurrency_for(&p), 1);
+        let g3 = guard
+            .acquire_concurrency_at(&p, &policy, 1_001)
+            .unwrap()
+            .unwrap();
+        assert_eq!(guard.active_concurrency_for(&p), 2);
+        drop(g2);
+        drop(g3);
+        assert_eq!(guard.active_concurrency_for(&p), 0);
+    }
+
+    #[test]
+    fn duplicate_request_blocks_on_6th_to_100th_and_isolates_family_and_window() {
+        let guard = TrafficGuard::new();
+        let policy = HardRulesPolicy::default();
+        let p = test_principal("dev-dup", "ak-1");
+
+        for i in 0..5 {
+            assert!(
+                guard
+                    .check_duplicate_at(&p, "claude", "Repeat   same prompt", &policy, 1_000 + i)
+                    .is_ok(),
+                "repeat {} within max_repeats=5 should be allowed",
+                i + 1
+            );
+        }
+        for i in 5..100 {
+            let rej = guard
+                .check_duplicate_at(&p, "claude", "repeat same prompt", &policy, 1_000 + i)
+                .unwrap_err();
+            assert_eq!(rej.http_status, 400);
+            assert_eq!(rej.code.as_str(), "duplicate_request_blocked");
+            assert!(rej.no_retry);
+        }
+
+        // Different model family or different prompt is unaffected.
+        assert!(
+            guard
+                .check_duplicate_at(&p, "openai", "repeat same prompt", &policy, 2_000)
+                .is_ok()
+        );
+        assert!(
+            guard
+                .check_duplicate_at(&p, "claude", "different prompt", &policy, 2_000)
+                .is_ok()
+        );
+
+        // Window expires after 60s -> allowed again.
+        assert!(
+            guard
+                .check_duplicate_at(&p, "claude", "repeat same prompt", &policy, 62_000)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn streaming_normalizer_matches_normalize_text_exactly() {
+        let samples = [
+            "",
+            "   \t\n  ",
+            "Hello   World\n\tRUST",
+            "  a \\   b   \\\\  c  ",
+            "\\  ",
+            "İstanbul   中文\t\n测试",
+        ];
+        for s in samples {
+            let expected = crate::text_prepare::normalize_text(s);
+            let mut h_stream = Sha256::new();
+            let non_empty = hash_normalized_text_streaming(&mut h_stream, s);
+            assert_eq!(
+                non_empty,
+                !expected.is_empty(),
+                "emptiness mismatch for {s:?}"
+            );
+            let h_ref = Sha256::digest(expected.as_bytes());
+            assert_eq!(
+                h_stream.finalize().as_slice(),
+                h_ref.as_slice(),
+                "digest mismatch for {s:?} (expected {expected:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_request_allows_agentic_tool_loops_across_all_four_protocols() {
+        let guard = TrafficGuard::new();
+        let policy = HardRulesPolicy::default(); // duplicate_max_repeats = 5
+        let p = test_principal("dev-agent", "ak-agent");
+
+        // 1. Anthropic Messages: 1 user prompt + 10 tool_use/tool_result steps in 60s (PH24 claude-cli)
+        let mut anth_msgs = vec![serde_json::json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "Fix the production duplicate bug"}]
+        })];
+        for step in 0..10u64 {
+            let body = serde_json::json!({
+                "model": "claude-opus-5-5",
+                "messages": anth_msgs,
+            });
+            assert!(
+                guard
+                    .check_duplicate_request_at(
+                        &p,
+                        "claude",
+                        Some(&body),
+                        "Fix the production duplicate bug",
+                        &policy,
+                        10_000 + step * 3_000
+                    )
+                    .is_ok(),
+                "Anthropic tool step #{step} must NOT be falsely flagged as duplicate"
+            );
+            anth_msgs.push(serde_json::json!({
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": format!("toolu_{step}"),
+                    "name": "Read",
+                    "input": {"path": format!("src/file_{step}.rs")}
+                }]
+            }));
+            anth_msgs.push(serde_json::json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": format!("toolu_{step}"),
+                    "content": format!("contents of file_{step}.rs")
+                }]
+            }));
+        }
+
+        // Stuck runaway retry of the EXACT same tool_result step 6 times MUST still be blocked.
+        let stuck_body = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "messages": anth_msgs,
+        });
+        for attempt in 0..5u64 {
+            assert!(
+                guard
+                    .check_duplicate_request_at(
+                        &p,
+                        "claude",
+                        Some(&stuck_body),
+                        "Fix the production duplicate bug",
+                        &policy,
+                        50_000 + attempt * 100
+                    )
+                    .is_ok()
+            );
+        }
+        let stuck_rej = guard
+            .check_duplicate_request_at(
+                &p,
+                "claude",
+                Some(&stuck_body),
+                "Fix the production duplicate bug",
+                &policy,
+                50_600,
+            )
+            .unwrap_err();
+        assert_eq!(stuck_rej.code.as_str(), "duplicate_request_blocked");
+
+        // 2. OpenAI Responses full-history + WebSocket `previous_response_id` delta (PH24 orca_desktop)
+        let mut resp_input = vec![serde_json::json!({
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Inspect repo and run tests"}]
+        })];
+        for step in 0..10u64 {
+            let body = serde_json::json!({
+                "model": "gpt-6.3-astra",
+                "input": resp_input,
+            });
+            assert!(
+                guard
+                    .check_duplicate_request_at(
+                        &p,
+                        "openai",
+                        Some(&body),
+                        "Inspect repo and run tests",
+                        &policy,
+                        10_000 + step * 3_000
+                    )
+                    .is_ok(),
+                "OpenAI Responses full-history tool step #{step} must be allowed"
+            );
+            resp_input.push(serde_json::json!({
+                "type": "function_call",
+                "call_id": format!("call_{step}"),
+                "name": "exec_command",
+                "arguments": format!("{{\"cmd\":\"step {step}\"}}")
+            }));
+            resp_input.push(serde_json::json!({
+                "type": "function_call_output",
+                "call_id": format!("call_{step}"),
+                "output": format!("stdout_{step}")
+            }));
+        }
+        for step in 0..10u64 {
+            let ws_delta = serde_json::json!({
+                "model": "gpt-6.3-astra",
+                "previous_response_id": format!("resp_{step}"),
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": format!("ws_call_{step}"),
+                    "output": "ok"
+                }]
+            });
+            assert!(
+                guard
+                    .check_duplicate_request_at(
+                        &p,
+                        "openai",
+                        Some(&ws_delta),
+                        "Inspect repo and run tests",
+                        &policy,
+                        20_000 + step * 1_000
+                    )
+                    .is_ok(),
+                "OpenAI Responses WS delta step #{step} must be allowed"
+            );
+        }
+
+        // 3. OpenAI Chat `tool_calls` / `role: "tool"`
+        let mut chat_msgs = vec![serde_json::json!({"role": "user", "content": "Analyze logs"})];
+        for step in 0..10u64 {
+            let body = serde_json::json!({"model": "gpt-5.4", "messages": chat_msgs});
+            assert!(
+                guard
+                    .check_duplicate_request_at(
+                        &p,
+                        "openai",
+                        Some(&body),
+                        "Analyze logs",
+                        &policy,
+                        30_000 + step * 1_000
+                    )
+                    .is_ok(),
+                "OpenAI Chat tool step #{step} must be allowed"
+            );
+            chat_msgs.push(serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": format!("tc_{step}"),
+                    "type": "function",
+                    "function": {"name": "grep", "arguments": format!("{{\"q\":\"{step}\"}}")}
+                }]
+            }));
+            chat_msgs.push(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": format!("tc_{step}"),
+                "content": format!("match_{step}")
+            }));
+        }
+
+        // 4. Gemini `functionCall` / `functionResponse` (wrapped `request.contents`)
+        let mut gem_contents = vec![serde_json::json!({
+            "role": "user",
+            "parts": [{"text": "Refactor module"}]
+        })];
+        for step in 0..10u64 {
+            let body = serde_json::json!({"request": {"contents": gem_contents}});
+            assert!(
+                guard
+                    .check_duplicate_request_at(
+                        &p,
+                        "gemini",
+                        Some(&body),
+                        "Refactor module",
+                        &policy,
+                        40_000 + step * 1_000
+                    )
+                    .is_ok(),
+                "Gemini tool step #{step} must be allowed"
+            );
+            gem_contents.push(serde_json::json!({
+                "role": "model",
+                "parts": [{"functionCall": {"name": "read_file", "args": {"idx": step}}}]
+            }));
+            gem_contents.push(serde_json::json!({
+                "role": "user",
+                "parts": [{"functionResponse": {"name": "read_file", "response": {"out": step}}}]
+            }));
+        }
+    }
+
+    #[test]
+    fn duplicate_request_allows_multiturn_growth_and_distinct_multimodal_attachments() {
+        let guard = TrafficGuard::new();
+        let policy = HardRulesPolicy::default();
+        let p = test_principal("dev-multi", "ak-multi");
+
+        // 1. Growing multi-turn conversation where user repeatedly types "继续"
+        let mut msgs = Vec::new();
+        for turn in 0..10u64 {
+            msgs.push(serde_json::json!({"role": "user", "content": "继续"}));
+            let body = serde_json::json!({"model": "claude-opus-5-5", "messages": msgs});
+            assert!(
+                guard
+                    .check_duplicate_request_at(
+                        &p,
+                        "claude",
+                        Some(&body),
+                        "继续",
+                        &policy,
+                        1_000 + turn * 1_000
+                    )
+                    .is_ok(),
+                "multi-turn continue #{turn} must be allowed"
+            );
+            msgs.push(serde_json::json!({
+                "role": "assistant",
+                "content": format!("Part {turn} of explanation")
+            }));
+        }
+
+        // 2. Identical text prompt with 8 distinct base64 images -> all allowed
+        for img_idx in 0..8u64 {
+            let body = serde_json::json!({
+                "model": "claude-sonnet-5",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "OCR 这张图片"},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": format!("iVBORw0KGgoAAAANSUhEUgAA_{img_idx}")
+                            }
+                        }
+                    ]
+                }]
+            });
+            assert!(
+                guard
+                    .check_duplicate_request_at(
+                        &p,
+                        "claude",
+                        Some(&body),
+                        "OCR 这张图片",
+                        &policy,
+                        20_000 + img_idx * 500
+                    )
+                    .is_ok(),
+                "distinct image #{img_idx} must be allowed"
+            );
+        }
+
+        // 3. Same image + same prompt repeated 6 times -> 6th blocked
+        let repeated_img = serde_json::json!({
+            "model": "claude-sonnet-5",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "OCR 这张图片"},
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": "IDENTICAL_BASE64_PAYLOAD"
+                        }
+                    }
+                ]
+            }]
+        });
+        for i in 0..5u64 {
+            assert!(
+                guard
+                    .check_duplicate_request_at(
+                        &p,
+                        "claude",
+                        Some(&repeated_img),
+                        "OCR 这张图片",
+                        &policy,
+                        30_000 + i * 100
+                    )
+                    .is_ok()
+            );
+        }
+        let rej = guard
+            .check_duplicate_request_at(
+                &p,
+                "claude",
+                Some(&repeated_img),
+                "OCR 这张图片",
+                &policy,
+                30_600,
+            )
+            .unwrap_err();
+        assert_eq!(rej.code.as_str(), "duplicate_request_blocked");
+    }
+
+    #[test]
+    fn duplicate_request_blocks_identical_flood_despite_volatile_evasion_fields() {
+        let guard = TrafficGuard::new();
+        let policy = HardRulesPolicy::default();
+        let p = test_principal("dev-spam", "ak-spam");
+
+        for i in 0..20u64 {
+            // Rotate session_id, temperature, max_tokens, stream, system, cache_control,
+            // string vs pure text block, JSON key ordering, and whitespace/casing.
+            let mut principal = p.clone();
+            principal.session_id = Some(CompactString::new(format!("rot-sess-{i}")));
+            let body = if i % 2 == 0 {
+                serde_json::json!({
+                    "model": "claude-opus-5-5",
+                    "system": format!("Dynamic timestamp nonce {i}"),
+                    "temperature": (i as f64) * 0.01,
+                    "max_tokens": 1000 + i,
+                    "stream": true,
+                    "metadata": {"user_id": format!("u-{i}")},
+                    "messages": [{
+                        "role": "user",
+                        "content": "  EXPLAIN   RUST   OWNERSHIP  "
+                    }]
+                })
+            } else {
+                serde_json::json!({
+                    "model": "claude-opus-5-5",
+                    "system": format!("Another system prompt {i}"),
+                    "stream": false,
+                    "messages": [{
+                        "content": [{
+                            "cache_control": {"type": "ephemeral"},
+                            "text": "explain rust ownership",
+                            "type": "text"
+                        }],
+                        "role": "user"
+                    }]
+                })
+            };
+            let res = guard.check_duplicate_request_at(
+                &principal,
+                "claude",
+                Some(&body),
+                "explain rust ownership",
+                &policy,
+                10_000 + i * 200,
+            );
+            if i < 5 {
+                assert!(res.is_ok(), "attempt #{} should be allowed", i + 1);
+            } else {
+                let rej = res.expect_err("attempt > 5 must be blocked");
+                assert_eq!(rej.http_status, 400);
+                assert_eq!(rej.code.as_str(), "duplicate_request_blocked");
+            }
+        }
+    }
+}

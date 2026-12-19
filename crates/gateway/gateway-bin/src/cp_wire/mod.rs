@@ -74,6 +74,7 @@ pub mod p6r;
 pub mod panel;
 pub mod panel_facts;
 pub mod panelwb;
+pub mod plugins;
 pub mod pool_source;
 pub mod probe;
 pub mod quota_feed;

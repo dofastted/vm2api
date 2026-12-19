@@ -3,9 +3,9 @@ use crate::error::StoreError;
 use crate::models::{
     ApiEndpointRecord, ApiKeyAuthRecord, BanRecord, BillingDelta, ConcurrencyPermit, DrainStats,
     InflightMeta, KeyRecentCursor, KeyRecentRequestsPage, KeyUsagePeriodBucket, KeyUsagePeriodSpec,
-    RefusalPolicySnapshot, RequestAttemptRow, RequestDebugRow, RiskPrincipal, RoutingSnapshot,
-    RpmCheckResult, RpmReservation, ToolContinuationRecord, UsageLogRow, ViolationEvent,
-    VmRuntimeRecord,
+    RefusalPolicySnapshot, RequestAttemptRow, RequestDebugRow, RiskDynamicRuleRecord,
+    RiskPrincipal, RoutingSnapshot, RpmCheckResult, RpmReservation, ToolContinuationRecord,
+    UpsertDynamicRuleInput, UsageLogRow, ViolationEvent, VmRuntimeRecord,
 };
 use async_trait::async_trait;
 use std::collections::BTreeMap;
@@ -237,6 +237,46 @@ pub trait RiskDataStore: Send + Sync {
         _now_ms: u64,
     ) -> Result<Option<BanRecord>, StoreError> {
         Ok(None)
+    }
+
+    async fn upsert_dynamic_rule(
+        &self,
+        _input: &UpsertDynamicRuleInput,
+    ) -> Result<Option<RiskDynamicRuleRecord>, StoreError> {
+        Ok(None)
+    }
+
+    async fn record_dynamic_rule_hit(
+        &self,
+        _rule_id: &str,
+        _is_shadow: bool,
+        _principal_hash: Option<&str>,
+        _now_ms: u64,
+    ) -> Result<Option<RiskDynamicRuleRecord>, StoreError> {
+        Ok(None)
+    }
+
+    async fn trip_dynamic_rule_circuit_breaker(
+        &self,
+        _rule_id: &str,
+        _detail: &str,
+        _now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn remember_chunk_guard(
+        &self,
+        _fingerprint: &str,
+        _model: &str,
+        _chunk_signatures_json: &str,
+        _error_message: Option<&str>,
+        _preview: Option<&str>,
+        _request_id: Option<&str>,
+        _now_ms: u64,
+    ) -> Result<(), StoreError> {
+        Ok(())
     }
 }
 

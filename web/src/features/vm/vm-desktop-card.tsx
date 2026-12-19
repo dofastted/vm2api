@@ -58,21 +58,18 @@ export function VmDesktopCard({
   const [clip, setClip] = useState('')
   const [remoteClip, setRemoteClip] = useState('')
   const frameRef = useRef<HTMLDivElement>(null)
+  const toolbarInputRef = useRef<HTMLInputElement>(null)
   const viewer = useRef<NoVncHandle | null>(null)
+  const pendingEscapeRef = useRef(false)
 
-  // 工具栏按钮点击后自动把焦点还给桌面画面（输入框除外，用户可能要继续打字）
-  const refocusDesktop = () => {
-    const el = document.activeElement
-    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) return
-    viewer.current?.focus()
-  }
+  const desktopKey = ['panel', 'vm', id, 'desktop'] as const
 
   const status = useQuery({
-    queryKey: ['vm-desktop', id],
+    queryKey: desktopKey,
     queryFn: () =>
       api<DesktopStatus>(`/api/panel/vms/${encodeURIComponent(id)}/desktop`),
-    // 打开 noVNC 后状态不再轮询（连接本身即活性信号）；页签未选中时也不轮询。
-    // 首次取值仍会发生，切到桌面页签时状态是现成的。
+    enabled: active,
+    // 打开 noVNC 后状态不再轮询（连接本身即活性信号）；页签未选中时不请求也不轮询。
     refetchInterval: active && !open ? 15_000 : false,
   })
   const toggle = useMutation({
@@ -85,7 +82,7 @@ export function VmDesktopCard({
       if (!r.enabled) setOpen(false)
       if (r.state === 'pending_slot_start')
         toast.info('已启用，槽位启动后自动拉起桌面')
-      void qc.invalidateQueries({ queryKey: ['vm-desktop', id] })
+      void qc.invalidateQueries({ queryKey: desktopKey })
     },
     onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
   })
@@ -107,7 +104,10 @@ export function VmDesktopCard({
         el.removeEventListener('fullscreenchange', sync)
     }
     el.addEventListener('fullscreenchange', sync)
-    void el.requestFullscreen?.()
+    void el.requestFullscreen?.()?.catch(() => {
+      el.removeEventListener('fullscreenchange', sync)
+      toast.error('进入全屏失败')
+    })
   }
 
   return (
@@ -117,13 +117,36 @@ export function VmDesktopCard({
         <div className='flex items-center gap-2 text-xs text-muted-foreground'>
           <span>{s ? (s.enabled ? STATE_TEXT[s.state] : '未启用') : '…'}</span>
           <Switch
+            aria-label='浏览器桌面'
             checked={!!s?.enabled}
             disabled={!s || toggle.isPending}
             onCheckedChange={(v) => toggle.mutate(v)}
           />
         </div>
       </CardHeader>
-      <CardContent className='space-y-3 pt-0'>
+      <CardContent
+        className='space-y-3 pt-0'
+        onKeyDownCapture={(e) => {
+          if (e.ctrlKey && e.altKey && e.shiftKey && e.code === 'KeyF') {
+            e.preventDefault()
+            e.stopPropagation()
+            pendingEscapeRef.current = true
+          } else if (pendingEscapeRef.current && e.key.length === 1) {
+            pendingEscapeRef.current = false
+          }
+        }}
+        onKeyUpCapture={(e) => {
+          if (!pendingEscapeRef.current) return
+          if (e.code === 'KeyF') {
+            e.preventDefault()
+            e.stopPropagation()
+          }
+          if (!e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+            pendingEscapeRef.current = false
+            queueMicrotask(() => toolbarInputRef.current?.focus())
+          }
+        }}
+      >
         {open ? (
           <>
             <div
@@ -142,16 +165,15 @@ export function VmDesktopCard({
                 onPhase={(p) => {
                   setViewerPhase(p)
                   if (p === 'open')
-                    void qc.invalidateQueries({ queryKey: ['vm-desktop', id] })
+                    void qc.invalidateQueries({ queryKey: desktopKey })
                 }}
                 onClipboard={setRemoteClip}
               />
             </div>
-            <div
-              className='flex flex-wrap items-center gap-2'
-              onMouseUp={() => setTimeout(refocusDesktop, 0)}
-            >
+            <div className='flex flex-wrap items-center gap-2'>
               <Input
+                ref={toolbarInputRef}
+                aria-label='桌面剪贴板输入'
                 className='h-8 w-full sm:max-w-xs'
                 placeholder='粘贴发送到桌面（长文本兜底）'
                 value={clip}
@@ -178,11 +200,13 @@ export function VmDesktopCard({
                 variant='outline'
                 disabled={!remoteClip}
                 title={remoteClip}
-                onClick={async () => {
-                  const ok = await copyText(remoteClip)
-                  if (ok) toast.success('已复制到本机剪贴板')
-                  else toast.error('复制失败，请手动复制预览内容')
-                }}
+                onClick={() =>
+                  void copyText(remoteClip).then((ok) =>
+                    ok
+                      ? toast.success('已复制到本机剪贴板')
+                      : toast.error('复制失败，请手动复制预览内容')
+                  )
+                }
               >
                 带回桌面剪贴板
               </Button>
@@ -207,10 +231,9 @@ export function VmDesktopCard({
               </Button>
             </div>
             <p className='text-xs text-muted-foreground'>
-              本页签激活时可直接用 Command/Ctrl+C、V
-              与桌面双向复制粘贴（中文、链接、验证码均可直接粘贴；桌面内复制的内容可点「带回桌面剪贴板」，无页面选区时也可按
-              Command/Ctrl+C 取回）；Mac 下 Command+=/-
-              缩放仅在本页签拦截给桌面。
+              支持 Command/Ctrl+C、V 双向剪贴板及 Command+=/- 缩放；按
+              Ctrl+Alt+Shift+F 移出焦点到工具栏（Tab 仍发往远端），全屏按 Esc
+              退出。
             </p>
           </>
         ) : (

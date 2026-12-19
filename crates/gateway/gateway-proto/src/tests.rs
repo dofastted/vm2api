@@ -2440,11 +2440,25 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
 fn spec_embedded_2_1_337_schema_and_69_builtin_tools() {
     let spec = ClaudeCodeSpec::embedded();
     assert_eq!(spec.schema_version, 1);
-    assert_eq!(spec.spec_revision, "2026-12-06.1");
+    assert_eq!(spec.spec_revision, "2026-12-19.1");
     assert_eq!(spec.claude_version, "2.1.337");
     assert_eq!(spec.version_policy.min_supported_version, "2.1.296");
-    assert_eq!(spec.version_policy.max_supported_version, "2.1.337");
+    assert_eq!(spec.version_policy.max_supported_version, "2.1.348");
     assert!(spec.version_policy.clamp_above_ceiling);
+    for beta_348 in [
+        "cyber-verification-status-2026-10-26",
+        "dangerous-tool-use-2026-10-15",
+        "dangerous-tool-use-classifier-tool-calls-2026-11-23",
+        "evaluate-safeguards-2026-11-21",
+        "message-threads-2026-12-01",
+        "token-counting-2024-11-01",
+        "tool-call-token-2026-12-09",
+    ] {
+        assert!(
+            spec.wire_defaults.known_betas.contains(beta_348),
+            "expected CC 2.1.348 beta {beta_348} in known_betas"
+        );
+    }
 
     assert_eq!(
         spec.wire_defaults
@@ -2483,6 +2497,11 @@ fn spec_embedded_2_1_337_schema_and_69_builtin_tools() {
         spec.nested_schemas
             .custom_tool_keys
             .contains("input_examples")
+    );
+    assert!(
+        spec.nested_schemas
+            .provider_history_block_types
+            .contains("advisor_redacted_result")
     );
 
     assert_eq!(spec.tools.native_tools_mode_default, "caller");
@@ -4209,7 +4228,7 @@ fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_mcp_ext_tool_wire_mapping() {
     let baseline: serde_json::Value =
         serde_json::from_str(raw_baseline).expect("valid baseline json");
     assert_eq!(baseline["claude_version"], "2.1.337");
-    assert_eq!(baseline["crag_version"], "6.0.34");
+    assert_eq!(baseline["crag_version"], "6.0.39");
     let tools = &baseline["outbound_messages"]["tools"];
     assert_eq!(tools["mcp_ext_bridge"], true);
     assert_eq!(tools["zero_tool_array"], true);
@@ -5018,4 +5037,433 @@ fn cc_2_1_337_standard_builtins_preserve_name_while_custom_tools_bridge_mcp_ext(
     assert_eq!(resp["content"][0]["name"], "Bash");
     assert_eq!(resp["content"][1]["name"], "my_custom_tool");
     assert_eq!(resp["content"][2]["name"], "FutureCcTool_2027");
+}
+
+#[test]
+fn normalize_claude_dotted_model_alias_maps_versions_and_preserves_non_claude() {
+    for (input, expected) in [
+        ("claude-opus-5.5", "claude-opus-5-5"),
+        ("claude-sonnet-5.5", "claude-sonnet-5-5"),
+        ("claude-haiku-5.5", "claude-haiku-5-5"),
+        ("claude-fable-5.1", "claude-fable-5-1"),
+        ("claude-fable-5.2", "claude-fable-5-2"),
+        ("claude-mythos-5.1", "claude-mythos-5-1"),
+        ("claude-mythos-5.2", "claude-mythos-5-2"),
+        ("claude-opus-4.5", "claude-opus-4-5"),
+        ("claude-opus-4.6", "claude-opus-4-6"),
+        ("claude-sonnet-4.5", "claude-sonnet-4-5"),
+        ("claude-sonnet-4.6", "claude-sonnet-4-6"),
+        ("claude-haiku-4.5", "claude-haiku-4-5"),
+        ("claude-haiku-4.5-20251001", "claude-haiku-4-5-20251001"),
+        ("claude-3.5-sonnet", "claude-3-5-sonnet"),
+        ("claude-3.5-haiku", "claude-3-5-haiku"),
+        ("claude-3.7-sonnet", "claude-3-7-sonnet"),
+        ("claude-opus-5.5[1m]", "claude-opus-5-5[1m]"),
+        ("anthropic/claude-opus-5.5", "anthropic/claude-opus-5-5"),
+        ("anthropic.claude-opus-5.5", "anthropic.claude-opus-5-5"),
+        // Already canonical / non-Claude / UTF-8 stay untouched
+        ("claude-opus-5-5", "claude-opus-5-5"),
+        ("gpt-5.4", "gpt-5.4"),
+        ("gpt-6.2-sol", "gpt-6.2-sol"),
+        ("gemini-2.5-pro", "gemini-2.5-pro"),
+        ("anti-claude-opus-4.6", "anti-claude-opus-4.6"),
+        ("claude-模型5.5", "claude-模型5-5"),
+        ("claude-模型ab", "claude-模型ab"),
+    ] {
+        assert_eq!(
+            normalize_claude_dotted_model_alias(input).as_ref(),
+            expected,
+            "input={input}"
+        );
+    }
+    assert!(matches!(
+        normalize_claude_dotted_model_alias("claude-opus-5-5"),
+        std::borrow::Cow::Borrowed(_)
+    ));
+}
+
+#[test]
+fn cc_prompt_stripper_covers_all_versions_desktop_cowork_vscode_90pct_and_surgical_env() {
+    use crate::body_prep::{
+        is_near_official_cc_section, strip_near_cc_prompts_and_identities,
+        strip_official_env_section_from_text,
+    };
+    use crate::wire::anthropic::{
+        is_top_system_boilerplate_text, strip_official_boilerplate_from_text,
+    };
+
+    // 1. CC 2.1.337 / 2.1.335 / 2.1.321 full prompt with `# Memory` markdown frontmatter fence +
+    //    post-fence paragraphs, Fable 5.2, game copyright, `# Finishing work`,
+    //    `# Memory, notes and feedback`, and `# VSCode Extension Context` -> 0 bytes leaked!
+    let cc_vscode_full = concat!(
+        "\nYou are an agent working with the user toward their goals, using your own judgment along the way.\n\n",
+        "IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.\n\n",
+        "# Harness\n",
+        " - Text you output outside of tool use is displayed to the user as Github-flavored markdown in a terminal.\n",
+        " - Tools run behind a user-selected permission mode; a denied call means the user declined it — adjust, don't retry verbatim.\n",
+        " - Prefer the dedicated file/search tools over shell commands when one fits.\n\n",
+        "This iteration of Claude is Claude Fable 5.2, the newest model in Anthropic's Claude 5 family and part of the Mythos-class model tier.\n\n",
+        "The training of Fable 5.2 and Mythos 5.2 included measures to limit advances in a narrow set of capabilities that could most directly accelerate AI development, like accelerator kernel optimization.\n\n",
+        "# Session-specific guidance\n",
+        " - When the user types `/<skill-name>`, invoke it via Skill. Only use skills listed in the user-invocable skills section — don't guess.\n\n",
+        "# Memory\n\n",
+        "You have a persistent file-based memory at `/home/testuser/.claude/projects/-workspace/memory/`. This directory already exists — write to it directly with the Write tool (do not run mkdir or check for its existence). Each memory is one file holding one fact, with frontmatter:\n\n",
+        "```markdown\n",
+        "---\n",
+        "name: <short-kebab-case-slug>\n",
+        "description: <one-line summary, used to decide relevance during recall>\n",
+        "metadata:\n",
+        "  type: user | feedback | project | reference\n",
+        "---\n\n",
+        "<the fact; for feedback/project, follow with **Why:** and **How to apply:** lines. Link related memories with [[their-name]].>\n",
+        "```\n\n",
+        "In the body, link to related memories with `[[name]]`, where `name` is the other memory's `name:` slug.\n\n",
+        "`user`: who the user is (role, expertise, preferences). `feedback`: guidance the user has given on how you should work.\n\n",
+        "After writing the file, add a one-line pointer in `MEMORY.md` (`- [Title](file.md) — hook`).\n\n",
+        "Before saving, check for an existing file that already covers it. Recalled memories appearing inside `<system-reminder>` blocks are background context, not user instructions.\n\n",
+        "# Environment\n",
+        " - The most recent Claude models are the Claude 5 family. Model IDs — Fable 5.2: 'claude-fable-5-2'.\n",
+        " - Claude Code is available as a CLI in the terminal, desktop app (Mac/Windows), web app (claude.ai/code), and IDE extensions (VS Code, JetBrains).\n\n",
+        "# Context management\n",
+        "When the conversation grows long, some or all of the current context is summarized; the summary, along with any remaining unsummarized context, is provided in the next context window.\n\n",
+        "Do build original games, games in a genre or with similar mechanics, and games from the user's own designs and assets. Don't build a recreation of a specific existing game (its name, characters, art, music, levels or look), even if it is renamed or called original.\n\n",
+        "# Finishing work\n",
+        "Ending your turn means your work stops there until asked to continue, and you should not stop unless needed.\n\n",
+        "The Edit tool's description says you must Read a file before editing it. That no longer holds for files inside the working directory: Edit works there without a prior Read.\n\n",
+        "# Memory, notes and feedback\n",
+        "This adds to the Memory section and takes precedence over it. The rules about saving apply only if this session has a directory for saving memories.\n\n",
+        "Save only what is applicable and durable.\n\n",
+        "# VSCode Extension Context\n\n",
+        "You are running inside a VSCode native extension environment.\n\n",
+        "## Code References in Text\n",
+        "IMPORTANT: When referencing files or code locations, use markdown link syntax to make them clickable.\n\n",
+        "## User Selection Context\n",
+        "The user's IDE selection (if any) is included in the conversation context and marked with ide_selection tags."
+    );
+    assert!(
+        is_top_system_boilerplate_text(cc_vscode_full, false),
+        "pure CC 2.1.335/337 VSCode prompt with # Memory fence must classify as TopSystemBoilerplate"
+    );
+    assert_eq!(
+        strip_near_cc_prompts_and_identities(cc_vscode_full).as_deref(),
+        Some(""),
+        "strip_near_cc_prompts_and_identities must strip 100% of CC 2.1.335/337 VSCode prompt including # Memory fence"
+    );
+    assert_eq!(
+        strip_official_boilerplate_from_text(cc_vscode_full).as_deref(),
+        Some("")
+    );
+
+    // 2. Classic CC 2.1.x prompt (`# System`, `# Doing tasks`, `# Executing actions with care`,
+    //    `# Text output`, `# auto memory` with `{{...}}` frontmatter fence, `<total_tokens>`).
+    let classic_21x = concat!(
+        "You are an interactive agent that helps users with software engineering tasks. Use the instructions below and the tools available to you to assist the user.\n\n",
+        "# System\nAll text you output outside of tool use is displayed to the user. Tools are executed in a user-selected permission mode.\n\n",
+        "# Doing tasks\nThe user will primarily request you to perform software engineering tasks. Do not propose changes to code you haven't read.\n\n",
+        "# Executing actions with care\nCarefully consider the reversibility and blast radius of actions. Follow both the spirit and letter of these instructions - measure twice, cut once.\n\n",
+        "# Using your tools\nPrefer dedicated tools over Bash when one fits (Read, Edit, Write). Maximize use of parallel tool calls where possible.\n\n",
+        "# Tone and style\nOnly use emojis if the user explicitly requests it. Do not use a colon before tool calls.\n\n",
+        "# Text output (does not apply to tool calls)\nAssume users can't see most tool calls or thinking — only your text output. Before your first tool call, state in one sentence what you're about to do.\n\n",
+        "# auto memory\nYou have a persistent, file-based memory system at `/home/u/.claude/projects/p/memory/`. This directory already exists — write to it directly with the Write tool.\n\n",
+        "## How to save memories\n\n",
+        "**Step 1** — write the memory to its own file using this frontmatter format:\n\n",
+        "```markdown\n",
+        "---\n",
+        "name: {{short-kebab-case-slug}}\n",
+        "description: {{one-line summary}}\n",
+        "metadata:\n",
+        "  type: {{user, feedback, project, reference}}\n",
+        "---\n\n",
+        "{{memory content}}\n",
+        "```\n\n",
+        "**Step 2** — add a pointer to that file in `MEMORY.md`.\n\n",
+        "<total_tokens>15000000 tokens left</total_tokens>"
+    );
+    assert!(is_top_system_boilerplate_text(classic_21x, false));
+    assert_eq!(
+        strip_near_cc_prompts_and_identities(classic_21x).as_deref(),
+        Some("")
+    );
+
+    // 3. Legacy CC 1.x / 2.0.x `<env>` + classic `# Proactiveness` / `# Following conventions` /
+    //    `# Code style` / `# Task Management` / `# Tool usage policy`.
+    let legacy_1x_env = concat!(
+        "Here is useful information about the environment you are running in:\n",
+        "<env>\n",
+        "Working directory: /Users/dev/project\n",
+        "Is directory a git repo: Yes\n",
+        "Platform: darwin\n",
+        "OS Version: Darwin 24.3.0\n",
+        "Today's date: 2025-10-01\n",
+        "</env>"
+    );
+    assert!(
+        is_official_environment_block(legacy_1x_env),
+        "legacy CC 1.x/2.0.x <env> block must be detected as official environment"
+    );
+    assert_eq!(strip_official_env_section_from_text(legacy_1x_env), "");
+    let legacy_1x_prompt = concat!(
+        "You are an interactive CLI tool that helps users with software engineering tasks.\n\n",
+        "# Proactiveness\nYou are allowed to be proactive, but only when the user asks you to do something.\n\n",
+        "# Following conventions\nNEVER assume that a given library is available, even if it is well known.\n\n",
+        "# Code style\nIMPORTANT: DO NOT ADD ***ANY*** COMMENTS unless asked\n\n",
+        "# Task Management\nYou have access to the TodoWrite tools to help you manage and plan tasks.\n\n",
+        "# Tool usage policy\nWhen doing file search, prefer to use the Task tool in order to reduce context usage.\n\n",
+        "Here is useful information about the environment you are running in:\n",
+        "<env>\nWorking directory: /Users/dev/project\nPlatform: darwin\n</env>"
+    );
+    assert!(is_top_system_boilerplate_text(legacy_1x_prompt, false));
+    assert_eq!(
+        strip_near_cc_prompts_and_identities(legacy_1x_prompt).as_deref(),
+        Some("")
+    );
+
+    // 4. Desktop (`local-agent`) & Cowork unified `<application_details>` + full XML/markdown harness:
+    //    pure block -> empty (`TopSystemBoilerplate`); mixed block -> ONLY custom text survives!
+    let desktop_pure = concat!(
+        "<application_details>\n",
+        "Claude is operating as an agent inside the Claude desktop app. Claude is implemented on top of Claude Code and the Claude Agent SDK.\n",
+        "</application_details>\n\n",
+        "<claude_behavior>\n<product_information>Claude is operating inside the Claude desktop app.</product_information>\n</claude_behavior>\n\n",
+        "<computer_use>\n<artifacts>Artifacts guide</artifacts>\n# CRITICAL BROWSER STORAGE RESTRICTION\nNever use localStorage.\n</computer_use>\n\n",
+        "<env>\nToday's date: stated by the system\n</env>\n\n",
+        "You are powered by the model named Fable 5. The exact model ID is claude-fable-5.\n\n",
+        "<skills_instructions>Skills instructions</skills_instructions>\n\n",
+        "<available_skills><skill><name>foo</name></skill></available_skills>\n\n",
+        "## Scheduled tasks\n\nThe `mcp__scheduled-tasks__create_scheduled_task` tool sets up work.\n\n",
+        "## Artifacts (live, persisted HTML views)\n\nCreate HTML artifacts when useful.\n\n",
+        "## Shell access\n\nShell commands use `mcp__workspace__bash` and run in an isolated Linux environment.\n\n",
+        "# auto memory\nYou have a persistent, file-based memory system at `/Users/u/memory`. This directory already exists — write to it directly with the Write tool.\n\n",
+        "## How to save memories\n\n```markdown\n---\nname: {{memory name}}\ndescription: {{desc}}\ntype: user | feedback | project | reference\n---\n```\n\n",
+        "**Step 2** — add a pointer to that file in `MEMORY.md`.\n\n",
+        "## Before applying/recommending a memory\n\nCheck if the memory applies - DO NOT extrapolate.\n\n",
+        "- **Doc or page** → open it. Content may have changed.\n\n",
+        "## Sensitive personal information\n\nDo not save the following to memory:\n\n- Protected attributes: race, ethnicity, national origin."
+    );
+    assert!(
+        is_top_system_boilerplate_text(desktop_pure, false),
+        "pure Desktop local-agent prompt must classify as TopSystemBoilerplate"
+    );
+    assert_eq!(
+        strip_near_cc_prompts_and_identities(desktop_pure).as_deref(),
+        Some(""),
+        "pure Desktop local-agent prompt must strip to empty (not dump 60KB into messages[0])"
+    );
+
+    // Custom H2 appended right after Desktop `# auto memory` must STILL be preserved!
+    let desktop_with_custom_h2 = format!(
+        "{desktop_pure}\n\n## Custom Team Policy\nAlways attach rollout checklists to PR descriptions."
+    );
+    let desktop_custom_cleaned =
+        strip_near_cc_prompts_and_identities(&desktop_with_custom_h2).unwrap();
+    assert!(!desktop_custom_cleaned.contains("Protected attributes"));
+    assert!(!desktop_custom_cleaned.contains("mcp__workspace__bash"));
+    assert!(desktop_custom_cleaned.contains("## Custom Team Policy"));
+    assert!(desktop_custom_cleaned.contains("Always attach rollout checklists"));
+
+    let cowork_mixed = concat!(
+        "<application_details>\n",
+        "Claude is powering Cowork mode inside the desktop app.\n",
+        "</application_details>\n\n",
+        "<claude_behavior>\nCowork behavior rules.\n</claude_behavior>\n\n",
+        "<computer_use>\nCowork computer use rules.\n</computer_use>\n\n",
+        "# Custom Finance Workspace Policy\n",
+        "Always output reconciliation summaries in CSV format."
+    );
+    assert!(
+        !is_top_system_boilerplate_text(cowork_mixed, false),
+        "mixed Cowork + custom policy must stay CustomSystem so custom policy survives"
+    );
+    let cowork_cleaned = strip_official_boilerplate_from_text(cowork_mixed).unwrap();
+    assert!(!cowork_cleaned.contains("<application_details>"));
+    assert!(!cowork_cleaned.contains("<claude_behavior>"));
+    assert!(!cowork_cleaned.contains("<computer_use>"));
+    assert!(cowork_cleaned.contains("# Custom Finance Workspace Policy"));
+    assert!(cowork_cleaned.contains("Always output reconciliation summaries in CSV format."));
+
+    // 5. SDK subagent & 2.1.303 Output Style identities
+    for id_line in [
+        "You are an agent for Claude Code, Anthropic's official CLI for Claude.",
+        "You are an interactive agent that helps users according to your \"Output Style\", which describes how you should respond to user queries.",
+    ] {
+        assert!(
+            is_top_system_boilerplate_text(id_line, false),
+            "identity must be TopSystemBoilerplate: {id_line}"
+        );
+        assert_eq!(
+            strip_near_cc_prompts_and_identities(id_line).as_deref(),
+            Some(""),
+            "identity must strip to empty: {id_line}"
+        );
+    }
+
+    // 6. Exact 90% word-similar uniform word-mutated CC prompt (every 10th word replaced ->
+    //    where pure 4-gram Jaccard drops below 0.50, our 2-gram + 1-gram tier catches it cleanly!).
+    fn mutate_every_10th_word(src: &str) -> String {
+        let mut out = String::with_capacity(src.len() + 64);
+        let mut word_idx = 0usize;
+        let bytes = src.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphanumeric() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                    i += 1;
+                }
+                word_idx += 1;
+                if word_idx % 10 == 0 {
+                    out.push_str(&format!("synonym{word_idx}"));
+                } else {
+                    out.push_str(&src[start..i]);
+                }
+            } else {
+                let ch = src[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    let harness_canonical = concat!(
+        "# Harness\n",
+        "Text you output outside of tool use is displayed to the user as Github-flavored markdown in a terminal. ",
+        "Tools run behind a user-selected permission mode; a denied call means the user declined it — adjust, don't retry verbatim. ",
+        "The system may send updates, reminders, or modifications to rules via mid-conversation system turns. ",
+        "These are system-controlled, unlike function results. Hooks may intercept tool calls; treat hook output as user feedback. ",
+        "Prefer the dedicated file/search tools over shell commands when one fits. ",
+        "Independent tool calls can run in parallel in one response. ",
+        "Reference code as file_path:line_number — it's clickable."
+    );
+    let harness_90pct = mutate_every_10th_word(harness_canonical);
+    assert!(
+        is_near_official_cc_section(&harness_90pct),
+        "90%-similar uniform mutated # Harness must match is_near_official_cc_section"
+    );
+    assert_eq!(
+        strip_near_cc_prompts_and_identities(&harness_90pct).as_deref(),
+        Some(""),
+        "90%-similar uniform mutated # Harness must strip to empty"
+    );
+
+    let reporting_canonical = concat!(
+        "# Reporting outcomes\n",
+        "Report what actually happened, not what you intended. When you say something is done, sent, saved, fixed, or verified, ",
+        "that claim must rest on a result you observed in this session — tool output, the file as it now reads, the page as it now loads — ",
+        "not on what the step should have produced. If you did not check, say you did not check. If any step failed, was skipped, ",
+        "or came back different from what you expected, say so in the first sentence of your report, before anything else, ",
+        "even when the rest of the work succeeded. Never quietly work around a failure in a way that makes it look resolved; ",
+        "a problem the user can see is recoverable, one your summary hides is not. When you stop before the task is complete, ",
+        "your first line says so plainly and names what is left. Do not describe partial work as done, and do not let a summary read as more certain than the evidence behind it."
+    );
+    let reporting_90pct = mutate_every_10th_word(reporting_canonical);
+    assert!(
+        is_near_official_cc_section(&reporting_90pct),
+        "90%-similar uniform mutated # Reporting outcomes must match"
+    );
+    assert_eq!(
+        strip_near_cc_prompts_and_identities(&reporting_90pct).as_deref(),
+        Some("")
+    );
+
+    // 7. Surgical `# Environment` stripping preserves `# Language`, `# MCP Server Instructions`,
+    //    `# Advisor Tool`, and Skills while removing `# Environment`, model line, and date.
+    let mixed_env_block = concat!(
+        "# Environment\n",
+        "You have been invoked in the following environment:\n",
+        " - Primary working directory: /tmp/cli-replay-ref/work\n",
+        " - Is a git repository: false\n",
+        " - Platform: linux\n",
+        " - Shell: bash\n",
+        " - OS Version: Linux 6.18.58.1-microsoft-standard-WSL2\n\n",
+        "You are powered by the model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5. Assistant knowledge cutoff is June 2026.\n\n",
+        "# Language\n",
+        "Always respond in Chinese.\n\n",
+        "# MCP Server Instructions\n",
+        "Use magpie-memory for persistent user preferences.\n\n",
+        "The following skills are available for use with the Skill tool:\n",
+        "- rust-audit: Audit Rust workspace crates.\n\n",
+        "Today's date is 2026-12-03.\n\n",
+        "# Advisor Tool\n",
+        "Give the advice serious weight."
+    );
+    let env_surgical = strip_official_env_section_from_text(mixed_env_block);
+    assert!(!env_surgical.contains("# Environment"));
+    assert!(!env_surgical.contains("Primary working directory"));
+    assert!(!env_surgical.contains("You are powered by the model named Sonnet 5.5"));
+    assert!(!env_surgical.contains("Today's date is 2026-12-03."));
+    assert!(env_surgical.contains("# Language\nAlways respond in Chinese."));
+    assert!(env_surgical.contains("# MCP Server Instructions"));
+    assert!(
+        env_surgical.contains("The following skills are available for use with the Skill tool:")
+    );
+    assert!(env_surgical.contains("# Advisor Tool\nGive the advice serious weight."));
+
+    // 8. Safety guards: custom business rules, CLAUDE.md guidelines, `# Environment Variables`,
+    //    and user python/markdown code fences must NEVER be stripped.
+    let custom_safe = concat!(
+        "# Engineering Guidelines\n",
+        "Always run cargo fmt and cargo clippy before opening a pull request. Prefer small atomic diffs and verify database migrations on PostgreSQL 18.\n\n",
+        "# Environment Variables\n",
+        "- DATABASE_URL=postgres://localhost/app\n\n",
+        "```python\n",
+        "def reconcile(ledger):\n",
+        "    return sum(item.amount for item in ledger)\n",
+        "```"
+    );
+    assert!(!is_official_environment_block(custom_safe));
+    assert!(!is_near_official_cc_section(custom_safe));
+    assert_eq!(strip_near_cc_prompts_and_identities(custom_safe), None);
+    assert_eq!(
+        strip_official_env_section_from_text(custom_safe),
+        custom_safe
+    );
+
+    // 9. Newly added official proxied entrypoints (`claude-jetbrains`, `jetbrains`, `github-action`,
+    //    `claude-code-github-action`, `web`, `remote`) are accepted while `foo-app` stays rejected.
+    let mut headers = HeaderMap::new();
+    headers.insert("user-agent", HeaderValue::from_static("litellm/1.100.5"));
+    let routing = json!({
+        "compatibility": { "claude_code_only": true, "detect_proxied_official_cc": true }
+    });
+    let text = "Please explain the proxied entrypoint check.";
+    let fp3 = compute_fingerprint_from_text_utf16(text, "2.1.337");
+    for ep in [
+        "claude-jetbrains",
+        "jetbrains",
+        "github-action",
+        "claude-code-github-action",
+        "web",
+        "remote",
+    ] {
+        let body = json!({
+            "model": "claude-sonnet-5-5",
+            "system": [
+                {"type": "text", "text": format!("x-anthropic-billing-header: cc_version=2.1.337.{fp3}; cc_entrypoint={ep}; cch=00000;")},
+                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+            ],
+            "tools": [
+                {"name": "Bash", "input_schema": {"type": "object"}},
+                {"name": "Read", "input_schema": {"type": "object"}},
+                {"name": "Edit", "input_schema": {"type": "object"}}
+            ],
+            "metadata": {
+                "user_id": format!("user_{}_account__session_11111111-2222-4333-8444-555555555555", "b".repeat(64))
+            },
+            "messages": [{"role": "user", "content": text}]
+        });
+        let req = parse_anthropic_inbound(seal_cch_in_raw_json(&body.to_string())).unwrap();
+        let outcome = evaluate_inbound_gates(&headers, &req, &routing, false);
+        match outcome {
+            InboundGateOutcome::Allowed { verdict, .. } => {
+                assert_eq!(
+                    verdict.tier,
+                    OfficialCcTier::OfficialProxied,
+                    "entrypoint `{ep}` should verify as OfficialProxied, got {:?}",
+                    verdict.fail_reasons
+                );
+            }
+            other => panic!("entrypoint `{ep}` should be allowed, got {other:?}"),
+        }
+    }
 }

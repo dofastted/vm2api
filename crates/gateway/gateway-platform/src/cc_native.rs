@@ -487,7 +487,9 @@ impl CcNativeBuilder {
                 "target model cannot be empty".to_owned(),
             ));
         }
-        let (wire_model, wants_1m_context) = strip_1m_model_suffix(raw_model);
+        let (stripped_model, wants_1m_context) = strip_1m_model_suffix(raw_model);
+        let wire_model =
+            gateway_proto::normalize_claude_dotted_model_alias(&stripped_model).into_owned();
         let model_lower = wire_model.to_ascii_lowercase();
         let is_auto_model = model_lower == "auto";
         let is_legacy_haiku = model_lower.contains("3-5-haiku")
@@ -837,8 +839,8 @@ impl CcNativeBuilder {
             .and_then(|t| t.get("type"))
             .and_then(Value::as_str)
             == Some("adaptive");
-        let thinking_active =
-            crate::api_direct::is_anthropic_thinking_active(thinking_val.as_ref());
+        let clear_thinking_supported =
+            crate::api_direct::is_anthropic_clear_thinking_supported(thinking_val.as_ref());
         if (draft.semantics().last_is_turn || adaptive_thinking_active)
             && ends_with_non_directive_assistant(&messages)
         {
@@ -1043,11 +1045,11 @@ impl CcNativeBuilder {
             None
         } else if let Some(mut existing) = draft.passthrough().anthropic_context_management.clone()
         {
-            if !thinking_active || !allow_compact_20260112 || !allow_compact_20260904 {
+            if !clear_thinking_supported || !allow_compact_20260112 || !allow_compact_20260904 {
                 if let Some(edits) = existing.get_mut("edits").and_then(Value::as_array_mut) {
                     edits.retain(|e| {
                         let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
-                        if !thinking_active && ty.starts_with("clear_thinking_") {
+                        if !clear_thinking_supported && ty.starts_with("clear_thinking_") {
                             return false;
                         }
                         if !allow_compact_20260112 && ty.eq_ignore_ascii_case("compact_20260112") {
@@ -1064,7 +1066,7 @@ impl CcNativeBuilder {
                 }
             }
             (!existing.is_null()).then_some(existing)
-        } else if thinking_active {
+        } else if clear_thinking_supported {
             Some(json!({
                 "edits": [
                     {

@@ -30,6 +30,7 @@ type LogsPaneProps = {
 function BoundedLogIntInput({
   id,
   ariaLabel,
+  describedBy,
   value,
   fallback,
   min,
@@ -40,6 +41,7 @@ function BoundedLogIntInput({
 }: {
   id?: string
   ariaLabel: string
+  describedBy?: string
   value: unknown
   fallback: number
   min: number
@@ -59,6 +61,7 @@ function BoundedLogIntInput({
       id={id}
       aria-label={ariaLabel}
       aria-invalid={invalid}
+      aria-describedby={describedBy}
       className='w-28 tabular-nums'
       type='number'
       inputMode='numeric'
@@ -124,6 +127,11 @@ export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
           >
             <BoundedLogIntInput
               ariaLabel='保留天数'
+              describedBy={
+                validation.retainDaysError
+                  ? 'logs-retain-days-error'
+                  : undefined
+              }
               value={logging.retain_days}
               fallback={DEFAULT_RETAIN_DAYS}
               min={LOGGING_RETAIN_DAYS_MIN}
@@ -133,7 +141,11 @@ export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
             />
           </SettingRow>
           {validation.retainDaysError ? (
-            <p role='alert' className='text-xs text-destructive'>
+            <p
+              id='logs-retain-days-error'
+              aria-live='polite'
+              className='text-xs text-destructive'
+            >
               {validation.retainDaysError}
             </p>
           ) : null}
@@ -145,6 +157,11 @@ export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
           >
             <BoundedLogIntInput
               ariaLabel='Debug 保留天数'
+              describedBy={
+                validation.debugRetainDaysError
+                  ? 'logs-debug-retain-days-error'
+                  : undefined
+              }
               value={logging.debug_retain_days}
               fallback={DEFAULT_DEBUG_RETAIN_DAYS}
               min={LOGGING_RETAIN_DAYS_MIN}
@@ -156,7 +173,11 @@ export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
             />
           </SettingRow>
           {validation.debugRetainDaysError ? (
-            <p role='alert' className='text-xs text-destructive'>
+            <p
+              id='logs-debug-retain-days-error'
+              aria-live='polite'
+              className='text-xs text-destructive'
+            >
               {validation.debugRetainDaysError}
             </p>
           ) : null}
@@ -168,6 +189,9 @@ export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
           >
             <BoundedLogIntInput
               ariaLabel='Debug 载荷上限 (MiB)'
+              describedBy={
+                validation.maxMbError ? 'logs-max-mb-error' : undefined
+              }
               value={logging.max_mb}
               fallback={DEFAULT_MAX_MB}
               min={LOGGING_MAX_MB_MIN}
@@ -178,7 +202,11 @@ export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
             />
           </SettingRow>
           {validation.maxMbError ? (
-            <p role='alert' className='text-xs text-destructive'>
+            <p
+              id='logs-max-mb-error'
+              aria-live='polite'
+              className='text-xs text-destructive'
+            >
               {validation.maxMbError}
             </p>
           ) : null}

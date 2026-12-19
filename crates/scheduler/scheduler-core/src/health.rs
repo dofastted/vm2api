@@ -330,26 +330,32 @@ pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     if let Some(p5) = headers.quota_util_5h_pct {
         st.quota_util_5h_pct = p5.clamp(0.0, 100.0);
         st.quota_5h_fallback_expires_at_ms = None;
+        st.dataplane_reported_quota_5h = true;
     }
     if let Some(p7) = headers.quota_util_7d_pct {
         st.quota_util_7d_pct = p7.clamp(0.0, 100.0);
         st.quota_7d_fallback_expires_at_ms = None;
+        st.dataplane_reported_quota_7d = true;
     }
     if let Some(r5) = headers.reset_5h_at_ms.filter(|&ts| ts > 0) {
         st.quota_reset_5h_at_ms = Some(r5);
         st.quota_5h_fallback_expires_at_ms = None;
+        st.dataplane_reported_quota_5h = true;
     }
     if let Some(r7) = headers.reset_7d_at_ms.filter(|&ts| ts > 0) {
         st.quota_reset_7d_at_ms = Some(r7);
         st.quota_7d_fallback_expires_at_ms = None;
+        st.dataplane_reported_quota_7d = true;
     }
     if let Some(pf) = headers.quota_util_fable_7d_pct {
         st.quota_fable_util_7d_pct = pf.clamp(0.0, 100.0);
         st.quota_fable_7d_fallback_expires_at_ms = None;
+        st.dataplane_reported_quota_fable = true;
     }
     if let Some(rf) = headers.reset_fable_7d_at_ms.filter(|&ts| ts > 0) {
         st.quota_reset_fable_7d_at_ms = Some(rf);
         st.quota_fable_7d_fallback_expires_at_ms = None;
+        st.dataplane_reported_quota_fable = true;
     }
     st.sync_fast(&node_rt.fast);
 }
@@ -2057,6 +2063,7 @@ mod tests {
             node_type: NodeType::ClaudeVm,
             node_id: CompactString::const_new("n1"),
             session_key: ScopedSessionKey::new("p1", ModelFamily::Claude, "s1"),
+            session_id_source: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -2180,6 +2187,7 @@ mod tests {
             node_type,
             node_id: CompactString::const_new("n1"),
             session_key: ScopedSessionKey::new("p1", ModelFamily::Openai, "s1"),
+            session_id_source: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -2401,6 +2409,7 @@ mod tests {
             model_family: ModelFamily::Claude,
             quota_group: None,
             session_key: ScopedSessionKey::new("pool_1", ModelFamily::Claude, "sess_1"),
+            session_id_source: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -2614,6 +2623,7 @@ mod tests {
             node_type: NodeType::GeminiEnv,
             node_id: CompactString::from(id),
             session_key: ScopedSessionKey::new("p1", ModelFamily::Gemini, "s1"),
+            session_id_source: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -2748,6 +2758,7 @@ mod tests {
             node_type: NodeType::GeminiEnv,
             node_id: CompactString::const_new("g_step"),
             session_key: ScopedSessionKey::new("p1", ModelFamily::Gemini, "s1"),
+            session_id_source: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
@@ -2911,6 +2922,7 @@ mod tests {
             node_type: NodeType::ApiEndpoint,
             node_id: CompactString::const_new("anth-097"),
             session_key: ScopedSessionKey::new("pool_anth", ModelFamily::Claude, "s1"),
+            session_id_source: None,
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,

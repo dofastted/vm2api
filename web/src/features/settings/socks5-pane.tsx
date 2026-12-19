@@ -63,7 +63,9 @@ export function Socks5Pane() {
       </p>
       <Card>
         <CardHeader>
-          <CardTitle>IPv6 代理出口</CardTitle>
+          <CardTitle role='heading' aria-level={2}>
+            IPv6 代理出口
+          </CardTitle>
         </CardHeader>
         <CardContent>
           <SettingRow
@@ -90,7 +92,9 @@ export function Socks5Pane() {
       </Card>
       <Card>
         <CardHeader>
-          <CardTitle>远程 SOCKS5</CardTitle>
+          <CardTitle role='heading' aria-level={2}>
+            远程 SOCKS5
+          </CardTitle>
         </CardHeader>
         <CardContent className='space-y-2 text-sm text-muted-foreground'>
           <p>
@@ -105,7 +109,9 @@ export function Socks5Pane() {
       </Card>
       <Card>
         <CardHeader>
-          <CardTitle>本地代理</CardTitle>
+          <CardTitle role='heading' aria-level={2}>
+            本地代理
+          </CardTitle>
         </CardHeader>
         <CardContent className='space-y-2 text-sm text-muted-foreground'>
           <p>

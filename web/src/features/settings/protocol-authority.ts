@@ -45,30 +45,6 @@ export function thinkingDisplayFromCompat(
     : 'summarized'
 }
 
-/**
- * `routing.compatibility.crag_drop_foreign_thinking`：三态，缺省 off。
- * 与后端 `cragForeignThinkingMode`（src/lib/pool/thinking-owner.mjs）同口径：
- * `true` → all（含无签名记录的块一并丢），`'foreign_only'` → 只丢记在别账号的，
- * 其余（含 false、缺省）→ off。
- */
-export function cragDropForeignThinkingFromCompat(
-  compat: Record<string, unknown> | undefined
-): 'off' | 'foreign_only' | 'all' {
-  const value = compat?.crag_drop_foreign_thinking
-  if (value === true) return 'all'
-  if (value === 'foreign_only') return 'foreign_only'
-  return 'off'
-}
-
-/** 面板三档值 → 配置写入值（off 写 false，保持既有配置语义）。 */
-export function cragDropForeignThinkingToCompat(
-  mode: 'off' | 'foreign_only' | 'all'
-): boolean | string {
-  if (mode === 'all') return true
-  if (mode === 'foreign_only') return 'foreign_only'
-  return false
-}
-
 /** `routing.compatibility.preserve_pruned_tool_results`：缺省关，显式 true 才开。 */
 export function preservePrunedToolResultsFromCompat(
   compat: Record<string, unknown> | undefined

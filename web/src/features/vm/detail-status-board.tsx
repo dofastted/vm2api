@@ -1,4 +1,3 @@
-import type { Dashboard } from '@/types/panel-overview'
 import type {
   CredentialLifecycleSummary,
   Vm,
@@ -70,7 +69,6 @@ type Props = {
   kernel?: VmKernelSnapshot | null
   acc: Record<string, unknown>
   proxy: VmProxySnap
-  dash: { data: Dashboard | undefined }
   now: number
   cost: VmCostSummary
   split: WeeklySplitSummary | null
@@ -198,7 +196,6 @@ export function VmStatusBoard(props: Props) {
     kernel,
     acc,
     proxy,
-    dash,
     now,
     cost,
     split,
@@ -209,7 +206,7 @@ export function VmStatusBoard(props: Props) {
   } = props
   const verdict = slotVerdict(vm, kernel, proxy)
   const proxyH = proxyHealthOf(vm, proxy)
-  const fable = fableCardInfo(vm, fableCap(dash.data))
+  const fable = fableCardInfo(vm, fableCap(undefined))
   const windows = vmWindows(vm, now)
   const five = windows.find((w) => w.key === '5h')
   const seven = windows.find((w) => w.key === '7d')
@@ -273,6 +270,7 @@ export function VmStatusBoard(props: Props) {
             />
             <HealthScopePills
               vm={vm}
+              now={now}
               canRecover={Boolean(perms.power || perms.admin)}
               canUnban={Boolean(perms.admin)}
             />

@@ -1,9 +1,21 @@
-import { useEffect, useState } from 'react'
+import { useId, useState, type RefObject } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageLogFilters } from '@/types/panel-usage-logs'
-import { Eye, EyeOff, Minimize2 } from 'lucide-react'
+import { Minimize2, SlidersHorizontal } from 'lucide-react'
 import { formatCurrency } from '@/lib/usage-format'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Label } from '@/components/ui/label'
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from '@/components/ui/popover'
 import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
 import type { LogsTableColumn } from './column-visibility'
@@ -54,7 +66,7 @@ function Metric({
   )
 }
 
-export function LogsFullscreen({
+function LogsFullscreenBody({
   title,
   filters,
   columnWidths,
@@ -80,54 +92,73 @@ export function LogsFullscreen({
   onExit: () => void
 }) {
   const [hideProvider, setHideProvider] = useState(false)
+  const hideProviderSwitchId = useId()
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
   const overview = useQuery(usageLogsOverviewQueryOptions(tz, 3000))
   const data = overview.data
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!event.defaultPrevented && event.key === 'Escape') onExit()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onExit])
-
   return (
-    <div
-      className='fixed inset-0 z-[70] flex flex-col bg-background pt-safe pr-safe pb-safe pl-safe'
-      role='dialog'
-      aria-modal='true'
-    >
+    <>
       <div className='flex h-14 shrink-0 items-center justify-between gap-2 border-b bg-background/95 px-3 backdrop-blur supports-[backdrop-filter]:bg-background/70 sm:gap-4 sm:px-6'>
         <div className='min-w-0'>
-          <div className='truncate text-base font-semibold tracking-tight'>
+          <DialogTitle className='truncate text-base font-semibold tracking-tight'>
             {title}
-          </div>
+          </DialogTitle>
+          <DialogDescription className='sr-only'>
+            全屏实时请求日志与概览指标
+          </DialogDescription>
         </div>
-        <div className='flex shrink-0 items-center gap-2 sm:gap-4'>
+        <div className='flex shrink-0 items-center gap-2 sm:gap-3'>
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                aria-label='全屏显示设置'
+                className='gap-1.5 px-2.5 text-xs'
+              >
+                <SlidersHorizontal className='h-3.5 w-3.5' aria-hidden='true' />
+                <span>显示设置</span>
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align='end' className='z-[80] w-72 p-3.5'>
+              <div className='flex flex-col gap-3'>
+                <div className='flex items-center justify-between gap-3'>
+                  <Label
+                    htmlFor={hideProviderSwitchId}
+                    className='cursor-pointer text-sm font-medium'
+                  >
+                    隐藏虚拟机列
+                  </Label>
+                  <Switch
+                    id={hideProviderSwitchId}
+                    checked={hideProvider}
+                    onCheckedChange={setHideProvider}
+                  />
+                </div>
+                {onAppearanceChange ? (
+                  <>
+                    <Separator />
+                    <LogsAppearanceControls
+                      appearance={appearance}
+                      onAppearanceChange={onAppearanceChange}
+                      hasCustomWidths={hasCustomWidths}
+                      onResetWidths={() => onResetAllColumnWidths?.()}
+                    />
+                  </>
+                ) : null}
+              </div>
+            </PopoverContent>
+          </Popover>
           <Button
             type='button'
-            variant={hideProvider ? 'secondary' : 'outline'}
-            size='sm'
-            aria-pressed={hideProvider}
-            aria-label={hideProvider ? '显示虚拟机列' : '隐藏虚拟机列'}
-            onClick={() => setHideProvider((prev) => !prev)}
-            className='gap-1.5 px-2.5 text-xs md:hidden pointer-coarse:inline-flex'
-          >
-            {hideProvider ? (
-              <Eye className='h-3.5 w-3.5' />
-            ) : (
-              <EyeOff className='h-3.5 w-3.5' />
-            )}
-            <span>{hideProvider ? '显示虚拟机' : '隐藏虚拟机'}</span>
-          </Button>
-          <Button
             variant='outline'
             size='sm'
             onClick={onExit}
             className='gap-1.5 px-2.5 sm:gap-2 sm:px-3'
           >
-            <Minimize2 className='h-4 w-4' />
+            <Minimize2 className='h-4 w-4' aria-hidden='true' />
             退出全屏
           </Button>
           <div className='hidden h-full items-stretch divide-x divide-border/50 md:flex'>
@@ -176,31 +207,6 @@ export function LogsFullscreen({
         </div>
       </div>
 
-      <div className='group fixed top-20 right-0 z-[80] hidden translate-x-[calc(100%-6px)] items-start transition-transform duration-300 focus-within:translate-x-0 hover:translate-x-0 md:flex pointer-coarse:hidden'>
-        <div className='mt-4 h-16 w-1.5 rounded-l-sm bg-primary/20 group-hover:bg-primary/50' />
-        <div className='flex w-72 flex-col gap-3 rounded-l-lg border border-r-0 bg-popover p-4 shadow-xl'>
-          <div className='flex items-center justify-between gap-3'>
-            <div className='text-sm font-medium'>隐藏虚拟机列</div>
-            <Switch
-              checked={hideProvider}
-              onCheckedChange={setHideProvider}
-              aria-label='隐藏虚拟机列'
-            />
-          </div>
-          {onAppearanceChange ? (
-            <>
-              <Separator />
-              <LogsAppearanceControls
-                appearance={appearance}
-                onAppearanceChange={onAppearanceChange}
-                hasCustomWidths={hasCustomWidths}
-                onResetWidths={() => onResetAllColumnWidths?.()}
-              />
-            </>
-          ) : null}
-        </div>
-      </div>
-
       <div className='min-h-0 flex-1 p-2 sm:p-4'>
         <VirtualizedLogsTable
           filters={filters}
@@ -217,6 +223,50 @@ export function LogsFullscreen({
           onOpenDetail={onOpenDetail}
         />
       </div>
-    </div>
+    </>
+  )
+}
+
+export function LogsFullscreen({
+  open = true,
+  returnFocusRef,
+  onExit,
+  ...props
+}: {
+  open?: boolean
+  returnFocusRef?: RefObject<HTMLElement | null>
+  title: string
+  filters: UsageLogFilters
+  columnWidths?: LogsColumnWidths
+  onColumnWidthChange?: (col: LogsColumnId, width: number) => void
+  onResetColumnWidth?: (col: LogsColumnId) => void
+  hasCustomWidths?: boolean
+  onResetAllColumnWidths?: () => void
+  appearance?: LogsAppearancePrefs
+  onAppearanceChange?: (next: LogsAppearancePrefs) => void
+  onOpenDetail: OpenDetail
+  onExit: () => void
+}) {
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onExit()
+      }}
+    >
+      <DialogContent
+        showCloseButton={false}
+        onCloseAutoFocus={(event) => {
+          const trigger = returnFocusRef?.current
+          if (trigger?.isConnected) {
+            event.preventDefault()
+            trigger.focus({ preventScroll: true })
+          }
+        }}
+        className='fixed inset-0 top-0 left-0 z-[70] flex h-dvh max-h-none w-screen max-w-none translate-x-0 translate-y-0 flex-col gap-0 overflow-hidden rounded-none border-0 bg-background p-0 pt-safe pr-safe pb-safe pl-safe shadow-none sm:max-w-none'
+      >
+        {open ? <LogsFullscreenBody onExit={onExit} {...props} /> : null}
+      </DialogContent>
+    </Dialog>
   )
 }

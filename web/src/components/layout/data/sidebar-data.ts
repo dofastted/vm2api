@@ -13,6 +13,7 @@ import {
   LayoutDashboard,
   MessageSquareText,
   Network,
+  Puzzle,
   ScrollText,
   Send,
   Server,
@@ -60,6 +61,7 @@ const ALL_GROUPS: NavGroup[] = [
     title: '系统',
     items: [
       { title: '设置', url: '/settings', icon: Settings },
+      { title: '插件', url: '/plugins', icon: Puzzle },
       { title: '内核', url: '/wrap', icon: Layers },
       { title: '数据库', url: '/database', icon: Database },
     ],

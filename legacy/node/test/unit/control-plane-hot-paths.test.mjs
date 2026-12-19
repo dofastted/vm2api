@@ -441,6 +441,101 @@ test('GET /api/panel/gemini batch-prefetches PG stores, reuses unchanged views, 
   assert.equal(third.body.data.environments[4], second.body.data.environments[4])
 })
 
+test('GET /api/panel/gemini refreshes model_cooldowns cooldown_left_ms on cached hits', async () => {
+  let clock = 1_760_000_000_000
+  const until = clock + 60_000
+  const slotPrefs = createGeminiSlotPrefs({ settingsRepo: { get: () => null, set: () => {} }, now: () => clock })
+  const schedulerRuntime = {
+    async fetchLiveSnapshot() {
+      return {
+        ok: true,
+        nodes: [
+          {
+            node_key: 'gemini_env:env-cool',
+            node_type: 'gemini_env',
+            node_id: 'env-cool',
+            main_pool: 'google',
+            in_cooldown: true,
+            cooldown_until_ms: until,
+            cooldown_left_ms: Math.max(0, until - clock),
+            model_cooldowns: [
+              {
+                model_scope: 'gemini-2.5-pro',
+                reason: 'rate_limited',
+                cooldown_until_ms: until,
+                cooldown_left_ms: Math.max(0, until - clock),
+              },
+            ],
+          },
+        ],
+        pools: [],
+      }
+    },
+    liveNodeState() {
+      return null
+    },
+  }
+  const handler = createGeminiPanelHandler({
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.body = body
+    },
+    readBody: async (req) => req.body || {},
+    geminiSlotPrefs: slotPrefs,
+    geminiScheduler: {
+      inflightOf: () => 0,
+      environmentRestriction: () => ({ restriction: null, circuit: null, liveNode: null }),
+    },
+    requireComputerProfile: false,
+    getSchedulerRuntime: () => schedulerRuntime,
+    callHost: async (op) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [
+            {
+              id: 'env-cool',
+              name: 'cool-0',
+              proxy_id: 'proxy-1',
+              auth_state: 'authorized',
+              auth_method: 'oauth',
+              runtime_ready: true,
+              models: ['gemini-2.5-pro'],
+              account: { state: 'ok', email: 'cool@example.com' },
+            },
+          ],
+        }
+      }
+      throw new Error(`unexpected op ${op}`)
+    },
+    inventorySwrMs: 10_000,
+    now: () => clock,
+  })
+
+  const runGet = async () => {
+    const req = { method: 'GET', url: '/api/panel/gemini', headers: {} }
+    const res = {
+      headers: {},
+      setHeader(k, v) {
+        this.headers[k] = v
+      },
+    }
+    await handler(req, res, '/api/panel/gemini')
+    return res
+  }
+
+  const first = await runGet()
+  assert.equal(first.statusCode, 200)
+  assert.equal(first.body.data.environments[0].model_cooldowns[0].cooldown_left_ms, 60_000)
+
+  clock += 5_000
+  const second = await runGet()
+  assert.equal(second.statusCode, 200)
+  assert.equal(second.headers['X-Snapshot-Cache'], 'hit')
+  assert.equal(second.body.data.environments[0].model_cooldowns[0].cooldown_left_ms, 55_000)
+  assert.notEqual(second.headers.ETag, first.headers.ETag)
+})
+
 test('PoolScheduler.seatSnapshot emits live gemini_seats from Rust scheduler liveSnapshot', () => {
   const scheduler = new PoolScheduler({ config: { queue_max: 50 } })
   const snap = scheduler.seatSnapshot({

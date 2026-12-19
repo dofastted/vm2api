@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import type {
   NotifyAntiNoiseConfig,
   NotifyConfig,
+  NotifyDeliveryItem,
   NotifyDingtalkConfig,
   NotifyEmailConfig,
   NotifyEvents,
@@ -37,13 +38,16 @@ import {
   notifyEfficiencyQueryOptions,
   notifyQueryOptions,
 } from '@/features/settings/queries'
-import { settleInt, typingInt } from './int-input'
+import { handleRovingKeyDown, settleInt, typingInt } from './int-input'
 import {
   type AuditFilterKey,
   NotifyAuditTable,
 } from './notify/notify-audit-table'
 import { NotifyEfficiencyPanel } from './notify/notify-efficiency-panel'
-import { NotifyPreviewCard } from './notify/notify-preview-card'
+import {
+  NotifyPreviewCard,
+  useNotifyPreview,
+} from './notify/notify-preview-card'
 
 type NotifyTabKey = 'overview' | 'reports' | 'rules' | 'channels'
 
@@ -446,13 +450,20 @@ QuotaWindowChecks.settingRowControl = false
 export function NotifyPane({
   value,
   onChange,
+  defaultTab = 'overview',
 }: {
   value: NotifyConfig | undefined
   onChange: (next: NotifyConfig) => void
+  defaultTab?: NotifyTabKey
 }) {
-  const [activeTab, setActiveTab] = useState<NotifyTabKey>('overview')
+  const [activeTab, setActiveTab] = useState<NotifyTabKey>(defaultTab)
+  const tabBaseId = useId()
   const [range, setRange] = useState<'24h' | '7d' | '30d'>('24h')
   const [auditFilter, setAuditFilter] = useState<AuditFilterKey>('')
+  const [selectedAudit, setSelectedAudit] = useState<NotifyDeliveryItem | null>(
+    null
+  )
+  const preview = useNotifyPreview()
   const [emailToText, setEmailToText] = useState<string | null>(null)
 
   const config = notifyConfig(value)
@@ -686,33 +697,47 @@ export function NotifyPane({
         <Card
           className={
             failedCount > 0
-              ? 'cursor-pointer border-destructive/40 transition-colors hover:bg-destructive/5'
+              ? 'border-destructive/40 transition-colors hover:bg-destructive/5'
               : ''
           }
-          onClick={() => {
-            if (failedCount > 0) {
-              setAuditFilter('failed')
-              setActiveTab('channels')
-            }
-          }}
         >
-          <CardContent className='p-3.5'>
-            <div className='text-xs text-muted-foreground'>送达成功率</div>
-            <div
-              className='mt-1.5 text-xl font-semibold tracking-tight tabular-nums'
-              style={{
-                color:
-                  failedCount > 0 ? 'var(--status-bad)' : 'var(--status-ok)',
+          {failedCount > 0 ? (
+            <button
+              type='button'
+              className='block w-full rounded-xl text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring'
+              aria-label={`送达成功率 ${successPct.toFixed(1)}%，失败 ${failedCount} 次，点击查看失败日志`}
+              onClick={() => {
+                setAuditFilter('failed')
+                setActiveTab('channels')
               }}
             >
-              {successPct.toFixed(1)}%
-            </div>
-            <div className='mt-1 text-[11px] text-muted-foreground tabular-nums'>
-              {failedCount > 0
-                ? `失败 ${failedCount} 次 · 点击查看失败日志`
-                : '无发送失败记录'}
-            </div>
-          </CardContent>
+              <CardContent className='p-3.5'>
+                <div className='text-xs text-muted-foreground'>送达成功率</div>
+                <div
+                  className='mt-1.5 text-xl font-semibold tracking-tight tabular-nums'
+                  style={{ color: 'var(--status-bad)' }}
+                >
+                  {successPct.toFixed(1)}%
+                </div>
+                <div className='mt-1 text-[11px] text-muted-foreground tabular-nums'>
+                  失败 {failedCount} 次 · 点击查看失败日志
+                </div>
+              </CardContent>
+            </button>
+          ) : (
+            <CardContent className='p-3.5'>
+              <div className='text-xs text-muted-foreground'>送达成功率</div>
+              <div
+                className='mt-1.5 text-xl font-semibold tracking-tight tabular-nums'
+                style={{ color: 'var(--status-ok)' }}
+              >
+                {successPct.toFixed(1)}%
+              </div>
+              <div className='mt-1 text-[11px] text-muted-foreground tabular-nums'>
+                无发送失败记录
+              </div>
+            </CardContent>
+          )}
         </Card>
 
         <Card>
@@ -843,14 +868,26 @@ export function NotifyPane({
         role='tablist'
         aria-label='通知工作台分区'
       >
-        {TABS.map((tab) => (
+        {TABS.map((tab, idx) => (
           <button
             key={tab.key}
+            id={`${tabBaseId}-tab-${tab.key}`}
             type='button'
             role='tab'
+            tabIndex={activeTab === tab.key ? 0 : -1}
+            aria-controls={`${tabBaseId}-panel-${tab.key}`}
             aria-selected={activeTab === tab.key}
             onClick={() => setActiveTab(tab.key)}
-            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring ${
+            onKeyDown={(e) =>
+              handleRovingKeyDown(
+                e,
+                TABS.map((t) => t.key),
+                idx,
+                setActiveTab,
+                false
+              )
+            }
+            className={`min-h-8 rounded-md px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring pointer-coarse:min-h-11 ${
               activeTab === tab.key
                 ? 'bg-primary text-primary-foreground shadow-xs'
                 : 'text-muted-foreground hover:bg-muted hover:text-foreground'
@@ -862,1079 +899,1127 @@ export function NotifyPane({
       </div>
 
       {/* Tab 1: Efficiency Overview */}
-      <div hidden={activeTab !== 'overview'}>
-        <NotifyEfficiencyPanel
-          range={range}
-          onRangeChange={setRange}
-          efficiency={efficiency.data}
-          isLoading={efficiency.isLoading}
-          isError={efficiency.isError}
-          errorMessage={
-            efficiency.error instanceof Error
-              ? efficiency.error.message
-              : undefined
-          }
-          onRetry={() => efficiency.refetch()}
-          snapshot={status.data?.snapshot}
-          enabled={config.enabled}
-          onJumpToChannels={() => setActiveTab('channels')}
-        />
-      </div>
+      {activeTab === 'overview' ? (
+        <div
+          id={`${tabBaseId}-panel-overview`}
+          role='tabpanel'
+          aria-labelledby={`${tabBaseId}-tab-overview`}
+          className='animate-settings-pane-in'
+        >
+          <NotifyEfficiencyPanel
+            range={range}
+            onRangeChange={setRange}
+            efficiency={efficiency.data}
+            isLoading={efficiency.isLoading}
+            isError={efficiency.isError}
+            errorMessage={
+              efficiency.error instanceof Error
+                ? efficiency.error.message
+                : undefined
+            }
+            onRetry={() => efficiency.refetch()}
+            snapshot={status.data?.snapshot}
+            enabled={config.enabled}
+            onJumpToChannels={() => setActiveTab('channels')}
+          />
+        </div>
+      ) : null}
 
       {/* Tab 2: Scheduled Reports & Live Preview */}
-      <div
-        hidden={activeTab !== 'reports'}
-        className='grid gap-4 xl:grid-cols-12'
-      >
-        <div className='space-y-4 xl:col-span-6'>
-          {(
-            [
-              {
-                key: 'daily',
-                title: '运维日报',
-                desc: '每日定时推送三平台账号五态、今日消耗、实时 RPM、Anthropic 400 双口径与服务器状态',
-              },
-              {
-                key: 'weekly',
-                title: '运维周报',
-                desc: '每周汇总近 7 天平台消耗、错误与 SLA 趋势',
-              },
-              {
-                key: 'monthly',
-                title: '运维月报',
-                desc: '每月汇总近 30 天消耗与稳定性概况',
-              },
-            ] as const
-          ).map((item) => {
-            const spec = reports[item.key]
-            const nextAt = status.data?.next_reports?.[item.key]
-            return (
-              <Card key={item.key}>
-                <CardHeader className='flex flex-row items-center justify-between gap-2 pb-2'>
-                  <div>
-                    <CardTitle className='text-sm font-medium'>
-                      {item.title}
-                    </CardTitle>
-                    <p className='mt-0.5 text-xs text-muted-foreground'>
-                      {item.desc}
-                    </p>
-                  </div>
-                  <Button
-                    type='button'
-                    size='sm'
-                    variant='outline'
-                    loading={
-                      sendReport.isPending && sendReport.variables === item.key
-                    }
-                    disabled={sendReport.isPending}
-                    onClick={() => sendReport.mutate(item.key)}
-                  >
-                    <Send className='mr-1.5 h-3.5 w-3.5' />
-                    立即发送一次
-                  </Button>
-                </CardHeader>
-                <CardContent className='divide-y'>
-                  <SettingRow
-                    label={`启用${item.title}`}
-                    desc={
-                      nextAt
-                        ? `下次计划：${fmtExpiresAt(nextAt)}（${config.timezone}）`
-                        : `时区：${config.timezone}`
-                    }
-                  >
-                    <Switch
-                      checked={spec.enabled}
-                      aria-label={`启用${item.title}`}
-                      onCheckedChange={(enabled) =>
-                        patchReport(item.key, { enabled })
+      {activeTab === 'reports' ? (
+        <div
+          id={`${tabBaseId}-panel-reports`}
+          role='tabpanel'
+          aria-labelledby={`${tabBaseId}-tab-reports`}
+          className='animate-settings-pane-in grid gap-4 xl:grid-cols-12'
+        >
+          <div className='space-y-4 xl:col-span-6'>
+            {(
+              [
+                {
+                  key: 'daily',
+                  title: '运维日报',
+                  desc: '每日定时推送三平台账号五态、今日消耗、实时 RPM、Anthropic 400 双口径与服务器状态',
+                },
+                {
+                  key: 'weekly',
+                  title: '运维周报',
+                  desc: '每周汇总近 7 天平台消耗、错误与 SLA 趋势',
+                },
+                {
+                  key: 'monthly',
+                  title: '运维月报',
+                  desc: '每月汇总近 30 天消耗与稳定性概况',
+                },
+              ] as const
+            ).map((item) => {
+              const spec = reports[item.key]
+              const nextAt = status.data?.next_reports?.[item.key]
+              return (
+                <Card key={item.key}>
+                  <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 pb-2'>
+                    <div>
+                      <CardTitle className='text-sm font-medium'>
+                        {item.title}
+                      </CardTitle>
+                      <p className='mt-0.5 text-xs text-muted-foreground'>
+                        {item.desc}
+                      </p>
+                    </div>
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='outline'
+                      loading={
+                        sendReport.isPending &&
+                        sendReport.variables === item.key
                       }
-                    />
-                  </SettingRow>
-                  <SettingRow
-                    label='Cron 表达式'
-                    desc='标准 5 段 Cron（分 时 日 月 周）'
-                  >
-                    <Input
-                      aria-label={`${item.title} Cron`}
-                      className='w-44 font-mono text-xs tabular-nums'
-                      maxLength={64}
-                      value={spec.cron}
-                      onChange={(e) =>
-                        patchReport(item.key, { cron: e.target.value })
+                      disabled={sendReport.isPending}
+                      onClick={() => sendReport.mutate(item.key)}
+                    >
+                      <Send className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
+                      立即发送一次<span className='sr-only'> {item.title}</span>
+                    </Button>
+                  </CardHeader>
+                  <CardContent className='divide-y'>
+                    <SettingRow
+                      label={`启用${item.title}`}
+                      desc={
+                        nextAt
+                          ? `下次计划：${fmtExpiresAt(nextAt)}（${config.timezone}）`
+                          : `时区：${config.timezone}`
                       }
-                    />
-                  </SettingRow>
-                  <SettingRow
-                    label='无变化静默跳过'
-                    desc='周期内零异常且零消耗时跳过发送（默认关闭，按时发送）'
-                  >
-                    <Switch
-                      checked={spec.skip_if_unchanged}
-                      aria-label={`${item.title} 无变化跳过`}
-                      onCheckedChange={(skip_if_unchanged) =>
-                        patchReport(item.key, { skip_if_unchanged })
-                      }
-                    />
-                  </SettingRow>
-                </CardContent>
-              </Card>
-            )
-          })}
-        </div>
+                    >
+                      <Switch
+                        checked={spec.enabled}
+                        aria-label={`启用${item.title}`}
+                        onCheckedChange={(enabled) =>
+                          patchReport(item.key, { enabled })
+                        }
+                      />
+                    </SettingRow>
+                    <SettingRow
+                      label='Cron 表达式'
+                      desc='标准 5 段 Cron（分 时 日 月 周）'
+                    >
+                      <Input
+                        aria-label={`${item.title} Cron`}
+                        className='w-44 font-mono text-xs tabular-nums'
+                        maxLength={64}
+                        value={spec.cron}
+                        onChange={(e) =>
+                          patchReport(item.key, { cron: e.target.value })
+                        }
+                      />
+                    </SettingRow>
+                    <SettingRow
+                      label='无变化静默跳过'
+                      desc='周期内零异常且零消耗时跳过发送（默认关闭，按时发送）'
+                    >
+                      <Switch
+                        checked={spec.skip_if_unchanged}
+                        aria-label={`${item.title} 无变化跳过`}
+                        onCheckedChange={(skip_if_unchanged) =>
+                          patchReport(item.key, { skip_if_unchanged })
+                        }
+                      />
+                    </SettingRow>
+                  </CardContent>
+                </Card>
+              )
+            })}
+          </div>
 
-        <div className='xl:col-span-6'>
-          <NotifyPreviewCard />
+          <div className='xl:col-span-6'>
+            <NotifyPreviewCard
+              previewType={preview.previewType}
+              onPreviewTypeChange={preview.setPreviewType}
+              previewEntries={preview.entries}
+              onEnsurePreview={preview.ensurePreview}
+              onRefreshPreview={preview.refreshPreview}
+            />
+          </div>
         </div>
-      </div>
+      ) : null}
 
       {/* Tab 3: Alert Thresholds & Anti-Noise Policy */}
-      <div hidden={activeTab !== 'rules'} className='space-y-4'>
-        <Card>
-          <CardHeader>
-            <CardTitle>通知总闸与 7 级防噪策略</CardTitle>
-          </CardHeader>
-          <CardContent className='divide-y'>
-            <SettingRow
-              label='启用通知'
-              desc='按账号池、平台异常与服务器状态发送通知'
-            >
-              <Switch
-                checked={config.enabled}
-                aria-label='启用通知'
-                onCheckedChange={(enabled) => patch({ enabled })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='业务时区'
-              desc='用于日报/周报/月报触发及静默时段判定'
-            >
-              <Input
-                aria-label='业务时区'
-                className='w-56 font-mono text-xs'
-                maxLength={64}
-                placeholder='Asia/Shanghai'
-                value={config.timezone}
-                onChange={(e) => patch({ timezone: e.target.value })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='防抖持续时长（秒）'
-              desc='0–3600，默认 120；非 P0 异常需持续满该时长才告警，瞬时抖动自动拦截'
-            >
-              <NumberField
-                ariaLabel='防抖持续时长（秒）'
-                value={antiNoise.debounce_sec}
-                min={0}
-                max={3600}
-                fallback={120}
-                onChange={(debounce_sec) => patchAntiNoise({ debounce_sec })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='通知冷却（秒）'
-              desc='30–86400，默认 300；冷却期内仅严重度跃迁或恶化达标时才重推'
-            >
-              <NumberField
-                ariaLabel='通知冷却（秒）'
-                value={config.cooldown_sec}
-                min={30}
-                max={86400}
-                fallback={300}
-                onChange={(cooldown_sec) => patch({ cooldown_sec })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='同窗聚合窗口（秒）'
-              desc='0–600，默认 30；同批触发的多项事故自动合并为 1 张聚合事故卡'
-            >
-              <NumberField
-                ariaLabel='同窗聚合窗口（秒）'
-                value={antiNoise.aggregate_window_sec}
-                min={0}
-                max={600}
-                fallback={30}
-                onChange={(aggregate_window_sec) =>
-                  patchAntiNoise({ aggregate_window_sec })
-                }
-              />
-            </SettingRow>
-            <SettingRow
-              label='全健康时跳过冗余巡检汇总'
-              desc='推荐开启：巡检无异常时静默跳过常规 digest，消除无效心跳轰炸'
-            >
-              <Switch
-                checked={antiNoise.skip_healthy_digest}
-                aria-label='全健康时跳过冗余巡检汇总'
-                onCheckedChange={(skip_healthy_digest) =>
-                  patchAntiNoise({ skip_healthy_digest })
-                }
-              />
-            </SettingRow>
-            <SettingRow
-              label='静默时段（DND）'
-              desc='静默时段内拦截 P1/P2 告警，避免夜间打扰'
-            >
-              <div className='flex flex-wrap items-center gap-2'>
-                <Switch
-                  checked={antiNoise.quiet_hours.enabled}
-                  aria-label='启用静默时段'
-                  onCheckedChange={(enabled) => patchQuietHours({ enabled })}
-                />
-                <Input
-                  aria-label='静默开始时间'
-                  type='time'
-                  className='w-28 tabular-nums'
-                  value={antiNoise.quiet_hours.start}
-                  onChange={(e) => patchQuietHours({ start: e.target.value })}
-                />
-                <span className='text-xs text-muted-foreground'>至</span>
-                <Input
-                  aria-label='静默结束时间'
-                  type='time'
-                  className='w-28 tabular-nums'
-                  value={antiNoise.quiet_hours.end}
-                  onChange={(e) => patchQuietHours({ end: e.target.value })}
-                />
-              </div>
-            </SettingRow>
-            <SettingRow
-              label='静默时段允许 P0 穿透'
-              desc='账号池清空或节点失联等 P0 严重事故不受 DND 静默限制'
-            >
-              <Switch
-                checked={antiNoise.quiet_hours.allow_p0}
-                aria-label='静默时段允许 P0 穿透'
-                onCheckedChange={(allow_p0) => patchQuietHours({ allow_p0 })}
-              />
-            </SettingRow>
-            <SettingRow label='检查间隔（秒）' desc='15–86400，默认 60'>
-              <NumberField
-                ariaLabel='检查间隔（秒）'
-                value={config.interval_sec}
-                min={15}
-                max={86400}
-                fallback={60}
-                onChange={(interval_sec) => patch({ interval_sec })}
-              />
-            </SettingRow>
-            <SettingRow label='汇报间隔（秒）' desc='300–86400，默认 21600'>
-              <NumberField
-                ariaLabel='汇报间隔（秒）'
-                value={config.digest_sec}
-                min={300}
-                max={86400}
-                fallback={21600}
-                onChange={(digest_sec) => patch({ digest_sec })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='最小可用数'
-              desc='1–1000，低于该数量触发账号池偏低'
-            >
-              <NumberField
-                ariaLabel='最小可用数'
-                value={config.min_available}
-                min={1}
-                max={1000}
-                fallback={1}
-                onChange={(min_available) => patch({ min_available })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='启动即检查'
-              desc='网关重启后立即检查一次账号池和 VM / 节点'
-            >
-              <Switch
-                checked={config.run_on_start}
-                aria-label='启动即检查'
-                onCheckedChange={(run_on_start) => patch({ run_on_start })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='控制台地址'
-              desc='通知消息中的回跳链接，留空使用后端地址'
-            >
-              <Input
-                aria-label='控制台地址'
-                className='w-full min-w-56 sm:w-80'
-                maxLength={200}
-                placeholder='https://panel.example.com/cc'
-                value={config.console_url}
-                onChange={(event) => patch({ console_url: event.target.value })}
-              />
-            </SettingRow>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>异常指标阈值</CardTitle>
-          </CardHeader>
-          <CardContent className='divide-y'>
-            <SettingRow
-              label='Anthropic 400 告警阈值'
-              desc='按上游全量 400（request_attempts）在滑动窗口内的累计次数触发'
-            >
-              <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
-                <span>窗口(分)</span>
-                <NumberField
-                  ariaLabel='Anthropic 400 窗口（分钟）'
-                  value={thresholds.anthropic_400_window_min}
-                  min={1}
-                  max={120}
-                  fallback={10}
-                  onChange={(anthropic_400_window_min) =>
-                    patchThresholds({ anthropic_400_window_min })
-                  }
-                />
-                <span>次数≥</span>
-                <NumberField
-                  ariaLabel='Anthropic 400 阈值'
-                  value={thresholds.anthropic_400_threshold}
-                  min={1}
-                  max={10000}
-                  fallback={20}
-                  onChange={(anthropic_400_threshold) =>
-                    patchThresholds({ anthropic_400_threshold })
-                  }
-                />
-              </div>
-            </SettingRow>
-            <SettingRow
-              label='GPT 单账号过载阈值'
-              desc='同一账号在滚动窗口内达到指定次数时提醒'
-            >
-              <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
-                <span>窗口(分钟)</span>
-                <NumberField
-                  ariaLabel='GPT 账号过载窗口'
-                  value={thresholds.account_error_window_min ?? 5}
-                  min={1}
-                  max={60}
-                  fallback={5}
-                  onChange={(account_error_window_min) =>
-                    patchThresholds({ account_error_window_min })
-                  }
-                />
-                <span>次数≥</span>
-                <NumberField
-                  ariaLabel='GPT 账号过载次数'
-                  value={thresholds.account_error_threshold ?? 5}
-                  min={1}
-                  max={10000}
-                  fallback={5}
-                  onChange={(account_error_threshold) =>
-                    patchThresholds({ account_error_threshold })
-                  }
-                />
-              </div>
-            </SettingRow>
-            <SettingRow
-              label='平台 5m 错误率阈值'
-              desc='单平台 5 分钟内错误率与最小请求基数同时满足时触发'
-            >
-              <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
-                <span>错误率(%)</span>
-                <NumberField
-                  ariaLabel='平台错误率阈值（%）'
-                  value={thresholds.platform_error_rate_pct}
-                  min={1}
-                  max={100}
-                  fallback={15}
-                  onChange={(platform_error_rate_pct) =>
-                    patchThresholds({ platform_error_rate_pct })
-                  }
-                />
-                <span>最小请求</span>
-                <NumberField
-                  ariaLabel='平台错误率最小请求数'
-                  value={thresholds.platform_error_min_req}
-                  min={1}
-                  max={100000}
-                  fallback={30}
-                  onChange={(platform_error_min_req) =>
-                    patchThresholds({ platform_error_min_req })
-                  }
-                />
-              </div>
-            </SettingRow>
-            <SettingRow
-              label='服务器 CPU / 内存 / 磁盘阈值（%）'
-              desc='持续 180 秒超过阈值触发告警，≥95% 自动升 P0'
-            >
-              <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
-                <span>CPU</span>
-                <NumberField
-                  ariaLabel='CPU 阈值（%）'
-                  value={thresholds.cpu_pct}
-                  min={10}
-                  max={100}
-                  fallback={90}
-                  onChange={(cpu_pct) => patchThresholds({ cpu_pct })}
-                />
-                <span>MEM</span>
-                <NumberField
-                  ariaLabel='内存阈值（%）'
-                  value={thresholds.mem_pct}
-                  min={10}
-                  max={100}
-                  fallback={90}
-                  onChange={(mem_pct) => patchThresholds({ mem_pct })}
-                />
-                <span>DISK</span>
-                <NumberField
-                  ariaLabel='磁盘阈值（%）'
-                  value={thresholds.disk_pct}
-                  min={10}
-                  max={100}
-                  fallback={85}
-                  onChange={(disk_pct) => patchThresholds({ disk_pct })}
-                />
-              </div>
-            </SettingRow>
-            <SettingRow
-              label='到期提前预警阈值（天）'
-              desc='进入预警窗口后每日最多提醒一次，已到期的不再重复；≤3 天自动升 P1，CRAG 授权到期升 P0；续期后自动发送恢复通知'
-            >
-              <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
-                <span>账号订阅</span>
-                <NumberField
-                  ariaLabel='账号订阅提前预警天数'
-                  value={thresholds.subscription_expiry_warn_days ?? 7}
-                  min={1}
-                  max={365}
-                  fallback={7}
-                  onChange={(subscription_expiry_warn_days) =>
-                    patchThresholds({ subscription_expiry_warn_days })
-                  }
-                />
-                <span>API Key</span>
-                <NumberField
-                  ariaLabel='API Key 提前预警天数'
-                  value={thresholds.api_key_expiry_warn_days ?? 7}
-                  min={1}
-                  max={365}
-                  fallback={7}
-                  onChange={(api_key_expiry_warn_days) =>
-                    patchThresholds({ api_key_expiry_warn_days })
-                  }
-                />
-                <span>CRAG 授权</span>
-                <NumberField
-                  ariaLabel='CRAG 授权提前预警天数'
-                  value={thresholds.crag_license_expiry_warn_days ?? 14}
-                  min={1}
-                  max={365}
-                  fallback={14}
-                  onChange={(crag_license_expiry_warn_days) =>
-                    patchThresholds({ crag_license_expiry_warn_days })
-                  }
-                />
-              </div>
-            </SettingRow>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>额度通知</CardTitle>
-          </CardHeader>
-          <CardContent className='divide-y'>
-            <SettingRow
-              label='触发口径'
-              desc='5h / 7d 限制判定包含安全线，还是仅 100% 硬上限'
-            >
-              <Select
-                value={config.quota_scope ?? 'all'}
-                onValueChange={(next) =>
-                  patch({ quota_scope: next as NotifyQuotaScope })
-                }
+      {activeTab === 'rules' ? (
+        <div
+          id={`${tabBaseId}-panel-rules`}
+          role='tabpanel'
+          aria-labelledby={`${tabBaseId}-tab-rules`}
+          className='animate-settings-pane-in space-y-4'
+        >
+          <Card>
+            <CardHeader>
+              <CardTitle>通知总闸与 7 级防噪策略</CardTitle>
+            </CardHeader>
+            <CardContent className='divide-y'>
+              <SettingRow
+                label='启用通知'
+                desc='按账号池、平台异常与服务器状态发送通知'
               >
-                <SelectTrigger className='w-48' aria-label='触发口径'>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value='all'>安全线 + 硬上限</SelectItem>
-                  <SelectItem value='hard_only'>仅 100% 硬上限</SelectItem>
-                </SelectContent>
-              </Select>
-            </SettingRow>
-            <SettingRow
-              label='单账号额度'
-              desc='单个账号触达或解除 5h / 7d 限制'
-            >
-              <QuotaWindowChecks
-                prefix='单账号'
-                limit5h={config.events.account_quota_5h}
-                limit7d={config.events.account_quota_7d}
-                rec5h={config.events.account_quota_5h_recovered}
-                rec7d={config.events.account_quota_7d_recovered}
-                onToggle={(slot, checked) => {
-                  const map = {
-                    limit5h: 'account_quota_5h',
-                    limit7d: 'account_quota_7d',
-                    rec5h: 'account_quota_5h_recovered',
-                    rec7d: 'account_quota_7d_recovered',
-                  } as const
-                  patchEvent(map[slot], checked)
-                }}
-              />
-            </SettingRow>
-            <SettingRow
-              label='分组池额度'
-              desc='分组池触发判定与 5h / 7d 上限、恢复通知'
-            >
-              <div className='flex max-w-full flex-col items-start gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-end'>
-                <div className='flex flex-wrap items-center gap-2'>
-                  <Select
-                    value={config.pool_quota_mode ?? 'exhausted'}
-                    onValueChange={(next) =>
-                      patch({ pool_quota_mode: next as NotifyPoolQuotaMode })
-                    }
-                  >
-                    <SelectTrigger className='w-36' aria-label='分组池判定'>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value='exhausted'>全部不可接单</SelectItem>
-                      <SelectItem value='ratio'>受限比例达到</SelectItem>
-                      <SelectItem value='min_available'>
-                        可接单数低于
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                  {(config.pool_quota_mode ?? 'exhausted') === 'ratio' ? (
-                    <div className='flex items-center gap-1'>
-                      <NumberField
-                        className='w-20'
-                        ariaLabel='分组池受限比例（%）'
-                        value={config.pool_quota_ratio_pct ?? 80}
-                        min={1}
-                        max={100}
-                        fallback={80}
-                        onChange={(pool_quota_ratio_pct) =>
-                          patch({ pool_quota_ratio_pct })
-                        }
-                      />
-                      <span className='text-xs text-muted-foreground'>%</span>
-                    </div>
-                  ) : null}
-                  {(config.pool_quota_mode ?? 'exhausted') ===
-                  'min_available' ? (
-                    <div className='flex items-center gap-1'>
-                      <NumberField
-                        className='w-20'
-                        ariaLabel='分组池最小可接单数'
-                        value={config.pool_quota_min_available ?? 1}
-                        min={1}
-                        max={1000}
-                        fallback={1}
-                        onChange={(pool_quota_min_available) =>
-                          patch({ pool_quota_min_available })
-                        }
-                      />
-                      <span className='text-xs text-muted-foreground'>个</span>
-                    </div>
-                  ) : null}
-                </div>
-                <span
-                  className='hidden h-4 w-px bg-border sm:inline-block'
-                  aria-hidden
+                <Switch
+                  checked={config.enabled}
+                  aria-label='启用通知'
+                  onCheckedChange={(enabled) => patch({ enabled })}
                 />
+              </SettingRow>
+              <SettingRow
+                label='业务时区'
+                desc='用于日报/周报/月报触发及静默时段判定'
+              >
+                <Input
+                  aria-label='业务时区'
+                  className='w-56 font-mono text-xs'
+                  maxLength={64}
+                  placeholder='Asia/Shanghai'
+                  value={config.timezone}
+                  onChange={(e) => patch({ timezone: e.target.value })}
+                />
+              </SettingRow>
+              <SettingRow
+                label='防抖持续时长（秒）'
+                desc='0–3600，默认 120；非 P0 异常需持续满该时长才告警，瞬时抖动自动拦截'
+              >
+                <NumberField
+                  ariaLabel='防抖持续时长（秒）'
+                  value={antiNoise.debounce_sec}
+                  min={0}
+                  max={3600}
+                  fallback={120}
+                  onChange={(debounce_sec) => patchAntiNoise({ debounce_sec })}
+                />
+              </SettingRow>
+              <SettingRow
+                label='通知冷却（秒）'
+                desc='30–86400，默认 300；冷却期内仅严重度跃迁或恶化达标时才重推'
+              >
+                <NumberField
+                  ariaLabel='通知冷却（秒）'
+                  value={config.cooldown_sec}
+                  min={30}
+                  max={86400}
+                  fallback={300}
+                  onChange={(cooldown_sec) => patch({ cooldown_sec })}
+                />
+              </SettingRow>
+              <SettingRow
+                label='同窗聚合窗口（秒）'
+                desc='0–600，默认 30；同批触发的多项事故自动合并为 1 张聚合事故卡'
+              >
+                <NumberField
+                  ariaLabel='同窗聚合窗口（秒）'
+                  value={antiNoise.aggregate_window_sec}
+                  min={0}
+                  max={600}
+                  fallback={30}
+                  onChange={(aggregate_window_sec) =>
+                    patchAntiNoise({ aggregate_window_sec })
+                  }
+                />
+              </SettingRow>
+              <SettingRow
+                label='全健康时跳过冗余巡检汇总'
+                desc='推荐开启：巡检无异常时静默跳过常规 digest，消除无效心跳轰炸'
+              >
+                <Switch
+                  checked={antiNoise.skip_healthy_digest}
+                  aria-label='全健康时跳过冗余巡检汇总'
+                  onCheckedChange={(skip_healthy_digest) =>
+                    patchAntiNoise({ skip_healthy_digest })
+                  }
+                />
+              </SettingRow>
+              <SettingRow
+                label='静默时段（DND）'
+                desc='静默时段内拦截 P1/P2 告警，避免夜间打扰'
+              >
+                <div className='flex flex-wrap items-center gap-2'>
+                  <Switch
+                    checked={antiNoise.quiet_hours.enabled}
+                    aria-label='启用静默时段'
+                    onCheckedChange={(enabled) => patchQuietHours({ enabled })}
+                  />
+                  <Input
+                    aria-label='静默开始时间'
+                    type='time'
+                    className='w-28 tabular-nums'
+                    value={antiNoise.quiet_hours.start}
+                    onChange={(e) => patchQuietHours({ start: e.target.value })}
+                  />
+                  <span className='text-xs text-muted-foreground'>至</span>
+                  <Input
+                    aria-label='静默结束时间'
+                    type='time'
+                    className='w-28 tabular-nums'
+                    value={antiNoise.quiet_hours.end}
+                    onChange={(e) => patchQuietHours({ end: e.target.value })}
+                  />
+                </div>
+              </SettingRow>
+              <SettingRow
+                label='静默时段允许 P0 穿透'
+                desc='账号池清空或节点失联等 P0 严重事故不受 DND 静默限制'
+              >
+                <Switch
+                  checked={antiNoise.quiet_hours.allow_p0}
+                  aria-label='静默时段允许 P0 穿透'
+                  onCheckedChange={(allow_p0) => patchQuietHours({ allow_p0 })}
+                />
+              </SettingRow>
+              <SettingRow label='检查间隔（秒）' desc='15–86400，默认 60'>
+                <NumberField
+                  ariaLabel='检查间隔（秒）'
+                  value={config.interval_sec}
+                  min={15}
+                  max={86400}
+                  fallback={60}
+                  onChange={(interval_sec) => patch({ interval_sec })}
+                />
+              </SettingRow>
+              <SettingRow label='汇报间隔（秒）' desc='300–86400，默认 21600'>
+                <NumberField
+                  ariaLabel='汇报间隔（秒）'
+                  value={config.digest_sec}
+                  min={300}
+                  max={86400}
+                  fallback={21600}
+                  onChange={(digest_sec) => patch({ digest_sec })}
+                />
+              </SettingRow>
+              <SettingRow
+                label='最小可用数'
+                desc='1–1000，低于该数量触发账号池偏低'
+              >
+                <NumberField
+                  ariaLabel='最小可用数'
+                  value={config.min_available}
+                  min={1}
+                  max={1000}
+                  fallback={1}
+                  onChange={(min_available) => patch({ min_available })}
+                />
+              </SettingRow>
+              <SettingRow
+                label='启动即检查'
+                desc='网关重启后立即检查一次账号池和 VM / 节点'
+              >
+                <Switch
+                  checked={config.run_on_start}
+                  aria-label='启动即检查'
+                  onCheckedChange={(run_on_start) => patch({ run_on_start })}
+                />
+              </SettingRow>
+              <SettingRow
+                label='控制台地址'
+                desc='通知消息中的回跳链接，留空使用后端地址'
+              >
+                <Input
+                  aria-label='控制台地址'
+                  className='w-full max-w-full min-w-0 sm:w-80'
+                  maxLength={200}
+                  placeholder='https://panel.example.com/cc'
+                  value={config.console_url}
+                  onChange={(event) =>
+                    patch({ console_url: event.target.value })
+                  }
+                />
+              </SettingRow>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>异常指标阈值</CardTitle>
+            </CardHeader>
+            <CardContent className='divide-y'>
+              <SettingRow
+                label='Anthropic 400 告警阈值'
+                desc='按上游全量 400（request_attempts）在滑动窗口内的累计次数触发'
+              >
+                <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+                  <span>窗口(分)</span>
+                  <NumberField
+                    ariaLabel='Anthropic 400 窗口（分钟）'
+                    value={thresholds.anthropic_400_window_min}
+                    min={1}
+                    max={120}
+                    fallback={10}
+                    onChange={(anthropic_400_window_min) =>
+                      patchThresholds({ anthropic_400_window_min })
+                    }
+                  />
+                  <span>次数≥</span>
+                  <NumberField
+                    ariaLabel='Anthropic 400 阈值'
+                    value={thresholds.anthropic_400_threshold}
+                    min={1}
+                    max={10000}
+                    fallback={20}
+                    onChange={(anthropic_400_threshold) =>
+                      patchThresholds({ anthropic_400_threshold })
+                    }
+                  />
+                </div>
+              </SettingRow>
+              <SettingRow
+                label='GPT 单账号过载阈值'
+                desc='同一账号在滚动窗口内达到指定次数时提醒'
+              >
+                <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+                  <span>窗口(分钟)</span>
+                  <NumberField
+                    ariaLabel='GPT 账号过载窗口'
+                    value={thresholds.account_error_window_min ?? 5}
+                    min={1}
+                    max={60}
+                    fallback={5}
+                    onChange={(account_error_window_min) =>
+                      patchThresholds({ account_error_window_min })
+                    }
+                  />
+                  <span>次数≥</span>
+                  <NumberField
+                    ariaLabel='GPT 账号过载次数'
+                    value={thresholds.account_error_threshold ?? 5}
+                    min={1}
+                    max={10000}
+                    fallback={5}
+                    onChange={(account_error_threshold) =>
+                      patchThresholds({ account_error_threshold })
+                    }
+                  />
+                </div>
+              </SettingRow>
+              <SettingRow
+                label='平台 5m 错误率阈值'
+                desc='单平台 5 分钟内错误率与最小请求基数同时满足时触发'
+              >
+                <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+                  <span>错误率(%)</span>
+                  <NumberField
+                    ariaLabel='平台错误率阈值（%）'
+                    value={thresholds.platform_error_rate_pct}
+                    min={1}
+                    max={100}
+                    fallback={15}
+                    onChange={(platform_error_rate_pct) =>
+                      patchThresholds({ platform_error_rate_pct })
+                    }
+                  />
+                  <span>最小请求</span>
+                  <NumberField
+                    ariaLabel='平台错误率最小请求数'
+                    value={thresholds.platform_error_min_req}
+                    min={1}
+                    max={100000}
+                    fallback={30}
+                    onChange={(platform_error_min_req) =>
+                      patchThresholds({ platform_error_min_req })
+                    }
+                  />
+                </div>
+              </SettingRow>
+              <SettingRow
+                label='服务器 CPU / 内存 / 磁盘阈值（%）'
+                desc='持续 180 秒超过阈值触发告警，≥95% 自动升 P0'
+              >
+                <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+                  <span>CPU</span>
+                  <NumberField
+                    ariaLabel='CPU 阈值（%）'
+                    value={thresholds.cpu_pct}
+                    min={10}
+                    max={100}
+                    fallback={90}
+                    onChange={(cpu_pct) => patchThresholds({ cpu_pct })}
+                  />
+                  <span>MEM</span>
+                  <NumberField
+                    ariaLabel='内存阈值（%）'
+                    value={thresholds.mem_pct}
+                    min={10}
+                    max={100}
+                    fallback={90}
+                    onChange={(mem_pct) => patchThresholds({ mem_pct })}
+                  />
+                  <span>DISK</span>
+                  <NumberField
+                    ariaLabel='磁盘阈值（%）'
+                    value={thresholds.disk_pct}
+                    min={10}
+                    max={100}
+                    fallback={85}
+                    onChange={(disk_pct) => patchThresholds({ disk_pct })}
+                  />
+                </div>
+              </SettingRow>
+              <SettingRow
+                label='到期提前预警阈值（天）'
+                desc='进入预警窗口后每日最多提醒一次，已到期的不再重复；≤3 天自动升 P1，CRAG 授权到期升 P0；续期后自动发送恢复通知'
+              >
+                <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+                  <span>账号订阅</span>
+                  <NumberField
+                    ariaLabel='账号订阅提前预警天数'
+                    value={thresholds.subscription_expiry_warn_days ?? 7}
+                    min={1}
+                    max={365}
+                    fallback={7}
+                    onChange={(subscription_expiry_warn_days) =>
+                      patchThresholds({ subscription_expiry_warn_days })
+                    }
+                  />
+                  <span>API Key</span>
+                  <NumberField
+                    ariaLabel='API Key 提前预警天数'
+                    value={thresholds.api_key_expiry_warn_days ?? 7}
+                    min={1}
+                    max={365}
+                    fallback={7}
+                    onChange={(api_key_expiry_warn_days) =>
+                      patchThresholds({ api_key_expiry_warn_days })
+                    }
+                  />
+                  <span>CRAG 授权</span>
+                  <NumberField
+                    ariaLabel='CRAG 授权提前预警天数'
+                    value={thresholds.crag_license_expiry_warn_days ?? 14}
+                    min={1}
+                    max={365}
+                    fallback={14}
+                    onChange={(crag_license_expiry_warn_days) =>
+                      patchThresholds({ crag_license_expiry_warn_days })
+                    }
+                  />
+                </div>
+              </SettingRow>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>额度通知</CardTitle>
+            </CardHeader>
+            <CardContent className='divide-y'>
+              <SettingRow
+                label='触发口径'
+                desc='5h / 7d 限制判定包含安全线，还是仅 100% 硬上限'
+              >
+                <Select
+                  value={config.quota_scope ?? 'all'}
+                  onValueChange={(next) =>
+                    patch({ quota_scope: next as NotifyQuotaScope })
+                  }
+                >
+                  <SelectTrigger className='w-48' aria-label='触发口径'>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value='all'>安全线 + 硬上限</SelectItem>
+                    <SelectItem value='hard_only'>仅 100% 硬上限</SelectItem>
+                  </SelectContent>
+                </Select>
+              </SettingRow>
+              <SettingRow
+                label='单账号额度'
+                desc='单个账号触达或解除 5h / 7d 限制'
+              >
                 <QuotaWindowChecks
-                  prefix='分组池'
-                  limit5h={config.events.pool_quota_5h}
-                  limit7d={config.events.pool_quota_7d}
-                  rec5h={config.events.pool_quota_5h_recovered}
-                  rec7d={config.events.pool_quota_7d_recovered}
+                  prefix='单账号'
+                  limit5h={config.events.account_quota_5h}
+                  limit7d={config.events.account_quota_7d}
+                  rec5h={config.events.account_quota_5h_recovered}
+                  rec7d={config.events.account_quota_7d_recovered}
                   onToggle={(slot, checked) => {
                     const map = {
-                      limit5h: 'pool_quota_5h',
-                      limit7d: 'pool_quota_7d',
-                      rec5h: 'pool_quota_5h_recovered',
-                      rec7d: 'pool_quota_7d_recovered',
+                      limit5h: 'account_quota_5h',
+                      limit7d: 'account_quota_7d',
+                      rec5h: 'account_quota_5h_recovered',
+                      rec7d: 'account_quota_7d_recovered',
                     } as const
                     patchEvent(map[slot], checked)
                   }}
                 />
-              </div>
-            </SettingRow>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>事件开关矩阵</CardTitle>
-          </CardHeader>
-          <CardContent className='divide-y'>
-            {EVENT_FIELDS.map((field) => (
-              <SettingRow
-                key={field.key}
-                label={`${field.label} [${field.level}]`}
-                desc={field.desc}
-              >
-                <Switch
-                  checked={Boolean(config.events[field.key])}
-                  aria-label={field.label}
-                  onCheckedChange={(enabled) => patchEvent(field.key, enabled)}
-                />
               </SettingRow>
-            ))}
-          </CardContent>
-        </Card>
-      </div>
+              <SettingRow
+                label='分组池额度'
+                desc='分组池触发判定与 5h / 7d 上限、恢复通知'
+              >
+                <div className='flex max-w-full flex-col items-start gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-end'>
+                  <div className='flex flex-wrap items-center gap-2'>
+                    <Select
+                      value={config.pool_quota_mode ?? 'exhausted'}
+                      onValueChange={(next) =>
+                        patch({ pool_quota_mode: next as NotifyPoolQuotaMode })
+                      }
+                    >
+                      <SelectTrigger className='w-36' aria-label='分组池判定'>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value='exhausted'>全部不可接单</SelectItem>
+                        <SelectItem value='ratio'>受限比例达到</SelectItem>
+                        <SelectItem value='min_available'>
+                          可接单数低于
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                    {(config.pool_quota_mode ?? 'exhausted') === 'ratio' ? (
+                      <div className='flex items-center gap-1'>
+                        <NumberField
+                          className='w-20'
+                          ariaLabel='分组池受限比例（%）'
+                          value={config.pool_quota_ratio_pct ?? 80}
+                          min={1}
+                          max={100}
+                          fallback={80}
+                          onChange={(pool_quota_ratio_pct) =>
+                            patch({ pool_quota_ratio_pct })
+                          }
+                        />
+                        <span className='text-xs text-muted-foreground'>%</span>
+                      </div>
+                    ) : null}
+                    {(config.pool_quota_mode ?? 'exhausted') ===
+                    'min_available' ? (
+                      <div className='flex items-center gap-1'>
+                        <NumberField
+                          className='w-20'
+                          ariaLabel='分组池最小可接单数'
+                          value={config.pool_quota_min_available ?? 1}
+                          min={1}
+                          max={1000}
+                          fallback={1}
+                          onChange={(pool_quota_min_available) =>
+                            patch({ pool_quota_min_available })
+                          }
+                        />
+                        <span className='text-xs text-muted-foreground'>
+                          个
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
+                  <span
+                    className='hidden h-4 w-px bg-border sm:inline-block'
+                    aria-hidden
+                  />
+                  <QuotaWindowChecks
+                    prefix='分组池'
+                    limit5h={config.events.pool_quota_5h}
+                    limit7d={config.events.pool_quota_7d}
+                    rec5h={config.events.pool_quota_5h_recovered}
+                    rec7d={config.events.pool_quota_7d_recovered}
+                    onToggle={(slot, checked) => {
+                      const map = {
+                        limit5h: 'pool_quota_5h',
+                        limit7d: 'pool_quota_7d',
+                        rec5h: 'pool_quota_5h_recovered',
+                        rec7d: 'pool_quota_7d_recovered',
+                      } as const
+                      patchEvent(map[slot], checked)
+                    }}
+                  />
+                </div>
+              </SettingRow>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>事件开关矩阵</CardTitle>
+            </CardHeader>
+            <CardContent className='divide-y'>
+              {EVENT_FIELDS.map((field) => (
+                <SettingRow
+                  key={field.key}
+                  label={`${field.label} [${field.level}]`}
+                  desc={field.desc}
+                >
+                  <Switch
+                    checked={Boolean(config.events[field.key])}
+                    aria-label={field.label}
+                    onCheckedChange={(enabled) =>
+                      patchEvent(field.key, enabled)
+                    }
+                  />
+                </SettingRow>
+              ))}
+            </CardContent>
+          </Card>
+        </div>
+      ) : null}
 
       {/* Tab 4: Channels & Delivery Audit Log */}
-      <div hidden={activeTab !== 'channels'} className='space-y-4'>
-        <Card>
-          <CardHeader className='flex flex-row items-center justify-between gap-3'>
-            <CardTitle>Telegram Bot（单向高质量推送）</CardTitle>
-            <Button
-              variant='outline'
-              size='sm'
-              loading={testTelegram.isPending}
-              onClick={() => testTelegram.mutate()}
-            >
-              发送测试
-            </Button>
-          </CardHeader>
-          <CardContent className='divide-y'>
-            <SettingRow
-              label='启用 Telegram'
-              desc='保存后纳入定时报告与实时告警通道'
-            >
-              <Switch
-                checked={telegram.enabled}
-                aria-label='启用 Telegram'
-                onCheckedChange={(enabled) => patchTelegram({ enabled })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='Bot token'
-              desc={
-                telegram.bot_token_set
-                  ? '已保存；留空不会覆盖现有 token'
-                  : '从 BotFather 获取，保存后不再回显'
-              }
-            >
-              <Input
-                aria-label='Bot token'
-                className='w-full min-w-56 sm:w-80'
-                type='password'
-                autoComplete='new-password'
-                maxLength={500}
-                placeholder={
-                  telegram.bot_token_set ? '已保存，留空不改' : '123456:AA…'
+      {activeTab === 'channels' ? (
+        <div
+          id={`${tabBaseId}-panel-channels`}
+          role='tabpanel'
+          aria-labelledby={`${tabBaseId}-tab-channels`}
+          className='animate-settings-pane-in space-y-4'
+        >
+          <Card>
+            <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3'>
+              <CardTitle>Telegram Bot（单向高质量推送）</CardTitle>
+              <Button
+                variant='outline'
+                size='sm'
+                loading={testTelegram.isPending}
+                onClick={() => testTelegram.mutate()}
+              >
+                <Send className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
+                发送测试<span className='sr-only'> Telegram</span>
+              </Button>
+            </CardHeader>
+            <CardContent className='divide-y'>
+              <SettingRow
+                label='启用 Telegram'
+                desc='保存后纳入定时报告与实时告警通道'
+              >
+                <Switch
+                  checked={telegram.enabled}
+                  aria-label='启用 Telegram'
+                  onCheckedChange={(enabled) => patchTelegram({ enabled })}
+                />
+              </SettingRow>
+              <SettingRow
+                label='Bot token'
+                desc={
+                  telegram.bot_token_set
+                    ? '已保存；留空不会覆盖现有 token'
+                    : '从 BotFather 获取，保存后不再回显'
                 }
-                value={telegram.bot_token}
-                onChange={(event) =>
-                  patchTelegram({ bot_token: event.target.value })
+              >
+                <Input
+                  aria-label='Bot token'
+                  className='w-full max-w-full min-w-0 sm:w-80'
+                  type='password'
+                  autoComplete='new-password'
+                  maxLength={500}
+                  placeholder={
+                    telegram.bot_token_set ? '已保存，留空不改' : '123456:AA…'
+                  }
+                  value={telegram.bot_token}
+                  onChange={(event) =>
+                    patchTelegram({ bot_token: event.target.value })
+                  }
+                />
+              </SettingRow>
+              <SettingRow
+                label='Chat ID'
+                desc='个人 ID 或以 -100 开头的群组 ID'
+              >
+                <Input
+                  aria-label='Chat ID'
+                  className='w-full max-w-full min-w-0 sm:w-80'
+                  maxLength={80}
+                  placeholder='-100…'
+                  value={telegram.chat_id}
+                  onChange={(event) =>
+                    patchTelegram({ chat_id: event.target.value })
+                  }
+                />
+              </SettingRow>
+              <SettingRow
+                label='Topic Thread ID（选填）'
+                desc='超级群组启用话题（Topics）时指定目标话题 ID'
+              >
+                <Input
+                  aria-label='Telegram Topic Thread ID'
+                  className='w-44 tabular-nums'
+                  maxLength={32}
+                  placeholder='例如 42'
+                  value={telegram.thread_id || ''}
+                  onChange={(event) =>
+                    patchTelegram({ thread_id: event.target.value })
+                  }
+                />
+              </SettingRow>
+              <SettingRow
+                label='代理地址（选填）'
+                desc={
+                  telegram.proxy_url_has_auth
+                    ? '已保存含认证信息的代理；留空保留原值'
+                    : '支持 http://、https://、socks5://、socks5h://，国内机直连 TG 不可达时填写'
                 }
-              />
-            </SettingRow>
-            <SettingRow label='Chat ID' desc='个人 ID 或以 -100 开头的群组 ID'>
-              <Input
-                aria-label='Chat ID'
-                className='w-full min-w-56 sm:w-80'
-                maxLength={80}
-                placeholder='-100…'
-                value={telegram.chat_id}
-                onChange={(event) =>
-                  patchTelegram({ chat_id: event.target.value })
-                }
-              />
-            </SettingRow>
-            <SettingRow
-              label='Topic Thread ID（选填）'
-              desc='超级群组启用话题（Topics）时指定目标话题 ID'
-            >
-              <Input
-                aria-label='Telegram Topic Thread ID'
-                className='w-44 tabular-nums'
-                maxLength={32}
-                placeholder='例如 42'
-                value={telegram.thread_id || ''}
-                onChange={(event) =>
-                  patchTelegram({ thread_id: event.target.value })
-                }
-              />
-            </SettingRow>
-            <SettingRow
-              label='代理地址（选填）'
-              desc={
-                telegram.proxy_url_has_auth
-                  ? '已保存含认证信息的代理；留空保留原值'
-                  : '支持 http://、https://、socks5://、socks5h://，国内机直连 TG 不可达时填写'
-              }
-            >
-              <Input
-                aria-label='Telegram 代理地址'
-                className='w-full min-w-56 font-mono text-xs sm:w-80'
-                maxLength={500}
-                placeholder='socks5h://127.0.0.1:1080'
-                value={telegram.proxy_url || ''}
-                onChange={(event) =>
-                  patchTelegram({
-                    proxy_url: event.target.value,
-                    clear_proxy_url: false,
-                  })
-                }
-              />
-            </SettingRow>
-            <SettingRow
-              label='低优消息静音推送'
-              desc='日报/周报/月报及 P2/INFO 通知以静音模式投递，不触发手机强提醒'
-            >
-              <Switch
-                checked={telegram.disable_notification_low !== false}
-                aria-label='低优消息静音推送'
-                onCheckedChange={(disable_notification_low) =>
-                  patchTelegram({ disable_notification_low })
-                }
-              />
-            </SettingRow>
-          </CardContent>
-        </Card>
+              >
+                <Input
+                  aria-label='Telegram 代理地址'
+                  className='w-full max-w-full min-w-0 font-mono text-xs sm:w-80'
+                  maxLength={500}
+                  placeholder='socks5h://127.0.0.1:1080'
+                  value={telegram.proxy_url || ''}
+                  onChange={(event) =>
+                    patchTelegram({
+                      proxy_url: event.target.value,
+                      clear_proxy_url: false,
+                    })
+                  }
+                />
+              </SettingRow>
+              <SettingRow
+                label='低优消息静音推送'
+                desc='日报/周报/月报及 P2/INFO 通知以静音模式投递，不触发手机强提醒'
+              >
+                <Switch
+                  checked={telegram.disable_notification_low !== false}
+                  aria-label='低优消息静音推送'
+                  onCheckedChange={(disable_notification_low) =>
+                    patchTelegram({ disable_notification_low })
+                  }
+                />
+              </SettingRow>
+            </CardContent>
+          </Card>
 
-        <Card>
-          <CardHeader className='flex flex-row items-center justify-between gap-3'>
-            <CardTitle>企业微信群机器人</CardTitle>
-            <Button
-              variant='outline'
-              size='sm'
-              loading={testWecom.isPending}
-              onClick={() => testWecom.mutate()}
-            >
-              发送测试
-            </Button>
-          </CardHeader>
-          <CardContent className='divide-y'>
-            <SettingRow label='启用企业微信' desc='保存后纳入定时通知通道'>
-              <Switch
-                checked={wecom.enabled}
-                aria-label='启用企业微信'
-                onCheckedChange={(enabled) => patchWecom({ enabled })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='Webhook'
-              desc={
-                wecom.webhook_set
-                  ? '已保存；留空不会覆盖现有地址'
-                  : '群设置 → 群机器人 → 复制 Webhook 地址（或只填 key），保存后不再回显'
-              }
-            >
-              <Input
-                aria-label='企业微信 Webhook'
-                className='w-full min-w-56 sm:w-80'
-                type='password'
-                autoComplete='new-password'
-                maxLength={500}
-                placeholder={
+          <Card>
+            <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3'>
+              <CardTitle>企业微信群机器人</CardTitle>
+              <Button
+                variant='outline'
+                size='sm'
+                loading={testWecom.isPending}
+                onClick={() => testWecom.mutate()}
+              >
+                <Send className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
+                发送测试<span className='sr-only'> 企业微信</span>
+              </Button>
+            </CardHeader>
+            <CardContent className='divide-y'>
+              <SettingRow label='启用企业微信' desc='保存后纳入定时通知通道'>
+                <Switch
+                  checked={wecom.enabled}
+                  aria-label='启用企业微信'
+                  onCheckedChange={(enabled) => patchWecom({ enabled })}
+                />
+              </SettingRow>
+              <SettingRow
+                label='Webhook'
+                desc={
                   wecom.webhook_set
-                    ? '已保存，留空不改'
-                    : 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…'
+                    ? '已保存；留空不会覆盖现有地址'
+                    : '群设置 → 群机器人 → 复制 Webhook 地址（或只填 key），保存后不再回显'
                 }
-                value={wecom.webhook}
-                onChange={(event) =>
-                  patchWecom({ webhook: event.target.value })
-                }
-              />
-            </SettingRow>
-            <SettingRow label='@所有人' desc='通知消息提醒群内所有成员'>
-              <Switch
-                checked={wecom.mention_all}
-                aria-label='企业微信 @所有人'
-                onCheckedChange={(mention_all) => patchWecom({ mention_all })}
-              />
-            </SettingRow>
-          </CardContent>
-        </Card>
+              >
+                <Input
+                  aria-label='企业微信 Webhook'
+                  className='w-full max-w-full min-w-0 sm:w-80'
+                  type='password'
+                  autoComplete='new-password'
+                  maxLength={500}
+                  placeholder={
+                    wecom.webhook_set
+                      ? '已保存，留空不改'
+                      : 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…'
+                  }
+                  value={wecom.webhook}
+                  onChange={(event) =>
+                    patchWecom({ webhook: event.target.value })
+                  }
+                />
+              </SettingRow>
+              <SettingRow label='@所有人' desc='通知消息提醒群内所有成员'>
+                <Switch
+                  checked={wecom.mention_all}
+                  aria-label='企业微信 @所有人'
+                  onCheckedChange={(mention_all) => patchWecom({ mention_all })}
+                />
+              </SettingRow>
+            </CardContent>
+          </Card>
 
-        <Card>
-          <CardHeader className='flex flex-row items-center justify-between gap-3'>
-            <CardTitle>飞书 / Lark 群自定义机器人</CardTitle>
-            <Button
-              variant='outline'
-              size='sm'
-              loading={testFeishu.isPending}
-              onClick={() => testFeishu.mutate()}
-            >
-              发送测试
-            </Button>
-          </CardHeader>
-          <CardContent className='divide-y'>
-            <SettingRow label='启用飞书' desc='保存后发送已启用的通知事件'>
-              <Switch
-                checked={feishu.enabled}
-                aria-label='启用飞书'
-                onCheckedChange={(enabled) => patchFeishu({ enabled })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='Webhook'
-              desc={
-                feishu.webhook_set
-                  ? '已保存，留空保留'
-                  : '填写飞书或 Lark 群自定义机器人的完整 Webhook 地址'
-              }
-            >
-              <Input
-                aria-label='飞书 Webhook'
-                className='w-full min-w-56 sm:w-80'
-                type='password'
-                autoComplete='new-password'
-                maxLength={500}
-                placeholder={
+          <Card>
+            <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3'>
+              <CardTitle>飞书 / Lark 群自定义机器人</CardTitle>
+              <Button
+                variant='outline'
+                size='sm'
+                loading={testFeishu.isPending}
+                onClick={() => testFeishu.mutate()}
+              >
+                <Send className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
+                发送测试<span className='sr-only'> 飞书</span>
+              </Button>
+            </CardHeader>
+            <CardContent className='divide-y'>
+              <SettingRow label='启用飞书' desc='保存后发送已启用的通知事件'>
+                <Switch
+                  checked={feishu.enabled}
+                  aria-label='启用飞书'
+                  onCheckedChange={(enabled) => patchFeishu({ enabled })}
+                />
+              </SettingRow>
+              <SettingRow
+                label='Webhook'
+                desc={
                   feishu.webhook_set
                     ? '已保存，留空保留'
-                    : 'https://open.feishu.cn/open-apis/bot/v2/hook/…'
+                    : '填写飞书或 Lark 群自定义机器人的完整 Webhook 地址'
                 }
-                value={feishu.webhook}
-                onChange={(event) =>
-                  patchFeishu({ webhook: event.target.value })
-                }
-              />
-            </SettingRow>
-            <SettingRow label='签名密钥' desc='群机器人启用签名校验时填写'>
-              <Input
-                aria-label='飞书签名密钥'
-                className='w-full min-w-56 sm:w-80'
-                type='password'
-                autoComplete='new-password'
-                placeholder={
-                  feishu.secret_set && !feishu.clear_secret
-                    ? '已保存，留空保留'
-                    : '选填'
-                }
-                value={feishu.secret}
-                disabled={feishu.clear_secret}
-                onChange={(event) =>
-                  patchFeishu({ secret: event.target.value })
-                }
-              />
-            </SettingRow>
-            {feishu.secret_set ? (
-              <SettingRow label='移除已保存的签名密钥'>
-                <Switch
-                  checked={feishu.clear_secret === true}
-                  aria-label='移除飞书签名密钥'
-                  onCheckedChange={(clear_secret) =>
-                    patchFeishu({ clear_secret, secret: '' })
+              >
+                <Input
+                  aria-label='飞书 Webhook'
+                  className='w-full max-w-full min-w-0 sm:w-80'
+                  type='password'
+                  autoComplete='new-password'
+                  maxLength={500}
+                  placeholder={
+                    feishu.webhook_set
+                      ? '已保存，留空保留'
+                      : 'https://open.feishu.cn/open-apis/bot/v2/hook/…'
+                  }
+                  value={feishu.webhook}
+                  onChange={(event) =>
+                    patchFeishu({ webhook: event.target.value })
                   }
                 />
               </SettingRow>
-            ) : null}
-          </CardContent>
-        </Card>
+              <SettingRow label='签名密钥' desc='群机器人启用签名校验时填写'>
+                <Input
+                  aria-label='飞书签名密钥'
+                  className='w-full max-w-full min-w-0 sm:w-80'
+                  type='password'
+                  autoComplete='new-password'
+                  placeholder={
+                    feishu.secret_set && !feishu.clear_secret
+                      ? '已保存，留空保留'
+                      : '选填'
+                  }
+                  value={feishu.secret}
+                  disabled={feishu.clear_secret}
+                  onChange={(event) =>
+                    patchFeishu({ secret: event.target.value })
+                  }
+                />
+              </SettingRow>
+              {feishu.secret_set ? (
+                <SettingRow label='移除已保存的签名密钥'>
+                  <Switch
+                    checked={feishu.clear_secret === true}
+                    aria-label='移除飞书签名密钥'
+                    onCheckedChange={(clear_secret) =>
+                      patchFeishu({ clear_secret, secret: '' })
+                    }
+                  />
+                </SettingRow>
+              ) : null}
+            </CardContent>
+          </Card>
 
-        <Card>
-          <CardHeader className='flex flex-row items-center justify-between gap-3'>
-            <CardTitle>钉钉群自定义机器人</CardTitle>
-            <Button
-              variant='outline'
-              size='sm'
-              loading={testDingtalk.isPending}
-              onClick={() => testDingtalk.mutate()}
-            >
-              发送测试
-            </Button>
-          </CardHeader>
-          <CardContent className='divide-y'>
-            <SettingRow label='启用钉钉' desc='保存后发送已启用的通知事件'>
-              <Switch
-                checked={dingtalk.enabled}
-                aria-label='启用钉钉'
-                onCheckedChange={(enabled) => patchDingtalk({ enabled })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='Webhook'
-              desc={
-                dingtalk.webhook_set
-                  ? '已保存，留空保留'
-                  : '群设置 → 智能群助手 → 添加自定义机器人 → 复制完整 Webhook 地址'
-              }
-            >
-              <Input
-                aria-label='钉钉 Webhook'
-                className='w-full min-w-56 sm:w-80'
-                type='password'
-                autoComplete='new-password'
-                maxLength={500}
-                placeholder={
+          <Card>
+            <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3'>
+              <CardTitle>钉钉群自定义机器人</CardTitle>
+              <Button
+                variant='outline'
+                size='sm'
+                loading={testDingtalk.isPending}
+                onClick={() => testDingtalk.mutate()}
+              >
+                <Send className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
+                发送测试<span className='sr-only'> 钉钉</span>
+              </Button>
+            </CardHeader>
+            <CardContent className='divide-y'>
+              <SettingRow label='启用钉钉' desc='保存后发送已启用的通知事件'>
+                <Switch
+                  checked={dingtalk.enabled}
+                  aria-label='启用钉钉'
+                  onCheckedChange={(enabled) => patchDingtalk({ enabled })}
+                />
+              </SettingRow>
+              <SettingRow
+                label='Webhook'
+                desc={
                   dingtalk.webhook_set
                     ? '已保存，留空保留'
-                    : 'https://oapi.dingtalk.com/robot/send?access_token=…'
+                    : '群设置 → 智能群助手 → 添加自定义机器人 → 复制完整 Webhook 地址'
                 }
-                value={dingtalk.webhook}
-                onChange={(event) =>
-                  patchDingtalk({ webhook: event.target.value })
-                }
-              />
-            </SettingRow>
-            <SettingRow
-              label='加签密钥'
-              desc='群机器人开启「加签」安全设置时填写'
-            >
-              <Input
-                aria-label='钉钉加签密钥'
-                className='w-full min-w-56 sm:w-80'
-                type='password'
-                autoComplete='new-password'
-                placeholder={
-                  dingtalk.secret_set && !dingtalk.clear_secret
-                    ? '已保存，留空保留'
-                    : '选填（SEC…）'
-                }
-                value={dingtalk.secret}
-                disabled={dingtalk.clear_secret}
-                onChange={(event) =>
-                  patchDingtalk({ secret: event.target.value })
-                }
-              />
-            </SettingRow>
-            {dingtalk.secret_set ? (
-              <SettingRow label='移除已保存的加签密钥'>
-                <Switch
-                  checked={dingtalk.clear_secret === true}
-                  aria-label='移除钉钉加签密钥'
-                  onCheckedChange={(clear_secret) =>
-                    patchDingtalk({ clear_secret, secret: '' })
+              >
+                <Input
+                  aria-label='钉钉 Webhook'
+                  className='w-full max-w-full min-w-0 sm:w-80'
+                  type='password'
+                  autoComplete='new-password'
+                  maxLength={500}
+                  placeholder={
+                    dingtalk.webhook_set
+                      ? '已保存，留空保留'
+                      : 'https://oapi.dingtalk.com/robot/send?access_token=…'
+                  }
+                  value={dingtalk.webhook}
+                  onChange={(event) =>
+                    patchDingtalk({ webhook: event.target.value })
                   }
                 />
               </SettingRow>
-            ) : null}
-            <SettingRow label='@所有人' desc='通知消息提醒群内所有成员'>
-              <Switch
-                checked={dingtalk.mention_all}
-                aria-label='钉钉 @所有人'
-                onCheckedChange={(mention_all) =>
-                  patchDingtalk({ mention_all })
+              <SettingRow
+                label='加签密钥'
+                desc='群机器人开启「加签」安全设置时填写'
+              >
+                <Input
+                  aria-label='钉钉加签密钥'
+                  className='w-full max-w-full min-w-0 sm:w-80'
+                  type='password'
+                  autoComplete='new-password'
+                  placeholder={
+                    dingtalk.secret_set && !dingtalk.clear_secret
+                      ? '已保存，留空保留'
+                      : '选填（SEC…）'
+                  }
+                  value={dingtalk.secret}
+                  disabled={dingtalk.clear_secret}
+                  onChange={(event) =>
+                    patchDingtalk({ secret: event.target.value })
+                  }
+                />
+              </SettingRow>
+              {dingtalk.secret_set ? (
+                <SettingRow label='移除已保存的加签密钥'>
+                  <Switch
+                    checked={dingtalk.clear_secret === true}
+                    aria-label='移除钉钉加签密钥'
+                    onCheckedChange={(clear_secret) =>
+                      patchDingtalk({ clear_secret, secret: '' })
+                    }
+                  />
+                </SettingRow>
+              ) : null}
+              <SettingRow label='@所有人' desc='通知消息提醒群内所有成员'>
+                <Switch
+                  checked={dingtalk.mention_all}
+                  aria-label='钉钉 @所有人'
+                  onCheckedChange={(mention_all) =>
+                    patchDingtalk({ mention_all })
+                  }
+                />
+              </SettingRow>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3'>
+              <CardTitle>邮件通知（SMTP）</CardTitle>
+              <Button
+                variant='outline'
+                size='sm'
+                loading={testEmail.isPending}
+                onClick={() => testEmail.mutate()}
+              >
+                <Send className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
+                发送测试<span className='sr-only'> 邮件</span>
+              </Button>
+            </CardHeader>
+            <CardContent className='divide-y'>
+              <SettingRow label='启用邮件' desc='保存后纳入定时通知通道'>
+                <Switch
+                  checked={email.enabled}
+                  aria-label='启用邮件'
+                  onCheckedChange={(enabled) => patchEmail({ enabled })}
+                />
+              </SettingRow>
+              <SettingRow label='SMTP 服务器' desc='例如 smtp.example.com'>
+                <Input
+                  aria-label='SMTP 服务器'
+                  className='w-full max-w-full min-w-0 sm:w-80'
+                  maxLength={200}
+                  placeholder='smtp.example.com'
+                  value={email.host}
+                  onChange={(event) => patchEmail({ host: event.target.value })}
+                />
+              </SettingRow>
+              <SettingRow
+                label='端口'
+                desc='1–65535，默认 587（STARTTLS）；465 通常开启隐式 TLS'
+              >
+                <NumberField
+                  ariaLabel='SMTP 端口'
+                  value={email.port}
+                  min={1}
+                  max={65535}
+                  fallback={587}
+                  onChange={(port) => patchEmail({ port })}
+                />
+              </SettingRow>
+              <SettingRow
+                label='隐式 TLS（SSL）'
+                desc='开启后直接建立 TLS 连接（常见于 465 端口）；关闭时若服务器支持会自动升级 STARTTLS'
+              >
+                <Switch
+                  checked={email.secure}
+                  aria-label='SMTP 隐式 TLS'
+                  onCheckedChange={(secure) => patchEmail({ secure })}
+                />
+              </SettingRow>
+              <SettingRow label='SMTP 用户名' desc='无需认证的中继服务器可留空'>
+                <Input
+                  aria-label='SMTP 用户名'
+                  className='w-full max-w-full min-w-0 sm:w-80'
+                  maxLength={200}
+                  placeholder='alerts@example.com'
+                  value={email.user}
+                  onChange={(event) => patchEmail({ user: event.target.value })}
+                />
+              </SettingRow>
+              <SettingRow
+                label='SMTP 密码 / 授权码'
+                desc={
+                  email.pass_set
+                    ? '已保存；留空不会覆盖现有密码'
+                    : '用于 SMTP LOGIN 认证，保存后不再回显'
                 }
-              />
-            </SettingRow>
-          </CardContent>
-        </Card>
+              >
+                <Input
+                  aria-label='SMTP 密码'
+                  className='w-full max-w-full min-w-0 sm:w-80'
+                  type='password'
+                  autoComplete='new-password'
+                  maxLength={200}
+                  placeholder={email.pass_set ? '已保存，留空不改' : '选填'}
+                  value={email.pass}
+                  onChange={(event) => patchEmail({ pass: event.target.value })}
+                />
+              </SettingRow>
+              <SettingRow label='发件人地址' desc='留空默认使用 SMTP 用户名'>
+                <Input
+                  aria-label='邮件发件人'
+                  className='w-full max-w-full min-w-0 sm:w-80'
+                  maxLength={200}
+                  placeholder='KIN 告警 <alerts@example.com>'
+                  value={email.from}
+                  onChange={(event) => patchEmail({ from: event.target.value })}
+                />
+              </SettingRow>
+              <SettingRow
+                label='收件人列表'
+                desc='多个邮箱用逗号、分号或空格分隔'
+              >
+                <Input
+                  aria-label='邮件收件人'
+                  className='w-full max-w-full min-w-0 sm:w-80'
+                  maxLength={500}
+                  placeholder='ops@example.com, admin@example.com'
+                  value={emailToText ?? email.to.join(', ')}
+                  onChange={(event) => {
+                    const raw = event.target.value
+                    setEmailToText(raw)
+                    patchEmail({ to: parseRecipients(raw) })
+                  }}
+                  onBlur={() => setEmailToText(null)}
+                />
+              </SettingRow>
+            </CardContent>
+          </Card>
 
-        <Card>
-          <CardHeader className='flex flex-row items-center justify-between gap-3'>
-            <CardTitle>邮件通知（SMTP）</CardTitle>
-            <Button
-              variant='outline'
-              size='sm'
-              loading={testEmail.isPending}
-              onClick={() => testEmail.mutate()}
-            >
-              发送测试
-            </Button>
-          </CardHeader>
-          <CardContent className='divide-y'>
-            <SettingRow label='启用邮件' desc='保存后纳入定时通知通道'>
-              <Switch
-                checked={email.enabled}
-                aria-label='启用邮件'
-                onCheckedChange={(enabled) => patchEmail({ enabled })}
-              />
-            </SettingRow>
-            <SettingRow label='SMTP 服务器' desc='例如 smtp.example.com'>
-              <Input
-                aria-label='SMTP 服务器'
-                className='w-full min-w-56 sm:w-80'
-                maxLength={200}
-                placeholder='smtp.example.com'
-                value={email.host}
-                onChange={(event) => patchEmail({ host: event.target.value })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='端口'
-              desc='1–65535，默认 587（STARTTLS）；465 通常开启隐式 TLS'
-            >
-              <NumberField
-                ariaLabel='SMTP 端口'
-                value={email.port}
-                min={1}
-                max={65535}
-                fallback={587}
-                onChange={(port) => patchEmail({ port })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='隐式 TLS（SSL）'
-              desc='开启后直接建立 TLS 连接（常见于 465 端口）；关闭时若服务器支持会自动升级 STARTTLS'
-            >
-              <Switch
-                checked={email.secure}
-                aria-label='SMTP 隐式 TLS'
-                onCheckedChange={(secure) => patchEmail({ secure })}
-              />
-            </SettingRow>
-            <SettingRow label='SMTP 用户名' desc='无需认证的中继服务器可留空'>
-              <Input
-                aria-label='SMTP 用户名'
-                className='w-full min-w-56 sm:w-80'
-                maxLength={200}
-                placeholder='alerts@example.com'
-                value={email.user}
-                onChange={(event) => patchEmail({ user: event.target.value })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='SMTP 密码 / 授权码'
-              desc={
-                email.pass_set
-                  ? '已保存；留空不会覆盖现有密码'
-                  : '用于 SMTP LOGIN 认证，保存后不再回显'
-              }
-            >
-              <Input
-                aria-label='SMTP 密码'
-                className='w-full min-w-56 sm:w-80'
-                type='password'
-                autoComplete='new-password'
-                maxLength={200}
-                placeholder={email.pass_set ? '已保存，留空不改' : '选填'}
-                value={email.pass}
-                onChange={(event) => patchEmail({ pass: event.target.value })}
-              />
-            </SettingRow>
-            <SettingRow label='发件人地址' desc='留空默认使用 SMTP 用户名'>
-              <Input
-                aria-label='邮件发件人'
-                className='w-full min-w-56 sm:w-80'
-                maxLength={200}
-                placeholder='KIN 告警 <alerts@example.com>'
-                value={email.from}
-                onChange={(event) => patchEmail({ from: event.target.value })}
-              />
-            </SettingRow>
-            <SettingRow
-              label='收件人列表'
-              desc='多个邮箱用逗号、分号或空格分隔'
-            >
-              <Input
-                aria-label='邮件收件人'
-                className='w-full min-w-56 sm:w-80'
-                maxLength={500}
-                placeholder='ops@example.com, admin@example.com'
-                value={emailToText ?? email.to.join(', ')}
-                onChange={(event) => {
-                  const raw = event.target.value
-                  setEmailToText(raw)
-                  patchEmail({ to: parseRecipients(raw) })
-                }}
-                onBlur={() => setEmailToText(null)}
-              />
-            </SettingRow>
-          </CardContent>
-        </Card>
-
-        <NotifyAuditTable
-          filter={auditFilter}
-          onFilterChange={setAuditFilter}
-        />
-      </div>
+          <NotifyAuditTable
+            filter={auditFilter}
+            onFilterChange={setAuditFilter}
+            selected={selectedAudit}
+            onSelect={setSelectedAudit}
+          />
+        </div>
+      ) : null}
     </div>
   )
 }

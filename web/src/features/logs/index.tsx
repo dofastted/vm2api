@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -29,6 +30,11 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
 import { Switch } from '@/components/ui/switch'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { PageHeader } from '@/components/page-header'
 import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
@@ -85,6 +91,48 @@ const LogsFullscreen = lazy(() =>
 
 const route = getRouteApi('/_authenticated/logs')
 
+const LAZY_FALLBACK = (
+  <div
+    role='status'
+    className='fixed inset-0 z-[90] flex items-center justify-center bg-background/90 text-xs text-muted-foreground'
+  >
+    正在加载…
+  </div>
+)
+
+function ToolbarIconButton({
+  ref,
+  label,
+  disabled,
+  onClick,
+  children,
+}: {
+  ref?: React.Ref<HTMLButtonElement>
+  label: string
+  disabled?: boolean
+  onClick: () => void
+  children: React.ReactNode
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          ref={ref}
+          variant='ghost'
+          size='icon'
+          onClick={onClick}
+          disabled={disabled}
+          className='h-8 w-8'
+          aria-label={label}
+        >
+          {children}
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  )
+}
+
 export function LogsPage() {
   const qc = useQueryClient()
   const navigate = route.useNavigate()
@@ -112,6 +160,9 @@ export function LogsPage() {
   const [isAutoRefresh, setIsAutoRefresh] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
+  const [fullscreenOpened, setFullscreenOpened] = useState(false)
+  if (isFullscreen && !fullscreenOpened) setFullscreenOpened(true)
+  const fullscreenTriggerRef = useRef<HTMLButtonElement>(null)
   const [exportOpen, setExportOpen] = useState(false)
   const [exportOpened, setExportOpened] = useState(false)
   if (exportOpen && !exportOpened) setExportOpened(true)
@@ -411,31 +462,30 @@ export function LogsPage() {
                 hasCustomWidths={hasCustomWidths}
                 onResetWidths={handleResetAllColumnWidths}
               />
-              <Button
-                variant='ghost'
-                size='icon'
+              <ToolbarIconButton
+                ref={fullscreenTriggerRef}
+                label='全屏显示'
                 onClick={() => void enterFullscreen()}
-                className='h-8 w-8'
-                aria-label='全屏显示'
               >
-                <Expand className='h-3.5 w-3.5' />
-              </Button>
-              <Button
-                variant='ghost'
-                size='icon'
-                onClick={() => void handleRefresh()}
-                className='h-8 w-8'
+                <Expand className='h-3.5 w-3.5' aria-hidden='true' />
+              </ToolbarIconButton>
+              <ToolbarIconButton
+                label='刷新日志'
                 disabled={isFullscreen}
-                aria-label='刷新'
+                onClick={() => void handleRefresh()}
               >
                 <RefreshCw
-                  className={cn('h-3.5 w-3.5', isRefreshing && 'animate-spin')}
+                  aria-hidden='true'
+                  className={cn(
+                    'h-3.5 w-3.5',
+                    isRefreshing && 'animate-spin motion-reduce:animate-none'
+                  )}
                 />
-              </Button>
+              </ToolbarIconButton>
               <div className='ml-1 flex items-center gap-1.5 border-l border-border/40 pl-2'>
                 {isAutoRefresh ? (
                   <span className='relative flex h-1.5 w-1.5'>
-                    <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75' />
+                    <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75 motion-reduce:animate-none' />
                     <span className='relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-500' />
                   </span>
                 ) : null}
@@ -478,12 +528,12 @@ export function LogsPage() {
         </div>
       </div>
       {detailOpened ? (
-        <Suspense fallback={null}>
+        <Suspense fallback={LAZY_FALLBACK}>
           <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
         </Suspense>
       ) : null}
       {exportOpened ? (
-        <Suspense fallback={null}>
+        <Suspense fallback={LAZY_FALLBACK}>
           <ExportDialog
             open={exportOpen}
             onOpenChange={setExportOpen}
@@ -493,9 +543,11 @@ export function LogsPage() {
           />
         </Suspense>
       ) : null}
-      {isFullscreen ? (
-        <Suspense fallback={null}>
+      {fullscreenOpened ? (
+        <Suspense fallback={LAZY_FALLBACK}>
           <LogsFullscreen
+            open={isFullscreen}
+            returnFocusRef={fullscreenTriggerRef}
             title={VIEW_TITLES.logs}
             filters={apiFilters}
             columnWidths={columnWidths}

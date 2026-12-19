@@ -756,6 +756,7 @@ async fn import(
             data["worker"] = w;
         }
     }
+    state.pool_stream.notify_proxy_change();
     json(StatusCode::OK, &ok(data))
 }
 
@@ -769,6 +770,7 @@ async fn geo_all(State(state): State<PanelState>, body: Body) -> Response {
     let only_enabled = body.get("only_enabled") != Some(&Value::Bool(false));
     let force = body.get("force") == Some(&Value::Bool(true));
     let r = c.svc.net.geo_all(&c.svc, only_enabled, force).await;
+    state.pool_stream.notify_proxy_change();
     json(StatusCode::OK, &ok(r))
 }
 
@@ -779,6 +781,7 @@ async fn probe_all(State(state): State<PanelState>) -> Response {
         Err(r) => return *r,
     };
     let r = c.svc.net.probe_all(&c.svc).await;
+    state.pool_stream.notify_proxy_change();
     json(StatusCode::OK, &ok(r))
 }
 
@@ -897,6 +900,7 @@ async fn put_config(State(state): State<PanelState>, body: Body) -> Response {
     if patch.get("ipv6_enabled").is_some_and(|v| !v.is_null()) && live {
         egress_out.extend(c.svc.egress.sync_ipv6().await);
     }
+    state.pool_stream.notify_proxy_change();
     cfg.insert("egress".into(), Value::Array(egress_out));
     json(StatusCode::OK, &ok(Value::Object(cfg)))
 }
@@ -996,6 +1000,7 @@ async fn update(
             }
         }
     }
+    state.pool_stream.notify_proxy_change();
     json(
         StatusCode::OK,
         &ok(json!({ "proxy": proxy, "workers": workers, "egress": egress })),
@@ -1044,6 +1049,7 @@ async fn probe_one(
     if r.get("ok") != Some(&Value::Bool(true)) {
         return not_found(r.get("error").and_then(Value::as_str).unwrap_or(""));
     }
+    state.pool_stream.notify_proxy_change();
     json(StatusCode::OK, &ok(r))
 }
 
@@ -1121,6 +1127,7 @@ async fn geo_one(
         timezones.push(json!({ "vm_id": vm_id, "applied": t["applied"], "timezone": t["timezone"], "reason": t["reason"] }));
     }
     drop(ctl);
+    state.pool_stream.notify_proxy_change();
     let mut data = r.as_object().cloned().unwrap_or_default();
     data.insert("timezones".into(), Value::Array(timezones));
     json(StatusCode::OK, &ok(Value::Object(data)))
@@ -1159,6 +1166,8 @@ async fn set_enabled(state: PanelState, meta: RequestMeta, on: bool) -> Response
     if c.svc.save(&ctl).await.is_err() {
         return crate::response::internal_error();
     }
+    drop(ctl);
+    state.pool_stream.notify_proxy_change();
     json(StatusCode::OK, &ok(proxy))
 }
 
@@ -1213,6 +1222,7 @@ async fn bind(
         .await
         .unwrap_or(Value::Null);
     let egress = c.svc.egress.follows(&vm_id, &bound_id).await;
+    state.pool_stream.notify_proxy_change();
     json(
         StatusCode::OK,
         &ok(json!({ "proxy": proxy, "worker": worker, "timezone": timezone, "egress": egress })),
@@ -1321,6 +1331,7 @@ async fn unbind(
     }
     drop(ctl);
     run_exit_actions(c.svc.egress.as_ref(), &out.egress).await;
+    state.pool_stream.notify_proxy_change();
     json(StatusCode::OK, &ok(proxy))
 }
 
@@ -1365,6 +1376,7 @@ async fn remove(
     }
     drop(ctl);
     run_exit_actions(c.svc.egress.as_ref(), &out.egress).await;
+    state.pool_stream.notify_proxy_change();
     json(StatusCode::OK, &ok(removed))
 }
 
@@ -1414,6 +1426,7 @@ async fn allocate(
     let worker = reload_if_running(&c.svc, status, &vm_id, HOLD_TAG_REBIND)
         .await
         .unwrap_or(Value::Null);
+    state.pool_stream.notify_proxy_change();
     json(
         StatusCode::OK,
         &ok(json!({ "proxy": proxy, "worker": worker, "timezone": timezone })),

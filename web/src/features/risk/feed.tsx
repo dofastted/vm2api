@@ -49,7 +49,10 @@ export function RiskFeed({
     return (
       <div className='space-y-2 p-4' aria-busy='true'>
         {Array.from({ length: 5 }).map((_, i) => (
-          <div key={i} className='h-11 animate-pulse rounded-lg bg-muted/60' />
+          <div
+            key={i}
+            className='h-11 animate-pulse rounded-lg bg-muted/60 motion-reduce:animate-none'
+          />
         ))}
       </div>
     )
@@ -81,6 +84,10 @@ export function RiskFeed({
         const u400Action =
           typeof row.errorDetails?.upstream_400_action === 'string'
             ? row.errorDetails.upstream_400_action
+            : ''
+        const autoRuleId =
+          typeof row.errorDetails?.auto_rule_id === 'string'
+            ? row.errorDetails.auto_rule_id
             : ''
         const clientSession = clientSessionLabel(row)
         const showIdentity =
@@ -126,13 +133,18 @@ export function RiskFeed({
                     title={
                       u400Action
                         ? formatUpstream400ActionLabel(
-                          u400Action,
-                          row.errorDetails
-                        )
+                            u400Action,
+                            row.errorDetails
+                          )
                         : undefined
                     }
                   >
                     {upstream400CategoryLabel(u400Category)}
+                  </span>
+                ) : null}
+                {autoRuleId ? (
+                  <span className='w-fit rounded-md bg-select-surface px-1.5 py-0.5 font-mono text-[11px] font-medium whitespace-nowrap text-select-fg'>
+                    自动规则 {autoRuleId}
                   </span>
                 ) : null}
               </span>

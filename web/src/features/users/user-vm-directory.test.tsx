@@ -1,8 +1,44 @@
 import type { ReactNode } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { UserVmRow } from '@/types/panel-users'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { UserVmRowsTable, VM_CHIP_LIMIT } from './user-vm-directory'
+import {
+  UserVmDirectory,
+  UserVmRowsTable,
+  VM_CHIP_LIMIT,
+} from './user-vm-directory'
+
+const vmTestMock = vi.hoisted(() => ({
+  enabled: false,
+  values: [] as unknown[],
+  cursor: 0,
+  dialogs: [] as { onOpenChange?: (open: boolean) => void }[],
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: ((init: unknown) => {
+      if (!vmTestMock.enabled) return actual.useState(init)
+      const i = vmTestMock.cursor++
+      if (!(i in vmTestMock.values)) {
+        vmTestMock.values[i] =
+          typeof init === 'function' ? (init as () => unknown)() : init
+      }
+      return [
+        vmTestMock.values[i],
+        (next: unknown) => {
+          vmTestMock.values[i] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(vmTestMock.values[i])
+              : next
+        },
+      ]
+    }) as typeof actual.useState,
+  }
+})
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({
@@ -15,6 +51,29 @@ vi.mock('@tanstack/react-router', () => ({
   getRouteApi: () => ({}),
 }))
 vi.mock('@/lib/api', () => ({ api: vi.fn() }))
+vi.mock('@/components/ui/dialog', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/dialog')>()
+  const Pass = ({ children }: { children?: ReactNode }) => <div>{children}</div>
+  return {
+    ...actual,
+    Dialog: ({
+      onOpenChange,
+      children,
+    }: {
+      open?: boolean
+      onOpenChange?: (open: boolean) => void
+      children?: ReactNode
+    }) => {
+      if (vmTestMock.enabled) vmTestMock.dialogs.push({ onOpenChange })
+      return <>{children}</>
+    },
+    DialogTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
+    DialogContent: Pass,
+    DialogHeader: Pass,
+    DialogTitle: Pass,
+    DialogDescription: Pass,
+  }
+})
 
 const vm = (id: string, extra: Record<string, unknown> = {}) => ({
   kind: 'vm' as const,
@@ -87,7 +146,17 @@ describe('user–VM directory rows', () => {
   it('renders Gemini environments without a VM detail link', () => {
     const html = render(rows.slice(3))
     expect(html).toContain('Gemini')
+    expect(html).toContain('<button')
+    expect(html).toContain('查看环境 ID')
     expect(html).not.toContain('data-vm="env-1"')
+  })
+
+  it('adds region landmark, caption, and scope="col" on directory table headers', () => {
+    const html = render(rows.slice(0, 1))
+    expect(html).toContain('role="region"')
+    expect(html).toContain('tabindex="0"')
+    expect(html).toContain('<caption')
+    expect(html.match(/scope="col"/g)?.length).toBe(4)
   })
 
   it('collapses VMs past the chip limit behind a +N toggle', () => {
@@ -106,5 +175,54 @@ describe('user–VM directory rows', () => {
     ])
     expect(html.match(/data-vm=/g)?.length).toBe(VM_CHIP_LIMIT)
     expect(html).toContain('+5')
+    expect(html).toMatch(
+      /<button[^>]*aria-label="\+5，展开其余虚拟机"[^>]*>.*<svg/s
+    )
+  })
+
+  it('adds touch-clickable sibling info buttons on standard VMs, overflow-visible inner table, and focusable wrappers on disabled pagination', () => {
+    const html = render(rows.slice(0, 1))
+    expect(html).toContain('aria-label="查看 vm-a1 详情与状态"')
+    expect(html).toContain('pointer-coarse:after:min-h-11')
+    expect(html).toContain('</a><button')
+    expect(html).not.toMatch(
+      /<a[^>]*data-vm="vm-a1"[^>]*>(?:(?!<\/a>)[\s\S])*<button/
+    )
+    expect(html).toContain('overflow-visible')
+    expect(html).not.toContain('打开虚拟机详情')
+
+    vmTestMock.enabled = true
+    vmTestMock.values = []
+    try {
+      const renderInteractive = (subset: UserVmRow[]) => {
+        vmTestMock.cursor = 0
+        vmTestMock.dialogs = []
+        return render(subset)
+      }
+      renderInteractive(rows.slice(0, 1))
+      vmTestMock.dialogs[0]?.onOpenChange?.(true)
+      expect(renderInteractive(rows.slice(0, 1))).toContain('打开虚拟机详情')
+
+      vmTestMock.values = []
+      renderInteractive(rows.slice(3))
+      vmTestMock.dialogs[0]?.onOpenChange?.(true)
+      expect(renderInteractive(rows.slice(3))).toContain('环境 ID：env-1')
+    } finally {
+      vmTestMock.enabled = false
+      vmTestMock.values = []
+    }
+
+    const qc = new QueryClient()
+    const dirHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <UserVmDirectory page={1} size={20} q='' onChange={() => {}} />
+      </QueryClientProvider>
+    )
+    expect(dirHtml).toMatch(
+      /<span[^>]*tabindex="0"[^>]*><button[^>]*disabled=""[^>]*aria-label="上一页"/
+    )
+    expect(dirHtml).toMatch(
+      /<span[^>]*tabindex="0"[^>]*><button[^>]*disabled=""[^>]*aria-label="下一页"/
+    )
   })
 })

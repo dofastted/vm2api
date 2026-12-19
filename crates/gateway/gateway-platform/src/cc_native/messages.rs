@@ -34,6 +34,9 @@ enum StagedMessage {
         directive: Box<SystemDirective>,
         extra_inline_blocks: Vec<Value>,
     },
+    /// Reminder block relocated out of a stripped `OfficialEnvBlock` (`messages[1]`) into the
+    /// nearest preceding `user` turn so `messages[1]` stays pure-control for CRAG `# Environment` rebuild.
+    FoldReminder(Value),
     CarryBreakpoint(CacheControlMark),
 }
 
@@ -174,6 +177,7 @@ fn staged_has_preceding_content(staged: &[StagedMessage]) -> bool {
                     .as_ref()
                     .is_some_and(|tc| tc.is_pure_output_control(&directive.text))
         }
+        StagedMessage::FoldReminder(_) => true,
         StagedMessage::CarryBreakpoint(_) => false,
     })
 }
@@ -359,6 +363,39 @@ pub(super) fn assemble_cc_messages(
             }
             DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock) => {
                 if is_shm_channel || !is_official_cc_inbound {
+                    let env_stripped =
+                        gateway_proto::body_prep::strip_official_env_section_from_directive(
+                            &dir.text,
+                        );
+                    let remaining = match strip_official_boilerplate_from_text(&env_stripped) {
+                        Some(cleaned) => cleaned,
+                        None => env_stripped,
+                    };
+                    let effective = remaining.trim();
+                    if effective.is_empty() {
+                        if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
+                            leading_mid_directives.push(pure_dir);
+                        }
+                        continue;
+                    }
+                    // Surgical `# Environment` stripping: preserve co-located non-environment
+                    // sections (e.g. `# MCP Server Instructions`, `# Language`, `# Advisor Tool`, Skills).
+                    let wrapped = ReminderWrapper::wrap_bare_idempotent(effective, true);
+                    if !wrapped.trim().is_empty() {
+                        let cc = if matches!(
+                            prompt_mode,
+                            CcPromptMode::Official | CcPromptMode::OfficialFull
+                        ) {
+                            None
+                        } else {
+                            dir.cache_control.as_ref()
+                        };
+                        leading_reminder_blocks.push(make_text_block_no_global_scope(
+                            wrapped,
+                            cc,
+                            default_ttl,
+                        ));
+                    }
                     if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
                         leading_mid_directives.push(pure_dir);
                     }
@@ -495,11 +532,73 @@ pub(super) fn assemble_cc_messages(
                     continue;
                 }
                 DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock)
-                | DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialAttributionBlock)
+                    if is_shm_channel || !is_official_cc_inbound =>
+                {
+                    let env_stripped =
+                        gateway_proto::body_prep::strip_official_env_section_from_directive(
+                            &dir.text,
+                        );
+                    let remaining = match strip_official_boilerplate_from_text(&env_stripped) {
+                        Some(cleaned) => cleaned,
+                        None => env_stripped,
+                    };
+                    let effective = remaining.trim();
+                    if effective.is_empty() {
+                        // #74 cascade guard + #4195 carry-over: never swallow per-turn
+                        // `output_config` or `cache_control` when stripping pure `# Environment`!
+                        if let Some(cc) = directive_cache_control(dir) {
+                            after_item_dirs
+                                .entry(idx)
+                                .or_default()
+                                .push(StagedMessage::CarryBreakpoint(cc));
+                        }
+                        if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
+                            after_item_dirs.entry(idx).or_default().push(
+                                StagedMessage::MidSystem {
+                                    directive: Box::new(pure_dir),
+                                    extra_inline_blocks: Vec::new(),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    // Surgical `# Environment` stripping on mixed `messages[1]` `role: "system"`
+                    // turns: drop ONLY `# Environment` / model / date / `<total_tokens>`, fold the
+                    // surviving non-environment sections (`# MCP Server Instructions`, `# Language`,
+                    // `# Advisor Tool`, deferred tools, Skills) into the preceding `user` turn as a
+                    // `<system-reminder>`, and keep `messages[1]` pure-control so CRAG rebuilds the
+                    // slot-aligned `# Environment` (with `caller_cwd`) in `messages[1]`!
+                    let wrapped = ReminderWrapper::wrap_bare_idempotent(effective, false);
+                    if !wrapped.trim().is_empty() {
+                        let cc = directive_cache_control(dir);
+                        let reminder_blk =
+                            make_text_block_no_global_scope(wrapped, cc.as_ref(), default_ttl);
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::FoldReminder(reminder_blk));
+                    } else if let Some(cc) = directive_cache_control(dir) {
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::CarryBreakpoint(cc));
+                    }
+                    if let Some(pure_dir) = stripped_directive_as_pure_control(dir) {
+                        after_item_dirs
+                            .entry(idx)
+                            .or_default()
+                            .push(StagedMessage::MidSystem {
+                                directive: Box::new(pure_dir),
+                                extra_inline_blocks: Vec::new(),
+                            });
+                    }
+                    continue;
+                }
+                DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialAttributionBlock)
                     if is_shm_channel || !is_official_cc_inbound =>
                 {
                     // #74 cascade guard + #4195 carry-over: never swallow per-turn
-                    // `output_config` or `cache_control` when stripping `# Environment`!
+                    // `output_config` or `cache_control` when stripping attribution!
                     if let Some(cc) = directive_cache_control(dir) {
                         after_item_dirs
                             .entry(idx)
@@ -935,6 +1034,9 @@ pub(super) fn assemble_cc_messages(
                     "content": wire_blocks,
                 }));
             }
+            StagedMessage::FoldReminder(blk) => {
+                fold_reminder_into_nearest_user(&mut out_messages, blk.clone());
+            }
             StagedMessage::CarryBreakpoint(mark) => {
                 attach_carried_breakpoint_to_out_messages(&mut out_messages, mark, default_ttl);
             }
@@ -964,11 +1066,7 @@ pub(super) fn assemble_cc_messages(
                     }
                     if allow_per_turn_control {
                         if let Some(cfg_val) = cleaned_out_cfg {
-                            out_messages.push(json!({
-                                "role": "system",
-                                "content": [],
-                                "output_config": cfg_val,
-                            }));
+                            push_pure_control_system(&mut out_messages, cfg_val);
                         }
                     }
                     continue;
@@ -985,11 +1083,7 @@ pub(super) fn assemble_cc_messages(
                     }
                     if allow_per_turn_control {
                         if let Some(cfg_val) = cleaned_out_cfg {
-                            out_messages.push(json!({
-                                "role": "system",
-                                "content": [],
-                                "output_config": cfg_val,
-                            }));
+                            push_pure_control_system(&mut out_messages, cfg_val);
                         }
                     }
                     continue;
@@ -1067,11 +1161,7 @@ pub(super) fn assemble_cc_messages(
                     // Preserve any valid `output_config` as a pure-control `content: []` turn (C3 Rule 3).
                     if allow_per_turn_control {
                         if let Some(cfg_val) = cleaned_out_cfg {
-                            out_messages.push(json!({
-                                "role": "system",
-                                "content": [],
-                                "output_config": cfg_val,
-                            }));
+                            push_pure_control_system(&mut out_messages, cfg_val);
                         }
                     }
                 }
@@ -1127,42 +1217,98 @@ fn find_next_non_pure_role(rest: &[StagedMessage]) -> Option<FlatRole> {
                 }
                 // Another non-empty MidSystem merges into the same system slot; keep looking ahead.
             }
-            StagedMessage::CarryBreakpoint(_) => continue,
+            StagedMessage::FoldReminder(_) | StagedMessage::CarryBreakpoint(_) => continue,
             _ => {}
         }
     }
     None
 }
 
-fn push_or_merge_non_directive_system(out_messages: &mut Vec<Value>, sys_msg: Value) {
+fn merge_output_config_into_system_msg(target: &mut Value, incoming_cfg: &Value) {
+    let Some(target_obj) = target.as_object_mut() else {
+        return;
+    };
+    match (
+        target_obj
+            .get_mut("output_config")
+            .and_then(Value::as_object_mut),
+        incoming_cfg.as_object(),
+    ) {
+        (Some(dst), Some(src)) => {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        _ => {
+            target_obj.insert("output_config".to_owned(), incoming_cfg.clone());
+        }
+    }
+}
+
+fn push_pure_control_system(out_messages: &mut Vec<Value>, cfg_val: Value) {
+    if let Some(last) = out_messages.last_mut() {
+        if last.get("role").and_then(Value::as_str) == Some("system") {
+            merge_output_config_into_system_msg(last, &cfg_val);
+            return;
+        }
+    }
+    out_messages.push(json!({
+        "role": "system",
+        "content": [],
+        "output_config": cfg_val,
+    }));
+}
+
+fn push_or_merge_non_directive_system(out_messages: &mut Vec<Value>, mut sys_msg: Value) {
     let mut trailing_pure = Vec::new();
     while out_messages.last().is_some_and(is_pure_control_wire_msg) {
         trailing_pure.push(out_messages.pop().unwrap());
     }
+    trailing_pure.reverse();
     if let Some(prev) = out_messages.last_mut() {
         if prev.get("role").and_then(Value::as_str) == Some("system")
             && !is_pure_control_wire_msg(prev)
         {
+            for p in &trailing_pure {
+                if let Some(cfg) = p.get("output_config") {
+                    merge_output_config_into_system_msg(prev, cfg);
+                }
+            }
             if let Some(new_blocks) = sys_msg.get("content").and_then(Value::as_array).cloned() {
                 if let Some(prev_blocks) = prev.get_mut("content").and_then(Value::as_array_mut) {
                     prev_blocks.extend(new_blocks);
                 }
             }
-            if let Some(cfg) = sys_msg.get("output_config").cloned() {
-                if let Some(pobj) = prev.as_object_mut() {
-                    pobj.insert("output_config".to_owned(), cfg);
-                }
+            if let Some(cfg) = sys_msg.get("output_config") {
+                merge_output_config_into_system_msg(prev, cfg);
             }
-            for p in trailing_pure.into_iter().rev() {
-                out_messages.push(p);
+            if prev.get("clear_at").is_none() {
+                if let Some(clear_at) = sys_msg.get("clear_at").cloned() {
+                    if let Some(pobj) = prev.as_object_mut() {
+                        pobj.insert("clear_at".to_owned(), clear_at);
+                    }
+                }
             }
             return;
         }
     }
-    out_messages.push(sys_msg);
-    for p in trailing_pure.into_iter().rev() {
-        out_messages.push(p);
+    if !trailing_pure.is_empty() {
+        // Fold preceding adjacent pure-control `output_config` into this non-empty `role: "system"`
+        // turn (with `sys_msg`'s own `output_config` taking precedence) so stripping `# Environment`
+        // ahead of a sibling `tool_addition` never leaves a dangling `content: []` system turn.
+        let own_cfg = sys_msg
+            .as_object_mut()
+            .and_then(|o| o.remove("output_config"));
+        for p in &trailing_pure {
+            if let Some(cfg) = p.get("output_config") {
+                merge_output_config_into_system_msg(&mut sys_msg, cfg);
+            }
+        }
+        if let Some(cfg) = own_cfg {
+            merge_output_config_into_system_msg(&mut sys_msg, &cfg);
+        }
     }
+    out_messages.push(sys_msg);
 }
 
 fn fold_reminder_into_nearest_user(out_messages: &mut Vec<Value>, reminder_block: Value) {

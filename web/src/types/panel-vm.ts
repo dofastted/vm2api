@@ -208,6 +208,19 @@ export type VmCodexCredits = {
   fetched_at?: string | number | null
 }
 
+/** Built-in `openai-degraded` plugin state for an OpenAI/Codex slot (`plugin_slot_states`). */
+export type OpenAiDegradationState = {
+  status: 'unknown' | 'normal' | 'degraded'
+  consecutive_degraded: number
+  last_probe_at?: string | null
+  last_probe_result?: 'normal' | 'degraded' | 'error' | null
+  last_probe_detail?: string | null
+  last_error?: string | null
+  last_error_at?: string | null
+  last_model?: string | null
+  last_action?: string | null
+}
+
 export type CragLicenseStatus = {
   status:
     | 'unlicensed'
@@ -818,6 +831,8 @@ export type Vm = {
     fetched_at?: string
   } | null
   codex_credits?: VmCodexCredits | null
+  /** OpenAI/Codex model degradation state reported by the `openai-degraded` plugin. */
+  openai_degradation?: OpenAiDegradationState | null
   /** 限额重置按钮。setup-token 标签但 scope 含 user:profile 时也为 true。 */
   can_claude_reset?: boolean
   claude_reset_credits?: {
@@ -1032,7 +1047,12 @@ export type Vm = {
    * Codex 会话上限快照；`session_active`/`session_max` 是它的扁平化镜像。
    * Claude 行不带这三项，会话占位看 `seats_*`。
    */
-  sessions?: { active?: number; max?: number }
+  sessions?: {
+    active?: number
+    max?: number
+    idle_min?: number
+    items?: SeatOccupant[]
+  }
   session_active?: number
   session_max?: number
   /** Warm-up ramp segment summary; null when the slot is not warming (codex rows are null). */
@@ -1103,6 +1123,12 @@ export type PoolSeatLive = {
   unavailable_reasons?: string[]
   /** 正在这台 VM 上执行的请求数（含无会话占位探测与 pin）。 */
   inflight?: number
+  /** 当前 60s 滑动窗口 RPM（来自 Rust 调度器实时快照）。 */
+  rpm?: number
+  /** 当前活跃会话数（Gemini / Codex 实时快照）。 */
+  active_sessions?: number
+  /** Rust 调度器当前生效权重等级（1–10，自动模式实时投影）。 */
+  weight_tier?: number
   /** 占着槽位的 session；旧帧可能没有。 */
   sessions?: SeatOccupant[]
 }

@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Ban, ShieldCheck, TextQuote } from 'lucide-react'
+import { useRef, useState } from 'react'
+import { Ban, Plus, ShieldCheck, TextQuote, Trash2 } from 'lucide-react'
 import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -81,8 +81,10 @@ export function RedactionPane({
   onChange: (next: Block) => void
 }) {
   const [ruleModes, setRuleModes] = useState<
-    Record<number, 'prefix' | 'regex'>
+    Record<string, 'prefix' | 'regex'>
   >({})
+  const ruleSeqRef = useRef(0)
+  const ruleIdsRef = useRef<string[]>([])
   const enabled = redaction.enabled === true
   const personal = redaction.personal !== false
   const kinds =
@@ -94,6 +96,12 @@ export function RedactionPane({
   const rules = Array.isArray(redaction.rules)
     ? (redaction.rules as Rule[])
     : []
+  while (ruleIdsRef.current.length < rules.length) {
+    ruleIdsRef.current.push(`rule-${++ruleSeqRef.current}`)
+  }
+  if (ruleIdsRef.current.length > rules.length) {
+    ruleIdsRef.current.length = rules.length
+  }
   const validation = validateRedactionDraft(redaction)
   const status = runtime.error
     ? '不可用，新请求会被阻断'
@@ -112,15 +120,15 @@ export function RedactionPane({
   }
 
   function removeRule(index: number) {
-    setRuleModes((current) => {
-      const next: Record<number, 'prefix' | 'regex'> = {}
-      for (const [rawKey, mode] of Object.entries(current)) {
-        const key = Number(rawKey)
-        if (key < index) next[key] = mode
-        else if (key > index) next[key - 1] = mode
-      }
-      return next
-    })
+    const removedKey = ruleIdsRef.current[index]
+    ruleIdsRef.current = ruleIdsRef.current.filter((_, at) => at !== index)
+    if (removedKey) {
+      setRuleModes((current) => {
+        const next = { ...current }
+        delete next[removedKey]
+        return next
+      })
+    }
     patch({
       rules: rules.filter((_, at) => at !== index),
     })
@@ -226,6 +234,9 @@ export function RedactionPane({
             <textarea
               aria-label='自定义敏感词'
               aria-invalid={!!validation.wordsError}
+              aria-describedby={
+                validation.wordsError ? 'redaction-words-error' : undefined
+              }
               rows={4}
               {...NO_AUTOFILL_INPUT_PROPS}
               value={
@@ -236,10 +247,14 @@ export function RedactionPane({
               onChange={(event) =>
                 patch({ words: event.target.value.split('\n') })
               }
-              className='w-full rounded-md border bg-transparent p-2 font-mono text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+              className='field-sizing-content max-h-80 min-h-24 w-full rounded-md border bg-transparent p-2 font-mono text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
             />
             {validation.wordsError ? (
-              <p role='alert' className='text-xs font-normal text-destructive'>
+              <p
+                id='redaction-words-error'
+                aria-live='polite'
+                className='text-xs font-normal text-destructive'
+              >
                 {validation.wordsError}
               </p>
             ) : null}
@@ -257,17 +272,23 @@ export function RedactionPane({
                 size='sm'
                 variant='outline'
                 disabled={rules.length >= REDACTION_RULE_LIMIT}
-                onClick={() =>
+                onClick={() => {
+                  ruleIdsRef.current.push(`rule-${++ruleSeqRef.current}`)
                   patch({
                     rules: [...rules, { kind: '', prefix: '', regex: '' }],
                   })
-                }
+                }}
               >
+                <Plus className='size-3.5' aria-hidden />
                 添加规则
               </Button>
             </div>
             {validation.rulesError ? (
-              <p role='alert' className='text-xs text-destructive'>
+              <p
+                id='redaction-rules-error'
+                aria-live='polite'
+                className='text-xs text-destructive'
+              >
                 {validation.rulesError}
               </p>
             ) : null}
@@ -278,15 +299,17 @@ export function RedactionPane({
             ) : (
               <ul className='space-y-2'>
                 {rules.map((rule, index) => {
+                  const ruleKey = ruleIdsRef.current[index] ?? `rule-${index}`
                   const mode: 'prefix' | 'regex' = rule.regex
                     ? 'regex'
                     : rule.prefix
                       ? 'prefix'
-                      : (ruleModes[index] ?? 'prefix')
+                      : (ruleModes[ruleKey] ?? 'prefix')
                   const rowError = validation.ruleErrors[index]
+                  const rowErrorId = `redaction-rule-${ruleKey}-error`
                   return (
                     <li
-                      key={index}
+                      key={ruleKey}
                       className='space-y-1.5 rounded-md border p-2'
                     >
                       <div className='grid gap-2 sm:grid-cols-[8rem_6rem_1fr_auto]'>
@@ -313,7 +336,7 @@ export function RedactionPane({
                                 : 'prefix'
                             setRuleModes((current) => ({
                               ...current,
-                              [index]: nextMode,
+                              [ruleKey]: nextMode,
                             }))
                             setRule(
                               index,
@@ -338,6 +361,7 @@ export function RedactionPane({
                         <input
                           aria-label={`规则 ${index + 1} 内容`}
                           aria-invalid={!!rowError}
+                          aria-describedby={rowError ? rowErrorId : undefined}
                           {...NO_AUTOFILL_INPUT_PROPS}
                           value={
                             mode === 'regex'
@@ -368,14 +392,20 @@ export function RedactionPane({
                         <Button
                           type='button'
                           size='sm'
-                          variant='ghost'
+                          variant='destructive-outline'
+                          aria-label={`删除规则 ${rule.kind || index + 1}`}
                           onClick={() => removeRule(index)}
                         >
+                          <Trash2 className='size-3.5' aria-hidden />
                           删除
                         </Button>
                       </div>
                       {rowError ? (
-                        <p role='alert' className='text-xs text-destructive'>
+                        <p
+                          id={rowErrorId}
+                          aria-live='polite'
+                          className='text-xs text-destructive'
+                        >
                           {rowError}
                         </p>
                       ) : null}
@@ -402,6 +432,9 @@ export function RedactionPane({
           <textarea
             aria-label='放行名单'
             aria-invalid={!!validation.allowError}
+            aria-describedby={
+              validation.allowError ? 'redaction-allow-error' : undefined
+            }
             rows={4}
             {...NO_AUTOFILL_INPUT_PROPS}
             value={
@@ -412,10 +445,14 @@ export function RedactionPane({
             onChange={(event) =>
               patch({ allow: event.target.value.split('\n') })
             }
-            className='w-full rounded-md border bg-transparent p-2 font-mono text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+            className='field-sizing-content max-h-80 min-h-24 w-full rounded-md border bg-transparent p-2 font-mono text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
           />
           {validation.allowError ? (
-            <p role='alert' className='text-xs text-destructive'>
+            <p
+              id='redaction-allow-error'
+              aria-live='polite'
+              className='text-xs text-destructive'
+            >
               {validation.allowError}
             </p>
           ) : null}

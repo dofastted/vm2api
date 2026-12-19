@@ -261,6 +261,9 @@
     "panel"
    ],
    "tables": [
+    "plugin_runs",
+    "plugin_slot_states",
+    "plugins",
     "settings"
    ],
    "node_paths": [
@@ -275,6 +278,7 @@
     "vm2-catalog"
    ],
    "web_features": [
+    "plugins",
     "settings",
     "specs",
     "models"
@@ -299,6 +303,7 @@
     "refusal_guards",
     "refusal_session_blocks",
     "risk_device_aliases",
+    "risk_dynamic_rules",
     "usage_dashboard_aggregation_watermark",
     "usage_dashboard_daily",
     "usage_dashboard_daily_users",

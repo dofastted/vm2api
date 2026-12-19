@@ -15,7 +15,7 @@ pub const REFUSAL_DEVICE_BLOCK_SETTING: &str = "refusal_device_block_enabled";
 pub const REFUSAL_SESSION_BLOCK_SETTING: &str = "refusal_session_block_enabled";
 pub const RISK_AUDIT_SETTING: &str = "risk_audit_policy";
 pub const REFUSAL_SIMILARITY_CHOICES: [f64; 4] = [80.0, 85.0, 90.0, 95.0];
-pub const DEFAULT_BAN_STEPS: [i64; 3] = [10, 30, 60];
+pub const DEFAULT_BAN_STEPS: [i64; 4] = [10, 30, 1440, 0];
 pub const MAX_TIMED_BAN_MINUTES: i64 = 60;
 pub const DEFAULT_COMMERCIAL_400_PRESET: &str = "commercial_warn";
 const COPY_PRESETS: &[&str] = &[
@@ -48,6 +48,8 @@ pub fn default_risk_policy() -> Object {
         .num("model_margin", 0.05)
         .bool("commercial_400_notice_enabled", false)
         .str("commercial_400_preset", DEFAULT_COMMERCIAL_400_PRESET)
+        .bool("hard_rules_enabled", true)
+        .bool("auto_backfill_enabled", true)
         .done()
     else {
         unreachable!("object literal")
@@ -55,19 +57,25 @@ pub fn default_risk_policy() -> Object {
     o
 }
 
-/// `timedBanSteps(steps)` over JS values: a non-array / empty list is the default ladder, a
-/// non-positive or non-integer step becomes the longest earlier step (or 60).
+/// `timedBanSteps(steps)` over JS values: a non-array / empty list is the default ladder
+/// `[10, 30, 1440, 0]`; a trailing `0` denotes permanent ban and is preserved, while other
+/// non-positive or non-integer steps become the longest earlier step (or 60).
 pub fn timed_ban_steps(steps: Option<&Value>) -> Vec<i64> {
     let list: Vec<f64> = match steps {
         Some(Value::Array(a)) if !a.is_empty() => a.iter().map(to_number).collect(),
         _ => DEFAULT_BAN_STEPS.iter().map(|&n| n as f64).collect(),
     };
+    let last_idx = list.len().saturating_sub(1);
     let mut longest = 0i64;
     list.iter()
-        .map(|&n| {
+        .enumerate()
+        .map(|(i, &n)| {
             if n.is_finite() && n.fract() == 0.0 && n > 0.0 {
-                longest = longest.max(n as i64);
-                n as i64
+                let mins = (n as i64).min(525_600);
+                longest = longest.max(mins);
+                mins
+            } else if n == 0.0 && i == last_idx {
+                0
             } else if longest > 0 {
                 longest
             } else {
@@ -77,7 +85,7 @@ pub fn timed_ban_steps(steps: Option<&Value>) -> Vec<i64> {
         .collect()
 }
 
-/// `banMinutesFor(steps, violations)` (1-based; always > 0).
+/// `banMinutesFor(steps, violations)` (1-based; `0` means permanent ban).
 pub fn ban_minutes_for(steps: Option<&Value>, violations: f64) -> i64 {
     let timed = timed_ban_steps(steps);
     let v = if violations.is_nan() || violations == 0.0 {
@@ -179,6 +187,11 @@ pub fn refusal_guard_policy(
         };
         audit.set_units(k.clone(), v);
     }
+    for extra in ["session_block_minutes", "hard_rules"] {
+        if let Some(v) = stored.get(extra).filter(|v| !v.is_nullish()) {
+            audit.set(extra, v.clone());
+        }
+    }
     let risk_audit = if validate_risk_policy(&Value::Object(audit.clone())).is_empty() {
         let steps = timed_ban_steps(audit.get("ban_steps"));
         audit.set(
@@ -231,7 +244,7 @@ pub fn normalize_session_block_copy_preset(value: Option<&Value>) -> Option<&'st
 
 static TOOL_NAME_RE: Re = Re::new(r"^[\w.:-]{1,120}$", "");
 static GENERIC_PHRASE_RE: Re = Re::new(r"^(?:api error|session|400错误)$", "i");
-static POOL_ID_RE: Re = Re::new(r"^pool_[a-f0-9]{8}$", "");
+static POOL_ID_RE: Re = Re::new(r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,63}$", "");
 static ROUTE_TARGET_RE: Re = Re::new(r"^[\w.:[\]+/-]{0,120}$", "");
 
 fn is_int(v: &Value) -> Option<f64> {
@@ -260,10 +273,7 @@ pub fn validate_risk_policy(policy: &Value) -> Vec<String> {
         _ => false,
     };
     if !steps_ok {
-        problems.push(
-            "封禁阶梯必须为非递减的整数分钟，最多十级；不设永久封禁（旧的末项 0 按前一级时长处理）"
-                .into(),
-        );
+        problems.push("封禁阶梯必须为非递减的整数分钟，最多十级；末项可为 0 表示永久封禁".into());
     }
     let tools_ok = match p.get("blocked_tools") {
         Some(Value::Array(rules)) if rules.len() <= 100 => !rules.iter().any(|rule| {
@@ -323,6 +333,54 @@ pub fn validate_risk_policy(policy: &Value) -> Vec<String> {
     if let Some(v) = p.get("commercial_400_preset") {
         if normalize_session_block_copy_preset(Some(v)).is_none() {
             problems.push("commercial_400_preset 必须是内置文案预设之一".into());
+        }
+    }
+    if let Some(v) = p.get("session_block_minutes") {
+        if !matches!(is_int(v), Some(n) if (1.0..=525_600.0).contains(&n)) {
+            problems.push("session_block_minutes 必须是 1～525600 的整数".into());
+        }
+    }
+    if let Some(v) = p.get("hard_rules_enabled") {
+        if !matches!(v, Value::Bool(_)) {
+            problems.push("hard_rules_enabled 必须是布尔".into());
+        }
+    }
+    if let Some(v) = p.get("auto_backfill_enabled") {
+        if !matches!(v, Value::Bool(_)) {
+            problems.push("auto_backfill_enabled 必须是布尔".into());
+        }
+    }
+    if let Some(v) = p.get("hard_rules") {
+        match v {
+            Value::Object(hr) => {
+                for key in [
+                    "distill_enabled",
+                    "nsfw_enabled",
+                    "malicious_enabled",
+                    "rpm_enabled",
+                    "concurrency_enabled",
+                    "duplicate_enabled",
+                ] {
+                    if let Some(flag) = hr.get(key) {
+                        if !matches!(flag, Value::Bool(_)) {
+                            problems.push(format!("hard_rules.{key} 必须是布尔"));
+                        }
+                    }
+                }
+                for (key, min, max) in [
+                    ("max_rpm", 0.0, 1_000_000.0),
+                    ("max_concurrency", 0.0, 100_000.0),
+                    ("duplicate_window_sec", 0.0, 86_400.0),
+                    ("duplicate_max_repeats", 0.0, 10_000.0),
+                ] {
+                    if let Some(num) = hr.get(key) {
+                        if !matches!(is_int(num), Some(n) if (min..=max).contains(&n)) {
+                            problems.push(format!("hard_rules.{key} 必须是 {min}～{max} 的整数"));
+                        }
+                    }
+                }
+            }
+            _ => problems.push("hard_rules 必须是对象".into()),
         }
     }
     problems
@@ -386,7 +444,122 @@ pub fn apply_refusal_guard_patch(body: &Value) -> Result<Vec<(&'static str, Valu
                     .unwrap_or(DEFAULT_COMMERCIAL_400_PRESET),
             ),
         );
+        out.set(
+            "hard_rules_enabled",
+            Value::Bool(!matches!(
+                r.get("hard_rules_enabled"),
+                Some(Value::Bool(false))
+            )),
+        );
+        out.set(
+            "auto_backfill_enabled",
+            Value::Bool(!matches!(
+                r.get("auto_backfill_enabled"),
+                Some(Value::Bool(false))
+            )),
+        );
         writes.push((RISK_AUDIT_SETTING, Value::Object(out)));
     }
     Ok(writes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_four_tier_ban_steps_preserve_trailing_zero_and_1440() {
+        assert_eq!(DEFAULT_BAN_STEPS, [10, 30, 1440, 0]);
+        assert_eq!(timed_ban_steps(None), vec![10, 30, 1440, 0]);
+        let custom = Value::Array(vec![
+            Value::Number(10.0),
+            Value::Number(30.0),
+            Value::Number(1440.0),
+            Value::Number(0.0),
+        ]);
+        assert_eq!(timed_ban_steps(Some(&custom)), vec![10, 30, 1440, 0]);
+        assert_eq!(ban_minutes_for(Some(&custom), 1.0), 10);
+        assert_eq!(ban_minutes_for(Some(&custom), 2.0), 30);
+        assert_eq!(ban_minutes_for(Some(&custom), 3.0), 1440);
+        assert_eq!(ban_minutes_for(Some(&custom), 4.0), 0);
+        assert_eq!(ban_minutes_for(Some(&custom), 9.0), 0);
+
+        let pol = refusal_guard_policy(None, &|_| None);
+        assert_eq!(pol.ban_steps(), vec![10.0, 30.0, 1440.0, 0.0]);
+        assert_eq!(
+            pol.risk_audit.get("hard_rules_enabled"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            pol.risk_audit.get("auto_backfill_enabled"),
+            Some(&Value::Bool(true))
+        );
+    }
+
+    #[test]
+    fn validate_and_patch_accept_custom_pool_id_and_hard_rules() {
+        let mut policy = default_risk_policy();
+        policy.set("downgrade_pool", vs("pool_jev_safe"));
+        policy.set("hard_rules_enabled", Value::Bool(false));
+        policy.set("auto_backfill_enabled", Value::Bool(false));
+        policy.set(
+            "hard_rules",
+            Obj::new()
+                .bool("distill_enabled", true)
+                .bool("nsfw_enabled", true)
+                .bool("malicious_enabled", true)
+                .bool("rpm_enabled", true)
+                .bool("concurrency_enabled", true)
+                .bool("duplicate_enabled", true)
+                .num("max_rpm", 120.0)
+                .num("max_concurrency", 16.0)
+                .num("duplicate_window_sec", 60.0)
+                .num("duplicate_max_repeats", 5.0)
+                .done(),
+        );
+        let pv = Value::Object(policy);
+        assert!(
+            validate_risk_policy(&pv).is_empty(),
+            "{:?}",
+            validate_risk_policy(&pv)
+        );
+
+        let patch = Obj::new().set("risk_audit", pv).done();
+        let writes = apply_refusal_guard_patch(&patch).expect("valid patch");
+        let stored = writes
+            .iter()
+            .find(|(k, _)| *k == RISK_AUDIT_SETTING)
+            .map(|(_, v)| v.clone())
+            .expect("risk_audit write");
+        assert_eq!(stored.get("hard_rules_enabled"), Some(&Value::Bool(false)));
+        assert_eq!(
+            stored.get("auto_backfill_enabled"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(stored.get("downgrade_pool"), Some(&vs("pool_jev_safe")));
+        let loaded = refusal_guard_policy(None, &|k| {
+            writes
+                .iter()
+                .find(|(wk, _)| *wk == k)
+                .map(|(_, v)| v.clone())
+        });
+        assert_eq!(loaded.ban_steps(), vec![10.0, 30.0, 1440.0, 0.0]);
+        assert_eq!(
+            loaded.risk_audit.get("hard_rules_enabled"),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(
+            loaded.risk_audit.get("auto_backfill_enabled"),
+            Some(&Value::Bool(false))
+        );
+        assert!(loaded.risk_audit.get("hard_rules").is_some());
+
+        // Reject invalid hard_rules_enabled, auto_backfill_enabled, and invalid pool id
+        let mut bad = default_risk_policy();
+        bad.set("hard_rules_enabled", vs("yes"));
+        bad.set("auto_backfill_enabled", vs("no"));
+        bad.set("downgrade_pool", vs("-bad pool"));
+        let errs = validate_risk_policy(&Value::Object(bad));
+        assert!(errs.len() >= 3, "{errs:?}");
+    }
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { format, subDays } from 'date-fns'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { RepriceResult } from '@/types/panel-pricing'
@@ -40,26 +40,22 @@ export function RepriceDialog({
   const qc = useQueryClient()
   const [range, setRange] = useState(defaultRange)
   const [result, setResult] = useState<RepriceResult | null>(null)
+  const [formError, setFormError] = useState<{
+    field: 'since' | 'until' | 'both'
+    message: string
+  } | null>(null)
+  const sinceRef = useRef<HTMLInputElement>(null)
+  const untilRef = useRef<HTMLInputElement>(null)
 
   const reprice = useMutation({
-    mutationFn: () => {
-      const since = new Date(range.since)
-      const until = new Date(range.until)
-      if (
-        !Number.isFinite(since.getTime()) ||
-        !Number.isFinite(until.getTime())
-      ) {
-        throw new Error('时间无效')
-      }
-      if (since >= until) throw new Error('起始时间必须早于结束时间')
-      return api<RepriceResult>('/api/panel/pricing/reprice', {
+    mutationFn: ({ since, until }: { since: Date; until: Date }) =>
+      api<RepriceResult>('/api/panel/pricing/reprice', {
         method: 'POST',
         body: JSON.stringify({
           since: since.toISOString(),
           until: until.toISOString(),
         }),
-      })
-    },
+      }),
     onSuccess: async (data) => {
       setResult(data)
       toast.success(
@@ -70,11 +66,43 @@ export function RepriceDialog({
     onError: (error: Error) => toast.error(error.message),
   })
 
+  function handleSubmit() {
+    if (reprice.isPending) return
+    const since = new Date(range.since)
+    const until = new Date(range.until)
+    if (!Number.isFinite(since.getTime())) {
+      setFormError({ field: 'since', message: '起始时间无效' })
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => sinceRef.current?.focus())
+      }
+      return
+    }
+    if (!Number.isFinite(until.getTime())) {
+      setFormError({ field: 'until', message: '结束时间无效' })
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => untilRef.current?.focus())
+      }
+      return
+    }
+    if (since >= until) {
+      setFormError({ field: 'both', message: '起始时间必须早于结束时间' })
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => sinceRef.current?.focus())
+      }
+      return
+    }
+    setFormError(null)
+    reprice.mutate({ since, until })
+  }
+
   return (
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) setResult(null)
+        if (!next) {
+          setResult(null)
+          setFormError(null)
+        }
         onOpenChange(next)
       }}
     >
@@ -86,71 +114,107 @@ export function RepriceDialog({
             与倍率不动。
           </DialogDescription>
         </DialogHeader>
-        <div className='grid gap-3 sm:grid-cols-2'>
-          <div className='space-y-1.5'>
-            <Label htmlFor='reprice-since'>起始</Label>
-            <Input
-              id='reprice-since'
-              type='datetime-local'
-              value={range.since}
-              onChange={(e) =>
-                setRange((prev) => ({ ...prev, since: e.target.value }))
-              }
-            />
+        <form
+          noValidate
+          autoComplete='off'
+          className='space-y-4'
+          onSubmit={(e) => {
+            e.preventDefault()
+            handleSubmit()
+          }}
+        >
+          <div className='grid gap-3 sm:grid-cols-2'>
+            <div className='space-y-1.5'>
+              <Label htmlFor='reprice-since'>起始</Label>
+              <Input
+                ref={sinceRef}
+                id='reprice-since'
+                type='datetime-local'
+                aria-invalid={
+                  formError?.field === 'since' || formError?.field === 'both'
+                    ? true
+                    : undefined
+                }
+                aria-describedby={formError ? 'reprice-form-error' : undefined}
+                value={range.since}
+                onChange={(e) => {
+                  setFormError(null)
+                  setRange((prev) => ({ ...prev, since: e.target.value }))
+                }}
+              />
+            </div>
+            <div className='space-y-1.5'>
+              <Label htmlFor='reprice-until'>结束</Label>
+              <Input
+                ref={untilRef}
+                id='reprice-until'
+                type='datetime-local'
+                aria-invalid={
+                  formError?.field === 'until' || formError?.field === 'both'
+                    ? true
+                    : undefined
+                }
+                aria-describedby={formError ? 'reprice-form-error' : undefined}
+                value={range.until}
+                onChange={(e) => {
+                  setFormError(null)
+                  setRange((prev) => ({ ...prev, until: e.target.value }))
+                }}
+              />
+            </div>
           </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='reprice-until'>结束</Label>
-            <Input
-              id='reprice-until'
-              type='datetime-local'
-              value={range.until}
-              onChange={(e) =>
-                setRange((prev) => ({ ...prev, until: e.target.value }))
-              }
-            />
-          </div>
-        </div>
-        {result ? (
-          <dl className='grid grid-cols-2 gap-2 rounded-lg border bg-muted/40 p-3 text-sm'>
-            <div>
-              <dt className='text-xs text-muted-foreground'>处理行</dt>
-              <dd className='font-mono tabular-nums'>{result.rows}</dd>
-            </div>
-            <div>
-              <dt className='text-xs text-muted-foreground'>改写</dt>
-              <dd className='font-mono tabular-nums'>{result.changed}</dd>
-            </div>
-            <div>
-              <dt className='text-xs text-muted-foreground'>仍未定价</dt>
-              <dd className='font-mono tabular-nums'>
-                {result.still_unpriced}
-              </dd>
-            </div>
-            <div>
-              <dt className='text-xs text-muted-foreground'>差额 USD</dt>
-              <dd className='font-mono tabular-nums'>
-                {result.delta_usd > 0 ? '+' : ''}
-                {fmtUsd(result.delta_usd, 4)}
-              </dd>
-            </div>
-          </dl>
-        ) : null}
-        <DialogFooter>
-          <Button
-            type='button'
-            variant='outline'
-            onClick={() => onOpenChange(false)}
-          >
-            关闭
-          </Button>
-          <Button
-            type='button'
-            disabled={reprice.isPending}
-            onClick={() => reprice.mutate()}
-          >
-            {reprice.isPending ? '重算中…' : '开始重算'}
-          </Button>
-        </DialogFooter>
+          {formError ? (
+            <p
+              id='reprice-form-error'
+              role='alert'
+              className='text-xs text-destructive'
+            >
+              {formError.message}
+            </p>
+          ) : null}
+          {result ? (
+            <dl className='grid grid-cols-2 gap-2 rounded-lg border bg-muted/40 p-3 text-sm'>
+              <div>
+                <dt className='text-xs text-muted-foreground'>处理行</dt>
+                <dd className='font-mono tabular-nums'>{result.rows}</dd>
+              </div>
+              <div>
+                <dt className='text-xs text-muted-foreground'>改写</dt>
+                <dd className='font-mono tabular-nums'>{result.changed}</dd>
+              </div>
+              <div>
+                <dt className='text-xs text-muted-foreground'>仍未定价</dt>
+                <dd className='font-mono tabular-nums'>
+                  {result.still_unpriced}
+                </dd>
+              </div>
+              <div>
+                <dt className='text-xs text-muted-foreground'>差额 USD</dt>
+                <dd className='font-mono tabular-nums'>
+                  {result.delta_usd > 0 ? '+' : ''}
+                  {fmtUsd(result.delta_usd, 4)}
+                </dd>
+              </div>
+            </dl>
+          ) : null}
+          <DialogFooter>
+            <Button
+              type='button'
+              variant='outline'
+              disabled={reprice.isPending}
+              onClick={() => onOpenChange(false)}
+            >
+              关闭
+            </Button>
+            <Button
+              type='submit'
+              loading={reprice.isPending}
+              disabled={reprice.isPending}
+            >
+              开始重算
+            </Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   )

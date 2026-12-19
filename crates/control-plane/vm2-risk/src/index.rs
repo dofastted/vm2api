@@ -230,6 +230,11 @@ fn guard_from_row(r: &Row) -> (GuardRecord, Option<Vec<u32>>) {
         expires_at: r
             .get::<_, Option<String>>("expires_at")
             .filter(|e| !e.is_empty()),
+        chunk_signatures: r
+            .try_get::<_, Option<String>>("chunk_signatures")
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty()),
     };
     let sig = decode_signature(r.get::<_, Option<&str>>("signature"));
     (rec, sig)

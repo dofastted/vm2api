@@ -97,6 +97,8 @@ export function keyLimitsPayload(
   if (isAdmin) body.category = draft.category
 
   // 权限分层、属主、多端点与多 Gemini 环境授权（仅管理员可配）
+  const effectiveGroupType =
+    poolBindingMode === 'strict_pool' ? 'all' : groupTypeOf(draft.group_type)
   if (isAdmin && draft.permission_tier !== undefined) {
     body.permission_tier = draft.permission_tier
   }
@@ -105,10 +107,17 @@ export function keyLimitsPayload(
     body.owner_id = owner || null
   }
   if (isAdmin && draft.allowed_endpoints !== undefined) {
-    body.allowed_endpoints = dedupeIds(draft.allowed_endpoints)
+    body.allowed_endpoints =
+      allowsEndpoint && effectiveGroupType !== 'gemini'
+        ? dedupeIds(draft.allowed_endpoints)
+        : []
   }
   if (isAdmin && draft.allowed_gemini_envs !== undefined) {
-    body.allowed_gemini_envs = dedupeIds(draft.allowed_gemini_envs)
+    body.allowed_gemini_envs =
+      !isApi &&
+      (effectiveGroupType === 'all' || effectiveGroupType === 'gemini')
+        ? dedupeIds(draft.allowed_gemini_envs)
+        : []
   }
   if (isAdmin && draft.device_id_trust !== undefined) {
     body.device_id_trust =
@@ -144,9 +153,13 @@ export function keyLimitsPayload(
     body.group_type = 'all'
     body.allowed_vms = []
   } else {
-    const group_type = groupTypeOf(draft.group_type)
+    const group_type = effectiveGroupType
+    const keepResourceAllVms =
+      group_type === 'all' && draft.permission_tier === 'resource'
     const allowed_vms =
-      group_type === 'all' || group_type === 'gemini'
+      isApi ||
+      group_type === 'gemini' ||
+      (group_type === 'all' && !keepResourceAllVms)
         ? []
         : dedupeIds(draft.allowed_vms)
     const rawDefault = hasPoolConfig
