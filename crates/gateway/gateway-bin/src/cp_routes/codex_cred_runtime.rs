@@ -1502,6 +1502,7 @@ impl GatewaySlotCredRuntime {
                     .await);
             }
         };
+        self.check_grant(vm_id, &account)?;
         let latest = read_codex_accounts(&self.project_root, vm_id)
             .into_iter()
             .next()
@@ -1631,8 +1632,12 @@ impl GatewaySlotCredRuntime {
         vm_id: &str,
         tokens: &ParsedCodexTokens,
         source: &str,
-        replace_credentials: bool,
+        refresh: Option<&scheduler_proto::CodexGrant>,
     ) -> Result<Value, CodexCredError> {
+        let replace_credentials = refresh.is_none();
+        if let Some(request) = refresh {
+            self.check_grant(vm_id, request)?;
+        }
         // A refresh already holds this mutex across the exchange. Replacement
         // takes it here through the file, VM and runtime-row commit.
         let _guard = if replace_credentials {
@@ -2576,7 +2581,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             expires_at,
             ..Default::default()
         };
-        self.commit_codex_tokens(vm_id, &tokens, "codex-oauth", true)
+        self.commit_codex_tokens(vm_id, &tokens, "codex-oauth", None)
             .await
     }
 
@@ -2646,7 +2651,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("codex-import");
-        self.commit_codex_tokens(vm_id, &tokens, load_source, true)
+        self.commit_codex_tokens(vm_id, &tokens, load_source, None)
             .await
     }
 
@@ -2665,7 +2670,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             return Err(CodexCredError::new(400, "vm_required", "vm_id required"));
         }
         let tokens = parse_codex_import_tokens(body)?;
-        self.commit_codex_tokens(vm_id, &tokens, "codex-edit", true)
+        self.commit_codex_tokens(vm_id, &tokens, "codex-edit", None)
             .await
     }
 
@@ -2771,7 +2776,7 @@ impl GatewaySlotCredRuntime {
         };
 
         let mut out = self
-            .commit_codex_tokens(vm_id, &tokens, "codex-refresh", false)
+            .commit_codex_tokens(vm_id, &tokens, "codex-refresh", Some(&account))
             .await?;
         if let Some(ref refresher) = self.codex_per_slot_refresher {
             refresher.record_rotation(vm_id, &tokens.access_token);
@@ -3634,11 +3639,11 @@ pub(crate) mod tests {
             ..Default::default()
         };
         if !success {
-            rt.commit_codex_tokens(id, &tokens(Some("fake-a")), "codex-import", true)
+            rt.commit_codex_tokens(id, &tokens(Some("fake-a")), "codex-import", None)
                 .await
                 .unwrap();
         }
-        rt.commit_codex_tokens(id, &tokens(owner), "codex-edit", true)
+        rt.commit_codex_tokens(id, &tokens(owner), "codex-edit", None)
             .await
             .unwrap();
         let store = Vm2Store::from_gateway(&rt.gateway_store);
@@ -3659,7 +3664,7 @@ pub(crate) mod tests {
                     .into_parts();
             }
             let _ = rt
-                .commit_codex_tokens(id, &tokens(initial), "codex-refresh", false)
+                .commit_codex_tokens(id, &tokens(initial), "codex-refresh", Some(&request))
                 .await;
         } else {
             rt.handle_shared_refresh_error(id, request, "reauth_required", 401, "fake revoked")

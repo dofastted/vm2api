@@ -23,6 +23,13 @@ async fn extra4703_grant_nodes() {
     }
 }
 
+#[tokio::test]
+async fn extra4703_grant_late_success() {
+    let _guard = PG_SLOT.lock().await;
+    let _pg = fresh_database(CLOCK_T0).await;
+    late_grant("fake-late-success", Some("fake-b"), true).await;
+}
+
 #[test]
 fn same_account_new_grant_drops_late_stream() {
     let mut vm = codex_vm_with_account("fake-b");

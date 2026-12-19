@@ -2232,7 +2232,7 @@ impl FailoverRunner {
                                 codex_401_refreshed = true;
                                 match tokio::time::timeout_at(
                                     tokio::time::Instant::from_std(deadline),
-                                    self.refresh_codex_per_slot_if_eligible(vm),
+                                    self.refresh_codex_per_slot_if_eligible(vm, &node.codex_grant),
                                 )
                                 .await
                                 {

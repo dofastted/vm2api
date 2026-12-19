@@ -386,7 +386,8 @@ pub(super) async fn execute_codex_account_op_with_failover(
                         replayed_401_refresh = true;
                         match tokio::time::timeout_at(
                             action_deadline,
-                            dp.failover.refresh_codex_per_slot_if_eligible(&vm),
+                            dp.failover
+                                .refresh_codex_per_slot_if_eligible(&vm, &node.codex_grant),
                         )
                         .await
                         {

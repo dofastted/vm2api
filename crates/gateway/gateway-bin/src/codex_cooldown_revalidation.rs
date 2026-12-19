@@ -346,12 +346,13 @@ fn quota_telemetry_from_sample(
 /// Push a revalidated probe sample into the scheduler node state. `unrest` only drops the
 /// penalty; the quota reading that closed the gate stays in memory and a cleared slot gets no
 /// traffic to refresh it. Returns whether the engine accepted an update.
+#[cfg(test)]
 fn push_fresh_quota_sample(
     engine: &SchedulerEngine,
     node_key: NodeKey,
     sample: &QuotaSample,
 ) -> bool {
-    push_quota_sample(engine, node_key, sample, Default::default(), None)
+    push_quota_sample(engine, node_key, sample, Default::default(), None, None)
 }
 
 fn push_quota_sample(
@@ -360,6 +361,7 @@ fn push_quota_sample(
     sample: &QuotaSample,
     future: [Option<scheduler_proto::codex_quota::FutureClamp>; 5],
     seed_origin: Option<scheduler_proto::codex_quota::QuotaOrigin>,
+    grant: Option<&scheduler_proto::CodexGrant>,
 ) -> bool {
     // Not owned by the Rust dataplane: the control-plane telemetry carries the dynamic Codex
     // quota itself, a second writer would only race it.
@@ -373,12 +375,14 @@ fn push_quota_sample(
     update.codex_seed_origin = seed_origin;
     let source = TelemetrySource::DataPlane;
     engine
-        .update_telemetry_from(
+        .update_telemetry_from_at(
             source,
             TelemetryBatchRequest {
                 source,
                 nodes: vec![update],
             },
+            engine.now_ms(),
+            grant,
         )
         .updated
         > 0
@@ -389,12 +393,13 @@ fn push_quota_sample(
 /// the control-plane telemetry omits dynamic quota (`omit_codex_dynamic`), so without this push
 /// the reading reaches vm.json and `codex_slot_runtime` but never the scheduler node; only live
 /// traffic headers would move it. `usage` is the persisted `build_codex_usage_view` shape.
-pub(crate) fn push_persisted_quota_reading(
+pub(crate) fn push_grant_quota_reading(
     engine: &SchedulerEngine,
     vm_id: &str,
     usage: &Value,
     credits: Option<&Value>,
     fetched_at_ms: i64,
+    grant: Option<&scheduler_proto::CodexGrant>,
 ) -> bool {
     let sample = QuotaSample {
         snapshot: usage.get("snapshot").filter(|v| v.is_object()).cloned(),
@@ -402,11 +407,25 @@ pub(crate) fn push_persisted_quota_reading(
         credits: credits.filter(|v| v.is_object()).cloned(),
         updated_at_ms: Some(fetched_at_ms),
     };
-    push_fresh_quota_sample(
+    push_quota_sample(
         engine,
         NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}")),
         &sample,
+        Default::default(),
+        None,
+        grant,
     )
+}
+
+#[cfg(test)]
+fn push_persisted_quota_reading(
+    engine: &SchedulerEngine,
+    vm_id: &str,
+    usage: &Value,
+    credits: Option<&Value>,
+    fetched_at_ms: i64,
+) -> bool {
+    push_grant_quota_reading(engine, vm_id, usage, credits, fetched_at_ms, None)
 }
 
 /// A probe sample carrying only the given standard windows, filed under their canonical roles
@@ -563,6 +582,7 @@ pub(crate) fn seed_scheduler_from_codex_slots_read(
                 sample,
                 picked.future.clone(),
                 Some(*origin),
+                None,
             );
         }
         if accepted {

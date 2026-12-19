@@ -1705,7 +1705,7 @@ pub(super) async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_
     .with_codex_runtime_persist_hook(Arc::new(move |ev| {
         persist_events_hook.lock().unwrap().push(ev);
     }))
-    .with_codex_per_slot_refresh_hook(Arc::new(move |_vm_id| {
+    .with_codex_per_slot_refresh_hook(Arc::new(move |_vm_id, _grant| {
         let calls = Arc::clone(&refresh_calls_hook);
         Box::pin(async move {
             calls.fetch_add(1, Ordering::SeqCst);

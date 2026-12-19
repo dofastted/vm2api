@@ -315,6 +315,7 @@ pub enum CodexAccessRefreshOutcome {
 pub type CodexPerSlotRefreshHook = Arc<
     dyn Fn(
             String,
+            scheduler_proto::CodexGrant,
         )
             -> std::pin::Pin<Box<dyn std::future::Future<Output = CodexAccessRefreshOutcome> + Send>>
         + Send
@@ -736,6 +737,7 @@ impl FailoverRunner {
     pub async fn refresh_codex_per_slot_if_eligible(
         &self,
         vm: &gateway_store::VmRuntimeRecord,
+        grant: &scheduler_proto::CodexGrant,
     ) -> CodexAccessRefreshOutcome {
         if self.codex_client.is_shared_target(vm) {
             return CodexAccessRefreshOutcome::Skipped {
@@ -747,7 +749,7 @@ impl FailoverRunner {
                 reason: CompactString::const_new("no_refresh_hook"),
             };
         };
-        hook(vm.vm_id.to_string()).await
+        hook(vm.vm_id.to_string(), grant.clone()).await
     }
 
     pub fn codex_client(&self) -> &Arc<CodexUdsClient> {
