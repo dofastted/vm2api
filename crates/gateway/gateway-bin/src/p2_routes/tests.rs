@@ -1222,3 +1222,357 @@ fn codex_account_ref_prefers_vm_id_over_chatgpt_account_id() {
     let both_empty = VmRuntimeRecord::default();
     assert_eq!(codex_account_ref(&both_empty), "");
 }
+
+#[tokio::test]
+async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and_resource_pins() {
+    use crate::handover::{GatewayRole, HandoverCoordinator};
+    use crate::proxy::{GatewayDataPlane, GatewayHttpState, extract_api_key_token_with_uri};
+    use axum::http::{HeaderMap, HeaderValue, Uri};
+    use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
+    use gateway_store::{
+        ApiEndpointRecord, ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit,
+        DrainStats, FleetSnapshotStore, InflightMeta, LogSink, RequestAttemptRow, RequestDebugRow,
+        RoutingSnapshot, StoreError, UsageLogRow, VmRuntimeRecord,
+    };
+    use gateway_upstream::{
+        AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CragUdsClient, FailoverRunner,
+        PriceCatalog,
+    };
+    use scheduler_core::{EngineOptions, SchedulerEngine};
+    use scheduler_proto::{
+        BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+        NodeType, PoolConfig, PoolMemberConfig, Provider, ProviderScope, Role, WeightTierMode,
+    };
+    use serde_json::Value;
+    use std::path::Path;
+
+    struct StubAuth {
+        keys: std::collections::HashMap<String, ApiKeyAuthRecord>,
+    }
+    #[async_trait::async_trait]
+    impl AuthStore for StubAuth {
+        async fn authenticate_api_key(
+            &self,
+            raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            Ok(self.keys.get(raw_key).cloned())
+        }
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            _max_conc: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            Ok(ConcurrencyPermit::new(key_id, "tok", None))
+        }
+        async fn record_billing_delta(&self, _delta: BillingDelta) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    struct StubFleet;
+    impl FleetSnapshotStore for StubFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::new(RoutingSnapshot::default())
+        }
+        fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            None
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            Vec::new()
+        }
+        fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+            Vec::new()
+        }
+        fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound("unused".to_owned()))
+        }
+    }
+
+    struct AllowLicense;
+    impl CragLicenseVerifier for AllowLicense {
+        fn check_slot(&self, _: &Path, _: &VmRuntimeRecord, _: i64) -> CragLicenseVerdict {
+            CragLicenseVerdict::Allowed
+        }
+    }
+
+    struct StubLog;
+    #[async_trait::async_trait]
+    impl LogSink for StubLog {
+        fn enqueue_usage(&self, _: UsageLogRow) {}
+        fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+        fn enqueue_debug(&self, _: RequestDebugRow) {}
+        fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+        fn clear_inflight(&self, _: &str) {}
+        async fn drain(&self, _: std::time::Duration) -> Result<DrainStats, StoreError> {
+            Ok(DrainStats::default())
+        }
+    }
+
+    // Verify case-insensitive Bearer parsing (RFC 7235)
+    let mut bearer_hdrs = HeaderMap::new();
+    bearer_hdrs.insert(
+        http::header::AUTHORIZATION,
+        HeaderValue::from_static("BEARER   sk-vm-case-test"),
+    );
+    assert_eq!(
+        extract_api_key_token_with_uri(&bearer_hdrs, None).as_deref(),
+        Some("sk-vm-case-test")
+    );
+
+    let make_node = |key: &str, nt: NodeType, id: &str, provider: Provider, plan: Option<&str>| {
+        BackendNodeConfig {
+            node_key: CompactString::from(key),
+            node_type: nt,
+            node_id: CompactString::from(id),
+            provider,
+            protocol: None,
+            owner_id: None,
+            plan_tier: plan.map(CompactString::from),
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: Vec::new(),
+            capacity: NodeCapacityConfig::default(),
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: Vec::new(),
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        }
+    };
+
+    let codex_pro = make_node(
+        "codex_vm:vm-codex-pro",
+        NodeType::CodexVm,
+        "vm-codex-pro",
+        Provider::Openai,
+        Some("pro"),
+    );
+    let codex_free = make_node(
+        "codex_vm:vm-codex-free",
+        NodeType::CodexVm,
+        "vm-codex-free",
+        Provider::Openai,
+        Some("free"),
+    );
+    let claude_vm = make_node(
+        "claude_vm:vm-claude-1",
+        NodeType::ClaudeVm,
+        "vm-claude-1",
+        Provider::Anthropic,
+        None,
+    );
+
+    let pool_openai = PoolConfig {
+        id: CompactString::const_new("pool_oai12345"),
+        enabled: true,
+        provider_scope: ProviderScope::Openai,
+        members: vec![PoolMemberConfig {
+            node_key: codex_pro.node_key.clone(),
+            node_type: NodeType::CodexVm,
+            node_id: codex_pro.node_id.clone(),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: 0,
+        }],
+        ..PoolConfig::default()
+    };
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-models-scope"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![codex_pro, codex_free, claude_vm],
+            pools: vec![pool_openai],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        ..Default::default()
+    });
+
+    let mut keys = std::collections::HashMap::new();
+    keys.insert(
+        "k_oai".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_oai"),
+            status: CompactString::const_new("active"),
+            allowed_vms: vec![CompactString::const_new("vm-codex-pro")],
+            tier_policy: Some(json!({ "category": "oauth", "group_type": "openai" })),
+            ..Default::default()
+        },
+    );
+    keys.insert(
+        "k_oai_free".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_oai_free"),
+            status: CompactString::const_new("active"),
+            allowed_vms: vec![CompactString::const_new("vm-codex-free")],
+            tier_policy: Some(json!({ "category": "oauth", "group_type": "openai" })),
+            ..Default::default()
+        },
+    );
+    keys.insert(
+        "k_strict_stale_gem".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_strict_stale"),
+            status: CompactString::const_new("active"),
+            allowed_pool_ids: vec![CompactString::const_new("pool_oai12345")],
+            tier_policy: Some(json!({
+                "category": "oauth",
+                "group_type": "gemini",
+                "pool_binding_mode": "strict_pool",
+                "default_pool_id": "pool_oai12345"
+            })),
+            ..Default::default()
+        },
+    );
+    keys.insert(
+        "k_res_codex".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_res_codex"),
+            status: CompactString::const_new("active"),
+            allowed_vms: vec![CompactString::const_new("vm-codex-pro")],
+            tier_policy: Some(json!({
+                "category": "oauth",
+                "group_type": "all",
+                "permission_tier": "resource",
+                "allowed_gemini_envs": []
+            })),
+            ..Default::default()
+        },
+    );
+
+    let auth: Arc<dyn AuthStore> = Arc::new(StubAuth { keys });
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(StubFleet);
+    let log: Arc<dyn LogSink> = Arc::new(StubLog);
+    let crag = Arc::new(CragUdsClient::new(
+        std::env::temp_dir(),
+        Arc::clone(&fleet),
+        Arc::new(AllowLicense),
+    ));
+    let failover = Arc::new(FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::clone(&auth),
+        Arc::clone(&fleet),
+        Arc::clone(&log),
+        Arc::new(NoopPreDispatchGate),
+        Arc::clone(&crag),
+        Arc::new(ApiDirectClient::default()),
+    ));
+    let dp = GatewayDataPlane {
+        engine: Arc::clone(&engine),
+        auth_store: Arc::clone(&auth),
+        fleet_store: Arc::clone(&fleet),
+        pre_dispatch: Arc::new(NoopPreDispatchGate),
+        failover,
+        log_sink: Arc::clone(&log),
+        agent_sessions: Arc::new(AgentSessionClient::new(crag)),
+        price_catalog: Arc::new(PriceCatalog::new()),
+        direct_dialer: Arc::new(ClusterDirectDialer::default()),
+        observability: None,
+    };
+    let state = GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        crate::config::DataplaneMode::All,
+        "127.0.0.1:1",
+        Some(dp.clone()),
+    );
+
+    let call = |key: &str, route: ModelsEndpointRoute| {
+        let state = state.clone();
+        let dp = dp.clone();
+        let key = key.to_owned();
+        async move {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {key}")).unwrap(),
+            );
+            let uri: Uri = "/v1/models".parse().unwrap();
+            let resp = handle_models_route(&state, &dp, route, None, &hdrs, &uri).await;
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let val: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, val)
+        }
+    };
+
+    // 1. OpenAI key calling /v1beta/models MUST NOT leak Gemini models
+    let (st, v) = call("k_oai", ModelsEndpointRoute::ListGeminiV1Beta).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["models"].as_array().unwrap().len(), 0);
+
+    // 2. OpenAI key with Pro Codex VM returns GPT + gpt-image-* models on /v1/models
+    let (st, v) = call("k_oai", ModelsEndpointRoute::ListOpenAi { v1: true }).await;
+    assert_eq!(st, StatusCode::OK);
+    let ids: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(ids.iter().any(|id| id.starts_with("gpt-image-")));
+    assert!(!ids.iter().any(|id| id.starts_with("claude-")));
+
+    // 3. OpenAI key pinned exclusively to Free-plan Codex VM omits gpt-image-* models
+    let (st, v) = call("k_oai_free", ModelsEndpointRoute::ListOpenAi { v1: true }).await;
+    assert_eq!(st, StatusCode::OK);
+    let free_ids: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(!free_ids.is_empty());
+    assert!(!free_ids.iter().any(|id| id.starts_with("gpt-image-")));
+
+    // 4. strict_pool key bound to OpenAI pool with stale group_type='gemini' returns OpenAI models
+    let (st, v) = call(
+        "k_strict_stale_gem",
+        ModelsEndpointRoute::ListOpenAi { v1: true },
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let strict_ids: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(strict_ids.iter().any(|id| id.starts_with("gpt-")));
+    assert!(!strict_ids.iter().any(|id| id.starts_with("gemini-")));
+    assert!(!strict_ids.iter().any(|id| id.starts_with("claude-")));
+
+    // 5. resource-tier group_type='all' pinned to Codex VM returns ONLY GPT models (no Claude/Gemini)
+    let (st, v) = call("k_res_codex", ModelsEndpointRoute::ListOpenAi { v1: true }).await;
+    assert_eq!(st, StatusCode::OK);
+    let res_ids: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(res_ids.iter().any(|id| id.starts_with("gpt-")));
+    assert!(!res_ids.iter().any(|id| id.starts_with("claude-")));
+    assert!(!res_ids.iter().any(|id| id.starts_with("gemini-")));
+}

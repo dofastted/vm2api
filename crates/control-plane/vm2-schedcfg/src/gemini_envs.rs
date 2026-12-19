@@ -26,8 +26,6 @@ const DEFAULT_CONCURRENCY: f64 = 20.0;
 const MAX_CONCURRENCY: f64 = 64.0;
 /// `DEFAULT_GEMINI_WEIGHT` (gemini/slot-prefs.mjs:19).
 const DEFAULT_GEMINI_WEIGHT: i64 = 10;
-/// `DEFAULT_GEMINI_SCHEDULE_LEVEL` (gemini/slot-prefs.mjs:18; scheduler.mjs:4148 spells `5`).
-const DEFAULT_SCHEDULE_LEVEL: i64 = 5;
 /// `GEMINI_HARD_DOWN_STATUSES` (:3916).
 const HARD_DOWN: &[&str] = &["stopped", "dead", "error", "disabled"];
 /// `GEMINI_BLOCKING_ACCOUNT_ERROR_CODES` (gemini/slot-prefs.mjs:122).
@@ -450,12 +448,34 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             "plan_id".into(),
             first(&[prop(env.get("account"), "plan_id")]),
         );
+        let pref_mode = prop(pref_ref, "schedule_level_mode").and_then(Value::as_str);
+        let pref_level = if pref_mode == Some("auto") {
+            None
+        } else {
+            prop(pref_ref, "schedule_level").filter(|v| !is_nullish(Some(*v)))
+        };
+        let env_mode = env.get("schedule_level_mode").and_then(Value::as_str);
+        let env_level = if env_mode == Some("auto") {
+            None
+        } else {
+            env.get("schedule_level").filter(|v| !is_nullish(Some(*v)))
+        };
+        let manual_level = if pref_mode == Some("auto") {
+            None
+        } else {
+            pref_level.or(env_level)
+        };
         m.insert(
             "schedule_level".into(),
-            nullish_or(
-                &[prop(pref_ref, "schedule_level"), env.get("schedule_level")],
-                json!(DEFAULT_SCHEDULE_LEVEL),
-            ),
+            manual_level.cloned().unwrap_or(Value::Null),
+        );
+        m.insert(
+            "schedule_level_mode".into(),
+            json!(if manual_level.is_some() {
+                "manual"
+            } else {
+                "auto"
+            }),
         );
         m.insert(
             "weight".into(),
@@ -642,5 +662,197 @@ mod onboarding_gate_tests {
             .expect("telemetry update");
         assert_eq!(update["schedulable"], json!(false));
         assert_eq!(update["unschedulable_reason"], json!("onboarding_failed"));
+    }
+
+    #[test]
+    fn gemini_auto_weight_preserves_auto_mode_prefers_weekly_reset_and_emits_telemetry() {
+        let now = 1_800_000_000_000.0;
+        let iso = |delta_ms: f64| -> String {
+            vm2_core::jscompat_local::time::iso_millis(now + delta_ms).unwrap()
+        };
+        let raw_auto_3d = json!({
+            "id": "gem-auto-3d",
+            "proxy_id": "px-1",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "models": ["gemini-3-flash"],
+            "models_discovered": true,
+            "account": {
+                "state": "ok",
+                "quota_groups": [{
+                    "name": "gemini",
+                    "windows": [
+                        { "id": "gemini-5h", "period": "5h", "remaining_fraction": 0.8, "reset_at": iso(2.0 * 3_600_000.0) },
+                        { "id": "gemini-weekly", "period": "weekly", "remaining_fraction": 0.6, "reset_at": iso(3.5 * 86_400_000.0) }
+                    ]
+                }]
+            }
+        });
+        let raw_auto_soon = json!({
+            "id": "gem-auto-soon",
+            "proxy_id": "px-1",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "models": ["gemini-3-flash"],
+            "models_discovered": true,
+            "account": {
+                "state": "ok",
+                "quota_groups": [{
+                    "name": "gemini",
+                    "windows": [
+                        { "id": "gemini-weekly", "period": "weekly", "remaining_fraction": 0.4, "reset_at": iso(12.0 * 3_600_000.0) }
+                    ]
+                }]
+            }
+        });
+        let raw_manual = json!({
+            "id": "gem-manual",
+            "proxy_id": "px-1",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "models": ["gemini-3-flash"],
+            "models_discovered": true,
+            "account": { "state": "ok" }
+        });
+        let prefs_fn = |id: &str| -> Value {
+            match id {
+                "gem-auto-3d" => json!({ "schedule_level": 5, "schedule_level_mode": "auto" }),
+                "gem-manual" => json!({ "schedule_level": 9, "schedule_level_mode": "manual" }),
+                _ => Value::Null,
+            }
+        };
+        let owner_of = |_: &str| -> Option<String> { None };
+        let pool = json!({});
+        let pctx = ProjectCtx {
+            prefs: Some(&prefs_fn),
+            owner_of: &owner_of,
+            proxy_ok: None,
+            payload_mode_subscription: false,
+            oauth_runtime_issue: false,
+            pool_policy: &pool,
+            crag_admission: None,
+        };
+        let projected = list_environments(&[raw_auto_3d, raw_auto_soon, raw_manual], &pctx);
+        assert_eq!(projected[0]["schedule_level_mode"], json!("auto"));
+        assert_eq!(projected[0]["schedule_level"], Value::Null);
+        assert_eq!(projected[1]["schedule_level_mode"], json!("auto"));
+        assert_eq!(projected[1]["schedule_level"], Value::Null);
+        assert_eq!(projected[2]["schedule_level_mode"], json!("manual"));
+        assert_eq!(projected[2]["schedule_level"], json!(9));
+
+        let mut gemini_prefs = Map::new();
+        gemini_prefs.insert(
+            "gem-auto-3d".into(),
+            json!({ "schedule_level": 5, "schedule_level_mode": "auto" }),
+        );
+        gemini_prefs.insert("gem-manual".into(), json!({ "schedule_level": 9 }));
+
+        let input = crate::TopologyInput {
+            gemini_envs: projected.clone(),
+            gemini_prefs: gemini_prefs.clone(),
+            routing: json!({ "pool": { "reset_priority": true } }),
+            config_version: 1,
+            now_ms: now,
+            ..Default::default()
+        };
+        let out = crate::build_config_snapshot(&input);
+        let nodes = out.snapshot["nodes"].as_array().expect("nodes");
+        let find = |k: &str| {
+            nodes
+                .iter()
+                .find(|n| n["node_key"].as_str() == Some(k))
+                .expect(k)
+        };
+        // 3.5d weekly reset -> full_days = 3 -> tier = 7 - 3 = 4 (NOT 7 from 5h, NOT manual 5!).
+        let n3d = find("gemini_env:gem-auto-3d");
+        assert_eq!(n3d["weight_tier_mode"], json!("auto7d_reset"));
+        assert_eq!(n3d["weight_tier"], json!(4));
+        assert_eq!(n3d["auto_weight_tier"], json!(4));
+        // 12h weekly reset -> full_days = 0 -> tier = 7.
+        let nsoon = find("gemini_env:gem-auto-soon");
+        assert_eq!(nsoon["weight_tier_mode"], json!("auto7d_reset"));
+        assert_eq!(nsoon["weight_tier"], json!(7));
+        assert_eq!(nsoon["auto_weight_tier"], json!(7));
+        // Manual override 9 stays manual.
+        let nman = find("gemini_env:gem-manual");
+        assert_eq!(nman["weight_tier_mode"], json!("manual"));
+        assert_eq!(nman["weight_tier"], json!(9));
+        assert_eq!(nman["auto_weight_tier"], Value::Null);
+
+        // With reset_priority = false, auto nodes flatten to manual tier 1.
+        let mut off_input = input.clone();
+        off_input.routing = json!({ "pool": { "reset_priority": false } });
+        let off_out = crate::build_config_snapshot(&off_input);
+        let off_n3d = off_out.snapshot["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["node_key"] == json!("gemini_env:gem-auto-3d"))
+            .unwrap();
+        assert_eq!(off_n3d["weight_tier_mode"], json!("manual"));
+        assert_eq!(off_n3d["weight_tier"], json!(1));
+        assert_eq!(off_n3d["auto_weight_tier"], Value::Null);
+
+        // Telemetry emits quota_reset_7d_at_ms matching the weekly reset.
+        let live_ctx = crate::telemetry::LiveCtx::default();
+        let slot_live = |_: &Value| crate::telemetry::SlotLive::default();
+        let gem_ext = |_: &str, _: &str| 0.0;
+        let batch = crate::telemetry::build_telemetry_batch(
+            &input,
+            &crate::telemetry::BatchLive {
+                ipv6_enabled: false,
+                proxy_pool: None,
+                ctx: &live_ctx,
+                omit_codex_dynamic: true,
+                slot_live: &slot_live,
+                gemini_external: &gem_ext,
+            },
+        );
+        let t3d = batch
+            .iter()
+            .find(|u| u["node_key"] == json!("gemini_env:gem-auto-3d"))
+            .expect("gemini telemetry update");
+        assert_eq!(
+            t3d["quota_reset_7d_at_ms"].as_f64(),
+            Some((now + 3.5 * 86_400_000.0).floor())
+        );
+
+        // Non-"weekly" long-horizon quota_groups ("7d" or omitted period) must NOT collapse to 5h (P7).
+        let env_7d_label = json!({
+            "id": "gem-7d",
+            "account": {
+                "quota_groups": [{
+                    "name": "gemini",
+                    "windows": [
+                        { "id": "gemini-5h", "period": "5h", "reset_at": iso(2.0 * 3_600_000.0) },
+                        { "id": "gemini-7d", "period": "7d", "reset_at": iso(4.5 * 86_400_000.0) }
+                    ]
+                }]
+            }
+        });
+        assert_eq!(
+            crate::tier::resolve_gemini_auto_reset_at_ms(Some(&env_7d_label), now),
+            Some((now + 4.5 * 86_400_000.0).floor())
+        );
+        let env_unlabeled_long = json!({
+            "id": "gem-unlabeled",
+            "account": {
+                "quota_groups": [{
+                    "name": "gemini",
+                    "windows": [
+                        { "id": "gemini-5h", "period": "5h", "reset_at": iso(2.0 * 3_600_000.0) },
+                        { "id": "gemini", "reset_at": iso(4.5 * 86_400_000.0) }
+                    ]
+                }]
+            }
+        });
+        assert_eq!(
+            crate::tier::resolve_gemini_auto_reset_at_ms(Some(&env_unlabeled_long), now),
+            Some((now + 4.5 * 86_400_000.0).floor())
+        );
+        let (lvl, auto) =
+            crate::tier::gemini_schedule_level_at(Some(&env_unlabeled_long), None, None, now, true);
+        assert!(auto);
+        assert_eq!(lvl, 3.0);
     }
 }

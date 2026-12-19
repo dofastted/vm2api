@@ -48,6 +48,7 @@ export default defineConfig({
             {
               name: 'vendor-radix',
               test: /[\\/]node_modules[\\/](?:@radix-ui|radix-ui)[\\/]/,
+              minShareCount: 4,
               entriesAware: true,
               entriesAwareMergeThreshold: 8 * 1024,
               priority: 15,
@@ -61,8 +62,9 @@ export default defineConfig({
             {
               name: 'vendor-lucide',
               test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+              minShareCount: 4,
               entriesAware: true,
-              entriesAwareMergeThreshold: 4 * 1024,
+              entriesAwareMergeThreshold: 6 * 1024,
               priority: 10,
             },
             {
@@ -73,6 +75,12 @@ export default defineConfig({
                 !/[\\/]src[\\/](?:main\.tsx|routeTree\.gen\.ts)$/.test(id) &&
                 !/[\\/]src[\\/]routes[\\/]/.test(id),
               priority: 8,
+            },
+            {
+              name: 'shared-vm-ui',
+              test: /[\\/]src[\\/](?:components[\\/]ui[\\/]progress\.tsx|features[\\/]pools[\\/]pool-badges\.tsx|features[\\/]vm[\\/]gemini-slot\.ts)$/,
+              includeDependenciesRecursively: false,
+              priority: 5,
             },
           ],
         },

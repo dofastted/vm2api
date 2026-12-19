@@ -2997,6 +2997,14 @@ impl SlotSchedRuntime for P6Runtime {
                 }
             }
         }
+        if vm2_schedcfg::codex::is_codex_vm(vm) && !vm_id.is_empty() {
+            if let Ok(c) = self.store.codex_slot_runtime().clear_cooldown(&vm_id).await {
+                if *c.value() {
+                    rc += 1;
+                }
+                c.publish(self.store.cache().as_ref());
+            }
+        }
         self.engine_delete_sticky(&vm_id);
         self.engine_unrest(&vm_id);
         (rc, uf, hr)

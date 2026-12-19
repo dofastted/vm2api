@@ -19,8 +19,10 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LS_TOKEN } from '@/lib/session'
 import { FleetActions } from '@/features/fleet/fleet-actions'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
-import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
+import {
+  GEMINI_INVENTORY_KEY,
+  geminiInventoryOptions,
+} from '@/features/import/gemini-operations'
 import { OverviewPage } from './index'
 import { dashboardQueryOptions } from './queries'
 import { refreshOverviewGemini } from './refresh'

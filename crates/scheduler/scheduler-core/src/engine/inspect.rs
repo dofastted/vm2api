@@ -35,6 +35,30 @@ impl SchedulerEngine {
             .unwrap_or(0)
     }
 
+    /// Lock-free / cold-aware lookup of a node's live `quota_reset_7d_at_ms` (when `> 0`).
+    pub fn node_live_quota_reset_7d_at_ms(&self, node_key: &str) -> Option<u64> {
+        self.nodes
+            .get(node_key)
+            .and_then(|rt| rt.live_quota_reset_7d_at_ms())
+    }
+
+    /// Read-only `(used, pending)` daily new-session counts for panel observability.
+    pub fn daily_session_counts(
+        &self,
+        account_key: &str,
+        node_key: &str,
+        reset_tz: &str,
+        now_ms: u64,
+    ) -> (u32, u32) {
+        let node_used = self
+            .nodes
+            .get(node_key)
+            .map(|rt| rt.inner.lock().daily_sessions_used)
+            .unwrap_or(0);
+        self.daily_ledger
+            .usage_counts(account_key, node_used, reset_tz, now_ms)
+    }
+
     /// Helper for tests & observability to inspect current active sessions on a node.
     pub fn node_active_sessions(&self, node_key: &str) -> usize {
         self.nodes

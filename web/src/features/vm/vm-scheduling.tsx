@@ -12,7 +12,11 @@ import {
 import { fmtExpiresAt } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
-import { seatTitle, warmupPhaseLabel } from '@/lib/vm-status'
+import {
+  seatTitle,
+  vmSessionOccupancy,
+  warmupPhaseLabel,
+} from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -160,7 +164,7 @@ export function VmSchedulingBlock({
   const rpmMax = rpm?.max ?? Number(vm.max_rpm ?? 0)
   const rpmNow = rpm?.n ?? (Number(vm.rpm) || 0)
   const seatsMax = Number(vm.seats_max ?? vm.session_slots ?? 0)
-  const seatsUsed = Number(vm.seats_used) || 0
+  const occ = vmSessionOccupancy(vm)
   const queued = Number(vm.queue_depth) || 0
   const custom = overrideCount(vm)
   const policy = codex
@@ -242,14 +246,12 @@ export function VmSchedulingBlock({
         {canEdit ? <VmSchedulingEditor vm={vm} /> : null}
       </div>
 
-      {codex ? null : (
+      {occ ? (
         <div className='space-y-1' title={seatTitle(vm)}>
           <div className='flex items-baseline justify-between gap-2 text-xs'>
-            <span className='text-muted-foreground'>
-              {vm.gemini ? '在途请求' : '会话占位'}
-            </span>
+            <span className='text-muted-foreground'>{occ.label}</span>
             <span className='tabular-nums'>
-              {vm.gemini && vm.seats_used == null ? '—' : seatsUsed}/{seatsMax}
+              {occ.used ?? '—'}/{occ.max ?? '不限'}
               {queued ? (
                 <span className='text-[color:var(--status-warn)]'>
                   {' '}
@@ -258,12 +260,12 @@ export function VmSchedulingBlock({
               ) : null}
             </span>
           </div>
-          {vm.gemini && vm.seats_used == null ? null : (
-            <SeatCells used={seatsUsed} max={seatsMax} size='sm' />
-          )}
-          <SeatSessionList sessions={vm.seat_sessions} />
+          {occ.used != null && occ.max != null && occ.max > 0 ? (
+            <SeatCells used={occ.used} max={occ.max} size='sm' />
+          ) : null}
+          <SeatSessionList sessions={occ.sessions} />
         </div>
-      )}
+      ) : null}
 
       <div className='grid grid-cols-2 gap-1.5'>
         <Tile

@@ -75,6 +75,35 @@ pub(crate) fn is_anthropic_thinking_active(thinking: Option<&Value>) -> bool {
         })
 }
 
+/// Anthropic's `clear_thinking_20251015` context-management strategy is only accepted when
+/// `thinking.type` is `"enabled"` or `"adaptive"` (rejected alongside `disabled`, omitted
+/// `thinking`, or `"between_tools"`).
+pub(crate) fn is_anthropic_clear_thinking_supported(thinking: Option<&Value>) -> bool {
+    thinking
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|ty| matches!(ty.to_ascii_lowercase().as_str(), "enabled" | "adaptive"))
+}
+
+fn strip_clear_thinking_edits(context_management: &mut Option<Value>) {
+    let Some(cm) = context_management.as_mut() else {
+        return;
+    };
+    let should_clear = if let Some(edits) = cm.get_mut("edits").and_then(Value::as_array_mut) {
+        edits.retain(|e| {
+            !e.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|ty| ty.starts_with("clear_thinking_"))
+        });
+        edits.is_empty()
+    } else {
+        false
+    };
+    if should_clear {
+        *context_management = None;
+    }
+}
+
 /// Resolves the target upstream model using `SlotContext::model_override`, builder `model_map`,
 /// or `passthrough.extra_fields["model_map"]` (supporting exact, case-insensitive, bare-slug, and
 /// `"*"` wildcard mappings).
@@ -83,13 +112,21 @@ pub fn resolve_api_direct_model(
     ctx: &SlotContext,
     builder_map: &BTreeMap<String, String>,
 ) -> Result<String, BuildError> {
+    resolve_api_direct_model_ex(draft, ctx, builder_map).map(|(model, _)| model)
+}
+
+fn resolve_api_direct_model_ex(
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+    builder_map: &BTreeMap<String, String>,
+) -> Result<(String, bool), BuildError> {
     if let Some(ov) = ctx
         .model_override
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Ok(ov.to_owned());
+        return Ok((ov.to_owned(), true));
     }
 
     let raw = draft.effective_model().trim();
@@ -100,7 +137,7 @@ pub fn resolve_api_direct_model(
     }
 
     if let Some(mapped) = lookup_model_in_btree(raw, builder_map) {
-        return Ok(mapped);
+        return Ok((mapped, true));
     }
 
     if let Some(extra_map) = draft
@@ -111,11 +148,11 @@ pub fn resolve_api_direct_model(
         .and_then(Value::as_object)
     {
         if let Some(mapped) = lookup_model_in_json_map(raw, extra_map) {
-            return Ok(mapped);
+            return Ok((mapped, true));
         }
     }
 
-    Ok(raw.to_owned())
+    Ok((raw.to_owned(), false))
 }
 
 fn lookup_model_in_btree(raw: &str, map: &BTreeMap<String, String>) -> Option<String> {
@@ -251,7 +288,13 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
         draft: &AttemptDraft,
         ctx: &SlotContext,
     ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
-        let model = resolve_api_direct_model(draft, ctx, &self.model_map)?;
+        let (raw_model, explicitly_mapped) =
+            resolve_api_direct_model_ex(draft, ctx, &self.model_map)?;
+        let model = if explicitly_mapped {
+            raw_model
+        } else {
+            gateway_proto::normalize_claude_dotted_model_alias(&raw_model).into_owned()
+        };
         let mut cache_budget_used = 0usize;
 
         // 1) Tools (normalizing root schema unions, capping total `cache_control <= 4`, zero `scope: "global"`)
@@ -387,6 +430,9 @@ impl PlatformBuilder for AnthropicApiDirectBuilder {
             thinking = None;
         }
         let thinking_active = is_anthropic_thinking_active(thinking.as_ref());
+        if !is_anthropic_clear_thinking_supported(thinking.as_ref()) {
+            strip_clear_thinking_edits(&mut context_management);
+        }
 
         let tool_choice = build_anthropic_direct_tool_choice(draft, has_tools, thinking_active);
 
@@ -1717,7 +1763,13 @@ impl PlatformBuilder for OpenAiApiDirectBuilder {
         draft: &AttemptDraft,
         ctx: &SlotContext,
     ) -> Result<OutboundRequest<Self::NativePayload>, BuildError> {
-        let model = resolve_api_direct_model(draft, ctx, &self.model_map)?;
+        let (raw_model, explicitly_mapped) =
+            resolve_api_direct_model_ex(draft, ctx, &self.model_map)?;
+        let model = if explicitly_mapped {
+            raw_model
+        } else {
+            gateway_proto::normalize_claude_dotted_model_alias(&raw_model).into_owned()
+        };
         let mut headers = HeaderMap::new();
         headers.insert(
             http::header::CONTENT_TYPE,

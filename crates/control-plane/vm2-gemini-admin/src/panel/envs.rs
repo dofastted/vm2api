@@ -455,11 +455,14 @@ impl GeminiPanel {
     }
 
     fn compute_overlay(&self, raw_envs: &Value, ctx: &InvCtx) -> Overlay {
-        let global = Value::Bool(
-            ctx.prefs.get_config()["telemetry_enabled"]
-                .as_bool()
-                .unwrap_or(false),
-        );
+        let global = Value::Array(vec![
+            Value::Bool(
+                ctx.prefs.get_config()["telemetry_enabled"]
+                    .as_bool()
+                    .unwrap_or(false),
+            ),
+            Value::Bool(self.deps.scheduler.reset_priority()),
+        ]);
         let mut items = vec![global.clone()];
         let mut rows = HashMap::new();
         let pool: Option<&dyn ProxyPoolView> = ctx.proxies.as_ref().map(|p| p as _);
