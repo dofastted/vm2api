@@ -1114,7 +1114,7 @@ export function VirtualizedLogsTable({
       Set<ReturnType<typeof setTimeout>>,
     ]
   >(null!)
-  const s = (stateRef.current ??= [
+  stateRef.current ??= [
     0,
     filtersKey,
     currentFirstPage,
@@ -1124,9 +1124,11 @@ export function VirtualizedLogsTable({
     null,
     new Set(),
     new Set(),
-  ])
+  ]
 
-  const abortProbe = () => {
+  const invalidateProbe = () => {
+    const s = stateRef.current
+    s[0] += 1
     s[6]?.abort()
     s[6] = null
   }
@@ -1149,13 +1151,13 @@ export function VirtualizedLogsTable({
   }
 
   const commitFirstPage = (snap: UsageLogsBatchResult) => {
-    if (!queryClient) return
     cancelQueryIf(false)
-    queryClient.setQueryData(qk, (prev) => mergeFirstUsageLogsPage(prev, snap))
+    queryClient?.setQueryData(qk, (prev) => mergeFirstUsageLogsPage(prev, snap))
   }
 
   const applyPendingNewLogs = (goTop: boolean) => {
     const p = pendingNewLogs
+    const s = stateRef.current
     setPendingNewLogs(null)
     if (goTop) scrollToTop()
     if (
@@ -1173,8 +1175,7 @@ export function VirtualizedLogsTable({
   useEffect(() => {
     if (showScrollToTop) cancelQueryIf(true)
     if (!autoRefreshEnabled) {
-      s[0] += 1
-      abortProbe()
+      invalidateProbe()
       setPendingNewLogs(null)
     } else if (pendingNewLogs && !showScrollToTop) {
       applyPendingNewLogs(false)
@@ -1184,69 +1185,66 @@ export function VirtualizedLogsTable({
 
   useEffect(
     () => () => {
-      s[0] += 1
-      s[8].forEach(clearTimeout)
-      abortProbe()
+      invalidateProbe()
+      stateRef.current[8].forEach(clearTimeout)
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     []
   )
 
-  const shouldAnimateTop =
-    !prefersReducedMotion() &&
-    (s[5] ||
-      (parentRef.current
-        ? parentRef.current.scrollTop <= rowHeight
-        : !showScrollToTop))
   const renderTop =
-    shouldAnimateTop &&
-    s[4] &&
-    s[1] === filtersKey &&
+    !prefersReducedMotion() &&
+    (stateRef.current[5] ||
+      (!showScrollToTop && (parentRef.current?.scrollTop ?? 0) <= rowHeight)) &&
+    stateRef.current[4] &&
+    stateRef.current[1] === filtersKey &&
     !isPlaceholderData &&
     allLogs.length > 0
-      ? collectTopUnseenKeys(allLogs, s[4]).slice(0, MAX_ENTER_ANIMATION_ROWS)
+      ? collectTopUnseenKeys(allLogs, stateRef.current[4]).slice(
+          0,
+          MAX_ENTER_ANIMATION_ROWS
+        )
       : []
 
   useEffect(() => {
-    const reset = s[1] !== filtersKey || query.isLoading
-    if (reset || (!isPlaceholderData && s[2] !== currentFirstPage)) {
-      abortProbe()
-      s[0] += 1
-      s[1] = filtersKey
-      s[2] = query.isLoading ? undefined : currentFirstPage
+    const st = stateRef.current
+    const reset = st[1] !== filtersKey || query.isLoading
+    if (reset || (!isPlaceholderData && st[2] !== currentFirstPage)) {
+      invalidateProbe()
+      st[1] = filtersKey
+      st[2] = query.isLoading ? undefined : currentFirstPage
       setPendingNewLogs(null)
       if (reset) {
-        s[8].forEach(clearTimeout)
-        s[8].clear()
-        s[5] = false
-        s[7].clear()
+        st[8].forEach(clearTimeout)
+        st[8].clear()
+        st[5] = false
+        st[7].clear()
         setEnteringKeys(EMPTY_SET)
         resetScrollPosition()
-        s[4] = null
+        st[4] = null
         if (query.isLoading) return
       }
     }
     if (isPlaceholderData || allLogs.length === 0) return
 
-    const seen = (s[4] ??= new Set())
+    const seen = (st[4] ??= new Set())
     if (seen.size > allLogs.length + 150) seen.clear()
     for (const r of allLogs) {
       const k = logRowKey(r)
       if (k) seen.add(k)
     }
-    s[5] = false
+    st[5] = false
     if (!renderTop.length) return
     setEnteringKeys((p) => new Set([...p, ...renderTop]))
     const t = setTimeout(() => {
-      s[8].delete(t)
-      renderTop.forEach((k) => s[7].delete(k))
+      st[8].delete(t)
+      renderTop.forEach((k) => st[7].delete(k))
       setEnteringKeys((p) => {
         const n = new Set(p)
         renderTop.forEach((k) => n.delete(k))
         return n.size < p.size ? n : p
       })
     }, ENTER_ANIMATION_CLEANUP_MS)
-    s[8].add(t)
+    st[8].add(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     filtersKey,
@@ -1258,14 +1256,13 @@ export function VirtualizedLogsTable({
 
   useEffect(() => {
     if (!enteringKeys.size) return
-    const m = s[7]
-    const vis = new Set(virtualItems.map((v) => v.key))
-    const keep = new Set<string>()
-    enteringKeys.forEach((k) => {
-      if (vis.has(k) ? m.add(k) : !m.delete(k)) keep.add(k)
-    })
+    const m = stateRef.current[7]
+    const keep = new Set(
+      [...enteringKeys].filter((k) =>
+        virtualItems.some((v) => v.key === k) ? m.add(k) : !m.delete(k)
+      )
+    )
     if (keep.size < enteringKeys.size) setEnteringKeys(keep)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [virtualItems, enteringKeys])
 
   const headActive = showScrollToTop || pageCount > 1
@@ -1328,7 +1325,7 @@ export function VirtualizedLogsTable({
   const visiblePendingNewCount =
     showScrollToTop &&
     autoRefreshEnabled &&
-    s[1] === filtersKey &&
+    stateRef.current[1] === filtersKey &&
     pendingNewLogs
       ? pendingNewLogs[1]
       : 0
@@ -1537,10 +1534,7 @@ export function VirtualizedLogsTable({
               onClick={() => applyPendingNewLogs(true)}
               className='animate-log-row-enter field-count pointer-events-auto rounded-full border-primary/40 bg-card text-xs shadow-md'
             >
-              <ArrowUp
-                className='h-3.5 w-3.5 text-primary'
-                aria-hidden='true'
-              />
+              <ArrowUp className='h-3.5 w-3.5 text-primary' aria-hidden />
               {visiblePendingNewCount} 条新日志
             </Button>
           )}

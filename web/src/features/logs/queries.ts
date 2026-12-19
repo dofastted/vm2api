@@ -67,11 +67,10 @@ export function fetchUsageLogsPage(
     qs.set('cursor_id', pageParam.id)
   }
   const url = `/api/panel/usage-logs?${qs}`
-  const opts = signal ? { signal } : undefined
-  if (pageParam != null) return api<UsageLogsBatchResult>(url, opts)
+  if (pageParam != null) return api<UsageLogsBatchResult>(url, { signal })
   const existing = joinExisting ? firstPageInFlight.get(key) : undefined
   if (existing) return existing
-  const req = api<UsageLogsBatchResult>(url, opts).finally(() => {
+  const req = api<UsageLogsBatchResult>(url, { signal }).finally(() => {
     if (firstPageInFlight.get(key) === req) firstPageInFlight.delete(key)
   })
   firstPageInFlight.set(key, req)
