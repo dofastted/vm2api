@@ -2498,6 +2498,11 @@ fn spec_embedded_2_1_337_schema_and_69_builtin_tools() {
             .custom_tool_keys
             .contains("input_examples")
     );
+    assert!(
+        spec.nested_schemas
+            .provider_history_block_types
+            .contains("advisor_redacted_result")
+    );
 
     assert_eq!(spec.tools.native_tools_mode_default, "caller");
     assert_eq!(
@@ -4223,7 +4228,7 @@ fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_mcp_ext_tool_wire_mapping() {
     let baseline: serde_json::Value =
         serde_json::from_str(raw_baseline).expect("valid baseline json");
     assert_eq!(baseline["claude_version"], "2.1.337");
-    assert_eq!(baseline["crag_version"], "6.0.36");
+    assert_eq!(baseline["crag_version"], "6.0.39");
     let tools = &baseline["outbound_messages"]["tools"];
     assert_eq!(tools["mcp_ext_bridge"], true);
     assert_eq!(tools["zero_tool_array"], true);
