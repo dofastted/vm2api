@@ -51,7 +51,7 @@ pub type FrameQuotaCell = Arc<parking_lot::Mutex<Option<FrameQuotaObservation>>>
 
 /// Callback receiving the merged reading of the turn as synthesized `x-codex-*` headers.
 pub type CodexRateLimitCallback = Box<dyn FnMut(&HeaderMap) + Send + Sync>;
-type FrameCallback = Box<dyn FnMut(&HeaderMap, &HeaderMap) + Send + Sync>;
+type FrameCallback = Box<dyn FnMut(&HeaderMap, &HeaderMap, u64) + Send + Sync>;
 
 /// `x-codex-*` headers that carry an account quota reading (windows, credits, limit state),
 /// including named metered-limit families such as `x-codex-other-primary-used-percent`.
@@ -118,8 +118,12 @@ impl CodexRateLimitWindow {
         Self {
             used_percent: newer.used_percent.or(self.used_percent),
             window_minutes: newer.window_minutes.or(self.window_minutes),
-            reset_at: newer.reset_at.or(self.reset_at),
-            reset_after_seconds: newer.reset_after_seconds.or(self.reset_after_seconds),
+            reset_at: newer.reset_at.or(self
+                .reset_at
+                .filter(|_| newer.reset_after_seconds.is_none())),
+            reset_after_seconds: newer.reset_after_seconds.or(self
+                .reset_after_seconds
+                .filter(|_| newer.reset_at.is_none())),
         }
     }
 }
@@ -334,15 +338,23 @@ pub struct CodexRateLimitTap {
     framer: Option<Utf8SseFrameDecoder>,
     merged: CodexRateLimitSnapshot,
     on_update: FrameCallback,
+    clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl CodexRateLimitTap {
     pub fn new(mut on_update: CodexRateLimitCallback) -> Self {
-        Self::with_delta(Box::new(move |_, merged| on_update(merged)))
+        Self::with_delta(
+            Box::new(scheduler_core::now_ms),
+            Box::new(move |_, merged, _| on_update(merged)),
+        )
     }
 
-    pub(crate) fn with_delta(on_update: FrameCallback) -> Self {
+    pub(crate) fn with_delta(
+        clock: Box<dyn Fn() -> u64 + Send + Sync>,
+        on_update: FrameCallback,
+    ) -> Self {
         Self {
+            clock,
             framer: Some(Utf8SseFrameDecoder::new(MAX_TAP_FRAME_BYTES)),
             merged: CodexRateLimitSnapshot::default(),
             on_update,
@@ -385,9 +397,25 @@ impl CodexRateLimitTap {
         let Some((event, data)) = parse_sse_frame_event(frame) else {
             return;
         };
-        let Some(snapshot) = parse_codex_rate_limit_frame(event.as_deref(), &data) else {
+        let Some(mut snapshot) = parse_codex_rate_limit_frame(event.as_deref(), &data) else {
             return;
         };
+        // A relative reset belongs to this frame, even when a later partial frame
+        // carries the window forward. Freeze it before building either view.
+        let now_ms = (self.clock)();
+        for window in [&mut snapshot.primary, &mut snapshot.secondary]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(seconds) = window.reset_after_seconds.take().filter(|s| *s > 0)
+                && window.reset_at.is_none()
+                && now_ms > 0
+            {
+                window.reset_at = i64::try_from(now_ms)
+                    .ok()
+                    .and_then(|now| now.checked_add(seconds.checked_mul(1000)?));
+            }
+        }
         let mut delta = snapshot.clone();
         self.merged.merge(snapshot);
         // Only the fields in this frame were sampled now. A partial window recovers its
@@ -401,7 +429,7 @@ impl CodexRateLimitTap {
                 w.window_minutes = w.window_minutes.or(merged.and_then(|m| m.window_minutes));
             }
         }
-        (self.on_update)(&delta.to_headers(), &self.merged.to_headers());
+        (self.on_update)(&delta.to_headers(), &self.merged.to_headers(), now_ms);
     }
 }
 

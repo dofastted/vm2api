@@ -176,6 +176,7 @@ impl SchedulerEngine {
             lease_id: lease_id.clone(),
             lease_ttl_ms: self.opts.lease_ttl_ms,
             selected_node: SelectedNodeInfo {
+                codex_grant: snap.codex_grant(&slot.node_key).unwrap_or_default(),
                 node_key: slot.node_key.clone(),
                 node_type: slot.node_type,
                 node_id: slot.node_id,

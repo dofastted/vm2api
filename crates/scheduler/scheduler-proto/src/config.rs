@@ -622,6 +622,8 @@ pub struct ConfigSnapshot {
     pub nodes: Vec<BackendNodeConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gemini_turn_bindings: BTreeMap<NodeKey, GeminiTurnBinding>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub codex_grant_versions: BTreeMap<NodeKey, u64>,
     #[serde(default)]
     pub codex_quota: CodexQuotaPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]

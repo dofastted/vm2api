@@ -43,4 +43,5 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("040_risk_dynamic_rules.sql", include_str!("../../../../migrations/040_risk_dynamic_rules.sql")),
     ("041_billing_split_and_penalty_indexes_notx.sql", include_str!("../../../../migrations/041_billing_split_and_penalty_indexes_notx.sql")),
     ("042_api_keys_image_policy.sql", include_str!("../../../../migrations/042_api_keys_image_policy.sql")),
+    ("043_codex_slot_revision.sql", include_str!("../../../../migrations/043_codex_slot_revision.sql")),
 ];

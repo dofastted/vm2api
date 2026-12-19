@@ -1387,6 +1387,18 @@ impl RustTopologyController {
 
     fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> usize {
         let now_u64 = gathered.input.now_ms as u64;
+        if diff && self.inner.dataplane_platforms.codex {
+            let current = self.inner.engine.config_snapshot();
+            seed_newly_configured_codex_slots(
+                &self.inner.engine,
+                &current,
+                &current,
+                &gathered.raw_by_id,
+                &gathered.input.codex_runtime,
+                gathered.codex_runtime_read,
+                now_u64 as i64,
+            );
+        }
         let pool_cfg = PoolCfg::from_routing(&gathered.input.routing);
         let live_ctx = LiveCtx {
             omit_dynamic_quota: self.inner.dataplane_platforms.anthropic,
@@ -1734,9 +1746,14 @@ pub(crate) fn seed_newly_configured_codex_slots(
     let slots = raw_by_id.iter().filter_map(|(id, vm)| {
         let key = format!("codex_vm:{id}");
         let node = current.get_node(&key)?;
-        if previous
-            .get_node(&key)
-            .is_some_and(|old| old.account_session_key == node.account_session_key)
+        let recovering = rows == crate::codex_cooldown_revalidation::RuntimeRows::Loaded
+            && engine.set_codex_seed_pending(&key, false);
+        if !recovering
+            && previous
+                .get_node(&key)
+                .is_some_and(|old| old.account_session_key == node.account_session_key)
+            && previous.raw.codex_grant_versions.get(key.as_str())
+                == current.raw.codex_grant_versions.get(key.as_str())
         {
             return None;
         }
@@ -2008,6 +2025,7 @@ fn current_codex_frame(engine: &SchedulerEngine, ev: &CodexRuntimePersistEvent) 
         .and_then(|node| node.account_session_key.as_deref())
         .and_then(scheduler_proto::codex_quota::quota_account);
     passive_account(ev) == current
+        && ev.grant_version == snapshot.raw.codex_grant_versions.get(key.as_str()).copied()
 }
 
 fn queue_codex_event(
@@ -2021,6 +2039,7 @@ fn queue_codex_event(
     // The new owner wins even on a millisecond tie with the previous owner's queued frame.
     if let Some(held) = pending.get_mut(ev.vm_id.as_str())
         && passive_account(held) == passive_account(&ev)
+        && held.grant_version == ev.grant_version
     {
         merge_codex_runtime_event(held, ev);
         return;
@@ -2057,15 +2076,13 @@ pub(crate) fn ack_committed_codex_event(
     applied: scheduler_proto::codex_quota::Applied,
     rev: u64,
 ) {
-    if let Some(account) = passive_account(ev) {
-        engine.ack_codex_passive(
-            &format!("codex_vm:{}", ev.vm_id),
-            account,
-            ev.passive_gens,
-            applied,
-            rev,
-        );
-    }
+    engine.ack_codex_passive(
+        &format!("codex_vm:{}", ev.vm_id),
+        &ev.account_key,
+        ev.passive_gens,
+        applied,
+        Some(rev),
+    );
 }
 
 #[cfg(test)]
@@ -2328,6 +2345,15 @@ async fn flush_codex_runtime_batch(
                 batch_critical |= ev.critical || credits_changed;
             }
             Err(e) => {
+                // This batch is terminal. Release only its own pending generations
+                // so a later seed can reconcile them without inventing a commit.
+                engine.ack_codex_passive(
+                    &format!("codex_vm:{vm_id}"),
+                    &ev.account_key,
+                    ev.passive_gens,
+                    [true; 5],
+                    None,
+                );
                 warn!(
                     vm_id = %vm_id,
                     error = %e,
@@ -2402,9 +2428,9 @@ impl CodexPerSlotRefresher {
     }
 
     pub(crate) fn as_hook(self: Arc<Self>) -> CodexPerSlotRefreshHook {
-        Arc::new(move |vm_id: String| {
+        Arc::new(move |vm_id: String, grant| {
             let this = Arc::clone(&self);
-            Box::pin(async move { this.refresh_per_slot(&vm_id).await })
+            Box::pin(async move { this.refresh_for_grant(&vm_id, Some(grant)).await })
         })
     }
 
@@ -2500,7 +2526,16 @@ impl CodexPerSlotRefresher {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn refresh_per_slot(&self, vm_id: &str) -> CodexAccessRefreshOutcome {
+        self.refresh_for_grant(vm_id, None).await
+    }
+
+    async fn refresh_for_grant(
+        &self,
+        vm_id: &str,
+        grant: Option<scheduler_proto::CodexGrant>,
+    ) -> CodexAccessRefreshOutcome {
         let vm_id = vm_id.trim();
         if vm_id.is_empty() {
             return CodexAccessRefreshOutcome::Skipped {
@@ -2514,6 +2549,27 @@ impl CodexPerSlotRefresher {
 
         let lock = self.slot_lock(vm_id);
         let _guard = lock.lock().await;
+        let current = || {
+            grant.as_ref().is_none_or(|expected| {
+                let store = vm2_slot::vm_file::VmStore::new(
+                    self.project_root.to_string_lossy().into_owned(),
+                    Arc::new(vm2_slot::util::SystemClock),
+                );
+                let Ok(Some(record)) = store.read(vm_id) else {
+                    return false;
+                };
+                let actual = crate::cp_routes::vm_codex::record_grant(&record);
+                actual.version == expected.version
+                    && scheduler_proto::codex_quota::quota_account(&actual.account_key)
+                        == scheduler_proto::codex_quota::quota_account(&expected.account_key)
+            })
+        };
+        let stale = || CodexAccessRefreshOutcome::Skipped {
+            reason: CompactString::const_new("account_changed"),
+        };
+        if !current() {
+            return stale();
+        }
 
         let mut accounts = read_codex_accounts(&self.project_root, vm_id);
         let (disk_access, refresh_token) = Self::first_account_tokens(&accounts);
@@ -2615,6 +2671,9 @@ impl CodexPerSlotRefresher {
         let raw_text = resp.text().await.unwrap_or_default();
         let payload: Value = serde_json::from_str(&raw_text).unwrap_or(Value::Null);
 
+        if !current() {
+            return stale();
+        }
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
             if let Some(ref store) = self.vm2_store {
                 // The refresh token that failed is the credential file's first account, read
@@ -2639,14 +2698,11 @@ impl CodexPerSlotRefresher {
                 let vm_id_owned = vm_id.to_owned();
                 let reason_owned = Some(reason.to_string());
                 let at = store.now_iso();
-                tokio::spawn(async move {
-                    if persist_refresh_result_inner(store, vm_id_owned, reason_owned, at, account)
-                        .await
-                        && let Some(invalidate) = inv_slot.get()
-                    {
-                        invalidate();
-                    }
-                });
+                if persist_refresh_result_inner(store, vm_id_owned, reason_owned, at, account).await
+                    && let Some(invalidate) = inv_slot.get()
+                {
+                    invalidate();
+                }
             }
             return CodexAccessRefreshOutcome::GrantDead { reason };
         }
@@ -2743,19 +2799,17 @@ impl CodexPerSlotRefresher {
         self.recent_rotations
             .insert(vm_id.to_owned(), (new_access, Self::now_ms()));
 
-        // Best-effort async clear of stale `refresh_error` in PG `codex_slot_runtime`.
+        // Finish under the grant lock so an old clear cannot overtake a replacement.
         if let Some(ref store) = self.vm2_store {
             let store = store.clone();
             let inv_slot = Arc::clone(&self.list_cache_invalidator);
             let vm_id_owned = vm_id.to_owned();
             let at = store.now_iso();
-            tokio::spawn(async move {
-                if persist_refresh_result_inner(store, vm_id_owned, None, at, None).await
-                    && let Some(invalidate) = inv_slot.get()
-                {
-                    invalidate();
-                }
-            });
+            if persist_refresh_result_inner(store, vm_id_owned, None, at, None).await
+                && let Some(invalidate) = inv_slot.get()
+            {
+                invalidate();
+            }
         }
 
         CodexAccessRefreshOutcome::Rotated
@@ -4396,6 +4450,7 @@ mod tests {
             account_key: CompactString::default(),
             carried: [false; 5],
             passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: now_ms,
             extra_patch: {
                 let mut m = Map::new();
@@ -4415,6 +4470,7 @@ mod tests {
             account_key: CompactString::default(),
             carried: [false; 5],
             passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: now_ms + 500,
             extra_patch: {
                 let mut m = Map::new();
@@ -4634,6 +4690,7 @@ mod tests {
             account_key: CompactString::default(),
             carried: [false; 5],
             passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: t_new,
             extra_patch: {
                 let mut m = Map::new();
@@ -4663,6 +4720,7 @@ mod tests {
             account_key: CompactString::default(),
             carried: [false; 5],
             passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: t_old,
             extra_patch: {
                 let mut m = Map::new();
