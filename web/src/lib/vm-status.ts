@@ -327,12 +327,99 @@ export function vmCooldown(
   }
 }
 
-/** Claude / Gemini 会话占位悬浮说明。 */
+export type VmSessionOccupancy = {
+  kind: 'claude' | 'codex' | 'gemini'
+  used: number | null
+  /** null 表示不限（如 OpenAI 全局 max_sessions = 0） */
+  max: number | null
+  sessions: NonNullable<Vm['seat_sessions']>
+  isFull: boolean
+  label: string
+}
+
+/** 统一投影三平台（Claude / OpenAI / Gemini）的会话占位/占用视图（SSOT）。 */
+export function vmSessionOccupancy(vm: Vm): VmSessionOccupancy | null {
+  if (vm.gemini) {
+    if (vm.seats_max == null) return null
+    const max = Number(vm.seats_max)
+    const used = vm.seats_used == null ? null : Number(vm.seats_used) || 0
+    return {
+      kind: 'gemini',
+      used,
+      max,
+      sessions: [],
+      isFull: used != null && max > 0 && used >= max,
+      label: '在途请求',
+    }
+  }
+  if (isCodexVm(vm)) {
+    const used = Number(vm.sessions?.active ?? vm.session_active ?? 0) || 0
+    const rawMax =
+      Number(vm.sessions?.max ?? vm.session_max ?? vm.max_sessions ?? 0) || 0
+    const max = rawMax > 0 ? rawMax : null
+    const sessions = Array.isArray(vm.sessions?.items) ? vm.sessions.items : []
+    return {
+      kind: 'codex',
+      used,
+      max,
+      sessions,
+      isFull: max != null && used >= max,
+      label: '会话占用',
+    }
+  }
+  if (vm.seats_max == null) return null
+  const used = Number(vm.seats_used) || 0
+  const max = Number(vm.seats_max)
+  return {
+    kind: 'claude',
+    used,
+    max,
+    sessions: Array.isArray(vm.seat_sessions) ? vm.seat_sessions : [],
+    isFull: max > 0 && used >= max,
+    label: '会话占位',
+  }
+}
+
+/** Claude / OpenAI / Gemini 会话占位悬浮说明。 */
 export function seatTitle(vm: Vm): string {
   if (vm.gemini)
     return `控制面当前在途请求 ${vm.seats_used ?? '未知'}/${vm.seats_max ?? '未知'}（单账号并发上限；不含直连分流请求）`
-  const used = Number(vm.seats_used) || 0
+  const occ = vmSessionOccupancy(vm)
   const queued = Number(vm.queue_depth) || 0
+  if (occ?.kind === 'codex') {
+    const used = occ.used ?? 0
+    const capText = occ.max != null ? String(occ.max) : '不限'
+    const inflight = Number(vm.inflight) || 0
+    const concCap = Number(vm.max_concurrency) || 0
+    const parts = [
+      `会话占用 ${used}/${capText}`,
+      `请求中 ${inflight}/${concCap > 0 ? concCap : '不限'}`,
+    ]
+    if (occ.sessions.length) {
+      const labels = occ.sessions
+        .slice()
+        .sort((a, b) => Number(a.index) - Number(b.index))
+        .map((seat) => {
+          const id = String(seat.session_id || '')
+          const short =
+            id.length > 13 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id
+          const reqCount = Number(seat.inflight) || 0
+          const state =
+            seat.state === 'active' || reqCount > 0
+              ? reqCount > 1
+                ? `进行中 ×${reqCount}`
+                : '进行中'
+              : seat.state === 'held'
+                ? '粘性保留'
+                : '占用'
+          return `#${Number(seat.index)} ${short || '—'} ${state}`
+        })
+      parts.push(labels.join(' · '))
+    }
+    if (queued) parts.push(`排队 ${queued}`)
+    return parts.join(' · ')
+  }
+  const used = Number(vm.seats_used) || 0
   const parts = [`会话占位 ${used}/${Number(vm.seats_max) || 0}`]
   const sessions = Array.isArray(vm.seat_sessions) ? vm.seat_sessions : []
   if (sessions.length) {

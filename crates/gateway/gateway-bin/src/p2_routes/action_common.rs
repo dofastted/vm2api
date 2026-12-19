@@ -443,7 +443,13 @@ pub(crate) fn build_action_acquire_request(
                 }
                 Some(envs) => envs
                     .iter()
-                    .map(|id| CompactString::from(format!("gemini_env:{id}")))
+                    .map(|id| {
+                        if id.contains(':') {
+                            id.clone()
+                        } else {
+                            CompactString::from(format!("gemini_env:{id}"))
+                        }
+                    })
                     .collect(),
                 None => Vec::new(),
             }
@@ -452,10 +458,29 @@ pub(crate) fn build_action_acquire_request(
                 Some(vms) if vms.is_empty() => {
                     vec![CompactString::const_new("__no_eligible_node__")]
                 }
-                Some(vms) => vms
-                    .iter()
-                    .map(|id| CompactString::from(format!("codex_vm:{id}")))
-                    .collect(),
+                Some(vms) => {
+                    let mut keys: Vec<NodeKey> = Vec::with_capacity(vms.len());
+                    for id in &vms {
+                        let resolved = if id.contains(':') {
+                            id.clone()
+                        } else if let Some(rec) = dp.fleet_store.get_vm(id.as_str()) {
+                            if !rec.node_key.is_empty() {
+                                rec.node_key.clone()
+                            } else {
+                                CompactString::from(format!("codex_vm:{id}"))
+                            }
+                        } else {
+                            CompactString::from(format!("codex_vm:{id}"))
+                        };
+                        if !keys.contains(&resolved) {
+                            keys.push(resolved);
+                        }
+                    }
+                    if keys.is_empty() {
+                        keys.push(CompactString::const_new("__no_eligible_node__"));
+                    }
+                    keys
+                }
                 None => Vec::new(),
             }
         }

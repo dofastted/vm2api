@@ -51,7 +51,7 @@ import { QueryGate } from '@/components/query-gate'
 import { StatusMark } from '@/components/status-mark'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import { meQueryOptions } from '@/features/auth/queries'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
 import {
   SCHEDULER_POOLS_KEY,
@@ -760,7 +760,10 @@ function scopeText(item: ApiKeyItem): string {
       item.pool_binding_mode === 'strict_pool' ? '严格分组池' : '分组池'
     return `${modeTag} · ${label}${extra}`
   }
-  if (item.group_type === 'gemini') return 'Gemini · CRAGGemini'
+  if (item.group_type === 'gemini') {
+    const envCount = item.allowed_gemini_envs?.length || 0
+    return envCount > 0 ? `Gemini · ${envCount} 环境` : 'Gemini · CRAGGemini'
+  }
   const count = item.allowed_vms?.length || 0
   const unpinnedMulti =
     count === 0 &&
@@ -769,5 +772,7 @@ function scopeText(item: ApiKeyItem): string {
     return unpinnedMulti ? 'Anthropic' : `Anthropic · ${count} 台`
   if (item.group_type === 'openai')
     return unpinnedMulti ? 'OpenAI' : `OpenAI · ${count} 台`
+  if (item.permission_tier === 'resource' && count > 0)
+    return `资源级 · ${count} 台`
   return '全局'
 }

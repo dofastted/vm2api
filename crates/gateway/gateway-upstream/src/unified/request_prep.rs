@@ -647,12 +647,16 @@ pub(crate) fn model_matches_allowlist_entry(model: &str, allowed: &[CompactStrin
     if allowed.is_empty() {
         return true;
     }
-    let a = model.trim().to_ascii_lowercase();
+    let a = gateway_proto::normalize_claude_dotted_model_alias(model.trim())
+        .as_ref()
+        .to_ascii_lowercase();
     if a.is_empty() {
         return false;
     }
     for entry in allowed {
-        let b = entry.trim().to_ascii_lowercase();
+        let b = gateway_proto::normalize_claude_dotted_model_alias(entry.trim())
+            .as_ref()
+            .to_ascii_lowercase();
         if b.is_empty() {
             continue;
         }
@@ -687,6 +691,12 @@ pub(crate) fn collect_model_gated_nodes_for_request(
     now_ms: u64,
 ) -> Vec<NodeKey> {
     let mut out = Vec::new();
+    let normalized_model = if model_family == ModelFamily::Claude {
+        gateway_proto::normalize_claude_dotted_model_alias(model)
+    } else {
+        std::borrow::Cow::Borrowed(model)
+    };
+    let effective_model = normalized_model.as_ref();
     for vm in fleet.list_vms() {
         if explicit_pin_node_key == Some(&vm.node_key) {
             continue;
@@ -703,8 +713,9 @@ pub(crate) fn collect_model_gated_nodes_for_request(
             continue;
         }
         let gated = vm.is_model_denied_or_cooling(model, now_ms)
+            || (effective_model != model && vm.is_model_denied_or_cooling(effective_model, now_ms))
             || (!vm.allowed_models.is_empty()
-                && !model_matches_allowlist_entry(model, &vm.allowed_models));
+                && !model_matches_allowlist_entry(effective_model, &vm.allowed_models));
         if gated && !out.contains(&vm.node_key) {
             out.push(vm.node_key.clone());
         }
