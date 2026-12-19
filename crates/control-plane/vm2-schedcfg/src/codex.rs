@@ -54,7 +54,7 @@ pub(crate) fn chatgpt_account_key(id: Option<&Value>) -> Option<String> {
     chatgpt_id_key(id.and_then(Value::as_str))
 }
 
-pub(crate) fn chatgpt_id_key(id: Option<&str>) -> Option<String> {
+pub fn chatgpt_id_key(id: Option<&str>) -> Option<String> {
     let id = id.map(str::trim).filter(|s| !s.is_empty())?;
     use sha2::{Digest, Sha256};
     Some(format!("openai:{:x}", Sha256::digest(id.as_bytes())))

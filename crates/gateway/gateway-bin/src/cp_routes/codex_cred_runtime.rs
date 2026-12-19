@@ -1307,7 +1307,7 @@ impl GatewaySlotCredRuntime {
     /// Persist Codex OAuth revocation onto `vm.json` (`persistCodexCredentialState` +
     /// `markCodexGrantDead`), report `grant_dead` to `SchedulerEngine`, and trigger topology
     /// resync so the revoked slot is removed from scheduling immediately.
-    fn mark_codex_grant_dead(&self, vm_id: &str, detail_msg: &str, upstream_status: Option<u16>) {
+    fn mark_codex_grant_dead(&self, vm_id: &str, account: Option<String>, detail_msg: &str, upstream_status: Option<u16>) {
         let now_ms = CpRoutesState::now_ms();
         let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms);
         let truncated = vm2_slot::schedule_state::js_slice_prefix(
@@ -1322,9 +1322,7 @@ impl GatewaySlotCredRuntime {
         let reap_cfg = vm2_oauth::revocation::normalize_dead_slot_reap_config(
             routing_cur.get("dead_slot_reap"),
         );
-        let mut account = None;
-        let _ = self.vm_store.patch(vm_id, |rec| {
-            account = crate::cp_routes::vm_codex::codex_record_account(rec);
+        if !crate::cp_routes::vm_codex::patch_refresh_for_owner(&self.vm_store, vm_id, account.as_deref(), |rec| {
             rec.set("refresh_error", JsValue::String("oauth_revoked".into()));
             let mut codex = match rec.get("codex") {
                 Some(JsValue::Object(o)) => o.clone(),
@@ -1390,8 +1388,9 @@ impl GatewaySlotCredRuntime {
                 }
             }
             rec.set("updated_at", JsValue::String(now_iso.clone()));
-            Patch::Mutated
-        });
+        }) {
+            return;
+        }
 
         let store = Vm2Store::from_gateway(&self.gateway_store);
         let vm_id_owned = vm_id.to_owned();
@@ -1439,12 +1438,13 @@ impl GatewaySlotCredRuntime {
     fn handle_shared_refresh_error(
         &self,
         vm_id: &str,
+        account: Option<String>,
         code: &str,
         status: u16,
         message: &str,
     ) -> CodexCredError {
         if is_shared_kernel_revocation(code, status, message) {
-            self.mark_codex_grant_dead(vm_id, message, Some(status));
+            self.mark_codex_grant_dead(vm_id, account, message, Some(status));
             CodexCredError::new(
                 502,
                 "oauth_revoked",
@@ -1487,6 +1487,7 @@ impl GatewaySlotCredRuntime {
             ));
         }
         let routing_cur = self.routing.current();
+        let account = vm2_schedcfg::codex::codex_chatgpt_account_session_key(vm);
         let ack = match self
             .codex_supervisor
             .refresh_shared_account(vm, &routing_cur)
@@ -1495,7 +1496,7 @@ impl GatewaySlotCredRuntime {
             Ok(ack) => ack,
             Err(e) => {
                 tracing::warn!(vm_id = %vm_id, error = %e, "codex shared kernel refresh failed");
-                return Err(self.handle_shared_refresh_error(vm_id, &e.code, e.status, &e.message));
+                return Err(self.handle_shared_refresh_error(vm_id, account, &e.code, e.status, &e.message));
             }
         };
         let latest = read_codex_accounts(&self.project_root, vm_id)
@@ -2715,6 +2716,7 @@ impl GatewaySlotCredRuntime {
             ));
         }
 
+        let account = vm2_schedcfg::codex::codex_chatgpt_account_session_key(vm);
         let tokens = match self
             .exchange_codex_refresh_token(&refresh_tok, proxy_url.as_deref())
             .await
@@ -2724,6 +2726,7 @@ impl GatewaySlotCredRuntime {
                 if fail.revoked {
                     self.mark_codex_grant_dead(
                         vm_id,
+                        account,
                         fail.description.as_deref().unwrap_or("oauth_revoked"),
                         Some(fail.status),
                     );
@@ -3587,7 +3590,7 @@ mod tests {
         let account = crate::cp_routes::vm_codex::codex_record_account(&request);
         assert!(account.is_some());
         seed_codex_vm(&rt, id, vm("fake-b"));
-        let err = rt.handle_shared_refresh_error(id, "reauth_required", 401, "fake grant revoked");
+        let err = rt.handle_shared_refresh_error(id, account, "reauth_required", 401, "fake grant revoked");
         assert_eq!(err.code, "oauth_revoked");
         let after = to_serde(&JsValue::Object(rt.vm_store.read(id).unwrap().unwrap()));
         std::fs::remove_dir_all(dir).unwrap();
@@ -3619,6 +3622,7 @@ mod tests {
         // 1. Transient 503 error must NOT mark slot dead.
         let transient_err = rt.handle_shared_refresh_error(
             vm_id,
+            None,
             "codex_kernel_unavailable",
             503,
             "shared kernel restarting",
@@ -3635,6 +3639,7 @@ mod tests {
         let notified = wake.notified();
         let revoked_err = rt.handle_shared_refresh_error(
             vm_id,
+            None,
             "reauth_required",
             401,
             "refresh token revoked by upstream",
