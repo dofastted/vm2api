@@ -95,6 +95,39 @@ async fn extra4703_lost_ack() {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated QUOTA_TEST_DATABASE_URL"]
+async fn extra4703_rev_delete() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0).await.unwrap();
+    let vm = codex_vm_with_account("fake-b");
+    let (engine, _) = boot_standby(&vm, None, CLOCK_T0);
+    let mut row = None;
+    write_five(&engine, Some(&pg), &mut row, 20).await;
+    let old = write_five(&engine, Some(&pg), &mut row, 30).await;
+    let _ = pg
+        .codex_slot_runtime()
+        .delete("vm-test")
+        .await
+        .unwrap()
+        .into_parts();
+    let other = boot_standby(&vm, None, CLOCK_T0).0;
+    let latest = write_five(&other, Some(&pg), &mut row, 100).await;
+    let cold = boot_standby(&vm, Some(&latest), CLOCK_T0).0;
+    seed_scheduler_from_codex_slots(
+        &engine,
+        [(vm.clone(), Some(latest.clone()))],
+        CLOCK_T0 as i64,
+    );
+    seed_scheduler_from_codex_slots(&cold, [(vm, Some(old.clone()))], CLOCK_T0 as i64);
+    assert!(
+        gate_reached(&engine) && gate_reached(&cold),
+        "old {} new {}",
+        old["extra"]["codex_row_rev"],
+        latest["extra"]["codex_row_rev"]
+    );
+}
+
+#[tokio::test]
 async fn extra4703_grant() {
     let _guard = PG_SLOT.lock().await;
     let _pg = fresh_database(CLOCK_T0).await;

@@ -525,6 +525,24 @@ async fn partial_schedule(pg: Option<&vm2_store::Store>, t: u64, seed: u64, cont
     let mut row = None;
     let mut times = [None; 5];
     let mut origins = [Copy; 5];
+    // The frame counter is local. PG continues the exact +1 schedule from
+    // the last deleted row, including deletions in earlier model segments.
+    let base = if let Some(store) = pg {
+        store
+            .db()
+            .write()
+            .await
+            .unwrap()
+            .query_opt(
+                "SELECT last_deleted FROM codex_slot_revision WHERE vm_id = 'vm-test'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .map_or(0, |r| r.get::<_, i64>(0) as u64)
+    } else {
+        0
+    };
     let reset = t / 1000 + 3600;
     let weekly = t / 1000 + 86400;
     let mut frames = [
@@ -572,7 +590,8 @@ async fn partial_schedule(pg: Option<&vm2_store::Store>, t: u64, seed: u64, cont
     }
     for (index, (stream, offset, input, fresh)) in frames.into_iter().enumerate() {
         let now = t + offset;
-        let revision = index as u64 + 1;
+        let generation = index as u64 + 1;
+        let revision = base + generation;
         let label = format!("{context} frame={index}");
         clock.set(now);
         stream_frame(&mut taps[stream], input);
@@ -581,7 +600,7 @@ async fn partial_schedule(pg: Option<&vm2_store::Store>, t: u64, seed: u64, cont
         for (i, present) in fresh.into_iter().enumerate() {
             if present {
                 times[i] = Some(now);
-                origins[i] = Local(revision);
+                origins[i] = Local(generation);
             }
         }
         assert_eq!(
