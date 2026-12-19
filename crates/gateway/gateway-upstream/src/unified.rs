@@ -539,7 +539,7 @@ impl FailoverRunner {
             materialize_images_cfg,
             session_id,
             codex_slot_pin,
-            codex_response_owner,
+            previous_metadata,
             pinned_node_key,
             effective_node_cap,
             max_attempts,
@@ -615,7 +615,10 @@ impl FailoverRunner {
         let (input_body, _) =
             gateway_proto::session_identity::unwrap_ws_response_envelope(inbound_body_json);
         let input_audio = model_family == ModelFamily::Openai
-            && attempt_prep::request_contains_input_audio(input_body, inbound_proto);
+            && (previous_metadata
+                .as_ref()
+                .is_some_and(|meta| meta.input_audio)
+                || attempt_prep::request_contains_input_audio(input_body, inbound_proto));
         let bound_audio = input_audio
             && (has_previous_response_id
                 || effective_parent_session_id.is_some()
@@ -1153,7 +1156,7 @@ impl FailoverRunner {
                     .normalize_and_materialize_request(
                         &parsed_inbound,
                         &ctx.headers,
-                        codex_response_owner.as_ref(),
+                        previous_metadata.as_ref(),
                         materialize_images_cfg,
                         deadline,
                         eff_deadline_ms,
@@ -1203,13 +1206,39 @@ impl FailoverRunner {
                 }
             }
             let shared_flat = Arc::clone(shared_flat_opt.as_ref().unwrap());
-            // A sticky slot need not own the previous response (e.g. a borrowed
-            // audio turn). Only replay materialized history across Codex turns.
-            if (target_channel == TargetChannel::CodexOAuth
+            let codex_account = vm_rec
+                .as_ref()
+                .and_then(|vm| vm.account_id.as_deref())
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let raw_previous = shared_flat.passthrough.previous_response_id.as_deref();
+            let codex_response_owner = previous_metadata
+                .as_ref()
+                .and_then(|meta| meta.codex_owner.as_ref());
+            // A raw ID would be stripped on a purified session. On a cold cache
+            // require a pin or existing affinity, never an arbitrary pool choice.
+            let original_slot = codex_response_owner.is_some()
+                || pinned_node_key.as_ref() == Some(&node.node_key)
+                || acquired
+                    .prior_node_key
+                    .as_ref()
+                    .or(acquired.parent_node_key.as_ref())
+                    == Some(&node.node_key)
+                || attempt_allowed_node_keys.as_slice() == std::slice::from_ref(&node.node_key);
+            // Admission can wait in a queue. A later fill must not authorize
+            // passthrough under a different owner or modality.
+            let changed = raw_previous
+                .and_then(|id| self.previous_responses().metadata(id))
+                .is_some_and(|current| {
+                    current.codex_owner.is_none() || Some(&current) != previous_metadata.as_ref()
+                });
+            let unsafe_raw = target_channel == TargetChannel::CodexOAuth
                 && has_previous_response_id
-                && !shared_flat.passthrough.responses_prev_expanded)
-                || codex_response_owner.as_ref().is_some_and(|owner| {
-                    owner.node_key != node.node_key || owner.account_id != account_id
+                && !shared_flat.passthrough.responses_prev_expanded
+                && (session_purified || !original_slot || raw_previous.is_none() || changed);
+            if unsafe_raw
+                || codex_response_owner.is_some_and(|owner| {
+                    owner.node_key != node.node_key || owner.account_id.as_deref() != codex_account
                 })
             {
                 if let Some(hb) = lease_heartbeat_guard.as_mut() {
@@ -1220,6 +1249,17 @@ impl FailoverRunner {
                 }
                 return Ok(previous_response_not_found(inbound_proto));
             }
+            let response_metadata = |channel| session_stores::ResponseMetadata {
+                root_session_id: effective_pre_session_id.clone(),
+                input_audio,
+                codex_owner: (channel == TargetChannel::CodexOAuth).then(|| {
+                    session_stores::CodexResponseOwner {
+                        api_key_id: ctx.api_key.id.clone(),
+                        node_key: node.node_key.clone(),
+                        account_id: codex_account.map(CompactString::from),
+                    }
+                }),
+            };
 
             // Inner same-slot loop supporting Codex `Unsatisfiable schema` -> `strict: false`
             // self-heal, Anthropic Sticky Rejected Betas 400 strip-and-retry, AND intra-endpoint
@@ -3406,6 +3446,7 @@ impl FailoverRunner {
                                     cancel_state,
                                     non_stream_finalize::CollectedNonStreamFinalizeArgs {
                                         ctx: &ctx,
+                                        response_metadata: response_metadata(target_channel),
                                         parsed_inbound: &parsed_inbound,
                                         inbound_body_json,
                                         inbound_proto,
@@ -4785,6 +4826,8 @@ impl FailoverRunner {
                             stream_custom_tool_names,
                             stream_namespaced_tools,
                             prev_store,
+                            response_metadata: response_metadata(target_channel),
+                            history_complete: raw_previous.is_none(),
                             base_dirs,
                             base_tools,
                             is_auto_mode_classifier,

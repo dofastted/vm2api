@@ -716,7 +716,7 @@ impl FailoverRunner {
         &self,
         parsed_inbound: &ParsedInbound,
         headers: &HeaderMap,
-        codex_owner: Option<&super::session_stores::CodexResponseOwner>,
+        previous_metadata: Option<&super::session_stores::ResponseMetadata>,
         materialize_images_cfg: bool,
         deadline: Instant,
         eff_deadline_ms: u64,
@@ -728,7 +728,7 @@ impl FailoverRunner {
         // the exact snapshot we expand, including a miss followed by a fill.
         if !self
             .previous_responses()
-            .expand_if(&mut parsed, |owner| owner == codex_owner)
+            .expand_if(&mut parsed, |metadata| Some(metadata) == previous_metadata)
         {
             parsed.after_parse();
         }

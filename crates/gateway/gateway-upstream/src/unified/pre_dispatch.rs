@@ -1708,11 +1708,13 @@ impl FailoverRunner {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty());
         let has_previous_response_id = previous_id.is_some();
-        let codex_response_owner = previous_id
-            .filter(|_| model_family == ModelFamily::Openai)
-            .and_then(|id| self.previous_responses().codex_owner(id));
-        if let Some(owner) = &codex_response_owner {
-            if owner.api_key_id != ctx.api_key.id
+        let previous_metadata = previous_id.and_then(|id| self.previous_responses().metadata(id));
+        let codex_response_owner = previous_metadata
+            .as_ref()
+            .and_then(|meta| meta.codex_owner.as_ref());
+        if let Some(owner) = codex_response_owner {
+            if model_family != ModelFamily::Openai
+                || owner.api_key_id != ctx.api_key.id
                 || active_file_pin
                     .as_ref()
                     .is_some_and(|key| key != owner.node_key)
@@ -1723,11 +1725,8 @@ impl FailoverRunner {
                 return Err(super::previous_response_not_found(inbound_proto));
             }
         }
-        let codex_slot_pin = active_file_pin.or_else(|| {
-            codex_response_owner
-                .as_ref()
-                .map(|owner| owner.node_key.clone())
-        });
+        let codex_slot_pin =
+            active_file_pin.or_else(|| codex_response_owner.map(|owner| owner.node_key.clone()));
         let effective_node_cap = if pinned_node_key.is_some() || codex_slot_pin.is_some() {
             1
         } else {
@@ -1891,7 +1890,7 @@ impl FailoverRunner {
             materialize_images_cfg,
             session_id,
             codex_slot_pin,
-            codex_response_owner,
+            previous_metadata,
             pinned_node_key,
             effective_node_cap,
             max_attempts,
@@ -2002,7 +2001,7 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) materialize_images_cfg: bool,
     pub(super) session_id: CompactString,
     pub(super) codex_slot_pin: Option<NodeKey>,
-    pub(super) codex_response_owner: Option<super::session_stores::CodexResponseOwner>,
+    pub(super) previous_metadata: Option<super::session_stores::ResponseMetadata>,
     pub(super) pinned_node_key: Option<NodeKey>,
     pub(super) effective_node_cap: usize,
     pub(super) max_attempts: usize,

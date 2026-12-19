@@ -2106,6 +2106,76 @@ fn codex_audio_request(
 }
 
 #[tokio::test]
+async fn codex_oversized_history_resumes_only_on_its_owner() {
+    use http_body_util::{BodyExt, Full};
+    let previous_ids = Arc::new(Mutex::new(Vec::new()));
+    let observed = previous_ids.clone();
+    let (url, server) = spawn_qa_mock_server(move |req| {
+        let observed = observed.clone();
+        async move {
+            let bytes = req.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let mut ids = observed.lock().unwrap();
+            ids.push(body["previous_response_id"].clone());
+            let event = json!({"type":"response.completed", "response":{
+                "id":format!("resp_large_{}", ids.len()), "status":"completed"
+            }});
+            http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Full::new(Bytes::from(format!(
+                    "event: response.completed\ndata: {event}\n\n"
+                ))))
+                .unwrap()
+        }
+    })
+    .await;
+    let (runner, mut key, _) = codex_two_slot_runner(
+        url.clone(),
+        url,
+        Arc::new(scheduler_core::SystemClock),
+        true,
+    );
+    key.role = "master".into();
+    for (pin, previous) in [
+        ("cvm-a", None),
+        ("cvm-a", Some("resp_large_1")),
+        ("cvm-b", Some("resp_large_2")),
+    ] {
+        let mut turn = codex_audio_request(&key, "large", "gpt-6.3-astra", false);
+        turn.request_id = previous.unwrap_or("first").into();
+        turn.headers
+            .insert("x-kin-pin-vm", HeaderValue::from_static(pin));
+        let mut body: Value = serde_json::from_slice(&turn.raw_body).unwrap();
+        if let Some(id) = previous {
+            assert!(runner.previous_responses().has_codex_owner(id));
+            assert!(!runner.previous_responses().contains_fresh(id));
+            body["previous_response_id"] = json!(id);
+        } else {
+            body["input"] = json!("x".repeat(4 * 1024 * 1024 + 1));
+        }
+        turn.raw_body = Bytes::from(body.to_string());
+        match runner.execute_unified(turn).await.unwrap() {
+            UnifiedExecutionOutcome::Stream(mut response) if pin == "cvm-a" => {
+                assert_eq!(response.status, StatusCode::OK);
+                while response.body_rx.recv().await.is_some() {}
+            }
+            UnifiedExecutionOutcome::Immediate(response) if pin == "cvm-b" => {
+                assert_eq!(response.status, StatusCode::BAD_REQUEST);
+                assert!(
+                    String::from_utf8_lossy(&response.body).contains("previous_response_not_found")
+                );
+            }
+            other => panic!("{pin}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        *previous_ids.lock().unwrap(),
+        [Value::Null, json!("resp_large_1")]
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry() {
     use http_body_util::{BodyExt, Full};
     let hits = Arc::new(Mutex::new(Vec::new()));
@@ -2115,10 +2185,10 @@ async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry()
             let hits = hits.clone();
             async move {
                 let body = req.into_body().collect().await.unwrap().to_bytes();
-                let audio =
-                    String::from_utf8_lossy(&body).contains("data:audio/wav;base64,UklGRg==");
+                let body = String::from_utf8_lossy(&body);
+                let audio = body.contains("data:audio/wav;base64,UklGRg==");
                 hits.lock().unwrap().push((slot, audio));
-                if audio && slot == "a" {
+                if audio && (slot == "a" || body.contains("reject historical audio")) {
                     return http::Response::builder().status(400)
                         .header("x-kin-upstream-sent", "1")
                         .header("content-type", "application/json")
@@ -2153,7 +2223,9 @@ async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry()
                 assert!(
                     String::from_utf8_lossy(&response.body)
                         .to_ascii_lowercase()
-                        .contains("audio")
+                        .contains("audio"),
+                    "{}",
+                    String::from_utf8_lossy(&response.body)
                 );
             }
             other => panic!("{other:?}"),
@@ -2186,6 +2258,18 @@ async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry()
     )
     .await;
 
+    // Only expanded history carries audio. The first 400 must gate B before the next acquire.
+    for id in ["reject-history", "gated-history"] {
+        let mut turn = home_turn(id, false);
+        turn.raw_body = Bytes::from(
+            json!({
+                "model": model, "stream": true, "previous_response_id": "resp_b",
+                "input": "reject historical audio"
+            })
+            .to_string(),
+        );
+        run(turn, StatusCode::BAD_REQUEST).await;
+    }
     clock.advance_ms(300_001);
     for (id, pin, model) in [
         ("expired", "x-kin-pin-vm", model),
@@ -2207,6 +2291,7 @@ async fn codex_audio_400_switches_with_audio_and_only_gates_audio_until_expiry()
             ("b", true),
             ("b", true),
             ("a", false),
+            ("b", true),
             ("b", true),
             ("a", true),
             ("a", true)

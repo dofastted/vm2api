@@ -217,6 +217,23 @@ function codexKernelHeaders(reqHeaders = {}, body = {}, session = null) {
 
 // A borrowed slot can own a response without owning the session's sticky pin.
 const codexResponseOwners = new BoundedLruCache(2048)
+const responseOwnerTtlMs = 30 * 60_000
+
+function responseOwnerKey(projectRoot, id) {
+  const digest = crypto
+    .createHash('sha256')
+    .update(JSON.stringify([projectRoot, id]))
+    .digest('hex')
+  return `sched:codex-response:${digest}`
+}
+
+async function lookupResponseOwner(projectRoot, id) {
+  const key = responseOwnerKey(projectRoot, id)
+  const local = codexResponseOwners.get(key)
+  if (local.hit) return local.value
+  const cache = getCacheRuntime()?.stateClient
+  if (cache?.hasRedis) return (await cache.get(key)).value
+}
 
 function sessionFrom(req, body) {
   const headers = req.headers || {}
@@ -779,9 +796,11 @@ function resolveCodexAccountIdentity(projectRoot, vm, slotRegistry = null) {
   if (!vm?.id) return { accountId: null, usageAccountId: null, email: null, chatgptAccountId: null, slotCode: null }
   const rtRow = getActiveCodexRuntimeStore()?.get?.(vm.id) || null
   const cred = searchCredentials(projectRoot, vm)
-  const chatgptAccountId =
-    String(rtRow?.chatgpt_account_id || vm.codex?.chatgpt_account_id || vm.org_uuid || cred?.accountId || '').trim() ||
-    null
+  const workspaceId =
+    [rtRow?.chatgpt_account_id, vm.codex?.chatgpt_account_id, cred?.accountId]
+      .map((id) => String(id ?? '').trim())
+      .find(Boolean) || null
+  const chatgptAccountId = workspaceId || String(vm.org_uuid || '').trim() || null
   let slotIdent = null
   if (slotRegistry) {
     try {
@@ -803,6 +822,7 @@ function resolveCodexAccountIdentity(projectRoot, vm, slotRegistry = null) {
   const accountId = email || chatgptAccountId || vm.id
   return {
     accountId,
+    workspaceId,
     usageAccountId,
     email,
     chatgptAccountId,
@@ -1095,8 +1115,8 @@ export async function handleCodexProtocol({
   const rawPreviousId = inboundSession.previous_response_id || body?.previous_response_id
   const previousId = rawPreviousId || req?._responsesWsReplay?.previous_response_id
   const hasPreviousResponseId = Boolean(previousId)
-  const ownerKey = (id) => JSON.stringify([projectRoot, req.apiKeyKind, req.apiKeyRecord?.id, id])
-  const responseOwner = previousId && codexResponseOwners.get(ownerKey(previousId)).value
+  const keyScopeId = JSON.stringify([req.apiKeyKind, req.apiKeyRecord?.id])
+  const responseOwner = previousId && (await lookupResponseOwner(projectRoot, previousId))
   const ownerNode = responseOwner && formatNodeKey('codex_vm', responseOwner.vmId)
   const rejectContinuation = () => {
     stats.errors++
@@ -1111,7 +1131,8 @@ export async function handleCodexProtocol({
     })
   }
   if (
-    (rawPreviousId && !responseOwner) ||
+    (responseOwner &&
+      (responseOwner.keyScopeId !== keyScopeId || (preCheck.pin && preCheck.pin !== responseOwner.vmId))) ||
     (ownerNode && resolvedAllowedNodeKeys && !resolvedAllowedNodeKeys.includes(ownerNode))
   ) {
     return rejectContinuation()
@@ -1119,11 +1140,12 @@ export async function handleCodexProtocol({
   const gateDerivedCodexSessions = codex?.gate_derived_sessions === true
   const input = Array.isArray(converted.body?.input) ? converted.body.input : []
   const isAudio = (part) => part?.type === 'input_audio' || part?.type === 'audio_url'
-  const inputAudio = input.some(
+  const currentAudio = input.some(
     (item) =>
       isAudio(item) ||
       ((!item?.type || item.type === 'message') && Array.isArray(item?.content) && item.content.some(isAudio)),
   )
+  const inputAudio = currentAudio || responseOwner?.inputAudio === true
   const boundFile = (part) =>
     part?.file_id ||
     part?.input_audio?.file_id ||
@@ -1132,7 +1154,7 @@ export async function handleCodexProtocol({
       (url) => typeof url === 'string' && url.startsWith('sediment://'),
     )
   const boundAudio =
-    inputAudio &&
+    currentAudio &&
     (hasPreviousResponseId ||
       Boolean(effectiveIdentity?.parentSessionId) ||
       input.some(
@@ -1269,7 +1291,19 @@ export async function handleCodexProtocol({
         acquired.sticky_rebound === true ||
         (priorNodeKey && selectedNodeKey && priorNodeKey !== selectedNodeKey),
     )
-    if ((ownerNode && selectedNodeKey !== ownerNode) || (boundAudio && activeSlotSwitched)) {
+    // A cache miss is safe only when admission confirms an unchanged route.
+    const originalNode =
+      baseAcquireParams.pinNodeKey ||
+      priorNodeKey ||
+      (resolvedAllowedNodeKeys?.length === 1 && resolvedAllowedNodeKeys[0])
+    const unsafeRawId =
+      rawPreviousId &&
+      !responseOwner &&
+      (originalNode !== selectedNodeKey ||
+        activeSlotSwitched ||
+        activeResetGeneration > 0 ||
+        acquired.sticky_generation > 1)
+    if ((ownerNode && selectedNodeKey !== ownerNode) || unsafeRawId || (boundAudio && activeSlotSwitched)) {
       await releaseActiveLeaseNow({ outcome: 'aborted' })
       return rejectContinuation()
     }
@@ -1446,13 +1480,31 @@ export async function handleCodexProtocol({
 
       hops += 1
       const codexIdent = resolveCodexAccountIdentity(projectRoot, vm, effectiveSlotRegistry)
-      if (responseOwner && responseOwner.accountId !== codexIdent.accountId) {
+      // Keep log labels separate from workspace ownership. Tag the fallback so
+      // losing an account ID can never turn an email into a workspace match.
+      const principal = crypto
+        .createHash('sha256')
+        .update(codexIdent.workspaceId ? `workspace:${codexIdent.workspaceId}` : `fallback:${codexIdent.accountId}`)
+        .digest('hex')
+      const latestOwner = previousId && codexResponseOwners.get(responseOwnerKey(projectRoot, previousId)).value
+      const owner = latestOwner || responseOwner
+      if (
+        owner &&
+        (owner.keyScopeId !== keyScopeId ||
+          owner.vmId !== vm.id ||
+          owner.principal !== principal ||
+          (owner.inputAudio && !inputAudio))
+      ) {
         await releaseActiveLeaseNow({ outcome: 'aborted' })
         return rejectContinuation()
       }
-      const rememberOwner = (id) => {
+      const rememberOwner = async (id) => {
         if (protocol === 'openai.responses' && typeof id === 'string' && id.length > 0 && id.length <= 256) {
-          codexResponseOwners.set(ownerKey(id), { vmId: vm.id, accountId: codexIdent.accountId }, 30 * 60_000)
+          const key = responseOwnerKey(projectRoot, id)
+          const metadata = { vmId: vm.id, keyScopeId, principal, inputAudio }
+          codexResponseOwners.set(key, metadata, responseOwnerTtlMs)
+          const cache = getCacheRuntime()?.stateClient
+          if (cache?.hasRedis) await cache.set(key, metadata, { ttlMs: responseOwnerTtlMs })
         }
       }
       logBag.vm_id = vm.id
@@ -1491,7 +1543,7 @@ export async function handleCodexProtocol({
             })
       const session = {
         session_id: outboundSessionId,
-        previous_response_id: inboundSession.previous_response_id,
+        previous_response_id: rawPreviousId || null,
       }
       logBag.outbound_session_id = sessionIdForLog(outboundSessionId)
       emitCodexLivePhase({
@@ -1671,7 +1723,7 @@ export async function handleCodexProtocol({
             ) {
               const event = parseJson(line.slice(5))
               if (event?.type === 'response.completed' || event?.type === 'response.incomplete')
-                rememberOwner(event.response?.id)
+                await rememberOwner(event.response?.id)
             }
             const tier = serviceTierFromSseLine(line)
             if (tier) responseServiceTier = tier
@@ -1861,7 +1913,7 @@ export async function handleCodexProtocol({
       const delivered = !policyRefusal && !conversionError && result?.ok
 
       if (delivered) {
-        rememberOwner(result.body?.response?.id || result.body?.id)
+        await rememberOwner(result.body?.response?.id || result.body?.id)
         const serviceTier = normalizeServiceTier(outboundBody.service_tier)
         logBag.upstream_service_tier = responseServiceTier
         const logged = disjointOpenaiUsage(usage ? { ...usage, service_tier: serviceTier } : usage)

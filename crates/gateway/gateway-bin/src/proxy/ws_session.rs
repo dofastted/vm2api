@@ -63,15 +63,17 @@ pub(super) fn resolve_ws_turn_replay(
         }),
         Err(err_val) => {
             // After a WS reconnect or slot failover, allow explicit `previous_response_id`
-            // to fall back to the process-wide `PreviousResponseStore` (expanded by
-            // `execute_unified`) instead of immediately rejecting with 400.
+            // to fall back to the process-wide store. Oversized Codex turns have
+            // only an owner, which `execute_unified` verifies before passthrough.
             let fallback_prev_id = body_map
                 .get("previous_response_id")
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(prev_id) = fallback_prev_id {
-                if prev_store.contains_fresh(prev_id) {
+                if prev_store.contains_fresh(prev_id)
+                    || (!is_warmup && prev_store.has_codex_owner(prev_id))
+                {
                     return Ok(WsTurnReplayResolution {
                         ws_chain_session_id: prev_store
                             .lookup_session_root(prev_id)

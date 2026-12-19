@@ -129,6 +129,13 @@ test('a borrowed audio response belongs to B while ordinary text stays on A', as
     input,
     error,
   } = audioFixture(t)
+  const setWorkspace = (workspace) => {
+    const file = path.join(root, 'vms', `${b}.json`)
+    const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
+    vm.codex = { email: 'same@example.org', chatgpt_account_id: workspace }
+    fs.writeFileSync(file, JSON.stringify(vm))
+  }
+  setWorkspace('workspace-one')
   const hops = []
   const lease = (id) => ({ lease_id: id, selected_node: { node_type: 'codex_vm', node_id: id } })
   const schedulerRuntime = new SchedulerRuntime({
@@ -146,9 +153,9 @@ test('a borrowed audio response belongs to B while ordinary text stays on A', as
       release() {},
     },
   })
-  const turn = (payload, previous) =>
+  const turn = (payload, previous, pin) =>
     handleCodexProtocol({
-      req: { headers: { 'session-id': 'audio-home' }, apiKeyKind: 'user' },
+      req: { headers: { 'session-id': 'audio-home', ...(pin && { 'x-kin-pin-vm': pin }) }, apiKeyKind: 'master' },
       res: { headersSent: false },
       protocol: 'openai.responses',
       ctx: {
@@ -178,12 +185,20 @@ test('a borrowed audio response belongs to B while ordinary text stays on A', as
   assert.equal((await turn('bind')).status, 200)
   assert.equal((await turn(input)).status, 200)
   assert.equal((await turn('resume', 'resp_B')).status, 200)
+  setWorkspace('workspace-two')
+  assert.equal((await turn('foreign', 'resp_B')).status, 400)
   assert.equal((await turn('ordinary')).status, 200)
+  const expired = Date.now() + 31 * 60_000
+  t.mock.method(Date, 'now', () => expired)
+  assert.equal((await turn('expired', 'resp_A', a)).status, 200)
+  assert.equal((await turn('cold', 'resp_before_restart', a)).status, 200)
   assert.deepEqual(hops, [
     [a, null],
     [a, null],
     [b, null],
     [b, 'resp_B'],
     [a, null],
+    [a, 'resp_A'],
+    [a, 'resp_before_restart'],
   ])
 })
