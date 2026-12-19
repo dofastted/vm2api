@@ -67,7 +67,7 @@ fn has_custom_window(extra: &Map<String, Value>) -> bool {
 
 /// A key of the window data the merge rewrites (role or normalized window fields, a window's own
 /// sample time, the reading time, the account). Other `codex_*` keys of a patch overlay as is.
-fn is_window_key(k: &str) -> bool {
+pub fn is_window_key(k: &str) -> bool {
     let window = ["codex_primary_", "codex_secondary_", "codex_5h_", "codex_7d_"]
         .iter()
         .find_map(|p| k.strip_prefix(p));
@@ -164,11 +164,19 @@ fn write_windows(extra: &mut Map<String, Value>, merged: &QuotaFields<FieldValue
             Some(Stamped { value: FieldValue::Window(w), at }) => Some((w, *at)),
             _ => None,
         };
+        if w.is_none() && !(0..2).any(|i| merged.fields[i].is_some()) {
+            // No window at all (a 429 that only left `codex_limited_until`, credits only):
+            // write no window keys.
+            continue;
+        }
         let reset_after = w
             .filter(|_| applied[f as usize])
             .and_then(|(w, _)| w.reset_after_seconds);
         let fields = [
-            ("used_percent", opt_num(w.and_then(|(w, _)| w.used_percent))),
+            (
+                "used_percent",
+                w.and_then(|(w, _)| w.used_percent).map_or(Value::Null, |p| json!(p)),
+            ),
             ("window_minutes", if w.is_some() { json!(minutes) } else { Value::Null }),
             ("reset_at", w.map_or(Value::Null, |(w, _)| w.absolute_reset())),
             ("reset_after_seconds", opt_num(reset_after)),

@@ -1297,7 +1297,7 @@ mod tests {
             now_ms,
         )
         .expect("passive frame yields a runtime event");
-        let (rec, _) = crate::wiring::apply_codex_runtime_event_to_record(None, &ev);
+        let (rec, _) = crate::wiring::apply_codex_runtime_event_to_record(None, &ev, now_ms);
         assert!(rec.chatgpt_account_id.is_none());
         serde_json::to_value(rec).unwrap()
     }
@@ -1964,7 +1964,7 @@ mod tests {
             now - 60_000,
         )
         .expect("a 429 yields a runtime event");
-        let (row, _) = crate::wiring::apply_codex_runtime_event_to_record(None, &ev);
+        let (row, _) = crate::wiring::apply_codex_runtime_event_to_record(None, &ev, now);
         assert!(row.extra.get("codex_limited_until").is_some());
         assert!(row.extra.get("codex_primary_used_percent").is_none());
         assert!(row.usage_updated_at.is_some());
@@ -2295,7 +2295,7 @@ mod tests {
             observed_at_ms,
         )
         .expect("passive frame yields a runtime event");
-        crate::wiring::apply_codex_runtime_event_to_record(row, &ev).0
+        crate::wiring::apply_codex_runtime_event_to_record(row, &ev, CLOCK_T0 + 2 * 86_400_000).0
     }
 
     fn credits_headers(has_credits: &str, unlimited: &str) -> http::HeaderMap {
@@ -3102,7 +3102,8 @@ mod tests {
             );
             let mut pending = first;
             crate::wiring::merge_codex_runtime_event(&mut pending, second);
-            let (row, _) = crate::wiring::apply_codex_runtime_event_to_record(None, &pending);
+            let (row, _) =
+                crate::wiring::apply_codex_runtime_event_to_record(None, &pending, CLOCK_T0);
             assert_eq!((row.used_5h_pct, row.used_7d_pct), (Some(100.0), Some(45.0)));
 
             let engine = boot_codex_engine();

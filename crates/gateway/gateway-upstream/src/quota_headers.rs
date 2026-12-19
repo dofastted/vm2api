@@ -53,6 +53,9 @@ impl CodexCreditsHeaders {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CodexRuntimePersistEvent {
     pub vm_id: CompactString,
+    /// The scheduler node's `account_session_key` at emit time (the key the quota merge rule
+    /// orders readings by); empty when the emitter does not know it.
+    pub account_key: CompactString,
     pub observed_at_ms: u64,
     pub extra_patch: serde_json::Map<String, serde_json::Value>,
     pub used_5h_pct: Option<f64>,
@@ -852,6 +855,7 @@ pub fn extract_codex_runtime_persist_event(
 
     Some(CodexRuntimePersistEvent {
         vm_id: CompactString::from(vm_id_clean),
+        account_key: CompactString::default(),
         observed_at_ms: now_ms,
         extra_patch: extra,
         used_5h_pct: parsed_rl

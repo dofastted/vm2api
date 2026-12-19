@@ -481,9 +481,10 @@ impl FailoverRunner {
             return;
         };
         let now_ms = self.engine.now_ms();
-        if let Some(ev) =
+        if let Some(mut ev) =
             extract_codex_runtime_persist_event(vm_id, status, headers, body_snippet, now_ms)
         {
+            ev.account_key = codex_node_account_key(&self.engine, vm_id);
             hook(ev);
         }
     }
@@ -514,7 +515,7 @@ impl FailoverRunner {
                 None,
             );
             if let Some(hook) = hook.as_ref()
-                && let Some(ev) = extract_codex_runtime_persist_event(
+                && let Some(mut ev) = extract_codex_runtime_persist_event(
                     &vm_id,
                     StatusCode::OK,
                     headers,
@@ -522,6 +523,7 @@ impl FailoverRunner {
                     now_ms,
                 )
             {
+                ev.account_key = codex_node_account_key(&engine, &vm_id);
                 hook(ev);
             }
             let quota = to_scheduler_quota_headers_with_context(headers, None, now_ms);
@@ -1162,4 +1164,14 @@ mod keep_session_home_tests {
         );
         assert_eq!(parsed["error"]["details"]["attempt_count"], 3);
     }
+}
+
+/// The `account_session_key` of slot `vm_id`'s Codex node right now: the account a passive
+/// reading of this response belongs to (the quota merge rule keys on it).
+fn codex_node_account_key(engine: &SchedulerEngine, vm_id: &str) -> CompactString {
+    engine
+        .config_snapshot()
+        .get_node(&format!("codex_vm:{vm_id}"))
+        .and_then(|n| n.account_session_key.clone())
+        .unwrap_or_default()
 }
