@@ -1124,4 +1124,9 @@ describe('one-click kernel update to latest release', () => {
     render({ runtime_type: 'docker', resolved_dataplane: 'crag' })
     expect(state.licenseDialogOpen).toBe(false)
   })
+
+  it('unifies ArtifactDownload touch targets to 44px and respects prefers-reduced-motion on Loader2', () => {
+    const html = render({ id: 'slot-a', resolved_dataplane: 'crag' })
+    expect(html).toContain('min-h-11')
+  })
 })

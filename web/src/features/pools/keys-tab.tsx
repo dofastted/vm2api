@@ -203,7 +203,7 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
             }}
             disabled={unboundKeys.length === 0}
           >
-            <Plus className='size-3.5' />
+            <Plus className='size-3.5' aria-hidden='true' />
             绑定密钥
           </Button>
         </div>
@@ -211,12 +211,15 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
 
       {boundKeys.length === 0 ? (
         <div className='rounded-xl border border-dashed p-8 text-center text-sm text-muted-foreground'>
-          <KeyRound className='mx-auto mb-2 size-6 opacity-50' />
+          <KeyRound
+            className='mx-auto mb-2 size-6 opacity-50'
+            aria-hidden='true'
+          />
           暂无 API 密钥绑定到此分组池。
         </div>
       ) : (
         <div className='rounded-xl border bg-card'>
-          <Table>
+          <Table aria-label='绑定 API 密钥列表'>
             <TableHeader>
               <TableRow>
                 <TableHead>名称</TableHead>
@@ -270,12 +273,12 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
                   <TableCell className='text-right'>
                     <Button
                       size='sm'
-                      variant='ghost'
-                      className='h-7 gap-1 px-2 text-xs text-destructive hover:text-destructive'
+                      variant='destructive-outline'
+                      aria-label={`解绑 ${row.name || row.id}`}
                       disabled={unbindMut.isPending}
                       onClick={() => setUnbindTarget(row)}
                     >
-                      <Unlink className='size-3.5' />
+                      <Unlink className='size-3.5' aria-hidden='true' />
                       解绑
                     </Button>
                   </TableCell>

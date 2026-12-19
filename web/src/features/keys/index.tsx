@@ -1,16 +1,35 @@
-import { lazy, Suspense, useState } from 'react'
+import { lazy, Suspense, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import type { ApiKeyItem } from '@/types/panel-keys'
-import { ArrowRight, Network } from 'lucide-react'
+import {
+  ArrowRight,
+  BarChart3,
+  Copy,
+  Eye,
+  Network,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+} from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
 import { fmtNum } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Progress } from '@/components/ui/progress'
+import { Skeleton } from '@/components/ui/skeleton'
 import {
   Table,
   TableBody,
@@ -19,6 +38,11 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { EmptyState } from '@/components/empty-state'
 import { PageHeader } from '@/components/page-header'
@@ -72,6 +96,36 @@ export function KeysPage() {
   const [revealed, setRevealed] = useState<RevealedKey | null>(null)
   const [resetId, setResetId] = useState('')
   const [delId, setDelId] = useState('')
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set())
+  const [copyIds, setCopyIds] = useState<Set<string>>(() => new Set())
+  const confirmReturnFocusRef = useRef<HTMLElement | null>(null)
+  const statsReturnFocusRef = useRef<{
+    el: HTMLElement | null
+    closing: boolean
+  }>({
+    el: null,
+    closing: false,
+  })
+  const handleStatsCloseAutoFocus = (event: Event) => {
+    event.preventDefault()
+    const { el, closing } = statsReturnFocusRef.current
+    if (!closing) return
+    if (el?.isConnected) el.focus({ preventScroll: true })
+    statsReturnFocusRef.current = { el: null, closing: false }
+  }
+
+  const setRowFlag = (
+    set: React.Dispatch<React.SetStateAction<Set<string>>>,
+    id: string,
+    on: boolean
+  ) =>
+    set((prev) => {
+      if (prev.has(id) === on) return prev
+      const next = new Set(prev)
+      if (on) next.add(id)
+      else next.delete(id)
+      return next
+    })
   const dialogOpen = createOpen || !!editId
   const channels = useQuery({
     ...apiEndpointsQueryOptions(),
@@ -141,6 +195,7 @@ export function KeysPage() {
       await refresh()
     },
     onError: (error: Error) => toast.error(error.message),
+    onSettled: (_d, _e, vars) => setRowFlag(setBusyIds, vars.id, false),
   })
 
   const resetQuota = useMutation({
@@ -154,6 +209,7 @@ export function KeysPage() {
       await refresh()
     },
     onError: (error: Error) => toast.error(error.message),
+    onSettled: (_d, _e, id) => setRowFlag(setBusyIds, id, false),
   })
 
   const reveal = useMutation({
@@ -177,6 +233,7 @@ export function KeysPage() {
       await refresh()
     },
     onError: (error: Error) => toast.error(error.message),
+    onSettled: (_d, _e, id) => setRowFlag(setBusyIds, id, false),
   })
 
   const remove = useMutation({
@@ -190,49 +247,58 @@ export function KeysPage() {
       await refresh()
     },
     onError: (error: Error) => toast.error(error.message),
+    onSettled: (_d, _e, id) => setRowFlag(setBusyIds, id, false),
   })
 
-  async function viewPlain(k: ApiKeyItem) {
+  async function openPlain(k: ApiKeyItem, copy: boolean) {
+    setRowFlag(setBusyIds, k.id, true)
+    if (copy) setRowFlag(setCopyIds, k.id, true)
     try {
-      const data = await reveal.mutateAsync(k.id)
-      const key = plaintextFromPayload(data)
+      const key = plaintextFromPayload(await reveal.mutateAsync(k.id))
       if (!key) {
         toast.error('无法还原明文 · 请换新')
         return
       }
-      setRevealed({ title: '查看密钥', name: k.name, id: k.id, key })
-    } catch {
-      /* onError 已 toast */
-    }
-  }
-
-  async function copyPlain(k: ApiKeyItem) {
-    try {
-      const data = await reveal.mutateAsync(k.id)
-      const key = plaintextFromPayload(data)
-      if (!key) {
-        toast.error('无法还原明文 · 请换新')
-        return
-      }
-      if (await copyText(key)) {
+      if (copy && (await copyText(key))) {
         toast.success('已复制明文密钥，请妥善保存')
         return
       }
-      // The browser refused (plain HTTP without execCommand, or the click's
-      // activation expired while revealing): hand the key over in the dialog,
-      // whose own button is a fresh gesture.
-      setRevealed({ title: '复制密钥', name: k.name, id: k.id, key })
-      toast.warning('浏览器拦截了自动复制，请在弹层中点「复制」或手动选中')
+      setRevealed({
+        title: copy ? '复制密钥' : '查看密钥',
+        name: k.name,
+        id: k.id,
+        key,
+      })
+      if (copy) {
+        toast.warning('浏览器拦截了自动复制，请在弹层中点「复制」或手动选中')
+      }
     } catch {
       /* onError 已 toast */
+    } finally {
+      setRowFlag(setBusyIds, k.id, false)
+      if (copy) setRowFlag(setCopyIds, k.id, false)
     }
+  }
+
+  const askConfirm = (
+    set: (id: string) => void,
+    id: string,
+    el: HTMLElement | null
+  ) => {
+    confirmReturnFocusRef.current = el
+    set(id)
   }
 
   return (
     <PageHeader
       title={VIEW_TITLES.keys}
       description='发给客户端的 sk-vm- 密钥。请求走这张密钥，不要把主控密钥写进环境变量。'
-      extra={<Button onClick={() => setCreateOpen(true)}>生成</Button>}
+      extra={
+        <Button onClick={() => setCreateOpen(true)}>
+          <Plus aria-hidden='true' />
+          生成密钥
+        </Button>
+      }
     >
       {isAdmin ? (
         <div className='mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card/70 px-4 py-3'>
@@ -264,16 +330,17 @@ export function KeysPage() {
       <QueryGate
         loading={q.isLoading}
         error={q.error}
+        onRetry={() => void q.refetch()}
         skeleton={<TableSkeleton rows={8} columns={8} />}
       >
         {keys.length === 0 ? (
           <EmptyState
             reason='尚无密钥。协议密钥只能调 /v1。'
-            actionLabel='生成'
+            actionLabel='生成密钥'
             onAction={() => setCreateOpen(true)}
           />
         ) : (
-          <Table>
+          <Table aria-label='API 密钥列表'>
             <TableHeader>
               <TableRow>
                 <TableHead>名称</TableHead>
@@ -283,7 +350,9 @@ export function KeysPage() {
                 <TableHead>额度</TableHead>
                 <TableHead>限制</TableHead>
                 <TableHead>过期</TableHead>
-                <TableHead className='text-right'></TableHead>
+                <TableHead className='text-right'>
+                  <span className='sr-only'>操作</span>
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -291,25 +360,26 @@ export function KeysPage() {
                 <KeyRow
                   key={k.id}
                   item={k}
-                  busy={
-                    toggle.isPending ||
-                    resetQuota.isPending ||
-                    reveal.isPending ||
-                    rotate.isPending
-                  }
-                  onView={() => void viewPlain(k)}
-                  onCopy={() => void copyPlain(k)}
-                  onRotate={() => setRotateId(k.id)}
+                  busy={busyIds.has(k.id)}
+                  copying={copyIds.has(k.id)}
+                  rotating={rotate.isPending && rotate.variables === k.id}
+                  onView={() => void openPlain(k, false)}
+                  onCopy={() => void openPlain(k, true)}
+                  onRotate={(el) => askConfirm(setRotateId, k.id, el)}
                   onEdit={() => setEditId(k.id)}
-                  onStats={() => setStatsId(k.id)}
-                  onToggle={() =>
+                  onStats={(el) => {
+                    statsReturnFocusRef.current = { el, closing: false }
+                    setStatsId(k.id)
+                  }}
+                  onToggle={() => {
+                    setRowFlag(setBusyIds, k.id, true)
                     toggle.mutate({
                       id: k.id,
                       enable: k.status === 'disabled',
                     })
-                  }
-                  onReset={() => setResetId(k.id)}
-                  onDelete={() => setDelId(k.id)}
+                  }}
+                  onReset={(el) => askConfirm(setResetId, k.id, el)}
+                  onDelete={(el) => askConfirm(setDelId, k.id, el)}
                 />
               ))}
             </TableBody>
@@ -360,13 +430,37 @@ export function KeysPage() {
       />
       <KeyRevealDialog value={revealed} onClose={() => setRevealed(null)} />
       {statsOpened ? (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            <Dialog
+              open={!!statsId}
+              onOpenChange={(open) => {
+                if (!open) {
+                  statsReturnFocusRef.current.closing = true
+                  setStatsId('')
+                }
+              }}
+            >
+              <DialogContent
+                aria-busy='true'
+                onCloseAutoFocus={handleStatsCloseAutoFocus}
+              >
+                <DialogTitle className='sr-only'>密钥统计</DialogTitle>
+                <Skeleton className='h-64 w-full' />
+              </DialogContent>
+            </Dialog>
+          }
+        >
           <KeyStatsDialog
             item={keys.find((k) => k.id === statsId) || null}
             vms={vmItems}
             onOpenChange={(open) => {
-              if (!open) setStatsId('')
+              if (!open) {
+                statsReturnFocusRef.current.closing = true
+                setStatsId('')
+              }
             }}
+            onCloseAutoFocus={handleStatsCloseAutoFocus}
           />
         </Suspense>
       ) : null}
@@ -375,13 +469,17 @@ export function KeysPage() {
         onOpenChange={(open) => {
           if (!open && !rotate.isPending) setRotateId('')
         }}
+        returnFocusRef={confirmReturnFocusRef}
         title='换新密钥'
         desc={`${rotating?.name || rotateId} · 这条密钥建库时只留了哈希，明文取不回来。换新会立刻让旧值失效（客户端会收到 401），名称 / 分类 / 并发 / 额度 / 统计都保留。`}
         confirmText='换新'
         cancelBtnText='取消'
         isLoading={rotate.isPending}
         handleConfirm={() => {
-          if (rotateId && !rotate.isPending) rotate.mutate(rotateId)
+          if (rotateId && !rotate.isPending) {
+            setRowFlag(setBusyIds, rotateId, true)
+            rotate.mutate(rotateId)
+          }
         }}
       />
       <ConfirmDialog
@@ -389,6 +487,7 @@ export function KeysPage() {
         onOpenChange={(open) => {
           if (!open && !resetQuota.isPending) setResetId('')
         }}
+        returnFocusRef={confirmReturnFocusRef}
         title='清零密钥配额'
         desc={
           resetId
@@ -400,7 +499,10 @@ export function KeysPage() {
         destructive
         isLoading={resetQuota.isPending}
         handleConfirm={() => {
-          if (resetId && !resetQuota.isPending) resetQuota.mutate(resetId)
+          if (resetId && !resetQuota.isPending) {
+            setRowFlag(setBusyIds, resetId, true)
+            resetQuota.mutate(resetId)
+          }
         }}
       />
       <ConfirmDialog
@@ -408,6 +510,7 @@ export function KeysPage() {
         onOpenChange={(open) => {
           if (!open && !remove.isPending) setDelId('')
         }}
+        returnFocusRef={confirmReturnFocusRef}
         title='删除密钥'
         desc='删除后立即失效，客户端再用该 key 将收到 401。'
         confirmText='删除'
@@ -415,7 +518,10 @@ export function KeysPage() {
         destructive
         isLoading={remove.isPending}
         handleConfirm={() => {
-          if (delId && !remove.isPending) remove.mutate(delId)
+          if (delId && !remove.isPending) {
+            setRowFlag(setBusyIds, delId, true)
+            remove.mutate(delId)
+          }
         }}
       />
     </PageHeader>
@@ -434,9 +540,28 @@ function draftName(payload: unknown): string | undefined {
   return undefined
 }
 
+function RowIcon({ d }: { d: string }) {
+  return (
+    <svg
+      viewBox='0 0 24 24'
+      fill='none'
+      stroke='currentColor'
+      strokeWidth={2}
+      strokeLinecap='round'
+      strokeLinejoin='round'
+      className='size-3.5 shrink-0'
+      aria-hidden='true'
+    >
+      <path d={d} />
+    </svg>
+  )
+}
+
 function KeyRow({
   item,
   busy,
+  copying,
+  rotating,
   onView,
   onCopy,
   onRotate,
@@ -448,21 +573,25 @@ function KeyRow({
 }: {
   item: ApiKeyItem
   busy: boolean
+  copying: boolean
+  rotating: boolean
   onView: () => void
   onCopy: () => void
-  onRotate: () => void
+  onRotate: (trigger: HTMLElement | null) => void
   onEdit: () => void
-  onStats: () => void
+  onStats: (trigger: HTMLElement | null) => void
   onToggle: () => void
-  onReset: () => void
-  onDelete: () => void
+  onReset: (trigger: HTMLElement | null) => void
+  onDelete: (trigger: HTMLElement | null) => void
 }) {
+  const moreRef = useRef<HTMLButtonElement>(null)
   const active = item.status !== 'disabled'
   const expiry = keyExpiryText(item)
   const pct = keyQuotaPct(item)
   const conc = Number(item.max_concurrency || 0)
   const rpm = Number(item.rpm || 0)
   const models = keyModelsText(item)
+  const keyLabel = item.name || item.id
   return (
     <TableRow className={cn(keyIsDead(item) && 'bg-destructive/10')}>
       <TableCell>
@@ -475,38 +604,7 @@ function KeyRow({
         </div>
       </TableCell>
       <TableCell>
-        <div className='flex flex-wrap items-center gap-1'>
-          <code className='font-mono text-xs'>{maskApiKeyItem(item)}</code>
-          {item.revealable ? (
-            <>
-              <Button
-                size='sm'
-                variant='ghost'
-                disabled={busy}
-                onClick={onView}
-              >
-                查看
-              </Button>
-              <Button
-                size='sm'
-                variant='ghost'
-                disabled={busy}
-                onClick={onCopy}
-              >
-                复制
-              </Button>
-            </>
-          ) : (
-            <Button
-              size='sm'
-              variant='ghost'
-              disabled={busy}
-              onClick={onRotate}
-            >
-              换新
-            </Button>
-          )}
-        </div>
+        <code className='font-mono text-xs'>{maskApiKeyItem(item)}</code>
       </TableCell>
       <TableCell>
         {item.category === 'api'
@@ -520,7 +618,13 @@ function KeyRow({
       </TableCell>
       <TableCell className='min-w-[120px]'>
         <div className='text-xs'>{keyQuotaLabel(item)}</div>
-        {pct != null ? <Progress value={pct} className='mt-1 h-1.5' /> : null}
+        {pct != null ? (
+          <Progress
+            value={pct}
+            aria-label={`${keyLabel} 额度使用率`}
+            className='mt-1 h-1.5'
+          />
+        ) : null}
       </TableCell>
       <TableCell className='text-xs'>
         {conc ? `${conc} 并发` : '并发不限'} · {rpm ? `RPM ${rpm}` : 'RPM 不限'}
@@ -536,27 +640,110 @@ function KeyRow({
       >
         {expiry.text}
       </TableCell>
-      <TableCell className='space-x-1 text-right'>
-        <Button size='sm' variant='ghost' disabled={busy} onClick={onStats}>
-          统计
-        </Button>
-        <Button size='sm' variant='ghost' disabled={busy} onClick={onEdit}>
-          编辑
-        </Button>
-        <Button size='sm' variant='ghost' disabled={busy} onClick={onToggle}>
-          {active ? '停用' : '启用'}
-        </Button>
-        <Button size='sm' variant='ghost' disabled={busy} onClick={onReset}>
-          清零
-        </Button>
-        <Button
-          size='sm'
-          variant='destructive'
-          disabled={busy}
-          onClick={onDelete}
-        >
-          删除
-        </Button>
+      <TableCell className='text-right'>
+        <div className='inline-flex items-center justify-end gap-1'>
+          {item.revealable ? (
+            <Button
+              size='sm'
+              variant='ghost'
+              aria-label={`复制密钥 ${keyLabel}`}
+              loading={copying}
+              disabled={busy}
+              onClick={onCopy}
+            >
+              <Copy className='size-3.5' aria-hidden='true' />
+              复制
+            </Button>
+          ) : (
+            <Button
+              size='sm'
+              variant='ghost'
+              aria-label={`换新密钥 ${keyLabel}`}
+              loading={rotating}
+              disabled={busy}
+              onClick={(e) => onRotate(e.currentTarget)}
+            >
+              <RefreshCw className='size-3.5' aria-hidden='true' />
+              换新
+            </Button>
+          )}
+          <Button
+            size='sm'
+            variant='ghost'
+            aria-label={`编辑密钥 ${keyLabel}`}
+            disabled={busy}
+            onClick={onEdit}
+          >
+            <RowIcon d='M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z' />
+            编辑
+          </Button>
+          <DropdownMenu>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    ref={moreRef}
+                    size='icon'
+                    variant='ghost'
+                    className='size-8'
+                    aria-label={`更多操作 ${keyLabel}`}
+                    disabled={busy}
+                  >
+                    <RowIcon d='M5 12h.01M12 12h.01M19 12h.01' />
+                  </Button>
+                </DropdownMenuTrigger>
+              </TooltipTrigger>
+              <TooltipContent>更多操作</TooltipContent>
+            </Tooltip>
+            <DropdownMenuContent align='end'>
+              {item.revealable ? (
+                <DropdownMenuItem
+                  aria-label={`查看密钥 ${keyLabel}`}
+                  disabled={busy}
+                  onSelect={onView}
+                >
+                  <Eye aria-hidden='true' />
+                  查看密钥
+                </DropdownMenuItem>
+              ) : null}
+              <DropdownMenuItem
+                aria-label={`查看统计 ${keyLabel}`}
+                disabled={busy}
+                onSelect={() => onStats(moreRef.current)}
+              >
+                <BarChart3 aria-hidden='true' />
+                统计
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                aria-label={`${active ? '停用' : '启用'}密钥 ${keyLabel}`}
+                disabled={busy}
+                onSelect={onToggle}
+              >
+                <RowIcon d='M12 2v10M18.4 6.6a9 9 0 1 1-12.77.04' />
+                {active ? '停用' : '启用'}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                variant='destructive'
+                aria-label={`清零密钥 ${keyLabel} 配额`}
+                disabled={busy}
+                onSelect={() => onReset(moreRef.current)}
+              >
+                <RotateCcw aria-hidden='true' />
+                清零配额
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                variant='destructive'
+                aria-label={`删除密钥 ${keyLabel}`}
+                disabled={busy}
+                onSelect={() => onDelete(moreRef.current)}
+              >
+                <Trash2 aria-hidden='true' />
+                删除密钥
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
       </TableCell>
     </TableRow>
   )

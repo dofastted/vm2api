@@ -1,4 +1,4 @@
-import { useCallback, useId, useState } from 'react'
+import { useCallback, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -21,6 +21,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -40,6 +46,11 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { TableSkeleton } from '@/components/page-skeletons'
@@ -59,6 +70,15 @@ import { userVmPageOf, type UsersSearch } from '@/features/users/user-vm-search'
 // Mirrors assertPassword() in src/lib/admin/panel-users.mjs.
 const PASSWORD_MIN = 8
 const PASSWORD_MAX = 128
+const USERNAME_PATTERN_SRC = '[A-Za-z][A-Za-z0-9._\\-]{1,31}'
+const USERNAME_PATTERN = new RegExp(`^${USERNAME_PATTERN_SRC}$`, 'v')
+
+function parseQuota(raw: string): number | null {
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const n = Number(trimmed)
+  return Number.isSafeInteger(n) && n >= 0 && n <= 100 ? n : null
+}
 
 const ROLE_LABELS: Record<PanelRole, string> = {
   admin: '管理员',
@@ -66,12 +86,31 @@ const ROLE_LABELS: Record<PanelRole, string> = {
   user: '租户',
 }
 
-function passwordError(pass: string, confirm: string): string {
-  if (!pass) return ''
+function userErrText(raw: string): string {
+  const v = raw.trim()
+  if (!v) return '请输入用户名'
+  return USERNAME_PATTERN.test(v)
+    ? ''
+    : '用户名需为 2–32 位，字母开头，仅字母数字 . _ -'
+}
+
+function pwErrText(pass: string): string {
+  if (!pass) return '请输入密码'
   if (pass.length < PASSWORD_MIN) return `密码至少 ${PASSWORD_MIN} 位`
-  if (pass.length > PASSWORD_MAX) return `密码最多 ${PASSWORD_MAX} 位`
-  if (confirm && pass !== confirm) return '两次输入的密码不一致'
-  return ''
+  return pass.length > PASSWORD_MAX ? `密码最多 ${PASSWORD_MAX} 位` : ''
+}
+
+function confirmErrText(pass: string, confirm: string): string {
+  if (!confirm) return '请再次输入密码'
+  return pass === confirm ? '' : '两次输入的密码不一致'
+}
+
+function firstPwBadId(uid: string, pass: string, confirm: string): string {
+  return pwErrText(pass)
+    ? `${uid}-pn`
+    : confirmErrText(pass, confirm)
+      ? `${uid}-pc`
+      : ''
 }
 
 const route = getRouteApi('/_authenticated/users')
@@ -130,6 +169,8 @@ export function UsersPage({
   const [delInput, setDelInput] = useState('')
   const delInputId = useId()
   const [twoFaReset, setTwoFaReset] = useState<PanelUser | null>(null)
+  const moreTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+  const confirmReturnFocusRef = useRef<HTMLElement | null>(null)
   const refresh = () =>
     qc.invalidateQueries({ queryKey: usersQueryOptions().queryKey })
 
@@ -162,7 +203,7 @@ export function UsersPage({
       title={VIEW_TITLES.users}
       extra={
         <Button onClick={() => setCreateOpen(true)}>
-          <Plus />
+          <Plus aria-hidden='true' />
           新建用户
         </Button>
       }
@@ -184,10 +225,11 @@ export function UsersPage({
           <QueryGate
             loading={q.isLoading}
             error={q.error}
+            onRetry={() => void q.refetch()}
             skeleton={<TableSkeleton rows={8} columns={8} />}
           >
-            <div className='overflow-x-auto rounded-md border'>
-              <Table>
+            <div className='rounded-md border'>
+              <Table aria-label='用户列表'>
                 <TableHeader>
                   <TableRow>
                     <TableHead>用户名</TableHead>
@@ -260,51 +302,89 @@ export function UsersPage({
                         >
                           {fmtAgo(u.last_login_at) || '从未'}
                         </TableCell>
-                        <TableCell className='space-x-1 text-end whitespace-nowrap'>
-                          <Button
-                            size='sm'
-                            variant='ghost'
-                            onClick={() => setEdit(u)}
-                          >
-                            <Pencil />
-                            编辑
-                          </Button>
-                          <Button
-                            size='sm'
-                            variant='ghost'
-                            onClick={() => setPwTarget(u)}
-                          >
-                            <KeyRound />
-                            改密码
-                          </Button>
-                          <Button
-                            size='sm'
-                            variant='ghost'
-                            disabled={!u.two_factor}
-                            title={
-                              u.two_factor
-                                ? '清掉该账号的两步验证'
-                                : '该账号未开启两步验证'
-                            }
-                            onClick={() => setTwoFaReset(u)}
-                          >
-                            <ShieldOff />
-                            重置 2FA
-                          </Button>
-                          <Button
-                            size='sm'
-                            variant='ghost'
-                            className='text-destructive hover:text-destructive'
-                            disabled={isSelf}
-                            title={isSelf ? '不能删除当前登录账号' : undefined}
-                            onClick={() => {
-                              setDel(u)
-                              setDelInput('')
-                            }}
-                          >
-                            <Trash2 />
-                            删除
-                          </Button>
+                        <TableCell className='text-end whitespace-nowrap'>
+                          <div className='inline-flex items-center justify-end gap-1'>
+                            <Button
+                              size='sm'
+                              variant='ghost'
+                              aria-label={`编辑用户 ${u.username}`}
+                              onClick={() => setEdit(u)}
+                            >
+                              <Pencil aria-hidden='true' />
+                              编辑
+                            </Button>
+                            <Button
+                              size='sm'
+                              variant='ghost'
+                              aria-label={`修改 ${u.username} 密码`}
+                              onClick={() => setPwTarget(u)}
+                            >
+                              <KeyRound aria-hidden='true' />
+                              改密码
+                            </Button>
+                            <DropdownMenu>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <DropdownMenuTrigger asChild>
+                                    <Button
+                                      ref={(el) => {
+                                        moreTriggerRefs.current[u.id] = el
+                                      }}
+                                      size='icon'
+                                      variant='ghost'
+                                      className='size-8'
+                                      aria-label={`更多操作 ${u.username}`}
+                                    >
+                                      <svg
+                                        viewBox='0 0 24 24'
+                                        fill='none'
+                                        stroke='currentColor'
+                                        strokeWidth={2}
+                                        strokeLinecap='round'
+                                        strokeLinejoin='round'
+                                        className='size-4'
+                                        aria-hidden='true'
+                                      >
+                                        <path d='M5 12h.01M12 12h.01M19 12h.01' />
+                                      </svg>
+                                    </Button>
+                                  </DropdownMenuTrigger>
+                                </TooltipTrigger>
+                                <TooltipContent>更多操作</TooltipContent>
+                              </Tooltip>
+                              <DropdownMenuContent align='end'>
+                                <DropdownMenuItem
+                                  variant='destructive'
+                                  aria-label={`重置 ${u.username} 两步验证`}
+                                  disabled={!u.two_factor}
+                                  onSelect={() => {
+                                    confirmReturnFocusRef.current =
+                                      moreTriggerRefs.current[u.id] ?? null
+                                    setTwoFaReset(u)
+                                  }}
+                                >
+                                  <ShieldOff aria-hidden='true' />
+                                  {u.two_factor
+                                    ? '重置 2FA'
+                                    : '重置 2FA（未开启）'}
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  variant='destructive'
+                                  aria-label={`删除用户 ${u.username}`}
+                                  disabled={isSelf}
+                                  onSelect={() => {
+                                    confirmReturnFocusRef.current =
+                                      moreTriggerRefs.current[u.id] ?? null
+                                    setDel(u)
+                                    setDelInput('')
+                                  }}
+                                >
+                                  <Trash2 aria-hidden='true' />
+                                  {isSelf ? '删除用户（当前账号）' : '删除用户'}
+                                </DropdownMenuItem>
+                              </DropdownMenuContent>
+                            </DropdownMenu>
+                          </div>
                         </TableCell>
                       </TableRow>
                     )
@@ -338,6 +418,7 @@ export function UsersPage({
         onOpenChange={(open) => {
           if (!open && !resetTwoFa.isPending) setTwoFaReset(null)
         }}
+        returnFocusRef={confirmReturnFocusRef}
         title={twoFaReset ? `重置 ${twoFaReset.username} 的两步验证` : ''}
         desc={
           twoFaReset
@@ -362,6 +443,7 @@ export function UsersPage({
             setDelInput('')
           }
         }}
+        returnFocusRef={confirmReturnFocusRef}
         title={del ? `删除用户 ${del.username}` : ''}
         desc={
           del
@@ -423,116 +505,171 @@ function CreateUserDialog({
   onOpenChange: (open: boolean) => void
   onDone: () => Promise<unknown>
 }) {
-  const [username, setUsername] = useState('')
-  const [password, setPassword] = useState('')
-  const [confirm, setConfirm] = useState('')
-  const [role, setRole] = useState<PanelRole>('user')
-  const [quota, setQuota] = useState(0)
-  const [concurrency, setConcurrency] = useState(String(CONCURRENCY_DEFAULT))
-  const [enabled, setEnabled] = useState(true)
-  const pwErr = passwordError(password, confirm)
-  const concurrencyValue = parseConcurrency(concurrency)
-
-  const reset = () => {
-    setUsername('')
-    setPassword('')
-    setConfirm('')
-    setRole('user')
-    setQuota(0)
-    setConcurrency(String(CONCURRENCY_DEFAULT))
-    setEnabled(true)
+  const openIdRef = useRef(0)
+  const openRef = useRef(open)
+  const wasOpenRef = useRef(false)
+  if (open && !wasOpenRef.current) {
+    openIdRef.current += 1
   }
+  wasOpenRef.current = open
+  openRef.current = open
 
   const create = useMutation({
-    mutationFn: () =>
+    mutationFn: ({ body }: { body: Record<string, unknown>; openId: number }) =>
       api('/api/panel/users', {
         method: 'POST',
-        body: JSON.stringify({
-          username: username.trim(),
-          password,
-          role,
-          enabled,
-          vm_create_quota: quota,
-          concurrency: concurrencyValue,
-        }),
+        body: JSON.stringify(body),
       }),
-    onSuccess: async () => {
+    onSuccess: async (_data, vars) => {
       toast.success('已创建')
-      reset()
-      onOpenChange(false)
+      if (openRef.current && openIdRef.current === vars.openId) {
+        onOpenChange(false)
+      }
       await onDone()
     },
     onError: (error: Error) => toast.error(error.message),
   })
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) reset()
-        onOpenChange(next)
-      }}
-    >
+    <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
-        <form
-          autoComplete='off'
-          className='space-y-4'
-          onSubmit={(e) => {
-            e.preventDefault()
-            create.mutate()
-          }}
-        >
-          <DialogHeader>
-            <DialogTitle>新建用户</DialogTitle>
-            <DialogDescription>
-              用户名 2–32 位，字母开头，仅字母数字 . _ -
-            </DialogDescription>
-          </DialogHeader>
-          <Field id='new-username' label='用户名'>
-            <Input
-              id='new-username'
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              autoComplete='off'
-            />
-          </Field>
-          <PasswordFields
-            password={password}
-            setPassword={setPassword}
-            confirm={confirm}
-            setConfirm={setConfirm}
-            error={pwErr}
+        {open ? (
+          <CreateUserForm
+            pending={create.isPending}
+            onSubmit={(body) =>
+              create.mutate({ body, openId: openIdRef.current })
+            }
+            onClose={() => onOpenChange(false)}
           />
-          <RoleFields
-            role={role}
-            setRole={setRole}
-            enabled={enabled}
-            setEnabled={setEnabled}
-            quota={quota}
-            setQuota={setQuota}
-            concurrency={concurrency}
-            setConcurrency={setConcurrency}
-            concurrencyInvalid={concurrencyValue == null}
-          />
-          <DialogFooter>
-            <Button
-              type='submit'
-              disabled={
-                !username.trim() ||
-                !password ||
-                password !== confirm ||
-                !!pwErr ||
-                concurrencyValue == null ||
-                create.isPending
-              }
-              loading={create.isPending}
-            >
-              创建
-            </Button>
-          </DialogFooter>
-        </form>
+        ) : null}
       </DialogContent>
     </Dialog>
+  )
+}
+
+function CreateUserForm({
+  pending,
+  onSubmit,
+  onClose,
+}: {
+  pending: boolean
+  onSubmit: (body: Record<string, unknown>) => void
+  onClose: () => void
+}) {
+  const uid = useId()
+  const descId = `${uid}-d`
+  const usernameId = `${uid}-u`
+  const userErrId = `${uid}-ue`
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [confirm, setConfirm] = useState('')
+  const [uBlurred, setUBlurred] = useState(false)
+  const [qBlurred, setQBlurred] = useState(false)
+  const [submitted, setSubmitted] = useState(false)
+  const [role, setRole] = useState<PanelRole>('user')
+  const [quota, setQuota] = useState('0')
+  const [concurrency, setConcurrency] = useState(String(CONCURRENCY_DEFAULT))
+  const [enabled, setEnabled] = useState(true)
+
+  const userErr = uBlurred || submitted ? userErrText(username) : ''
+  const quotaValue = parseQuota(quota)
+  const quotaInvalid = (qBlurred || submitted) && quotaValue == null
+  const concurrencyValue = parseConcurrency(concurrency)
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (pending) return
+    setSubmitted(true)
+    const badId = userErrText(username)
+      ? usernameId
+      : firstPwBadId(uid, password, confirm) ||
+        (quotaValue == null
+          ? 'user-quota'
+          : concurrencyValue == null
+            ? 'user-concurrency'
+            : '')
+    if (badId) {
+      document.getElementById(badId)?.focus()
+      return
+    }
+    onSubmit({
+      username: username.trim(),
+      password,
+      role,
+      enabled,
+      vm_create_quota: quotaValue,
+      concurrency: concurrencyValue,
+    })
+  }
+
+  return (
+    <form
+      autoComplete='off'
+      noValidate
+      className='space-y-4'
+      onSubmit={handleSubmit}
+    >
+      <DialogHeader>
+        <DialogTitle>新建用户</DialogTitle>
+        <DialogDescription id={descId}>
+          用户名 2–32 位，字母开头，仅字母数字 . _ -
+        </DialogDescription>
+      </DialogHeader>
+      <Field id={usernameId} label='用户名' error={userErr} errorId={userErrId}>
+        <Input
+          id={usernameId}
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
+          onBlur={() => {
+            if (username) setUBlurred(true)
+          }}
+          required
+          minLength={2}
+          maxLength={32}
+          pattern={USERNAME_PATTERN_SRC}
+          autoComplete='off'
+          autoCorrect='off'
+          autoCapitalize='none'
+          spellCheck={false}
+          aria-invalid={Boolean(userErr)}
+          aria-describedby={userErr ? `${descId} ${userErrId}` : descId}
+        />
+      </Field>
+      <PasswordFields
+        idPrefix={uid}
+        password={password}
+        setPassword={setPassword}
+        confirm={confirm}
+        setConfirm={setConfirm}
+        submitted={submitted}
+      />
+      <RoleFields
+        role={role}
+        setRole={setRole}
+        enabled={enabled}
+        setEnabled={setEnabled}
+        quota={quota}
+        setQuota={setQuota}
+        quotaInvalid={quotaInvalid}
+        onBlurQuota={() => setQBlurred(true)}
+        concurrency={concurrency}
+        setConcurrency={setConcurrency}
+        concurrencyInvalid={concurrencyValue == null}
+      />
+      <DialogFooter>
+        <Button
+          type='button'
+          variant='outline'
+          disabled={pending}
+          onClick={onClose}
+        >
+          取消
+        </Button>
+        <Button type='submit' loading={pending}>
+          创建用户
+        </Button>
+      </DialogFooter>
+    </form>
   )
 }
 
@@ -578,7 +715,10 @@ function EditUserForm({
 }) {
   const [role, setRole] = useState<PanelRole>(user.role)
   const [enabled, setEnabled] = useState(user.enabled !== false)
-  const [quota, setQuota] = useState(user.vm_create_quota ?? 0)
+  const [quota, setQuota] = useState(String(user.vm_create_quota ?? 0))
+  const [submitted, setSubmitted] = useState(false)
+  const quotaValue = parseQuota(quota)
+  const quotaInvalid = quotaValue == null
   // Only an edited value is sent, so saving other fields never rewrites the limit.
   const initialConcurrency = String(user.concurrency ?? 0)
   const [concurrency, setConcurrency] = useState(initialConcurrency)
@@ -593,7 +733,7 @@ function EditUserForm({
         body: JSON.stringify({
           role,
           enabled,
-          vm_create_quota: quota,
+          vm_create_quota: quotaValue,
           ...(concurrencyDirty ? { concurrency: concurrencyValue } : {}),
         }),
       }),
@@ -608,9 +748,21 @@ function EditUserForm({
   return (
     <form
       autoComplete='off'
+      noValidate
       className='space-y-4'
       onSubmit={(e) => {
         e.preventDefault()
+        if (patch.isPending) return
+        setSubmitted(true)
+        const badId = quotaInvalid
+          ? 'user-quota'
+          : concurrencyInvalid
+            ? 'user-concurrency'
+            : ''
+        if (badId) {
+          document.getElementById(badId)?.focus()
+          return
+        }
         patch.mutate()
       }}
     >
@@ -624,6 +776,7 @@ function EditUserForm({
         setEnabled={setEnabled}
         quota={quota}
         setQuota={setQuota}
+        quotaInvalid={submitted && quotaInvalid}
         concurrency={concurrency}
         setConcurrency={setConcurrency}
         concurrencyInvalid={concurrencyInvalid}
@@ -632,7 +785,7 @@ function EditUserForm({
       <DialogFooter>
         <Button
           type='submit'
-          disabled={concurrencyInvalid || patch.isPending}
+          disabled={concurrencyInvalid}
           loading={patch.isPending}
         >
           保存
@@ -681,9 +834,11 @@ function PasswordForm({
   onClose: () => void
   onDone: () => Promise<unknown>
 }) {
+  const uid = useId()
+  const descId = `${uid}-d`
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
-  const pwErr = passwordError(password, confirm)
+  const [submitted, setSubmitted] = useState(false)
 
   const save = useMutation({
     mutationFn: () =>
@@ -703,42 +858,53 @@ function PasswordForm({
     onError: (error: Error) => toast.error(error.message),
   })
 
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault()
+    if (save.isPending) return
+    setSubmitted(true)
+    const badId = firstPwBadId(uid, password, confirm)
+    if (badId) {
+      document.getElementById(badId)?.focus()
+      return
+    }
+    save.mutate()
+  }
+
   return (
     <form
       autoComplete='off'
+      noValidate
       className='space-y-4'
-      onSubmit={(e) => {
-        e.preventDefault()
-        save.mutate()
-      }}
+      onSubmit={handleSubmit}
     >
       <DialogHeader>
         <DialogTitle>修改密码 · {user.username}</DialogTitle>
-        <DialogDescription>
+        <DialogDescription id={descId}>
           {isSelf
             ? '保存后当前会话保留，其它设备上的登录会失效。'
             : '保存后该用户所有已登录会话立即失效。'}
         </DialogDescription>
       </DialogHeader>
       <PasswordFields
+        idPrefix={uid}
         password={password}
         setPassword={setPassword}
         confirm={confirm}
         setConfirm={setConfirm}
-        error={pwErr}
+        submitted={submitted}
+        descId={descId}
         newLabel='新密码'
       />
       <DialogFooter>
-        <Button type='button' variant='outline' onClick={onClose}>
+        <Button
+          type='button'
+          variant='outline'
+          disabled={save.isPending}
+          onClick={onClose}
+        >
           取消
         </Button>
-        <Button
-          type='submit'
-          disabled={
-            !password || password !== confirm || !!pwErr || save.isPending
-          }
-          loading={save.isPending}
-        >
+        <Button type='submit' loading={save.isPending}>
           保存密码
         </Button>
       </DialogFooter>
@@ -749,63 +915,116 @@ function PasswordForm({
 function Field({
   id,
   label,
+  hint,
+  hintId,
+  error,
+  errorId,
   children,
 }: {
   id?: string
   label: string
+  hint?: string
+  hintId?: string
+  error?: string
+  errorId?: string
   children: React.ReactNode
 }) {
   return (
     <div className='space-y-1.5'>
       <Label htmlFor={id}>{label}</Label>
       {children}
+      {hint ? (
+        <p id={hintId} className='text-xs text-muted-foreground'>
+          {hint}
+        </p>
+      ) : null}
+      {error ? (
+        <p id={errorId} className='text-xs text-destructive'>
+          {error}
+        </p>
+      ) : null}
     </div>
   )
 }
 
 function PasswordFields({
+  idPrefix,
   password,
   setPassword,
   confirm,
   setConfirm,
-  error,
+  submitted,
+  descId,
   newLabel = '密码',
 }: {
+  idPrefix: string
   password: string
   setPassword: (v: string) => void
   confirm: string
   setConfirm: (v: string) => void
-  error: string
+  submitted: boolean
+  descId?: string
   newLabel?: string
 }) {
+  const [blurred, setBlurred] = useState(0)
+  const newId = `${idPrefix}-pn`
+  const confirmId = `${idPrefix}-pc`
+  const hintId = `${idPrefix}-ph`
+  const pwErrId = `${idPrefix}-pe`
+  const confirmErrId = `${idPrefix}-ce`
+  const pwErr = submitted || blurred & 1 ? pwErrText(password) : ''
+  const confirmErr =
+    submitted || blurred & 2 ? confirmErrText(password, confirm) : ''
+  const describedBy = [descId, hintId, pwErr ? pwErrId : '']
+    .filter(Boolean)
+    .join(' ')
   return (
     <>
-      <Field id='pw-new' label={newLabel}>
+      <Field
+        id={newId}
+        label={newLabel}
+        hint={`需 ${PASSWORD_MIN}–${PASSWORD_MAX} 位字符`}
+        hintId={hintId}
+        error={pwErr}
+        errorId={pwErrId}
+      >
         <PasswordInput
-          id='pw-new'
+          id={newId}
           value={password}
           onChange={(e) => setPassword(e.target.value)}
+          onBlur={() => {
+            if (password) setBlurred((b) => b | 1)
+          }}
+          required
+          minLength={PASSWORD_MIN}
+          maxLength={PASSWORD_MAX}
           autoComplete='new-password'
           placeholder={`${PASSWORD_MIN}–${PASSWORD_MAX} 位`}
-          aria-invalid={!!error}
-          aria-describedby={error ? 'pw-error' : undefined}
+          aria-invalid={Boolean(pwErr)}
+          aria-describedby={describedBy}
         />
       </Field>
-      <Field id='pw-confirm' label='确认密码'>
+      <Field
+        id={confirmId}
+        label='确认密码'
+        error={confirmErr}
+        errorId={confirmErrId}
+      >
         <PasswordInput
-          id='pw-confirm'
+          id={confirmId}
           value={confirm}
           onChange={(e) => setConfirm(e.target.value)}
+          onBlur={() => {
+            if (confirm) setBlurred((b) => b | 2)
+          }}
+          required
+          minLength={PASSWORD_MIN}
+          maxLength={PASSWORD_MAX}
           autoComplete='new-password'
-          aria-invalid={!!error}
-          aria-describedby={error ? 'pw-error' : undefined}
+          aria-invalid={Boolean(confirmErr)}
+          aria-describedby={confirmErr ? confirmErrId : undefined}
         />
       </Field>
-      {error ? (
-        <p id='pw-error' role='alert' className='text-xs text-destructive'>
-          {error}
-        </p>
-      ) : null}
     </>
   )
 }
@@ -817,6 +1036,8 @@ export function RoleFields({
   setEnabled,
   quota,
   setQuota,
+  quotaInvalid = false,
+  onBlurQuota,
   concurrency,
   setConcurrency,
   concurrencyInvalid,
@@ -826,8 +1047,10 @@ export function RoleFields({
   setRole: (role: PanelRole) => void
   enabled: boolean
   setEnabled: (on: boolean) => void
-  quota: number
-  setQuota: (n: number) => void
+  quota: string | number
+  setQuota: (raw: string) => void
+  quotaInvalid?: boolean
+  onBlurQuota?: () => void
   concurrency: string
   setConcurrency: (raw: string) => void
   concurrencyInvalid: boolean
@@ -853,23 +1076,31 @@ export function RoleFields({
           </SelectContent>
         </Select>
       </Field>
-      <Field id='user-quota' label='自建 VM 配额 (0–100)'>
-        <div className='space-y-1'>
-          <Input
-            id='user-quota'
-            aria-describedby='user-quota-help'
-            type='number'
-            min={0}
-            max={100}
-            value={quota}
-            onChange={(e) =>
-              setQuota(Math.max(0, Math.min(100, Number(e.target.value) || 0)))
-            }
-          />
-          <p id='user-quota-help' className='text-xs text-muted-foreground'>
-            仅租户受此配额限制；0 表示禁止自建 VM
-          </p>
-        </div>
+      <Field
+        id='user-quota'
+        label='自建 VM 配额 (0–100)'
+        hint='仅租户受此配额限制；0 表示禁止自建 VM'
+        hintId='user-quota-help'
+        error={quotaInvalid ? '请输入 0–100 的整数' : ''}
+        errorId='user-quota-error'
+      >
+        <Input
+          id='user-quota'
+          type='number'
+          inputMode='numeric'
+          min={0}
+          max={100}
+          step={1}
+          value={quota}
+          onChange={(e) => setQuota(e.target.value)}
+          onBlur={onBlurQuota}
+          aria-invalid={quotaInvalid}
+          aria-describedby={
+            quotaInvalid
+              ? 'user-quota-error user-quota-help'
+              : 'user-quota-help'
+          }
+        />
       </Field>
       <Field
         id='user-concurrency'
