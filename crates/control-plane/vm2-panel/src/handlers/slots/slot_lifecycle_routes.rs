@@ -439,10 +439,10 @@ pub async fn lifecycle_archived(State(state): State<PanelState>) -> Response {
     let root = slot_archive_root(&b.data_dir);
     let items: Vec<Value> = list_slot_archive_records(&root, true, 500)
         .into_iter()
-        .map(|a| {
-            let rec = &a.record;
-            json!({
+        .map(|a| match &a.record {
+            Ok(rec) => json!({
                 "slot_id": a.slot_id,
+                "invalid": false,
                 "archived_at": rec.get("retired_at").cloned().unwrap_or_else(|| json!(crate::jscompat_local::iso_from_ms(a.at_ms))),
                 "email": rec.pointer("/vm/claude/email").or_else(|| rec.pointer("/vm/codex/email")).cloned().unwrap_or(Value::Null),
                 "slot_code": rec.pointer("/vm/slot_code").cloned().unwrap_or(Value::Null),
@@ -452,7 +452,14 @@ pub async fn lifecycle_archived(State(state): State<PanelState>) -> Response {
                 "bytes": rec.get("bytes").cloned().unwrap_or(json!(a.bytes)),
                 "proxy_id": rec.pointer("/proxy/id").cloned().unwrap_or(Value::Null),
                 "deferred_remote": rec.get("deferred_remote").cloned().unwrap_or(Value::Null),
-            })
+            }),
+            Err(err) => json!({
+                "slot_id": a.slot_id,
+                "invalid": true,
+                "record_error": err,
+                "archived_at": crate::jscompat_local::iso_from_ms(a.at_ms),
+                "bytes": a.bytes,
+            }),
         })
         .collect();
     let usage = slot_archive_usage(&root);

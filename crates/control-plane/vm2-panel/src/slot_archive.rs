@@ -593,17 +593,19 @@ pub struct ArchiveEntry {
     pub slot_id: String,
     pub at_ms: i64,
     pub dir: PathBuf,
-    pub record: Value,
-    /// Non-`None` when `record.json` could not be read or parsed as a JSON object (`P1-6 / N2`).
-    pub record_error: Option<String>,
+    /// Explicitly represents readable JSON object records (`Ok`) vs unreadable/corrupt archive
+    /// records (`Err`) so callers and retention pruning NEVER confuse an unreadable archive with
+    /// a clean prunable record (`P1-4`).
+    pub record: Result<Value, String>,
     pub bytes: u64,
 }
 
-/// Structured outcome of [`prune_slot_archives_checked`] (`P1-6 / N2`).
+/// Structured outcome of [`prune_slot_archives_checked`] (`P1-4` + `P2-2`).
 #[derive(Clone, Debug, Default)]
 pub struct PruneReport {
     pub removed: usize,
     pub freed: u64,
+    pub skipped_pending: usize,
     pub skipped_errors: Vec<String>,
 }
 
@@ -656,17 +658,13 @@ pub fn list_slot_archive_records(
                 continue;
             };
             let rec_path = path.join("record.json");
-            let (record, record_error) = match read_archive_record_strict(&rec_path) {
-                Ok(doc) => (doc, None),
-                Err(err) => (json!({ "slot_id": slot_id }), Some(err)),
-            };
+            let record = read_archive_record_strict(&rec_path);
             let bytes = dir_size_bytes(&path);
             entries.push(ArchiveEntry {
                 slot_id,
                 at_ms,
                 dir: path,
                 record,
-                record_error,
                 bytes,
             });
         }
@@ -694,38 +692,109 @@ pub fn slot_archive_usage(root: &Path) -> Value {
     })
 }
 
+/// Validate archive record structure and any `deferred_remote` pending-marker structure (`P1-4`).
+///
+/// Returns:
+/// - `Ok(true)` if the archive has a valid pending (uncleared) B4 `deferred_remote` marker;
+/// - `Ok(false)` if the record is structurally valid and has NO pending B4 marker;
+/// - `Err(reason)` if the archive record structure is invalid OR if `deferred_remote` is present
+///   and non-null but damaged/indeterminate (e.g. missing `node_id` and missing `cleared_at`) —
+///   retention pruning MUST preserve `Err(_)` entries untouched and surface the error!
+pub fn validate_archive_record_for_prune(
+    record: &Value,
+    expected_slot_id: &str,
+) -> Result<bool, String> {
+    let Some(obj) = record.as_object() else {
+        return Err(format!(
+            "archive_record_invalid_structure: {expected_slot_id} record is not an object"
+        ));
+    };
+    let doc_slot_id = obj
+        .get("slot_id")
+        .or_else(|| record.pointer("/vm/id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if doc_slot_id != Some(expected_slot_id) {
+        return Err(format!(
+            "archive_record_invalid_structure: expected slot_id={expected_slot_id}, got {doc_slot_id:?}"
+        ));
+    }
+    let has_ts = obj.get("retired_at_ms").and_then(Value::as_i64).is_some()
+        || obj
+            .get("retired_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    if !has_ts {
+        return Err(format!(
+            "archive_record_invalid_structure: {expected_slot_id} missing retired_at/retired_at_ms"
+        ));
+    }
+    let mut pending = false;
+    for ptr in ["/retire/deferred_remote", "/deferred_remote"] {
+        let Some(v) = record.pointer(ptr) else {
+            continue;
+        };
+        if v.is_null() {
+            continue;
+        }
+        let Some(dr) = v.as_object() else {
+            return Err(format!(
+                "archive_deferred_remote_malformed: {expected_slot_id} {ptr} is not an object"
+            ));
+        };
+        let cleared = dr
+            .get("cleared_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if cleared {
+            continue;
+        }
+        let has_node = dr
+            .get("node_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if has_node {
+            pending = true;
+        } else {
+            return Err(format!(
+                "archive_deferred_remote_indeterminate: {expected_slot_id} {ptr} is non-null and uncleared but missing node_id"
+            ));
+        }
+    }
+    Ok(pending)
+}
+
 /// Whether an archive record still has pending (uncleared) B4 deferred remote teardown work.
 pub fn has_pending_deferred_remote(record: &Value) -> bool {
     for ptr in ["/retire/deferred_remote", "/deferred_remote"] {
-        if let Some(obj) = record.pointer(ptr).and_then(Value::as_object) {
-            let cleared = obj
-                .get("cleared_at")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            let has_node = obj
-                .get("node_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            if has_node && !cleared {
-                return true;
-            }
+        let Some(v) = record.pointer(ptr) else {
+            continue;
+        };
+        if v.is_null() {
+            continue;
+        }
+        let Some(obj) = v.as_object() else {
+            return true;
+        };
+        let cleared = obj
+            .get("cleared_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !cleared {
+            return true;
         }
     }
     false
 }
 
 /// Prune archive directories older than `max_age_days` or exceeding `max_bytes`, returning a
-/// full [`PruneReport`] including any unreadable/corrupt archive errors (`P1-6 / N2`).
-///
-/// Safety invariants:
-/// - Archives with pending B4 `deferred_remote` cleanup work are NEVER pruned until cleared.
-/// - Archives whose `record.json` cannot be read or parsed as a JSON object are kept untouched
-///   (fail-closed) and their error is surfaced in `skipped_errors` + logged!
-/// - Re-reads `record.json` strictly under the shared per-archive lock (`archive_dir_lock`)
-///   coordinating with [`update_slot_archive_record`] and [`mark_deferred_remote_cleared`]
-///   immediately before removing any directory!
+/// full [`PruneReport`] including any unreadable/corrupt/indeterminate archive errors AND
+/// directory removal failures (`P1-4` + `P2-2`).
 pub fn prune_slot_archives_checked(
     root: &Path,
     now_ms: i64,
@@ -737,19 +806,38 @@ pub fn prune_slot_archives_checked(
     let mut report = PruneReport::default();
     let mut remaining_bytes: u64 = entries.iter().map(|e| e.bytes).sum();
     for entry in entries.drain(..) {
-        if let Some(err) = entry.record_error {
-            tracing::warn!(
-                dir = %entry.dir.display(),
-                error = %err,
-                "[slot-archive] keeping unreadable/corrupt archive fail-closed during retention pruning"
-            );
-            report.skipped_errors.push(err);
-            continue;
+        let over_limit = entry.at_ms < cutoff || remaining_bytes > max_bytes;
+        let doc = match &entry.record {
+            Ok(doc) => doc,
+            Err(err) => {
+                tracing::warn!(
+                    dir = %entry.dir.display(),
+                    error = %err,
+                    "[slot-archive] keeping unreadable/corrupt archive fail-closed during retention pruning"
+                );
+                report.skipped_errors.push(err.clone());
+                continue;
+            }
+        };
+        match validate_archive_record_for_prune(doc, &entry.slot_id) {
+            Ok(true) => {
+                if over_limit {
+                    report.skipped_pending += 1;
+                }
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    dir = %entry.dir.display(),
+                    error = %err,
+                    "[slot-archive] keeping structurally invalid/indeterminate archive fail-closed during retention pruning"
+                );
+                report.skipped_errors.push(err);
+                continue;
+            }
+            Ok(false) => {}
         }
-        if has_pending_deferred_remote(&entry.record) {
-            continue;
-        }
-        if entry.at_ms < cutoff || remaining_bytes > max_bytes {
+        if over_limit {
             let _guard = archive_dir_lock(&entry.dir);
             if !entry.dir.exists() {
                 continue;
@@ -766,13 +854,33 @@ pub fn prune_slot_archives_checked(
                     continue;
                 }
             };
-            if has_pending_deferred_remote(&fresh_doc) {
-                continue;
+            match validate_archive_record_for_prune(&fresh_doc, &entry.slot_id) {
+                Ok(true) => {
+                    report.skipped_pending += 1;
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        dir = %entry.dir.display(),
+                        error = %err,
+                        "[slot-archive] keeping archive fail-closed: recheck validation failed before prune"
+                    );
+                    report.skipped_errors.push(err);
+                    continue;
+                }
+                Ok(false) => {}
             }
-            if fs::remove_dir_all(&entry.dir).is_ok() {
-                report.removed += 1;
-                report.freed += entry.bytes;
-                remaining_bytes = remaining_bytes.saturating_sub(entry.bytes);
+            match fs::remove_dir_all(&entry.dir) {
+                Ok(()) => {
+                    report.removed += 1;
+                    report.freed += entry.bytes;
+                    remaining_bytes = remaining_bytes.saturating_sub(entry.bytes);
+                }
+                Err(e) => {
+                    let msg = format!("remove {} failed: {e}", entry.dir.display());
+                    tracing::warn!(dir = %entry.dir.display(), error = %e, "[slot-archive] failed to remove pruned archive directory");
+                    report.skipped_errors.push(msg);
+                }
             }
         }
     }
@@ -794,10 +902,12 @@ pub fn prune_slot_archives(
 pub fn list_deferred_remote_records(archive_root: &Path) -> Vec<Value> {
     let mut out = Vec::new();
     for entry in list_slot_archive_records(archive_root, true, 0) {
-        let dr = entry
-            .record
+        let Ok(ref record) = entry.record else {
+            continue;
+        };
+        let dr = record
             .pointer("/retire/deferred_remote")
-            .or_else(|| entry.record.get("deferred_remote"));
+            .or_else(|| record.get("deferred_remote"));
         let Some(obj) = dr.and_then(Value::as_object) else {
             continue;
         };
@@ -955,11 +1065,9 @@ mod tests {
         let listed = list_slot_archive_records(&slot_archive_root(&tmp), true, 10);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].slot_id, "vm-arch-1");
-        assert_eq!(
-            listed[0].record["vm"]["claude"]["access_token"],
-            json!("[redacted]")
-        );
-        assert_eq!(listed[0].record["proxy"]["password"], json!("[redacted]"));
+        let rec0 = listed[0].record.as_ref().unwrap();
+        assert_eq!(rec0["vm"]["claude"]["access_token"], json!("[redacted]"));
+        assert_eq!(rec0["proxy"]["password"], json!("[redacted]"));
         // P1-D: Complete portable package export lives at `credential.pkg.json` matching Node schema!
         assert!(res.dir.join("credential.pkg.json").is_file());
         let pkg_on_disk: Value =
@@ -1092,15 +1200,58 @@ mod tests {
         .unwrap();
         fs::write(corrupt.dir.join("record.json"), b"{corrupt json").unwrap();
 
+        // Round 10 P1-4: Over-age & over-budget archives with:
+        // (a) damaged/indeterminate `deferred_remote` (`{"deferred_remote":{"pending_network":{"id":"n"}}}` missing `node_id`), AND
+        // (b) structurally invalid archive record (missing `retired_at`/`retired_at_ms`)
+        // MUST BOTH be preserved untouched AND report errors in `PruneReport.skipped_errors`!
+        let damaged_dr = archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-damaged-dr", "node_id": "node-1" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-damaged-dr" } }),
+            None,
+            &json!({ "run_id": "run-dmg" }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+        fs::write(
+            damaged_dr.dir.join("record.json"),
+            serde_json::to_vec(&json!({
+                "slot_id": "vm-damaged-dr",
+                "retired_at_ms": old_ts,
+                "deferred_remote": { "pending_network": { "id": "n" } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let bad_struct = archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-bad-struct", "node_id": "node-1" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-bad-struct" } }),
+            None,
+            &json!({ "run_id": "run-badstruct" }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+        fs::write(
+            bad_struct.dir.join("record.json"),
+            serde_json::to_vec(&json!({ "slot_id": "vm-bad-struct" })).unwrap(),
+        )
+        .unwrap();
+
         let now_ms = 1_800_000_000_000i64;
         let report = prune_slot_archives_checked(&root, now_ms, 1, 0);
         assert_eq!(
             report.removed, 1,
-            "only cleared readable archive may be pruned"
+            "only cleared structurally valid archive may be pruned"
         );
+        assert_eq!(report.skipped_pending, 1);
         assert!(
-            !report.skipped_errors.is_empty(),
-            "P1-6/N2: corrupt archive read/parse error must be surfaced in PruneReport"
+            report.skipped_errors.len() >= 3,
+            "P1-4: corrupt JSON, damaged deferred_remote, and invalid structure must ALL be reported: {:?}",
+            report.skipped_errors
         );
         assert!(
             pending.dir.exists(),
@@ -1109,6 +1260,14 @@ mod tests {
         assert!(
             corrupt.dir.exists(),
             "P1-6/N2: corrupt/unreadable archive must be preserved fail-closed through pruning"
+        );
+        assert!(
+            damaged_dr.dir.exists(),
+            "Round 10 P1-4: damaged deferred_remote missing node_id must be preserved fail-closed"
+        );
+        assert!(
+            bad_struct.dir.exists(),
+            "Round 10 P1-4: structurally invalid archive record must be preserved fail-closed"
         );
         assert!(
             !cleared.dir.exists(),

@@ -115,15 +115,16 @@ pub fn prepare_remote_dir_script(
          mkdir -p \"$(dirname \"$LOCK\")\"; exec 9>\"$LOCK\"; flock -w 15 9; \
          if [ -e \"$MF\" ]; then \
            if [ ! -f \"$MF\" ] || [ -L \"$MF\" ]; then echo MARKER_NOT_FILE >&2; exit 1; fi; \
-           if [ -n \"$GEN\" ]; then \
-             ACT=$(tr -d '\\r\\n' < \"$MF\" 2>/dev/null) || {{ echo MARKER_UNREADABLE >&2; exit 1; }}; \
-             if [ -n \"$ACT\" ] && [ \"$ACT\" != \"$GEN\" ]; then printf 'MARKER_MISMATCH:%s\\n' \"$ACT\" >&2; exit 1; fi; \
-           fi; \
+           set +e; ACT=$(tr -d '\\r\\n' < \"$MF\" 2>/dev/null); RC=$?; set -e; \
+           if [ \"$RC\" -ne 0 ]; then echo MARKER_UNREADABLE >&2; exit 1; fi; \
+           if [ -z \"$ACT\" ]; then echo MARKER_EMPTY >&2; exit 1; fi; \
+           if [ -z \"$GEN\" ]; then printf 'MARKER_UNVERIFIABLE:%s\\n' \"$ACT\" >&2; exit 1; fi; \
+           if [ \"$ACT\" != \"$GEN\" ]; then printf 'MARKER_MISMATCH:%s\\n' \"$ACT\" >&2; exit 1; fi; \
          fi; \
          mkdir -p {roots} {bin_dir} && chmod 700 {d} {roots} && chmod 755 {bin_dir}{chown} && {{ {private_script} :; }} && \
          if [ -n \"$GEN\" ]; then \
            if [ ! -e \"$MF\" ]; then printf '%s\\n' \"$GEN\" > \"$MT\" && chmod 600 \"$MT\" && mv -f \"$MT\" \"$MF\"; fi; \
-         elif [ ! -f \"$MF\" ]; then NEW_GEN=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || date +%s%N); printf '%s\\n' \"$NEW_GEN\" > \"$MT\" && chmod 600 \"$MT\" && mv -f \"$MT\" \"$MF\"; fi",
+         elif [ ! -e \"$MF\" ]; then NEW_GEN=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || date +%s%N); printf '%s\\n' \"$NEW_GEN\" > \"$MT\" && chmod 600 \"$MT\" && mv -f \"$MT\" \"$MF\"; fi",
         lock = shell_quote(&lock_path),
         d = shell_quote(dir),
         mf = shell_quote(&marker_file),
@@ -1567,6 +1568,59 @@ mod kvm_fp_tests {
             .await
             .expect("authorized fresh creation with gen-2 must succeed");
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "gen-2");
+
+        // 4. Round 10 P1-2: Strict cold marker reader under flock!
+        // (a) Existing 0-byte marker file with supplied `gen-1`: MUST exit non-zero (`MARKER_EMPTY`)
+        //     and MUST NOT cache success on retry!
+        let empty_slot = root.join("slot-empty-marker");
+        std::fs::create_dir_all(&empty_slot).unwrap();
+        let empty_marker = empty_slot.join(crate::remote_slot::REMOTE_SLOT_GEN_FILE);
+        std::fs::write(&empty_marker, b"").unwrap();
+        let empty_script =
+            prepare_remote_dir_script(&empty_slot.to_string_lossy(), None, Some("gen-1"));
+        let empty_out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&empty_script)
+            .output()
+            .unwrap();
+        assert!(
+            !empty_out.status.success(),
+            "Round 10 P1-2: cold prepare against 0-byte marker must fail closed"
+        );
+        assert!(
+            String::from_utf8_lossy(&empty_out.stderr).contains("MARKER_EMPTY"),
+            "expected MARKER_EMPTY stderr, got: {}",
+            String::from_utf8_lossy(&empty_out.stderr)
+        );
+        let empty_err = prepared
+            .ensure(
+                &sess,
+                &empty_slot.to_string_lossy(),
+                "slot-empty-marker",
+                None,
+                Some("gen-1"),
+            )
+            .await
+            .expect_err("Prepared::ensure must fail closed on 0-byte marker");
+        assert!(empty_err.message.contains("MARKER_EMPTY"));
+
+        // (b) Existing regular marker when caller passes NO generation (`None`): MUST fail closed
+        //     (`MARKER_UNVERIFIABLE`)!
+        let no_gen_script = prepare_remote_dir_script(&dir_s, None, None);
+        let no_gen_out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&no_gen_script)
+            .output()
+            .unwrap();
+        assert!(
+            !no_gen_out.status.success(),
+            "Round 10 P1-2: cold prepare with no generation against existing marker must fail closed"
+        );
+        assert!(
+            String::from_utf8_lossy(&no_gen_out.stderr).contains("MARKER_UNVERIFIABLE:gen-2"),
+            "expected MARKER_UNVERIFIABLE:gen-2 stderr, got: {}",
+            String::from_utf8_lossy(&no_gen_out.stderr)
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

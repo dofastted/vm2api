@@ -585,6 +585,10 @@ fn is_reclaimable_remote_network(net: &str) -> bool {
     !trimmed.is_empty() && !matches!(trimmed, "default" | "bridge" | "host" | "none")
 }
 
+fn is_private_slot_network_name(name: &str) -> bool {
+    name.starts_with("kin-") && name.ends_with("-net") && name.len() > "kin--net".len()
+}
+
 /// Inspect and build a verified [`PendingRemoteNetwork`] from an inspected Docker network object.
 fn build_verified_pending_network(
     vm_id: &str,
@@ -630,6 +634,16 @@ fn build_verified_pending_network(
             owner_vm_id: Some(owner.clone()),
             shared: false,
         }));
+    }
+    // Round 10 P1-3: Private `kin-<slot>-net` networks MUST carry an affirmative
+    // `kin.egress.vm == vm_id` label; absent/blank labels fail closed BEFORE removing the main
+    // container so network persistence & helper cleanup can never be skipped!
+    if is_private_slot_network_name(name) || is_private_slot_network_name(expected_name) {
+        return Err(ClusterError::new(
+            409,
+            "remote_network_owner_missing",
+            format!("私有远端网络 {name} 缺少有效的 kin.egress.vm 归属标签，延迟清理"),
+        ));
     }
     if name.starts_with("kin-eg-") {
         return Ok(Some(PendingRemoteNetwork {
@@ -1837,6 +1851,97 @@ mod p1_c_tests {
         )
         .unwrap_err();
         assert_eq!(conflict_err.code, "remote_network_owner_mismatch");
+
+        // 1b. Round 10 P1-3: Private `kin-slot-A-net` with absent OR blank `kin.egress.vm` label
+        // MUST defer fail-closed BEFORE removing the main container (zero destructive calls)!
+        for bad_labels in [json!({}), json!({ "kin.egress.vm": "   " })] {
+            struct MissingLabelBackend {
+                labels: Value,
+                destructive_calls: SyncMutex<Vec<String>>,
+            }
+            #[async_trait::async_trait]
+            impl DeferredRemoteBackend for MissingLabelBackend {
+                async fn inspect_container(&self, _name: &str) -> ClusterResult<Option<Value>> {
+                    Ok(Some(json!({
+                        "Id": "ctr-slot-a-1",
+                        "Created": "2026-01-01T11:00:00Z",
+                        "HostConfig": { "NetworkMode": "kin-slot-A-net" }
+                    })))
+                }
+                async fn inspect_network(&self, _id_or_name: &str) -> ClusterResult<Option<Value>> {
+                    Ok(Some(json!({
+                        "Id": "net-slot-a-missing-lbl",
+                        "Name": "kin-slot-A-net",
+                        "Labels": self.labels.clone(),
+                    })))
+                }
+                async fn verify_remote_slot_dir_generation(
+                    &self,
+                    _vm_id: &str,
+                    _expected_generation: Option<&str>,
+                ) -> ClusterResult<RemoteDirGenerationCheck> {
+                    Ok(RemoteDirGenerationCheck::Matched)
+                }
+                async fn remove_container_by_id(&self, cid: &str) -> ClusterResult<()> {
+                    self.destructive_calls
+                        .lock()
+                        .push(format!("remove_container:{cid}"));
+                    Ok(())
+                }
+                async fn release_remote_egress_verified(
+                    &self,
+                    _vm_id: &str,
+                    net: &PendingRemoteNetwork,
+                ) -> ClusterResult<Value> {
+                    self.destructive_calls
+                        .lock()
+                        .push(format!("release_network:{}", net.id));
+                    Ok(json!({"released": true}))
+                }
+                async fn remove_remote_slot_dir_if_verified(
+                    &self,
+                    vm_id: &str,
+                    _expected_generation: Option<&str>,
+                ) -> ClusterResult<bool> {
+                    self.destructive_calls
+                        .lock()
+                        .push(format!("remove_dir:{vm_id}"));
+                    Ok(true)
+                }
+                async fn persist_pending_network(
+                    &self,
+                    _network: &PendingRemoteNetwork,
+                ) -> ClusterResult<()> {
+                    Ok(())
+                }
+                fn drop_slot_relays(&self, vm_id: &str) {
+                    self.destructive_calls
+                        .lock()
+                        .push(format!("drop_relays:{vm_id}"));
+                }
+            }
+            let ml_backend = MissingLabelBackend {
+                labels: bad_labels,
+                destructive_calls: SyncMutex::new(Vec::new()),
+            };
+            let arch_ms = vm2_slot::lifecycle::parse_iso_ms("2026-01-01T12:00:00Z").unwrap();
+            let res = destroy_deferred_remote_slot_with_backend(
+                &ml_backend,
+                "slot-A",
+                Some("ctr-slot-a-1"),
+                Some("gen-a-1"),
+                Some(arch_ms),
+                None,
+            )
+            .await;
+            assert_eq!(res["ok"], json!(false));
+            assert_eq!(res["code"], json!("remote_network_owner_missing"));
+            assert!(
+                ml_backend.destructive_calls.lock().is_empty(),
+                "Round 10 P1-3: missing/blank label on kin-<slot>-net must defer with ZERO destructive calls: {:?}",
+                *ml_backend.destructive_calls.lock()
+            );
+        }
 
         let sock = std::env::temp_dir().join(format!(
             "vm2-b4-real-eng-{}-{}.sock",

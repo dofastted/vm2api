@@ -412,6 +412,8 @@ impl SlotReconciler {
         let max_rounds = if is_explicit { DRAIN_MAX_ROUNDS } else { 1 };
         let mut total_fixed = 0usize;
         let mut total_failed = 0usize;
+        let mut total_skipped = 0usize;
+        let mut skipped_errors: Vec<String> = Vec::new();
         let mut rounds = 0usize;
         let mut by_class: Map<String, Value> = Map::new();
         let mut last_report = self.scan_once().await?;
@@ -480,12 +482,19 @@ impl SlotReconciler {
                 match self.runtime.fix_item(item).await {
                     Ok(res) => {
                         let did_fix = res.get("fixed").and_then(Value::as_bool).unwrap_or(true);
+                        if let Some(errs) = res.get("skipped_errors").and_then(Value::as_array) {
+                            for e in errs.iter().filter_map(Value::as_str) {
+                                skipped_errors.push(e.to_owned());
+                            }
+                        }
                         if did_fix {
                             self.record_fix(&check, now);
                             fixed_this_round += 1;
                             total_fixed += 1;
                             let c = by_class.entry(check).or_insert_with(|| json!(0));
                             *c = json!(c.as_u64().unwrap_or(0) + 1);
+                        } else {
+                            total_skipped += 1;
                         }
                     }
                     Err(e) => {
@@ -506,6 +515,12 @@ impl SlotReconciler {
         {
             rec.insert("fixed".into(), json!(total_fixed));
             rec.insert("failed".into(), json!(total_failed));
+            rec.insert("skipped".into(), json!(total_skipped));
+            rec.insert(
+                "error_count".into(),
+                json!(total_failed + skipped_errors.len()),
+            );
+            rec.insert("skipped_errors".into(), json!(skipped_errors));
             rec.insert("rounds".into(), json!(rounds));
             rec.insert("by_class".into(), Value::Object(by_class));
         }
@@ -648,6 +663,108 @@ mod p1_4_d3_reconciler_tests {
                 .any(|it| it["setting_key"] == json!("active_vm:u2"))
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p2_2_h1_reconcile_reports_skipped_and_errors_when_zero_archives_pruned() {
+        struct H1SkippedRuntime {
+            archive_root: std::path::PathBuf,
+        }
+        #[async_trait]
+        impl SlotReconcileRuntime for H1SkippedRuntime {
+            async fn scan_inventory(&self) -> Result<(usize, Vec<Value>), String> {
+                Ok((
+                    1,
+                    vec![json!({
+                        "check": "H1",
+                        "id": "archive",
+                        "expired": 1,
+                        "detail": "slot archive exceeds cap or retention window"
+                    })],
+                ))
+            }
+            async fn fix_item(&self, item: &Value) -> Result<Value, String> {
+                if item.get("check").and_then(Value::as_str) == Some("H1") {
+                    let rep = crate::slot_archive::prune_slot_archives_checked(
+                        &self.archive_root,
+                        1_800_000_000_000,
+                        1,
+                        0,
+                    );
+                    let fixed = rep.removed > 0;
+                    return Ok(json!({
+                        "fixed": fixed,
+                        "skipped": !fixed,
+                        "check": "H1",
+                        "pruned": [rep.removed, rep.freed],
+                        "skipped_pending": rep.skipped_pending,
+                        "skipped_errors": rep.skipped_errors,
+                    }));
+                }
+                Ok(json!({ "fixed": false, "skipped": true }))
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-reconcile-h1-p22-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let corrupt = crate::slot_archive::archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-h1-corrupt" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-h1-corrupt" } }),
+            None,
+            &json!({ "run_id": "run-h1" }),
+            false,
+            1_577_836_800_000,
+        )
+        .unwrap();
+        std::fs::write(corrupt.dir.join("record.json"), b"{corrupt").unwrap();
+
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettings::default());
+        let judge = Arc::new(SlotJudge::new(
+            lc,
+            settings.clone(),
+            Arc::new(NoopJudgeRt),
+            None,
+        ));
+        let rt = Arc::new(H1SkippedRuntime {
+            archive_root: crate::slot_archive::slot_archive_root(&tmp),
+        });
+        let clock = Arc::new(AtomicI64::new(1_800_000_000_000));
+        let clock_ref = Arc::clone(&clock);
+        let rec = SlotReconciler::new(
+            settings,
+            judge,
+            rt,
+            Arc::new(move || clock_ref.load(Ordering::Acquire)),
+        );
+        let _ = rec.scan_once().await.unwrap();
+        clock.fetch_add(CONFIRM_AGE_MS + 1_000, Ordering::AcqRel);
+        let r = rec.run_now(Some(vec!["H1".to_owned()])).await.unwrap();
+        assert_eq!(
+            r["reconcile"]["fixed"],
+            json!(0),
+            "P2-2: zero pruned archives must NOT be counted as fixed: {r}"
+        );
+        assert_eq!(r["reconcile"]["skipped"], json!(1));
+        assert!(
+            r["reconcile"]["error_count"].as_u64().unwrap_or(0) >= 1,
+            "P2-2: unreadable archive error must be surfaced in error_count: {r}"
+        );
+        assert_eq!(
+            r["reconcile"]["rounds"],
+            json!(1),
+            "P2-2: reconciler must stop after 1 round when 0 items were fixed"
+        );
+        assert!(corrupt.dir.exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

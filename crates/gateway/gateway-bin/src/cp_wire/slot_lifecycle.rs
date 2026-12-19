@@ -1223,28 +1223,35 @@ async fn d3_delete_pg_setting_if_matches(
     Ok(true)
 }
 
-/// Read `vms/active.json` in ONE single atomic file read (`P2-1`), returning `(active_vm_id, raw)`
-/// only when the read succeeds and parses a non-empty `active_vm` string.
-fn read_active_vm_file_snapshot(project_root: &std::path::Path) -> Option<(String, String)> {
-    let raw = std::fs::read_to_string(project_root.join("vms").join("active.json")).ok()?;
-    let doc: Value = serde_json::from_str(&raw).ok()?;
-    let id = doc
-        .get("active_vm")
+/// Single shared parser for `vms/active.json` used by BOTH D3 scan (`read_active_vm_file_snapshot`)
+/// AND D3 locked repair (`d3_remove_active_vm_file_if_matches`) (`P2-3 / N3`), supporting both
+/// canonical `active_vm` and legacy `vm_id` alias identically!
+fn parse_active_vm_file_id(raw: &str) -> Option<String> {
+    let doc: Value = serde_json::from_str(raw).ok()?;
+    doc.get("active_vm")
         .or_else(|| doc.get("vm_id"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    Some((id.to_owned(), raw))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
-/// Atomically re-compare and remove file-backed `vms/active.json` for D3 repair (`P1-4` + `P1-5` + `P2-1`):
+/// Read `vms/active.json` in ONE single atomic file read (`P2-1` + `P2-3`), returning
+/// `(active_vm_id, raw)` only when the read succeeds and parses a non-empty slot ID.
+fn read_active_vm_file_snapshot(project_root: &std::path::Path) -> Option<(String, String)> {
+    let raw = std::fs::read_to_string(project_root.join("vms").join("active.json")).ok()?;
+    let id = parse_active_vm_file_id(&raw)?;
+    Some((id, raw))
+}
+
+/// Atomically re-compare and remove file-backed `vms/active.json` for D3 repair (`P1-4` + `P1-5` + `P2-1` + `P2-3`):
 /// holds the shared `active.json` pointer lock (`vm2_slot::vm_file::with_active_pointer_lock`)
 /// shared with ALL `active.json` writers/clearers (`create`, `remove`, `retire`, `activate`,
 /// `deactivate`), and INSIDE that lock rechecks:
 /// 1. slot absence (`slot_exists()` must be `Ok(false)` — rejects same-ID recreation!),
 /// 2. exact scanned pointer raw content (`expected_raw_value` is REQUIRED — never skips version
 ///    comparison!), AND
-/// 3. parsed `active_vm_id == Some(expected_vm_id)`,
+/// 3. parsed ID via the SAME [`parse_active_vm_file_id`] parser == `Some(expected_vm_id)`,
 ///
 /// propagating any non-`NotFound` unlink error and invoking `on_cleared` while holding the lock!
 fn d3_remove_active_vm_file_if_matches(
@@ -1276,7 +1283,7 @@ fn d3_remove_active_vm_file_if_matches(
         if live_raw != expected_raw_value {
             return Ok(false);
         }
-        if crate::cp_wire::panel::active_vm_id(project_root).as_deref() != Some(expected_vm_id) {
+        if parse_active_vm_file_id(&live_raw).as_deref() != Some(expected_vm_id) {
             return Ok(false);
         }
         match std::fs::remove_file(locked_path) {
@@ -2062,10 +2069,13 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                     DEFAULT_ARCHIVE_MAX_AGE_DAYS,
                     DEFAULT_ARCHIVE_MAX_BYTES,
                 );
+                let fixed = rep.removed > 0;
                 Ok(json!({
-                    "fixed": true,
+                    "fixed": fixed,
+                    "skipped": !fixed,
                     "check": "H1",
                     "pruned": [rep.removed, rep.freed],
+                    "skipped_pending": rep.skipped_pending,
                     "skipped_errors": rep.skipped_errors,
                 }))
             }
@@ -3747,6 +3757,32 @@ mod tests {
                 crate::cp_wire::panel::active_vm_id(&d3_err_root).as_deref(),
                 Some("vm-recreated")
             );
+
+            // Round 10 P2-3 (N3): Alias-only `{"vm_id":"vm-alias-gone"}` passes BOTH single-read
+            // scan (`read_active_vm_file_snapshot`) AND locked repair (`d3_remove_active_vm_file_if_matches`)
+            // end-to-end without falsely returning `active_vm_moved`!
+            let alias_raw = r#"{"vm_id":"vm-alias-gone"}"#;
+            std::fs::write(&active_json, alias_raw).unwrap();
+            let (alias_id, scanned_raw) = read_active_vm_file_snapshot(&d3_err_root)
+                .expect("P2-3: alias-only active.json must scan cleanly");
+            assert_eq!(alias_id, "vm-alias-gone");
+            assert_eq!(scanned_raw, alias_raw);
+            let alias_cleared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let alias_cleared_ref = Arc::clone(&alias_cleared);
+            let alias_removed = d3_remove_active_vm_file_if_matches(
+                &d3_err_root,
+                &alias_id,
+                &scanned_raw,
+                || Ok(false),
+                move || alias_cleared_ref.store(true, std::sync::atomic::Ordering::Release),
+            )
+            .unwrap();
+            assert!(
+                alias_removed,
+                "P2-3: alias-only active.json must be removed by D3 repair using shared parser"
+            );
+            assert!(alias_cleared.load(std::sync::atomic::Ordering::Acquire));
+            assert!(!active_json.exists());
 
             // Round 8 P1-7 (N3): `extract_verified_b4_identities` ignores explicit JSON `null`
             // top-level fields so nested `runtime.container_id` and `created_at` are preserved,

@@ -382,14 +382,29 @@ fn verified_archive_dir(id: &str, vm: &Value) -> Result<(PathBuf, Value), String
             pkg_path.display()
         ));
     }
-    // P1-1: Verify portable package structure (`type == "vm2api-vm-package"` or `vm.id == id`)
-    // rather than accepting an arbitrary unrelated non-empty JSON object.
+    // P1-1: Match `package_import.rs:1238-1243` structural requirements:
+    // - supported `type == "vm2api-vm-package"` AND `version` in {1, 2};
+    // - non-null JSON object `vm` field;
+    // - when `vm.id` is present, it MUST equal `id` (portable exports may omit `vm.id`).
     let pkg_type_ok = nonempty_str(pkg_obj.get("type")) == Some("vm2api-vm-package");
-    let pkg_vm_id_ok = nonempty_str(pkg_doc.pointer("/vm/id")) == Some(id);
-    if !pkg_type_ok && !pkg_vm_id_ok {
+    let pkg_ver_ok = matches!(pkg_obj.get("version").and_then(Value::as_u64), Some(1 | 2));
+    let Some(pkg_vm_obj) = pkg_obj.get("vm").and_then(Value::as_object) else {
         return Err(format!(
-            "archive_unverified_package: {} is not a verified slot package for {id}",
+            "archive_unverified_package: {} missing JSON object `vm`",
             pkg_path.display()
+        ));
+    };
+    if !pkg_type_ok || !pkg_ver_ok {
+        return Err(format!(
+            "archive_unverified_package: {} lacks supported type/version for {id}",
+            pkg_path.display()
+        ));
+    }
+    if let Some(pkg_vm_id) = nonempty_str(pkg_vm_obj.get("id"))
+        && pkg_vm_id != id
+    {
+        return Err(format!(
+            "archive_package_vm_id_mismatch: package vm.id={pkg_vm_id} != retiring slot {id}"
         ));
     }
     let actual_sha = {
@@ -2997,7 +3012,7 @@ mod tests {
         // Even with a valid portable package & sha256, sparse legacy row lacking run/start/step-sha
         // STILL defers fail-closed (`archive_missing_affirmative_retire_identity`)!
         let valid_pkg = serde_json::to_vec(
-            &json!({ "type": "vm2api-vm-package", "vm": { "id": r9_sparse_id } }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": r9_sparse_id } }),
         )
         .unwrap();
         let valid_sha = {
@@ -3035,6 +3050,78 @@ mod tests {
             "Round 9 P1-1: sparse row must fail closed with archive_missing_affirmative_retire_identity, got: {r9_res2:?}"
         );
         assert!(tmp.join(format!("vms/{r9_sparse_id}.json")).exists());
+
+        // (e) Round 10 P1-1: With matching retirement run AND matching package digest:
+        // (1) `{"type":"vm2api-vm-package","version":2}` (missing `vm` object) -> rejected!
+        // (2) typed package with conflicting `vm.id` -> rejected!
+        // (3) valid portable package with omitted `vm.id` -> accepted!
+        let r10_id = "vm-r10-pkg-struct";
+        let r10_dir = tmp.join("data/retired-slots/2026-01-01/vm-r10-pkg-struct-1767264000000");
+        std::fs::create_dir_all(&r10_dir).unwrap();
+        let make_vm_and_record = |pkg_val: &Value| -> (Value, String) {
+            let pkg_bytes = serde_json::to_vec(pkg_val).unwrap();
+            let sha = {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(&pkg_bytes))
+            };
+            std::fs::write(r10_dir.join("credential.pkg.json"), &pkg_bytes).unwrap();
+            std::fs::write(
+                r10_dir.join("record.json"),
+                serde_json::to_string(&json!({
+                    "slot_id": r10_id,
+                    "retired_at_ms": 1_767_264_000_000i64,
+                    "package_sha256": sha,
+                    "retire": { "run_id": "run-r10-pkg" }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let vm = json!({
+                "id": r10_id,
+                "lifecycle": {
+                    "state": "retiring",
+                    "retire": {
+                        "run_id": "run-r10-pkg",
+                        "steps": {
+                            "archive": {
+                                "ok": true,
+                                "dir": r10_dir.display().to_string(),
+                                "sha256": sha
+                            }
+                        }
+                    }
+                }
+            });
+            (vm, sha)
+        };
+        let (vm_no_vm_obj, _) =
+            make_vm_and_record(&json!({ "type": "vm2api-vm-package", "version": 2 }));
+        assert!(
+            verified_archive_dir(r10_id, &vm_no_vm_obj)
+                .unwrap_err()
+                .contains("missing JSON object `vm`"),
+            "Round 10 P1-1: type-only package missing `vm` object must be rejected even with matching digest & run"
+        );
+        let (vm_conflict_id, _) = make_vm_and_record(&json!({
+            "type": "vm2api-vm-package",
+            "version": 2,
+            "vm": { "id": "vm-other-slot" }
+        }));
+        assert!(
+            verified_archive_dir(r10_id, &vm_conflict_id)
+                .unwrap_err()
+                .contains("archive_package_vm_id_mismatch"),
+            "Round 10 P1-1: typed package with conflicting vm.id must be rejected"
+        );
+        let (vm_omitted_id, _) = make_vm_and_record(&json!({
+            "type": "vm2api-vm-package",
+            "version": 2,
+            "vm": { "name": "portable-exported-without-id" }
+        }));
+        assert!(
+            verified_archive_dir(r10_id, &vm_omitted_id).is_ok(),
+            "Round 10 P1-1: valid portable package with omitted vm.id must succeed"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

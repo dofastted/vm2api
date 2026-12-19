@@ -491,9 +491,8 @@ pub async fn list_vms(
             let archived: Vec<Value> = crate::slot_archive::list_slot_archive_records(&root, true, 500)
                 .into_iter()
                 .filter(|a| a.at_ms >= cutoff)
-                .map(|a| {
-                    let rec = &a.record;
-                    json!({
+                .map(|a| match &a.record {
+                    Ok(rec) => json!({
                         "id": a.slot_id,
                         "name": rec.pointer("/vm/display_name").or_else(|| rec.pointer("/vm/name")).cloned().unwrap_or(Value::Null),
                         "slot_code": rec.pointer("/vm/slot_code").cloned().unwrap_or(Value::Null),
@@ -505,7 +504,18 @@ pub async fn list_vms(
                             "since": rec.get("retired_at").cloned().unwrap_or_else(|| json!(crate::jscompat_local::iso_from_ms(a.at_ms))),
                             "reason": rec.pointer("/retire/source").cloned().unwrap_or(Value::Null),
                         }
-                    })
+                    }),
+                    Err(err) => json!({
+                        "id": a.slot_id,
+                        "status": "archived",
+                        "invalid": true,
+                        "record_error": err,
+                        "schedulable": false,
+                        "lifecycle": {
+                            "state": "archived",
+                            "since": crate::jscompat_local::iso_from_ms(a.at_ms),
+                        }
+                    }),
                 })
                 .collect();
             if let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut) {
