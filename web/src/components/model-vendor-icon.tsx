@@ -128,7 +128,11 @@ export function ModelVendorIcon({
   if (!entry) {
     return <MonogramIcon seed={modelId} className={cls} />
   }
+  if (entry.icon) {
+    return createElement(entry.icon, { className: cls })
+  }
   if (entry.lazyIcon && entry.iconLoader) {
+    const pendingFallback = <MonogramIcon seed={vendor} className={cls} />
     const errorFallback = entry.iconFile ? (
       <StaticVendorIcon
         file={entry.iconFile.file}
@@ -137,17 +141,7 @@ export function ModelVendorIcon({
         className={cls}
       />
     ) : (
-      <MonogramIcon seed={vendor} className={cls} />
-    )
-    const pendingFallback = entry.iconFile ? (
-      <StaticVendorIcon
-        file={entry.iconFile.file}
-        mono={entry.iconFile.mono === true}
-        fallbackSeed={vendor}
-        className={cls}
-      />
-    ) : (
-      <MonogramIcon seed={vendor} className={cls} />
+      pendingFallback
     )
     return (
       <VendorIconErrorBoundary

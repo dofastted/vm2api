@@ -8,6 +8,7 @@ import * as vendorIcons from './vendor-icons'
 import {
   getLazyVendorIcon,
   getVendorEntry,
+  getVendorIconComponent,
   getVendorIconLoader,
   loadVendorIcon,
   type VendorIconComponent,
@@ -220,21 +221,40 @@ describe('vendor icon files', () => {
     expect(iconFileForVendor('unknown-vendor')).toBeNull()
   })
 
-  it('exposes lazy icon loaders via getVendorEntry and deduplicates imports', async () => {
-    const entry = getVendorEntry('anthropic')
-    expect(entry.vendor).toBe('anthropic')
-    expect(typeof entry.iconLoader).toBe('function')
-    expect(entry.iconFile?.file).toBe('anthropic.svg')
-    expect(getVendorIconLoader('anthropic-custom')).toBe(entry.iconLoader)
+  it('exposes core sync icons, lazy loaders, and deduplicates imports', async () => {
+    const coreEntry = getVendorEntry('anthropic')
+    expect(coreEntry.vendor).toBe('anthropic')
+    expect(coreEntry.icon).toBe(getVendorIconComponent('anthropic'))
+    expect(coreEntry.iconLoader).toBeNull()
+    expect(coreEntry.lazyIcon).toBeNull()
+    expect(coreEntry.iconFile?.file).toBe('anthropic.svg')
+
+    const lazyEntry = getVendorEntry('mistral')
+    expect(lazyEntry.vendor).toBe('mistral')
+    expect(lazyEntry.icon).toBeNull()
+    expect(typeof lazyEntry.iconLoader).toBe('function')
+    expect(lazyEntry.lazyIcon).not.toBeNull()
+    expect(lazyEntry.iconFile?.file).toBe('mistral-color.svg')
+    expect(getVendorIconLoader('mistral-custom')).toBe(lazyEntry.iconLoader)
     expect(getVendorIconLoader('fireworks-ai')).toBe(
       getVendorIconLoader('fireworks')
     )
+    expect(getVendorIconLoader('together-ai')).toBe(
+      getVendorIconLoader('together')
+    )
     expect(getVendorEntry('unknown-vendor')).toEqual({
       vendor: 'unknown-vendor',
+      icon: null,
       iconLoader: null,
       lazyIcon: null,
       iconFile: null,
     })
+
+    // 依赖 useFillId 且已有同源静态 SVG 的品牌走静态 SVG 兜底，避免拆出独立 useFillId 块
+    const metaEntry = getVendorEntry('meta')
+    expect(metaEntry.icon).toBeNull()
+    expect(metaEntry.iconLoader).toBeNull()
+    expect(metaEntry.iconFile?.file).toBe('meta-color.svg')
 
     const StubIcon: VendorIconComponent = ({ className }) =>
       createElement('svg', { className, 'data-stub': '1' })
@@ -261,7 +281,17 @@ describe('vendor icon files', () => {
     )
   })
 
-  it('renders same-sized placeholders, deduplicates concurrent rows, switches models, and falls back on error', async () => {
+  it('renders core icons synchronously, uses monogram placeholder without SVG requests while lazy loading, and falls back on error', async () => {
+    const claudeMarkup = renderToStaticMarkup(
+      createElement(ModelVendorIcon, {
+        modelId: 'claude-sonnet-4-6',
+        className: 'size-5',
+      })
+    )
+    expect(claudeMarkup).toContain('<svg')
+    expect(claudeMarkup).toContain('size-5')
+    expect(claudeMarkup).not.toContain('<img')
+
     const sparkPlaceholder = renderToStaticMarkup(
       createElement(ModelVendorIcon, {
         modelId: 'sparkdesk-v4',
@@ -298,6 +328,7 @@ describe('vendor icon files', () => {
       if (vendor === 'mistral') {
         return {
           vendor,
+          icon: null,
           iconLoader: mistralLoader,
           lazyIcon: getLazyVendorIcon(mistralLoader),
           iconFile: iconFileForVendor(vendor),
@@ -306,6 +337,7 @@ describe('vendor icon files', () => {
       if (vendor === 'xai') {
         return {
           vendor,
+          icon: null,
           iconLoader: grokLoader,
           lazyIcon: getLazyVendorIcon(grokLoader),
           iconFile: iconFileForVendor(vendor),
@@ -314,6 +346,7 @@ describe('vendor icon files', () => {
       if (vendor === 'cohere') {
         return {
           vendor,
+          icon: null,
           iconLoader: failingLoader,
           lazyIcon: getLazyVendorIcon(failingLoader),
           iconFile: iconFileForVendor(vendor),
@@ -325,7 +358,7 @@ describe('vendor icon files', () => {
     const container = dom.doc.createElement('div')
     const root = createRoot(container as unknown as HTMLElement)
 
-    // 并发渲染多行同一模型：只触发一次动态导入
+    // 并发渲染多行同一模型：只触发一次动态导入，且加载前使用 monogram 占位（不额外发 SVG 请求）
     await act(async () => {
       root.render(
         createElement(
@@ -343,6 +376,7 @@ describe('vendor icon files', () => {
       )
     })
     expect(mistralLoader).toHaveBeenCalledTimes(1)
+    expect(findNode(container, (n) => n.tagName === 'IMG')).toBeNull()
 
     await act(async () => {
       resolveMistral({ default: StubMistral })
