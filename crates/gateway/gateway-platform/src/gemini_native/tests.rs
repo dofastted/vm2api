@@ -393,7 +393,7 @@ fn decoder_ignores_empty_candidate_keepalive_frames() {
     let real = [
         r#"{"responseId":"r1","candidates":[{"content":{"role":"model","parts":[{"text":"think","thought":true,"thoughtSignature":"sig1"}]},"index":0}]}"#,
         r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Hel"}]},"index":0}]}"#,
-        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"ls","args":{"d":"."}}}]},"index":0}]}"#,
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call_ls","name":"ls","args":{"d":"."}}}]},"index":0}]}"#,
         r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}}"#,
     ];
     let decode = |with_keepalive: bool| {
@@ -416,7 +416,7 @@ fn decoder_ignores_empty_candidate_keepalive_frames() {
         .into_iter()
         .filter(|e| !matches!(e, FlatStreamEvent::KeepAlive))
         .collect();
-    assert_eq!(format!("{with:?}"), format!("{:?}", decode(false)));
+    assert_eq!(with, decode(false));
     let mut collector = FlatResultCollector::new();
     collector.extend_events(with);
     let collected = collector.finish().unwrap();

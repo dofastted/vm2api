@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 /// Clients persist items by ID, even across responses with the same upstream ID.
 #[derive(Debug)]
-pub(crate) struct ResponseIds(Uuid);
+pub struct ResponseIds(Uuid);
 
 impl Default for ResponseIds {
     fn default() -> Self {
@@ -27,7 +27,15 @@ impl Default for ResponseIds {
 }
 
 impl ResponseIds {
-    pub(crate) fn synth(&self, prefix: &str, index: usize) -> String {
+    /// Resolve missing IDs before the same event reaches both history and client encoding.
+    pub fn resolve(&self, upstream: &str, prefix: &str, index: usize) -> String {
+        if upstream.trim().is_empty() {
+            return self.synth(prefix, index);
+        }
+        upstream.to_owned()
+    }
+
+    pub fn synth(&self, prefix: &str, index: usize) -> String {
         use crate::crypto_util::{hex_encode_lower, sha256};
 
         let seed = format!("gw-wire-id:{prefix}:{}:{index}", self.0);

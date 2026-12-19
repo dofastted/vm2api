@@ -343,15 +343,21 @@ fn resolve_responses_wire_tool_name(
     (qualified_name.to_owned(), None)
 }
 
-fn ensure_resp_prefix(raw_id: &str, ids: &ResponseIds) -> String {
+/// Use the same ID for client-visible Responses frames and previous_response_id lookup.
+pub fn responses_wire_id(raw_id: &str) -> String {
     let trimmed = raw_id.trim();
-    if trimmed.is_empty() {
-        ids.synth("resp_", 0)
-    } else if trimmed.starts_with("resp_") {
+    if trimmed.is_empty() || trimmed.starts_with("resp_") {
         trimmed.to_owned()
     } else {
         format!("resp_{trimmed}")
     }
+}
+
+fn ensure_resp_prefix(raw_id: &str, ids: &ResponseIds) -> String {
+    if raw_id.trim().is_empty() {
+        return ids.synth("resp_", 0);
+    }
+    responses_wire_id(raw_id)
 }
 
 /// Renders `POST /v1/responses/input_tokens` response (`{"object":"response.input_tokens","input_tokens":N}`).
@@ -3816,6 +3822,7 @@ impl OpenAiResponsesResponseRenderer {
                     );
                     let rs_id = item_id
                         .filter(|id| !id.trim().is_empty())
+                        .or_else(|| response.reasoning_item_ids.get(&idx).cloned())
                         .unwrap_or_else(|| ids.synth("rs_", output_items.len()));
                     let summary_arr: Vec<Value> = if !thought_txt.is_empty() {
                         vec![json!({ "type": "summary_text", "text": thought_txt })]
