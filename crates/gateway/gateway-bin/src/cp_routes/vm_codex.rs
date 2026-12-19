@@ -1680,11 +1680,17 @@ async fn persist_quota_snapshot_and_runtime(
     cp.notify_topology_resync("openai_quota_updated", &["codex_slot_runtime", "vms"]);
 }
 
-/// The account key (`account_session_key`) of a vm.json record's ChatGPT account.
-pub(crate) fn codex_record_account(rec: &JsObject) -> Option<String> {
-    vm2_schedcfg::codex::codex_chatgpt_account_session_key(&json!({
-        "codex": rec.get("codex").map(to_serde).unwrap_or(Value::Null)
-    }))
+pub(crate) fn refresh_grant(vm: &Value) -> scheduler_proto::CodexGrant {
+    scheduler_proto::CodexGrant {
+        account_key: vm2_schedcfg::codex::codex_chatgpt_account_session_key(vm)
+            .unwrap_or_default()
+            .into(),
+        version: vm2_schedcfg::codex::grant_version(vm),
+    }
+}
+
+pub(crate) fn record_grant(rec: &JsObject) -> scheduler_proto::CodexGrant {
+    refresh_grant(&json!({"codex":rec.get("codex").map(to_serde)}))
 }
 
 /// Check ownership under the same record lock as the mutation. A skipped patch returns the
@@ -1692,12 +1698,12 @@ pub(crate) fn codex_record_account(rec: &JsObject) -> Option<String> {
 pub(crate) fn patch_refresh_for_owner(
     store: &vm2_slot::vm_file::VmStore,
     vm_id: &str,
-    requested: Option<&str>,
+    requested: &scheduler_proto::CodexGrant,
     patch: impl FnOnce(&mut JsObject),
 ) -> bool {
     let mut matched = false;
     let result = store.patch(vm_id, |rec| {
-        if codex_record_account(rec).as_deref() != requested {
+        if record_grant(rec) != *requested {
             return Patch::Skip;
         }
         matched = true;
@@ -1707,13 +1713,20 @@ pub(crate) fn patch_refresh_for_owner(
     if result.is_err() {
         tracing::warn!(vm_id, "Codex refresh error VM record write failed");
     }
-    matched
+    matched && result.is_ok()
 }
 
-async fn mark_refresh_error(cp: &CpRoutesState, vm_id: &str, code: &str, account: Option<&str>) {
+async fn mark_refresh_error(
+    cp: &CpRoutesState,
+    vm_id: &str,
+    code: &str,
+    grant: &scheduler_proto::CodexGrant,
+) {
+    let lock = cp.codex_per_slot_refresher.slot_lock(vm_id);
+    let _guard = lock.lock().await;
     let now_iso = CpRoutesState::now_iso();
     let is_revoked = code == "oauth_revoked";
-    if !patch_refresh_for_owner(&cp.vm_store, vm_id, account, |rec| {
+    if !patch_refresh_for_owner(&cp.vm_store, vm_id, grant, |rec| {
         rec.set("refresh_error", JsValue::String(code.to_owned()));
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),
@@ -1747,7 +1760,12 @@ async fn mark_refresh_error(cp: &CpRoutesState, vm_id: &str, code: &str, account
     match cp
         .vm2_store
         .codex_slot_runtime()
-        .set_refresh_error(vm_id, code, &now_iso, account)
+        .set_refresh_error(
+            vm_id,
+            code,
+            &now_iso,
+            scheduler_proto::codex_quota::quota_account(&grant.account_key),
+        )
         .await
     {
         Ok(committed) => {
@@ -1840,7 +1858,7 @@ async fn query_openai_quota_upstream(
         match fetch_pair(slot.access.clone(), slot.account_id.clone()).await {
             Ok(pair) => pair,
             Err(err) if err.code == "upstream_auth" && rotate && !slot.refresh.is_empty() => {
-                let requested = vm2_schedcfg::codex::chatgpt_id_key(Some(&slot.account_id));
+                let requested = refresh_grant(&slot.vm);
                 match refresh_codex_slot_tokens(
                     cp,
                     vm_id,
@@ -1865,7 +1883,7 @@ async fn query_openai_quota_upstream(
                                 | "missing_refresh_token"
                                 | "oauth_revoked"
                         ) {
-                            mark_refresh_error(cp, vm_id, &code, requested.as_deref()).await;
+                            mark_refresh_error(cp, vm_id, &code, &requested).await;
                         }
                         let msg = if code == "oauth_revoked" {
                             "GPT OAuth 凭证已被吊销，需重新授权导入"
@@ -2045,7 +2063,7 @@ async fn openai_quota_reset(
             Err(e) => return e.into_response(),
         };
     if (status == 401 || status == 403) && !slot.refresh.is_empty() {
-        let requested = vm2_schedcfg::codex::chatgpt_id_key(Some(&slot.account_id));
+        let requested = refresh_grant(&slot.vm);
         match refresh_codex_slot_tokens(
             &cp,
             &id,
@@ -2076,7 +2094,7 @@ async fn openai_quota_reset(
                         | "missing_refresh_token"
                         | "oauth_revoked"
                 ) {
-                    mark_refresh_error(&cp, &id, &code, requested.as_deref()).await;
+                    mark_refresh_error(&cp, &id, &code, &requested).await;
                 }
                 let msg = if code == "oauth_revoked" {
                     "GPT OAuth 凭证已被吊销，需重新授权导入"

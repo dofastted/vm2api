@@ -1,6 +1,27 @@
 use super::*;
+use crate::cp_routes::codex_cred_runtime::tests::late_grant;
 use gateway_upstream::FailoverRunner;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[tokio::test]
+async fn extra4703_grant() {
+    let _guard = PG_SLOT.lock().await;
+    let _pg = fresh_database(CLOCK_T0).await;
+    late_grant("fake-aba", Some("fake-b"), false).await;
+    late_grant("fake-no-id", None, false).await;
+}
+
+#[tokio::test]
+async fn extra4703_grant_nodes() {
+    let _guard = PG_SLOT.lock().await;
+    let _pg = fresh_database(CLOCK_T0).await;
+    for owner in [None, Some("fake-b")] {
+        let vm = late_grant("fake-nodes", owner, false).await;
+        let (engine, _) = boot_standby(&vm, None, CLOCK_T0);
+        control_plane_tick(&engine, &vm, None);
+        assert!(live_node(&engine).schedulable);
+    }
+}
 
 #[test]
 fn same_account_new_grant_drops_late_stream() {
