@@ -254,6 +254,24 @@ impl<'a> SlotRelayGuard<'a> {
     }
 }
 
+/// Compile-time proof that the caller holds the per-node Docker bridge mutex for `node_id`.
+struct BridgeGuard<'a> {
+    _guard: parking_lot::MutexGuard<'a, ()>,
+    node_id: &'a str,
+}
+
+impl<'a> BridgeGuard<'a> {
+    fn lock(lock: &'a Mutex<()>, node_id: &'a str) -> Self {
+        Self {
+            _guard: lock.lock(),
+            node_id,
+        }
+    }
+}
+
+/// Test hook `(node_id, stage)` fired at Docker bridge operation points (`pre_guard`, `pre_bind`).
+#[cfg(test)]
+type BridgeOpHook = Arc<dyn Fn(&str, &'static str) + Send + Sync>;
 #[cfg(test)]
 type AfterSlotDropRemoveHook = Arc<dyn Fn(&str) + Send + Sync>;
 #[cfg(test)]
@@ -385,9 +403,15 @@ pub struct ClusterManager {
     /// serializing liveness check, public/internal teardown (`drop_slot_relays`, `demote_relays`,
     /// `stop`, `detach_node_under_lock`, `rollback_failed_promotion`), Unix socket bind, and
     /// publication for each `vm_id`.
-    /// Strict lock order: `node_attach_lock` -> `slot_relay_lock` -> `links` -> `slot_relays`
-    /// (`prewarmed` is never nested with `links` or `slot_relays`).
+    /// Strict lock order: `node_attach_lock` -> `bridge_lock` | `slot_relay_lock` -> `links` ->
+    /// `bridges` | `slot_relays` (`bridge_lock` and `slot_relay_lock` are never nested with each
+    /// other; `prewarmed` is never nested with `links`, `bridges` or `slot_relays`).
     slot_relay_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    /// Per-node Docker bridge serialization (`Round 23 P1`): synchronous per-node mutex held across
+    /// the leadership / epoch / winning-link checks, `docker.sock` bind, publication and teardown
+    /// (`start_bridge_relay`, `heal_slot_bridges`, `demote_relays`, `stop`, rollback, detach,
+    /// `remove`), so demotion drains every in-flight bridge bind before a successor color binds.
+    bridge_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     bridges: Mutex<BTreeMap<String, Arc<SocketRelay>>>,
     slot_relays: Mutex<BTreeMap<String, SlotRelays>>,
     /// Host facts per connection (`hosts` WeakMap keyed by client) and per node (`hostFacts`).
@@ -413,6 +437,8 @@ pub struct ClusterManager {
     after_slot_drop_remove_hook: Mutex<Option<AfterSlotDropRemoveHook>>,
     #[cfg(test)]
     before_slot_publish_hook: Mutex<Option<BeforeSlotPublishHook>>,
+    #[cfg(test)]
+    bridge_op_hook: Mutex<Option<BridgeOpHook>>,
 }
 
 impl ClusterManager {
@@ -440,6 +466,7 @@ impl ClusterManager {
             link_watchers: Mutex::new(BTreeMap::new()),
             attach_locks: Mutex::new(BTreeMap::new()),
             slot_relay_locks: Mutex::new(BTreeMap::new()),
+            bridge_locks: Mutex::new(BTreeMap::new()),
             bridges: Mutex::new(BTreeMap::new()),
             slot_relays: Mutex::new(BTreeMap::new()),
             hosts: Mutex::new(BTreeMap::new()),
@@ -459,6 +486,8 @@ impl ClusterManager {
             after_slot_drop_remove_hook: Mutex::new(None),
             #[cfg(test)]
             before_slot_publish_hook: Mutex::new(None),
+            #[cfg(test)]
+            bridge_op_hook: Mutex::new(None),
         })
     }
 
@@ -476,6 +505,32 @@ impl ClusterManager {
             .entry(vm_id.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    fn bridge_lock(&self, node_id: &str) -> Arc<Mutex<()>> {
+        self.bridge_locks
+            .lock()
+            .entry(node_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Every node with a registered (possibly in-flight) or published Docker bridge. The two maps
+    /// are snapshotted independently (never nested).
+    fn bridge_node_ids(&self) -> std::collections::BTreeSet<String> {
+        let mut ids: std::collections::BTreeSet<String> =
+            self.bridge_locks.lock().keys().cloned().collect();
+        ids.extend(self.bridges.lock().keys().cloned());
+        ids
+    }
+
+    /// Remove and stop node `id`'s published Docker bridge while holding its bridge guard.
+    /// `unlink` only takes effect for a listening relay (inode-checked in `SocketRelay::stop`).
+    fn drop_bridge_locked(&self, id: &str, unlink: bool, guard: &BridgeGuard<'_>) {
+        debug_assert_eq!(guard.node_id, id);
+        if let Some(b) = self.bridges.lock().remove(id) {
+            b.stop(unlink && b.snapshot().listening);
+        }
     }
 
     /// True iff this manager holds leadership (both local flag and `ManagerHooks::is_leader`).
@@ -501,24 +556,79 @@ impl ClusterManager {
         }
     }
 
-    fn start_bridge_relay(&self, id: &str, link: &Arc<SshLink>) -> ClusterResult<()> {
+    /// Bind and publish node `id`'s local Docker bridge (`docker.sock`) for the winning `link`.
+    /// Serialized per node by `bridge_lock(id)` (`Round 23 P1`); returns `Ok(true)` only when a new
+    /// bridge was bound and published.
+    fn start_bridge_relay(
+        &self,
+        id: &str,
+        link: &Arc<SshLink>,
+        expected_epoch: Option<u64>,
+    ) -> ClusterResult<bool> {
+        self.bridge_test_point(id, "pre_guard");
+        let block = self.bridge_lock(id);
+        let guard = BridgeGuard::lock(&block, id);
+        self.start_bridge_relay_locked(id, link, expected_epoch, &guard)
+    }
+
+    #[inline]
+    fn bridge_test_point(&self, _id: &str, _stage: &'static str) {
+        #[cfg(test)]
+        {
+            let hook = self.bridge_op_hook.lock().clone();
+            if let Some(f) = hook {
+                f(_id, _stage);
+            }
+        }
+    }
+
+    /// Body of [`Self::start_bridge_relay`]; the caller holds `bridge_lock(id)` so leadership,
+    /// activation epoch and winning-link checks, the `docker.sock` bind (which unlinks whatever
+    /// is at the path first) and publication are atomic with respect to `demote_relays`, `stop`,
+    /// rollback, detach and `remove` (`Round 23 P1`).
+    fn start_bridge_relay_locked(
+        &self,
+        id: &str,
+        link: &Arc<SshLink>,
+        expected_epoch: Option<u64>,
+        guard: &BridgeGuard<'_>,
+    ) -> ClusterResult<bool> {
+        debug_assert_eq!(guard.node_id, id);
+        let start_epoch = self.activation_epoch.load(Ordering::SeqCst);
+        if expected_epoch.is_some_and(|ep| ep != start_epoch) {
+            return Err(ClusterError::new(
+                409,
+                "not_leader",
+                "Leader 提升过程中失去领导权",
+            ));
+        }
         if !self.is_leader() {
-            return Ok(());
+            return Ok(false);
         }
         // Always bind strictly to the current winning link in `self.links`.
         let Some(winning) = self.link(id) else {
             return Err(ClusterError::new(404, "node_not_found", "节点不存在"));
         };
         if !Arc::ptr_eq(&winning, link) {
-            return Ok(());
+            return Ok(false);
         }
         let existing = self.bridges.lock().get(id).cloned();
         if let Some(existing) = existing {
             if existing.alive() {
-                return Ok(());
+                return Ok(false);
             }
-            existing.stop(existing.snapshot().listening);
-            self.bridges.lock().remove(id);
+            self.drop_bridge_locked(id, true, guard);
+        }
+        self.bridge_test_point(id, "pre_bind");
+        // Final validation right before `bridge.start()`: binding unlinks the current
+        // `docker.sock` path, so a demoted or superseded caller must never reach it.
+        let still_valid = |me: &Self| {
+            me.is_leader()
+                && me.activation_epoch.load(Ordering::SeqCst) == start_epoch
+                && me.link(id).is_some_and(|cur| Arc::ptr_eq(&cur, &winning))
+        };
+        if !still_valid(self) {
+            return Ok(false);
         }
         let l2 = winning.clone();
         let conn: ConnSource = Arc::new(move || l2.conn());
@@ -534,24 +644,27 @@ impl ClusterManager {
             tracing::warn!(node = %id, "[cluster] bridge failed: {}", e.message);
             return Err(e);
         }
-        // Recheck leadership and winning-link identity before inserting so a demoted or
-        // superseded caller never leaves an orphan bridge listener behind.
-        let still_winning =
-            self.is_leader() && self.link(id).is_some_and(|cur| Arc::ptr_eq(&cur, &winning));
-        if !still_winning {
-            bridge.stop(true);
-            return Ok(());
+        // Publish under `links` -> `bridges` with the same validation, so a caller that lost
+        // leadership mid-bind never leaves an orphan bridge listener behind.
+        let (published, replaced) = {
+            let links = self.links.lock();
+            let mut bridges = self.bridges.lock();
+            let ok = self.is_leader()
+                && self.activation_epoch.load(Ordering::SeqCst) == start_epoch
+                && links.get(id).is_some_and(|cur| Arc::ptr_eq(cur, &winning));
+            if ok {
+                (true, bridges.insert(id.to_string(), bridge.clone()))
+            } else {
+                (false, None)
+            }
+        };
+        if let Some(old) = replaced {
+            old.stop(false);
         }
-        let mut bridges = self.bridges.lock();
-        if let Some(prev) = bridges.get(id)
-            && prev.alive()
-        {
-            drop(bridges);
+        if !published {
             bridge.stop(true);
-            return Ok(());
         }
-        bridges.insert(id.to_string(), bridge);
-        Ok(())
+        Ok(published)
     }
 
     /// Compute a SHA-256 connection/identity fingerprint for `node` (including its secrets and
@@ -657,8 +770,10 @@ impl ClusterManager {
             }
         }
         old_link.stop();
-        if let Some(b) = self.bridges.lock().remove(id) {
-            b.stop(b.snapshot().listening);
+        {
+            let block = self.bridge_lock(id);
+            let guard = BridgeGuard::lock(&block, id);
+            self.drop_bridge_locked(id, true, &guard);
         }
         let slot_ids: Vec<String> = self
             .slot_relays
@@ -757,14 +872,14 @@ impl ClusterManager {
             return;
         }
         self.set_leader(false);
-        let bridge_ids: Vec<String> = self.bridges.lock().keys().cloned().collect();
-        for id in bridge_ids {
+        // Drain every registered (possibly in-flight) or published Docker bridge (`Round 23 P1`).
+        for id in self.bridge_node_ids() {
             let lock = self.node_attach_lock(&id);
-            let _guard = lock.lock().await;
-            if !self.is_leader()
-                && let Some(b) = self.bridges.lock().remove(&id)
-            {
-                b.stop(b.snapshot().listening);
+            let _attach = lock.lock().await;
+            let block = self.bridge_lock(&id);
+            let guard = BridgeGuard::lock(&block, &id);
+            if !self.is_leader() {
+                self.drop_bridge_locked(&id, true, &guard);
             }
         }
         let mut slot_ids: std::collections::BTreeSet<String> =
@@ -839,15 +954,9 @@ impl ClusterManager {
             let step_res = {
                 let lock = self.node_attach_lock(&id);
                 let _guard = lock.lock().await;
-                if self.activation_epoch.load(Ordering::Acquire) != my_epoch {
-                    Err(ClusterError::new(
-                        409,
-                        "not_leader",
-                        "Leader 提升过程中失去领导权",
-                    ))
-                } else {
-                    self.start_bridge_relay(&id, &link)
-                }
+                // Epoch is rechecked under `bridge_lock(id)` inside `start_bridge_relay`.
+                self.start_bridge_relay(&id, &link, Some(my_epoch))
+                    .map(|_| ())
             };
             if let Err(e) = step_res {
                 self.rollback_failed_promotion(my_epoch, &newly_attached)
@@ -867,13 +976,18 @@ impl ClusterManager {
     }
 
     /// Demote from Leader (e.g. `SIGUSR1` standby handover): stop and drop all local Docker and
-    /// slot relay listeners while keeping SSH links alive, draining any in-flight per-slot bind
-    /// or teardown operations before returning ownership to the successor color (`Round 22 P1`).
+    /// slot relay listeners while keeping SSH links alive, draining any in-flight per-node Docker
+    /// bridge and per-slot relay bind / restart / teardown before returning ownership to the
+    /// successor color (`Round 22 P1`, `Round 23 P1`).
     pub fn demote_relays(&self, unlink: bool) {
         let demote_epoch = self.activation_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.set_leader(false);
-        for b in std::mem::take(&mut *self.bridges.lock()).into_values() {
-            b.stop(unlink && b.snapshot().listening);
+        // Snapshot `bridge_locks` and `bridges` independently (never nested), then take each
+        // per-node bridge guard so no in-flight `docker.sock` bind can outlive demotion.
+        for id in self.bridge_node_ids() {
+            let block = self.bridge_lock(&id);
+            let guard = BridgeGuard::lock(&block, &id);
+            self.drop_bridge_locked(&id, unlink, &guard);
         }
         // Snapshot `slot_relay_locks` and `slot_relays` independently (never nested) so every
         // active/in-flight bind or teardown on any slot drains before demotion finishes.
@@ -938,8 +1052,10 @@ impl ClusterManager {
         for w in std::mem::take(&mut *self.prewarmed.lock()).into_values() {
             w.link.stop();
         }
-        for b in std::mem::take(&mut *self.bridges.lock()).into_values() {
-            b.stop(unlink && b.snapshot().listening);
+        for id in self.bridge_node_ids() {
+            let block = self.bridge_lock(&id);
+            let guard = BridgeGuard::lock(&block, &id);
+            self.drop_bridge_locked(&id, unlink, &guard);
         }
         let mut slot_ids: std::collections::BTreeSet<String> =
             self.slot_relay_locks.lock().keys().cloned().collect();
@@ -954,6 +1070,7 @@ impl ClusterManager {
         }
         self.attach_locks.lock().clear();
         self.slot_relay_locks.lock().clear();
+        self.bridge_locks.lock().clear();
         self.direct.lock().clear();
     }
 
@@ -1047,7 +1164,7 @@ impl ClusterManager {
         }
         // Strict Leader-only relay binding: standby instances never bind local relay sockets.
         if bind_bridge && self.is_leader() {
-            let _ = self.start_bridge_relay(&id, &link);
+            let _ = self.start_bridge_relay(&id, &link, None);
         }
         // State hook: health + gate on ready, clear health otherwise (`onState`).
         let me = Arc::downgrade(self);
@@ -1474,7 +1591,7 @@ impl ClusterManager {
                 if !bridge_alive {
                     let lock = self.node_attach_lock(&id);
                     let _guard = lock.lock().await;
-                    let _ = self.start_bridge_relay(&id, &link);
+                    let _ = self.start_bridge_relay(&id, &link, None);
                 }
             }
             if self.is_leader() {
@@ -2107,18 +2224,25 @@ impl ClusterManager {
         vm_id: &str,
         force: bool,
     ) -> ClusterResult<Vec<&'static str>> {
-        self.require_leader("槽位中继修复")?;
         let mut healed = Vec::new();
-        let bridge = self.bridges.lock().get(node_id).cloned();
-        if let Some(b) = bridge.filter(|b| !b.alive()) {
-            b.restart().await?;
-            healed.push("bridge");
-        } else if self.bridges.lock().get(node_id).is_none()
-            && let Some(link) = self.link(node_id)
         {
-            self.start_bridge_relay(node_id, &link)?;
-            healed.push("bridge");
+            // Rebuild a dead or missing Docker bridge under `bridge_lock(node_id)` (`Round 23 P1`):
+            // leadership, epoch and winning-link identity are checked inside the guard, so a
+            // demoted caller can never unlink a successor color's live `docker.sock`.
+            self.bridge_test_point(node_id, "pre_guard");
+            let block = self.bridge_lock(node_id);
+            let guard = BridgeGuard::lock(&block, node_id);
+            self.require_leader("槽位中继修复")?;
+            let needs_bridge = self.bridges.lock().get(node_id).is_none_or(|b| !b.alive());
+            if needs_bridge
+                && let Some(link) = self.link(node_id)
+                && self.start_bridge_relay_locked(node_id, &link, None, &guard)?
+            {
+                healed.push("bridge");
+            }
         }
+        // Slot relays: `ensure_slot_relays_inner` rechecks leadership, epoch and link identity
+        // under `slot_relay_lock(vm_id)` before any rebind.
         let (_, _, rebuilt) = self
             .ensure_slot_relays_inner(node_id, vm_id, force, None)
             .await?;
@@ -2696,8 +2820,10 @@ impl ClusterManager {
         if let Some(l) = self.prewarmed.lock().remove(id) {
             l.link.stop();
         }
-        if let Some(b) = self.bridges.lock().remove(id) {
-            b.stop(b.snapshot().listening);
+        {
+            let block = self.bridge_lock(id);
+            let guard = BridgeGuard::lock(&block, id);
+            self.drop_bridge_locked(id, true, &guard);
         }
         let slot_ids: Vec<String> = self
             .slot_relays
@@ -4646,5 +4772,200 @@ mod standby_promotion_tests {
         green.stop(true).await;
         blue.stop(false).await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Which Blue repair path the Round 23 two-manager test drives.
+    #[derive(Clone, Copy, Debug)]
+    enum R23Repair {
+        HealthTick,
+        HealSlotBridges,
+    }
+
+    /// Round 23 P1 harness: two managers share one socket root; Blue's Docker bridge repair is
+    /// paused at `stage` (`pre_guard` = after reading Leader but before taking the bridge guard,
+    /// `pre_bind` = inside the guard right before `bridge.start()`), Blue is demoted, Green is
+    /// promoted and serves `docker.sock`, then Blue is released. Green's `docker.sock` must survive
+    /// and accept fresh connections after Blue's repair exits.
+    async fn round23_two_manager_bridge_case(repair: R23Repair, stage: &'static str) {
+        let tmp = short_test_socket_dir("r23br");
+        let repo = Arc::new(MemoryRepo::default());
+        repo.insert(&node_spec("n-br", 1)).await.unwrap();
+
+        let mut slots_by_node = BTreeMap::new();
+        slots_by_node.insert("n-br".to_owned(), vec!["vm-br".to_owned()]);
+        let blue_hooks = Arc::new(ToggleHooks {
+            leader: AtomicBool::new(true),
+            overlap: AtomicBool::new(false),
+            slots_by_node: slots_by_node.clone(),
+        });
+        let green_hooks = Arc::new(ToggleHooks {
+            leader: AtomicBool::new(false),
+            overlap: AtomicBool::new(false),
+            slots_by_node,
+        });
+        let cfg = || ManagerConfig {
+            socket_dir: tmp.clone(),
+            public_ip: "127.0.0.1".to_owned(),
+        };
+        let blue = ClusterManager::new(repo.clone(), cfg(), blue_hooks.clone());
+        let green = ClusterManager::new(repo, cfg(), green_hooks.clone());
+        blue.set_leader(true);
+        green.set_leader(false);
+
+        blue.promote_to_leader().await.unwrap();
+        let sock = blue.bridge_socket_path("n-br");
+        assert_eq!(sock, green.bridge_socket_path("n-br"));
+        assert!(sock.exists());
+        // Kill Blue's bridge (path removed) so the next repair rebinds `docker.sock`.
+        blue.bridges.lock().get("n-br").unwrap().stop(true);
+        assert!(!sock.exists());
+
+        let paused = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let fired = Arc::new(AtomicBool::new(false));
+        {
+            let paused = Arc::clone(&paused);
+            let release = Arc::clone(&release);
+            let fired = Arc::clone(&fired);
+            *blue.bridge_op_hook.lock() = Some(Arc::new(move |nid: &str, at: &'static str| {
+                if nid == "n-br" && at == stage && !fired.swap(true, Ordering::AcqRel) {
+                    {
+                        let mut flag = paused.0.lock().unwrap();
+                        *flag = true;
+                        paused.1.notify_all();
+                    }
+                    let mut go = release.0.lock().unwrap();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while !*go {
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (g, _) = release.1.wait_timeout(go, rem).unwrap();
+                        go = g;
+                    }
+                }
+            }));
+        }
+
+        // 1. Blue's repair reads Leader and pauses at `stage`.
+        let blue_repair = Arc::clone(&blue);
+        let repair_task = tokio::spawn(async move {
+            match repair {
+                R23Repair::HealthTick => {
+                    blue_repair.health_tick().await;
+                    Ok(Vec::new())
+                }
+                R23Repair::HealSlotBridges => {
+                    blue_repair.heal_slot_bridges("n-br", "vm-br", false).await
+                }
+            }
+        });
+        let paused_wait = Arc::clone(&paused);
+        tokio::task::spawn_blocking(move || {
+            let mut flag = paused_wait.0.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !*flag {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for Blue bridge repair at {stage}"
+                );
+                let (g, _) = paused_wait.1.wait_timeout(flag, rem).unwrap();
+                flag = g;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 2. Demote Blue on another thread. Inside the bridge guard (`pre_bind`) demotion MUST
+        //    wait for the in-flight bind to drain; before the guard (`pre_guard`) it may return,
+        //    and Blue's resumed repair must then be rejected inside the guard before binding.
+        blue_hooks.leader.store(false, Ordering::Release);
+        let blue_demote = Arc::clone(&blue);
+        let demote_task = tokio::task::spawn_blocking(move || blue_demote.demote_relays(false));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !blue.is_leader(),
+            "demote_relays must clear leadership immediately"
+        );
+        let pending_demote = if stage == "pre_bind" {
+            assert!(
+                !demote_task.is_finished(),
+                "demote_relays(false) must drain Blue's in-flight Docker bridge bind ({repair:?})"
+            );
+            Some(demote_task)
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), demote_task)
+                .await
+                .expect("demote_relays must not block on a repair that has not taken the guard")
+                .unwrap();
+            None
+        };
+
+        // 3. Promote Green: it binds the shared `docker.sock` and accepts a live connection.
+        green_hooks.leader.store(true, Ordering::Release);
+        green.set_leader(true);
+        green.promote_to_leader().await.unwrap();
+        assert!(sock.exists());
+        assert!(green.bridges.lock().get("n-br").is_some_and(|b| b.alive()));
+        let _g1 = tokio::net::UnixStream::connect(&sock)
+            .await
+            .expect("Green docker.sock must accept connections before Blue resumes");
+
+        // 4. Release Blue's paused repair; everything must drain without deadlock.
+        {
+            let mut go = release.0.lock().unwrap();
+            *go = true;
+            release.1.notify_all();
+        }
+        let repair_res = tokio::time::timeout(Duration::from_secs(10), repair_task)
+            .await
+            .expect("Blue repair must finish without deadlock")
+            .unwrap();
+        if let Some(t) = pending_demote {
+            tokio::time::timeout(Duration::from_secs(10), t)
+                .await
+                .expect("demote_relays must complete once Blue's bridge guard is released")
+                .unwrap();
+        }
+        *blue.bridge_op_hook.lock() = None;
+        if let R23Repair::HealSlotBridges = repair {
+            let err = repair_res.expect_err("demoted heal_slot_bridges must be rejected");
+            assert_eq!(err.code, "not_leader");
+        }
+
+        // 5. Green's `docker.sock` survives Blue's stale repair and accepts FRESH connections.
+        assert!(
+            blue.bridges.lock().is_empty(),
+            "demoted Blue must not publish a bridge"
+        );
+        assert!(
+            sock.exists(),
+            "Green docker.sock must survive Blue's stale repair ({repair:?} @ {stage})"
+        );
+        assert!(
+            green.bridges.lock().get("n-br").is_some_and(|b| b.alive()),
+            "Green Docker bridge must stay alive after Blue's repair exits ({repair:?} @ {stage})"
+        );
+        let _g2 = tokio::net::UnixStream::connect(&sock)
+            .await
+            .expect("Green docker.sock must accept fresh connections after Blue's repair exits");
+        assert!(
+            green.slot_bridge_alive("n-br", "vm-br").1,
+            "Green slot_bridge_alive must stay true after Blue's repair exits ({repair:?} @ {stage})"
+        );
+
+        green.stop(true).await;
+        blue.stop(false).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round23_p1_two_manager_demoted_bridge_repair_never_unlinks_successor_docker_sock() {
+        round23_two_manager_bridge_case(R23Repair::HealthTick, "pre_guard").await;
+        round23_two_manager_bridge_case(R23Repair::HealthTick, "pre_bind").await;
+        round23_two_manager_bridge_case(R23Repair::HealSlotBridges, "pre_guard").await;
+        round23_two_manager_bridge_case(R23Repair::HealSlotBridges, "pre_bind").await;
     }
 }
