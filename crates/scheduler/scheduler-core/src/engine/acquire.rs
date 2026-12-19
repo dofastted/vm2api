@@ -102,7 +102,7 @@ impl SchedulerEngine {
         explicit_deadline: Option<tokio::time::Instant>,
     ) -> Result<AcquireResponse, ScheduleError> {
         let t_total = Instant::now();
-        let req_deadline = combine_req_deadline(explicit_deadline, req.max_wait_ms);
+        let mut req_deadline = combine_req_deadline(explicit_deadline, req.max_wait_ms);
 
         if !dry_run {
             if let Some(reply) = self.cached_acquire_reply(&req.request_id, req.attempt_no)? {
@@ -145,6 +145,8 @@ impl SchedulerEngine {
             &req.session_id,
         );
         let t_gate = tokio::time::Instant::now();
+        let is_claude_tool_continuation =
+            req.model_family == ModelFamily::Claude && req.is_tool_continuation;
         let gate_timeout_ms = if start_pool.session_queue_timeout_ms == 0 {
             scheduler_proto::DEFAULT_SESSION_QUEUE_TIMEOUT_MS
         } else {
@@ -164,6 +166,24 @@ impl SchedulerEngine {
             let g = if gate_rem == Some(0) {
                 match self.session_gates.try_acquire(&gate_key) {
                     Some(g) => Some(g),
+                    None if is_claude_tool_continuation => {
+                        let g = self
+                            .wait_session_gate_until_release(
+                                &gate_key,
+                                start_pool.session_queue_max,
+                                &req,
+                                t_gate,
+                            )
+                            .await?;
+                        req_deadline = Some(
+                            tokio::time::Instant::now()
+                                + Duration::from_millis(
+                                    gate_timeout_ms
+                                        .max(scheduler_proto::DEFAULT_SESSION_QUEUE_TIMEOUT_MS),
+                                ),
+                        );
+                        Some(g)
+                    }
                     None => {
                         self.session_gates.record_timeout();
                         self.log_session_queue_timeout(
@@ -230,6 +250,23 @@ impl SchedulerEngine {
                             session_gate_overflow_node = Some(holder_nk);
                             early_spill = first_wait_ms < normal_wait_ms;
                             None
+                        } else if is_claude_tool_continuation {
+                            let g = self
+                                .wait_session_gate_until_release(
+                                    &gate_key,
+                                    start_pool.session_queue_max,
+                                    &req,
+                                    t_gate,
+                                )
+                                .await?;
+                            req_deadline = Some(
+                                tokio::time::Instant::now()
+                                    + Duration::from_millis(
+                                        gate_timeout_ms
+                                            .max(scheduler_proto::DEFAULT_SESSION_QUEUE_TIMEOUT_MS),
+                                    ),
+                            );
+                            Some(g)
                         } else if remaining_ms > 0 {
                             match self
                                 .session_gates
@@ -331,17 +368,36 @@ impl SchedulerEngine {
                 return overflow;
             }
 
-            // A statically eligible stand-in can still be rejected at runtime. Resume the
-            // original session's FIFO wait with its remaining budget and exclusions.
-            let remaining_ms = remaining_deadline_ms(gate_deadline).unwrap_or(0);
-            if remaining_ms == 0 {
-                return Err(ScheduleError::SessionQueueTimeout);
-            }
-            gate_guard = Some(
-                self.session_gates
-                    .acquire(&gate_key, false, start_pool.session_queue_max, remaining_ms)
+            // A statically eligible stand-in can still be rejected at runtime. Claude tool
+            // continuations wait for the active same-session turn to release the gate; other
+            // requests resume the original FIFO wait with the remaining budget.
+            if is_claude_tool_continuation {
+                gate_guard = Some(
+                    self.wait_session_gate_until_release(
+                        &gate_key,
+                        start_pool.session_queue_max,
+                        &req,
+                        t_gate,
+                    )
                     .await?,
-            );
+                );
+                req_deadline = Some(
+                    tokio::time::Instant::now()
+                        + Duration::from_millis(
+                            gate_timeout_ms.max(scheduler_proto::DEFAULT_SESSION_QUEUE_TIMEOUT_MS),
+                        ),
+                );
+            } else {
+                let remaining_ms = remaining_deadline_ms(gate_deadline).unwrap_or(0);
+                if remaining_ms == 0 {
+                    return Err(ScheduleError::SessionQueueTimeout);
+                }
+                gate_guard = Some(
+                    self.session_gates
+                        .acquire(&gate_key, false, start_pool.session_queue_max, remaining_ms)
+                        .await?,
+                );
+            }
             gate_wait_ms = t_gate.elapsed().as_millis() as u64;
         }
 
@@ -655,6 +711,24 @@ impl SchedulerEngine {
                 None
             }
         })
+    }
+
+    async fn wait_session_gate_until_release(
+        &self,
+        gate_key: &ScopedSessionKey,
+        queue_max: u32,
+        req: &AcquireRequest,
+        t_gate: tokio::time::Instant,
+    ) -> Result<GateHoldGuard, ScheduleError> {
+        tracing::warn!(
+            request_id = %req.request_id,
+            gate_key = %gate_key,
+            wait_ms = t_gate.elapsed().as_millis() as u64,
+            "session FIFO queue waiting for active same-session turn to release"
+        );
+        self.session_gates
+            .acquire_unbounded(gate_key, false, queue_max)
+            .await
     }
 
     fn claude_spill_wait_ms(

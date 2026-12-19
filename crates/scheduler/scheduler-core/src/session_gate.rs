@@ -137,6 +137,32 @@ impl SessionGateTable {
         queue_max: u32,
         timeout_ms: u64,
     ) -> Result<GateHoldGuard, ScheduleError> {
+        let effective_timeout_ms = if timeout_ms == 0 {
+            scheduler_proto::DEFAULT_SESSION_QUEUE_TIMEOUT_MS
+        } else {
+            timeout_ms
+        };
+        self.acquire_inner(key, no_queue, queue_max, Some(effective_timeout_ms))
+            .await
+    }
+
+    /// Acquire exclusive single-session gate and wait until the active holder releases it.
+    pub async fn acquire_unbounded(
+        self: &Arc<Self>,
+        key: &ScopedSessionKey,
+        no_queue: bool,
+        queue_max: u32,
+    ) -> Result<GateHoldGuard, ScheduleError> {
+        self.acquire_inner(key, no_queue, queue_max, None).await
+    }
+
+    async fn acquire_inner(
+        self: &Arc<Self>,
+        key: &ScopedSessionKey,
+        no_queue: bool,
+        queue_max: u32,
+        timeout_ms: Option<u64>,
+    ) -> Result<GateHoldGuard, ScheduleError> {
         let wait_rx = {
             // Single shard lock critical section: zero `.await`, zero nested locks.
             match self.gates.entry(key.clone()) {
@@ -184,23 +210,26 @@ impl SessionGateTable {
             completed: false,
         };
 
-        let effective_timeout_ms = if timeout_ms == 0 {
-            scheduler_proto::DEFAULT_SESSION_QUEUE_TIMEOUT_MS
-        } else {
-            timeout_ms
+        let wait_result = match timeout_ms {
+            Some(effective_timeout_ms) => {
+                match tokio::time::timeout(
+                    Duration::from_millis(effective_timeout_ms),
+                    &mut wait_guard.rx,
+                )
+                .await
+                {
+                    Ok(Ok(tok)) => Ok(tok),
+                    Ok(Err(_)) | Err(_) => Err(()),
+                }
+            }
+            None => (&mut wait_guard.rx).await.map_err(|_| ()),
         };
-
-        match tokio::time::timeout(
-            Duration::from_millis(effective_timeout_ms),
-            &mut wait_guard.rx,
-        )
-        .await
-        {
-            Ok(Ok(tok)) => {
+        match wait_result {
+            Ok(tok) => {
                 wait_guard.completed = true;
                 Ok(GateHoldGuard::new(Arc::clone(self), key.clone(), tok))
             }
-            Ok(Err(_)) | Err(_) => {
+            Err(()) => {
                 // `wait_guard` drops here: closes `rx` first, then either removes itself from
                 // `waiters` or relays an already-handed-off token inside the same shard lock.
                 self.metrics.reject_timeout.fetch_add(1, Ordering::Relaxed);
