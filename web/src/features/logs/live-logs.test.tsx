@@ -97,6 +97,8 @@ const mockState = vi.hoisted(() => ({
     effectCursor: number
   },
   showScrollToTop: false,
+  parentEl: null as { scrollTop: number } | null,
+  visibleIndices: null as number[] | null,
   scrollToTopSpy: vi.fn(),
   stableScrollToTop: () => {
     mockState.scrollToTopSpy()
@@ -257,15 +259,20 @@ vi.mock('@/hooks/use-virtualized-infinite-list', () => ({
   }) => {
     const size = opts.estimateSize(0)
     mockState.capturedRowHeight = size
+    const indices =
+      mockState.visibleIndices ??
+      Array.from({ length: opts.itemCount }, (_, index) => index)
     const keys: Array<string | number> = []
-    const virtualItems = Array.from({ length: opts.itemCount }, (_, index) => {
-      const key = opts.getItemKey ? opts.getItemKey(index) : index
-      keys.push(key)
-      return { index, key, start: index * size, size }
-    })
+    const virtualItems = indices
+      .filter((index) => index >= 0 && index < opts.itemCount)
+      .map((index) => {
+        const key = opts.getItemKey ? opts.getItemKey(index) : index
+        keys.push(key)
+        return { index, key, start: index * size, size }
+      })
     mockState.capturedItemKeys = keys
     return {
-      parentRef: { current: null },
+      parentRef: { current: mockState.parentEl },
       rowVirtualizer: { getTotalSize: () => opts.itemCount * size },
       virtualItems,
       showScrollToTop: mockState.showScrollToTop,
@@ -377,6 +384,8 @@ beforeEach(() => {
   mockState.hookHarness = null
   mockState.statefulHarness = null
   mockState.showScrollToTop = false
+  mockState.parentEl = null
+  mockState.visibleIndices = null
   mockState.scrollToTopSpy = vi.fn()
 })
 
@@ -384,6 +393,8 @@ afterEach(() => {
   mockState.hookHarness = null
   mockState.statefulHarness = null
   mockState.showScrollToTop = false
+  mockState.parentEl = null
+  mockState.visibleIndices = null
   vi.unstubAllGlobals()
   vi.useRealTimers()
 })
@@ -421,7 +432,7 @@ describe('in-flight log row rendering and stable key transitions', () => {
       isLoading: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
 
     const html = renderToStaticMarkup(
@@ -482,7 +493,7 @@ describe('in-flight log row rendering and stable key transitions', () => {
       isLoading: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
 
     const harness = {
@@ -559,7 +570,7 @@ describe('in-flight log row rendering and stable key transitions', () => {
       isLoading: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
 
     const html = renderToStaticMarkup(
@@ -637,7 +648,7 @@ describe('in-flight log row rendering and stable key transitions', () => {
       isLoading: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
 
     const html = renderToStaticMarkup(
@@ -677,7 +688,7 @@ describe('in-flight log row rendering and stable key transitions', () => {
       isLoading: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
     const inFlightHtml = renderToStaticMarkup(
       <VirtualizedLogsTable
@@ -706,7 +717,7 @@ describe('in-flight log row rendering and stable key transitions', () => {
       isLoading: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
     const finalizedHtml = renderToStaticMarkup(
       <VirtualizedLogsTable
@@ -914,7 +925,7 @@ describe('polling guards, multi-page anti-amplification, and summary decoupling'
       isPlaceholderData: true,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
     const html = renderToStaticMarkup(
       <VirtualizedLogsTable
@@ -1260,7 +1271,7 @@ describe('request log detail fetch, log stats key, and batch-only reset refresh'
       isLoading: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
 
     const html = renderToStaticMarkup(
@@ -1302,7 +1313,7 @@ describe('request log detail fetch, log stats key, and batch-only reset refresh'
       isLoading: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
 
     const html = renderToStaticMarkup(
@@ -1355,7 +1366,7 @@ describe('request log detail fetch, log stats key, and batch-only reset refresh'
       isLoading: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
 
     const html = renderToStaticMarkup(
@@ -1517,7 +1528,7 @@ describe('VirtualizedLogsTable column resize, appearance, and progressive cache-
       isLoading: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
 
     const claudeHtml = renderToStaticMarkup(
@@ -1598,7 +1609,7 @@ describe('VirtualizedLogsTable column resize, appearance, and progressive cache-
       isLoading: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
 
     const desktopHtml = renderToStaticMarkup(
@@ -1770,7 +1781,7 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
       isPlaceholderData: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
     stepTable(harness, {
       filters: {},
@@ -1785,7 +1796,7 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
       isPlaceholderData: false,
       hasNextPage: true,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
     stepTable(harness, {
       filters: {},
@@ -1809,7 +1820,7 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
       isPlaceholderData: true,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
     stepTable(harness, {
       filters: { model: 'claude' },
@@ -1831,7 +1842,7 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
       isPlaceholderData: false,
       hasNextPage: true,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
     stepTable(harness, {
       filters: { model: 'claude' },
@@ -1863,7 +1874,7 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
       isPlaceholderData: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
     stepTable(harness, {
       filters: { model: 'claude' },
@@ -1908,7 +1919,7 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
       isPlaceholderData: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
     stepTable(harness, {
       filters: {},
@@ -1945,7 +1956,7 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
       isPlaceholderData: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
     stepTable(harness, {
       filters: {},
@@ -2025,7 +2036,7 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
       isPlaceholderData: false,
       hasNextPage: false,
       isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      fetchNextPage: () => undefined,
     }
     stepTable(harness, {
       filters: {},
@@ -2093,7 +2104,7 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
         isPlaceholderData: false,
         hasNextPage: false,
         isFetchingNextPage: false,
-        fetchNextPage: () => {},
+        fetchNextPage: () => undefined,
       }
     }
 
@@ -2293,6 +2304,627 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
     expect(afterManualTop.html).not.toContain('data-new-logs-banner=""')
 
     apiSpy.mockRestore()
+    unmountTableHarness(harness)
+  })
+
+  it('cancels in-flight pagination before merging new top rows on click/scroll-to-top and cancels scrolled-down poll without cancelling fetchNextPage', async () => {
+    setupBrowserTimersStub()
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const harness = createStatefulTableHarness()
+    const oldRow = makeLogRow({ id: 'log_500', requestId: 'req_500' })
+    const p2Row = makeLogRow({ id: 'log_450', requestId: 'req_450' })
+    const newRow = makeLogRow({ id: 'log_502', requestId: 'req_502' })
+    const nextCur: UsageLogCursor = { createdAt: p2Row.createdAt, id: p2Row.id }
+    const baseKey = usageLogsBatchQueryOptions({
+      filters: {},
+      pollMs: 5000,
+      shouldPoll: () => false,
+    }).queryKey
+    qc.setQueryData<InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>>(
+      baseKey,
+      {
+        pages: [
+          {
+            logs: [oldRow],
+            nextCursor: { createdAt: oldRow.createdAt, id: oldRow.id },
+            hasMore: true,
+          },
+          { logs: [p2Row], nextCursor: nextCur, hasMore: true },
+        ],
+        pageParams: [null, { createdAt: oldRow.createdAt, id: oldRow.id }],
+      }
+    )
+
+    const syncInfiniteFromCache = () => {
+      const cached =
+        qc.getQueryData<
+          InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+        >(baseKey)!
+      mockState.infiniteResult = {
+        data: cached,
+        error: null,
+        isLoading: false,
+        isPlaceholderData: false,
+        hasNextPage: true,
+        isFetchingNextPage: false,
+        fetchNextPage: () => undefined,
+      }
+    }
+
+    let queryFetchState:
+      | undefined
+      | {
+          fetchStatus: 'fetching' | 'idle'
+          fetchMeta?: { fetchMore?: { direction: 'forward' } }
+          data?: unknown
+        }
+    const origGetState = qc.getQueryState.bind(qc)
+    vi.spyOn(qc, 'getQueryState').mockImplementation(((key: unknown) =>
+      queryFetchState && JSON.stringify(key) === JSON.stringify(baseKey)
+        ? (queryFetchState as ReturnType<typeof origGetState>)
+        : origGetState(key as never)) as typeof qc.getQueryState)
+
+    const events: string[] = []
+    const origSetQueryData = qc.setQueryData.bind(qc)
+    vi.spyOn(qc, 'cancelQueries').mockImplementation((async () => {
+      events.push('cancel')
+      queryFetchState = { fetchStatus: 'idle', data: qc.getQueryData(baseKey) }
+    }) as typeof qc.cancelQueries)
+    vi.spyOn(qc, 'setQueryData').mockImplementation(((
+      k: unknown,
+      u: unknown
+    ) => {
+      events.push('setQueryData')
+      return origSetQueryData(k as never, u as never)
+    }) as typeof qc.setQueryData)
+
+    mockState.showScrollToTop = false
+    syncInfiniteFromCache()
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+
+    // 1. 滚下 >500px 时，仅取消非 fetchMore 的在途轮询；fetchNextPage 不被取消。
+    mockState.parentEl = { scrollTop: 900 }
+    queryFetchState = {
+      fetchStatus: 'fetching',
+      fetchMeta: { fetchMore: { direction: 'forward' } },
+      data: qc.getQueryData(baseKey),
+    }
+    const tree1 = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    const scroller = findElement(
+      tree1.tree,
+      (el) => typeof el.props.onScroll === 'function'
+    )!
+    ;(scroller.props.onScroll as () => void)()
+    expect(events).toEqual([])
+
+    queryFetchState = {
+      fetchStatus: 'fetching',
+      fetchMeta: undefined,
+      data: qc.getQueryData(baseKey),
+    }
+    ;(scroller.props.onScroll as () => void)()
+    expect(events).toEqual(['cancel'])
+
+    // 2. 点击「N 条新日志」前取消在途 fetchNextPage，保留合并首行及末页游标。
+    events.length = 0
+    queryFetchState = undefined
+    mockState.showScrollToTop = true
+    const apiSpy = vi.spyOn(apiModule, 'api').mockResolvedValue({
+      logs: [newRow, oldRow],
+      nextCursor: null,
+      hasMore: true,
+    })
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+
+    queryFetchState = {
+      fetchStatus: 'fetching',
+      fetchMeta: { fetchMore: { direction: 'forward' } },
+      data: qc.getQueryData(baseKey),
+    }
+    const bannerTree = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    const bannerBtn = findElement(
+      bannerTree.tree,
+      (el) => el.props['data-new-logs-banner'] === ''
+    )!
+    ;(bannerBtn.props.onClick as () => void)()
+    expect(events).toEqual(['cancel', 'setQueryData'])
+    const merged =
+      qc.getQueryData<
+        InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+      >(baseKey)!
+    expect(merged.pages[0].logs[0].requestId).toBe('req_502')
+    expect(merged.pages[1].nextCursor).toEqual(nextCur)
+
+    // 3. 手动回顶路径同样先取消在途 fetchNextPage 再合并。
+    events.length = 0
+    const newRow2 = makeLogRow({ id: 'log_503', requestId: 'req_503' })
+    apiSpy.mockResolvedValue({
+      logs: [newRow2, newRow, oldRow],
+      nextCursor: null,
+      hasMore: true,
+    })
+    queryFetchState = undefined
+    syncInfiniteFromCache()
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+
+    queryFetchState = {
+      fetchStatus: 'fetching',
+      fetchMeta: { fetchMore: { direction: 'forward' } },
+      data: qc.getQueryData(baseKey),
+    }
+    mockState.showScrollToTop = false
+    mockState.parentEl = { scrollTop: 0 }
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    expect(events).toEqual(['cancel', 'setQueryData'])
+    expect(
+      qc.getQueryData<
+        InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+      >(baseKey)?.pages[0]?.logs[0]?.requestId
+    ).toBe('req_503')
+
+    apiSpy.mockRestore()
+    unmountTableHarness(harness)
+  })
+
+  it('invalidates stale snapshots and in-flight probes on same-filter refresh, and keeps probe mutex across pageCount changes', async () => {
+    setupBrowserTimersStub()
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const harness = createStatefulTableHarness()
+    const row500 = makeLogRow({ id: 'log_500', requestId: 'req_500' })
+    const row450 = makeLogRow({ id: 'log_450', requestId: 'req_450' })
+    const row502 = makeLogRow({ id: 'log_502', requestId: 'req_502' })
+    const row505 = makeLogRow({ id: 'log_505', requestId: 'req_505' })
+    const baseKey = usageLogsBatchQueryOptions({
+      filters: {},
+      pollMs: 5000,
+      shouldPoll: () => false,
+    }).queryKey
+
+    let resolveProbe!: (v: UsageLogsBatchResult) => void
+    const apiSpy = vi.spyOn(apiModule, 'api').mockImplementation(
+      () =>
+        new Promise((res) => {
+          resolveProbe = res as (v: UsageLogsBatchResult) => void
+        })
+    )
+
+    qc.setQueryData<InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>>(
+      baseKey,
+      {
+        pages: [{ logs: [row500], nextCursor: null, hasMore: true }],
+        pageParams: [null],
+      }
+    )
+    mockState.infiniteResult = {
+      data: qc.getQueryData(baseKey),
+      error: null,
+      isLoading: false,
+      isPlaceholderData: false,
+      hasNextPage: true,
+      isFetchingNextPage: false,
+      fetchNextPage: () => undefined,
+    }
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+
+    // 1. 滚下发出第 1 次慢探测，加载第 2 页使 pageCount 1->2 后仍互斥不重发。
+    mockState.showScrollToTop = true
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(apiSpy).toHaveBeenCalledTimes(1)
+
+    qc.setQueryData<InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>>(
+      baseKey,
+      {
+        pages: [
+          qc.getQueryData<
+            InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+          >(baseKey)!.pages[0],
+          { logs: [row450], nextCursor: null, hasMore: false },
+        ],
+        pageParams: [null, { createdAt: row500.createdAt, id: row500.id }],
+      }
+    )
+    mockState.infiniteResult = {
+      ...mockState.infiniteResult,
+      data: qc.getQueryData(baseKey),
+      hasNextPage: false,
+    }
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(apiSpy).toHaveBeenCalledTimes(1)
+
+    // 2. 同筛选手动刷新（pages[0] 变为 505）期间旧探测 502 返回应被作废。
+    qc.setQueryData<InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>>(
+      baseKey,
+      {
+        pages: [{ logs: [row505], nextCursor: null, hasMore: false }],
+        pageParams: [null],
+      }
+    )
+    mockState.infiniteResult = {
+      ...mockState.infiniteResult,
+      data: qc.getQueryData(baseKey),
+    }
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    resolveProbe({ logs: [row502, row500], nextCursor: null, hasMore: false })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const afterRefresh = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    expect(afterRefresh.html).not.toContain('data-new-logs-banner=""')
+
+    // 3. 已产生 502 提示条后若同筛选刷新为 506，提示条立即清空且回顶不覆盖 506。
+    apiSpy.mockResolvedValueOnce({
+      logs: [row502, row500],
+      nextCursor: null,
+      hasMore: false,
+    })
+    await vi.advanceTimersByTimeAsync(5000)
+    const bannerStep = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    expect(bannerStep.html).toContain('data-new-logs-banner=""')
+
+    const row506 = makeLogRow({ id: 'log_506', requestId: 'req_506' })
+    const refreshed506 = { logs: [row506], nextCursor: null, hasMore: false }
+    qc.setQueryData<InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>>(
+      baseKey,
+      { pages: [refreshed506], pageParams: [null] }
+    )
+    mockState.infiniteResult = {
+      ...mockState.infiniteResult,
+      data: qc.getQueryData(baseKey),
+    }
+    const clearedBanner = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    const committedBanner = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    expect(clearedBanner.html).toContain('data-new-logs-banner=""')
+    expect(committedBanner.html).not.toContain('data-new-logs-banner=""')
+    mockState.showScrollToTop = false
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    expect(
+      qc.getQueryData<
+        InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+      >(baseKey)?.pages[0]?.logs[0]?.requestId
+    ).toBe('req_506')
+
+    apiSpy.mockRestore()
+    unmountTableHarness(harness)
+  })
+
+  it('defers enter animation until scrollTop reaches top and uses auto scroll behavior when prefers-reduced-motion matches', async () => {
+    setupBrowserTimersStub()
+    // 1. 真实 useVirtualizedInfiniteList hook 校验 prefers-reduced-motion -> auto / smooth。
+    const { useVirtualizedInfiniteList } = await vi.importActual<
+      typeof import('@/hooks/use-virtualized-infinite-list')
+    >('@/hooks/use-virtualized-infinite-list')
+    const scrollToMock = vi.fn()
+    let reduceMotion = true
+    vi.stubGlobal('window', {
+      setInterval: (...args: Parameters<typeof setInterval>) =>
+        globalThis.setInterval(...args),
+      clearInterval: (id: ReturnType<typeof setInterval>) =>
+        globalThis.clearInterval(id),
+      matchMedia: () => ({ matches: reduceMotion }),
+    })
+
+    const hookStateful = createStatefulTableHarness()
+    let listRes!: ReturnType<typeof useVirtualizedInfiniteList>
+    function HookProbe() {
+      mockState.statefulHarness = hookStateful
+      hookStateful.refCursor = 0
+      hookStateful.stateCursor = 0
+      hookStateful.memoCursor = 0
+      hookStateful.callbackCursor = 0
+      hookStateful.effectCursor = 0
+      try {
+        listRes = useVirtualizedInfiniteList({
+          itemCount: 10,
+          hasNextPage: false,
+          isFetchingNextPage: false,
+          fetchNextPage: () => undefined,
+          estimateSize: () => 52,
+        })
+      } finally {
+        mockState.statefulHarness = null
+      }
+      return null
+    }
+    renderToStaticMarkup(<HookProbe />)
+    ;(listRes.parentRef as { current: unknown }).current = {
+      scrollTop: 800,
+      scrollTo: scrollToMock,
+    }
+    listRes.scrollToTop()
+    expect(scrollToMock).toHaveBeenLastCalledWith({ top: 0, behavior: 'auto' })
+
+    reduceMotion = false
+    listRes.scrollToTop()
+    expect(scrollToMock).toHaveBeenLastCalledWith({
+      top: 0,
+      behavior: 'smooth',
+    })
+
+    // 2. VirtualizedLogsTable 回顶延迟动画：scrollTop > 16 先隐身等待，到 <= 16 再启动动画与 220ms 计时。
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const harness = createStatefulTableHarness()
+    const baseKey = usageLogsBatchQueryOptions({
+      filters: {},
+      pollMs: 5000,
+      shouldPoll: () => false,
+    }).queryKey
+    const oldRow = makeLogRow({ id: 'log_old', requestId: 'req_old' })
+    const new1 = makeLogRow({ id: 'log_n1', requestId: 'req_n1' })
+    const syncCache = () => {
+      mockState.infiniteResult = {
+        data: qc.getQueryData(baseKey),
+        error: null,
+        isLoading: false,
+        isPlaceholderData: false,
+        hasNextPage: false,
+        isFetchingNextPage: false,
+        fetchNextPage: () => undefined,
+      }
+    }
+    qc.setQueryData(baseKey, {
+      pages: [{ logs: [oldRow], nextCursor: null, hasMore: false }],
+      pageParams: [null],
+    })
+    mockState.parentEl = { scrollTop: 0 }
+    syncCache()
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+
+    mockState.parentEl = { scrollTop: 900 }
+    mockState.showScrollToTop = true
+    vi.spyOn(apiModule, 'api').mockResolvedValue({
+      logs: [new1, oldRow],
+      nextCursor: null,
+      hasMore: false,
+    })
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+
+    const bannerTree = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    const bannerBtn = findElement(
+      bannerTree.tree,
+      (el) => el.props['data-new-logs-banner'] === ''
+    )!
+    ;(bannerBtn.props.onClick as () => void)()
+
+    // 平滑滚动途中（scrollTop=340）：新行保持 opacity-0，未启动 animate-log-row-enter，580ms 也不过期。
+    mockState.parentEl = { scrollTop: 340 }
+    syncCache()
+    const midScroll = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    const firstRowMid = findAllElements(
+      midScroll.tree,
+      (el) => el.props['data-logs-row'] === ''
+    )[0]
+    expect(String(firstRowMid.props.className)).toContain('opacity-0')
+    expect(firstRowMid.props['data-log-entering']).toBeUndefined()
+
+    vi.advanceTimersByTime(580)
+    const scroller = findElement(
+      midScroll.tree,
+      (el) => typeof el.props.onScroll === 'function'
+    )!
+    mockState.parentEl.scrollTop = 10
+    mockState.showScrollToTop = false
+    ;(scroller.props.onScroll as () => void)()
+
+    const atTop = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    const firstRowTop = findAllElements(
+      atTop.tree,
+      (el) => el.props['data-logs-row'] === ''
+    )[0]
+    expect(firstRowTop.props['data-log-entering']).toBe('true')
+    expect(String(firstRowTop.props.className)).toContain(
+      'animate-log-row-enter'
+    )
+    expect(String(firstRowTop.props.className)).not.toContain('opacity-0')
+
+    vi.advanceTimersByTime(220)
+    const expired = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    expect(expired.html).not.toContain('data-log-entering="true"')
+    unmountTableHarness(harness)
+  })
+
+  it('applies enter class on first frame, prevents replay across virtual unmount/remount within 220ms, and bounds baseline keys', () => {
+    setupBrowserTimersStub()
+    const harness = createStatefulTableHarness()
+    const r0 = makeLogRow({ id: 'log_r0', requestId: 'req_r0' })
+    const r1 = makeLogRow({ id: 'log_r1', requestId: 'req_r1' })
+    const n1 = makeLogRow({ id: 'log_n1', requestId: 'req_n1' })
+
+    mockState.parentEl = { scrollTop: 0 }
+    mockState.infiniteResult = {
+      data: { pages: [{ logs: [r0, r1], nextCursor: null, hasMore: false }] },
+      error: null,
+      isLoading: false,
+      isPlaceholderData: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => undefined,
+    }
+    stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+
+    // 1. 首帧即具备 animate-log-row-enter，不先闪为 opacity:1。
+    mockState.infiniteResult = {
+      ...mockState.infiniteResult,
+      data: {
+        pages: [{ logs: [n1, r0, r1], nextCursor: null, hasMore: false }],
+      },
+    }
+    const frame1 = stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    const rowsFrame1 = findAllElements(
+      frame1.tree,
+      (el) => el.props['data-logs-row'] === ''
+    )
+    expect(rowsFrame1[0].props['data-log-entering']).toBe('true')
+    expect(String(rowsFrame1[0].props.className)).toContain(
+      'animate-log-row-enter'
+    )
+
+    // 提交 enteringKeys 渲染帧后，220ms 内虚拟卸载后再快速回顶重挂载，不重播入场动画。
+    stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    mockState.visibleIndices = [1, 2]
+    stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    vi.advanceTimersByTime(60)
+    mockState.visibleIndices = [0, 1, 2]
+    const remounted = stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    const remountedRow0 = findAllElements(
+      remounted.tree,
+      (el) => el.props['data-logs-row'] === ''
+    )[0]
+    expect(remountedRow0.props['data-log-entering']).toBeUndefined()
+    expect(String(remountedRow0.props.className)).not.toContain(
+      'animate-log-row-enter'
+    )
+
+    // 3. 持续轮询超过 160 条瞬态键后，当前页残留旧键依然不误判为新行，且内部 baseline 受上界约束。
+    vi.advanceTimersByTime(220)
+    for (let batch = 0; batch < 10; batch++) {
+      const windowRows = Array.from({ length: 20 }, (_, i) =>
+        makeLogRow({
+          id: `win_${batch}_${i}`,
+          requestId: `req_win_${batch}_${i}`,
+        })
+      )
+      mockState.infiniteResult = {
+        ...mockState.infiniteResult,
+        data: {
+          pages: [
+            { logs: [...windowRows, r1], nextCursor: null, hasMore: false },
+          ],
+        },
+      }
+      stepTable(harness, {
+        filters: {},
+        autoRefreshEnabled: true,
+        onOpenDetail: () => {},
+      })
+      vi.advanceTimersByTime(220)
+    }
+    const lastSeenTuple = harness.refs.find(
+      (r) => Array.isArray(r.current) && r.current[4] instanceof Set
+    )?.current as unknown[] | undefined
+    const lastSeenSet = lastSeenTuple?.[4] as Set<string> | undefined
+    expect(lastSeenSet).toBeDefined()
+    expect(lastSeenSet!.size).toBeLessThanOrEqual(171)
+
     unmountTableHarness(harness)
   })
 })
