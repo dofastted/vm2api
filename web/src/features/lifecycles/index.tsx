@@ -34,7 +34,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
   Tooltip,
   TooltipContent,
@@ -336,7 +336,7 @@ function KpiSummaryStrip({
                 aria-pressed={selected}
                 onClick={() => onSelectProvider(selected ? '' : prov)}
                 className={cn(
-                  'inline-flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                  'relative inline-flex min-h-6 items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:content-[""]',
                   selected
                     ? 'border-primary/60 bg-primary/10 text-foreground'
                     : 'border-border/60 bg-card/60 text-muted-foreground hover:border-border hover:bg-muted/50 hover:text-foreground'
@@ -389,9 +389,8 @@ function SlotCodeCell({
     <Link
       to='/vm/$id'
       params={{ id: vmId }}
-      onClick={(e) => e.stopPropagation()}
       title={`查看槽位 ${display} 详情`}
-      className='inline-flex rounded border border-border/70 bg-muted/50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground tabular-nums transition-colors hover:border-primary/50 hover:bg-primary/10 hover:text-primary focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+      className='relative inline-flex min-h-6 items-center rounded border border-border/70 bg-muted/50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-foreground tabular-nums transition-colors hover:border-primary/50 hover:bg-primary/10 hover:text-primary focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:content-[""]'
     >
       {display}
     </Link>
@@ -419,29 +418,49 @@ function LedgerTable({
 
   return (
     <div className='overflow-hidden rounded-xl border border-border/70 bg-card/70 shadow-sm'>
-      <div className='overflow-x-auto'>
+      <div
+        tabIndex={0}
+        role='region'
+        aria-label='账号生命周期台账表格'
+        className='overflow-x-auto focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+      >
         <table className='w-full min-w-[980px] text-xs'>
+          <caption className='sr-only'>账号生命周期台账列表</caption>
           <thead>
             <tr className='border-b border-border/70 bg-muted/40 text-[11px] text-muted-foreground'>
-              <th className='px-3 py-2.5 text-left font-medium'>槽位</th>
-              <th className='px-2 py-2.5 text-left font-medium'>平台</th>
-              <th className='px-3 py-2.5 text-left font-medium'>
+              <th scope='col' className='px-3 py-2.5 text-left font-medium'>
+                槽位
+              </th>
+              <th scope='col' className='px-2 py-2.5 text-left font-medium'>
+                平台
+              </th>
+              <th scope='col' className='px-3 py-2.5 text-left font-medium'>
                 账号邮箱 / Key
               </th>
-              <th className='px-2 py-2.5 text-left font-medium'>状态</th>
-              <th className='px-3 py-2.5 text-left font-medium'>
+              <th scope='col' className='px-2 py-2.5 text-left font-medium'>
+                状态
+              </th>
+              <th scope='col' className='px-3 py-2.5 text-left font-medium'>
                 导入来源 / 时间
               </th>
-              <th className='px-3 py-2.5 text-left font-medium'>
+              <th scope='col' className='px-3 py-2.5 text-left font-medium'>
                 结束时间 / 原因
               </th>
-              <th className='px-2 py-2.5 text-right font-medium'>活跃时长</th>
-              <th className='px-2 py-2.5 text-right font-medium'>
+              <th scope='col' className='px-2 py-2.5 text-right font-medium'>
+                活跃时长
+              </th>
+              <th scope='col' className='px-2 py-2.5 text-right font-medium'>
                 请求 · 成功率
               </th>
-              <th className='px-2 py-2.5 text-right font-medium'>Token</th>
-              <th className='px-3 py-2.5 text-right font-medium'>费用</th>
-              <th className='px-2 py-2.5 text-right font-medium'>详情</th>
+              <th scope='col' className='px-2 py-2.5 text-right font-medium'>
+                Token
+              </th>
+              <th scope='col' className='px-3 py-2.5 text-right font-medium'>
+                费用
+              </th>
+              <th scope='col' className='px-2 py-2.5 text-right font-medium'>
+                详情
+              </th>
             </tr>
           </thead>
           <tbody className='divide-y divide-[color:var(--hairline)]'>
@@ -449,7 +468,7 @@ function LedgerTable({
               Array.from({ length: 5 }).map((_, i) => (
                 <tr key={i}>
                   <td colSpan={11} className='px-3 py-3'>
-                    <div className='h-5 animate-pulse rounded bg-muted/60' />
+                    <div className='h-5 animate-pulse rounded bg-muted/60 motion-reduce:animate-none' />
                   </td>
                 </tr>
               ))
@@ -492,8 +511,7 @@ function LedgerTable({
                 return (
                   <tr
                     key={item.lifecycle_id}
-                    onClick={() => onSelect(item)}
-                    className='cursor-pointer transition-colors hover:bg-muted/45'
+                    className='transition-colors hover:bg-muted/45'
                   >
                     <td className='px-3 py-2.5 whitespace-nowrap'>
                       <SlotCodeCell
@@ -508,12 +526,15 @@ function LedgerTable({
                       />
                     </td>
                     <td className='max-w-[230px] px-3 py-2.5'>
-                      <div
-                        className='truncate font-medium text-foreground'
+                      <button
+                        type='button'
+                        onClick={() => onSelect(item)}
+                        aria-label={`查看 ${item.email || item.credential_key} 生命周期详情`}
                         title={item.email || item.credential_key}
+                        className='relative block min-h-6 w-full truncate rounded py-1 text-left font-medium text-foreground underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:w-full pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:content-[""]'
                       >
                         {item.email || item.credential_key}
-                      </div>
+                      </button>
                       {item.email && item.credential_key ? (
                         <div
                           className='truncate font-mono text-[10.5px] text-muted-foreground'
@@ -574,9 +595,11 @@ function LedgerTable({
                         hasDetailTip ? (
                           <Tooltip>
                             <TooltipTrigger asChild>
-                              <div
+                              <button
+                                type='button'
+                                onClick={() => onSelect(item)}
                                 className={cn(
-                                  'mt-0.5 truncate text-[11px]',
+                                  'relative mt-0.5 block min-h-6 max-w-full truncate rounded py-0.5 text-left text-[11px] underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:w-full pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:content-[""]',
                                   isDead ||
                                     item.current_availability === 'unavailable'
                                     ? 'font-medium text-[color:var(--status-bad)]'
@@ -586,7 +609,7 @@ function LedgerTable({
                                 )}
                               >
                                 {inlineReason}
-                              </div>
+                              </button>
                             </TooltipTrigger>
                             <TooltipContent className='max-w-xs whitespace-pre-line'>
                               {detailTipText}
@@ -643,12 +666,9 @@ function LedgerTable({
                         size='sm'
                         className='h-7 px-2 text-xs'
                         aria-label={`查看 ${item.email || item.slot_code || item.lifecycle_id} 详情`}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          onSelect(item)
-                        }}
+                        onClick={() => onSelect(item)}
                       >
-                        <Eye className='size-3.5' />
+                        <Eye aria-hidden='true' className='size-3.5' />
                         详情
                       </Button>
                     </td>
@@ -690,6 +710,7 @@ function EventsTable({
   loading: boolean
   error: Error | null
 }) {
+  const [expandedEventId, setExpandedEventId] = useState<string | null>(null)
   if (error) {
     return (
       <div className='rounded-xl border border-[color:var(--status-bad)]/40 bg-[color:var(--status-bad-bg)] p-4 text-sm text-[color:var(--status-bad)]'>
@@ -700,19 +721,37 @@ function EventsTable({
 
   return (
     <div className='overflow-hidden rounded-xl border border-border/70 bg-card/70 shadow-sm'>
-      <div className='overflow-x-auto'>
+      <div
+        tabIndex={0}
+        role='region'
+        aria-label='生命周期事件流水表格'
+        className='overflow-x-auto focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+      >
         <table className='w-full min-w-[900px] text-xs'>
+          <caption className='sr-only'>生命周期事件流水列表</caption>
           <thead>
             <tr className='border-b border-border/70 bg-muted/40 text-[11px] text-muted-foreground'>
-              <th className='px-3 py-2.5 text-left font-medium'>时间</th>
-              <th className='px-2 py-2.5 text-left font-medium'>事件类型</th>
-              <th className='px-2 py-2.5 text-left font-medium'>平台</th>
-              <th className='px-3 py-2.5 text-left font-medium'>槽位</th>
-              <th className='px-3 py-2.5 text-left font-medium'>账号邮箱</th>
-              <th className='px-3 py-2.5 text-left font-medium'>
+              <th scope='col' className='px-3 py-2.5 text-left font-medium'>
+                时间
+              </th>
+              <th scope='col' className='px-2 py-2.5 text-left font-medium'>
+                事件类型
+              </th>
+              <th scope='col' className='px-2 py-2.5 text-left font-medium'>
+                平台
+              </th>
+              <th scope='col' className='px-3 py-2.5 text-left font-medium'>
+                槽位
+              </th>
+              <th scope='col' className='px-3 py-2.5 text-left font-medium'>
+                账号邮箱
+              </th>
+              <th scope='col' className='px-3 py-2.5 text-left font-medium'>
                 规范原因 / 脱敏详情
               </th>
-              <th className='px-3 py-2.5 text-left font-medium'>操作人</th>
+              <th scope='col' className='px-3 py-2.5 text-left font-medium'>
+                操作人
+              </th>
             </tr>
           </thead>
           <tbody className='divide-y divide-[color:var(--hairline)]'>
@@ -720,7 +759,7 @@ function EventsTable({
               Array.from({ length: 5 }).map((_, i) => (
                 <tr key={i}>
                   <td colSpan={7} className='px-3 py-3'>
-                    <div className='h-5 animate-pulse rounded bg-muted/60' />
+                    <div className='h-5 animate-pulse rounded bg-muted/60 motion-reduce:animate-none' />
                   </td>
                 </tr>
               ))
@@ -784,9 +823,23 @@ function EventsTable({
                       {ev.detail ? (
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <div className='mt-0.5 truncate font-mono text-[11px] text-muted-foreground'>
+                            <button
+                              type='button'
+                              aria-expanded={expandedEventId === ev.event_id}
+                              onClick={() =>
+                                setExpandedEventId((prev) =>
+                                  prev === ev.event_id ? null : ev.event_id
+                                )
+                              }
+                              className={cn(
+                                'relative mt-0.5 block min-h-6 w-full rounded py-0.5 text-left font-mono text-[11px] text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:w-full pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:content-[""]',
+                                expandedEventId === ev.event_id
+                                  ? 'break-all whitespace-normal'
+                                  : 'truncate'
+                              )}
+                            >
                               {ev.detail}
-                            </div>
+                            </button>
                           </TooltipTrigger>
                           <TooltipContent className='max-w-md font-mono text-xs break-all'>
                             {ev.detail}
@@ -845,28 +898,58 @@ function PaginationBar({
             ))}
           </SelectContent>
         </Select>
-        <Button
-          type='button'
-          variant='outline'
-          size='sm'
-          className='h-8 px-2'
-          disabled={offset <= 0}
-          onClick={() => onOffsetChange(Math.max(0, offset - limit))}
-          aria-label='上一页'
-        >
-          <ChevronLeft className='size-4' />
-        </Button>
-        <Button
-          type='button'
-          variant='outline'
-          size='sm'
-          className='h-8 px-2'
-          disabled={offset + limit >= total}
-          onClick={() => onOffsetChange(offset + limit)}
-          aria-label='下一页'
-        >
-          <ChevronRight className='size-4' />
-        </Button>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span
+              tabIndex={offset <= 0 ? 0 : undefined}
+              role={offset <= 0 ? 'note' : undefined}
+              aria-label={offset <= 0 ? '上一页（已在第一页）' : undefined}
+              className='inline-flex rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+            >
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                className='h-8 px-2'
+                disabled={offset <= 0}
+                onClick={() => onOffsetChange(Math.max(0, offset - limit))}
+                aria-label='上一页'
+              >
+                <ChevronLeft aria-hidden='true' className='size-4' />
+              </Button>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>
+            {offset <= 0 ? '上一页：已在第一页' : '上一页'}
+          </TooltipContent>
+        </Tooltip>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span
+              tabIndex={offset + limit >= total ? 0 : undefined}
+              role={offset + limit >= total ? 'note' : undefined}
+              aria-label={
+                offset + limit >= total ? '下一页（已在最后一页）' : undefined
+              }
+              className='inline-flex rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+            >
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                className='h-8 px-2'
+                disabled={offset + limit >= total}
+                onClick={() => onOffsetChange(offset + limit)}
+                aria-label='下一页'
+              >
+                <ChevronRight aria-hidden='true' className='size-4' />
+              </Button>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>
+            {offset + limit >= total ? '下一页：已在最后一页' : '下一页'}
+          </TooltipContent>
+        </Tooltip>
       </div>
     </div>
   )
@@ -965,12 +1048,10 @@ export function LifecyclesPage() {
             type='button'
             variant='outline'
             size='sm'
-            disabled={isFetching}
+            loading={isFetching}
             onClick={refreshActive}
           >
-            <RefreshCw
-              className={cn('size-3.5', isFetching && 'animate-spin')}
-            />
+            <RefreshCw aria-hidden='true' className='size-3.5' />
             刷新
           </Button>
         </div>
@@ -993,224 +1074,228 @@ export function LifecyclesPage() {
           }}
         />
 
-        <div className='rounded-xl border border-border/70 bg-card/70 p-3 shadow-sm'>
-          <div className='flex flex-wrap items-center justify-between gap-3'>
-            <Tabs
-              value={view}
-              onValueChange={(next) => {
-                setView(next as LifecycleViewTab)
-                setOffset(0)
-              }}
-            >
-              <TabsList>
+        <Tabs
+          value={view}
+          onValueChange={(next) => {
+            setView(next as LifecycleViewTab)
+            setOffset(0)
+          }}
+          className='gap-4'
+        >
+          <div className='rounded-xl border border-border/70 bg-card/70 p-3 shadow-sm'>
+            <div className='flex flex-wrap items-center justify-between gap-3'>
+              <TabsList aria-label='生命周期视图'>
                 <TabsTrigger value='ledger'>账号台账</TabsTrigger>
                 <TabsTrigger value='events'>事件流水</TabsTrigger>
               </TabsList>
-            </Tabs>
 
-            <div
-              role='group'
-              aria-label='平台筛选'
-              className='flex flex-wrap items-center gap-1'
-            >
-              {PROVIDER_CHIPS.map((chip) => {
-                const active = provider === chip.value
-                return (
-                  <button
-                    key={chip.value || 'all'}
-                    type='button'
-                    aria-pressed={active}
-                    onClick={() => {
-                      setProvider(chip.value)
-                      setOffset(0)
-                    }}
-                    className={cn(
-                      'rounded-md border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
-                      active
-                        ? 'border-primary bg-primary text-primary-foreground'
-                        : 'border-border/70 bg-background/60 text-muted-foreground hover:bg-muted hover:text-foreground'
-                    )}
-                  >
-                    {chip.label}
-                  </button>
-                )
-              })}
-            </div>
-
-            <div
-              role='group'
-              aria-label='时间范围'
-              className='inline-flex overflow-hidden rounded-md border border-border/70'
-            >
-              {TIME_RANGES.map((item) => {
-                const active = timeRange === item.value
-                return (
-                  <button
-                    key={item.value}
-                    type='button'
-                    aria-pressed={active}
-                    onClick={() => {
-                      setTimeRange(item.value)
-                      setOffset(0)
-                    }}
-                    className={cn(
-                      'px-2.5 py-1 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
-                      active
-                        ? 'bg-foreground text-background'
-                        : 'bg-background/60 text-muted-foreground hover:bg-muted hover:text-foreground'
-                    )}
-                  >
-                    {item.label}
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-
-          <div className='mt-3 flex flex-wrap items-center gap-2 border-t border-border/50 pt-3'>
-            {view === 'ledger' ? (
-              <>
-                <Select
-                  value={status}
-                  onValueChange={(next) => {
-                    setStatus(next)
-                    setOffset(0)
-                  }}
-                >
-                  <SelectTrigger
-                    className='h-8 w-[148px] text-xs'
-                    aria-label='状态筛选'
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {STATUS_OPTIONS.map((opt) => (
-                      <SelectItem key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-
-                <Select
-                  value={sort}
-                  onValueChange={(next) => {
-                    setSort(next as LifecycleSortOption)
-                    setOffset(0)
-                  }}
-                >
-                  <SelectTrigger
-                    className='h-8 w-[132px] text-xs'
-                    aria-label='排序方式'
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {SORT_OPTIONS.map((opt) => (
-                      <SelectItem key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </>
-            ) : (
-              <Select
-                value={eventType}
-                onValueChange={(next) => {
-                  setEventType(next)
-                  setOffset(0)
-                }}
+              <div
+                role='group'
+                aria-label='平台筛选'
+                className='flex flex-wrap items-center gap-1'
               >
-                <SelectTrigger
-                  className='h-8 w-[180px] text-xs'
-                  aria-label='事件类型筛选'
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value='all'>全部事件类型</SelectItem>
-                  {EVENT_TYPE_FILTER_OPTIONS.map((evType) => {
-                    const meta = lifecycleEventTypeMeta(evType)
-                    const count = byEventType[evType]
-                    return (
-                      <SelectItem key={evType} value={evType}>
-                        {meta.label}
-                        {count ? ` (${count})` : ''}
-                      </SelectItem>
-                    )
-                  })}
-                </SelectContent>
-              </Select>
-            )}
-
-            <form
-              autoComplete='off'
-              className='flex min-w-[220px] flex-1 items-center gap-1.5 sm:max-w-sm'
-              onSubmit={(e) => {
-                e.preventDefault()
-                setSearchQuery(searchInput.trim())
-                setOffset(0)
-              }}
-            >
-              <div className='relative flex-1'>
-                <Search
-                  className='pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground'
-                  aria-hidden
-                />
-                <Input
-                  value={searchInput}
-                  onChange={(e) => setSearchInput(e.target.value)}
-                  placeholder='搜索邮箱 / 槽位码 / 原因…'
-                  aria-label='搜索邮箱、槽位码或原因'
-                  className='h-8 pl-8 text-xs'
-                />
+                {PROVIDER_CHIPS.map((chip) => {
+                  const active = provider === chip.value
+                  return (
+                    <button
+                      key={chip.value || 'all'}
+                      type='button'
+                      aria-pressed={active}
+                      onClick={() => {
+                        setProvider(chip.value)
+                        setOffset(0)
+                      }}
+                      className={cn(
+                        'relative min-h-6 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:content-[""]',
+                        active
+                          ? 'border-primary bg-primary text-primary-foreground'
+                          : 'border-border/70 bg-background/60 text-muted-foreground hover:bg-muted hover:text-foreground'
+                      )}
+                    >
+                      {chip.label}
+                    </button>
+                  )
+                })}
               </div>
-              <Button
-                type='submit'
-                size='sm'
-                variant='secondary'
-                className='h-8'
-              >
-                搜索
-              </Button>
-            </form>
 
-            {hasFilters ? (
-              <Button
-                type='button'
-                variant='ghost'
-                size='sm'
-                className='h-8 text-xs text-muted-foreground'
-                onClick={resetFilters}
+              <div
+                role='group'
+                aria-label='时间范围'
+                className='inline-flex overflow-hidden rounded-md border border-border/70'
               >
-                <RotateCcw className='size-3.5' />
-                重置筛选
-              </Button>
-            ) : null}
+                {TIME_RANGES.map((item) => {
+                  const active = timeRange === item.value
+                  return (
+                    <button
+                      key={item.value}
+                      type='button'
+                      aria-pressed={active}
+                      onClick={() => {
+                        setTimeRange(item.value)
+                        setOffset(0)
+                      }}
+                      className={cn(
+                        'relative min-h-6 px-2.5 py-1 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:content-[""]',
+                        active
+                          ? 'bg-foreground text-background'
+                          : 'bg-background/60 text-muted-foreground hover:bg-muted hover:text-foreground'
+                      )}
+                    >
+                      {item.label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
 
-            {provider ? (
-              <span className='ms-auto hidden text-xs text-muted-foreground sm:inline'>
-                当前平台：{lifecycleProviderLabel(provider)}
-              </span>
-            ) : null}
+            <div className='mt-3 flex flex-wrap items-center gap-2 border-t border-border/50 pt-3'>
+              {view === 'ledger' ? (
+                <>
+                  <Select
+                    value={status}
+                    onValueChange={(next) => {
+                      setStatus(next)
+                      setOffset(0)
+                    }}
+                  >
+                    <SelectTrigger
+                      className='h-8 w-[148px] text-xs'
+                      aria-label='状态筛选'
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {STATUS_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+
+                  <Select
+                    value={sort}
+                    onValueChange={(next) => {
+                      setSort(next as LifecycleSortOption)
+                      setOffset(0)
+                    }}
+                  >
+                    <SelectTrigger
+                      className='h-8 w-[132px] text-xs'
+                      aria-label='排序方式'
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {SORT_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </>
+              ) : (
+                <Select
+                  value={eventType}
+                  onValueChange={(next) => {
+                    setEventType(next)
+                    setOffset(0)
+                  }}
+                >
+                  <SelectTrigger
+                    className='h-8 w-[180px] text-xs'
+                    aria-label='事件类型筛选'
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value='all'>全部事件类型</SelectItem>
+                    {EVENT_TYPE_FILTER_OPTIONS.map((evType) => {
+                      const meta = lifecycleEventTypeMeta(evType)
+                      const count = byEventType[evType]
+                      return (
+                        <SelectItem key={evType} value={evType}>
+                          {meta.label}
+                          {count ? ` (${count})` : ''}
+                        </SelectItem>
+                      )
+                    })}
+                  </SelectContent>
+                </Select>
+              )}
+
+              <search className='flex min-w-[220px] flex-1 sm:max-w-sm'>
+                <form
+                  autoComplete='off'
+                  className='flex flex-1 items-center gap-1.5'
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    setSearchQuery(searchInput.trim())
+                    setOffset(0)
+                  }}
+                >
+                  <div className='relative flex-1'>
+                    <Search
+                      className='pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground'
+                      aria-hidden
+                    />
+                    <Input
+                      value={searchInput}
+                      onChange={(e) => setSearchInput(e.target.value)}
+                      placeholder='搜索邮箱 / 槽位码 / 原因…'
+                      aria-label='搜索邮箱、槽位码或原因'
+                      className='h-8 pl-8 text-xs'
+                    />
+                  </div>
+                  <Button
+                    type='submit'
+                    size='sm'
+                    variant='secondary'
+                    className='h-8'
+                  >
+                    搜索
+                  </Button>
+                </form>
+              </search>
+
+              {hasFilters ? (
+                <Button
+                  type='button'
+                  variant='ghost'
+                  size='sm'
+                  className='h-8 text-xs text-muted-foreground'
+                  onClick={resetFilters}
+                >
+                  <RotateCcw aria-hidden='true' className='size-3.5' />
+                  重置筛选
+                </Button>
+              ) : null}
+
+              {provider ? (
+                <span className='ms-auto hidden text-xs text-muted-foreground sm:inline'>
+                  当前平台：{lifecycleProviderLabel(provider)}
+                </span>
+              ) : null}
+            </div>
           </div>
-        </div>
 
-        {view === 'ledger' ? (
-          <LedgerTable
-            items={lifecyclesQuery.data?.lifecycles ?? []}
-            loading={lifecyclesQuery.isLoading}
-            error={lifecyclesQuery.error as Error | null}
-            onSelect={setSelected}
-          />
-        ) : (
-          <EventsTable
-            events={eventsQuery.data?.events ?? []}
-            loading={eventsQuery.isLoading}
-            error={eventsQuery.error as Error | null}
-          />
-        )}
+          <TabsContent value='ledger' className='mt-0'>
+            <LedgerTable
+              items={lifecyclesQuery.data?.lifecycles ?? []}
+              loading={lifecyclesQuery.isLoading}
+              error={lifecyclesQuery.error as Error | null}
+              onSelect={setSelected}
+            />
+          </TabsContent>
+          <TabsContent value='events' className='mt-0'>
+            <EventsTable
+              events={eventsQuery.data?.events ?? []}
+              loading={eventsQuery.isLoading}
+              error={eventsQuery.error as Error | null}
+            />
+          </TabsContent>
+        </Tabs>
 
         <PaginationBar
           total={activeTotal}

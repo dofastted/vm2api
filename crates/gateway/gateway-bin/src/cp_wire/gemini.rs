@@ -13,7 +13,7 @@ use gateway_store::GatewayStore;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{LiveNodeSnapshot, NodeKey, UnrestRequest};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -22,7 +22,7 @@ use vm2_catalog::gemini_policy::js as gjs;
 use vm2_gemini_admin::PanelError;
 use vm2_gemini_admin::collab::{
     BillingStats, EnvCatalog, GeoDetect, ModelProjection, OwnersStore, PanelUsers, PoolMembership,
-    ProxyPoolView, SchedulerView, SlotSync, TerminalTickets,
+    ProxyPoolView, SchedulerView, SlotReadBatch, SlotSync, TerminalTickets,
 };
 use vm2_gemini_admin::gemini_host::error::GeminiError;
 use vm2_gemini_admin::gemini_host::host::{DEFAULT_GEMINI_HOST_SOCKET, HostClient};
@@ -377,6 +377,7 @@ impl OwnersStore for PgOwners {
 pub struct DispatchSchedulerView {
     pub engine: Arc<SchedulerEngine>,
     pub on_resync: ResyncCallback,
+    pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
 }
 
 fn extract_verdict_lock_fields(
@@ -491,7 +492,12 @@ pub fn environment_restriction_of(node: Option<&LiveNodeSnapshot>, now: u64) -> 
         "in_flight": n.in_flight,
         "max_concurrency": n.max_concurrency,
         "effective_max_concurrency": n.effective_max_concurrency,
+        "active_sessions": n.active_sessions,
         "max_sessions": n.max_sessions,
+        "session_queue_depth": n.session_queue_depth,
+        "recent_rpm": n.recent_rpm,
+        "weight_tier": n.weight_tier,
+        "quota_reset_7d_at_ms": n.quota_reset_7d_at_ms.filter(|v| *v > 0),
         "sessions": serde_json::to_value(&n.sessions).unwrap_or(json!([])),
         "health_verdict": n.health_verdict.clone(),
         "health_mode": n.health_mode.map(|m| serde_json::to_value(m).unwrap_or(Value::Null)),
@@ -644,6 +650,31 @@ impl SchedulerView for DispatchSchedulerView {
         environment_restriction_of(snap.nodes.iter().find(|n| n.node_key.as_str() == key), now)
     }
 
+    fn environment_restrictions(&self, env_ids: &[String]) -> HashMap<String, Value> {
+        // One live snapshot per inventory request (`indexLiveNodesByKey`), not one per row.
+        let snap = self.engine.live_snapshot();
+        let now = vm2_jscompat::time::now_millis().max(0.0) as u64;
+        let by_key: HashMap<&str, &LiveNodeSnapshot> = snap
+            .nodes
+            .iter()
+            .map(|n| (n.node_key.as_str(), n))
+            .collect();
+        env_ids
+            .iter()
+            .map(|id| {
+                let v = if id.is_empty() {
+                    environment_restriction_of(None, now)
+                } else {
+                    environment_restriction_of(
+                        by_key.get(format!("gemini_env:{id}").as_str()).copied(),
+                        now,
+                    )
+                };
+                (id.clone(), v)
+            })
+            .collect()
+    }
+
     async fn clear_restriction(&self, env_id: &str) {
         self.unrest_env(env_id, false).await;
     }
@@ -674,6 +705,10 @@ impl SchedulerView for DispatchSchedulerView {
     async fn sync_config_now(&self, reason: &str) {
         (self.on_resync)(reason);
     }
+
+    fn reset_priority(&self) -> bool {
+        (self.routing)().pointer("/pool/reset_priority") != Some(&Value::Bool(false))
+    }
 }
 
 // ----------------------------------------------------------------------------- slot_sync / catalog / collab
@@ -702,69 +737,153 @@ fn opt_non_empty_str(v: Option<&Value>) -> Option<String> {
 }
 
 impl GeminiSlotSync {
+    fn format_gemini_slot_code(seq: i64) -> String {
+        vm2_slot::slot_code::format_slot_code("gemini", seq as f64)
+            .unwrap_or_else(|| format!("G{seq:03}"))
+    }
+
     async fn ensure_gemini_slot_identity(
         store: &vm2_store::Store,
         raw_id: &str,
         email: Option<&str>,
         display_name: Option<&str>,
         created_at: Option<&str>,
-    ) {
+    ) -> bool {
         let slot_id = canonical_gemini_slot_id(raw_id);
         let raw = raw_id
             .trim()
             .strip_prefix("gemini:")
             .unwrap_or(raw_id.trim());
         let repo = store.slot_identities();
-        if repo.get(&slot_id).await.ok().flatten().is_some() {
-            if email.is_some() || display_name.is_some() {
-                let mut patch = Map::new();
-                if let Some(e) = email {
-                    patch.insert("email".into(), json!(e));
-                }
-                if let Some(d) = display_name {
-                    patch.insert("display_name".into(), json!(d));
-                }
-                let _ = repo.update_metadata(&slot_id, &patch).await;
-            }
-            return;
-        }
-        let next_seq = repo
-            .max_seq_by_provider()
+        let entry = vm2_store::repos::slot_identities::NewSlotIdentity {
+            slot_id: slot_id.clone(),
+            raw_id: raw.to_owned(),
+            email: email.map(str::to_owned),
+            display_name: display_name.map(str::to_owned),
+            created_at: created_at.map(str::to_owned),
+        };
+        match repo
+            .ensure_missing_for_provider("gemini", &[entry], Self::format_gemini_slot_code)
             .await
-            .ok()
-            .and_then(|m| m.get("gemini").copied())
-            .unwrap_or(0)
-            + 1;
-        let slot_code = vm2_slot::slot_code::format_slot_code("gemini", next_seq as f64)
-            .unwrap_or_else(|| format!("G{next_seq:03}"));
-        let mut rec = Map::new();
-        rec.insert("slot_id".into(), json!(slot_id));
-        rec.insert("raw_id".into(), json!(raw));
-        rec.insert("provider".into(), json!("gemini"));
-        rec.insert("slot_code".into(), json!(slot_code));
-        rec.insert("slot_seq".into(), json!(next_seq));
-        rec.insert("active".into(), json!(1));
-        if let Some(e) = email {
-            rec.insert("email".into(), json!(e));
+        {
+            Ok(c) => {
+                let inserted = *c.value();
+                let _ = c.publish(store.cache().as_ref());
+                if inserted > 0 {
+                    return true;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, slot_id = %slot_id, "[gemini] slot identity insert failed");
+                return false;
+            }
         }
-        if let Some(d) = display_name {
-            rec.insert("display_name".into(), json!(d));
+        if email.is_some() || display_name.is_some() {
+            let mut patch = Map::new();
+            if let Some(e) = email {
+                patch.insert("email".into(), json!(e));
+            }
+            if let Some(d) = display_name {
+                patch.insert("display_name".into(), json!(d));
+            }
+            if let Ok(c) = repo.update_metadata(&slot_id, &patch).await {
+                let _ = c.publish(store.cache().as_ref());
+            }
         }
-        if let Some(c) = created_at {
-            rec.insert("created_at".into(), json!(c));
+        false
+    }
+}
+
+/// What one inventory row would write to `slot_identities`.
+struct EnsureRow {
+    raw_id: String,
+    email: Option<String>,
+    display: Option<String>,
+    created: Option<String>,
+}
+
+impl GeminiSlotSync {
+    /// `syncEnvsForRead` over a whole list: one read of the existing identities, serialized
+    /// transaction insert only for truly missing slots (returning exact inserted count), and one
+    /// diff-only metadata update (zero writes when nothing changed).
+    async fn sync_rows(store: &vm2_store::Store, rows: Vec<EnsureRow>) -> (usize, u64) {
+        let repo = store.slot_identities();
+        let ids: Vec<String> = rows
+            .iter()
+            .map(|r| canonical_gemini_slot_id(&r.raw_id))
+            .collect();
+        let existing = match repo.list_by_ids(&ids).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(error = %e, "[gemini] slot identity batch read failed");
+                return (0, 0);
+            }
+        };
+        let mut updates = Vec::new();
+        let mut missing = Vec::new();
+        for (row, slot_id) in rows.into_iter().zip(ids) {
+            match existing.get(&slot_id).filter(|i| i.slot_id == slot_id) {
+                Some(cur) => {
+                    let differs = |want: &Option<String>, have: &Option<String>| {
+                        want.as_ref()
+                            .is_some_and(|w| have.as_deref() != Some(w.trim()))
+                    };
+                    if differs(&row.email, &cur.email) || differs(&row.display, &cur.display_name) {
+                        updates.push((slot_id, row.email, row.display));
+                    }
+                }
+                None => {
+                    let raw = row
+                        .raw_id
+                        .trim()
+                        .strip_prefix("gemini:")
+                        .unwrap_or(row.raw_id.trim())
+                        .to_owned();
+                    missing.push(vm2_store::repos::slot_identities::NewSlotIdentity {
+                        slot_id,
+                        raw_id: raw,
+                        email: row.email,
+                        display_name: row.display,
+                        created_at: row.created,
+                    });
+                }
+            }
         }
-        let _ = repo.upsert(&rec, false).await;
+        let inserted = if missing.is_empty() {
+            0
+        } else {
+            match repo
+                .ensure_missing_for_provider("gemini", &missing, Self::format_gemini_slot_code)
+                .await
+            {
+                Ok(c) => {
+                    let n = *c.value();
+                    let _ = c.publish(store.cache().as_ref());
+                    n
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "[gemini] slot identity batch insert failed");
+                    0
+                }
+            }
+        };
+        let updated = match repo.sync_metadata_many(&updates).await {
+            Ok(c) => {
+                let n = *c.value();
+                let _ = c.publish(store.cache().as_ref());
+                n
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "[gemini] slot identity metadata sync failed");
+                0
+            }
+        };
+        (inserted, updated)
     }
 }
 
 impl SlotSync for GeminiSlotSync {
     fn sync_for_read(&self, envs: &[Value], _full_list: bool) -> bool {
-        struct EnsureRow {
-            raw_id: String,
-            email: Option<String>,
-            display: Option<String>,
-            created: Option<String>,
-        }
         let store = self.store.clone();
         let mut to_ensure: Vec<EnsureRow> = Vec::new();
         for env in envs {
@@ -787,18 +906,63 @@ impl SlotSync for GeminiSlotSync {
             return false;
         }
         tokio::spawn(async move {
-            for row in to_ensure {
-                Self::ensure_gemini_slot_identity(
-                    &store,
-                    &row.raw_id,
-                    row.email.as_deref(),
-                    row.display.as_deref(),
-                    row.created.as_deref(),
-                )
-                .await;
-            }
+            Self::sync_rows(&store, to_ensure).await;
         });
         false
+    }
+
+    fn read_batch<'a>(
+        &'a self,
+        env_ids: &'a [String],
+    ) -> futures_util::future::BoxFuture<'a, Option<SlotReadBatch>> {
+        Box::pin(async move {
+            let canonical: Vec<String> = env_ids
+                .iter()
+                .map(|id| canonical_gemini_slot_id(id))
+                .collect();
+            let (ident_repo, lifecycle_repo) = (
+                self.store.slot_identities(),
+                self.store.credential_lifecycles(),
+            );
+            let (idents, lifecycles) = tokio::join!(
+                ident_repo.list_by_ids(&canonical),
+                lifecycle_repo.list_active_by_slots(&canonical),
+            );
+            let (idents, lifecycles) = match (idents, lifecycles) {
+                (Ok(i), Ok(l)) => (i, l),
+                (Err(e), _) | (_, Err(e)) => {
+                    tracing::warn!(error = %e, "[gemini] slot batch read failed");
+                    return None;
+                }
+            };
+            let mut batch = SlotReadBatch {
+                identities: HashMap::new(),
+                lifecycles: HashMap::new(),
+                format_lifecycle: |row, now| {
+                    vm2_panel::handlers::slots::lifecycle_view::format_lifecycle_summary(
+                        row, now as f64,
+                    )
+                },
+                queries: 2,
+            };
+            for (id, slot_id) in env_ids.iter().zip(&canonical) {
+                // Exact `slot_id` match, as the per-row `get` was (the batch also keys raw ids).
+                if let Some(v) = idents
+                    .get(slot_id)
+                    .filter(|r| r.slot_id == *slot_id)
+                    .and_then(|r| serde_json::to_value(r).ok())
+                {
+                    batch.identities.insert(id.clone(), v);
+                }
+                if let Some(v) = lifecycles
+                    .get(slot_id)
+                    .and_then(|r| serde_json::to_value(r).ok())
+                {
+                    batch.lifecycles.insert(id.clone(), v);
+                }
+            }
+            Some(batch)
+        })
     }
 
     fn slot_identity(&self, env_id: &str) -> Option<Value> {
@@ -1332,7 +1496,11 @@ impl GeminiBilling {
 #[async_trait]
 impl BillingStats for GeminiBilling {
     async fn billing_stats(&self, bypass: bool) -> Option<Value> {
-        self.0.get(&[], bypass).await.ok().map(|v| (*v).clone())
+        self.0
+            .get_rolling_unfolded(bypass)
+            .await
+            .ok()
+            .map(|v| (*v).clone())
     }
 
     fn has_health_buckets(&self) -> bool {
@@ -1562,6 +1730,7 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     deps.scheduler = Arc::new(DispatchSchedulerView {
         engine: Arc::clone(&i.engine),
         on_resync: Arc::clone(&i.on_resync),
+        routing: Arc::clone(&i.routing),
     });
     deps.slot_sync = Arc::new(GeminiSlotSync {
         store: i.store.clone(),
@@ -2360,6 +2529,7 @@ mod tests {
             max_primary_sessions: 0,
             sessions: Vec::new(),
             session_queue_depth: 0,
+            recent_rpm: 0,
             weight_tier: 5,
             sub_weight: 0,
             quota_util_5h_pct: 0.0,
@@ -2502,6 +2672,7 @@ mod tests {
         let view = DispatchSchedulerView {
             engine: engine.clone(),
             on_resync: Arc::new(|_| {}),
+            routing: Arc::new(|| json!({})),
         };
         let response = engine.observe_health(scheduler_proto::HealthObserveRequest {
             node_key: "gemini_env:replaced".into(),
@@ -2695,5 +2866,198 @@ mod tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pg_sync_for_read_writes_nothing_when_slot_identities_already_match() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!(
+            "gem_sync_{}_{}",
+            std::process::id(),
+            vm2_jscompat::time::now_millis() as u64 % 1_000_000
+        );
+        let admin = gateway_store::build_pg_pool(&base_url, 2).expect("admin pool");
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("migrate");
+        let pool = gateway_store::build_pg_pool(&url, 4).expect("pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let rows = |rename: Option<usize>| -> Vec<EnsureRow> {
+            (0..60)
+                .map(|i| EnsureRow {
+                    raw_id: format!("gemini-sync-{i:02}"),
+                    email: Some(format!("g{i}@example.com")),
+                    display: Some(if rename == Some(i) {
+                        format!("renamed-{i}")
+                    } else {
+                        format!("g-{i:02}")
+                    }),
+                    created: None,
+                })
+                .collect()
+        };
+        // Row-level write counters of this schema's slot_identities (stats flush per statement).
+        let writes = || async {
+            let c = pool.get().await.expect("conn");
+            c.batch_execute("SELECT pg_stat_force_next_flush()")
+                .await
+                .ok();
+            let r = c
+                .query_one(
+                    "SELECT n_tup_ins, n_tup_upd FROM pg_stat_user_tables \
+                     WHERE schemaname = current_schema() AND relname = 'slot_identities'",
+                    &[],
+                )
+                .await
+                .expect("stats");
+            (r.get::<_, i64>(0), r.get::<_, i64>(1))
+        };
+        assert_eq!(GeminiSlotSync::sync_rows(&store, rows(None)).await, (60, 0));
+        let after_insert = writes().await;
+        assert_eq!(after_insert.0, 60, "{after_insert:?}");
+        // The next inventory loads see the same names: no INSERT, no UPDATE.
+        for _ in 0..3 {
+            assert_eq!(GeminiSlotSync::sync_rows(&store, rows(None)).await, (0, 0));
+        }
+        assert_eq!(writes().await, after_insert);
+        // One renamed environment updates exactly that row.
+        assert_eq!(
+            GeminiSlotSync::sync_rows(&store, rows(Some(7))).await,
+            (0, 1)
+        );
+        let ident = store
+            .slot_identities()
+            .get("gemini:gemini-sync-07")
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(ident.display_name.as_deref(), Some("renamed-7"));
+        assert_eq!(writes().await.1, after_insert.1 + 1);
+        // Concurrent sync_rows calls adding overlapping & disjoint new environments must
+        // serialize slot_seq allocation (zero duplicate slot_seq/slot_code) and report the exact
+        // count of rows actually inserted.
+        let batch_a: Vec<EnsureRow> = (60..70)
+            .map(|i| EnsureRow {
+                raw_id: format!("gemini-sync-{i:02}"),
+                email: Some(format!("g{i}@example.com")),
+                display: Some(format!("g-{i:02}")),
+                created: None,
+            })
+            .collect();
+        let batch_b: Vec<EnsureRow> = (65..75)
+            .map(|i| EnsureRow {
+                raw_id: format!("gemini-sync-{i:02}"),
+                email: Some(format!("g{i}@example.com")),
+                display: Some(format!("g-{i:02}")),
+                created: None,
+            })
+            .collect();
+        let ((ins_a, _), (ins_b, _)) = tokio::join!(
+            GeminiSlotSync::sync_rows(&store, batch_a),
+            GeminiSlotSync::sync_rows(&store, batch_b),
+        );
+        assert_eq!(ins_a + ins_b, 15, "exact count of unique new rows inserted");
+        let all = store
+            .slot_identities()
+            .list(Some("gemini"), false)
+            .await
+            .expect("list");
+        assert_eq!(all.len(), 75);
+        let seqs: std::collections::HashSet<i64> = all.iter().map(|r| r.slot_seq).collect();
+        assert_eq!(
+            seqs.len(),
+            75,
+            "every gemini slot must have a unique slot_seq"
+        );
+        drop(pool);
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await
+            .expect("drop schema");
+    }
+
+    #[test]
+    fn environment_restrictions_batch_matches_per_environment_reads() {
+        let engine = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        let nodes: Vec<Value> = (0..3)
+            .map(|i| {
+                json!({
+                    "node_key": format!("gemini_env:gemini-batch-{i}"),
+                    "node_type": "gemini_env",
+                    "node_id": format!("gemini-batch-{i}"),
+                    "provider": "google",
+                    "protocol": "gemini",
+                    "capacity": { "max_concurrency": 4 }
+                })
+            })
+            .collect();
+        engine.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: compact_str::CompactString::const_new("ep-gemini-batch"),
+            role: scheduler_proto::Role::Leader,
+            config_version: Some(1),
+            config_snapshot: serde_json::from_value(json!({
+                "config_version": 1,
+                "nodes": nodes,
+                "pools": []
+            }))
+            .unwrap(),
+            ..Default::default()
+        });
+        let view = DispatchSchedulerView {
+            engine,
+            on_resync: Arc::new(|_| {}),
+            routing: Arc::new(|| json!({})),
+        };
+        let ids: Vec<String> = ["gemini-batch-0", "gemini-batch-2", "gemini-absent", ""]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let batch = view.environment_restrictions(&ids);
+        assert_eq!(batch.len(), ids.len());
+        for id in &ids {
+            assert_eq!(batch[id], view.environment_restriction(id), "{id}");
+        }
+        assert!(batch["gemini-batch-0"]["liveNode"]["node_key"].is_string());
+        assert!(batch["gemini-absent"]["liveNode"].is_null());
     }
 }

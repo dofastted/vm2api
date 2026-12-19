@@ -20,7 +20,9 @@ use axum::extract::State;
 use axum::response::Response;
 use axum::routing::{MethodRouter, delete, get, post, put};
 use http::StatusCode;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vm2_review::jev::config::{
@@ -29,6 +31,7 @@ use vm2_review::jev::config::{
 };
 use vm2_review::jev::health::{JudgeTarget, TargetSnapshot, TargetState};
 use vm2_risk::policy as rp;
+use vm2_store::jscompat_local::{iso_from_ms, parse_date_ms};
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
@@ -50,9 +53,29 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
             delete(session_blocks_delete),
         ),
         (
+            Method::Post,
+            "/api/panel/refusal-session-blocks",
+            post(session_blocks_post),
+        ),
+        (
             Method::Delete,
             "/api/panel/refusal-device-blocks",
             delete(device_blocks_delete),
+        ),
+        (
+            Method::Post,
+            "/api/panel/refusal-device-blocks",
+            post(device_blocks_post),
+        ),
+        (
+            Method::Get,
+            "/api/panel/risk/aggregated-logs",
+            get(aggregated_logs_get),
+        ),
+        (
+            Method::Post,
+            "/api/panel/risk/dynamic-rules",
+            post(dynamic_rules_post),
         ),
         (
             Method::Get,
@@ -251,6 +274,13 @@ pub async fn refusal_guard_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
         "sessions".into(),
         serde_json::to_value(sessions.list(None).await?).unwrap_or(Value::Null),
     );
+    if let Some(Value::Object(ra)) = out.get_mut("risk_audit") {
+        ra.entry("auto_backfill_enabled")
+            .or_insert_with(|| json!(true));
+    }
+    let dynamic_rules = load_dynamic_rules_json(d).await?;
+    out.insert("dynamic_rules_count".into(), json!(dynamic_rules.len()));
+    out.insert("dynamic_rules".into(), Value::Array(dynamic_rules));
     Ok(Value::Object(out))
 }
 
@@ -413,16 +443,27 @@ async fn session_blocks_delete(State(state): State<PanelState>, body: Body) -> R
     let body = read_json_body_or_empty(body, 8 * 1024).await;
     let session_id = body_text(&body, "session_id");
     if !session_id.is_empty() {
-        return match d.risk.session_remove(&session_id).await {
-            Ok(true) => prune_then_snapshot(&d).await,
-            Ok(false) => err(
-                StatusCode::NOT_FOUND,
-                Some("not_found_error"),
-                "refusal_session_not_found",
-                "会话不存在",
-            ),
-            Err(e) => store_failed(&e),
+        let removed_session = match d.risk.session_remove(&session_id).await {
+            Ok(v) => v,
+            Err(e) => return store_failed(&e),
         };
+        let removed_scoped = match delete_session_subject_device_blocks(&d, Some(&session_id)).await
+        {
+            Ok(n) => n > 0,
+            Err(e) => return store_failed(&e),
+        };
+        if removed_session || removed_scoped {
+            d.store
+                .cache()
+                .on_tables_mutated(&["refusal_session_blocks", "refusal_device_blocks"]);
+            return prune_then_snapshot(&d).await;
+        }
+        return err(
+            StatusCode::NOT_FOUND,
+            Some("not_found_error"),
+            "refusal_session_not_found",
+            "会话不存在",
+        );
     }
     if !confirmed(&body) {
         return err(
@@ -435,7 +476,1661 @@ async fn session_blocks_delete(State(state): State<PanelState>, body: Body) -> R
     if let Err(e) = d.risk.session_clear().await {
         return store_failed(&e);
     }
+    if let Err(e) = delete_session_subject_device_blocks(&d, None).await {
+        return store_failed(&e);
+    }
+    d.store
+        .cache()
+        .on_tables_mutated(&["refusal_session_blocks", "refusal_device_blocks"]);
     prune_then_snapshot(&d).await
+}
+
+// ------------------------------------------------------------------------------ Phase 3 risk helpers & handlers
+
+const SHANGHAI_OFFSET_MS: i64 = 8 * 3_600_000;
+const DAY_MS: i64 = 86_400_000;
+const MAX_MANUAL_BAN_MINUTES: i64 = 525_600;
+const AGGREGATED_LOGS_ROW_CAP: i64 = 5_000;
+
+fn is_undefined_table(e: &tokio_postgres::Error) -> bool {
+    e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE)
+}
+
+fn shanghai_today_start_iso(now_ms: i64) -> String {
+    let shanghai_day_start_utc_ms =
+        (now_ms + SHANGHAI_OFFSET_MS).div_euclid(DAY_MS) * DAY_MS - SHANGHAI_OFFSET_MS;
+    iso_from_ms(shanghai_day_start_utc_ms)
+}
+
+fn risk_subject_key_for(principal: &str, kind: &str, value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let payload = serde_json::to_string(&(principal, kind, trimmed)).ok()?;
+    let digest = Sha256::digest(payload.as_bytes());
+    Some(format!("risk:{}", hex::encode(digest)))
+}
+
+fn canonical_principal_from_ids(user_id: Option<&str>, api_key_id: Option<&str>) -> String {
+    if let Some(uid) = user_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "__platform__")
+    {
+        if uid.starts_with("user:") || uid.starts_with("key:") || uid == "platform" {
+            return uid.to_owned();
+        }
+        return format!("user:{uid}");
+    }
+    if let Some(kid) = api_key_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "__platform__")
+    {
+        if kid.starts_with("key:") || kid.starts_with("user:") || kid == "platform" {
+            return kid.to_owned();
+        }
+        return format!("key:{kid}");
+    }
+    "platform".to_owned()
+}
+
+fn parse_duration_minutes(v: Option<&Value>) -> Result<Option<i64>, &'static str> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            let Some(f) = n.as_f64() else {
+                return Err("duration_minutes 必须是有效数字");
+            };
+            if !f.is_finite() || f < 0.0 {
+                return Err("duration_minutes 不能为负数");
+            }
+            if f == 0.0 {
+                Ok(None)
+            } else {
+                Ok(Some((f.round() as i64).clamp(1, MAX_MANUAL_BAN_MINUTES)))
+            }
+        }
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            let f = t
+                .parse::<f64>()
+                .map_err(|_| "duration_minutes 必须是有效数字")?;
+            if !f.is_finite() || f < 0.0 {
+                return Err("duration_minutes 不能为负数");
+            }
+            if f == 0.0 {
+                Ok(None)
+            } else {
+                Ok(Some((f.round() as i64).clamp(1, MAX_MANUAL_BAN_MINUTES)))
+            }
+        }
+        Some(_) => Err("duration_minutes 必须是数字或 null"),
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+async fn delete_session_subject_device_blocks(
+    d: &P5Deps,
+    session_id: Option<&str>,
+) -> vm2_store::Result<u64> {
+    let c = d.store.db().write().await?;
+    let res = match session_id {
+        Some(sid) => {
+            c.execute(
+                "DELETE FROM refusal_device_blocks
+                 WHERE subject_kind = 'session'
+                   AND (session_id = $1 OR identity_value = $1 OR device_id = $1)",
+                &[&sid],
+            )
+            .await
+        }
+        None => {
+            c.execute(
+                "DELETE FROM refusal_device_blocks WHERE subject_kind = 'session'",
+                &[],
+            )
+            .await
+        }
+    };
+    match res {
+        Ok(n) => Ok(n),
+        Err(e) if is_undefined_table(&e) => Ok(0),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct DynamicRuleView {
+    rule_id: String,
+    category: String,
+    source_kind: String,
+    status: String,
+    phrases: Vec<String>,
+    confidence: f64,
+    distinct_principals: i64,
+    source_request_id: Option<String>,
+    upstream_error_preview: Option<String>,
+    sample_preview: Option<String>,
+    hit_count: i64,
+    shadow_hit_count: i64,
+    created_at: String,
+    updated_at: String,
+    promoted_at: Option<String>,
+    expires_at: Option<String>,
+}
+
+fn dynamic_rule_from_pg_row(r: &tokio_postgres::Row) -> DynamicRuleView {
+    let phrases_json: String = r.get(4);
+    let phrases: Vec<String> = serde_json::from_str(&phrases_json).unwrap_or_default();
+    DynamicRuleView {
+        rule_id: r.get(0),
+        category: r.get(1),
+        source_kind: r.get(2),
+        status: r.get(3),
+        phrases,
+        confidence: r.get(5),
+        distinct_principals: i64::from(r.get::<_, i32>(6)),
+        source_request_id: r.get(7),
+        upstream_error_preview: r.get(8),
+        sample_preview: r.get(9),
+        hit_count: r.get(10),
+        shadow_hit_count: r.get(11),
+        created_at: r.get(12),
+        updated_at: r.get(13),
+        promoted_at: r.get(14),
+        expires_at: r.get(15),
+    }
+}
+
+async fn load_dynamic_rules(d: &P5Deps) -> vm2_store::Result<Vec<DynamicRuleView>> {
+    let c = d.store.db().hot().await?;
+    let rows = match c
+        .query(
+            "SELECT rule_id, category, source_kind, status, phrases_json,
+                    confidence, distinct_principals, source_request_id,
+                    upstream_error_preview, sample_preview,
+                    hit_count, shadow_hit_count,
+                    created_at, updated_at, promoted_at, expires_at
+             FROM risk_dynamic_rules
+             ORDER BY CASE status
+                        WHEN 'active' THEN 0
+                        WHEN 'shadow' THEN 1
+                        WHEN 'circuit_broken' THEN 2
+                        ELSE 3
+                      END,
+                      updated_at DESC,
+                      rule_id ASC
+             LIMIT 500",
+            &[],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) if is_undefined_table(&e) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+
+    Ok(rows.iter().map(dynamic_rule_from_pg_row).collect())
+}
+
+async fn load_dynamic_rules_json(d: &P5Deps) -> vm2_store::Result<Vec<Value>> {
+    let rules = load_dynamic_rules(d).await?;
+    Ok(rules
+        .into_iter()
+        .filter_map(|r| serde_json::to_value(r).ok())
+        .collect())
+}
+
+/// `POST /api/panel/refusal-device-blocks` `{ device_id, duration_minutes?, reason? }`.
+async fn device_blocks_post(State(state): State<PanelState>, body: Body) -> Response {
+    let Some(d) = deps(&state) else {
+        return unavailable();
+    };
+    let body = read_json_body_or_empty(body, 16 * 1024).await;
+    let dev = body_text(&body, "device_id");
+    if dev.is_empty() || dev.encode_utf16().count() > 256 {
+        return err(
+            StatusCode::BAD_REQUEST,
+            Some("invalid_request_error"),
+            "invalid_device_id",
+            "device_id 不能为空且长度不能超过 256",
+        );
+    }
+    let duration_mins = match parse_duration_minutes(body.get("duration_minutes")) {
+        Ok(v) => v,
+        Err(msg) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                Some("invalid_request_error"),
+                "invalid_duration_minutes",
+                msg,
+            );
+        }
+    };
+    let raw_reason = body_text(&body, "reason");
+    let reason = if raw_reason.is_empty() {
+        "manual_ban".to_owned()
+    } else {
+        truncate_chars(&raw_reason, 160)
+    };
+    let request_id = {
+        let r = body_text(&body, "request_id");
+        (!r.is_empty()).then_some(r)
+    };
+
+    let now_ms = d.store.now_ms();
+    let now_iso = iso_from_ms(now_ms);
+    let expires_at: Option<String> = duration_mins.map(|m| iso_from_ms(now_ms + m * 60_000));
+
+    let c = match d.store.db().write().await {
+        Ok(c) => c,
+        Err(e) => return store_failed(&e),
+    };
+
+    let existing_key: Option<String> = match c
+        .query_opt(
+            "SELECT device_id
+             FROM refusal_device_blocks
+             WHERE device_id = $1
+                OR (subject_kind = 'device' AND identity_value = $1)
+             ORDER BY last_seen_at DESC
+             LIMIT 1",
+            &[&dev],
+        )
+        .await
+    {
+        Ok(row) => row.map(|r| r.get::<_, String>(0)),
+        Err(e) => return store_failed(&e),
+    };
+
+    let device_key = existing_key.unwrap_or_else(|| dev.clone());
+    if let Err(e) = c
+        .execute(
+            "INSERT INTO refusal_device_blocks (
+                device_id, first_seen_at, last_seen_at, hit_count,
+                source_request_id, fingerprint, reason,
+                subject_kind, identity_value, session_id, violations, expires_at
+             ) VALUES ($1, $2, $2, 0, $3, NULL, $4, 'device', $5, NULL, 1, $6)
+             ON CONFLICT(device_id) DO UPDATE SET
+                last_seen_at = EXCLUDED.last_seen_at,
+                source_request_id = COALESCE(EXCLUDED.source_request_id, refusal_device_blocks.source_request_id),
+                reason = EXCLUDED.reason,
+                expires_at = EXCLUDED.expires_at",
+            &[&device_key, &now_iso, &request_id, &reason, &dev, &expires_at],
+        )
+        .await
+    {
+        return store_failed(&e);
+    }
+
+    d.store
+        .cache()
+        .on_tables_mutated(&["refusal_device_blocks", "refusal_session_blocks"]);
+    snapshot_reply(&d).await
+}
+
+/// `POST /api/panel/refusal-session-blocks` `{ session_id, duration_minutes?, reason? }`.
+async fn session_blocks_post(State(state): State<PanelState>, body: Body) -> Response {
+    let Some(d) = deps(&state) else {
+        return unavailable();
+    };
+    let body = read_json_body_or_empty(body, 16 * 1024).await;
+    let sess = body_text(&body, "session_id");
+    if sess.is_empty() || sess.encode_utf16().count() > 256 {
+        return err(
+            StatusCode::BAD_REQUEST,
+            Some("invalid_request_error"),
+            "invalid_session_id",
+            "session_id 不能为空且长度不能超过 256",
+        );
+    }
+    let duration_mins = match parse_duration_minutes(body.get("duration_minutes")) {
+        Ok(v) => v,
+        Err(msg) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                Some("invalid_request_error"),
+                "invalid_duration_minutes",
+                msg,
+            );
+        }
+    };
+    let raw_reason = body_text(&body, "reason");
+    let reason = if raw_reason.is_empty() {
+        "manual_session_ban".to_owned()
+    } else {
+        truncate_chars(&raw_reason, 160)
+    };
+    let request_id = {
+        let r = body_text(&body, "request_id");
+        (!r.is_empty()).then_some(r)
+    };
+
+    let now_ms = d.store.now_ms();
+    let now_iso = iso_from_ms(now_ms);
+    let expires_at: Option<String> = duration_mins.map(|m| iso_from_ms(now_ms + m * 60_000));
+
+    let subject_key = if sess.starts_with("risk:") {
+        sess.clone()
+    } else {
+        let c = match d.store.db().hot().await {
+            Ok(c) => c,
+            Err(e) => return store_failed(&e),
+        };
+        let existing: Option<String> = match c
+            .query_opt(
+                "SELECT device_id
+                 FROM refusal_device_blocks
+                 WHERE subject_kind = 'session'
+                   AND (session_id = $1 OR identity_value = $1 OR device_id = $1)
+                 ORDER BY last_seen_at DESC
+                 LIMIT 1",
+                &[&sess],
+            )
+            .await
+        {
+            Ok(row) => row.map(|r| r.get::<_, String>(0)),
+            Err(e) => return store_failed(&e),
+        };
+        if let Some(k) = existing {
+            k
+        } else {
+            let usage_row = match c
+                .query_opt(
+                    "SELECT user_id, api_key_id
+                     FROM usage_logs
+                     WHERE session_id = $1 OR scheduler_session_id = $1
+                     ORDER BY created_at DESC
+                     LIMIT 1",
+                    &[&sess],
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return store_failed(&e),
+            };
+            let principal = match usage_row {
+                Some(r) => {
+                    let uid: Option<String> = r.get(0);
+                    let kid: Option<String> = r.get(1);
+                    canonical_principal_from_ids(uid.as_deref(), kid.as_deref())
+                }
+                None => "platform".to_owned(),
+            };
+            risk_subject_key_for(&principal, "session", &sess).unwrap_or_else(|| sess.clone())
+        }
+    };
+
+    {
+        let c = match d.store.db().write().await {
+            Ok(c) => c,
+            Err(e) => return store_failed(&e),
+        };
+        if let Err(e) = c
+            .execute(
+                "INSERT INTO refusal_device_blocks (
+                    device_id, first_seen_at, last_seen_at, hit_count,
+                    source_request_id, fingerprint, reason,
+                    subject_kind, identity_value, session_id, violations, expires_at
+                 ) VALUES ($1, $2, $2, 0, $3, NULL, $4, 'session', $5, $5, 1, $6)
+                 ON CONFLICT(device_id) DO UPDATE SET
+                    last_seen_at = EXCLUDED.last_seen_at,
+                    source_request_id = COALESCE(EXCLUDED.source_request_id, refusal_device_blocks.source_request_id),
+                    reason = EXCLUDED.reason,
+                    expires_at = EXCLUDED.expires_at",
+                &[&subject_key, &now_iso, &request_id, &reason, &sess, &expires_at],
+            )
+            .await
+        {
+            return store_failed(&e);
+        }
+    }
+
+    if expires_at.is_none() && !sess.starts_with("risk:") {
+        let c = match d.store.db().write().await {
+            Ok(c) => c,
+            Err(e) => return store_failed(&e),
+        };
+        if let Err(e) = c
+            .execute(
+                "INSERT INTO refusal_session_blocks (
+                    session_id, first_seen_at, last_seen_at, hit_count, source_request_id, reason
+                 ) VALUES ($1, $2, $2, 0, $3, $4)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                    last_seen_at = EXCLUDED.last_seen_at,
+                    source_request_id = COALESCE(EXCLUDED.source_request_id, refusal_session_blocks.source_request_id),
+                    reason = EXCLUDED.reason",
+                &[&sess, &now_iso, &request_id, &reason],
+            )
+            .await
+        {
+            return store_failed(&e);
+        }
+    } else if expires_at.is_some() && !sess.starts_with("risk:") {
+        if let Err(e) = d.risk.session_remove(&sess).await {
+            return store_failed(&e);
+        }
+    }
+
+    d.store
+        .cache()
+        .on_tables_mutated(&["refusal_device_blocks", "refusal_session_blocks"]);
+    snapshot_reply(&d).await
+}
+
+fn normalize_manual_rule_phrases(raw: &[Value]) -> Result<Vec<String>, &'static str> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw {
+        let Some(s) = item.as_str() else {
+            return Err("phrases 必须全部是字符串");
+        };
+        let trimmed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().filter(|c| !c.is_whitespace()).count() < 2 {
+            return Err("每条规则短语至少需要 2 个非空白字符");
+        }
+        let lower = trimmed.to_lowercase();
+        if seen.insert(lower) {
+            out.push(trimmed);
+        }
+    }
+    if out.is_empty() {
+        return Err("phrases 不能为空");
+    }
+    if out.len() > 32 {
+        return Err("单条动态规则最多包含 32 个短语");
+    }
+    Ok(out)
+}
+
+fn make_manual_rule_id(category: &str, phrases: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(category.as_bytes());
+    hasher.update(b"\n");
+    for p in phrases {
+        hasher.update(p.to_lowercase().as_bytes());
+        hasher.update(b"\n");
+    }
+    let hex_digest = hex::encode(hasher.finalize());
+    format!("dyn_manual_{}", &hex_digest[..16])
+}
+
+/// `POST /api/panel/risk/dynamic-rules`:
+/// `set_status` / `delete` / `clear` / `create`.
+async fn dynamic_rules_post(State(state): State<PanelState>, body: Body) -> Response {
+    let Some(d) = deps(&state) else {
+        return unavailable();
+    };
+    let body = read_json_body_or_empty(body, 64 * 1024).await;
+    let op = body_text(&body, "op");
+    let now_iso = iso_from_ms(d.store.now_ms());
+
+    match op.as_str() {
+        "set_status" => {
+            let rule_id = body_text(&body, "rule_id");
+            let status = body_text(&body, "status");
+            if rule_id.is_empty() {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    Some("invalid_request_error"),
+                    "invalid_rule_id",
+                    "rule_id 不能为空",
+                );
+            }
+            if !matches!(status.as_str(), "active" | "shadow" | "disabled") {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    Some("invalid_request_error"),
+                    "invalid_status",
+                    "status 必须是 active、shadow 或 disabled",
+                );
+            }
+            let c = match d.store.db().write().await {
+                Ok(c) => c,
+                Err(e) => return store_failed(&e),
+            };
+            let affected = match c
+                .execute(
+                    "UPDATE risk_dynamic_rules
+                     SET status = $2,
+                         updated_at = $3,
+                         promoted_at = CASE
+                             WHEN $2 = 'active' AND promoted_at IS NULL THEN $3
+                             ELSE promoted_at
+                         END
+                     WHERE rule_id = $1",
+                    &[&rule_id, &status, &now_iso],
+                )
+                .await
+            {
+                Ok(n) => n,
+                Err(e) if is_undefined_table(&e) => 0,
+                Err(e) => return store_failed(&e),
+            };
+            if affected == 0 {
+                return err(
+                    StatusCode::NOT_FOUND,
+                    Some("not_found_error"),
+                    "dynamic_rule_not_found",
+                    "动态规则不存在",
+                );
+            }
+        }
+        "delete" => {
+            let rule_id = body_text(&body, "rule_id");
+            if rule_id.is_empty() {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    Some("invalid_request_error"),
+                    "invalid_rule_id",
+                    "rule_id 不能为空",
+                );
+            }
+            let c = match d.store.db().write().await {
+                Ok(c) => c,
+                Err(e) => return store_failed(&e),
+            };
+            let affected = match c
+                .execute(
+                    "DELETE FROM risk_dynamic_rules WHERE rule_id = $1",
+                    &[&rule_id],
+                )
+                .await
+            {
+                Ok(n) => n,
+                Err(e) if is_undefined_table(&e) => 0,
+                Err(e) => return store_failed(&e),
+            };
+            if affected == 0 {
+                return err(
+                    StatusCode::NOT_FOUND,
+                    Some("not_found_error"),
+                    "dynamic_rule_not_found",
+                    "动态规则不存在",
+                );
+            }
+        }
+        "clear" => {
+            if !confirmed(&body) {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    Some("invalid_request_error"),
+                    "confirm_required",
+                    "清空动态规则须 confirm: true",
+                );
+            }
+            let c = match d.store.db().write().await {
+                Ok(c) => c,
+                Err(e) => return store_failed(&e),
+            };
+            if let Err(e) = c.execute("DELETE FROM risk_dynamic_rules", &[]).await {
+                if !is_undefined_table(&e) {
+                    return store_failed(&e);
+                }
+            }
+        }
+        "create" => {
+            let category = body_text(&body, "category");
+            if !matches!(category.as_str(), "distill" | "nsfw" | "malicious") {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    Some("invalid_request_error"),
+                    "invalid_category",
+                    "category 必须是 distill、nsfw 或 malicious",
+                );
+            }
+            let status = {
+                let s = body_text(&body, "status");
+                if s.is_empty() {
+                    "active".to_owned()
+                } else if matches!(s.as_str(), "active" | "shadow") {
+                    s
+                } else {
+                    return err(
+                        StatusCode::BAD_REQUEST,
+                        Some("invalid_request_error"),
+                        "invalid_status",
+                        "新建规则 status 必须是 active 或 shadow",
+                    );
+                }
+            };
+            let Some(raw_phrases) = body.get("phrases").and_then(Value::as_array) else {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    Some("invalid_request_error"),
+                    "invalid_phrases",
+                    "phrases 必须是非空字符串数组",
+                );
+            };
+            let phrases = match normalize_manual_rule_phrases(raw_phrases) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return err(
+                        StatusCode::BAD_REQUEST,
+                        Some("invalid_request_error"),
+                        "invalid_phrases",
+                        msg,
+                    );
+                }
+            };
+            let rule_id = make_manual_rule_id(&category, &phrases);
+            let phrases_json = serde_json::to_string(&phrases).unwrap_or_else(|_| "[]".to_owned());
+            let sample_preview = truncate_chars(&phrases.join(" | "), 160);
+            let promoted_at = (status == "active").then(|| now_iso.clone());
+            let c = match d.store.db().write().await {
+                Ok(c) => c,
+                Err(e) => return store_failed(&e),
+            };
+            if let Err(e) = c
+                .execute(
+                    "INSERT INTO risk_dynamic_rules (
+                        rule_id, category, source_kind, status, phrases_json,
+                        confidence, distinct_principals, sample_preview,
+                        created_at, updated_at, promoted_at
+                     ) VALUES ($1, $2, 'manual', $3, $4, 1.0, 1, $5, $6, $6, $7)
+                     ON CONFLICT(rule_id) DO UPDATE SET
+                        status = EXCLUDED.status,
+                        phrases_json = EXCLUDED.phrases_json,
+                        sample_preview = EXCLUDED.sample_preview,
+                        updated_at = EXCLUDED.updated_at,
+                        promoted_at = COALESCE(risk_dynamic_rules.promoted_at, EXCLUDED.promoted_at)",
+                    &[
+                        &rule_id,
+                        &category,
+                        &status,
+                        &phrases_json,
+                        &sample_preview,
+                        &now_iso,
+                        &promoted_at,
+                    ],
+                )
+                .await
+            {
+                return store_failed(&e);
+            }
+        }
+        _ => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                Some("invalid_request_error"),
+                "invalid_op",
+                "op 必须是 set_status、delete、clear 或 create",
+            );
+        }
+    }
+
+    d.store
+        .cache()
+        .on_tables_mutated(&["refusal_guards", "settings"]);
+    let dynamic_rules = match load_dynamic_rules_json(&d).await {
+        Ok(v) => v,
+        Err(e) => return store_failed(&e),
+    };
+    json(
+        StatusCode::OK,
+        &ok(json!({
+            "dynamic_rules_count": dynamic_rules.len(),
+            "dynamic_rules": dynamic_rules,
+        })),
+    )
+}
+
+#[derive(Clone, Debug)]
+struct UsageRiskRow {
+    request_id: Option<String>,
+    created_at: String,
+    model: Option<String>,
+    status: Option<i32>,
+    upstream_status: Option<i32>,
+    attempt_count: Option<i32>,
+    via: Option<String>,
+    final_state: Option<String>,
+    stop_reason: Option<String>,
+    error_code: Option<String>,
+    error_message: Option<String>,
+    upstream_400_message: Option<String>,
+    intercept: Option<String>,
+    jev_state: Option<String>,
+    device_id: Option<String>,
+    session_id: Option<String>,
+    user_id: Option<String>,
+    api_key_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ClassifiedRiskRow {
+    stage: &'static str,
+    category: String,
+    category_label: String,
+    auto_rule_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct AggregatedDeviceBanState {
+    active: bool,
+    subject_key: Option<String>,
+    violations: i64,
+    tier_label: Option<String>,
+    expires_at: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct AggregatedSessionBanState {
+    active: bool,
+    expires_at: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct AggregatedRiskCluster {
+    cluster_id: String,
+    stage: &'static str,
+    category: String,
+    category_label: String,
+    hit_count: u64,
+    first_seen_at: String,
+    last_seen_at: String,
+    sample_request_id: Option<String>,
+    ban_reason: Option<String>,
+    content_preview: Option<String>,
+    upstream_error_message: Option<String>,
+    device_id: Option<String>,
+    device_ban: Option<AggregatedDeviceBanState>,
+    session_id: Option<String>,
+    session_ban: Option<AggregatedSessionBanState>,
+    auto_rule_id: Option<String>,
+    auto_rule_status: Option<String>,
+    model: Option<String>,
+    user_label: Option<String>,
+}
+
+struct EnrichedRiskEvent {
+    row: UsageRiskRow,
+    classified: ClassifiedRiskRow,
+    ban_reason: Option<String>,
+    upstream_error_message: Option<String>,
+    content_preview: Option<String>,
+    device_ban: Option<AggregatedDeviceBanState>,
+    session_ban: Option<AggregatedSessionBanState>,
+    auto_rule_status: Option<String>,
+    user_label: Option<String>,
+}
+
+fn category_label_for(cat: &str) -> &'static str {
+    match cat {
+        "session_block" => "会话封禁",
+        "device_block" => "设备封禁",
+        "refusal_similar" => "相似内容拦截",
+        "refusal_guard" => "拒答指纹",
+        "distill" => "模型蒸馏",
+        "nsfw" => "NSFW 内容",
+        "malicious" => "恶意攻击",
+        "auto_rule" => "动态规则",
+        "hard_rule" => "硬规则拦截",
+        "jev" => "JEV 语义审核",
+        "upstream_refusal" => "上游拒答",
+        "upstream_400_exempt" => "上游 400（已豁免）",
+        _ => "风控拦截",
+    }
+}
+
+fn extract_auto_rule_tag(msg: &str) -> Option<(String, Option<String>)> {
+    let idx = msg.find(": auto_")?;
+    let rest = &msg[idx + 2..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(rest.len());
+    let tag = &rest[..end];
+    let category = tag
+        .strip_prefix("auto_")
+        .unwrap_or(tag)
+        .trim()
+        .to_ascii_lowercase();
+    let cat = if category.is_empty() {
+        "auto_rule".to_owned()
+    } else {
+        category
+    };
+    let rule_id = rest[end..]
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.split(')').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some((cat, rule_id))
+}
+
+fn extract_colon_category(msg: &str) -> Option<String> {
+    let (_, rhs) = msg.split_once(':')?;
+    let trimmed = rhs.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first = trimmed
+        .split(['。', '（', '(', '\n'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    if first.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(first, 48))
+    }
+}
+
+fn classify_risk_usage_row(row: &UsageRiskRow) -> Option<ClassifiedRiskRow> {
+    let via = row.via.as_deref().unwrap_or("");
+    let err_code = row.error_code.as_deref().unwrap_or("");
+    let err_msg = row.error_message.as_deref().unwrap_or("");
+    let final_state = row.final_state.as_deref().unwrap_or("");
+    let stop_reason = row.stop_reason.as_deref().unwrap_or("");
+    let intercept = row.intercept.as_deref().unwrap_or("");
+    let jev_state = row.jev_state.as_deref().unwrap_or("");
+
+    if via == "traffic-guard" {
+        return None;
+    }
+
+    if via == "refusal-guard"
+        || err_code == "refusal_guard"
+        || intercept == "refusal_guard"
+        || matches!(
+            final_state,
+            "refusal_guard" | "refusal_device" | "refusal_session" | "refusal_similar"
+        )
+    {
+        let category = if final_state == "refusal_session" || err_msg.contains("会话") {
+            "session_block"
+        } else if final_state == "refusal_device" || err_msg.contains("设备") {
+            "device_block"
+        } else if final_state == "refusal_similar" || err_msg.contains("相似") {
+            "refusal_similar"
+        } else {
+            "refusal_guard"
+        };
+        return Some(ClassifiedRiskRow {
+            stage: "tier1_refusal",
+            category: category.to_owned(),
+            category_label: category_label_for(category).to_owned(),
+            auto_rule_id: None,
+        });
+    }
+
+    if matches!(err_code, "policy_blocked" | "distill_blocked") && err_msg.contains(": auto_") {
+        let (cat, rule_id) =
+            extract_auto_rule_tag(err_msg).unwrap_or_else(|| ("auto_rule".to_owned(), None));
+        let label = format!("自动规则 · {}", category_label_for(&cat));
+        return Some(ClassifiedRiskRow {
+            stage: "tier2_auto",
+            category: cat,
+            category_label: label,
+            auto_rule_id: rule_id,
+        });
+    }
+
+    let is_jev_msg = err_msg.contains("决策模型")
+        || err_msg.starts_with("请求被协议拦截: distill")
+        || err_msg.starts_with("请求被协议拦截: nsfw")
+        || err_msg.starts_with("请求被协议拦截: malicious")
+        || err_msg.starts_with("请求被协议拦截: jailbreak")
+        || err_msg.starts_with("请求被协议拦截: abuse")
+        || err_msg.starts_with("请求被协议拦截: self_harm");
+    if via == "jev"
+        || (matches!(err_code, "policy_blocked" | "distill_blocked") && is_jev_msg)
+        || (jev_state == "blocked"
+            && !matches!(via, "hard-regex" | "distill-detect" | "refusal-guard"))
+    {
+        let raw_cat = extract_colon_category(err_msg).unwrap_or_else(|| "jev".to_owned());
+        let cat_lower = raw_cat.to_ascii_lowercase();
+        let (cat, label) = if cat_lower.contains("distill") {
+            (
+                "distill".to_owned(),
+                category_label_for("distill").to_owned(),
+            )
+        } else if cat_lower.contains("nsfw") {
+            ("nsfw".to_owned(), category_label_for("nsfw").to_owned())
+        } else if cat_lower.contains("malicious") {
+            (
+                "malicious".to_owned(),
+                category_label_for("malicious").to_owned(),
+            )
+        } else if raw_cat.starts_with("决策模型") {
+            ("jev".to_owned(), "JEV 决策模型".to_owned())
+        } else {
+            (cat_lower, raw_cat)
+        };
+        return Some(ClassifiedRiskRow {
+            stage: "tier3_jev",
+            category: cat,
+            category_label: label,
+            auto_rule_id: None,
+        });
+    }
+
+    if matches!(via, "hard-regex" | "distill-detect")
+        || matches!(err_code, "policy_blocked" | "distill_blocked")
+        || matches!(final_state, "policy_blocked" | "distill_blocked")
+    {
+        let (cat, label) = if via == "distill-detect" || err_code == "distill_blocked" {
+            (
+                "distill".to_owned(),
+                category_label_for("distill").to_owned(),
+            )
+        } else {
+            let sub = extract_colon_category(err_msg).unwrap_or_else(|| "hard_rule".to_owned());
+            let label = if sub == "hard_rule" {
+                category_label_for("hard_rule").to_owned()
+            } else {
+                sub.clone()
+            };
+            (sub, label)
+        };
+        return Some(ClassifiedRiskRow {
+            stage: "tier2_hard",
+            category: cat,
+            category_label: label,
+            auto_rule_id: None,
+        });
+    }
+
+    let is_local_non_upstream = matches!(
+        via,
+        "pre-dispatch"
+            | "warmup-intercept"
+            | "health-probe"
+            | "refusal-guard"
+            | "hard-regex"
+            | "distill-detect"
+            | "jev"
+    );
+    if !is_local_non_upstream && (final_state == "refusal" || stop_reason == "refusal") {
+        return Some(ClassifiedRiskRow {
+            stage: "upstream_400_refusal",
+            category: "upstream_refusal".to_owned(),
+            category_label: category_label_for("upstream_refusal").to_owned(),
+            auto_rule_id: None,
+        });
+    }
+
+    if !is_local_non_upstream
+        && (row.status == Some(400) || row.upstream_status == Some(400))
+        && (row.upstream_400_message.is_some()
+            || row.attempt_count.unwrap_or(0) > 0
+            || final_state == "rejected")
+    {
+        return Some(ClassifiedRiskRow {
+            stage: "upstream_400_exempt",
+            category: "upstream_400_exempt".to_owned(),
+            category_label: category_label_for("upstream_400_exempt").to_owned(),
+            auto_rule_id: None,
+        });
+    }
+
+    None
+}
+
+fn matches_risk_source(stage: &str, source: &str) -> bool {
+    match source {
+        "" | "all" => true,
+        "upstream_400_refusal" => stage == "upstream_400_refusal",
+        "upstream_400_other" => stage == "upstream_400_exempt",
+        "tier1" => stage == "tier1_refusal",
+        "tier2" => matches!(stage, "tier2_hard" | "tier2_auto"),
+        "tier3" => stage == "tier3_jev",
+        _ => false,
+    }
+}
+
+fn normalize_cluster_reason(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for word in trimmed.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let clean = word.trim_matches(|c: char| c == ',' || c == '.');
+        if clean.starts_with("req_") && clean.len() >= 10 {
+            out.push_str("{req}");
+        } else {
+            out.push_str(&word.to_lowercase());
+        }
+    }
+    out
+}
+
+fn event_matches_query(ev: &EnrichedRiskEvent, q_lower: &str) -> bool {
+    if q_lower.is_empty() {
+        return true;
+    }
+    let fields: [Option<&str>; 13] = [
+        ev.row.device_id.as_deref(),
+        ev.row.session_id.as_deref(),
+        ev.row.user_id.as_deref(),
+        ev.row.api_key_id.as_deref(),
+        ev.user_label.as_deref(),
+        Some(ev.classified.category.as_str()),
+        Some(ev.classified.category_label.as_str()),
+        ev.classified.auto_rule_id.as_deref(),
+        ev.ban_reason.as_deref(),
+        ev.upstream_error_message.as_deref(),
+        ev.content_preview.as_deref(),
+        ev.row.model.as_deref(),
+        ev.row.request_id.as_deref(),
+    ];
+    fields
+        .into_iter()
+        .flatten()
+        .any(|f| f.to_lowercase().contains(q_lower))
+}
+
+fn extract_evidence_preview(
+    summary_json: Option<&str>,
+    debug_json: Option<&str>,
+) -> Option<String> {
+    for raw in [summary_json, debug_json].into_iter().flatten() {
+        if let Ok(v) = serde_json::from_str::<Value>(raw) {
+            for key in [
+                "preview",
+                "content_preview",
+                "prompt_preview",
+                "text",
+                "error_message",
+            ] {
+                if let Some(s) = v
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(truncate_chars(s, 160));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn aggregate_risk_clusters(
+    events: Vec<EnrichedRiskEvent>,
+    limit: usize,
+    raw_cap_hit: bool,
+) -> (u64, bool, Vec<AggregatedRiskCluster>) {
+    let mut map: HashMap<(String, String, String, String), AggregatedRiskCluster> = HashMap::new();
+    for ev in events {
+        let reason_raw = ev
+            .upstream_error_message
+            .as_deref()
+            .or(ev.ban_reason.as_deref())
+            .unwrap_or("");
+        let norm_reason = normalize_cluster_reason(reason_raw);
+        let subject = ev
+            .row
+            .device_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| ev.row.session_id.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or("")
+            .to_owned();
+        let key = (
+            ev.classified.stage.to_owned(),
+            ev.classified.category.clone(),
+            norm_reason,
+            subject,
+        );
+        match map.get_mut(&key) {
+            Some(c) => {
+                c.hit_count += 1;
+                if ev.row.created_at < c.first_seen_at {
+                    c.first_seen_at = ev.row.created_at.clone();
+                }
+                if ev.row.created_at >= c.last_seen_at {
+                    c.last_seen_at = ev.row.created_at.clone();
+                    if ev.row.request_id.is_some() {
+                        c.sample_request_id = ev.row.request_id;
+                    }
+                    if ev.ban_reason.is_some() {
+                        c.ban_reason = ev.ban_reason;
+                    }
+                    if ev.upstream_error_message.is_some() {
+                        c.upstream_error_message = ev.upstream_error_message;
+                    }
+                    if ev.content_preview.is_some() {
+                        c.content_preview = ev.content_preview;
+                    }
+                    if ev.device_ban.is_some() {
+                        c.device_ban = ev.device_ban;
+                    }
+                    if ev.session_ban.is_some() {
+                        c.session_ban = ev.session_ban;
+                    }
+                    if ev.classified.auto_rule_id.is_some() {
+                        c.auto_rule_id = ev.classified.auto_rule_id;
+                    }
+                    if ev.auto_rule_status.is_some() {
+                        c.auto_rule_status = ev.auto_rule_status;
+                    }
+                    if ev.row.model.is_some() {
+                        c.model = ev.row.model;
+                    }
+                    if ev.user_label.is_some() {
+                        c.user_label = ev.user_label;
+                    }
+                } else {
+                    if c.content_preview.is_none() {
+                        c.content_preview = ev.content_preview;
+                    }
+                    if c.upstream_error_message.is_none() {
+                        c.upstream_error_message = ev.upstream_error_message;
+                    }
+                    if c.device_ban.is_none() {
+                        c.device_ban = ev.device_ban;
+                    }
+                    if c.session_ban.is_none() {
+                        c.session_ban = ev.session_ban;
+                    }
+                    if c.auto_rule_status.is_none() {
+                        c.auto_rule_status = ev.auto_rule_status;
+                    }
+                    if c.user_label.is_none() {
+                        c.user_label = ev.user_label;
+                    }
+                }
+            }
+            None => {
+                let mut hasher = Sha256::new();
+                for part in [&key.0, &key.1, &key.2, &key.3] {
+                    hasher.update(part.as_bytes());
+                    hasher.update(b"\x1f");
+                }
+                let cluster_id = format!("clu_{}", &hex::encode(hasher.finalize())[..16]);
+                map.insert(
+                    key,
+                    AggregatedRiskCluster {
+                        cluster_id,
+                        stage: ev.classified.stage,
+                        category: ev.classified.category,
+                        category_label: ev.classified.category_label,
+                        hit_count: 1,
+                        first_seen_at: ev.row.created_at.clone(),
+                        last_seen_at: ev.row.created_at,
+                        sample_request_id: ev.row.request_id,
+                        ban_reason: ev.ban_reason,
+                        content_preview: ev.content_preview,
+                        upstream_error_message: ev.upstream_error_message,
+                        device_id: ev.row.device_id,
+                        device_ban: ev.device_ban,
+                        session_id: ev.row.session_id,
+                        session_ban: ev.session_ban,
+                        auto_rule_id: ev.classified.auto_rule_id,
+                        auto_rule_status: ev.auto_rule_status,
+                        model: ev.row.model,
+                        user_label: ev.user_label,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut clusters: Vec<AggregatedRiskCluster> = map.into_values().collect();
+    clusters.sort_by(|a, b| {
+        b.last_seen_at
+            .cmp(&a.last_seen_at)
+            .then_with(|| b.hit_count.cmp(&a.hit_count))
+            .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+    });
+    let total_events: u64 = clusters.iter().map(|c| c.hit_count).sum();
+    let truncated = raw_cap_hit || clusters.len() > limit;
+    clusters.truncate(limit);
+    (total_events, truncated, clusters)
+}
+
+fn usage_risk_row_from_pg_row(r: &tokio_postgres::Row) -> UsageRiskRow {
+    UsageRiskRow {
+        request_id: r.get(0),
+        created_at: r.get(1),
+        model: r.get(2),
+        status: r.get(3),
+        upstream_status: r.get(4),
+        attempt_count: r.get(5),
+        via: r.get(6),
+        final_state: r.get(7),
+        stop_reason: r.get(8),
+        error_code: r.get(9),
+        error_message: r.get(10),
+        upstream_400_message: r.get(11),
+        intercept: r.get(12),
+        jev_state: r.get(13),
+        device_id: r.get(14),
+        session_id: r.get(15),
+        user_id: r.get(16),
+        api_key_id: r.get(17),
+    }
+}
+
+/// `GET /api/panel/risk/aggregated-logs?since=...&source=...&q=...&limit=...`.
+async fn aggregated_logs_get(
+    State(state): State<PanelState>,
+    Extension(meta): Extension<RequestMeta>,
+) -> Response {
+    let Some(d) = deps(&state) else {
+        return unavailable();
+    };
+    let query = crate::usage::Query::from_meta(&meta);
+    let now_ms = d.store.now_ms();
+    let now_iso = iso_from_ms(now_ms);
+
+    let since_iso = match query.non_empty("since") {
+        Some(raw) => match parse_date_ms(raw) {
+            Some(ms) => iso_from_ms(ms),
+            None => {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    Some("invalid_request_error"),
+                    "invalid_since",
+                    "since 参数必须是有效 ISO 时间或时间戳",
+                );
+            }
+        },
+        None => shanghai_today_start_iso(now_ms),
+    };
+
+    let source = query.non_empty("source").unwrap_or("all");
+    if !matches!(
+        source,
+        "all" | "upstream_400_refusal" | "upstream_400_other" | "tier1" | "tier2" | "tier3"
+    ) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            Some("invalid_request_error"),
+            "invalid_source",
+            "source 参数无效",
+        );
+    }
+
+    let limit = match query.non_empty("limit") {
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(n) if n > 0 => (n as usize).clamp(1, 300),
+            _ => {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    Some("invalid_request_error"),
+                    "invalid_limit",
+                    "limit 必须是正整数",
+                );
+            }
+        },
+        None => 100,
+    };
+    let q_lower = query
+        .non_empty("q")
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+
+    let heavy = match d.store.db().heavy().await {
+        Ok(c) => c,
+        Err(e) => return store_failed(&e),
+    };
+    let pg_rows = match heavy
+        .query(
+            "SELECT request_id, created_at,
+                    COALESCE(NULLIF(requested_model, ''), NULLIF(model, '')) AS model,
+                    status, upstream_status, attempt_count, via, final_state,
+                    stop_reason, error_code, error_message, upstream_400_message,
+                    intercept, jev_state,
+                    NULLIF(inbound_device_id, '') AS device_id,
+                    COALESCE(NULLIF(session_id, ''), NULLIF(scheduler_session_id, '')) AS session_id,
+                    NULLIF(user_id, '') AS user_id,
+                    NULLIF(api_key_id, '') AS api_key_id
+             FROM usage_logs
+             WHERE created_at >= $1
+               AND (
+                    status = 400
+                 OR upstream_status = 400
+                 OR via IN ('refusal-guard', 'hard-regex', 'distill-detect', 'jev')
+                 OR error_code IN ('refusal_guard', 'policy_blocked', 'distill_blocked')
+                 OR jev_state = 'blocked'
+                 OR final_state IN ('refusal', 'refusal_guard', 'refusal_device', 'refusal_session', 'refusal_similar', 'policy_blocked', 'distill_blocked')
+                 OR stop_reason = 'refusal'
+               )
+             ORDER BY created_at DESC
+             LIMIT $2",
+            &[&since_iso, &AGGREGATED_LOGS_ROW_CAP],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => return store_failed(&e),
+    };
+
+    let raw_cap_hit = pg_rows.len() as i64 >= AGGREGATED_LOGS_ROW_CAP;
+    let mut candidates: Vec<(UsageRiskRow, ClassifiedRiskRow)> = Vec::new();
+    let mut user_ids: HashSet<String> = HashSet::new();
+    let mut key_ids: HashSet<String> = HashSet::new();
+    let mut req_ids: HashSet<String> = HashSet::new();
+
+    for r in pg_rows {
+        let row = usage_risk_row_from_pg_row(&r);
+        let Some(classified) = classify_risk_usage_row(&row) else {
+            continue;
+        };
+        if !matches_risk_source(classified.stage, source) {
+            continue;
+        }
+        if let Some(uid) = row.user_id.as_deref() {
+            user_ids.insert(uid.to_owned());
+        }
+        if let Some(kid) = row.api_key_id.as_deref() {
+            key_ids.insert(kid.to_owned());
+        }
+        if let Some(rid) = row.request_id.as_deref() {
+            req_ids.insert(rid.to_owned());
+        }
+        candidates.push((row, classified));
+    }
+
+    if candidates.is_empty() {
+        return json(
+            StatusCode::OK,
+            &ok(json!({
+                "since": since_iso,
+                "total_events": 0,
+                "truncated": false,
+                "clusters": [],
+            })),
+        );
+    }
+
+    let mut user_names: HashMap<String, String> = HashMap::new();
+    if !user_ids.is_empty() {
+        let uids: Vec<String> = user_ids.into_iter().collect();
+        if let Ok(rows) = heavy
+            .query(
+                "SELECT id, COALESCE(NULLIF(username, ''), NULLIF(email, ''), id) FROM users WHERE id = ANY($1::text[])",
+                &[&uids],
+            )
+            .await
+        {
+            for r in rows {
+                user_names.insert(r.get(0), r.get(1));
+            }
+        }
+    }
+
+    let mut key_names: HashMap<String, String> = HashMap::new();
+    if !key_ids.is_empty() {
+        let kids: Vec<String> = key_ids.into_iter().collect();
+        if let Ok(rows) = heavy
+            .query(
+                "SELECT id, COALESCE(NULLIF(name, ''), id) FROM api_keys WHERE id = ANY($1::text[])",
+                &[&kids],
+            )
+            .await
+        {
+            for r in rows {
+                key_names.insert(r.get(0), r.get(1));
+            }
+        }
+    }
+
+    let mut evidence_previews: HashMap<String, String> = HashMap::new();
+    if !req_ids.is_empty() {
+        let rids: Vec<String> = req_ids.into_iter().collect();
+        if let Ok(rows) = heavy
+            .query(
+                "SELECT request_id, summary_json, debug_json FROM refusal_evidence_logs WHERE request_id = ANY($1::text[])",
+                &[&rids],
+            )
+            .await
+        {
+            for r in rows {
+                let rid: String = r.get(0);
+                let s: Option<String> = r.get(1);
+                let dbg: Option<String> = r.get(2);
+                if let Some(p) = extract_evidence_preview(s.as_deref(), dbg.as_deref()) {
+                    evidence_previews.insert(rid, p);
+                }
+            }
+        }
+    }
+
+    let device_blocks = match d.store.refusal_device_blocks().list(None).await {
+        Ok(v) => v,
+        Err(e) => return store_failed(&e),
+    };
+    let session_blocks = match d.store.refusal_session_blocks().list(None).await {
+        Ok(v) => v,
+        Err(e) => return store_failed(&e),
+    };
+    let guards = match d.store.refusal_guards().list(None).await {
+        Ok(v) => v,
+        Err(e) => return store_failed(&e),
+    };
+    let cooldowns = d
+        .store
+        .policy_device_cooldowns()
+        .list_active(None)
+        .await
+        .unwrap_or_default();
+    let dynamic_rules = match load_dynamic_rules(&d).await {
+        Ok(v) => v,
+        Err(e) => return store_failed(&e),
+    };
+
+    let mut device_ban_by_key = HashMap::new();
+    let mut session_ban_by_key = HashMap::new();
+    for rec in device_blocks {
+        if rec.subject_kind == "session" {
+            let k1 = rec.device_id.clone();
+            let k2 = rec.session_id.clone().unwrap_or_default();
+            let k3 = rec.identity_value.clone();
+            session_ban_by_key.insert(k1, rec.clone());
+            if !k2.is_empty() {
+                session_ban_by_key.insert(k2, rec.clone());
+            }
+            if !k3.is_empty() {
+                session_ban_by_key.insert(k3, rec);
+            }
+        } else {
+            let k1 = rec.device_id.clone();
+            let k2 = rec.identity_value.clone();
+            device_ban_by_key.insert(k1, rec.clone());
+            if !k2.is_empty() {
+                device_ban_by_key.insert(k2, rec);
+            }
+        }
+    }
+    let mut perm_session_by_id = HashMap::new();
+    for rec in session_blocks {
+        perm_session_by_id.insert(rec.session_id.clone(), rec);
+    }
+    let mut guard_preview_by_req = HashMap::new();
+    for g in guards {
+        if let (Some(rid), Some(prev)) = (g.source_request_id, g.preview) {
+            if !rid.is_empty() && !prev.is_empty() {
+                guard_preview_by_req.insert(rid, truncate_chars(&prev, 160));
+            }
+        }
+    }
+    let mut cooldown_by_dev = HashMap::new();
+    for cd in cooldowns {
+        cooldown_by_dev.insert(cd.device_id.clone(), cd);
+    }
+    let mut dyn_by_id = HashMap::new();
+    for dr in dynamic_rules {
+        dyn_by_id.insert(dr.rule_id.clone(), dr);
+    }
+
+    let mut enriched = Vec::with_capacity(candidates.len());
+    for (row, classified) in candidates {
+        let principal =
+            canonical_principal_from_ids(row.user_id.as_deref(), row.api_key_id.as_deref());
+
+        let user_label = row
+            .user_id
+            .as_deref()
+            .and_then(|uid| user_names.get(uid).cloned())
+            .or_else(|| {
+                row.api_key_id
+                    .as_deref()
+                    .and_then(|kid| key_names.get(kid).cloned())
+            })
+            .or_else(|| row.user_id.clone())
+            .or_else(|| row.api_key_id.clone());
+
+        let device_ban = row.device_id.as_deref().and_then(|dev| {
+            let hashed = risk_subject_key_for(&principal, "device", dev);
+            if let Some(rec) = hashed
+                .as_deref()
+                .and_then(|k| device_ban_by_key.get(k))
+                .or_else(|| device_ban_by_key.get(dev))
+            {
+                let exp = rec
+                    .expires_at
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let active = exp.as_deref().is_none_or(|e| e > now_iso.as_str());
+                let tier_label = if exp.is_none() {
+                    Some("永久封禁".to_owned())
+                } else {
+                    Some(format!("L{}", rec.violations.max(1)))
+                };
+                return Some(AggregatedDeviceBanState {
+                    active,
+                    subject_key: Some(rec.device_id.clone()),
+                    violations: rec.violations,
+                    tier_label,
+                    expires_at: exp,
+                    reason: rec.reason.clone(),
+                });
+            }
+            if let Some(cd) = hashed
+                .as_deref()
+                .and_then(|k| cooldown_by_dev.get(k))
+                .or_else(|| cooldown_by_dev.get(dev))
+            {
+                let active = cd.cooldown_expires_at.as_str() > now_iso.as_str();
+                return Some(AggregatedDeviceBanState {
+                    active,
+                    subject_key: Some(cd.device_id.clone()),
+                    violations: cd.strike_count.max(1),
+                    tier_label: Some("冷却中".to_owned()),
+                    expires_at: Some(cd.cooldown_expires_at.clone()),
+                    reason: cd.last_reason.clone().or_else(|| cd.last_category.clone()),
+                });
+            }
+            None
+        });
+
+        let session_ban = row.session_id.as_deref().and_then(|sess| {
+            if let Some(perm) = perm_session_by_id.get(sess) {
+                return Some(AggregatedSessionBanState {
+                    active: true,
+                    expires_at: None,
+                    reason: perm.reason.clone(),
+                });
+            }
+            let hashed = risk_subject_key_for(&principal, "session", sess);
+            if let Some(rec) = hashed
+                .as_deref()
+                .and_then(|k| session_ban_by_key.get(k))
+                .or_else(|| session_ban_by_key.get(sess))
+            {
+                let exp = rec
+                    .expires_at
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let active = exp.as_deref().is_none_or(|e| e > now_iso.as_str());
+                return Some(AggregatedSessionBanState {
+                    active,
+                    expires_at: exp,
+                    reason: rec.reason.clone(),
+                });
+            }
+            None
+        });
+
+        let dyn_rule = classified
+            .auto_rule_id
+            .as_deref()
+            .and_then(|rid| dyn_by_id.get(rid));
+        let auto_rule_status = dyn_rule.map(|dr| dr.status.clone());
+
+        let content_preview = row
+            .request_id
+            .as_deref()
+            .and_then(|rid| guard_preview_by_req.get(rid).cloned())
+            .or_else(|| {
+                row.session_id
+                    .as_deref()
+                    .and_then(|sid| perm_session_by_id.get(sid))
+                    .and_then(|sb| sb.preview.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_chars(s, 160))
+            })
+            .or_else(|| {
+                dyn_rule
+                    .and_then(|dr| dr.sample_preview.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_chars(s, 160))
+            })
+            .or_else(|| {
+                row.request_id
+                    .as_deref()
+                    .and_then(|rid| evidence_previews.get(rid).cloned())
+            });
+
+        let upstream_error_message = row
+            .upstream_400_message
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        let ban_reason = row
+            .error_message
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| upstream_error_message.clone());
+
+        let ev = EnrichedRiskEvent {
+            row,
+            classified,
+            ban_reason,
+            upstream_error_message,
+            content_preview,
+            device_ban,
+            session_ban,
+            auto_rule_status,
+            user_label,
+        };
+        if event_matches_query(&ev, &q_lower) {
+            enriched.push(ev);
+        }
+    }
+
+    let (total_events, truncated, clusters) = aggregate_risk_clusters(enriched, limit, raw_cap_hit);
+    json(
+        StatusCode::OK,
+        &ok(json!({
+            "since": since_iso,
+            "total_events": total_events,
+            "truncated": truncated,
+            "clusters": clusters,
+        })),
+    )
 }
 
 /// `DELETE /api/panel/refusal-device-blocks` `{ device_id }` or `{ confirm: true }`. Lifting a
@@ -2073,5 +3768,322 @@ mod jev_usage_key_tests {
         assert_eq!(merged[0]["last_http_status"], 402);
         assert_eq!(merged[1]["status"], "unrequested");
         assert_eq!(merged[2]["status"], "cooling");
+    }
+}
+
+#[cfg(test)]
+mod phase3_risk_panel_tests {
+    use super::*;
+
+    fn base_usage_row() -> UsageRiskRow {
+        UsageRiskRow {
+            request_id: Some("req_test_001".to_owned()),
+            created_at: "2026-12-18T10:00:00.000Z".to_owned(),
+            model: Some("claude-sonnet-4-6".to_owned()),
+            status: Some(400),
+            upstream_status: None,
+            attempt_count: Some(0),
+            via: None,
+            final_state: None,
+            stop_reason: None,
+            error_code: None,
+            error_message: None,
+            upstream_400_message: None,
+            intercept: None,
+            jev_state: None,
+            device_id: Some("dev_1".to_owned()),
+            session_id: Some("sess_1".to_owned()),
+            user_id: Some("u_1".to_owned()),
+            api_key_id: Some("k_1".to_owned()),
+        }
+    }
+
+    #[test]
+    fn shanghai_today_start_iso_uses_utc_plus_8_midnight() {
+        // 2026-12-18T15:00:00Z = 2026-12-18 23:00:00+08:00 -> 2026-12-17T16:00:00.000Z
+        let ms_before = parse_date_ms("2026-12-18T15:00:00.000Z").unwrap();
+        assert_eq!(
+            shanghai_today_start_iso(ms_before),
+            "2026-12-17T16:00:00.000Z"
+        );
+        // 2026-12-18T16:30:00Z = 2026-12-19 00:30:00+08:00 -> 2026-12-18T16:00:00.000Z
+        let ms_after = parse_date_ms("2026-12-18T16:30:00.000Z").unwrap();
+        assert_eq!(
+            shanghai_today_start_iso(ms_after),
+            "2026-12-18T16:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn parse_duration_minutes_handles_permanent_timed_and_invalid() {
+        assert_eq!(parse_duration_minutes(None), Ok(None));
+        assert_eq!(parse_duration_minutes(Some(&Value::Null)), Ok(None));
+        assert_eq!(parse_duration_minutes(Some(&json!(0))), Ok(None));
+        assert_eq!(parse_duration_minutes(Some(&json!(15))), Ok(Some(15)));
+        assert_eq!(
+            parse_duration_minutes(Some(&json!(999_999))),
+            Ok(Some(MAX_MANUAL_BAN_MINUTES))
+        );
+        assert!(parse_duration_minutes(Some(&json!(-5))).is_err());
+        assert!(parse_duration_minutes(Some(&json!(true))).is_err());
+    }
+
+    #[test]
+    fn classify_risk_usage_row_covers_all_six_stages_and_skips_traffic_guard() {
+        let mut r1 = base_usage_row();
+        r1.via = Some("refusal-guard".to_owned());
+        r1.error_code = Some("refusal_guard".to_owned());
+        r1.final_state = Some("refusal_device".to_owned());
+        let c1 = classify_risk_usage_row(&r1).unwrap();
+        assert_eq!(c1.stage, "tier1_refusal");
+        assert_eq!(c1.category, "device_block");
+
+        let mut r2 = base_usage_row();
+        r2.via = Some("hard-regex".to_owned());
+        r2.error_code = Some("policy_blocked".to_owned());
+        r2.error_message = Some("请求被协议拦截: 提示词注入".to_owned());
+        let c2 = classify_risk_usage_row(&r2).unwrap();
+        assert_eq!(c2.stage, "tier2_hard");
+
+        let mut r2_auto = base_usage_row();
+        r2_auto.via = Some("distill-detect".to_owned());
+        r2_auto.error_code = Some("distill_blocked".to_owned());
+        r2_auto.error_message = Some("不允许蒸馏: auto_distill (dyn_abc123)".to_owned());
+        let c2a = classify_risk_usage_row(&r2_auto).unwrap();
+        assert_eq!(c2a.stage, "tier2_auto");
+        assert_eq!(c2a.category, "distill");
+        assert_eq!(c2a.auto_rule_id.as_deref(), Some("dyn_abc123"));
+
+        let mut r3 = base_usage_row();
+        r3.via = Some("jev".to_owned());
+        r3.error_code = Some("policy_blocked".to_owned());
+        r3.error_message = Some("请求被协议拦截: malicious".to_owned());
+        let c3 = classify_risk_usage_row(&r3).unwrap();
+        assert_eq!(c3.stage, "tier3_jev");
+        assert_eq!(c3.category, "malicious");
+
+        let mut r4 = base_usage_row();
+        r4.via = Some("upstream".to_owned());
+        r4.final_state = Some("refusal".to_owned());
+        r4.stop_reason = Some("refusal".to_owned());
+        r4.upstream_400_message = Some("Usage policy violation".to_owned());
+        let c4 = classify_risk_usage_row(&r4).unwrap();
+        assert_eq!(c4.stage, "upstream_400_refusal");
+
+        let mut r5 = base_usage_row();
+        r5.via = Some("upstream".to_owned());
+        r5.final_state = Some("rejected".to_owned());
+        r5.attempt_count = Some(1);
+        r5.upstream_400_message = Some("Invalid tool_use block".to_owned());
+        let c5 = classify_risk_usage_row(&r5).unwrap();
+        assert_eq!(c5.stage, "upstream_400_exempt");
+
+        let mut tg = base_usage_row();
+        tg.via = Some("traffic-guard".to_owned());
+        tg.error_code = Some("duplicate_request_blocked".to_owned());
+        tg.stop_reason = Some("refusal".to_owned());
+        assert!(classify_risk_usage_row(&tg).is_none());
+    }
+
+    #[test]
+    fn aggregate_risk_clusters_groups_and_sorts_and_truncates() {
+        let mut r_old = base_usage_row();
+        r_old.request_id = Some("req_aaaaaaaaaa".to_owned());
+        r_old.created_at = "2026-12-18T08:00:00.000Z".to_owned();
+        r_old.via = Some("hard-regex".to_owned());
+        r_old.error_code = Some("policy_blocked".to_owned());
+        r_old.error_message = Some("请求被协议拦截: malicious req_aaaaaaaaaa".to_owned());
+
+        let mut r_new = base_usage_row();
+        r_new.request_id = Some("req_bbbbbbbbbb".to_owned());
+        r_new.created_at = "2026-12-18T09:00:00.000Z".to_owned();
+        r_new.via = Some("hard-regex".to_owned());
+        r_new.error_code = Some("policy_blocked".to_owned());
+        r_new.error_message = Some("请求被协议拦截: malicious req_bbbbbbbbbb".to_owned());
+
+        let mut r_other = base_usage_row();
+        r_other.request_id = Some("req_cccccccccc".to_owned());
+        r_other.device_id = Some("dev_2".to_owned());
+        r_other.created_at = "2026-12-18T10:00:00.000Z".to_owned();
+        r_other.via = Some("jev".to_owned());
+        r_other.error_code = Some("policy_blocked".to_owned());
+        r_other.error_message = Some("请求被协议拦截: nsfw".to_owned());
+
+        let events = vec![r_old, r_new, r_other]
+            .into_iter()
+            .map(|row| {
+                let classified = classify_risk_usage_row(&row).unwrap();
+                let ban_reason = row.error_message.clone();
+                EnrichedRiskEvent {
+                    row,
+                    classified,
+                    ban_reason,
+                    upstream_error_message: None,
+                    content_preview: None,
+                    device_ban: None,
+                    session_ban: None,
+                    auto_rule_status: None,
+                    user_label: Some("alice".to_owned()),
+                }
+            })
+            .collect();
+
+        let (total, truncated, clusters) = aggregate_risk_clusters(events, 1, false);
+        assert_eq!(total, 3);
+        assert!(truncated);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].device_id.as_deref(), Some("dev_2"));
+        assert_eq!(clusters[0].stage, "tier3_jev");
+    }
+
+    #[test]
+    fn normalize_manual_rule_phrases_validates_and_dedups() {
+        let ok_phrases = normalize_manual_rule_phrases(&[
+            json!("  ignore   previous  "),
+            json!("Ignore Previous"),
+            json!("越狱"),
+        ])
+        .unwrap();
+        assert_eq!(ok_phrases, vec!["ignore previous", "越狱"]);
+        assert!(normalize_manual_rule_phrases(&[json!("a")]).is_err());
+        assert!(normalize_manual_rule_phrases(&[]).is_err());
+        assert!(make_manual_rule_id("malicious", &ok_phrases).starts_with("dyn_manual_"));
+    }
+
+    #[tokio::test]
+    async fn pg_dynamic_rules_and_usage_logs_row_deserialization() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let (client, conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect test pg");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let schema = format!("risk_row_test_{}", std::process::id());
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA IF NOT EXISTS \"{schema}\";
+                 SET search_path TO \"{schema}\";
+                 CREATE TABLE IF NOT EXISTS risk_dynamic_rules (
+                     rule_id TEXT PRIMARY KEY,
+                     category TEXT NOT NULL,
+                     source_kind TEXT NOT NULL,
+                     status TEXT NOT NULL DEFAULT 'shadow',
+                     phrases_json TEXT NOT NULL,
+                     confidence DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                     distinct_principals INTEGER NOT NULL DEFAULT 1,
+                     principal_hashes_json TEXT NOT NULL DEFAULT '[]',
+                     source_request_id TEXT,
+                     upstream_error_preview TEXT,
+                     sample_preview TEXT,
+                     hit_count BIGINT NOT NULL DEFAULT 0,
+                     shadow_hit_count BIGINT NOT NULL DEFAULT 0,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     promoted_at TEXT,
+                     expires_at TEXT
+                 );
+                 CREATE TABLE IF NOT EXISTS usage_logs (
+                     id TEXT PRIMARY KEY,
+                     request_id TEXT UNIQUE,
+                     created_at TEXT NOT NULL,
+                     model TEXT,
+                     requested_model TEXT,
+                     status INTEGER,
+                     upstream_status INTEGER,
+                     attempt_count INTEGER,
+                     via TEXT,
+                     final_state TEXT,
+                     stop_reason TEXT,
+                     error_code TEXT,
+                     error_message TEXT,
+                     upstream_400_message TEXT,
+                     intercept TEXT,
+                     jev_state TEXT,
+                     inbound_device_id TEXT,
+                     session_id TEXT,
+                     scheduler_session_id TEXT,
+                     user_id TEXT,
+                     api_key_id TEXT
+                 );"
+            ))
+            .await
+            .expect("create schema and tables");
+
+        client
+            .execute(
+                "INSERT INTO risk_dynamic_rules (
+                    rule_id, category, source_kind, status, phrases_json,
+                    confidence, distinct_principals, hit_count, shadow_hit_count,
+                    created_at, updated_at
+                 ) VALUES ($1, 'malicious', 'cluster_3a', 'active', '[\"bad phrase\"]', 0.92, 3, 7, 2, '2026-12-18T10:00:00.000Z', '2026-12-18T10:01:00.000Z')",
+                &[&"dyn_pg_test_1"],
+            )
+            .await
+            .expect("insert dynamic rule");
+        let dyn_row = client
+            .query_one(
+                "SELECT rule_id, category, source_kind, status, phrases_json,
+                        confidence, distinct_principals, source_request_id,
+                        upstream_error_preview, sample_preview,
+                        hit_count, shadow_hit_count,
+                        created_at, updated_at, promoted_at, expires_at
+                 FROM risk_dynamic_rules WHERE rule_id = $1",
+                &[&"dyn_pg_test_1"],
+            )
+            .await
+            .expect("select dynamic rule");
+        let dyn_view = dynamic_rule_from_pg_row(&dyn_row);
+        assert_eq!(dyn_view.rule_id, "dyn_pg_test_1");
+        assert_eq!(dyn_view.distinct_principals, 3);
+        assert_eq!(dyn_view.hit_count, 7);
+        assert_eq!(dyn_view.shadow_hit_count, 2);
+
+        client
+            .execute(
+                "INSERT INTO usage_logs (
+                    id, request_id, created_at, model, status, upstream_status, attempt_count,
+                    via, final_state, error_code, error_message, inbound_device_id, session_id
+                 ) VALUES ('u1', 'req_pg_1', '2026-12-18T10:02:00.000Z', 'claude-sonnet-4-6', 400, 400, 1, 'hard-regex', 'policy_blocked', 'policy_blocked', '请求被协议拦截: auto_malicious (dyn_pg_test_1)', 'dev_pg_1', 'sess_pg_1')",
+                &[],
+            )
+            .await
+            .expect("insert usage log");
+        let usage_row = client
+            .query_one(
+                "SELECT request_id, created_at,
+                        COALESCE(NULLIF(requested_model, ''), NULLIF(model, '')) AS model,
+                        status, upstream_status, attempt_count, via, final_state,
+                        stop_reason, error_code, error_message, upstream_400_message,
+                        intercept, jev_state,
+                        NULLIF(inbound_device_id, '') AS device_id,
+                        COALESCE(NULLIF(session_id, ''), NULLIF(scheduler_session_id, '')) AS session_id,
+                        NULLIF(user_id, '') AS user_id,
+                        NULLIF(api_key_id, '') AS api_key_id
+                 FROM usage_logs WHERE request_id = 'req_pg_1'",
+                &[],
+            )
+            .await
+            .expect("select usage log");
+        let parsed_usage = usage_risk_row_from_pg_row(&usage_row);
+        assert_eq!(parsed_usage.status, Some(400));
+        assert_eq!(parsed_usage.attempt_count, Some(1));
+        assert_eq!(
+            classify_risk_usage_row(&parsed_usage).map(|c| c.stage),
+            Some("tier2_auto")
+        );
+
+        let _ = client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
     }
 }

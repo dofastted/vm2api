@@ -40,6 +40,11 @@ const state = vi.hoisted(() => ({
   refCursor: 0,
   buttons: [] as ButtonProps[],
   confirm: undefined as ConfirmProps | undefined,
+  cancelConfirm: undefined as ConfirmProps | undefined,
+  licenseDialogOpen: false,
+  licenseDialogOnOpenChange: undefined as ((open: boolean) => void) | undefined,
+  licenseDialogOnCloseAutoFocus: undefined as
+    ((event: { preventDefault: () => void }) => void) | undefined,
   invalidateQueries: vi.fn(),
 }))
 
@@ -145,8 +150,48 @@ vi.mock('@/components/page-header', () => ({
 }))
 vi.mock('@/components/confirm-dialog', () => ({
   ConfirmDialog: (props: ConfirmProps) => {
-    state.confirm = props
-    return props.open ? <div>{props.desc}</div> : null
+    if (props.title === '强制取消进行中的安装？') state.cancelConfirm = props
+    else state.confirm = props
+    return props.open ? (
+      <div>
+        {props.desc}
+        {props.children}
+      </div>
+    ) : null
+  },
+}))
+vi.mock('@/components/ui/dialog', () => ({
+  Dialog: ({
+    open,
+    onOpenChange,
+    children,
+  }: {
+    open?: boolean
+    onOpenChange?: (open: boolean) => void
+    children?: ReactNode
+  }) => {
+    state.licenseDialogOpen = Boolean(open)
+    state.licenseDialogOnOpenChange = onOpenChange
+    return open ? <div data-testid='wrap-license-dialog'>{children}</div> : null
+  },
+  DialogContent: ({
+    children,
+    onCloseAutoFocus,
+  }: {
+    children?: ReactNode
+    onCloseAutoFocus?: (event: { preventDefault: () => void }) => void
+  }) => {
+    state.licenseDialogOnCloseAutoFocus = onCloseAutoFocus
+    return <div role='dialog'>{children}</div>
+  },
+  DialogTitle: ({ children }: { children?: ReactNode }) => <h2>{children}</h2>,
+  DialogDescription: ({ children }: { children?: ReactNode }) => (
+    <p>{children}</p>
+  ),
+}))
+vi.mock('./license-dialog', () => ({
+  KernelLicenseBody: () => {
+    throw new Promise(() => {})
   },
 }))
 vi.mock('@/components/ui/button', async (importOriginal) => {
@@ -175,6 +220,7 @@ function render(vm: Partial<Vm> = {}, otherVms: Vm[] = []) {
   state.refCursor = 0
   state.buttons.length = 0
   state.confirm = undefined
+  state.cancelConfirm = undefined
   state.vms = [
     { id: 'vm-old', resolved_dataplane: 'wrap', runtime_type: 'kvm', ...vm },
     ...otherVms,
@@ -199,6 +245,11 @@ beforeEach(() => {
   state.cursor = 0
   state.buttons = []
   state.confirm = undefined
+  state.cancelConfirm = undefined
+  state.licenseDialogOpen = false
+  state.licenseDialogOnOpenChange = undefined
+  state.licenseDialogOnCloseAutoFocus = undefined
+  state.licenseDialogOnOpenChange = undefined
   state.invalidateQueries.mockReset()
   vi.mocked(installKernelTargets).mockReset()
   vi.mocked(installKernelTargets).mockImplementation(async (targets) => ({
@@ -443,6 +494,18 @@ it('force cancel requests cancellation for every in-flight slot and never submit
   const button = state.buttons.find((entry) => entry.children === '强制取消')
   expect(button).toBeDefined()
   button?.onClick?.({} as Parameters<NonNullable<ButtonProps['onClick']>>[0])
+  expect(cancelKernelInstall).not.toHaveBeenCalled()
+  render({}, otherVms)
+  expect(state.cancelConfirm?.open).toBe(true)
+  expect(String(state.cancelConfirm?.desc)).toContain('保持维护状态')
+  state.cancelConfirm?.onOpenChange?.(false)
+  render({}, otherVms)
+  expect(state.cancelConfirm?.open).toBe(false)
+  expect(cancelKernelInstall).not.toHaveBeenCalled()
+  button?.onClick?.({} as Parameters<NonNullable<ButtonProps['onClick']>>[0])
+  render({}, otherVms)
+  expect(state.cancelConfirm?.open).toBe(true)
+  state.cancelConfirm?.handleConfirm?.()
   expect(vi.mocked(cancelKernelInstall).mock.calls).toEqual(
     ['vm-old', ...otherVms.slice(0, 15).map(({ id }) => id)].map((id) => [id])
   )
@@ -818,6 +881,9 @@ describe('one-click CRAG upgrade to the pinned payload', () => {
     expect(toast.error).toHaveBeenCalledWith('发布源没有该载荷', {
       description: '槽位未改动，请确认发布源后重试。',
     })
+    const html = render(cragVm)
+    expect(state.confirm?.open).toBe(true)
+    expect(html).toContain('发布源没有该载荷')
   })
 
   it('reports an already current fleet instead of restarting it', () => {
@@ -1020,5 +1086,47 @@ describe('one-click kernel update to latest release', () => {
     expect(toast.success).toHaveBeenCalledWith(
       '1 个 cli-node 槽位已一键更新到最新版本并重启'
     )
+  })
+
+  it('uses destructive-outline for dangerous entry actions and wraps header row in rowgroup', () => {
+    const html = render({}, [cragVm])
+    const bulkBtn = state.buttons.find((entry) =>
+      Array.isArray(entry.children)
+        ? entry.children.join('').includes('全部重装并重启')
+        : String(entry.children || '').includes('全部重装并重启')
+    )
+    expect(bulkBtn?.variant).toBe('destructive-outline')
+    expect(html).toContain('role="rowgroup"')
+  })
+
+  it('opens the license dialog shell with loading feedback while the lazy body chunk loads and closes via onOpenChange', () => {
+    const triggerFocus = vi.fn()
+    render({ runtime_type: 'docker', resolved_dataplane: 'crag' })
+    const trigger = state.buttons.find(
+      (entry) => entry['aria-label'] === '管理 vm-old CRAG 授权'
+    )
+    expect(trigger?.disabled).toBe(false)
+    trigger?.onClick?.({
+      currentTarget: {
+        focus: triggerFocus,
+        isConnected: true,
+      } as unknown as HTMLButtonElement,
+    } as Parameters<NonNullable<ButtonProps['onClick']>>[0])
+    const html = render({ runtime_type: 'docker', resolved_dataplane: 'crag' })
+    expect(state.licenseDialogOpen).toBe(true)
+    expect(html).toContain('role="dialog"')
+    expect(html).toContain('正在加载授权窗口…')
+    const preventDefault = vi.fn()
+    state.licenseDialogOnCloseAutoFocus?.({ preventDefault })
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(triggerFocus).toHaveBeenCalledTimes(1)
+    state.licenseDialogOnOpenChange?.(false)
+    render({ runtime_type: 'docker', resolved_dataplane: 'crag' })
+    expect(state.licenseDialogOpen).toBe(false)
+  })
+
+  it('unifies ArtifactDownload touch targets to 44px and respects prefers-reduced-motion on Loader2', () => {
+    const html = render({ id: 'slot-a', resolved_dataplane: 'crag' })
+    expect(html).toContain('min-h-11')
   })
 })

@@ -22,8 +22,14 @@ export function ColumnVisibilityDropdown({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant='outline' size='sm' className='h-8 gap-1.5'>
-          <Columns3 className='h-3.5 w-3.5' />
+        <Button
+          type='button'
+          variant='outline'
+          size='sm'
+          aria-label={`显示或隐藏列（当前 ${total - hidden.length}/${total} 列）`}
+          className='h-8 gap-1.5'
+        >
+          <Columns3 className='h-3.5 w-3.5' aria-hidden='true' />
           <span className='hidden sm:inline'>
             {total - hidden.length}/{total}
           </span>

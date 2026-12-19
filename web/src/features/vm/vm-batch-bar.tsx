@@ -134,7 +134,7 @@ export function VmBatchBar({
           <Button
             type='button'
             size='sm'
-            variant='outline'
+            variant='destructive-outline'
             className='h-7 gap-1 px-2.5 text-xs'
             disabled={recoverCount === 0}
             title={
@@ -188,7 +188,7 @@ export function VmBatchBar({
           <Button
             type='button'
             size='sm'
-            variant='outline'
+            variant='destructive-outline'
             className='h-7 gap-1 px-2.5 text-xs'
             disabled={resetCount === 0}
             title={
@@ -208,7 +208,7 @@ export function VmBatchBar({
           <Button
             type='button'
             size='sm'
-            variant='destructive'
+            variant='destructive-outline'
             className='h-7 gap-1 px-2.5 text-xs'
             disabled={deleteCount === 0}
             onClick={() => onTrigger('delete')}

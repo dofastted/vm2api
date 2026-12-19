@@ -14,6 +14,7 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react'
+import { toast } from 'sonner'
 import { formatDuration } from '@/lib/usage-format'
 import { Badge } from '@/components/ui/badge'
 import {
@@ -220,6 +221,17 @@ function formatTimeline(row: UsageLogRow): string {
 function TechnicalTimeline({ row }: { row: UsageLogRow }) {
   const [copied, setCopied] = useState(false)
   const timeline = formatTimeline(row)
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(timeline)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    } catch {
+      toast.error('复制失败，请检查剪贴板权限')
+    }
+  }
+
   return (
     <div className='mt-6 space-y-2 border-t pt-6'>
       <Collapsible defaultOpen>
@@ -233,21 +245,20 @@ function TechnicalTimeline({ row }: { row: UsageLogRow }) {
             <button
               type='button'
               title='复制时间线'
-              className={`absolute top-2 right-2 rounded-md border bg-background/80 p-1.5 transition-opacity hover:bg-muted ${copied ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}
-              onClick={() => {
-                void navigator.clipboard.writeText(timeline).then(() => {
-                  setCopied(true)
-                  setTimeout(() => setCopied(false), 2000)
-                })
-              }}
+              aria-label={copied ? '已复制时间线' : '复制时间线'}
+              className={`absolute top-2 right-2 inline-flex size-7 cursor-pointer items-center justify-center rounded-md border bg-background/90 transition-opacity group-focus-within:opacity-100 hover:bg-muted focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:opacity-100 pointer-coarse:after:absolute pointer-coarse:after:-inset-2 [@media(hover:none)]:opacity-100 ${copied ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}
+              onClick={() => void handleCopy()}
             >
               {copied ? (
-                <Check className='h-3.5 w-3.5 text-emerald-600' />
+                <Check
+                  className='h-3.5 w-3.5 text-emerald-600'
+                  aria-hidden='true'
+                />
               ) : (
-                <Copy className='h-3.5 w-3.5' />
+                <Copy className='h-3.5 w-3.5' aria-hidden='true' />
               )}
             </button>
-            <pre className='font-mono text-xs leading-relaxed break-words whitespace-pre-wrap'>
+            <pre className='pr-10 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap'>
               {timeline}
             </pre>
           </div>

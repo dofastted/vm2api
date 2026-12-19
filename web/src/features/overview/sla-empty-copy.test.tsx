@@ -29,4 +29,23 @@ describe('overview SLA empty wording', () => {
     expect(html).toContain('0.0%')
     expect(html).not.toContain('所选时段无请求')
   })
+
+  it('renders model family table with semantic table, scope=col headers, and keyboard-scrollable region', () => {
+    const html = renderToStaticMarkup(
+      <TrafficOps
+        showModels
+        ops={{
+          requests: 3,
+          success: 3,
+          errors: 0,
+          by_model: [{ model: 'claude-sonnet-4-6', requests: 3, errors: 0 }],
+        }}
+      />
+    )
+    expect(html).toContain('<table')
+    expect(html).toContain('<th scope="col"')
+    expect(html).toContain('role="region"')
+    expect(html).toContain('tabindex="0"')
+    expect(html).toContain('Sonnet')
+  })
 })

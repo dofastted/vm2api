@@ -795,6 +795,64 @@ fn lowest_hit_score(verdict: &Verdict) -> Option<f64> {
     in_range(raw).then_some(raw)
 }
 
+fn effective_threshold(cfg: &GateConfig, step: &JudgeStep) -> f64 {
+    if let Some(Value::Number(n)) = step.cfg.get("safety_threshold") {
+        if n.is_finite() && (0.0..=1.0).contains(n) {
+            return *n;
+        }
+    }
+    cfg.jev.policy_line()
+}
+
+fn effective_block_if_below(cfg: &GateConfig, step: &JudgeStep) -> bool {
+    match step.cfg.get("block_if_below") {
+        Some(Value::Bool(b)) => *b,
+        _ => cfg.jev.block_if_below,
+    }
+}
+
+/// Compute JEV safety margin from `verdict` scores and threshold:
+/// `min(score) - threshold` when `block_if_below` (higher score = safer), or
+/// `threshold - max(score)` when `!block_if_below` (higher score = riskier).
+pub fn compute_jev_margin(verdict: &Verdict, threshold: f64, block_if_below: bool) -> Option<f64> {
+    let in_range = |n: f64| n.is_finite() && (0.0..=1.0).contains(&n);
+    let mut scores: Vec<f64> = verdict
+        .scores
+        .iter()
+        .map(|(_, s)| *s)
+        .filter(|s| in_range(*s))
+        .collect();
+    if scores.is_empty() {
+        if let Some(Value::Array(hits)) = verdict.fields.get("hits") {
+            scores.extend(
+                hits.iter()
+                    .filter_map(|h| h.get("score"))
+                    .map(vm2_jscompat::json::to_number)
+                    .filter(|n| in_range(*n)),
+            );
+        }
+    }
+    if scores.is_empty() {
+        if let Some(raw) = verdict.fields.get("score") {
+            let n = vm2_jscompat::json::to_number(raw);
+            if in_range(n) {
+                scores.push(n);
+            }
+        }
+    }
+    if scores.is_empty() {
+        return None;
+    }
+    let margin = if block_if_below {
+        let min_score = scores.into_iter().reduce(f64::min)?;
+        min_score - threshold
+    } else {
+        let max_score = scores.into_iter().reduce(f64::max)?;
+        threshold - max_score
+    };
+    margin.is_finite().then_some(margin)
+}
+
 /// S9 after the judge answered (intercept-gate.mjs:736-829).
 pub fn after_judge(
     cfg: &GateConfig,
@@ -845,6 +903,11 @@ pub fn after_judge(
     {
         return unavailable_primary(request_id);
     }
+    let jev_margin = compute_jev_margin(
+        &verdict,
+        effective_threshold(cfg, step),
+        effective_block_if_below(cfg, step),
+    );
     // A patch 17 (VM2_A_JEV_DISTILL_OFFICIAL, default off): a distill-only finding does not refuse
     // verified official traffic (1.5.140 `pass('jev', 'distill_official', …)`).
     if cfg.a.distill_official
@@ -857,6 +920,7 @@ pub fn after_judge(
         // passed (`passedAsks`) on a distill finding.
         let mut d = Decision::pass("jev", &w("distill_official"));
         d.document_hash = Some(doc_hash);
+        d.jev_margin = jev_margin;
         d.raw_verdict = Some(verdict);
         return d;
     }
@@ -934,6 +998,9 @@ pub fn after_judge(
         });
         d.raw_verdict = Some(verdict);
         d.document_hash = Some(doc_hash);
+        if !unavailable {
+            d.jev_margin = jev_margin;
+        }
         return d;
     }
     let by = if reason_is("safe") || reason_is("replay") {
@@ -955,6 +1022,7 @@ pub fn after_judge(
     d.document_hash = Some(doc_hash);
     if by == "jev" {
         d.strike = Some(step.strike.clone());
+        d.jev_margin = jev_margin;
     }
     d.raw_verdict = Some(verdict);
     d
@@ -968,4 +1036,84 @@ pub fn clean(text: &[u16]) -> JsString {
 /// For the confirming review and logs: does the prepared document parse as a policy document.
 pub fn is_policy_document(text: &[u16]) -> bool {
     read_policy_document(text).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm2_review::distill::DistillRules;
+    use vm2_review::jev::builtins::JevBuiltins;
+    use vm2_review::jev::verdict::Hit;
+    use vm2_risk::policy::refusal_guard_policy;
+
+    fn test_step(
+        threshold: f64,
+        block_if_below: bool,
+    ) -> (std::sync::Arc<GateConfig>, GateRequest, EvalCtx, JudgeStep) {
+        let builtins = JevBuiltins::fallback_graceful();
+        let jev_val = vm2_jscompat::json::parse(&format!(
+            r#"{{"enabled":true,"safety_threshold":{threshold},"block_if_below":{block_if_below}}}"#
+        ))
+        .unwrap();
+        let distill = DistillRules::factory(&Value::Null);
+        let policy = refusal_guard_policy(None, &|_| None);
+        let cfg = GateConfig::new(&builtins, Some(&jev_val), None, &distill, policy, None);
+        let inbound = vm2_jscompat::json::parse(
+            r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}"#,
+        )
+        .unwrap();
+        let req = GateRequest::new(inbound, "req-margin-1");
+        let ectx = EvalCtx {
+            enforce_mode: false,
+            document_override: None,
+            document_object: None,
+            shadow_inputs: None,
+            jev_cfg: jev_val.clone(),
+        };
+        let step = JudgeStep {
+            model_doc: w("hello"),
+            cfg: jev_val,
+            deferred_tool_review: false,
+            scanned: true,
+            device_id: String::new(),
+            fingerprint: String::new(),
+            signature: None,
+            model: Value::str("claude-sonnet-4-6"),
+            preview: Vec::new(),
+            strike: None,
+            prepared: None,
+        };
+        (cfg, req, ectx, step)
+    }
+
+    #[test]
+    fn after_judge_exposes_jev_margin_for_forward_and_reverse_scoring() {
+        let (cfg, req, ectx, step) = test_step(0.5, true);
+        let pass_verdict = Verdict::decided(&[], vec![(w("nsfw"), 0.92), (w("abuse"), 0.58)]);
+        let pass_dec = after_judge(&cfg, &req, &ectx, &step, pass_verdict);
+        assert!(pass_dec.is_pass());
+        let margin = pass_dec.jev_margin.expect("margin present on pass");
+        assert!((margin - 0.08).abs() < 1e-9, "got {margin}");
+
+        let hit = Hit {
+            category: w("abuse"),
+            score: 0.2,
+        };
+        let block_verdict = Verdict::decided(&[hit], vec![(w("nsfw"), 0.95), (w("abuse"), 0.2)]);
+        let block_dec = after_judge(&cfg, &req, &ectx, &step, block_verdict);
+        assert!(block_dec.is_block());
+        let b_margin = block_dec.jev_margin.expect("margin present on block");
+        assert!((b_margin - (-0.3)).abs() < 1e-9, "got {b_margin}");
+
+        let unavail_dec = after_judge(&cfg, &req, &ectx, &step, Verdict::unavailable(true, &[]));
+        assert_eq!(unavail_dec.jev_margin, None);
+
+        // Reverse scoring (`block_if_below = false`)
+        let (rev_cfg, rev_req, rev_ectx, rev_step) = test_step(0.5, false);
+        let rev_pass = Verdict::decided(&[], vec![(w("nsfw"), 0.10), (w("abuse"), 0.42)]);
+        let rev_dec = after_judge(&rev_cfg, &rev_req, &rev_ectx, &rev_step, rev_pass);
+        assert!(rev_dec.is_pass());
+        let r_margin = rev_dec.jev_margin.expect("margin present on reverse pass");
+        assert!((r_margin - 0.08).abs() < 1e-9, "got {r_margin}");
+    }
 }

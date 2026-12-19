@@ -16,6 +16,7 @@ pub mod keyscope;
 pub mod logs;
 pub mod onboarding;
 pub mod p7util;
+pub mod plugins;
 pub mod pricing;
 pub mod proxies;
 pub mod proxy_view;
@@ -97,5 +98,6 @@ pub fn registry() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     out.extend(slots::handlers());
     out.extend(computer_specs::handlers());
     out.extend(crate::gemini_viewer::handlers());
+    out.extend(plugins::handlers());
     out
 }

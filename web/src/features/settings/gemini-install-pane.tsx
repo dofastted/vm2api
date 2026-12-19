@@ -1,9 +1,18 @@
-import { useEffect, useId, useRef, useState, type MouseEvent } from 'react'
+import {
+  Suspense,
+  lazy,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type MouseEvent,
+} from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Check, Copy, Globe, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, isApiError } from '@/lib/api'
+import { copyText } from '@/lib/clipboard'
 import { geminiAuthorizationLabel } from '@/lib/gemini-account-status'
 import { GEMINI_MAINTENANCE_SECTION_ID } from '@/lib/gemini-recovery'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -30,9 +39,10 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
-import { useGeminiBusy } from '@/features/import/gemini-operations'
-import { GeminiTestPanel } from '@/features/import/gemini-test-panel'
+import {
+  geminiInventoryOptions,
+  useGeminiBusy,
+} from '@/features/import/gemini-operations'
 import {
   ArtifactDownload,
   useArtifactAccess,
@@ -104,13 +114,15 @@ function BootstrapNotice({ endpointMissing }: { endpointMissing: boolean }) {
     'local' | 'remote' | 'failed' | null
   >(null)
 
+  useEffect(() => {
+    if (!clipboard) return
+    const timer = window.setTimeout(() => setClipboard(null), 2000)
+    return () => window.clearTimeout(timer)
+  }, [clipboard])
+
   async function copy(kind: 'local' | 'remote', text: string) {
-    try {
-      await navigator.clipboard.writeText(text)
-      setClipboard(kind)
-    } catch {
-      setClipboard('failed')
-    }
+    const ok = await copyText(text)
+    setClipboard(ok ? kind : 'failed')
   }
 
   return (
@@ -192,13 +204,15 @@ function HostBundleDriftNotice({
     ? `v${snapshot.control_plane_version}`
     : '当前版本'
 
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(null), 2000)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+
   async function copyCmd() {
-    try {
-      await navigator.clipboard.writeText(upgradeCmd)
-      setCopied('ok')
-    } catch {
-      setCopied('failed')
-    }
+    const ok = await copyText(upgradeCmd)
+    setCopied(ok ? 'ok' : 'failed')
   }
 
   return (
@@ -412,8 +426,48 @@ function MaintenanceActivity({ snapshot }: { snapshot: MaintenanceSnapshot }) {
   )
 }
 
+const GeminiTestPanel = lazy(() =>
+  import('@/features/import/gemini-test-panel').then((m) => ({
+    default: m.GeminiTestPanel,
+  }))
+)
+
 function releaseLabel(release: MaintenanceRelease) {
   return `CRAGGemini ${release.version} / CLI ${release.cli_version} · ${release.compatible ? '兼容' : '不兼容'}${release.installed ? ' · 已安装' : ''}`
+}
+
+export function GeminiTestPanelFallback() {
+  return (
+    <Card role='status' aria-busy='true' aria-label='正在加载推理测试面板'>
+      <CardHeader className='pb-2'>
+        <Skeleton className='h-5 w-44 animate-none' />
+      </CardHeader>
+      <CardContent className='space-y-3 pt-0'>
+        <Skeleton className='h-4 w-full max-w-lg animate-none' />
+        <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_13rem]'>
+          <div className='space-y-1.5'>
+            <Skeleton className='h-4 w-10 animate-none' />
+            <Skeleton className='h-9 w-full animate-none' />
+          </div>
+          <div className='space-y-1.5'>
+            <Skeleton className='h-4 w-16 animate-none' />
+            <Skeleton className='h-9 w-full animate-none' />
+          </div>
+        </div>
+        <div className='flex flex-wrap items-center gap-2'>
+          <Skeleton className='h-8 w-28 animate-none' />
+          <Skeleton className='h-4 w-52 animate-none' />
+        </div>
+        <div className='space-y-1.5'>
+          <Skeleton className='h-4 w-14 animate-none' />
+          <Skeleton className='h-24 w-full animate-none' />
+        </div>
+        <div className='flex justify-end gap-2'>
+          <Skeleton className='h-9 w-28 animate-none' />
+        </div>
+      </CardContent>
+    </Card>
+  )
 }
 
 function InferenceValidation({
@@ -527,10 +581,12 @@ function InferenceValidation({
           </p>
           <fieldset disabled={disabled} className='min-w-0'>
             <legend className='sr-only'>推理测试</legend>
-            <GeminiTestPanel
-              key={JSON.stringify([environment.id, environment.proxy_id])}
-              environment={environment}
-            />
+            <Suspense fallback={<GeminiTestPanelFallback />}>
+              <GeminiTestPanel
+                key={JSON.stringify([environment.id, environment.proxy_id])}
+                environment={environment}
+              />
+            </Suspense>
           </fieldset>
         </>
       ) : null}
@@ -553,7 +609,10 @@ function GeminiDefaultSearchCard({
 }) {
   const qc = useQueryClient()
   const routingQuery = useQuery(routingQueryOptions())
-  const enabled = resolveGeminiDefaultGoogleSearch(routingQuery.data)
+  const hasSnapshot = routingQuery.data !== undefined
+  const enabled = hasSnapshot
+    ? resolveGeminiDefaultGoogleSearch(routingQuery.data)
+    : null
   const toggleMutation = useMutation({
     mutationFn: (default_google_search: boolean) =>
       api<Record<string, unknown>>('/api/panel/routing', {
@@ -595,6 +654,17 @@ function GeminiDefaultSearchCard({
       toast.error(err.message || '更新 Gemini 默认搜索配置失败'),
   })
 
+  const badgeVariant =
+    enabled === null ? 'outline' : enabled ? 'default' : 'secondary'
+  const badgeLabel =
+    enabled === null
+      ? routingQuery.isError
+        ? '状态未知'
+        : '读取中'
+      : enabled
+        ? '已开启'
+        : '已关闭'
+
   return (
     <Card className='min-w-0'>
       <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0'>
@@ -606,9 +676,7 @@ function GeminiDefaultSearchCard({
           <Globe className='size-4 text-muted-foreground' aria-hidden='true' />
           默认联网搜索（Google Search）
         </CardTitle>
-        <Badge variant={enabled ? 'default' : 'secondary'}>
-          {enabled ? '已开启' : '已关闭'}
-        </Badge>
+        <Badge variant={badgeVariant}>{badgeLabel}</Badge>
       </CardHeader>
       <CardContent className='min-w-0 space-y-2 px-4 sm:px-6'>
         <SettingRow
@@ -617,16 +685,42 @@ function GeminiDefaultSearchCard({
         >
           <Switch
             id='gemini-default-google-search'
-            checked={enabled}
-            disabled={routingQuery.isPending || toggleMutation.isPending}
-            onCheckedChange={(checked) => toggleMutation.mutate(checked)}
+            checked={enabled === true}
+            disabled={!hasSnapshot || toggleMutation.isPending}
+            onCheckedChange={(checked) => {
+              if (!hasSnapshot) return
+              toggleMutation.mutate(checked)
+            }}
             aria-label='CRAGGemini 默认携带 Google 搜索'
           />
         </SettingRow>
-        {routingQuery.isError ? (
+        {!hasSnapshot && routingQuery.isPending && !routingQuery.isError ? (
           <p role='status' className='text-xs text-muted-foreground'>
-            未能读取当前路由配置，默认按开启显示；切换开关后将尝试重新保存。
+            正在读取当前路由配置，读取完成前暂不可修改。
           </p>
+        ) : null}
+        {routingQuery.isError ? (
+          <Alert variant='destructive'>
+            <AlertTitle>
+              {hasSnapshot ? '刷新当前路由配置失败' : '无法读取当前路由配置'}
+            </AlertTitle>
+            <AlertDescription className='flex flex-wrap items-center justify-between gap-2'>
+              <span>
+                {hasSnapshot
+                  ? '当前显示上次已读取的状态，可继续操作或重试刷新。'
+                  : '当前状态未知，已禁止修改以免覆盖服务端配置，请重试读取。'}
+              </span>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                disabled={routingQuery.isFetching}
+                onClick={() => void routingQuery.refetch()}
+              >
+                {routingQuery.isFetching ? '重试中…' : '重试'}
+              </Button>
+            </AlertDescription>
+          </Alert>
         ) : null}
       </CardContent>
     </Card>
@@ -779,10 +873,14 @@ export function GeminiInstallPane({
       <GeminiDefaultSearchCard onSaved={onDefaultGoogleSearchSaved} />
 
       {status.isPending ? (
-        <div role='status' className='space-y-2 rounded-md border p-4'>
+        <div
+          role='status'
+          aria-busy='true'
+          className='space-y-2 rounded-md border p-4'
+        >
           <span className='sr-only'>正在读取 Gemini 维护状态…</span>
-          <Skeleton className='h-4 w-1/3 motion-reduce:animate-none' />
-          <Skeleton className='h-4 w-2/3 motion-reduce:animate-none' />
+          <Skeleton className='h-4 w-1/3 animate-none' />
+          <Skeleton className='h-4 w-2/3 animate-none' />
         </div>
       ) : null}
       {status.isError ? (
@@ -1025,37 +1123,37 @@ export function GeminiInstallPane({
                 {confirm?.request.release_id ? (
                   <p>如果签名清单变更，可能需要重新兑换激活。</p>
                 ) : null}
-                {confirm && confirm.request.action !== 'diagnose' ? (
-                  <div className='rounded-lg border bg-muted/40 p-3'>
-                    <div className='flex items-start justify-between gap-3'>
-                      <div className='space-y-1'>
-                        <Label
-                          htmlFor={`${id}-force-update`}
-                          className='text-sm font-medium text-foreground'
-                        >
-                          强制更新（5–10s 排空后中断在途请求并无损恢复）
-                        </Label>
-                        <p className='text-xs text-muted-foreground'>
-                          先在后台零中断完成下载、验签与暂存；切换前排空 5–10
-                          秒，超时强制中断剩余在途请求并重启服务。未输出首字节的请求将在维护窗内自动等待重试，重启探活失败将自动原子回滚。
-                        </p>
-                      </div>
-                      <Switch
-                        id={`${id}-force-update`}
-                        checked={confirm.force === true}
-                        onCheckedChange={(checked) =>
-                          setConfirm((prev) =>
-                            prev ? { ...prev, force: checked } : prev
-                          )
-                        }
-                        aria-label='强制更新（5–10s 排空后中断在途请求并无损恢复）'
-                      />
-                    </div>
-                  </div>
-                ) : null}
               </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {confirm && confirm.request.action !== 'diagnose' ? (
+            <div className='rounded-lg border bg-muted/40 p-3'>
+              <div className='flex items-start justify-between gap-3'>
+                <div className='space-y-1'>
+                  <Label
+                    htmlFor={`${id}-force-update`}
+                    className='text-sm font-medium text-foreground'
+                  >
+                    强制更新（5–10s 排空后中断在途请求并无损恢复）
+                  </Label>
+                  <p className='text-xs text-muted-foreground'>
+                    先在后台零中断完成下载、验签与暂存；切换前排空 5–10
+                    秒，超时强制中断剩余在途请求并重启服务。未输出首字节的请求将在维护窗内自动等待重试，重启探活失败将自动原子回滚。
+                  </p>
+                </div>
+                <Switch
+                  id={`${id}-force-update`}
+                  checked={confirm.force === true}
+                  onCheckedChange={(checked) =>
+                    setConfirm((prev) =>
+                      prev ? { ...prev, force: checked } : prev
+                    )
+                  }
+                  aria-label='强制更新（5–10s 排空后中断在途请求并无损恢复）'
+                />
+              </div>
+            </div>
+          ) : null}
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
             <Button

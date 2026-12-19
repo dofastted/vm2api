@@ -664,12 +664,26 @@ export function TelemetryPane({
         </CardHeader>
         <CardContent>
           <table className='w-full text-sm'>
+            <caption className='sr-only'>
+              telemetry_disabled 同步生成的环境变量清单
+            </caption>
             <thead>
               <tr className='text-left text-xs text-(--text-tertiary)'>
-                <th className='hidden pb-2 font-medium sm:table-cell'>文件</th>
-                <th className='pb-2 font-medium'>键</th>
-                <th className='w-px pe-4 pb-2 font-medium'>开</th>
-                <th className='w-px pb-2 font-medium'>关</th>
+                <th
+                  scope='col'
+                  className='hidden pb-2 font-medium sm:table-cell'
+                >
+                  文件
+                </th>
+                <th scope='col' className='pb-2 font-medium'>
+                  键
+                </th>
+                <th scope='col' className='w-px pe-4 pb-2 font-medium'>
+                  开
+                </th>
+                <th scope='col' className='w-px pb-2 font-medium'>
+                  关
+                </th>
               </tr>
             </thead>
             <tbody className='divide-y divide-[var(--hairline)]'>
@@ -855,7 +869,7 @@ function SlotRow({
           aria-controls={panelId}
           aria-label={`${open ? '收起' : '展开'} ${vm.id} 上传记录`}
           onClick={onToggleOpen}
-          className='-m-1 rounded-md p-1 text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+          className='relative -m-1 inline-flex size-6 items-center justify-center rounded-md p-1 text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
         >
           <ChevronRight
             className={cn(
@@ -918,7 +932,7 @@ function SlotRow({
                 }
                 onClick={() => onSet(value)}
                 className={cn(
-                  'min-w-9 rounded-[5px] px-2.5 py-1 text-xs font-medium transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-default',
+                  'relative min-h-6 min-w-9 rounded-[5px] px-2.5 py-1 text-xs font-medium transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-default pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
                   active
                     ? value
                       ? 'bg-accent text-accent-foreground'
@@ -1049,12 +1063,12 @@ function Timeline({
   if (first === null || last === null) return null
   const span = last - first
   return (
-    <div>
-      <div className='relative h-7 rounded-md bg-background/50'>
-        <span
-          aria-hidden
-          className='absolute inset-x-2 top-1/2 h-px bg-[var(--hairline)]'
-        />
+    <div
+      role='region'
+      aria-label={`最近 ${entries.length} 次上传时间线，从 ${clock(first)} 到 ${clock(last)}`}
+    >
+      <div className='relative h-7 rounded-md bg-background/50' aria-hidden>
+        <span className='absolute inset-x-2 top-1/2 h-px bg-[var(--hairline)]' />
         {entries.map((entry, i) => {
           const x = span > 0 ? (entry.at - first) / span : 0.5
           return (
@@ -1062,7 +1076,7 @@ function Timeline({
               key={`${entry.at}:${i}`}
               title={`${clock(entry.at)} · ${entry.events} 个事件 · ${entry.ok ? '成功' : entry.error || '失败'}`}
               className={cn(
-                'absolute top-1/2 w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full',
+                'pointer-events-auto absolute top-1/2 w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full',
                 !entry.ok ? 'h-5 bg-[var(--status-bad)]' : 'h-3 bg-primary'
               )}
               style={{ left: `calc(0.5rem + ${x} * (100% - 1rem))` }}
@@ -1070,6 +1084,13 @@ function Timeline({
           )
         })}
       </div>
+      <ul className='sr-only'>
+        {entries.map((entry, i) => (
+          <li key={`sr-${entry.at}:${i}`}>
+            {`${clock(entry.at)}：${entry.events} 个事件，${entry.ok ? '成功' : entry.error || '失败'}`}
+          </li>
+        ))}
+      </ul>
       <div className='mt-1 flex items-center justify-between font-mono text-[11px] text-(--text-tertiary) tabular-nums'>
         <span>{clock(first)}</span>
         <span className='flex items-center gap-3 font-sans'>

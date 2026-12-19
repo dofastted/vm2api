@@ -30,15 +30,7 @@ import {
 export { VmOpsSummaryStrip, VmTable } from './vm-list-table'
 
 export type VmSortKey =
-  | 'slot'
-  | 'name'
-  | 'expiry'
-  | 'today'
-  | 'cache'
-  | 'remain'
-  | 'status'
-  | 'cost7'
-  | 'total'
+  'slot' | 'name' | 'expiry' | 'today' | 'cache' | 'remain' | 'status' | 'total'
 
 /**
  * 二态状态排序：可用（未受限优先，受限自动沉底）→ 不可用（按失效与关闭归底）。
@@ -88,7 +80,6 @@ export function sortVms(
     switch (key) {
       case 'today':
         return Number(vm.today_cost || 0)
-      case 'cost7':
       case 'total':
         return vmTotalCost(vm, accounts)
       // null (no prompt tokens) sorts below a real 0% hit rate

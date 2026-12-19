@@ -92,6 +92,8 @@ pub struct PanelInner {
     /// Slot lifecycle judge / retirer / reconciler bundle (`/api/panel/lifecycle/*`).
     pub slot_lifecycle:
         Option<Arc<crate::handlers::slots::slot_lifecycle_routes::SlotLifecycleBundle>>,
+    /// Built-in panel plugins (`None`: `/api/panel/plugins*` answers 503).
+    pub plugins: Option<Arc<dyn crate::handlers::plugins::PluginRuntime>>,
 }
 
 /// Cheap-to-clone handle (`axum::extract::State`).
@@ -144,6 +146,7 @@ pub struct PanelStateBuilder {
     slot_lifecycle: Option<Arc<crate::handlers::slots::slot_lifecycle_routes::SlotLifecycleBundle>>,
     gemini_panel_envs: Option<Arc<dyn GeminiPanelEnvsLoader>>,
     afo_meta_on_change: Option<crate::afo_key_meta::AfoMetaChangeHook>,
+    plugins: Option<Arc<dyn crate::handlers::plugins::PluginRuntime>>,
 }
 
 impl PanelStateBuilder {
@@ -185,6 +188,7 @@ impl PanelStateBuilder {
             slot_lifecycle: None,
             gemini_panel_envs: None,
             afo_meta_on_change: None,
+            plugins: None,
         }
     }
 
@@ -249,6 +253,12 @@ impl PanelStateBuilder {
     /// P6 slot services (data source behind `/api/panel/vms*`).
     pub fn slots(mut self, v: Arc<crate::handlers::slots::SlotsService>) -> Self {
         self.slots = Some(v);
+        self
+    }
+
+    /// Built-in panel plugins runtime (`/api/panel/plugins*`).
+    pub fn plugins(mut self, v: Arc<dyn crate::handlers::plugins::PluginRuntime>) -> Self {
+        self.plugins = Some(v);
         self
     }
 
@@ -396,6 +406,7 @@ impl PanelStateBuilder {
             p10: self.p10,
             slots: self.slots,
             slot_lifecycle: self.slot_lifecycle,
+            plugins: self.plugins,
             config: cfg,
         }))
     }

@@ -1,11 +1,5 @@
-import {
-  memo,
-  type CSSProperties,
-  type KeyboardEvent,
-  type MouseEvent,
-  type ReactNode,
-} from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { memo, type CSSProperties, type ReactNode } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { Download, LifeBuoy, Link2, RefreshCw } from 'lucide-react'
@@ -44,6 +38,7 @@ import {
   GeminiInlineQuotaPanel,
   GeminiProjectChip,
 } from '@/features/vm/gemini-account-quota'
+import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import { CodexQuotaRetry } from '@/features/vm/openai-quota-actions'
 import {
   SchedulableSwitch,
@@ -119,17 +114,30 @@ export const BLADE_STATE_CLASS: Record<BladeState, string> = {
   vacant: 'bg-transparent shadow-[inset_0_0_0_1px_var(--border)]',
 }
 
-export function useOpenOnKey(vm: Vm) {
-  const actions = useVmActions()
-  return {
-    onClick: () => actions.openDetail(vm),
-    onKeyDown: (e: KeyboardEvent<HTMLElement>) => {
-      if (e.target !== e.currentTarget) return
-      if (e.key !== 'Enter' && e.key !== ' ') return
-      e.preventDefault()
-      actions.openDetail(vm)
-    },
-  }
+export function CardOverlayTrigger({
+  vmId,
+  selected,
+  selectable,
+  onClick,
+}: {
+  vmId: string
+  selected?: boolean
+  selectable?: boolean
+  onClick: (shiftKey: boolean) => void
+}) {
+  return (
+    <button
+      type='button'
+      aria-label={
+        selectable
+          ? `${selected ? '取消勾选' : '勾选'} ${vmId}`
+          : `查看 ${vmId} 详情`
+      }
+      aria-pressed={selectable ? selected : undefined}
+      onClick={(e) => onClick(e.shiftKey)}
+      className='absolute inset-0 z-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring'
+    />
+  )
 }
 
 /** 底栏右侧：调度开关 + 扩展菜单。点击不冒泡到卡片。 */
@@ -143,7 +151,7 @@ export function BladeControls({
   return (
     <div
       className={cn(
-        'ms-auto flex shrink-0 items-center gap-0.5 pointer-coarse:gap-1.5',
+        'relative z-[1] ms-auto flex shrink-0 items-center gap-0.5 pointer-coarse:gap-1.5',
         className
       )}
       onClick={(e) => e.stopPropagation()}
@@ -282,17 +290,22 @@ export function VmSeats({
   const { kind, used, max } = capacity
   if (used == null)
     return <span title='控制面在途请求数未知'>在途 —/{max}</span>
-  // queue_depth 优先取节点自身粘性会话的排队数（新引擎）；旧引擎回落池级投影时，
-  // Codex 不重复计入每张卡片。
-  const queued = kind === 'codex' ? 0 : Number(vm.queue_depth) || 0
+  const queued = Number(vm.queue_depth) || 0
+  const codexSessionActive =
+    Number(vm.sessions?.active ?? vm.session_active ?? 0) || 0
+  const codexSessionMax =
+    Number(vm.sessions?.max ?? vm.session_max ?? vm.max_sessions ?? 0) || 0
   const share = (n: number) => (max > 0 ? Math.min(100, (n / max) * 100) : 0)
   const active = share(used)
   return (
     <span
-      className='inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap'
+      className={cn(
+        'inline-flex min-w-0 items-center overflow-hidden whitespace-nowrap',
+        compact ? 'gap-1' : 'gap-1.5'
+      )}
       title={
         kind === 'codex'
-          ? `GPT 在途请求 ${used}/${max}（并发上限）`
+          ? `GPT 在途请求 ${used}/${max}（并发上限） · 会话占用 ${codexSessionActive}/${codexSessionMax > 0 ? codexSessionMax : '不限'}${queued ? ` · 排队 ${queued}` : ''}`
           : queued
             ? `${seatTitle(vm)}；排队 ${queued} = 粘住本机、等本机会话占位释放的请求数`
             : seatTitle(vm)
@@ -303,7 +316,7 @@ export function VmSeats({
         aria-hidden='true'
         className={cn(
           'relative h-1.5 shrink-0 overflow-hidden rounded-full track-recessed',
-          compact ? 'w-7' : 'w-12'
+          compact ? (kind === 'codex' ? 'w-5' : 'w-7') : 'w-12'
         )}
       >
         <i
@@ -311,7 +324,7 @@ export function VmSeats({
           style={{ width: `${active}%` }}
         />
       </span>
-      <span className='tabular-nums'>
+      <span className='shrink-0 tabular-nums'>
         <b
           className={cn(
             'font-semibold',
@@ -324,8 +337,21 @@ export function VmSeats({
         </b>
         /{max}
       </span>
+      {kind === 'codex' ? (
+        <span
+          className={cn(
+            'min-w-0 truncate tabular-nums',
+            codexSessionMax > 0 &&
+              codexSessionActive >= codexSessionMax &&
+              'text-[color:var(--status-caution)]'
+          )}
+        >
+          会话 {codexSessionActive}/
+          {codexSessionMax > 0 ? codexSessionMax : compact ? '∞' : '不限'}
+        </span>
+      ) : null}
       {queued ? (
-        <span className='font-medium text-[color:var(--status-warn)] tabular-nums'>
+        <span className='shrink-0 font-medium text-[color:var(--status-warn)] tabular-nums'>
           {compact ? `+${queued}` : `排队 ${queued}`}
         </span>
       ) : null}
@@ -359,6 +385,7 @@ function Callout({
       <b className='font-semibold'>{title}</b>
       {children}
       <div
+        className='relative z-[1]'
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => e.stopPropagation()}
       >
@@ -381,7 +408,7 @@ function CalloutAction({
     <button
       type='button'
       onClick={onClick}
-      className='inline-flex h-[26px] items-center gap-1.5 rounded-md border border-current px-2.5 text-xs transition-colors hover:bg-[color:color-mix(in_oklch,currentColor_12%,transparent)] pointer-coarse:h-9 pointer-coarse:px-3 [&_svg]:size-3'
+      className='relative inline-flex h-[26px] items-center gap-1.5 rounded-md border border-current px-2.5 text-xs transition-colors hover:bg-[color:color-mix(in_oklch,currentColor_12%,transparent)] pointer-coarse:h-9 pointer-coarse:px-3 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 [&_svg]:size-3'
     >
       {icon}
       {children}
@@ -410,7 +437,7 @@ export function BladeCallout({
   state: BladeState
 }) {
   const actions = useVmActions()
-  const perms = useVmPerms()
+  const perms = useVmPerms(actions.perms)
   const canCred = perms.credential
   if (vm.gemini) {
     const env = vm.gemini
@@ -637,7 +664,7 @@ function BladeUsage({
 function QuotaRow({ vm, now }: { vm: Vm; now: number }) {
   return (
     <div
-      className='-ms-1.5'
+      className='relative z-[1] -ms-1.5'
       onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => e.stopPropagation()}
     >
@@ -663,45 +690,26 @@ export const VmBlade = memo(function VmBlade({
   showSlotCode?: boolean
   theme?: VmPageTheme
   selected?: boolean
-  onToggleSelect?: (shiftKey: boolean) => void
+  onToggleSelect?: (id: string, shiftKey: boolean) => void
 }) {
-  const open = useOpenOnKey(vm)
   const actions = useVmActions()
-  const me = useQuery(meQueryOptions())
+  const qc = useQueryClient()
   const isAfoMode =
-    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
+    actions.isAfoMode ??
+    (() => {
+      const me = qc.getQueryData?.(meQueryOptions().queryKey)
+      return me?.backend_mode === 'afo' || me?.afo_mode?.enabled === true
+    })()
   const state = bladeState(vm)
   const large = size === 'l'
   const isOps = theme === 'ops'
   const restricted = isRestrictedSchedule(vm)
   const restrictedLabel = restrictionBadgeText(vm)
-  const cardInteract = onToggleSelect
-    ? {
-        onClick: (e: MouseEvent<HTMLElement>) => {
-          e.preventDefault()
-          onToggleSelect(e.shiftKey)
-        },
-        onKeyDown: (e: KeyboardEvent<HTMLElement>) => {
-          if (e.target !== e.currentTarget) return
-          if (e.key !== 'Enter' && e.key !== ' ') return
-          e.preventDefault()
-          onToggleSelect(e.shiftKey)
-        },
-      }
-    : open
   return (
     <article
-      role='button'
-      tabIndex={0}
-      aria-label={
-        onToggleSelect
-          ? `${selected ? '取消勾选' : '勾选'} ${vm.id}`
-          : `查看 ${vm.id} 详情`
-      }
-      aria-pressed={onToggleSelect ? selected : undefined}
       style={tierStyle(vm)}
       className={cn(
-        'relative grid min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)] grid-rows-[auto_auto_1fr_auto] transition-[background-color,box-shadow,border-color] duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring',
+        'relative grid min-w-0 grid-cols-[minmax(0,1fr)] grid-rows-[auto_auto_1fr_auto] transition-[background-color,box-shadow,border-color] duration-150 ease-out',
         "before:absolute before:top-3 before:left-0 before:h-[18px] before:w-[3px] before:rounded-r-[2px] before:bg-[color:var(--tc,transparent)] before:content-['']",
         isOps
           ? 'rounded-[8px] border border-border bg-card hover:bg-[color:var(--ops-row-hover)]'
@@ -716,8 +724,17 @@ export const VmBlade = memo(function VmBlade({
         vmManuallyOff(vm) && 'opacity-80',
         selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
-      {...cardInteract}
     >
+      <CardOverlayTrigger
+        vmId={vm.id}
+        selected={selected}
+        selectable={Boolean(onToggleSelect)}
+        onClick={(shiftKey) =>
+          onToggleSelect
+            ? onToggleSelect(vm.id, shiftKey)
+            : actions.openDetail(vm)
+        }
+      />
       <div className='grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1'>
         <div
           className={cn(
@@ -733,27 +750,24 @@ export const VmBlade = memo(function VmBlade({
           />
         </div>
         {onToggleSelect ? (
-          <span
-            className='shrink-0 self-start pt-0.5'
-            onClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => e.stopPropagation()}
-          >
+          <span className='relative z-[1] shrink-0 self-start pt-0.5'>
             <Checkbox
               checked={selected}
-              tabIndex={-1}
               aria-label={`选择 ${vm.name || vm.id}`}
               onClick={(e) => {
                 e.stopPropagation()
-                onToggleSelect(e.shiftKey)
+                onToggleSelect(vm.id, e.shiftKey)
               }}
             />
           </span>
         ) : null}
         <div className='col-span-2 flex min-w-0 flex-wrap items-center gap-1.5 empty:hidden'>
+          <OpenAiDegradationBadge vm={vm} compact />
           <GeminiMockBadge vm={vm} />
           <SupplierBadge
             vm={vm}
             showUntagged={isAfoMode}
+            className='relative z-[1]'
             onClick={
               actions.openSupplierTag
                 ? () => actions.openSupplierTag?.(vm)
@@ -778,7 +792,10 @@ export const VmBlade = memo(function VmBlade({
         ) : null}
       </div>
       <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
-        <ProxyChip vm={vm} className='min-w-0 justify-self-start' />
+        <ProxyChip
+          vm={vm}
+          className='relative z-[1] min-w-0 justify-self-start'
+        />
         {vm.gemini?.account?.project_id ? (
           <GeminiProjectChip
             projectId={vm.gemini.account.project_id}

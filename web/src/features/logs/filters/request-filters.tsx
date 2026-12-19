@@ -1,3 +1,4 @@
+import { useId } from 'react'
 import type { UsageLogFilterOptions } from '@/types/panel-usage-logs'
 import { Label } from '@/components/ui/label'
 import {
@@ -27,16 +28,17 @@ function OptionSelect({
   loading: boolean
   onChange: (value: string | undefined) => void
 }) {
+  const selectId = useId()
   // 当前值可能来自深链、不在近期选项里：补进列表，免得 Select 显示空白。
   const items = value && !values.includes(value) ? [value, ...values] : values
   return (
     <div className='space-y-2'>
-      <Label>{label}</Label>
+      <Label htmlFor={selectId}>{label}</Label>
       <Select
         value={value ?? ALL}
         onValueChange={(next) => onChange(next === ALL ? undefined : next)}
       >
-        <SelectTrigger className='w-full'>
+        <SelectTrigger id={selectId} className='w-full'>
           <SelectValue placeholder={loading ? '加载中...' : allLabel} />
         </SelectTrigger>
         <SelectContent>
@@ -68,6 +70,7 @@ export function RequestFilters({
   optionsLoading: boolean
   onChange: (filters: LogsFilterState) => void
 }) {
+  const mismatchGroupId = useId()
   return (
     <div className='grid gap-4 sm:grid-cols-2'>
       <OptionSelect
@@ -79,9 +82,12 @@ export function RequestFilters({
         onChange={(model) => onChange({ ...filters, model })}
       />
       <div className='space-y-2'>
-        <Label htmlFor='actual-response-model-mismatch-filter'>
+        <span
+          id={mismatchGroupId}
+          className='block text-sm leading-none font-medium'
+        >
           计费/实际模型不一致
-        </Label>
+        </span>
         <div className='flex items-center justify-between gap-3 rounded-md border border-input bg-background px-3 py-2'>
           <Label
             htmlFor='actual-response-model-mismatch-filter'
@@ -91,6 +97,7 @@ export function RequestFilters({
           </Label>
           <Switch
             id='actual-response-model-mismatch-filter'
+            aria-describedby={mismatchGroupId}
             checked={!!filters.mismatch}
             onCheckedChange={(on) =>
               onChange({ ...filters, mismatch: on || undefined })

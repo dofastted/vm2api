@@ -1534,7 +1534,10 @@ fn check_codex_key_scope(
     default_model: &str,
 ) -> Result<String, Response> {
     let group_type = api_key.effective_group_type();
-    if !api_key.is_master_session() && !matches!(group_type, "all" | "openai") {
+    if !api_key.is_master_session()
+        && !api_key.has_pool_binding()
+        && !matches!(group_type, "all" | "openai")
+    {
         return Err(localized_error_response(
             WireProtocol::OpenAiResponses,
             403,

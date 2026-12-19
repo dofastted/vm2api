@@ -3,7 +3,7 @@
 //!
 //! Keeps, per `${projectRoot}\0${vmId}`:
 //! * a result cache (`perVmCache`, :19) — a hit younger than `cacheMs` (default
-//!   `LIVE_CREDENTIAL_CACHE_MS` = 3000, :14) is returned without probing; `cacheMs <= 0` bypasses
+//!   `LIVE_CREDENTIAL_CACHE_MS` = 6000, :14) is returned without probing; `cacheMs <= 0` bypasses
 //!   it; at most `MAX_PER_VM_CACHE_ENTRIES` = 2048 entries, a re-store moves the key to the end
 //!   and a new key past the cap evicts the oldest (`storePerVmCache`, :27);
 //! * single-flight (`perVmInflight`, :20) — a concurrent collect for the same key awaits the
@@ -25,8 +25,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// `LIVE_CREDENTIAL_CACHE_MS`.
-pub const LIVE_CREDENTIAL_CACHE_MS: f64 = 3000.0;
+/// `LIVE_CREDENTIAL_CACHE_MS`: longer than the panel's 5 s poll, so consecutive list builds
+/// share one probe round instead of re-probing every slot.
+pub const LIVE_CREDENTIAL_CACHE_MS: f64 = 6000.0;
 /// `MAX_PER_VM_CACHE_ENTRIES`.
 pub const MAX_PER_VM_CACHE_ENTRIES: usize = 2048;
 /// `collectLivePanelCredentials` default `concurrency`.
@@ -264,4 +265,69 @@ impl LiveCredCache {
 pub fn global() -> &'static LiveCredCache {
     static CACHE: OnceLock<LiveCredCache> = OnceLock::new();
     CACHE.get_or_init(|| LiveCredCache::new(Arc::new(|| vm2_jscompat::time::now_millis() as f64)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn collect_caches_running_and_stopped_slots_preserving_file_fallback() {
+        let now = Arc::new(parking_lot::Mutex::new(1_000_000.0));
+        let n = now.clone();
+        let cache = LiveCredCache::new(Arc::new(move || *n.lock()));
+        let health_probes = Arc::new(AtomicUsize::new(0));
+        let file_reads = Arc::new(AtomicUsize::new(0));
+        let (hp, fr) = (health_probes.clone(), file_reads.clone());
+        let probe: ProbeFn = Arc::new(move |vm| {
+            let (hp, fr) = (hp.clone(), fr.clone());
+            Box::pin(async move {
+                fr.fetch_add(1, Ordering::SeqCst);
+                let stopped = vm
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("stopped"));
+                let health = if stopped {
+                    json!({"ok": false, "code": "worker_unavailable"})
+                } else {
+                    hp.fetch_add(1, Ordering::SeqCst);
+                    json!({"ok": true})
+                };
+                (
+                    health,
+                    Some(json!({"has_access": true, "expires_at": 1_900_000_000_000_i64})),
+                )
+            })
+        });
+        let records = [
+            json!({"id": "vm-run", "status": "running"}),
+            json!({"id": "vm-off", "status": "Stopped"}),
+        ];
+        let got = cache
+            .collect("/p", &records, LIVE_CREDENTIAL_CACHE_MS, 32, probe.clone())
+            .await;
+        assert_eq!(
+            health_probes.load(Ordering::SeqCst),
+            1,
+            "the stopped slot skips the kernel UDS health probe"
+        );
+        assert_eq!(
+            file_reads.load(Ordering::SeqCst),
+            2,
+            "both running and stopped slots keep credential file fallback"
+        );
+        assert_eq!(got.len(), 2);
+        let stopped_entry = got.iter().find(|(id, _)| id == "vm-off").unwrap();
+        assert_eq!(stopped_entry.1.0["ok"], false);
+        assert!(stopped_entry.1.1.is_some());
+        // The next 5 s panel poll is served from the cache for both slots.
+        *now.lock() += 5_000.0;
+        cache
+            .collect("/p", &records, LIVE_CREDENTIAL_CACHE_MS, 32, probe)
+            .await;
+        assert_eq!(health_probes.load(Ordering::SeqCst), 1);
+        assert_eq!(file_reads.load(Ordering::SeqCst), 2);
+    }
 }

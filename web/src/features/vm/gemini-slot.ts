@@ -6,11 +6,11 @@ import {
   geminiHostBlocker,
   geminiUnschedulableLabel,
 } from '@/lib/gemini-account-status'
-import {
-  geminiPayloadIssue,
-  type GeminiEnvironment,
-  type GeminiInventory,
+import type {
+  GeminiEnvironment,
+  GeminiInventory,
 } from '@/features/import/gemini-environments'
+import { geminiPayloadIssue } from '@/features/import/gemini-operations'
 
 function isValidFraction(value: unknown): value is number {
   return (
@@ -79,7 +79,10 @@ function pickTightestWindow(
 
 const LONG_HORIZON_WINDOW_MS = 6 * 60 * 60 * 1000
 
-export function geminiQuotaWindows(environment: GeminiEnvironment): {
+export function geminiQuotaWindows(
+  environment: GeminiEnvironment,
+  now: number = Date.now()
+): {
   fiveHour: GeminiWindowPick
   weekly: GeminiWindowPick
 } {
@@ -96,7 +99,6 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
       weekly: { utilization: null, resetAt: null },
     }
   }
-  const now = Date.now()
   const groups = environment.account?.quota_groups ?? []
   // /usage normalizes the period, but hosts can supply different bucket IDs.
   // Prefer a usable canonical bucket; keep aliases from the shared group.
@@ -149,13 +151,89 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
   }
 }
 
+export function buildProxyMap(
+  proxies?: readonly VmProxySnap[]
+): ReadonlyMap<string, VmProxySnap> {
+  const map = new Map<string, VmProxySnap>()
+  if (!proxies) return map
+  for (const proxy of proxies) {
+    if (proxy.id) map.set(proxy.id, proxy)
+  }
+  return map
+}
+
+/**
+ * 轻量时间边界状态值：仅统计 `restriction.until` 与配额窗口 `reset_at` 在 `now` 时已跨过的边界数。
+ * 未跨边界时返回值恒定，列表缓存可安全复用原 `Vm` 引用；一旦跨过到期/重置边界即触发单条重算。
+ */
+export function geminiSlotExpiryEpoch(
+  environment: GeminiEnvironment,
+  now: number
+): number {
+  let epoch = 0
+  const until = environment.restriction?.until
+  if (typeof until === 'number' && Number.isFinite(until) && until <= now) {
+    epoch += 1
+  }
+  const groups = environment.account?.quota_groups
+  if (groups) {
+    for (const group of groups) {
+      for (const window of group.windows) {
+        const reset = parseResetMs(window.reset_at)
+        if (Number.isFinite(reset) && reset <= now) epoch += 2
+      }
+    }
+  }
+  const quotas = environment.account?.quotas
+  if (quotas) {
+    for (const quota of quotas) {
+      const reset = parseResetMs(quota.reset_at)
+      if (!Number.isFinite(reset)) continue
+      if (reset <= now) epoch += 4
+      else if (reset - now <= LONG_HORIZON_WINDOW_MS) epoch += 8
+    }
+  }
+  return epoch
+}
+
+/** 是否存在尚未到期的 restriction 或配额 reset_at（用于按需启用共享 60s 刷新时钟）。 */
+export function hasGeminiPendingExpiry(
+  environments?: readonly GeminiEnvironment[]
+): boolean {
+  if (!environments?.length) return false
+  for (const env of environments) {
+    if (
+      typeof env.restriction?.until === 'number' &&
+      Number.isFinite(env.restriction.until)
+    ) {
+      return true
+    }
+    if (
+      env.account?.quota_groups?.some((g) =>
+        g.windows.some((w) => Number.isFinite(parseResetMs(w.reset_at)))
+      )
+    ) {
+      return true
+    }
+    if (
+      env.account?.quotas?.some((q) =>
+        Number.isFinite(parseResetMs(q.reset_at))
+      )
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 export function geminiSlot(
   environment: GeminiEnvironment,
   inventory?: GeminiInventory,
-  proxies?: VmProxySnap[]
+  proxies?: VmProxySnap[] | ReadonlyMap<string, VmProxySnap>,
+  now: number = Date.now()
 ): Vm {
   const { auth_state: auth, account, usage } = environment
-  const quota = geminiQuotaWindows(environment)
+  const quota = geminiQuotaWindows(environment, now)
   const hostBlocker = geminiHostBlocker(
     environment,
     inventory,
@@ -165,8 +243,7 @@ export function geminiSlot(
   const schedulable = auth !== 'disabled' && environment.schedulable !== false
   const restriction =
     environment.restriction &&
-    (!environment.restriction.until ||
-      environment.restriction.until > Date.now())
+    (!environment.restriction.until || environment.restriction.until > now)
       ? environment.restriction
       : null
   const circuit =
@@ -364,7 +441,9 @@ export function geminiSlot(
       ? { auto_stop: environment.auto_stop }
       : {}),
     // Same pool row a normal slot carries, so ProxyChip renders one way for both.
-    proxy: proxies?.find((p) => p.id === environment.proxy_id) ?? {
+    proxy: (Array.isArray(proxies)
+      ? proxies.find((p) => p.id === environment.proxy_id)
+      : proxies?.get(environment.proxy_id)) ?? {
       id: environment.proxy_id,
     },
     proxy_id: environment.proxy_id,
@@ -383,6 +462,17 @@ export function geminiSlot(
         }
       : {}),
     ...(activeSlots != null ? { inflight: activeSlots } : {}),
+    ...(typeof environment.queue_depth === 'number' &&
+    Number.isFinite(environment.queue_depth)
+      ? { queue_depth: environment.queue_depth }
+      : {}),
+    ...(typeof environment.rpm === 'number' && Number.isFinite(environment.rpm)
+      ? { rpm: environment.rpm }
+      : {}),
+    ...(typeof environment.active_sessions === 'number' &&
+    Number.isFinite(environment.active_sessions)
+      ? { session_active: environment.active_sessions }
+      : {}),
     ...(usage
       ? {
           today_cost: usage.today_cost,

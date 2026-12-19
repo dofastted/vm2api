@@ -57,6 +57,8 @@ export function DatabasePage() {
               stats={prompt.data}
               loading={prompt.isLoading}
               error={prompt.error}
+              retrying={prompt.isFetching}
+              onRetry={() => void prompt.refetch()}
               window={window}
               onWindowChange={setWindow}
             />

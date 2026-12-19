@@ -1,5 +1,4 @@
 import { useState, type ComponentProps } from 'react'
-import type { Dashboard } from '@/types/panel-overview'
 import type {
   CredentialLifecycleAggregate,
   CredentialLifecycleSummary,
@@ -15,7 +14,12 @@ import { extraUsageText } from '@/lib/fable-status'
 import { fmtExpiresAt, fmtNum, pct } from '@/lib/format'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
-import { isCodexVm, slotRawEmail } from '@/lib/vm-kind'
+import {
+  isCodexVm,
+  isRemoteVm,
+  REMOTE_UNSUPPORTED_TEXT,
+  slotRawEmail,
+} from '@/lib/vm-kind'
 import { claudeTier, credExpiry } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
@@ -38,7 +42,6 @@ import { Field, Meter } from '@/features/vm/detail-section-primitives'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
 import { OfficialCcCard } from '@/features/vm/official-cc-card'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
-import { isRemoteVm, REMOTE_UNSUPPORTED_TEXT } from '@/features/vm/placement'
 import {
   latestProbe,
   probeOutcome,
@@ -53,7 +56,7 @@ type VmAccountTabProps = {
   id: string
   vm: Vm
   acc: Record<string, unknown>
-  dash: { data: Dashboard | undefined }
+  active?: boolean
   credType: CredType
   officialCc: boolean
   tierKey: string
@@ -79,6 +82,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
     id,
     vm,
     acc,
+    active = true,
     credType,
     officialCc,
     todayReadCache,
@@ -201,7 +205,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
                       type='button'
                       size='sm'
                       variant='ghost'
-                      className='h-5 px-1.5 text-xs text-primary'
+                      className='h-6 px-1.5 text-xs text-primary'
                       onClick={() => setSubDialogOpen(true)}
                     >
                       {subExpiry ? '修改' : '设置'}
@@ -393,6 +397,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
       {gpt || !perms.admin ? null : officialCc ? (
         <OfficialCcCard
           vmId={id}
+          enabled={active}
           blockedReason={remote ? REMOTE_UNSUPPORTED_TEXT : ''}
         />
       ) : credType !== 'none' ? (
@@ -402,7 +407,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
         </p>
       ) : null}
 
-      <AllowedModelsCard vm={vm} />
+      <AllowedModelsCard vm={vm} enabled={active} />
       {perms.admin ? (
         <SubscriptionExpiryDialog
           vm={vm}

@@ -101,7 +101,7 @@ function SessionListItem({
             className={cn(
               'h-3.5 w-3.5 flex-shrink-0',
               inProgress
-                ? 'animate-spin text-sky-500'
+                ? 'animate-spin text-sky-500 motion-reduce:animate-none'
                 : failed
                   ? 'text-red-500'
                   : 'text-green-500'
@@ -162,7 +162,7 @@ function SessionListItem({
               className='inline-flex flex-shrink-0 items-center gap-1 rounded-full border border-sky-300 bg-sky-100 px-1.5 py-0.5 text-[10px] leading-none font-medium text-sky-700 dark:border-sky-700 dark:bg-sky-900/30 dark:text-sky-300'
             >
               <span className='relative flex h-1.5 w-1.5'>
-                <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400 opacity-75' />
+                <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400 opacity-75 motion-reduce:animate-none' />
                 <span className='relative inline-flex h-1.5 w-1.5 rounded-full bg-sky-500' />
               </span>
               <span>
@@ -292,7 +292,7 @@ export function ActiveSessionsList({
               className='flex min-h-[88px] items-center justify-center text-sm text-muted-foreground sm:h-[var(--sessions-max-h)]'
               style={{ '--sessions-max-h': maxHeight } as CSSProperties}
             >
-              <Loader2 className='mr-2 h-4 w-4 animate-spin' />
+              <Loader2 className='mr-2 h-4 w-4 animate-spin motion-reduce:animate-none' />
               加载中...
             </div>
           ) : isError && !sessions.length ? (

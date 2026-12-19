@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { BackupScheduleConfig } from '@/types/panel-routing'
+import { Download } from 'lucide-react'
 import { toast } from 'sonner'
 import { ApiError, api, panelFetch } from '@/lib/api'
 import { fmtBytes, fmtExpiresAt } from '@/lib/format'
@@ -104,6 +105,7 @@ export function BackupPane() {
   const cfg = useQuery(backupConfigQueryOptions())
   const [restoreId, setRestoreId] = useState('')
   const [deleteId, setDeleteId] = useState('')
+  const [downloadingId, setDownloadingId] = useState<string | null>(null)
   const [draft, setDraft] = useState<Partial<BackupScheduleConfig> | null>(null)
 
   const savedConfig: BackupScheduleConfig = {
@@ -187,32 +189,37 @@ export function BackupPane() {
   const currentEngine = list.data?.engine
 
   async function download(id: string, fallbackName?: string | null) {
-    const res = await panelFetch(
-      `/api/panel/backups/${encodeURIComponent(id)}/download`
-    )
-    if (!res.ok) {
-      const payload = (await res.json().catch(() => null)) as {
-        error?: { message?: string }
-      } | null
-      throw new ApiError(payload?.error?.message || '下载失败', res.status)
+    setDownloadingId(id)
+    try {
+      const res = await panelFetch(
+        `/api/panel/backups/${encodeURIComponent(id)}/download`
+      )
+      if (!res.ok) {
+        const payload = (await res.json().catch(() => null)) as {
+          error?: { message?: string }
+        } | null
+        throw new ApiError(payload?.error?.message || '下载失败', res.status)
+      }
+      const blob = await res.blob()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = parseBackupFilename(
+        res.headers.get('content-disposition'),
+        id,
+        fallbackName
+      )
+      a.click()
+      URL.revokeObjectURL(url)
+    } finally {
+      setDownloadingId((prev) => (prev === id ? null : prev))
     }
-    const blob = await res.blob()
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = parseBackupFilename(
-      res.headers.get('content-disposition'),
-      id,
-      fallbackName
-    )
-    a.click()
-    URL.revokeObjectURL(url)
   }
 
   return (
     <div className='space-y-3'>
       <Card>
-        <CardHeader className='flex flex-row items-center justify-between gap-3'>
+        <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3'>
           <div className='space-y-1'>
             <CardTitle>自动备份策略</CardTitle>
             <p className='text-xs text-muted-foreground'>
@@ -289,7 +296,7 @@ export function BackupPane() {
       </Card>
 
       <Card>
-        <CardHeader className='flex flex-row items-center justify-between gap-3'>
+        <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3'>
           <div className='space-y-1'>
             <div className='flex flex-wrap items-center gap-2'>
               <CardTitle>备份记录</CardTitle>
@@ -328,15 +335,18 @@ export function BackupPane() {
             )
           ) : (
             <Table>
+              <caption className='sr-only'>备份记录列表</caption>
               <TableHeader>
                 <TableRow>
-                  <TableHead>ID</TableHead>
-                  <TableHead>类型</TableHead>
-                  <TableHead>引擎 / 格式</TableHead>
-                  <TableHead>时间</TableHead>
-                  <TableHead>大小</TableHead>
-                  <TableHead>状态</TableHead>
-                  <TableHead className='text-right'>操作</TableHead>
+                  <TableHead scope='col'>ID</TableHead>
+                  <TableHead scope='col'>类型</TableHead>
+                  <TableHead scope='col'>引擎 / 格式</TableHead>
+                  <TableHead scope='col'>时间</TableHead>
+                  <TableHead scope='col'>大小</TableHead>
+                  <TableHead scope='col'>状态</TableHead>
+                  <TableHead scope='col' className='text-right'>
+                    操作
+                  </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -404,7 +414,9 @@ export function BackupPane() {
                         <Button
                           size='sm'
                           variant='outline'
-                          disabled={actionDisabled}
+                          loading={downloadingId === b.id}
+                          disabled={actionDisabled || downloadingId === b.id}
+                          aria-label={`下载备份 ${b.id}`}
                           title={actionReason}
                           onClick={() =>
                             download(b.id, b.file_name).catch((e: Error) =>
@@ -412,11 +424,13 @@ export function BackupPane() {
                             )
                           }
                         >
+                          <Download aria-hidden='true' />
                           下载
                         </Button>
                         <Button
                           size='sm'
-                          variant='destructive'
+                          variant='destructive-outline'
+                          aria-label={`恢复备份 ${b.id}`}
                           disabled={
                             restoreState.disabled ||
                             restore.isPending ||
@@ -429,8 +443,8 @@ export function BackupPane() {
                         </Button>
                         <Button
                           size='sm'
-                          variant='outline'
-                          className='text-destructive hover:text-destructive'
+                          variant='destructive-outline'
+                          aria-label={`删除备份 ${b.id}`}
                           disabled={restore.isPending || remove.isPending}
                           onClick={() => setDeleteId(b.id)}
                         >

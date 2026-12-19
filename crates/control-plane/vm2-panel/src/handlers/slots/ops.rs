@@ -2009,6 +2009,9 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
         }
     }
     let n = items.len();
+    if n > 0 && (hw || hl || sessions.is_some()) {
+        rt.scheduler_config_changed("pool_policy");
+    }
     ok(json!({ "updated": n, "missing": missing, "failed": failed, "items": items }))
 }
 

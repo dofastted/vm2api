@@ -4,6 +4,7 @@ import { setPresetFlag } from '@/lib/persona-template'
 import { DEFAULT_ANTHROPIC_BRAND_CONFIG } from './anthropic-brand'
 import {
   compatibilityPatch,
+  mergeRoutingDraftFromServer,
   systemPromptSaveBody,
   systemPromptSaveToast,
 } from './compat-patch'
@@ -11,9 +12,69 @@ import {
   DEFAULT_GEMINI_WAF_CONFIG,
   cragGeminiPersonaFromCompat,
   cragGeminiSystemPlacementFromCompat,
+  setCragGeminiPersona,
 } from './google-prompt'
 
 describe('system prompt save body', () => {
+  it('resends an explicit Google preset after undo during an in-flight legacy save', () => {
+    for (const persona_preset of ['official_full', 'zero']) {
+      const server = { persona_preset }
+      const submitted = setCragGeminiPersona(server, 'zero', server)
+      const edited = setCragGeminiPersona(submitted, 'official_full', server)
+      const nextServer = {
+        compatibility: { ...server, craggemini_persona_preset: 'zero' },
+      }
+      const merged = mergeRoutingDraftFromServer({
+        prevDraft: { compatibility: edited },
+        prevServer: { compatibility: server },
+        submittedDraft: { compatibility: submitted },
+        nextServer,
+      })
+      expect(merged.compatibility).toMatchObject({
+        craggemini_persona_preset: 'official_full',
+      })
+      expect(
+        systemPromptSaveBody(merged, nextServer).compatibility
+          .craggemini_persona_preset
+      ).toBe('official_full')
+    }
+  })
+
+  it('patches just the changed Google preset and preserves in-flight edits on refresh', () => {
+    const field = 'craggemini_usage_passthrough_presets'
+    const server = {
+      [field]: { zero: true },
+      usage_passthrough_presets: { zero: true },
+    }
+    const draft = { ...server, [field]: { zero: true, official_full: true } }
+    expect(compatibilityPatch(draft, server).compatibility).toEqual({
+      [field]: { official_full: true },
+    })
+    const nextServer = {
+      compatibility: { ...server, [field]: { official_full: true } },
+    }
+    const merged = mergeRoutingDraftFromServer({
+      prevDraft: {
+        compatibility: {
+          ...draft,
+          [field]: { zero: true, official_full: false },
+        },
+      },
+      submittedDraft: { compatibility: draft },
+      nextServer,
+    })
+    expect(merged).toEqual({
+      compatibility: { ...server, [field]: { official_full: false } },
+    })
+    expect(
+      mergeRoutingDraftFromServer({
+        prevDraft: { compatibility: draft },
+        submittedDraft: { compatibility: draft },
+        nextServer,
+      })
+    ).toEqual(nextServer)
+  })
+
   it('sends only compatibility, never other routing sections', () => {
     const body = compatibilityPatch({ persona_preset: 'zero' }, {})
     expect(Object.keys(body)).toEqual(['compatibility'])
@@ -563,5 +624,82 @@ describe('system prompt save body', () => {
     expect(googleToggle.compatibility.craggemini_persona_preset).toBe(
       'official_full'
     )
+  })
+
+  it('syncs server-normalized values after save to clear dirty state while preserving concurrent edits and dirty fields on background refresh', () => {
+    const prevServer = {
+      compatibility: {
+        persona_preset: 'official_full',
+        craggemini_system_prompt_tag: 'default_tag',
+        craggemini_system_prompt: 'Initial prompt',
+      },
+    }
+    const submittedDraft = {
+      compatibility: {
+        persona_preset: 'official_full',
+        craggemini_system_prompt_tag: '<audit_tag>',
+        craggemini_system_prompt: 'Initial prompt',
+      },
+    }
+    const nextServer = {
+      compatibility: {
+        persona_preset: 'official_full',
+        craggemini_system_prompt_tag: 'audit_tag',
+        craggemini_system_prompt: 'Initial prompt',
+      },
+    }
+
+    // 1. User did not edit during save -> canonical tag `'audit_tag'` replaces `'<audit_tag>'`, clearing dirty diff.
+    const synced = mergeRoutingDraftFromServer({
+      prevDraft: submittedDraft,
+      prevServer,
+      nextServer,
+      submittedDraft,
+    })
+    expect(synced).toEqual(nextServer)
+
+    // 2. User typed a concurrent edit while save was in-flight -> saved key syncs, concurrently edited field is kept.
+    const withConcurrentEdit = mergeRoutingDraftFromServer({
+      prevDraft: {
+        compatibility: {
+          persona_preset: 'official_full',
+          craggemini_system_prompt_tag: '<audit_tag>',
+          craggemini_system_prompt: 'Edited mid-flight',
+        },
+      },
+      prevServer,
+      nextServer,
+      submittedDraft,
+    })
+    expect(withConcurrentEdit.compatibility).toEqual({
+      persona_preset: 'official_full',
+      craggemini_system_prompt_tag: 'audit_tag',
+      craggemini_system_prompt: 'Edited mid-flight',
+    })
+
+    // 3. Background refresh (`submittedDraft == null`): preserves dirty field, adopts updated server value for clean fields.
+    const afterBgRefresh = mergeRoutingDraftFromServer({
+      prevDraft: {
+        compatibility: {
+          persona_preset: 'official_full',
+          craggemini_system_prompt_tag: 'default_tag',
+          craggemini_system_prompt: 'Unsaved local draft',
+        },
+      },
+      prevServer,
+      nextServer: {
+        compatibility: {
+          persona_preset: 'official_full',
+          craggemini_system_prompt_tag: 'server_updated_tag',
+          craggemini_system_prompt: 'Server prompt',
+        },
+      },
+      submittedDraft: null,
+    })
+    expect(afterBgRefresh.compatibility).toEqual({
+      persona_preset: 'official_full',
+      craggemini_system_prompt_tag: 'server_updated_tag',
+      craggemini_system_prompt: 'Unsaved local draft',
+    })
   })
 })

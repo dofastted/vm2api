@@ -23,7 +23,7 @@ use axum::routing::MethodRouter;
 use reqwest::Client;
 use scheduler_core::SchedulerEngine;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use vm2_catalog::PolicyStore;
@@ -57,11 +57,13 @@ pub struct CpRoutesState {
     pub resync_wake: Option<Arc<Notify>>,
     pub http_direct: Client,
     pub codex_supervisor: Arc<CodexKernelSupervisor>,
+    pub(crate) codex_per_slot_refresher: Arc<crate::wiring::CodexPerSlotRefresher>,
     pub desktop: Option<Arc<vm2_hostports::desktop::SlotDesktop>>,
     pub handover: Arc<HandoverCoordinator>,
     pub cooldown_revalidator: Arc<CodexCooldownRevalidator>,
     pub afo: Arc<vm2_hostports::stores::AfoBackendModeStore>,
     pub supplier_tags: Arc<vm2_hostports::stores::SupplierTagStore>,
+    pub slots_list_cache: Option<Arc<OnceLock<Arc<vm2_panel::handlers::slots::cache::ListCache>>>>,
 }
 
 impl CpRoutesState {
@@ -80,6 +82,14 @@ impl CpRoutesState {
     /// (`vm2_store::cache::topology_prefixes`) through the store's hub, which is bridged to the
     /// data-plane cache (L1 + listeners now, Redis + peers asynchronously).
     pub fn notify_topology_resync(&self, _reason: &str, tables: &[&str]) {
+        if tables
+            .iter()
+            .any(|t| *t == "codex_slot_runtime" || *t == "vms")
+        {
+            if let Some(cache) = self.slots_list_cache.as_ref().and_then(|slot| slot.get()) {
+                cache.invalidate();
+            }
+        }
         if let Some(ref wake) = self.resync_wake {
             wake.notify_one();
         }
@@ -91,8 +101,7 @@ impl CpRoutesState {
     }
 
     /// Build a bounded `reqwest::Client` optionally routed through an HTTP/HTTPS/SOCKS5 proxy.
-    pub fn build_http_client(
-        &self,
+    pub fn build_http_client_with_proxy(
         proxy_url: Option<&str>,
         timeout: Duration,
     ) -> Result<Client, String> {
@@ -116,6 +125,15 @@ impl CpRoutesState {
         builder
             .build()
             .map_err(|e| format!("http client build failed: {e}"))
+    }
+
+    /// Build a bounded `reqwest::Client` optionally routed through an HTTP/HTTPS/SOCKS5 proxy.
+    pub fn build_http_client(
+        &self,
+        proxy_url: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Client, String> {
+        Self::build_http_client_with_proxy(proxy_url, timeout)
     }
 }
 

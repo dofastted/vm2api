@@ -15,6 +15,7 @@ import {
 } from '@/features/vm/create-options'
 
 type TimezonePickerProps = {
+  id?: string
   value: string
   onChange: (value: string) => void
   disabled?: boolean
@@ -29,6 +30,7 @@ type TimezonePickerProps = {
  * 回显该时区的当前时刻，无效名称会直接看不到时间，比提交后 400 早一步。
  */
 export function TimezonePicker({
+  id,
   value,
   onChange,
   disabled,
@@ -52,7 +54,7 @@ export function TimezonePicker({
           onChange(next)
         }}
       >
-        <SelectTrigger className={className} aria-label='时区'>
+        <SelectTrigger id={id} className={className} aria-label='时区'>
           <SelectValue placeholder='选择时区' />
         </SelectTrigger>
         <SelectContent>

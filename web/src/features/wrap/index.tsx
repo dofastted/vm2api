@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { CragLicenseStatus, Vm } from '@/types/panel-vm'
@@ -19,6 +19,12 @@ import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { Progress } from '@/components/ui/progress'
 import {
   Select,
@@ -32,7 +38,7 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { maintenanceQueryOptions } from '@/features/settings/gemini-maintenance'
 import {
@@ -44,10 +50,9 @@ import {
   vmsListQueryOptions,
 } from '@/features/vm/queries'
 import { ArtifactDownload } from './artifact-download'
-import { CodexKernelRow } from './codex-row'
+import { CodexKernelRow, VersionSelectNotices } from './codex-row'
 import { CragGeminiKernelRow } from './craggemini-row'
 import { createInstallBatch } from './install-batch'
-import { KernelLicenseDialog } from './license-dialog'
 import {
   installKernelTargets,
   cancelKernelInstall,
@@ -60,6 +65,10 @@ import {
   type KernelInstallItem,
   type KernelTarget,
 } from './queries'
+
+const LazyKernelLicenseBody = lazy(() =>
+  import('./license-dialog').then((m) => ({ default: m.KernelLicenseBody }))
+)
 
 const KERNEL_NAMES = { 'cli-node': 'cli-node', crag: 'CRAG' } as const
 const LICENSE_LABELS: Record<CragLicenseStatus['status'], string> = {
@@ -137,7 +146,11 @@ export function WrapSamplePage() {
   })
   const [drafts, setDrafts] = useState<Record<string, KernelId>>({})
   const [confirm, setConfirm] = useState<ConfirmState | null>(null)
+  const [confirmError, setConfirmError] = useState<string | null>(null)
+  const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
   const [licenseVm, setLicenseVm] = useState<Vm | null>(null)
+  const licenseTriggerRef = useRef<HTMLButtonElement | null>(null)
   const [installing, setInstalling] = useState(false)
   const [job, setJob] = useState<InstallProgress | null>(null)
   const installBatch = useRef<ReturnType<typeof createInstallBatch> | null>(
@@ -341,29 +354,43 @@ export function WrapSamplePage() {
 
   async function forceCancel() {
     const cancellation = installBatch.current?.cancel(cancelKernelInstall)
-    if (!cancellation) return
+    if (!cancellation) {
+      setCancelConfirmOpen(false)
+      return
+    }
+    setCancelling(true)
     setJob((previous) =>
       previous ? { ...previous, cancelled: true } : previous
     )
-    const results = await cancellation
-    const failed = results.find((result) => result.status === 'rejected')
-    if (failed) {
-      toast.error('已停止提交，部分取消请求未确认', {
+    try {
+      const results = await cancellation
+      setCancelConfirmOpen(false)
+      const failed = results.find((result) => result.status === 'rejected')
+      if (failed) {
+        toast.error('已停止提交，部分取消请求未确认', {
+          description:
+            failed.reason instanceof Error
+              ? failed.reason.message
+              : '请核对进行中槽位的实际状态。',
+        })
+        return
+      }
+      toast.warning('已请求强制取消进行中的安装', {
         description:
-          failed.reason instanceof Error
-            ? failed.reason.message
-            : '请核对进行中槽位的实际状态。',
+          '已停止提交后续槽位。已停止的槽位保持维护状态，请检查后重装或手动启动。',
       })
-      return
+    } finally {
+      setCancelling(false)
     }
-    toast.warning('已请求强制取消进行中的安装', {
-      description:
-        '已停止提交后续槽位。已停止的槽位保持维护状态，请检查后重装或手动启动。',
-    })
   }
 
   async function runInstall(targets: KernelTarget[], mode: InstallMode) {
-    setConfirm(null)
+    const pullFailed = (error: unknown, fallback: string) => {
+      const msg = error instanceof Error ? error.message : fallback
+      setConfirmError(msg)
+      toast.error(msg, { description: '槽位未改动，请确认发布源后重试。' })
+    }
+    setConfirmError(null)
     setInstalling(true)
     const submit =
       mode === 'crag-update' ? updateCragTargets : installKernelTargets
@@ -393,12 +420,7 @@ export function WrapSamplePage() {
             pulled.kernel?.payload_tag ||
             pulled.kernel?.release_tag
         } catch (error) {
-          toast.error(
-            error instanceof Error
-              ? error.message
-              : `拉取 ${KERNEL_NAMES[kernel]} 最新版本失败`,
-            { description: '槽位未改动，请确认发布源后重试。' }
-          )
+          pullFailed(error, `拉取 ${KERNEL_NAMES[kernel]} 最新版本失败`)
           return
         }
         const stamped = targets
@@ -419,6 +441,7 @@ export function WrapSamplePage() {
               : {}),
           }))
         if (!stamped.length) {
+          setConfirm(null)
           toast.success(
             `${targets.length} 个 ${KERNEL_NAMES[kernel]} 槽位已是最新版本${pulledTag ? ` ${cragReleaseLabel(pulledTag) || pulledTag}` : ''}，无需更新`
           )
@@ -439,13 +462,11 @@ export function WrapSamplePage() {
             queryKey: kernelCatalogQueryOptions().queryKey,
           })
         } catch (error) {
-          toast.error(
-            error instanceof Error ? error.message : '拉取锁定版本失败',
-            { description: '槽位未改动，请确认发布源后重试。' }
-          )
+          pullFailed(error, '拉取锁定版本失败')
           return
         }
       }
+      setConfirm(null)
       const batch = createInstallBatch()
       installBatch.current = batch
       setJob({
@@ -775,29 +796,15 @@ export function WrapSamplePage() {
                           {product.id === 'crag' ? cragReleaseLabel(tag) : tag}
                         </SelectItem>
                       ))}
-                      {versions.isFetching ? (
-                        <div
-                          role='status'
-                          className='px-2 py-1.5 text-sm text-muted-foreground'
-                        >
-                          正在读取历史版本…
-                        </div>
-                      ) : null}
-                      {versions.isError ? (
-                        <div
-                          role='status'
-                          className='px-2 py-1.5 text-sm text-muted-foreground'
-                        >
-                          历史版本暂不可用，重开菜单可重试
-                        </div>
-                      ) : null}
-                      {versions.isSuccess &&
-                      !versions.data[product.id].length &&
-                      !product.release_options?.length ? (
-                        <div className='px-2 py-1.5 text-sm text-muted-foreground'>
-                          暂无可选版本
-                        </div>
-                      ) : null}
+                      <VersionSelectNotices
+                        fetching={versions.isFetching}
+                        error={versions.isError}
+                        empty={
+                          versions.isSuccess &&
+                          !versions.data[product.id].length &&
+                          !product.release_options?.length
+                        }
+                      />
                     </SelectContent>
                   </Select>
                   <Button
@@ -890,7 +897,7 @@ export function WrapSamplePage() {
                 </p>
               </div>
               <Button
-                variant='destructive'
+                variant='destructive-outline'
                 className='h-11'
                 disabled={!canEdit || busy || !eligible.length}
                 loading={installing && (job?.total || 0) > 1}
@@ -934,9 +941,9 @@ export function WrapSamplePage() {
                   </span>
                   {installing && job.activeIds.length > 0 && !job.cancelled ? (
                     <Button
-                      variant='outline'
+                      variant='destructive-outline'
                       size='sm'
-                      onClick={() => void forceCancel()}
+                      onClick={() => setCancelConfirmOpen(true)}
                     >
                       强制取消
                     </Button>
@@ -974,15 +981,17 @@ export function WrapSamplePage() {
                 aria-colcount={4}
                 className='overflow-hidden rounded-xl border bg-card'
               >
-                <div
-                  role='row'
-                  className='hidden grid-cols-[minmax(160px,1fr)_minmax(180px,230px)_minmax(160px,1fr)_120px] gap-4 border-b bg-muted/40 px-5 py-3 text-sm text-muted-foreground xl:grid'
-                >
-                  <div role='columnheader'>虚拟机</div>
-                  <div role='columnheader'>安装内核</div>
-                  <div role='columnheader'>授权</div>
-                  <div role='columnheader' className='text-right'>
-                    操作
+                <div role='rowgroup' className='sr-only xl:not-sr-only'>
+                  <div
+                    role='row'
+                    className='grid-cols-[minmax(160px,1fr)_minmax(180px,230px)_minmax(160px,1fr)_120px] gap-4 border-b bg-muted/40 px-5 py-3 text-sm text-muted-foreground xl:grid'
+                  >
+                    <div role='columnheader'>虚拟机</div>
+                    <div role='columnheader'>安装内核</div>
+                    <div role='columnheader'>授权</div>
+                    <div role='columnheader' className='text-right'>
+                      操作
+                    </div>
                   </div>
                 </div>
                 <div role='rowgroup' className='divide-y'>
@@ -1173,7 +1182,11 @@ export function WrapSamplePage() {
                                 variant='ghost'
                                 className='h-11'
                                 disabled={!canEdit || busy || macNative}
-                                onClick={() => setLicenseVm(vm)}
+                                onClick={(event) => {
+                                  licenseTriggerRef.current =
+                                    event.currentTarget ?? null
+                                  setLicenseVm(vm)
+                                }}
                                 aria-label={`管理 ${vm.name || vm.id} CRAG 授权`}
                               >
                                 <KeyRound aria-hidden='true' />
@@ -1256,7 +1269,10 @@ export function WrapSamplePage() {
       <ConfirmDialog
         open={confirm != null}
         onOpenChange={(open) => {
-          if (!open) setConfirm(null)
+          if (!open && !installing) {
+            setConfirm(null)
+            setConfirmError(null)
+          }
         }}
         title={
           confirmedMigration
@@ -1306,6 +1322,7 @@ export function WrapSamplePage() {
                 : '重装并重启'
         }
         cancelBtnText='取消'
+        isLoading={installing}
         disabled={!canEdit || busy}
         destructive
         className='motion-reduce:animate-none [&_button]:min-h-11'
@@ -1330,14 +1347,71 @@ export function WrapSamplePage() {
             </li>
           ))}
         </ul>
+        {confirmError ? (
+          <p role='alert' className='text-sm text-destructive'>
+            {confirmError}
+          </p>
+        ) : null}
       </ConfirmDialog>
-      {licenseVm ? (
-        <KernelLicenseDialog
-          key={licenseVm.id}
-          vm={licenseVm}
-          onClose={() => setLicenseVm(null)}
-        />
-      ) : null}
+      <ConfirmDialog
+        open={cancelConfirmOpen}
+        onOpenChange={(open) => {
+          if (!open && !cancelling) setCancelConfirmOpen(false)
+        }}
+        title='强制取消进行中的安装？'
+        desc='将停止提交后续槽位并尝试取消进行中槽位；已开始的槽位可能保持维护状态。'
+        confirmText='确认强制取消'
+        cancelBtnText='继续安装'
+        isLoading={cancelling}
+        destructive
+        className='motion-reduce:animate-none [&_button]:min-h-11'
+        handleConfirm={() => void forceCancel()}
+      />
+      <Dialog
+        open={licenseVm !== null}
+        onOpenChange={(open) => {
+          if (!open) setLicenseVm(null)
+        }}
+      >
+        {licenseVm ? (
+          <DialogContent
+            className='max-h-[88dvh] overflow-y-auto motion-reduce:animate-none sm:max-w-xl [&_button]:min-h-11 [&_svg]:motion-reduce:animate-none [&>section]:border-t-0 [&>section]:pt-0'
+            showCloseButton={false}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault()
+              const trigger = licenseTriggerRef.current
+              licenseTriggerRef.current = null
+              if (trigger?.isConnected !== false) trigger?.focus()
+            }}
+          >
+            <DialogTitle>{licenseVm.name || licenseVm.id}</DialogTitle>
+            <DialogDescription className='sr-only'>
+              查看本槽授权状态。订阅套餐只在订阅页用订阅使用券兑换。
+            </DialogDescription>
+            <Suspense
+              fallback={
+                <div
+                  role='status'
+                  aria-live='polite'
+                  className='flex items-center gap-2 py-6 text-sm text-muted-foreground'
+                >
+                  <Loader2
+                    aria-hidden='true'
+                    className='size-4 animate-spin motion-reduce:animate-none'
+                  />
+                  <span>正在加载授权窗口…</span>
+                </div>
+              }
+            >
+              <LazyKernelLicenseBody
+                key={licenseVm.id}
+                vm={licenseVm}
+                onClose={() => setLicenseVm(null)}
+              />
+            </Suspense>
+          </DialogContent>
+        ) : null}
+      </Dialog>
     </PageHeader>
   )
 }

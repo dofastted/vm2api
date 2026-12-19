@@ -298,6 +298,18 @@ impl SupplierTagStore {
         sanitize_stored_tag(self.read_all().get(&k), self.now())
     }
 
+    /// `mapFor('gemini')`: every Gemini tag from one read (keyed by the trimmed env id).
+    pub fn map(&self) -> std::collections::HashMap<String, Value> {
+        let now = self.now();
+        self.read_all()
+            .iter()
+            .filter_map(|(k, raw)| {
+                let id = k.strip_prefix("gemini:")?;
+                sanitize_stored_tag(Some(raw), now).map(|t| (id.to_owned(), t))
+            })
+            .collect()
+    }
+
     /// `set('gemini', id, tag)`.
     pub fn set(&self, env_id: &str, tag: &Value) -> Option<Value> {
         let k = key(env_id)?;

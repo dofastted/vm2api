@@ -1,10 +1,14 @@
 import {
-  Fragment,
+  memo,
+  useCallback,
+  useEffect,
   useMemo,
+  useRef,
   useState,
   type CSSProperties,
   type KeyboardEvent,
   type MouseEvent,
+  type ReactElement,
 } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
@@ -60,6 +64,7 @@ import {
   vmCredDead,
   vmManuallyOff,
   vmRequestingCount,
+  vmSessionOccupancy,
 } from '@/lib/vm-status'
 import {
   sumVmLifetimeUsage,
@@ -68,12 +73,25 @@ import {
   vmTotalCost,
 } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
+import {
+  DEFAULT_VIRTUAL_WINDOW_RECT,
+  LIST_VIRTUALIZE_THRESHOLD,
+  useElementScrollMargin,
+  useResponsiveGridColumns,
+  useWindowVirtualizer,
+} from '@/hooks/use-virtualizer'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import {
   GeminiCreditsBadge,
   GeminiHeatQuotaRow,
 } from '@/features/vm/gemini-account-quota'
+import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import {
   SchedulableSwitch,
   vmSchedulableProps,
@@ -94,10 +112,48 @@ import { VmRowDetail } from '@/features/vm/vm-row-detail'
 import { schedulingPriorityTextClass } from '@/features/vm/vm-type-visual'
 import { windowTiming } from '@/features/vm/window-timing'
 
-const CARD_INTERACTIVE =
-  'button, a, input, select, textarea, label, [role="switch"], [role="checkbox"], [role="menuitem"], [data-row-stop]'
+const HEAT_ICON_BTN =
+  'relative z-[1] inline-grid size-6 shrink-0 place-items-center rounded-[5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground pointer-coarse:size-8 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
 
-const SLOT_HEIGHT: Record<SlotState, string> = {
+function HeatStat({
+  label,
+  title,
+  value,
+  tone = 'text-foreground',
+}: {
+  label: string
+  title: string
+  value: number | string
+  tone?: string
+}) {
+  return (
+    <span className='inline-flex items-baseline gap-0.5' title={title}>
+      <span>{label}</span>
+      <b
+        className={cn('font-mono text-[11px] font-semibold tabular-nums', tone)}
+      >
+        {value}
+      </b>
+    </span>
+  )
+}
+
+function HeatTip({
+  label,
+  children,
+}: {
+  label: string
+  children: ReactElement
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{children}</TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  )
+}
+
+export const SLOT_HEIGHT: Record<SlotState, string> = {
   ok: '55%',
   slow: '78%',
   down: '100%',
@@ -146,6 +202,7 @@ type CardMetrics = {
   hTone: ReturnType<typeof healthSummary>['tone']
   win: Partial<Record<WindowKey, WindowReadout>>
   today: number
+  hasSeats: boolean
   seatsUsed: number | null
   seatsMax: number | null
   queue: number | null
@@ -168,6 +225,7 @@ function buildCardMetrics(
   const nonAutoId = !code && vm.id && !isAutoSlotName(vm.id) ? vm.id : ''
   const displayName =
     email || customName || nonAutoId || code || slotUnboundLabel(vm)
+  const occ = vmSessionOccupancy(vm)
   return {
     vm,
     health: h.pct,
@@ -177,9 +235,9 @@ function buildCardMetrics(
     hTone: h.tone,
     win,
     today: vmTodayStats(vm, accounts).req,
-    seatsUsed:
-      vm.gemini && vm.seats_used == null ? null : Number(vm.seats_used) || 0,
-    seatsMax: vm.seats_max == null ? null : Number(vm.seats_max),
+    hasSeats: occ !== null,
+    seatsUsed: occ ? occ.used : null,
+    seatsMax: occ ? occ.max : null,
     queue:
       vm.gemini && vm.queue_depth == null ? null : Number(vm.queue_depth) || 0,
     inflight: vm.gemini && vm.inflight == null ? null : vmRequestingCount(vm),
@@ -188,24 +246,26 @@ function buildCardMetrics(
   }
 }
 
-function readBoolFlag(key: string, fallback: boolean): boolean {
-  try {
-    const raw = localStorage.getItem(key)
-    return raw == null ? fallback : raw === '1'
-  } catch {
-    return fallback
-  }
+export function useBoolFlag(key: string, fallback: boolean) {
+  const [on, setOn] = useState(() => {
+    try {
+      const raw = localStorage.getItem(key)
+      return raw == null ? fallback : raw === '1'
+    } catch {
+      return fallback
+    }
+  })
+  useEffect(() => {
+    try {
+      localStorage.setItem(key, on ? '1' : '0')
+    } catch {
+      /* 隐私模式写不进去仅当前会话生效 */
+    }
+  }, [key, on])
+  return [on, setOn] as const
 }
 
-function writeBoolFlag(key: string, next: boolean) {
-  try {
-    localStorage.setItem(key, next ? '1' : '0')
-  } catch {
-    /* 隐私模式写不进去仅当前会话生效 */
-  }
-}
-
-function compactGeminiPlan(plan: string | null): string | null {
+export function compactGeminiPlanBadge(plan: string | null): string | null {
   const trimmed = String(plan || '').trim()
   if (!trimmed || trimmed === '—') return null
   return trimmed.replace(/^Google AI\s+/i, '').trim() || trimmed
@@ -234,80 +294,60 @@ export function HeatQuotaTile({
   const lb = WINDOW_SHORT[windowKey] ?? w?.label
   const heightCls = compact ? 'h-[20px]' : 'h-[22px]'
 
-  if (!w) {
-    if (vm.gemini?.auth_method === 'api_key') {
-      return (
-        <div
-          data-heat-quota={windowKey}
-          className={cn('vm-heat-q vm-heat-q-na', heightCls)}
-          title='API Key 按量计费，无订阅额度窗口'
-        >
-          {showLabel ? (
-            <span className='font-sans text-[9.5px] font-semibold text-muted-foreground'>
-              {lb}
+  const labelNode = showLabel ? (
+    <span className='font-sans text-[9.5px] font-semibold text-muted-foreground'>
+      {lb}
+    </span>
+  ) : null
+
+  if (!w || w.note || w.pct == null) {
+    const apiKey = !w && vm.gemini?.auth_method === 'api_key'
+    const cls = !w ? 'vm-heat-q-na' : w.note ? 'vm-heat-q-warn' : 'vm-heat-q-un'
+    const title = !w
+      ? apiKey
+        ? 'API Key 按量计费，无订阅额度窗口'
+        : `这个档位没有 ${lb} 窗口`
+      : w.note || `${lb} 尚未探测`
+    return (
+      <div
+        data-heat-quota={windowKey}
+        className={cn('vm-heat-q', cls, heightCls)}
+        style={w?.note ? ({ '--p': 80 } as CSSProperties) : undefined}
+        title={title}
+      >
+        {w?.note ? (
+          showLabel ? (
+            <span className='font-sans text-[9.5px] font-semibold'>{lb}</span>
+          ) : null
+        ) : (
+          labelNode
+        )}
+        {!w ? (
+          <span
+            className={cn(
+              'font-sans text-[10.5px] text-[color:var(--text-tertiary)]',
+              !apiKey && 'min-w-0 truncate'
+            )}
+          >
+            {apiKey ? '按量' : '不适用'}
+          </span>
+        ) : w.note ? (
+          <>
+            <span className='truncate font-sans text-[10.5px] font-semibold text-foreground'>
+              {w.note}
             </span>
-          ) : null}
-          <span className='font-sans text-[10.5px] text-[color:var(--text-tertiary)]'>
-            按量
-          </span>
-        </div>
-      )
-    }
-    return (
-      <div
-        data-heat-quota={windowKey}
-        className={cn('vm-heat-q vm-heat-q-na', heightCls)}
-        title={`这个档位没有 ${lb} 窗口`}
-      >
-        {showLabel ? (
-          <span className='font-sans text-[9.5px] font-semibold text-muted-foreground'>
-            {lb}
-          </span>
-        ) : null}
-        <span className='min-w-0 truncate font-sans text-[10.5px] text-[color:var(--text-tertiary)]'>
-          不适用
-        </span>
-      </div>
-    )
-  }
-
-  if (w.note) {
-    return (
-      <div
-        data-heat-quota={windowKey}
-        className={cn('vm-heat-q vm-heat-q-warn', heightCls)}
-        style={{ '--p': 80 } as CSSProperties}
-        title={w.note}
-      >
-        {showLabel ? (
-          <span className='font-sans text-[9.5px] font-semibold'>{lb}</span>
-        ) : null}
-        <span className='truncate font-sans text-[10.5px] font-semibold text-foreground'>
-          {w.note}
-        </span>
-        <span className='vm-heat-q-bar' aria-hidden='true'>
-          <i />
-        </span>
-      </div>
-    )
-  }
-
-  if (w.pct == null) {
-    return (
-      <div
-        data-heat-quota={windowKey}
-        className={cn('vm-heat-q vm-heat-q-un', heightCls)}
-        title={`${lb} 尚未探测`}
-      >
-        {showLabel ? (
-          <span className='font-sans text-[9.5px] font-semibold text-muted-foreground'>
-            {lb}
-          </span>
-        ) : null}
-        <span className='font-sans text-muted-foreground'>—</span>
-        <span className='ml-auto min-w-0 truncate font-sans text-[10px] text-muted-foreground'>
-          未探测
-        </span>
+            <span className='vm-heat-q-bar' aria-hidden='true'>
+              <i />
+            </span>
+          </>
+        ) : (
+          <>
+            <span className='font-sans text-muted-foreground'>—</span>
+            <span className='ml-auto min-w-0 truncate font-sans text-[10px] text-muted-foreground'>
+              未探测
+            </span>
+          </>
+        )}
       </div>
     )
   }
@@ -367,13 +407,13 @@ export function HeatQuotaTile({
   )
 }
 
-function HeatCard({
+const HeatCard = memo(function HeatCard({
   m,
   now,
   open,
   selected,
   showSlotCode,
-  selection,
+  onToggleSelect,
   onToggle,
   onOpenDetail,
   onCardKeyDown,
@@ -383,10 +423,10 @@ function HeatCard({
   open: boolean
   selected: boolean
   showSlotCode: boolean
-  selection?: VmBatchSelection
-  onToggle: () => void
-  onOpenDetail: () => void
-  onCardKeyDown: (e: KeyboardEvent<HTMLDivElement>) => void
+  onToggleSelect?: (id: string, shiftKey: boolean) => void
+  onToggle: (id: string) => void
+  onOpenDetail: (vm: Vm) => void
+  onCardKeyDown: (e: KeyboardEvent<HTMLButtonElement>, vm: Vm) => void
 }) {
   const vm = m.vm
   const label = scheduleStateLabel(vm)
@@ -417,7 +457,7 @@ function HeatCard({
   const tier = tierVisual(vm)
   const planLabel = claudeTier(vm).label
   const geminiPlan = isGemini
-    ? compactGeminiPlan(geminiPlanLabel(vm.gemini?.account))
+    ? compactGeminiPlanBadge(geminiPlanLabel(vm.gemini?.account))
     : null
   const isCrag = !isGemini && (vm.resolved_dataplane ?? vm.dataplane) === 'crag'
 
@@ -468,14 +508,14 @@ function HeatCard({
           ? 'vm-heat-card-off'
           : ''
 
-  const onCardClick = (e: MouseEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest(CARD_INTERACTIVE)) return
+  const selectable = Boolean(onToggleSelect)
+  const onCardClick = (e: MouseEvent<HTMLButtonElement>) => {
     if (String(window.getSelection?.() ?? '')) return
-    if (selection) {
-      selection.onToggle(vm.id, e.shiftKey)
+    if (onToggleSelect) {
+      onToggleSelect(vm.id, e.shiftKey)
       return
     }
-    onToggle()
+    onToggle(vm.id)
   }
 
   const seatsFull =
@@ -487,16 +527,8 @@ function HeatCard({
   return (
     <div
       data-vm-heat-card={vm.id}
-      role='group'
-      tabIndex={0}
-      aria-expanded={open}
-      aria-selected={selection ? selected : undefined}
-      aria-label={`${m.displayName}，${style.zh}${reason ? `，${reason}` : ''}`}
-      onClick={onCardClick}
-      onKeyDown={onCardKeyDown}
       className={cn(
-        'vm-heat-card group relative grid cursor-pointer content-start gap-y-1 px-2 pt-[5px] pb-[6px] pl-[11px] text-[12px] outline-none',
-        'focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-[4] focus-visible:after:rounded-[inherit] focus-visible:after:border-2 focus-visible:after:border-ring',
+        'vm-heat-card group relative grid content-start gap-y-1 px-2 pt-[5px] pb-[6px] pl-[11px] text-[12px]',
         isMax && 'vm-heat-card-max',
         isGemini && 'vm-heat-card-gemini',
         cardStatusCls,
@@ -504,36 +536,41 @@ function HeatCard({
           '[--row-bg:color-mix(in_oklab,var(--primary)_14%,var(--card))]'
       )}
     >
+      <button
+        type='button'
+        data-vm-heat-card-trigger={vm.id}
+        aria-expanded={selectable ? undefined : open}
+        aria-controls={selectable ? undefined : detailId}
+        aria-pressed={selectable ? selected : undefined}
+        aria-label={`${m.displayName}，${style.zh}${reason ? `，${reason}` : ''}`}
+        onClick={onCardClick}
+        onKeyDown={(e) => onCardKeyDown(e, vm)}
+        className='absolute inset-0 z-0 cursor-pointer rounded-[inherit] outline-none focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-[4] focus-visible:after:rounded-[inherit] focus-visible:after:border-2 focus-visible:after:border-ring'
+      />
       {/* k1: 详情按钮 / 勾选 + 状态图标 + 槽位名 + 套餐/内核/Credits + 全周期总消耗 + 展开/菜单 */}
       <div className='flex min-h-5 min-w-0 flex-wrap items-center gap-x-[3px] gap-y-1 sm:h-5 sm:flex-nowrap sm:whitespace-nowrap pointer-coarse:min-h-8'>
-        {selection ? (
-          <span
-            className='-ml-1 inline-flex size-[22px] shrink-0 items-center justify-center pointer-coarse:ml-0 pointer-coarse:size-8'
-            onClick={(e) => {
-              e.stopPropagation()
-              selection.onToggle(vm.id, e.shiftKey)
-            }}
-          >
+        {onToggleSelect ? (
+          <span className='relative z-[1] -ml-1 inline-flex size-6 shrink-0 items-center justify-center pointer-coarse:ml-0 pointer-coarse:size-8'>
             <Checkbox
               checked={selected}
               aria-label={`选择 ${m.displayName}`}
-              tabIndex={-1}
               onClick={(e) => {
                 e.stopPropagation()
-                selection.onToggle(vm.id, e.shiftKey)
+                onToggleSelect(vm.id, e.shiftKey)
               }}
             />
           </span>
         ) : (
-          <button
-            type='button'
-            onClick={onOpenDetail}
-            aria-label={`打开 ${m.displayName} 详情页`}
-            title='打开详情页（Shift+Enter）'
-            className='relative -ml-[5px] inline-grid size-[22px] shrink-0 place-items-center rounded-[5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground pointer-coarse:ml-0 pointer-coarse:size-8 pointer-coarse:after:absolute pointer-coarse:after:-inset-1'
-          >
-            <ExternalLink className='size-3.5' />
-          </button>
+          <HeatTip label='打开详情页（Shift+Enter）'>
+            <button
+              type='button'
+              onClick={() => onOpenDetail(vm)}
+              aria-label={`打开 ${m.displayName} 详情页`}
+              className={cn(HEAT_ICON_BTN, '-ml-[5px] pointer-coarse:ml-0')}
+            >
+              <ExternalLink className='size-3.5' />
+            </button>
+          </HeatTip>
         )}
         <span
           className={cn(
@@ -597,6 +634,7 @@ function HeatCard({
                   crag
                 </span>
               ) : null}
+              <OpenAiDegradationBadge vm={vm} compact />
             </>
           )}
         </span>
@@ -609,23 +647,27 @@ function HeatCard({
         >
           {fmtUsd(m.spend, 2)}
         </b>
-        <button
-          type='button'
-          aria-expanded={open}
-          aria-controls={detailId}
-          aria-label={`${open ? '收起' : '展开'} ${m.displayName} 明细`}
-          title='展开明细（Enter）'
-          onClick={onToggle}
-          className='relative inline-grid size-[22px] shrink-0 place-items-center rounded-[5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground pointer-coarse:size-8 pointer-coarse:after:absolute pointer-coarse:after:-inset-1'
-        >
-          <ChevronDown
-            className={cn(
-              'size-3.5 transition-transform duration-150 motion-reduce:transition-none',
-              open && 'rotate-180'
-            )}
-          />
-        </button>
-        <VmActionMenu vm={vm} className='pointer-coarse:size-8' />
+        <HeatTip label={open ? '收起明细（Enter）' : '展开明细（Enter）'}>
+          <button
+            type='button'
+            aria-expanded={open}
+            aria-controls={detailId}
+            aria-label={`${open ? '收起' : '展开'} ${m.displayName} 明细`}
+            onClick={() => onToggle(vm.id)}
+            className={HEAT_ICON_BTN}
+          >
+            <ChevronDown
+              className={cn(
+                'size-3.5 transition-transform duration-150 motion-reduce:transition-none',
+                open && 'rotate-180'
+              )}
+            />
+          </button>
+        </HeatTip>
+        <VmActionMenu
+          vm={vm}
+          className='relative z-[1] pointer-coarse:size-8'
+        />
       </div>
 
       {/* k2: 48 格 24h 健康时间线（铺满宽度）+ 成功率 + ok/req */}
@@ -694,7 +736,10 @@ function HeatCard({
 
       {/* k4: 调度开关 + 优先级 + 原因/代理 + 微缩数字（今/席/排/飞） */}
       <div className='flex min-h-4 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] sm:h-4 sm:flex-nowrap sm:whitespace-nowrap pointer-coarse:min-h-7'>
-        <SchedulableSwitch {...vmSchedulableProps(vm)} />
+        <SchedulableSwitch
+          {...vmSchedulableProps(vm)}
+          className='relative z-[1]'
+        />
         <span
           className={cn(
             'shrink-0 rounded-[3px] px-1 font-mono text-[10.5px] leading-[1.45] font-bold tabular-nums',
@@ -742,7 +787,7 @@ function HeatCard({
                   target='_blank'
                   rel='noopener noreferrer'
                   onClick={(e) => e.stopPropagation()}
-                  className='inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
+                  className='relative z-[1] inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
                 >
                   {googleBadge.urlLabel}
                   <ExternalLink className='size-2.5 shrink-0' aria-hidden />
@@ -773,65 +818,217 @@ function HeatCard({
             </span>
           )}
           <span className='inline-flex shrink-0 items-baseline gap-2 text-[10.5px] text-muted-foreground'>
-            <span
-              className='inline-flex items-baseline gap-0.5'
+            <HeatStat
+              label='今'
               title={`今日请求 ${fmtNum(m.today)}`}
-            >
-              <span>今</span>
-              <b className='font-mono text-[11px] font-semibold text-foreground tabular-nums'>
-                {m.today}
-              </b>
-            </span>
-            {m.seatsMax != null ? (
-              <span
-                className='inline-flex items-baseline gap-0.5'
+              value={m.today}
+            />
+            {m.hasSeats ? (
+              <HeatStat
+                label='席'
                 title={seatTitle(vm)}
-              >
-                <span>席</span>
-                <b
-                  className={cn(
-                    'font-mono text-[11px] font-semibold tabular-nums',
-                    seatsFull
-                      ? 'text-[color:var(--status-warn)]'
-                      : 'text-foreground'
-                  )}
-                >
-                  {m.seatsUsed ?? '—'}/{m.seatsMax}
-                </b>
-              </span>
+                value={`${m.seatsUsed ?? '—'}/${m.seatsMax ?? '∞'}`}
+                tone={seatsFull ? 'text-[color:var(--status-warn)]' : undefined}
+              />
             ) : null}
             {m.queue != null ? (
-              <span
-                className='inline-flex items-baseline gap-0.5'
+              <HeatStat
+                label='排'
                 title={`排队 ${m.queue}`}
-              >
-                <span>排</span>
-                <b
-                  className={cn(
-                    'font-mono text-[11px] font-semibold tabular-nums',
-                    m.queue > 0
-                      ? 'text-[color:var(--status-warn)]'
-                      : 'text-foreground'
-                  )}
-                >
-                  {m.queue}
-                </b>
-              </span>
+                value={m.queue}
+                tone={
+                  m.queue > 0 ? 'text-[color:var(--status-warn)]' : undefined
+                }
+              />
             ) : null}
             {m.inflight != null ? (
-              <span
-                className='inline-flex items-baseline gap-0.5'
+              <HeatStat
+                label='飞'
                 title={`在飞 ${m.inflight}`}
-              >
-                <span>飞</span>
-                <b className='font-mono text-[11px] font-semibold text-foreground tabular-nums'>
-                  {m.inflight}
-                </b>
-              </span>
+                value={m.inflight}
+              />
             ) : null}
           </span>
         </div>
       </div>
+    </div>
+  )
+})
+
+function HeatmapSectionGrid({
+  items,
+  accounts,
+  now,
+  expanded,
+  showSlotCode,
+  selectedIds,
+  onToggleSelect,
+  onToggle,
+  onOpenDetail,
+  onCardKeyDown,
+}: {
+  items: CardMetrics[]
+  accounts?: UsageAccountRow[]
+  now: number
+  expanded: ReadonlySet<string>
+  showSlotCode: boolean
+  selectedIds?: ReadonlySet<string>
+  onToggleSelect?: (id: string, shiftKey: boolean) => void
+  onToggle: (id: string) => void
+  onOpenDetail: (vm: Vm) => void
+  onCardKeyDown: (e: KeyboardEvent<HTMLButtonElement>, vm: Vm) => void
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const shouldVirtualize = items.length > LIST_VIRTUALIZE_THRESHOLD
+  const cols = useResponsiveGridColumns(containerRef, 340, 6, shouldVirtualize)
+  const scrollMargin = useElementScrollMargin(containerRef, shouldVirtualize)
+
+  const visualRows = useMemo(() => {
+    if (!shouldVirtualize) return [] as CardMetrics[][]
+    const rows: CardMetrics[][] = []
+    let current: CardMetrics[] = []
+    for (const item of items) {
+      if (expanded.has(item.vm.id)) {
+        if (current.length) {
+          rows.push(current)
+          current = []
+        }
+        rows.push([item])
+      } else {
+        current.push(item)
+        if (current.length >= cols) {
+          rows.push(current)
+          current = []
+        }
+      }
+    }
+    if (current.length) rows.push(current)
+    return rows
+  }, [shouldVirtualize, items, expanded, cols])
+
+  const rowVirtualizer = useWindowVirtualizer({
+    enabled: shouldVirtualize,
+    count: shouldVirtualize ? visualRows.length : 0,
+    estimateSize: (idx) => {
+      const row = visualRows[idx]
+      return row && row.length === 1 && expanded.has(row[0].vm.id) ? 420 : 126
+    },
+    gap: 6,
+    overscan: 3,
+    scrollMargin,
+    initialRect: DEFAULT_VIRTUAL_WINDOW_RECT,
+  })
+  const rowVirtualizerRef = useRef(rowVirtualizer)
+  rowVirtualizerRef.current = rowVirtualizer
+  useEffect(() => {
+    if (shouldVirtualize) {
+      rowVirtualizerRef.current.measure()
+    }
+  }, [shouldVirtualize, cols, expanded])
+
+  const renderCardItem = (m: CardMetrics) => {
+    const open = expanded.has(m.vm.id)
+    const selected = selectedIds?.has(m.vm.id) ?? false
+    const detailId = `vm-heat-detail-${m.vm.id}`
+    return (
+      <div
+        key={m.vm.id}
+        role='listitem'
+        className={
+          open
+            ? shouldVirtualize
+              ? 'grid gap-y-1.5'
+              : 'col-span-full grid grid-cols-subgrid gap-y-1.5'
+            : 'min-w-0'
+        }
+      >
+        <HeatCard
+          m={m}
+          now={now}
+          open={open}
+          selected={selected}
+          showSlotCode={showSlotCode}
+          onToggleSelect={onToggleSelect}
+          onToggle={onToggle}
+          onOpenDetail={onOpenDetail}
+          onCardKeyDown={onCardKeyDown}
+        />
+        {open ? (
+          <div className='col-span-full overflow-hidden rounded-[6px] border border-border bg-[color:var(--ops-drawer-bg)]'>
+            <VmRowDetail
+              id={detailId}
+              vm={m.vm}
+              accounts={accounts}
+              now={now}
+              theme='ops'
+              onOpenDetail={() => onOpenDetail(m.vm)}
+            />
+          </div>
+        ) : null}
+      </div>
+    )
+  }
+
+  if (!shouldVirtualize) {
+    return (
+      <div
+        ref={containerRef}
+        role='list'
+        aria-label='槽位热力卡片矩阵'
+        className='grid grid-flow-row-dense grid-cols-[repeat(auto-fill,minmax(min(100%,340px),1fr))] gap-1.5'
+      >
+        {items.map(renderCardItem)}
+      </div>
+    )
+  }
+
+  const virtualRows = rowVirtualizer.getVirtualItems()
+  const topPad =
+    virtualRows.length > 0
+      ? Math.max(0, virtualRows[0].start - scrollMargin)
+      : 0
+  const bottomPad =
+    virtualRows.length > 0
+      ? Math.max(
+          0,
+          rowVirtualizer.getTotalSize() -
+            (virtualRows[virtualRows.length - 1].end - scrollMargin)
+        )
+      : 0
+
+  return (
+    <div
+      ref={containerRef}
+      data-virtualized='true'
+      role='list'
+      aria-label='槽位热力卡片矩阵'
+      className='flex flex-col gap-1.5'
+      style={{
+        paddingTop: `${topPad}px`,
+        paddingBottom: `${bottomPad}px`,
+      }}
+    >
+      {virtualRows.map((vr) => {
+        const rowItems = visualRows[vr.index] ?? []
+        const isExpandedRow =
+          rowItems.length === 1 && expanded.has(rowItems[0].vm.id)
+        return (
+          <div
+            key={vr.key}
+            ref={rowVirtualizer.measureElement}
+            data-index={vr.index}
+            data-virtual-row={vr.index}
+            className='grid gap-1.5'
+            style={{
+              gridTemplateColumns: isExpandedRow
+                ? 'minmax(0, 1fr)'
+                : `repeat(${cols}, minmax(0, 1fr))`,
+            }}
+          >
+            {rowItems.map(renderCardItem)}
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -852,18 +1049,11 @@ export function VmHeatmapMatrix({
   const [sort, setSort] = useState<{ key: MatrixSortKey; dir: 1 | -1 } | null>(
     null
   )
-  const [grouped, setGroupedState] = useState(() =>
-    readBoolFlag('kin.vm.heat-group', false)
-  )
+  const [grouped, setGrouped] = useBoolFlag('kin.vm.heat-group', false)
   const [collapsed, setCollapsed] = useState<ReadonlySet<VmZone>>(
     () => new Set<VmZone>(['unavailable'])
   )
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
-
-  const setGrouped = (next: boolean) => {
-    setGroupedState(next)
-    writeBoolFlag('kin.vm.heat-group', next)
-  }
 
   const toggleGroup = (k: VmZone) =>
     setCollapsed((prev) => {
@@ -873,16 +1063,28 @@ export function VmHeatmapMatrix({
       return next
     })
 
-  const setOpen = (id: string, open: boolean) =>
-    setExpanded((prev) => {
-      if (prev.has(id) === open) return prev
-      const next = new Set(prev)
-      if (open) next.add(id)
-      else next.delete(id)
-      return next
-    })
+  const setOpen = useCallback(
+    (id: string, open: boolean) =>
+      setExpanded((prev) => {
+        if (prev.has(id) === open) return prev
+        const next = new Set(prev)
+        if (open) next.add(id)
+        else next.delete(id)
+        return next
+      }),
+    []
+  )
 
-  const toggle = (id: string) => setOpen(id, !expanded.has(id))
+  const toggle = useCallback(
+    (id: string) =>
+      setExpanded((prev) => {
+        const next = new Set(prev)
+        if (next.has(id)) next.delete(id)
+        else next.add(id)
+        return next
+      }),
+    []
+  )
 
   const onSort = (key: MatrixSortKey) => {
     const first: 1 | -1 = MATRIX_ASC_FIRST.has(key) ? 1 : -1
@@ -946,61 +1148,63 @@ export function VmHeatmapMatrix({
     })).filter((s) => s.items.length > 0)
   }, [cards, grouped])
 
-  const onCardKeyDown = (e: KeyboardEvent<HTMLDivElement>, vm: Vm) => {
-    if (e.target !== e.currentTarget) return
-    if (e.key === 'Enter' && e.shiftKey) {
-      e.preventDefault()
-      actions.openDetail(vm)
-      return
-    }
-    if (selection && e.key === ' ') {
-      e.preventDefault()
-      selection.onToggle(vm.id, e.shiftKey)
-      return
-    }
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault()
-      toggle(vm.id)
-      return
-    }
-    if (e.key === 'Escape') {
-      setOpen(vm.id, false)
-      return
-    }
-    if (
-      e.key === 'ArrowLeft' ||
-      e.key === 'ArrowRight' ||
-      e.key === 'ArrowUp' ||
-      e.key === 'ArrowDown'
-    ) {
-      const container = e.currentTarget.closest('[data-vm-heatmap-matrix]')
-      const allCards = [
-        ...(container?.querySelectorAll<HTMLElement>('[data-vm-heat-card]') ??
-          []),
-      ]
-      const i = allCards.indexOf(e.currentTarget)
-      if (i < 0) return
-      e.preventDefault()
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        const x = e.currentTarget.offsetLeft
-        const dir = e.key === 'ArrowDown' ? 1 : -1
-        const cand = allCards.filter(
-          (el) =>
-            el.offsetLeft === x &&
-            (dir > 0
-              ? el.offsetTop > e.currentTarget.offsetTop
-              : el.offsetTop < e.currentTarget.offsetTop)
-        )
-        const target = dir > 0 ? cand[0] : cand[cand.length - 1]
+  const onToggleSelect = selection?.onToggle
+  const openDetail = actions.openDetail
+  const onCardKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLButtonElement>, vm: Vm) => {
+      if (e.target !== e.currentTarget) return
+      if (e.key === 'Enter' && e.shiftKey) {
+        e.preventDefault()
+        openDetail(vm)
+        return
+      }
+      if (onToggleSelect && e.key === ' ') {
+        e.preventDefault()
+        onToggleSelect(vm.id, e.shiftKey)
+        return
+      }
+      if (e.key === 'Escape') {
+        setOpen(vm.id, false)
+        return
+      }
+      if (
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown'
+      ) {
+        const container = e.currentTarget.closest('[data-vm-heatmap-matrix]')
+        const allCards = [
+          ...(container?.querySelectorAll<HTMLElement>(
+            '[data-vm-heat-card-trigger]'
+          ) ?? []),
+        ]
+        const i = allCards.indexOf(e.currentTarget)
+        if (i < 0) return
+        let target: HTMLElement | undefined
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          const curRect = e.currentTarget.getBoundingClientRect()
+          const dir = e.key === 'ArrowDown' ? 1 : -1
+          const cand = allCards.filter((el) => {
+            const r = el.getBoundingClientRect()
+            return (
+              Math.abs(r.left - curRect.left) <= 16 &&
+              (dir > 0 ? r.top > curRect.top + 4 : r.top < curRect.top - 4)
+            )
+          })
+          target = dir > 0 ? cand[0] : cand[cand.length - 1]
+        } else {
+          const step = e.key === 'ArrowRight' ? 1 : -1
+          target = allCards[i + step]
+        }
         if (target) {
+          e.preventDefault()
           target.focus()
-          return
         }
       }
-      const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1
-      allCards[i + step]?.focus()
-    }
-  }
+    },
+    [openDetail, onToggleSelect, setOpen]
+  )
 
   return (
     <div data-vm-heatmap-matrix className='space-y-2'>
@@ -1074,38 +1278,23 @@ export function VmHeatmapMatrix({
             </button>
           )
         })}
-        <div
-          aria-label='图例'
-          className='ml-auto hidden flex-wrap items-center gap-3 text-[11px] text-muted-foreground lg:flex'
-        >
-          <span className='inline-flex items-end gap-1'>
-            <i
-              className='inline-block h-[7px] w-1.5'
-              style={{ backgroundColor: SLOT_BG.ok }}
-            />
-            错误率 ≤5%
-          </span>
-          <span className='inline-flex items-end gap-1'>
-            <i
-              className='inline-block h-[10px] w-1.5'
-              style={{ backgroundColor: SLOT_BG.slow }}
-            />
-            5–30%
-          </span>
-          <span className='inline-flex items-end gap-1'>
-            <i
-              className='inline-block h-[13px] w-1.5'
-              style={{ backgroundColor: SLOT_BG.down }}
-            />
-            &gt;30%
-          </span>
-          <span className='inline-flex items-end gap-1'>
-            <i
-              className='inline-block h-[2px] w-1.5'
-              style={{ backgroundColor: SLOT_BG.none }}
-            />
-            无请求
-          </span>
+        <div className='ml-auto hidden flex-wrap items-center gap-3 text-[11px] text-muted-foreground lg:flex'>
+          {(
+            [
+              ['h-[7px]', SLOT_BG.ok, '错误率 ≤5%'],
+              ['h-[10px]', SLOT_BG.slow, '5–30%'],
+              ['h-[13px]', SLOT_BG.down, '>30%'],
+              ['h-[2px]', SLOT_BG.none, '无请求'],
+            ] as const
+          ).map(([h, bg, label]) => (
+            <span key={label} className='inline-flex items-end gap-1'>
+              <i
+                className={cn('inline-block w-1.5', h)}
+                style={{ backgroundColor: bg }}
+              />
+              {label}
+            </span>
+          ))}
           <span className='inline-flex items-center gap-1'>
             <i className='vm-heat-legend-bar' aria-hidden='true' />
             额度用量 低 → 满
@@ -1191,45 +1380,18 @@ export function VmHeatmapMatrix({
               ) : null}
 
               {isCol ? null : (
-                <div
-                  role='list'
-                  aria-label='槽位热力卡片矩阵'
-                  className='grid grid-flow-row-dense grid-cols-[repeat(auto-fill,minmax(min(100%,340px),1fr))] gap-1.5'
-                >
-                  {sec.items.map((m) => {
-                    const open = expanded.has(m.vm.id)
-                    const selected =
-                      selection?.selectedIds.has(m.vm.id) ?? false
-                    const detailId = `vm-heat-detail-${m.vm.id}`
-                    return (
-                      <Fragment key={m.vm.id}>
-                        <HeatCard
-                          m={m}
-                          now={now}
-                          open={open}
-                          selected={selected}
-                          showSlotCode={showSlotCode}
-                          selection={selection}
-                          onToggle={() => toggle(m.vm.id)}
-                          onOpenDetail={() => actions.openDetail(m.vm)}
-                          onCardKeyDown={(e) => onCardKeyDown(e, m.vm)}
-                        />
-                        {open ? (
-                          <div className='col-span-full overflow-hidden rounded-[6px] border border-border bg-[color:var(--ops-drawer-bg)]'>
-                            <VmRowDetail
-                              id={detailId}
-                              vm={m.vm}
-                              accounts={accounts}
-                              now={now}
-                              theme='ops'
-                              onOpenDetail={() => actions.openDetail(m.vm)}
-                            />
-                          </div>
-                        ) : null}
-                      </Fragment>
-                    )
-                  })}
-                </div>
+                <HeatmapSectionGrid
+                  items={sec.items}
+                  accounts={accounts}
+                  now={now}
+                  expanded={expanded}
+                  showSlotCode={showSlotCode}
+                  selectedIds={selection?.selectedIds}
+                  onToggleSelect={onToggleSelect}
+                  onToggle={toggle}
+                  onOpenDetail={openDetail}
+                  onCardKeyDown={onCardKeyDown}
+                />
               )}
             </div>
           )

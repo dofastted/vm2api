@@ -14,7 +14,9 @@
 //! | [`SlotSync`] | `slotRegistry` + `lifecycleTracker` (syncEnvsForRead, :3528-3571) | S2 |
 
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 
 /// `proxyPool` as the Gemini routes read it.
 pub trait ProxyPoolView: Send + Sync {
@@ -22,6 +24,12 @@ pub trait ProxyPoolView: Send + Sync {
     fn proxies(&self, owner: Option<&str>) -> Vec<Value>;
     /// `proxyPool.getProxyByIdWithAuth(id)`.
     fn with_auth(&self, id: &str) -> Option<Value>;
+    /// `proxyPool.snapshot({ ownerUserId }).proxies.find((p) => p.id === id)`.
+    fn proxy_row(&self, owner: Option<&str>, id: &str) -> Option<Value> {
+        self.proxies(owner)
+            .into_iter()
+            .find(|e| e.get("id").and_then(Value::as_str) == Some(id))
+    }
     /// `typeof pool.bindLimitFor === 'function' ? pool.bindLimitFor('gemini') : (no limit)`.
     fn bind_limit_gemini(&self) -> Option<f64> {
         None
@@ -89,6 +97,8 @@ pub trait OwnersStore: Send + Sync {
 /// (implemented by [`crate::supplier::SupplierTagStore`]).
 pub trait SupplierTags: Send + Sync {
     fn get(&self, env_id: &str) -> Option<Value>;
+    /// `supplierTagStore.mapFor('gemini')`: every tag from one read of the store.
+    fn map(&self) -> HashMap<String, Value>;
     /// `set` (`Some`) or `remove` (`None`).
     fn set(&self, env_id: &str, tag: Option<&Value>) -> Option<Value>;
     /// `applyFromBody('gemini', id, body, { fallbackOwnerId, afoMode, defaultSource })`.
@@ -116,6 +126,9 @@ pub trait SupplierTags: Send + Sync {
 impl SupplierTags for crate::supplier::SupplierTagStore {
     fn get(&self, env_id: &str) -> Option<Value> {
         crate::supplier::SupplierTagStore::get(self, env_id)
+    }
+    fn map(&self) -> HashMap<String, Value> {
+        crate::supplier::SupplierTagStore::map(self)
     }
     fn set(&self, env_id: &str, tag: Option<&Value>) -> Option<Value> {
         match tag {
@@ -221,6 +234,14 @@ pub trait SchedulerView: Send + Sync {
         m.insert("circuit".into(), Value::Null);
         Value::Object(m)
     }
+    /// [`SchedulerView::environment_restriction`] for every id from one live snapshot
+    /// (`indexLiveNodesByKey`): the inventory reads it once per request instead of per row.
+    fn environment_restrictions(&self, env_ids: &[String]) -> HashMap<String, Value> {
+        env_ids
+            .iter()
+            .map(|id| (id.clone(), self.environment_restriction(id)))
+            .collect()
+    }
     /// `geminiScheduler?.completionEvidence` exists.
     fn has_completion_evidence(&self) -> bool {
         false
@@ -251,6 +272,10 @@ pub trait SchedulerView: Send + Sync {
     }
     /// `geminiScheduler?.clearPermanentBan?.(id)`.
     async fn clear_permanent_ban(&self, _env_id: &str) {}
+    /// Whether global `routing.pool.reset_priority` is enabled (defaults to `true`).
+    fn reset_priority(&self) -> bool {
+        true
+    }
     /// `geminiScheduler.syncAccountQuotaState(id, account)` (`None`: no such method) ->
     /// `{ clearedModels, clearedGroups }`.
     fn sync_account_quota_state(&self, _env_id: &str, _account: &Value) -> Option<Value> {
@@ -262,8 +287,34 @@ pub struct NoScheduler;
 
 impl SchedulerView for NoScheduler {}
 
+/// Slot identities and active lifecycles of a whole inventory, read in one batch
+/// (`prefetchSlotIdentitiesAsync` / `prefetchSlotLifecycleSummariesAsync`), keyed by env id.
+pub struct SlotReadBatch {
+    /// `resolveSlotIdentity(canonicalSlotId(id))` per environment that has one.
+    pub identities: HashMap<String, Value>,
+    /// Raw active lifecycle row per environment that has one.
+    pub lifecycles: HashMap<String, Value>,
+    /// `formatLifecycleSummary(row, nowMs)` (applied when a view is rendered).
+    pub format_lifecycle: fn(&Value, i64) -> Option<Value>,
+    /// PostgreSQL statements the batch issued (slow-log accounting).
+    pub queries: u32,
+}
+
+impl SlotReadBatch {
+    pub fn lifecycle_summary(&self, env_id: &str, now_ms: i64) -> Option<Value> {
+        self.lifecycles
+            .get(env_id)
+            .and_then(|row| (self.format_lifecycle)(row, now_ms))
+    }
+}
+
 /// `syncEnvsForRead` / `syncGeminiSlotAndLifecycle` (slot registry + lifecycle tracker).
 pub trait SlotSync: Send + Sync {
+    /// [`SlotSync::slot_identity`] / [`SlotSync::lifecycle_summary`] for every id in one batch;
+    /// `None` = no batch read (the view falls back to the per-id methods).
+    fn read_batch<'a>(&'a self, _env_ids: &'a [String]) -> BoxFuture<'a, Option<SlotReadBatch>> {
+        Box::pin(async { None })
+    }
     /// Returns whether a backfill happened (`didBackfill`).
     fn sync_for_read(&self, _envs: &[Value], _full_list: bool) -> bool {
         false

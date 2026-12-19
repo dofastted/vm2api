@@ -1,34 +1,17 @@
-import { createElement, type ReactNode } from 'react'
+import { createElement } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { HealthPane } from './health-pane'
 import { healthProbeQueryOptions } from './queries'
-
-vi.mock('@tanstack/react-router', () => ({
-  Link: ({
-    children,
-    params,
-  }: {
-    children: ReactNode
-    params?: { tab?: string }
-  }) =>
-    createElement(
-      'a',
-      { href: params?.tab ? `/settings/${params.tab}` : '/settings' },
-      children
-    ),
-}))
 
 function renderHealthPane({
   compatibility = {},
   healthProbe,
-  failover = {},
   probeStatus,
 }: {
   compatibility?: Record<string, unknown>
   healthProbe?: Record<string, unknown>
-  failover?: Record<string, unknown>
   probeStatus?: Record<string, unknown>
 } = {}) {
   const client = new QueryClient({
@@ -44,10 +27,8 @@ function renderHealthPane({
         { client },
         createElement(HealthPane, {
           title: 'Health',
-          failover,
           healthProbe,
           compatibility,
-          onFailoverChange() {},
           onHealthProbeChange() {},
           onCompatibilityChange() {},
         })
@@ -90,17 +71,6 @@ describe('max_tokens mode display', () => {
     expect(raiseBtn).toContain(`aria-pressed="${!preserve}"`)
     expect(preserveBtn).toContain(`aria-pressed="${preserve}"`)
     expect(html).toContain('启用默认抬升与间隔补齐')
-  })
-
-  it('renders signature repair as read-only status with link to thinking-signatures settings', () => {
-    const offHtml = renderHealthPane({ failover: { signature_repair: false } })
-    expect(offHtml).toContain('当前：已关闭')
-    expect(offHtml).toContain('前往「设置 → 思考签名」调整')
-    expect(offHtml).toContain('href="/settings/thinking-signatures"')
-    expect(offHtml).not.toContain('aria-label="签名修复"')
-
-    const onHtml = renderHealthPane({ failover: { signature_repair: true } })
-    expect(onHtml).toContain('当前：已开启')
   })
 })
 
@@ -307,10 +277,8 @@ describe('Three-platform multi-model health probe settings', () => {
           { client },
           createElement(HealthPane, {
             title: 'Health',
-            failover: {},
             healthProbe: { enabled: true },
             compatibility: {},
-            onFailoverChange() {},
             onHealthProbeChange() {},
             onCompatibilityChange() {},
           })

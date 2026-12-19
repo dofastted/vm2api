@@ -38,6 +38,7 @@ import {
   seatTitle,
   vmRunning,
   vmRequestingCount,
+  vmSessionOccupancy,
 } from '@/lib/vm-status'
 import { fmtHitPct, vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
@@ -67,6 +68,7 @@ import {
   VmLifetimeMetric,
 } from '@/features/vm/detail-section-primitives'
 import { NodeChip } from '@/features/vm/node-chip'
+import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
 import { RuntimeChip } from '@/features/vm/runtime-chip'
 import {
@@ -123,12 +125,14 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   const restricted = restrictionTitle(vm)
   const requesting = vmRequestingCount(vm)
   const queued = Number(vm.queue_depth) || 0
+  const occ = vmSessionOccupancy(vm)
   return (
     <>
       <div className='flex flex-wrap items-center gap-1.5'>
         <PlatformChip vm={vm} />
         <ActiveVmBadge vm={vm} />
         <StatusMark tone={accountStatus(vm)} variant='pill' />
+        {codex ? <OpenAiDegradationBadge vm={vm} /> : null}
         {tier.key !== 'none' ? <StatusMark tone={tier} variant='pill' /> : null}
         {poolStatus(vm).key !== accountStatus(vm).key ? (
           <StatusMark tone={poolStatus(vm)} variant='pill' />
@@ -137,17 +141,16 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
           {vmRunning(vm) ? '运行' : '停止'}
           {requesting > 0 ? ` · 请求中 ${requesting}` : ''}
         </span>
-        {vm.seats_max != null ? (
+        {occ ? (
           <span
             className={cn(
               'text-xs text-muted-foreground tabular-nums',
-              queued > 0 && 'text-[color:var(--status-warn)]'
+              (queued > 0 || occ.isFull) && 'text-[color:var(--status-warn)]'
             )}
             title={seatTitle(vm)}
           >
-            {vm.gemini ? '在途' : '会话占位'}{' '}
-            {vm.gemini ? (vm.seats_used ?? '—') : Number(vm.seats_used) || 0}/
-            {vm.seats_max}
+            {occ.kind === 'gemini' ? '在途' : occ.label} {occ.used ?? '—'}/
+            {occ.max ?? '不限'}
             {queued > 0 ? ` · 排队 ${queued}` : ''}
           </span>
         ) : null}
@@ -273,7 +276,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
                     type='button'
                     size='sm'
                     variant='ghost'
-                    className='h-5 px-1.5 text-[11px] text-primary'
+                    className='h-6 px-1.5 text-[11px] text-primary'
                     onClick={() => actions.openSubscriptionExpiry?.(vm)}
                   >
                     {subExpiry ? '修改' : '设置'}
@@ -287,6 +290,18 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
                 {vm.has_refresh ? '已绑定' : '-'}
               </span>
             </Field>
+            {codex ? (
+              <Field label='模型降级' compact>
+                <span className='flex flex-wrap items-center gap-1.5 text-xs'>
+                  <OpenAiDegradationBadge vm={vm} compact showUnknown />
+                  {vm.openai_degradation?.last_probe_detail ? (
+                    <span className='font-mono text-[11px] text-muted-foreground'>
+                      {vm.openai_degradation.last_probe_detail}
+                    </span>
+                  ) : null}
+                </span>
+              </Field>
+            ) : null}
           </div>
           <CredentialLifecycleStrip
             lifecycle={vm.credential_lifecycle}
@@ -368,8 +383,9 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         ) : null}
         <Button
           size='sm'
-          variant='outline'
+          variant='destructive-outline'
           disabled={!restricted || actions.recoveringId === vm.id}
+          loading={actions.recoveringId === vm.id}
           title={restricted ?? '当前没有冷却或熔断'}
           onClick={() => actions.recover(vm)}
         >

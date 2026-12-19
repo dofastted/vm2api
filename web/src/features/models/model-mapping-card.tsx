@@ -20,6 +20,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { routingQueryOptions } from '@/features/settings/queries'
 import {
   ALIAS_PROBLEM_TEXT,
@@ -43,12 +44,31 @@ function storedMappings(data: Record<string, unknown> | undefined) {
   return codex?.model_mappings || {}
 }
 
+type PendingMappingAction = {
+  type: 'reset' | 'delete'
+  index: number
+  alias: string
+  open: boolean
+}
+
+type RowsWithPending = MappingRow[] & {
+  pendingAction?: PendingMappingAction | null
+}
+
+function withPending(
+  rows: MappingRow[],
+  pendingAction: PendingMappingAction | null
+): RowsWithPending {
+  return Object.assign([...rows], pendingAction ? { pendingAction } : undefined)
+}
+
 export function ModelMappingCard({ targets, imageIds }: Props) {
   const qc = useQueryClient()
   const q = useQuery(routingQueryOptions())
   const serverMap = storedMappings(q.data)
   const serverSnap = JSON.stringify(rowsToMap(mappingRows(serverMap)))
-  const [rows, setRows] = useState<MappingRow[]>([])
+  const [rows, setRows] = useState<RowsWithPending>([])
+  const pendingAction = rows.pendingAction ?? null
 
   useEffect(() => {
     setRows(mappingRows(JSON.parse(serverSnap)))
@@ -95,6 +115,7 @@ export function ModelMappingCard({ targets, imageIds }: Props) {
         </div>
         <div className='flex flex-wrap gap-2'>
           <Button
+            type='button'
             variant='outline'
             size='sm'
             className='cursor-pointer gap-1.5'
@@ -105,17 +126,19 @@ export function ModelMappingCard({ targets, imageIds }: Props) {
               ])
             }
           >
-            <Plus className='size-3.5' />
+            <Plus className='size-3.5' aria-hidden='true' />
             添加映射
           </Button>
           <Button
+            type='button'
             size='sm'
             variant={dirty ? 'default' : 'outline'}
             className='cursor-pointer'
+            loading={save.isPending}
             disabled={!dirty || blocked || save.isPending}
             onClick={() => save.mutate()}
           >
-            {save.isPending ? '保存中…' : dirty ? '保存映射' : '已保存'}
+            {dirty ? '保存映射' : '已保存'}
           </Button>
         </div>
       </div>
@@ -155,11 +178,18 @@ export function ModelMappingCard({ targets, imageIds }: Props) {
                     placeholder='别名，例如 my-review'
                     aria-label={`第 ${i + 1} 条映射的别名`}
                     aria-invalid={Boolean(aliasError)}
+                    aria-describedby={
+                      aliasError ? `mapping-alias-error-${i}` : undefined
+                    }
                     onChange={(e) => patch(i, { alias: e.target.value })}
                   />
                 )}
                 {aliasError ? (
-                  <p className='text-xs text-destructive' role='alert'>
+                  <p
+                    id={`mapping-alias-error-${i}`}
+                    className='text-xs text-destructive'
+                    role='alert'
+                  >
                     {ALIAS_PROBLEM_TEXT[aliasError]}
                   </p>
                 ) : null}
@@ -201,27 +231,46 @@ export function ModelMappingCard({ targets, imageIds }: Props) {
               <div className='flex justify-end'>
                 {row.fixed ? (
                   <Button
+                    type='button'
                     size='sm'
-                    variant='ghost'
+                    variant='destructive-outline'
                     className='cursor-pointer gap-1.5'
+                    aria-label={`恢复 ${row.alias} 默认映射`}
                     disabled={row.target === AUTO_REVIEW_DEFAULT}
-                    onClick={() => patch(i, { target: AUTO_REVIEW_DEFAULT })}
+                    onClick={() =>
+                      setRows((prev) =>
+                        withPending(prev, {
+                          type: 'reset',
+                          index: i,
+                          alias: row.alias,
+                          open: true,
+                        })
+                      )
+                    }
                   >
-                    <RotateCcw className='size-3.5' />
-                    恢复默认
+                    <RotateCcw className='size-3.5' aria-hidden='true' />
+                    恢复默认映射
                   </Button>
                 ) : (
                   <Button
+                    type='button'
                     size='sm'
-                    variant='ghost'
+                    variant='destructive-outline'
                     className='cursor-pointer gap-1.5'
-                    aria-label={`删除映射 ${row.alias}`}
+                    aria-label={`删除映射 ${row.alias || `第 ${i + 1} 条`}`}
                     onClick={() =>
-                      setRows((prev) => prev.filter((_, j) => j !== i))
+                      setRows((prev) =>
+                        withPending(prev, {
+                          type: 'delete',
+                          index: i,
+                          alias: row.alias,
+                          open: true,
+                        })
+                      )
                     }
                   >
-                    <Trash2 className='size-3.5' />
-                    删除
+                    <Trash2 className='size-3.5' aria-hidden='true' />
+                    删除映射
                   </Button>
                 )}
               </div>
@@ -229,6 +278,55 @@ export function ModelMappingCard({ targets, imageIds }: Props) {
           )
         })}
       </ul>
+      {pendingAction ? (
+        <ConfirmDialog
+          open={pendingAction.open}
+          onOpenChange={(next) => {
+            if (!next)
+              setRows((prev) =>
+                withPending(prev, { ...pendingAction, open: false })
+              )
+          }}
+          title={
+            pendingAction.type === 'reset'
+              ? `恢复 ${pendingAction.alias} 默认映射？`
+              : `删除映射 ${pendingAction.alias || '（未命名）'}？`
+          }
+          desc={
+            pendingAction.type === 'reset'
+              ? `确认后将本地草稿中的 ${pendingAction.alias} 恢复为默认目标 ${AUTO_REVIEW_DEFAULT}（需保存映射后生效）。`
+              : '确认后将从此映射草稿列表中移除该条目（需保存映射后生效）。'
+          }
+          destructive
+          isLoading={false}
+          cancelBtnText='取消'
+          confirmText={
+            pendingAction.type === 'reset' ? '恢复默认映射' : '删除映射'
+          }
+          handleConfirm={() => {
+            const closed = { ...pendingAction, open: false }
+            if (pendingAction.type === 'reset') {
+              setRows((prev) =>
+                withPending(
+                  prev.map((row, j) =>
+                    j === pendingAction.index
+                      ? { ...row, target: AUTO_REVIEW_DEFAULT }
+                      : row
+                  ),
+                  closed
+                )
+              )
+              return
+            }
+            setRows((prev) =>
+              withPending(
+                prev.filter((_, j) => j !== pendingAction.index),
+                closed
+              )
+            )
+          }}
+        />
+      ) : null}
     </section>
   )
 }

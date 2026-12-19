@@ -2668,6 +2668,22 @@ async fn update_inner(
                             .map_err(store_err)?;
                     }
                 }
+            } else if admin {
+                let manual_scope_change = scope.as_ref().is_some_and(|sc| {
+                    sc.vm_pool_id.is_none()
+                        && ((has_own(body, "group_type") && sc.group_type != "all")
+                            || (has_own(body, "allowed_vms") && !sc.allowed_vms.is_empty()))
+                });
+                let had_pool_binding = get(&current, "pool_binding_mode")
+                    == Some(&json!("strict_pool"))
+                    || truthy(get(&current, "default_pool_id"))
+                    || truthy(get(&current, "vm_pool_id"));
+                if manual_scope_change && had_pool_binding {
+                    pools
+                        .set_key_bindings_in_tx(&tx, &rec_id, &[], None, Some("legacy_scope"))
+                        .await
+                        .map_err(store_err)?;
+                }
             }
             let saved_afo_meta = if parsed_afo_meta.present {
                 if parsed_afo_meta.clear {

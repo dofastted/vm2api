@@ -10,7 +10,6 @@ import {
   RotateCcw,
   ShieldCheck,
   Sparkles,
-  Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { estimateTokens } from '@/lib/persona-template'
@@ -21,6 +20,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { buildStableRuleKeys, isReplacementRuleProblem } from './compat-patch'
 import {
   CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT,
   CRAGGEMINI_RULE_MAX_COUNT,
@@ -41,8 +41,11 @@ import {
   cragGeminiSystemPlacementFromCompat,
   cragGeminiSystemPromptRulesFromCompat,
   cragGeminiSystemPromptTagFromCompat,
+  cragGeminiUsageMaskEnabled,
   createEmptyCragGeminiRule,
   isReservedCragGeminiSystemPromptTag,
+  setCragGeminiPersona,
+  setCragGeminiUsageMask,
   type CragGeminiInboundSystemMode,
   type CragGeminiPersona,
   type CragGeminiSystemPlacement,
@@ -53,7 +56,13 @@ import {
   type GeminiWafSanitizerConfig,
 } from './google-prompt'
 import { GoogleWafSanitizerPanel } from './google-waf-panel'
+import { handleRovingKeyDown } from './prompt-presentation'
 import { RawJsonDisclosure } from './raw-json-panel'
+import {
+  ConfirmClearPromptButton,
+  ConfirmRuleDeleteButton,
+  RuleMoveButton,
+} from './rule-helpers'
 import { SlidingTabs } from './sliding-tabs'
 
 type Compat = Record<string, unknown>
@@ -134,6 +143,7 @@ type GoogleLayer = {
 
 function GooglePromptPreview({
   mode,
+  maskEnabled,
   globalPrompt,
   inboundMode,
   placement,
@@ -142,6 +152,7 @@ function GooglePromptPreview({
   customAgentProfile,
 }: {
   mode: CragGeminiPersona
+  maskEnabled: boolean
   globalPrompt: string
   inboundMode: CragGeminiInboundSystemMode
   placement: CragGeminiSystemPlacement
@@ -264,9 +275,16 @@ function GooglePromptPreview({
             aria-label='复制 Google 提示词预览'
             disabled={!plain}
             onClick={() => {
-              void navigator.clipboard.writeText(plain)
-              setCopied(true)
-              toast.success('已复制')
+              void import('@/lib/clipboard')
+                .then(({ copyText }) => copyText(plain))
+                .then((ok) => {
+                  if (ok) {
+                    setCopied(true)
+                    toast.success('已复制')
+                  } else {
+                    toast.error('复制失败，请手动复制')
+                  }
+                })
             }}
           >
             {copied ? (
@@ -420,6 +438,9 @@ function GooglePromptPreview({
                     >
                       {layer.label}
                     </span>
+                    {maskEnabled && layer.id === 'google_global' ? (
+                      <Badge variant='secondary'>回包遮罩 · 扣除计费</Badge>
+                    ) : null}
                     <span className='font-mono text-[11px] text-muted-foreground'>
                       {layer.placement}
                     </span>
@@ -478,6 +499,7 @@ function GooglePromptPreview({
 
 export function CragGeminiPanel({
   compat,
+  server,
   onChange,
   wafConfig,
   wafCatalog,
@@ -485,6 +507,7 @@ export function CragGeminiPanel({
   onPreviewWaf,
 }: {
   compat: Compat
+  server?: Compat
   onChange: (next: Compat) => void
   wafConfig?: GeminiWafSanitizerConfig
   wafCatalog?: GeminiWafCatalog | null
@@ -494,6 +517,7 @@ export function CragGeminiPanel({
   ) => Promise<GeminiWafPreviewResponse>
 }) {
   const active = cragGeminiPersonaFromCompat(compat)
+  const maskEnabled = cragGeminiUsageMaskEnabled(compat, active)
   const isZero = active === 'zero'
   const globalPrompt = cragGeminiGlobalPromptFromCompat(compat)
   const inboundMode = cragGeminiInboundModeFromCompat(compat)
@@ -529,6 +553,7 @@ export function CragGeminiPanel({
       customAgentProfileDraft.trim() !==
         CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT)
   const rules = cragGeminiSystemPromptRulesFromCompat(compat)
+  const ruleKeys = buildStableRuleKeys(rules, 'google-rule')
   const overLimit = globalPrompt.length > CRAGGEMINI_SYSTEM_PROMPT_MAX
 
   const updateRules = (nextRules: CragGeminiSystemPromptRule[]) => {
@@ -586,16 +611,22 @@ export function CragGeminiPanel({
     <div className='space-y-5'>
       <SlidingTabs
         variant='cards'
+        idPrefix='google-mode'
         ariaLabel='Google 系统提示词模式'
         items={modeTabs}
         value={active}
         onChange={(nextMode) =>
-          onChange({ ...compat, craggemini_persona_preset: nextMode })
+          onChange(setCragGeminiPersona(compat, nextMode, server))
         }
         className='grid-cols-1 sm:grid-cols-2'
       />
 
-      <div className='grid items-start gap-5 xl:grid-cols-[minmax(0,25.5rem)_minmax(0,1fr)]'>
+      <div
+        role='tabpanel'
+        id={`google-mode-panel-${active}`}
+        aria-labelledby={`google-mode-tab-${active}`}
+        className='grid items-start gap-5 xl:grid-cols-[minmax(0,25.5rem)_minmax(0,1fr)]'
+      >
         <aside aria-label='Google 提示词配置' className='min-w-0'>
           <div className='overflow-hidden rounded-2xl border border-border/75 bg-card'>
             <div className='flex items-center justify-between gap-2 border-b border-border/60 px-5 py-4'>
@@ -629,18 +660,11 @@ export function CragGeminiPanel({
                       {globalPrompt.length} / {CRAGGEMINI_SYSTEM_PROMPT_MAX}
                     </span>
                     {globalPrompt ? (
-                      <Button
-                        type='button'
-                        variant='ghost'
-                        size='sm'
-                        className='h-7 gap-1 px-2 text-xs'
-                        onClick={() =>
+                      <ConfirmClearPromptButton
+                        onConfirm={() =>
                           onChange({ ...compat, craggemini_system_prompt: '' })
                         }
-                      >
-                        <RotateCcw className='size-3' aria-hidden />
-                        清空
-                      </Button>
+                      />
                     ) : null}
                   </div>
                 </div>
@@ -649,6 +673,9 @@ export function CragGeminiPanel({
                   rows={5}
                   value={globalPrompt}
                   aria-invalid={overLimit || undefined}
+                  aria-describedby={
+                    overLimit ? 'google-global-system-prompt-error' : undefined
+                  }
                   placeholder={
                     active === 'official_full'
                       ? '留空时保留 Google 官方提示词；填写后按下方规则处理全局与调用方提示词。'
@@ -663,7 +690,11 @@ export function CragGeminiPanel({
                   className='font-mono text-xs leading-6'
                 />
                 {overLimit ? (
-                  <p className='text-xs text-destructive'>
+                  <p
+                    id='google-global-system-prompt-error'
+                    role='alert'
+                    className='text-xs text-destructive'
+                  >
                     Google 全局系统提示词超过 {CRAGGEMINI_SYSTEM_PROMPT_MAX}{' '}
                     字符
                   </p>
@@ -707,7 +738,11 @@ export function CragGeminiPanel({
                     value={customAgentProfileDraft}
                     placeholder={CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT}
                     aria-invalid={customAgentProfileProblem ? true : undefined}
-                    aria-describedby='google-custom-agent-profile-hint'
+                    aria-describedby={
+                      customAgentProfileProblem
+                        ? 'google-custom-agent-profile-problem google-custom-agent-profile-hint'
+                        : 'google-custom-agent-profile-hint'
+                    }
                     onChange={(e) =>
                       onChange({
                         ...compat,
@@ -721,6 +756,8 @@ export function CragGeminiPanel({
                   />
                   {customAgentProfileProblem ? (
                     <p
+                      id='google-custom-agent-profile-problem'
+                      role='alert'
                       data-testid='google-custom-agent-profile-problem'
                       className='text-danger-5 text-[11px] leading-4'
                     >
@@ -769,7 +806,7 @@ export function CragGeminiPanel({
                     aria-label='调用方系统提示词处理'
                     className='space-y-2'
                   >
-                    {INBOUND_MODE_OPTIONS.map((option) => {
+                    {INBOUND_MODE_OPTIONS.map((option, index) => {
                       const selected = inboundMode === option.value
                       return (
                         <button
@@ -777,6 +814,7 @@ export function CragGeminiPanel({
                           type='button'
                           role='radio'
                           aria-checked={selected}
+                          tabIndex={selected ? 0 : -1}
                           data-testid={`google-inbound-mode-${option.value}`}
                           onClick={() =>
                             onChange({
@@ -784,8 +822,20 @@ export function CragGeminiPanel({
                               craggemini_inbound_system_mode: option.value,
                             })
                           }
+                          onKeyDown={(e) =>
+                            handleRovingKeyDown(
+                              e,
+                              index,
+                              INBOUND_MODE_OPTIONS.map((o) => o.value),
+                              (value) =>
+                                onChange({
+                                  ...compat,
+                                  craggemini_inbound_system_mode: value,
+                                })
+                            )
+                          }
                           className={cn(
-                            'w-full rounded-xl border px-3.5 py-2.5 text-left transition-colors',
+                            'w-full rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                             selected
                               ? 'border-primary/60 bg-primary/5 text-foreground'
                               : 'border-border/70 bg-card text-muted-foreground hover:border-border hover:text-foreground'
@@ -850,9 +900,13 @@ export function CragGeminiPanel({
                         <div className='space-y-2.5'>
                           {rules.map((rule, index) => {
                             const problem = cragGeminiRuleProblem(rule, index)
+                            const replacementProblem =
+                              isReplacementRuleProblem(problem)
+                            const isFirst = index === 0
+                            const isLast = index === rules.length - 1
                             return (
                               <div
-                                key={`${rule.id}-${index}`}
+                                key={ruleKeys[index]}
                                 data-testid={`google-rule-row-${index}`}
                                 className={cn(
                                   'space-y-2.5 rounded-xl border bg-card p-3',
@@ -882,48 +936,65 @@ export function CragGeminiPanel({
                                     </label>
                                   </div>
                                   <div className='flex items-center gap-1'>
-                                    <Button
-                                      type='button'
-                                      variant='outline'
-                                      size='icon'
-                                      aria-label={`上移第 ${index + 1} 条规则`}
-                                      disabled={index === 0}
-                                      className='size-6'
+                                    <RuleMoveButton
+                                      ariaLabel={`上移第 ${index + 1} 条规则`}
+                                      boundaryLabel={`上移第 ${index + 1} 条规则（已是第一条，无法上移）`}
+                                      tooltipText={
+                                        isFirst
+                                          ? '已是第一条，无法上移'
+                                          : '上移'
+                                      }
+                                      disabled={isFirst}
+                                      icon={
+                                        <ArrowUp
+                                          className='size-3'
+                                          aria-hidden
+                                        />
+                                      }
                                       onClick={() => moveRule(index, -1)}
-                                    >
-                                      <ArrowUp className='size-3' aria-hidden />
-                                    </Button>
-                                    <Button
-                                      type='button'
-                                      variant='outline'
-                                      size='icon'
-                                      aria-label={`下移第 ${index + 1} 条规则`}
-                                      disabled={index === rules.length - 1}
-                                      className='size-6'
+                                    />
+                                    <RuleMoveButton
+                                      ariaLabel={`下移第 ${index + 1} 条规则`}
+                                      boundaryLabel={`下移第 ${index + 1} 条规则（已是最后一条，无法下移）`}
+                                      tooltipText={
+                                        isLast
+                                          ? '已是最后一条，无法下移'
+                                          : '下移'
+                                      }
+                                      disabled={isLast}
+                                      icon={
+                                        <ArrowDown
+                                          className='size-3'
+                                          aria-hidden
+                                        />
+                                      }
                                       onClick={() => moveRule(index, 1)}
-                                    >
-                                      <ArrowDown
-                                        className='size-3'
-                                        aria-hidden
-                                      />
-                                    </Button>
-                                    <Button
-                                      type='button'
-                                      variant='outline'
-                                      size='icon'
-                                      aria-label={`删除第 ${index + 1} 条规则`}
-                                      className='size-6 text-destructive hover:text-destructive'
-                                      onClick={() => removeRule(index)}
-                                    >
-                                      <Trash2 className='size-3' aria-hidden />
-                                    </Button>
+                                    />
+                                    <ConfirmRuleDeleteButton
+                                      ariaLabel={`删除第 ${index + 1} 条规则`}
+                                      tooltipText={`删除第 ${index + 1} 条规则`}
+                                      dialogTitle={`删除第 ${index + 1} 条规则？`}
+                                      dialogDescription='删除后将从草稿中移除该条调用方系统提示词规则，保存配置后生效。'
+                                      buttonClassName='size-6'
+                                      iconClassName='size-3'
+                                      onConfirm={() => removeRule(index)}
+                                    />
                                   </div>
                                 </div>
 
                                 <Input
                                   value={rule.pattern}
                                   aria-label={`第 ${index + 1} 条规则匹配内容`}
-                                  aria-invalid={problem ? true : undefined}
+                                  aria-invalid={
+                                    problem && !replacementProblem
+                                      ? true
+                                      : undefined
+                                  }
+                                  aria-describedby={
+                                    problem && !replacementProblem
+                                      ? `google-rule-problem-${index}`
+                                      : undefined
+                                  }
                                   placeholder={
                                     rule.match_type === 'regex'
                                       ? '输入正则表达式，例如 Claude\\s+Code'
@@ -945,13 +1016,16 @@ export function CragGeminiPanel({
                                   >
                                     <button
                                       type='button'
+                                      aria-pressed={
+                                        rule.match_type === 'literal'
+                                      }
                                       onClick={() =>
                                         updateRule(index, {
                                           match_type: 'literal',
                                         })
                                       }
                                       className={cn(
-                                        'rounded-md px-2 py-0.5 font-medium transition-colors',
+                                        'rounded-md px-2 py-0.5 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                                         rule.match_type === 'literal'
                                           ? 'bg-card text-foreground shadow-xs'
                                           : 'text-muted-foreground hover:text-foreground'
@@ -961,13 +1035,14 @@ export function CragGeminiPanel({
                                     </button>
                                     <button
                                       type='button'
+                                      aria-pressed={rule.match_type === 'regex'}
                                       onClick={() =>
                                         updateRule(index, {
                                           match_type: 'regex',
                                         })
                                       }
                                       className={cn(
-                                        'rounded-md px-2 py-0.5 font-medium transition-colors',
+                                        'rounded-md px-2 py-0.5 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                                         rule.match_type === 'regex'
                                           ? 'bg-card text-foreground shadow-xs'
                                           : 'text-muted-foreground hover:text-foreground'
@@ -984,6 +1059,7 @@ export function CragGeminiPanel({
                                   >
                                     <button
                                       type='button'
+                                      aria-pressed={rule.action === 'remove'}
                                       onClick={() =>
                                         updateRule(index, {
                                           action: 'remove',
@@ -991,7 +1067,7 @@ export function CragGeminiPanel({
                                         })
                                       }
                                       className={cn(
-                                        'rounded-md px-2 py-0.5 font-medium transition-colors',
+                                        'rounded-md px-2 py-0.5 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                                         rule.action === 'remove'
                                           ? 'bg-card text-foreground shadow-xs'
                                           : 'text-muted-foreground hover:text-foreground'
@@ -1001,11 +1077,12 @@ export function CragGeminiPanel({
                                     </button>
                                     <button
                                       type='button'
+                                      aria-pressed={rule.action === 'replace'}
                                       onClick={() =>
                                         updateRule(index, { action: 'replace' })
                                       }
                                       className={cn(
-                                        'rounded-md px-2 py-0.5 font-medium transition-colors',
+                                        'rounded-md px-2 py-0.5 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                                         rule.action === 'replace'
                                           ? 'bg-card text-foreground shadow-xs'
                                           : 'text-muted-foreground hover:text-foreground'
@@ -1033,6 +1110,14 @@ export function CragGeminiPanel({
                                   <Input
                                     value={rule.replacement}
                                     aria-label={`第 ${index + 1} 条规则替换内容`}
+                                    aria-invalid={
+                                      replacementProblem ? true : undefined
+                                    }
+                                    aria-describedby={
+                                      replacementProblem
+                                        ? `google-rule-problem-${index}`
+                                        : undefined
+                                    }
                                     placeholder='替换为（留空等同移除）'
                                     onChange={(e) =>
                                       updateRule(index, {
@@ -1044,7 +1129,11 @@ export function CragGeminiPanel({
                                 ) : null}
 
                                 {problem ? (
-                                  <p className='text-[11px] text-destructive'>
+                                  <p
+                                    id={`google-rule-problem-${index}`}
+                                    role='alert'
+                                    className='text-[11px] text-destructive'
+                                  >
                                     {problem}
                                   </p>
                                 ) : null}
@@ -1101,7 +1190,7 @@ export function CragGeminiPanel({
                     aria-disabled={placementOverridden || undefined}
                     className='space-y-2'
                   >
-                    {SYSTEM_PLACEMENT_OPTIONS.map((option) => {
+                    {SYSTEM_PLACEMENT_OPTIONS.map((option, index) => {
                       const selected = placement === option.value
                       return (
                         <button
@@ -1109,6 +1198,7 @@ export function CragGeminiPanel({
                           type='button'
                           role='radio'
                           aria-checked={selected}
+                          tabIndex={selected ? 0 : -1}
                           aria-disabled={placementOverridden || undefined}
                           disabled={placementOverridden}
                           data-testid={`google-system-placement-${option.value}`}
@@ -1119,8 +1209,21 @@ export function CragGeminiPanel({
                               craggemini_system_placement: option.value,
                             })
                           }}
+                          onKeyDown={(e) => {
+                            if (placementOverridden) return
+                            handleRovingKeyDown(
+                              e,
+                              index,
+                              SYSTEM_PLACEMENT_OPTIONS.map((o) => o.value),
+                              (value) =>
+                                onChange({
+                                  ...compat,
+                                  craggemini_system_placement: value,
+                                })
+                            )
+                          }}
                           className={cn(
-                            'w-full rounded-xl border px-3.5 py-2.5 text-left transition-colors',
+                            'w-full rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
                             placementOverridden &&
                               'cursor-not-allowed opacity-60',
                             selected
@@ -1170,7 +1273,11 @@ export function CragGeminiPanel({
                         value={systemPromptTagDraft}
                         placeholder={CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT}
                         aria-invalid={systemPromptTagProblem ? true : undefined}
-                        aria-describedby='google-system-prompt-tag-hint'
+                        aria-describedby={
+                          systemPromptTagProblem
+                            ? 'google-system-prompt-tag-problem google-system-prompt-tag-hint'
+                            : 'google-system-prompt-tag-hint'
+                        }
                         onChange={(e) =>
                           onChange({
                             ...compat,
@@ -1184,6 +1291,8 @@ export function CragGeminiPanel({
                       />
                       {systemPromptTagProblem ? (
                         <p
+                          id='google-system-prompt-tag-problem'
+                          role='alert'
                           data-testid='google-system-prompt-tag-problem'
                           className='text-danger-5 text-[11px] leading-4'
                         >
@@ -1209,8 +1318,31 @@ export function CragGeminiPanel({
                 </div>
               ) : null}
 
-              <div className='space-y-2 border-t border-border/60 pt-4 text-xs leading-5 text-muted-foreground'>
-                <p>系统会自动汇总各类系统指令并按上方模式发送。</p>
+              <div className='flex items-start gap-3 border-t border-border/60 pt-4'>
+                <div className='min-w-0 flex-1'>
+                  <label
+                    htmlFor={`google-usage-passthrough-${active}`}
+                    className='text-sm font-medium'
+                  >
+                    打开隐藏system提示词回传,同时扣除计费
+                  </label>
+                  <p
+                    id='google-usage-mask-hint'
+                    className='pt-0.5 text-xs leading-5 text-muted-foreground'
+                  >
+                    仅对当前档位生效。隐藏回包中网关注入的全局和账号池提示词，从用量和计费中扣除估算词元。调用方提示词按原用量计费。
+                  </p>
+                </div>
+                <Switch
+                  id={`google-usage-passthrough-${active}`}
+                  aria-describedby='google-usage-mask-hint'
+                  checked={maskEnabled}
+                  onCheckedChange={(enabled) =>
+                    onChange(
+                      setCragGeminiUsageMask(compat, active, enabled, server)
+                    )
+                  }
+                />
               </div>
             </div>
           </div>
@@ -1222,6 +1354,7 @@ export function CragGeminiPanel({
         >
           <GooglePromptPreview
             mode={active}
+            maskEnabled={maskEnabled}
             globalPrompt={globalPrompt}
             inboundMode={inboundMode}
             placement={placement}
@@ -1238,6 +1371,16 @@ export function CragGeminiPanel({
         onChange={onWafConfigChange ?? (() => {})}
         onPreview={onPreviewWaf}
       />
+
+      {GOOGLE_MODE_OPTIONS.filter((opt) => opt.value !== active).map((opt) => (
+        <div
+          key={opt.value}
+          role='tabpanel'
+          id={`google-mode-panel-${opt.value}`}
+          aria-labelledby={`google-mode-tab-${opt.value}`}
+          hidden
+        />
+      ))}
     </div>
   )
 }

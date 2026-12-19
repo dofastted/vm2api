@@ -16,6 +16,8 @@ pub struct GuardRecord {
     pub error_message: Option<String>,
     pub preview: Option<String>,
     pub expires_at: Option<String>,
+    #[serde(default)]
+    pub chunk_signatures: Option<String>,
 }
 
 impl GuardRecord {
@@ -32,6 +34,11 @@ impl GuardRecord {
             expires_at: r
                 .get::<_, Option<String>>("expires_at")
                 .filter(|e| !e.is_empty()),
+            chunk_signatures: r
+                .try_get::<_, Option<String>>("chunk_signatures")
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty()),
         }
     }
 
@@ -49,6 +56,8 @@ pub struct RememberInput {
     pub preview: Option<String>,
     pub expires_at: Option<String>,
     pub signature: Option<String>,
+    #[serde(default)]
+    pub chunk_signatures: Option<String>,
 }
 
 pub struct RefusalGuardsRepo {
@@ -80,18 +89,20 @@ impl RefusalGuardsRepo {
             .map(|s| utf16_prefix(s, 240).into_owned());
         let exp = input.expires_at.clone().filter(|s| !s.is_empty());
         let sig = input.signature.clone().filter(|s| !s.is_empty());
+        let chunk_sigs = input.chunk_signatures.clone().filter(|s| !s.is_empty());
         let c = self.store.get_conn().await?;
         let row = c
             .query_one(
                 "INSERT INTO refusal_guards (
         fingerprint, model, first_seen_at, last_seen_at, hit_count,
-        source_request_id, error_message, preview, expires_at, signature
-      ) VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, $9)
+        source_request_id, error_message, preview, expires_at, signature, chunk_signatures
+      ) VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, $9, $10)
       ON CONFLICT(fingerprint) DO UPDATE SET
         last_seen_at = excluded.last_seen_at,
         error_message = COALESCE(excluded.error_message, refusal_guards.error_message),
         preview = COALESCE(excluded.preview, refusal_guards.preview),
         signature = COALESCE(excluded.signature, refusal_guards.signature),
+        chunk_signatures = COALESCE(excluded.chunk_signatures, refusal_guards.chunk_signatures),
         expires_at = CASE
           WHEN refusal_guards.expires_at IS NULL THEN NULL
           WHEN excluded.expires_at IS NULL THEN NULL
@@ -108,6 +119,7 @@ impl RefusalGuardsRepo {
                     &preview,
                     &exp,
                     &sig,
+                    &chunk_sigs,
                 ],
             )
             .await
@@ -142,7 +154,7 @@ impl RefusalGuardsRepo {
         let rows = c
             .query(
                 "SELECT fingerprint, model, first_seen_at, last_seen_at, hit_count,
-                source_request_id, error_message, preview, expires_at
+                source_request_id, error_message, preview, expires_at, chunk_signatures
          FROM refusal_guards
          WHERE expires_at IS NULL OR expires_at > $1
          ORDER BY last_seen_at DESC, fingerprint

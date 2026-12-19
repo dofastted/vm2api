@@ -45,8 +45,9 @@ const queryClient = new QueryClient({
     },
   },
   queryCache: new QueryCache({
-    onError: (error) => {
+    onError: (error, query) => {
       if (error instanceof ApiError && error.status === 401) return
+      if (query.meta?.silent) return
       handleServerError(error)
     },
   }),

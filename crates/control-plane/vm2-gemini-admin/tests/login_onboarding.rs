@@ -1087,6 +1087,9 @@ async fn p1_8_gemini_auto_allocate_proxy_and_platform_fallback_matrix() {
         fn get(&self, _id: &str) -> Option<Value> {
             None
         }
+        fn map(&self) -> std::collections::HashMap<String, Value> {
+            std::collections::HashMap::new()
+        }
         fn set(&self, _id: &str, _value: Option<&Value>) -> Option<Value> {
             None
         }

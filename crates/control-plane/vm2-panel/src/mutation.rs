@@ -30,6 +30,7 @@ pub fn should_sync_scheduler(method: &str, pathname: &str) -> bool {
         || pathname.starts_with("/api/panel/vms/")
         || pathname == "/api/panel/refusal-guards"
         || pathname.starts_with("/api/panel/refusal-guards/")
+        || pathname == "/api/panel/risk/dynamic-rules"
         || pathname == "/api/panel/jev-intercept"
         || pathname.starts_with("/api/panel/jev-intercept/")
 }
@@ -353,14 +354,14 @@ pub fn mutation_plan(method: &str, pathname: &str) -> Result<Option<MutationPlan
         p.names = Some(NamesScope::All);
         p.risk_ban = Some(RiskBanScope::All);
     } else if starts("/api/panel/refusal-session-blocks") {
-        p.tables = vec!["refusal_session_blocks"];
+        p.tables = vec!["refusal_session_blocks", "refusal_device_blocks"];
         p.namespaces = vec!["panel"];
-        p.risk_ban = Some(RiskBanScope::Session);
+        p.risk_ban = Some(RiskBanScope::All);
     } else if starts("/api/panel/refusal-device-blocks") {
         p.tables = vec!["refusal_device_blocks", "refusal_session_blocks"];
         p.namespaces = vec!["panel"];
         p.risk_ban = Some(RiskBanScope::All);
-    } else if starts("/api/panel/refusal-guards") {
+    } else if starts("/api/panel/risk/dynamic-rules") || starts("/api/panel/refusal-guards") {
         p.tables = vec!["refusal_guards", "settings"];
         p.namespaces = vec!["panel"];
         p.risk_ban = Some(RiskBanScope::All);
@@ -375,6 +376,9 @@ pub fn mutation_plan(method: &str, pathname: &str) -> Result<Option<MutationPlan
         || pathname == "/api/panel/onboarding"
     {
         p.tables = vec!["settings"];
+        p.namespaces = vec!["panel"];
+    } else if pathname == "/api/panel/plugins" || starts("/api/panel/plugins/") {
+        p.tables = vec!["plugins", "plugin_slot_states", "plugin_runs"];
         p.namespaces = vec!["panel"];
     }
     Ok(Some(p))

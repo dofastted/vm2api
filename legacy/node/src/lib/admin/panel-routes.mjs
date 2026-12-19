@@ -1369,7 +1369,8 @@ export function createPanelHandler(ctx) {
   const routingConfigPath = ctx.routingConfigPath
   const stickyRouter = ctx.stickyRouter
   const accountQuota = ctx.accountQuota
-  const quotaFeed = createQuotaFeed(() => getCacheRuntime()?.dashboard?.invalidateNamespace('panel-vms'))
+  // Quota windows reach the panel over the pool stream; the list only needs a background refresh.
+  const quotaFeed = createQuotaFeed(() => getCacheRuntime()?.dashboard?.markNamespaceStale?.('panel-vms'))
   // `onWindowUpdate` is a single-slot callback assignment, not an event subscription: the last
   // `createPanelHandler` to run wins. Production builds exactly one handler (`src/server.mjs`),
   // so this stays a 1:1 binding; tests that build several handlers share one store and therefore

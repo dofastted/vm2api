@@ -152,6 +152,21 @@
     "rust"
    ]
   },
+  "plugin_runs": {
+   "writers": [
+    "rust"
+   ]
+  },
+  "plugin_slot_states": {
+   "writers": [
+    "rust"
+   ]
+  },
+  "plugins": {
+   "writers": [
+    "rust"
+   ]
+  },
   "policy_device_cooldowns": {
    "writers": [
     "rust"
@@ -208,6 +223,11 @@
   "risk_device_aliases": {
    "writers": [
     "node",
+    "rust"
+   ]
+  },
+  "risk_dynamic_rules": {
+   "writers": [
     "rust"
    ]
   },

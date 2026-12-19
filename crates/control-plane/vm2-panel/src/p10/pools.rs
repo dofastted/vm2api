@@ -1271,7 +1271,19 @@ pub async fn build_live_ctx(
         .as_ref()
         .map(|r| (*r.current()).clone())
         .unwrap_or_else(|| json!({}));
-    let vms = d.slots.list().await;
+    // The slot list, endpoints, account snapshot, Gemini prefs and the two scheduler tables are
+    // independent reads: run them at once (the pools page used to pay their sum).
+    let live = &d.pool_live;
+    let pools_repo = store.scheduler_pools();
+    let endpoints_repo = store.api_endpoints();
+    let (vms, endpoints, account_snap, gemini_prefs, active_penalties, health_states) = tokio::join!(
+        d.slots.list(),
+        endpoints_repo.list_hydrated(),
+        d.accounts.snapshot(),
+        live.gemini_prefs(),
+        pools_repo.list_active_node_penalties(Some(now_ms)),
+        pools_repo.list_credential_health_states(Some(now_ms)),
+    );
     let mut vm_by_id = HashMap::new();
     for v in &vms {
         if let Some(id) = v.get("id") {
@@ -1279,7 +1291,7 @@ pub async fn build_live_ctx(
         }
     }
     let mut ep_by_id = HashMap::new();
-    if let Ok(endpoints) = store.api_endpoints().list_hydrated().await {
+    if let Ok(endpoints) = endpoints {
         for ep in endpoints {
             let id = ep.id.clone();
             if let Ok(v) = serde_json::to_value(&ep) {
@@ -1287,8 +1299,7 @@ pub async fn build_live_ctx(
             }
         }
     }
-    let account_snap = Some(d.accounts.snapshot().await).filter(|v| !v.is_null());
-    let live = &d.pool_live;
+    let account_snap = Some(account_snap).filter(|v| !v.is_null());
     let live_snap = live.live_snapshot();
     let mut live_nodes = HashMap::new();
     if let Some(Value::Array(nodes)) = live_snap.as_ref().and_then(|l| l.get("nodes")) {
@@ -1311,13 +1322,8 @@ pub async fn build_live_ctx(
             gemini_by_id.insert(id, env);
         }
     }
-    let gemini_prefs = live.gemini_prefs().await;
     let mut penalties: HashMap<String, (i64, String)> = HashMap::new();
-    for p in store
-        .scheduler_pools()
-        .list_active_node_penalties(Some(now_ms))
-        .await?
-    {
+    for p in active_penalties? {
         let k = format!("{}:{}", p.node_type, p.node_id);
         if penalties
             .get(&k)
@@ -1327,11 +1333,7 @@ pub async fn build_live_ctx(
         }
     }
     let mut credential_health: HashMap<String, Value> = HashMap::new();
-    if let Ok(states) = store
-        .scheduler_pools()
-        .list_credential_health_states(Some(now_ms))
-        .await
-    {
+    if let Ok(states) = health_states {
         for st in states {
             let key = st.node_key.clone();
             if let Ok(v) = serde_json::to_value(&st) {
@@ -1840,14 +1842,47 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
             (Some(vm), Some(snap)) => find_account(snap, vm),
             _ => None,
         };
-        let unified = match acct.and_then(|a| a.get("unified")).filter(|u| truthy(u)) {
-            Some(u) => u.clone(),
-            None => match vm.and_then(|v| v.get("reset_7d")).filter(|r| truthy(r)) {
-                Some(r) => json!({ "7d": { "resets_at": r } }),
+        let live_reset_7d_ms = lnv("quota_reset_7d_at_ms")
+            .and_then(Value::as_f64)
+            .filter(|ms| ms.is_finite() && *ms > 0.0);
+        let live_weight_tier = lnv("weight_tier")
+            .and_then(Value::as_f64)
+            .filter(|wt| wt.is_finite() && (1.0..=7.0).contains(wt));
+        let unified = if t == "codex_vm" {
+            let reset_7d = vm
+                .and_then(|v| {
+                    crate::handlers::slots::quota::codex_weekly_reset_ms(v, ctx.now_ms as f64)
+                })
+                .filter(|&ms| ms > ctx.now_ms as f64)
+                .or_else(|| live_reset_7d_ms.filter(|&ms| ms > ctx.now_ms as f64))
+                .map(n);
+            match reset_7d {
+                Some(r) => json!({ "official": { "7d": { "resets_at": r } } }),
                 None => json!({}),
-            },
+            }
+        } else {
+            match acct.and_then(|a| a.get("unified")).filter(|u| truthy(u)) {
+                Some(u) if weekly_reset_at(u, ctx.now_ms).is_some() => u.clone(),
+                _ => {
+                    let reset_7d = vm
+                        .and_then(|v| v.get("reset_7d"))
+                        .filter(|r| truthy(r))
+                        .cloned()
+                        .or_else(|| live_reset_7d_ms.map(n));
+                    match reset_7d {
+                        Some(r) => json!({ "official": { "7d": { "resets_at": r } } }),
+                        None => json!({}),
+                    }
+                }
+            }
         };
-        let (base_tier, auto) = schedule_level(vm, &unified, reset_priority, ctx.now_ms);
+        let has_known_reset = weekly_reset_at(&unified, ctx.now_ms).is_some();
+        let (mut base_tier, auto) = schedule_level(vm, &unified, reset_priority, ctx.now_ms);
+        if auto && reset_priority && !has_known_reset {
+            if let Some(wt) = live_weight_tier {
+                base_tier = wt;
+            }
+        }
         let effective_tier = wt_override.clone().unwrap_or_else(|| n(base_tier));
         let policy = vm.and_then(|v| v.get("policy")).filter(|p| truthy(p));
         let raw_weight = if policy.is_some_and(|p| nn(p.get("weight")).is_some()) {
@@ -2112,7 +2147,45 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
                 .find(|v| !v.is_null())
                 .cloned()
         };
-        let base_tier = num_or(pv("schedule_level"), 5.0);
+        let pref_mode = pv("schedule_level_mode").and_then(Value::as_str);
+        let manual_pref = if pref_mode == Some("auto") {
+            None
+        } else {
+            manual_level(pv("schedule_level"))
+        };
+        let env_manual = if pref_mode == Some("auto")
+            || ev("schedule_level_mode").and_then(Value::as_str) == Some("auto")
+        {
+            None
+        } else {
+            manual_level(ev("schedule_level"))
+        };
+        let (base_tier, gemini_auto) = if let Some(m) = manual_pref.or(env_manual) {
+            (m, false)
+        } else if !reset_priority {
+            (1.0, true)
+        } else {
+            let live_wt = lnv("weight_tier")
+                .and_then(Value::as_f64)
+                .filter(|wt| wt.is_finite() && (1.0..=7.0).contains(wt));
+            let live_reset = lnv("quota_reset_7d_at_ms")
+                .and_then(Value::as_f64)
+                .filter(|ms| ms.is_finite() && *ms > ctx.now_ms as f64);
+            let env_reset = env.and_then(|e| {
+                crate::handlers::slots::quota::gemini_auto_reset_ms(e, ctx.now_ms as f64)
+            });
+            let computed = crate::handlers::slots::quota::automatic_schedule_level_from_ms(
+                env_reset.or(live_reset),
+                reset_priority,
+                ctx.now_ms as f64,
+            );
+            let tier = if env_reset.is_some() || live_reset.is_some() {
+                computed
+            } else {
+                live_wt.unwrap_or(computed)
+            };
+            (tier, true)
+        };
         let effective_tier = wt_override.clone().unwrap_or_else(|| n(base_tier));
         let raw_w = num(chain(&[pv("weight"), ev("weight")]).as_ref());
         let base_sub = if raw_w > 0.0 { raw_w } else { 10.0 };
@@ -2204,7 +2277,14 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
         put("protocol", json!("google"));
         put("dataplane", json!("crag-gemini"));
         put("runtime_kind", json!("gemini"));
-        put("weight_tier_mode", json!("manual"));
+        put(
+            "weight_tier_mode",
+            json!(if gemini_auto && reset_priority {
+                "auto_7d_reset"
+            } else {
+                "manual"
+            }),
+        );
         put("base_weight_tier", n(base_tier));
         put("effective_weight_tier", effective_tier);
         put("effective_sub_weight", sub);
@@ -2530,20 +2610,19 @@ async fn pools_baseline(
         let (store, deps) = (store.clone(), deps.clone());
         Box::pin(async move {
             let repo = store.scheduler_pools();
-            let raw: Vec<Value> = repo
-                .list()
-                .await
+            // Pools, bound keys and the live context are independent: load them together.
+            let (raw, bound, ctx) = tokio::join!(
+                repo.list(),
+                repo.list_all_bound_key_summaries(),
+                build_live_ctx(&deps, &store, now_ms),
+            );
+            let raw: Vec<Value> = raw
                 .map_err(|e| e.to_string())?
                 .iter()
                 .map(to_value)
                 .collect();
-            let bound = repo
-                .list_all_bound_key_summaries()
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut ctx = build_live_ctx(&deps, &store, now_ms)
-                .await
-                .map_err(|e| e.message)?;
+            let bound = bound.map_err(|e| e.to_string())?;
+            let mut ctx = ctx.map_err(|e| e.message)?;
             ctx.slot_identities = load_slot_identities(deps.pool_live.as_ref(), &raw).await;
             let mut by_pool: HashMap<String, Vec<Value>> = HashMap::new();
             for b in &bound {
@@ -3310,5 +3389,117 @@ mod saturation_attribute_tests {
             .unwrap_err();
             assert_eq!(err.code, "invalid_intra_tier_strategy", "invalid={invalid}");
         }
+    }
+
+    #[test]
+    fn enrich_member_resolves_auto_weight_tier_for_codex_and_gemini() {
+        use super::{LiveCtx, enrich_member};
+        use crate::p10::NoPoolLive;
+        use std::collections::HashMap;
+
+        let now: i64 = 1_800_000_000_000;
+        let iso = |delta_ms: f64| -> String {
+            vm2_core::jscompat_local::time::iso_millis(now as f64 + delta_ms).unwrap()
+        };
+        let mut vm_by_id = HashMap::new();
+        vm_by_id.insert(
+            "vm-c1".into(),
+            json!({
+                "id": "vm-c1",
+                "name": "Codex 1",
+                "platform": "openai",
+                "schedulable": true,
+                "codex_usage": {
+                    "limits": { "reset_7d_at": iso(2.5 * 86_400_000.0) }
+                }
+            }),
+        );
+        let mut gemini_by_id = HashMap::new();
+        gemini_by_id.insert(
+            "gem-1".into(),
+            json!({
+                "id": "gem-1",
+                "name": "Gemini 1",
+                "enabled": true,
+                "schedulable": true,
+                "healthy": true,
+                "account": {
+                    "quota_groups": [{
+                        "name": "gemini",
+                        "windows": [
+                            { "id": "gemini-5h", "period": "5h", "remaining_fraction": 0.9, "reset_at": iso(2.0 * 3_600_000.0) },
+                            { "id": "gemini-weekly", "period": "weekly", "remaining_fraction": 0.5, "reset_at": iso(3.5 * 86_400_000.0) }
+                        ]
+                    }]
+                }
+            }),
+        );
+        let mut ctx = LiveCtx {
+            routing: json!({ "pool": { "reset_priority": true } }),
+            vms: vec![],
+            vm_by_id,
+            ep_by_id: HashMap::new(),
+            account_snap: None,
+            pool_snap: None,
+            live_snap: None,
+            live_nodes: HashMap::new(),
+            gemini_by_id,
+            gemini_prefs: json!({ "gem-1": { "schedule_level": 5, "schedule_level_mode": "auto" } }),
+            penalties: HashMap::new(),
+            credential_health: HashMap::new(),
+            slot_identities: None,
+            now_ms: now,
+        };
+        let codex_m = enrich_member(
+            &json!({ "node_type": "codex_vm", "node_id": "vm-c1", "enabled": true }),
+            &ctx,
+            &NoPoolLive,
+        );
+        assert_eq!(codex_m["weight_tier_mode"], json!("auto_7d_reset"));
+        assert_eq!(codex_m["base_weight_tier"], json!(5));
+        assert_eq!(codex_m["effective_weight_tier"], json!(5));
+
+        let gem_m = enrich_member(
+            &json!({ "node_type": "gemini_env", "node_id": "gem-1", "enabled": true }),
+            &ctx,
+            &NoPoolLive,
+        );
+        assert_eq!(gem_m["weight_tier_mode"], json!("auto_7d_reset"));
+        assert_eq!(gem_m["base_weight_tier"], json!(4));
+        assert_eq!(gem_m["effective_weight_tier"], json!(4));
+
+        // Manual override on Gemini stays manual.
+        ctx.gemini_prefs =
+            json!({ "gem-1": { "schedule_level": 8, "schedule_level_mode": "manual" } });
+        let gem_man = enrich_member(
+            &json!({ "node_type": "gemini_env", "node_id": "gem-1", "enabled": true }),
+            &ctx,
+            &NoPoolLive,
+        );
+        assert_eq!(gem_man["weight_tier_mode"], json!("manual"));
+        assert_eq!(gem_man["base_weight_tier"], json!(8));
+
+        // Genuine 6.5d weekly reset (P1) must NOT be clobbered by a stale live_node weight_tier.
+        ctx.vm_by_id.insert(
+            "vm-c-p1".into(),
+            json!({
+                "id": "vm-c-p1",
+                "name": "Codex P1",
+                "platform": "openai",
+                "schedulable": true,
+                "codex_usage": {
+                    "limits": { "reset_7d_at": iso(6.5 * 86_400_000.0) }
+                }
+            }),
+        );
+        ctx.live_nodes
+            .insert("codex_vm:vm-c-p1".into(), json!({ "weight_tier": 5 }));
+        let codex_p1 = enrich_member(
+            &json!({ "node_type": "codex_vm", "node_id": "vm-c-p1", "enabled": true }),
+            &ctx,
+            &NoPoolLive,
+        );
+        assert_eq!(codex_p1["weight_tier_mode"], json!("auto_7d_reset"));
+        assert_eq!(codex_p1["base_weight_tier"], json!(1));
     }
 }

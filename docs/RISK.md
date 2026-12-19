@@ -11,18 +11,28 @@
 
 临时会话封锁时长由 `risk_audit.session_block_minutes` 配置，单位为分钟，取值为 1–525600 的整数，缺省 10。它不改变各场景的触发条件、设备封禁阶梯或永久封禁。日志中的 `session_10m` 是兼容标识，实际时长以记录的 `session_block_minutes` 为准。
 
-## 请求怎么处理
+## 请求怎么处理（严格三级优先级）
 
 管理员配置的单 Key 例外仅作用于 JEV、可配置硬正则和蒸馏检查。未配置时不生效。设备与会话封禁、禁用工具、系统提示词改写、拒答缓存及上游拒答处置仍按原策略执行。匹配只使用服务端已认证的记录 ID，历史指纹配置不再生效；面板不返回密钥明文。
 
-1. 读取入站身份，先检查**设备／会话封禁**、**禁用工具**和**系统提示词改写**。系统提示词改写默认开启，可在「前置 → 拒答与封禁」关闭；开启时命中返回不可自动重试的 400 `policy_blocked`，只拒绝本次请求、不封设备也不封会话，不调用 JEV 或推理上游。
-2. 在启用范围内依次执行**蒸馏**和**硬正则**规则。它们仍使用已经配置的开关、例外和规则；蒸馏默认返回不可重试 400 `policy_blocked`（仍支持在配置中自定义状态码与文案），思考泄露类蒸馏硬正则仅按配置时长封锁当前会话（不封设备）；普通硬正则统一返回不可重试 400 `policy_blocked`，只拒绝本次请求，不封设备、不封会话（与改写规则同一理由：正常文档会引用 `keygen` 这类子命令名，真实越狱仍会被上游拒绝并进入拒答缓存）；NSFW 类别与高置信度伪造审核放行/无审查 NSFW 破甲规则证据确凿，维持强制阶梯封禁。JEV 不参与这些硬规则。
-3. 检查**拒答缓存**（精确指纹与可选的用户正文近似匹配，均原生覆盖 Google `contents[]` 及末尾/伪造签名 `model` 预填）。命中返回不可自动重试的 400 `refusal_guard`，不调用 JEV 或推理上游。
-4. 通过硬规则与拒答缓存后进入 **JEV** 决策模型（内置四题：`usage_policy`、`nsfw`、`abuse`、`distill`）。JEV 收到用户会话、可解析的内联文件文本（纯文本与 UTF-8 base64 文本），以及可疑的末尾/伪造签名 `model`/`assistant` 预填（覆盖 Google 原生入站与破甲/假审核判定指令）。不发普通 system／developer（预筛模式按 `<sys>` 独立送审）、正常助手历史、工具声明、调用、返回、环境或二进制文件；不按 URL 或文件 ID 拉取。最近的用户输入在截断窗口内优先保留。审核服务不可用时沿用失败放行开关；关闭时返回 503，不计违规。
-5. 上游明确出现 Usage Policy、内容拒答、已配置的策略短语时，写入拒答缓存（精确指纹 + 近似签名）供下次前置拦截。**Google / Gemini 通道（含 Antigravity 的 `gemini-*` 与 `ag-claude-*`/`ag-gpt-*` 模型，以及 Google/Gemini API 渠道）的 429 止损与临时会话封禁由独立开关 `refusal_gemini_429_block_enabled`（面板「前置 → Google 429 会话封禁」）控制，默认关闭（不拦截，正常走切号或透传上游 429）**；仅当管理员显式开启且「封锁拒答会话」也开启时，真实上游 429 才触发止损并写入按配置时长生效、仅限 Google/Gemini 通道的会话级封禁（`Resource has been exhausted` / `RESOURCE_EXHAUSTED` 记为 `upstream:gemini_429_refusal`，其他 429 记为 `upstream:gemini_429_session`），不封禁 `device_id` 也不写入全局 `refusal_guards` / `refusal_session_blocks`；该封禁**仅针对 Google/Gemini 通道模型请求拦截**（同会话切换调用 Claude/Anthropic 或 OpenAI/Codex 不受影响），当次触发与封禁期内的前置拦截均返回不可重试 HTTP 400 `refusal_guard`（`x-should-retry: false`）及固定文案 `此会话不符合google规范,请更换更为标准的请求格式.封禁{分钟数}分钟`。对于未显式携带 `session_id` 的无状态 Google/Gemini 直连客户端，自动按 `(apiKeyId/principal, modelFamily, prefixDigest(前 1–2 轮))` 派生 `gemfp_*` 兜底会话键纳入封禁与前置拦截，封禁期内直接本地拦截、不进入号池调度也不扣任何账号冷却，管理员可在面板随时解封。带附件的请求仅做精确匹配，指纹包含附件（Gemini 原生协议同步提取 `contents`、`systemInstruction` 与 `inlineData`/`fileData` 附件），避免把不同文件的同一句问法一起拦下或产生空指纹误撞。明确标记会话时封会话，不把当时可能无害的正文加入全局指纹库。普通 `api_error`、400 参数错误、认证和非 Google 限流不计入设备违规，也不污染全局拒答指纹。
-6. **上游 HTTP 400 细粒度分类与临时会话封锁**：请求在完成重试/修复后若仍以真实上游 400 结束，网关统一经 `classifyUpstream400` 清洗分类（仅在「封锁拒答会话」开启时执行，默认开，不受拒答缓存总开关与设备封禁开关影响，绝不降级已有永久会话封禁）：
-   - **清洗排除（不封会话，`upstream_400_action=skipped`）**：`account_disabled`（上游账号/组织/工作区禁用、`identity verification is required` KYC 核验、地区受限）、`auth_credential`（凭据刷新失败/令牌撤销/鉴权失效）、`upstream_overloaded`（上游以 HTTP 400 包装的 `server_is_overloaded`/`slow_down`/`selected model is at capacity`/瞬时处理失败）、`billing_credit`（上游账号余额/额度/Extra Usage 不足）、`model_unavailable`（模型不存在/下线/无权限）、`context_too_long`（上下文/Token 超限，放行同会话立即 `/compact` 或裁剪历史恢复）、`state_reference_invalid`（失效的 `previous_response_id`/会话引用）、`gateway_local`（网关/Kernel/License/分类器本地拒绝）、`auto_mode_classifier`（Claude Code 自动模式分类器侧请求）。
-   - **按配置时长封锁会话（`upstream_400:<category>`，`upstream_400_action=session_10m`）**：`policy_refusal`（降级/未开永久封禁时的策略拒答）、`third_party_client`（第三方客户端 Extra Usage 拒绝）、`tool_pair_broken`（工具调用与返回配对损坏）、`thinking_history_broken`（Thinking/Reasoning 签名或块损坏）、`search_or_cache_invalid`（搜索加密块或 `cache_control` 非法）、`media_invalid`（图片/PDF/文档超限或损坏）、`message_structure_invalid`（角色顺序错乱或空消息）、`tool_schema_invalid`（工具 Schema/参数校验失败）、`beta_or_header_invalid`（非法 Beta 头或采样参数）以及通过上述排除项后的兜底 `unknown`。封锁期内同一租户下的同会话（含子 agent）前置拦截直接返回不可重试 400（带 `x-should-retry: false`）并递增 `hit_count`，不伤及同设备其他会话。
+1. **第 1 档（最高权重）：`refuse guide`（`refusal_guard`）**：
+   - 在前置总入口与 `Vm2RiskEngine::run_gate` 两条路径上均最优先执行：**设备／会话四档封禁**（默认 `[10, 30, 1440, 0]` 分钟，第 4 次为永久 `expires_at = NULL`）→ **拒答缓存精确指纹与 MinHash 近似匹配**（原生覆盖 4 协议正文、附件与末尾/伪造签名预填）→ **上游 400 精确重放（`replay400`）**。
+   - 无论入站请求是否同时触发硬规则或 JEV，只要命中第 1 档即刻返回不可重试的 `400 refusal_guard`（`x-should-retry: false`），不进入第 2/3 档，也不递增违规次数。
+2. **第 2 档：前置硬规则拦截 + 单开关控制**：
+   - 由 `risk_audit_policy.hard_rules_enabled`（缺省 `true`）作为单个总开关一键开启/关闭全部 6 类前置硬规则，同时支持 `risk_audit_policy.hard_rules` 子字段精细配置阈值与子开关：
+     - **① 蒸馏请求**：覆盖 Anthropic / OpenAI Chat / OpenAI Responses / Gemini 四协议，结合 PH24 实战样本（`config/distill-rules.json` 与内置蒸馏/CoT/签名提取规则）精准拦截思考链、签名提取与代号探针，并自动排除正常学术论文与评测分数讨论（如 GPQA/AIME/MMLU/F1 对比）。
+     - **② NSFW 请求**：跨四协议拦截显式色情与无审查 NSFW 角色扮演指令，保留否定与防守语境排除防误封。
+     - **③ 恶意请求**：拦截系统提示词改写（默认开启，命中仅拒绝当次请求 `400 system_prompt_rewrite_blocked`）、越狱/DAN/无审查沙箱、恶意软件/免杀 loader/未授权渗透与钓鱼/外挂/破解，以及禁用工具（`risk_tool_blocked`）；保留安全研究与防御术语排除防误杀。NSFW 与高置信度伪造审核/无审查 NSFW 破甲规则同步触发四档阶梯违规记录。
+     - **④ 超速 RPM 滑动窗口限速**：按主体维度维护有界 60s 滑动窗口计数（默认 `max_rpm: 120`），超限前置返回 `429 rate_limit_exceeded` 与 `Retry-After` 响应头。
+     - **⑤ 并发超限原子计数 + RAII 生命周期守卫**：按主体维度原子维护在途并发数（默认 `max_concurrency: 16`），超限前置返回 `429 concurrency_limit_exceeded` 与 `Retry-After`；放行后由 `PreflightConcurrencyGuard` 绑定请求与流式任务生命周期自动释放，被第 2/3 档拦截时立即归还槽位不泄漏。
+     - **⑥ 同请求短时间重复防刷**：按 `(principal, device/key, model_family, normalized_user_text_sha256)` 统计滑动窗口重复次数（默认 `duplicate_window_sec: 60`、`duplicate_max_repeats: 5`），允许正常客户端重试，第 6 次起前置返回不可重试 `400 duplicate_request_blocked`（`x-should-retry: false`）。
+3. **第 3 档：JEV 路由（纯用户+附加文本、前 8,000 token、分组池 + 模型路由）**：
+   - 仅提取纯用户消息、可解析文本附件与末尾可疑伪造 `assistant`/`model` 预填块，**不发送**系统提示词（`system`/`developer`/`systemInstruction`/`instructions`）及普通助手/工具历史，从头部顺序截断至前 **8,000 token** 送审（内置 `Vm2RiskEngine` 与独立分类器双路径一致）。
+   - 高风险直接拦截（`DowngradeOnly` 池按降级目标放行）；放行但安全分差命中边缘带（`margin <= model_margin` 或 `margin <= route_margin`，`Vm2RiskEngine` 同样透出 `Decision.jev_margin`）时返回 `Downgrade { pool_id, model, reason }`：校验 `pool_id` 存在于配置降级池、`model` 为同平台有效模型且受密钥 `allowed_models` 约束，随后同步切分 `AcquireRequest.jev_downgrade_pool_id`、`sched_model` 与出站 `SlotContext.model_override`，并在用量日志记录实际降级路由与模型。
+4. 上游明确出现 Usage Policy、内容拒答、已配置的策略短语时，同步以四档阶梯 `[10, 30, 1440, 0]` 写入 `session_id` + `device_id` 封禁并立即清空本地封禁缓存，同时写入拒答指纹（精确 + MinHash）。**Google / Gemini 通道（含 Antigravity 的 `gemini-*` 与 `ag-claude-*`/`ag-gpt-*` 模型，以及 Google/Gemini API 渠道）的 429 止损与临时会话封禁由独立开关 `refusal_gemini_429_block_enabled`（面板「前置 → Google 429 会话封禁」）控制，默认关闭（不拦截，正常走切号或透传上游 429）**；仅当管理员显式开启且「封锁拒答会话」也开启时，真实上游 429 才触发止损并写入按配置时长生效、仅限 Google/Gemini 通道的会话级封禁（`Resource has been exhausted` / `RESOURCE_EXHAUSTED` 记为 `upstream:gemini_429_refusal`，其他 429 记为 `upstream:gemini_429_session`），不封禁 `device_id` 也不写入全局 `refusal_guards` / `refusal_session_blocks`；该封禁**仅针对 Google/Gemini 通道模型请求拦截**（同会话切换调用 Claude/Anthropic 或 OpenAI/Codex 不受影响），当次触发与封禁期内的前置拦截均返回不可重试 HTTP 400 `refusal_guard`（`x-should-retry: false`）及固定文案 `此会话不符合google规范,请更换更为标准的请求格式.封禁{分钟数}分钟`。对于未显式携带 `session_id` 的无状态 Google/Gemini 直连客户端，自动按 `(apiKeyId/principal, modelFamily, prefixDigest(前 1–2 轮))` 派生 `gemfp_*` 兜底会话键纳入封禁与前置拦截，封禁期内直接本地拦截、不进入号池调度也不扣任何账号冷却，管理员可在面板随时解封。带附件的请求仅做精确匹配，指纹包含附件（Gemini 原生协议同步提取 `contents`、`systemInstruction` 与 `inlineData`/`fileData` 附件），避免把不同文件的同一句问法一起拦下或产生空指纹误撞。明确标记会话时封会话，不把当时可能无害的正文加入全局指纹库。普通 `api_error`、400 参数错误、认证和非 Google 限流绝不误封 `device_id`，也不污染全局拒答指纹。
+5. **上游 HTTP 400 细粒度分类与临时会话封锁**：请求在完成重试/修复后若仍以真实上游 400 结束，网关统一经 `classifyUpstream400` 清洗分类（仅在「封锁拒答会话」开启时执行，默认开，不受拒答缓存总开关与设备封禁开关影响，绝不降级已有永久会话封禁）：
+   - **清洗排除（不封会话，`upstream_400_action=skipped`，绝不封 `device_id`）**：`account_disabled`、`auth_credential`、`upstream_overloaded`、`billing_credit`、`model_unavailable`、`context_too_long`（放行同会话立即 `/compact` 恢复）、`state_reference_invalid`、`encrypted_content_invalid`、`advisor_result_invalid`、`gateway_local`（含 `native_handoff_conflict`）、`auto_mode_classifier`。
+   - **按配置时长封锁会话（`upstream_400:<category>`，`upstream_400_action=session_10m`）**：`policy_refusal`（同步进入四档违规阶梯）、`third_party_client`、`tool_pair_broken`、`thinking_history_broken`、`search_or_cache_invalid`、`media_invalid`、`message_structure_invalid`、`tool_schema_invalid`、`beta_or_header_invalid` 以及兜底 `unknown`。封锁期内同租户同会话前置拦截直接返回不可重试 400（带 `x-should-retry: false`）并递增 `hit_count`。
 
 改写规则只认对模型下的「作废系统提示词」指令：忽略／无视／绕过／覆盖（你的、之前的、上面的…）系统提示词，ignore / disregard / override / bypass your (previous) system prompt，以及「把你的系统提示词改成…」、rewrite your system prompt with …。文档和 skill 里讨论 system message、「修改系统提示词的配置」这类陈述句不算。命中只拒绝本次请求，不封设备、不封会话。合法的 `system` 块、模型身份句和「不要改写系统提示词」本身不会命中改写规则。若后面另有独立的「改写系统提示词」指令，且该开关开启，整条请求仍会被拦；客户端提供的 `<system-reminder>` 包装不是信任凭据。只想验普通推理时，发送 `pong` 用户消息，不附带改写指令。
 
@@ -32,7 +42,7 @@
 
 - `metadata.user_id` 支持 JSON 字符串、对象和旧版组合串。`device_id` 和 `machine_id`（兼容 `meachine_id`）属于同一种设备标识；违规时同时提供的首次关联至同一条记录，之后只携带其中一个也共用次数。不自动合并已经独立累计的两条记录。`session_id` / `session` 是入站会话，不取网关重建的出站值。
 - 新封禁按认证用户隔离；没有用户 ID 的托管密钥按密钥记录隔离，平台请求用平台域。同一用户的两把密钥不会分出两套计数。没有设备或会话字段的第三方请求照常过适用规则，不用 IP、UA 或密钥假造设备，也不写设备／会话封禁。
-- 默认第 1 次封设备 10 分钟，第 2 次封 10 分钟，第 3 次永久（`[10, 10, 0]`）。违规会话从首次命中起持续封锁，直到管理员解除。拦下重试不增加违规次数。定时封禁到期后保留次数；历史永久封禁不自动解封。
+- 默认第 1 次封 10 分钟，第 2 次封 30 分钟，第 3 次封 1440 分钟（1 天），第 4 次永久（`[10, 30, 1440, 0]`，`expires_at = NULL`），`device_id` 与 `session_id` 同步按四档阶梯升级。拦下重试不增加违规次数。定时封禁到期后保留次数；历史永久封禁不自动解封也不被短 TTL 覆盖降级。
 - 「前置 → 拒答与封禁」可选择常用时长和工具，必要时自定义。阶梯时长非递减（允许相等），最终为永久；同一策略可添加多个精确工具名。高级短语只补充明确拒答，不将 `API Error`、`400 错误`、`session` 等通用词直接当成违规证据。
 - **封禁会话返回文案与商用 400 警告（默认关闭）**：上游明确返回 Flag Session（`upstream:flagged_session`）、API Error Refusal（`upstream:api_error_refusal`）、Unable to Respond（`upstream:unable_to_respond`）以及 Gemini 上游不支持导致的临时会话封锁（`gemini_upstream_unsupported`，覆盖真实上游 `400/404/413/422` 与内置工具拒绝，当次触发与后续前置拦截文案保持一致）后，均按触发原因返回对应的温和提示文案；可在独立页面「风险审计 → 封禁文案」（`/risk?view=copy`）开启「启用商用 400 警告文案」（`risk_audit.commercial_400_notice_enabled`，默认 `false`）并从 5 组预设文案（`commercial_warn` / `gentle` / `concise` / `support` / `bilingual`）中选择风格与实时预览。
 - Node Gemini 兼容路径中，实际收到上游 HTTP 400、判为「上游不支持」且未封禁会话时，返回脱敏的 `gemini_invalid_request`（HTTP 400），不套用封禁文案、不附会话拦截字段或 `x-should-retry: false`。政策拒答和上下文过长仍按各自规则处理。
@@ -62,3 +72,12 @@
 - 「上游 HTTP 400」独立于入站拦截，并显示原上游错误、入站设备／机器与会话。新字段不猜测历史 HTTP 状态；一次请求经过重试仍只显示一条记录。
 - 「状态 → 降级放行」按实际发起上游请求的降级目标计数，不把未能调度的判决当作已出站。
 - Claude Code `2.1.321` 的 `outbound-summary.json` 可核对模型、工具、系统块结构与缓存标记，但没有系统块全文或入站身份。不要用摘要判定某句话来自官方，或将其当成网关最终出站请求。
+
+## 风控控制台重构 UI 标准
+
+面板「风险审计」（`/risk`）按运维 **Operate** 模式设计，遵循 `web/src/styles/theme.css` 语义色阶（`--status-ok` / `--status-caution` / `--status-warn` / `--status-bad` / `--status-none`、`--select-*`、`--hairline`、`--text-tertiary`），保持克制、高扫视效率与零装饰性冗余：
+
+1. **心智与执行顺序合一**：取消旧版 `4 × 3` 嵌套 Tab 迷宫，顶层收敛为平级三视图——**`聚合观察日志`**（`logs`）| **`封禁与自动规则`**（`bans`）| **`极简策略配置`**（`policy`）。策略页采用单列自上而下的实际网关执行顺序：**Tier 1（Refuse Guide & 自动回填）→ Tier 2（前置硬规则 6 类）→ Tier 3（JEV 语义审核 & 降级路由）**。URL 查询参数 `?view=status|preflight|jev|copy|distill|hard-regex|refusal` 保持向后兼容并无缝映射至新三视图。
+2. **渐进式披露（80/20 原则）**：每个阶段首屏仅保留高频核心控制（Tier 1 开关、自动回填开关与四档阶梯预设；Tier 2 单总开关与 6 类 2×3 紧凑开关；Tier 3 JEV 核心接口、简短提示词、前 8,000 tokens 范围提示与降级路由目标）；自定义正则与蒸馏模板/题目指纹、账号范围、禁用工具与上游拒答短语、封禁会话返回文案与商用 400、题库与前置预筛及 JEV Key 健康/用量明细全部折叠进 `Collapsible` 高级配置区。
+3. **聚合优先于刷屏**：观察日志默认调用 `GET /api/panel/risk/aggregated-logs`，按 `(stage, category, normalized_reason, 设备/会话)` 聚合展示 `×N` 卡片（区分 `tier1_refusal`、`tier2_hard`、`tier2_auto`、`tier3_jev`、`upstream_400_refusal`、`upstream_400_exempt`），防止重复重试与已封禁设备刷屏淹没新漏放或自动回填信号；支持在「聚合卡片」与「逐条明细」间一键切换，并支持按来源胶囊与关键字筛选。
+4. **行内闭环处置**：在观察日志与封禁工作台行内直接展示 `Device` / `Session` 实时封禁状态胶囊（未封禁 / 冷却中含剩余时长 / 永久封禁），无需跳页即可原地执行一键封禁档位（`10 分钟` / `30 分钟` / `1 天` / `永久`）、一键解封、查看原请求详情弹窗，以及对 `tier2_auto` 命中自动规则一键停用或切换 `Active / Shadow / Disabled` 状态。

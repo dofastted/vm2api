@@ -29,7 +29,7 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import {
   compareGeminiVersions,
   GEMINI_INSTALL_COMMAND,
@@ -48,6 +48,7 @@ import {
   useArtifactAccess,
   useArtifactCatalog,
 } from './artifact-download'
+import { KernelOverflowMenu, VersionSelectNotices } from './codex-row'
 import { kernelCatalogQueryOptions } from './queries'
 
 type ReleaseOption = {
@@ -76,6 +77,14 @@ export type CragGeminiKernelRowProps = {
   versionsFetching: boolean
   versionsError: boolean
   onOpenVersionMenu: () => void
+}
+
+function maintenanceErrorText(error: Error, hintBusy = false) {
+  const code = isApiError(error) ? error.code : ''
+  const baseMsg = geminiMaintenanceErrorMessage(code || error.message)
+  return hintBusy && code === 'gemini_maintenance_busy'
+    ? `${baseMsg} 如需立即切换，可在确认框开启「强制更新（5–10s 排空后中断在途请求并无损恢复）」。`
+    : baseMsg
 }
 
 export function CragGeminiKernelRow({
@@ -126,6 +135,7 @@ export function CragGeminiKernelRow({
     networkMode: 'always',
     retry: false,
     onSuccess: async (result) => {
+      setConfirm(null)
       if (result.job?.id) {
         trackedJobId.current = result.job.id
         setDismissedJobId(null)
@@ -134,13 +144,7 @@ export function CragGeminiKernelRow({
       qc.setQueryData?.(statusKey, result)
     },
     onError: (error: Error) => {
-      const code = isApiError(error) ? error.code : undefined
-      const baseMsg = geminiMaintenanceErrorMessage(code || error.message)
-      toast.error(
-        code === 'gemini_maintenance_busy'
-          ? `${baseMsg} 如需立即切换，可在确认框开启「强制更新（5–10s 排空后中断在途请求并无损恢复）」。`
-          : baseMsg
-      )
+      toast.error(maintenanceErrorText(error, true))
       void qc.invalidateQueries?.({ queryKey: statusKey })
     },
   })
@@ -318,6 +322,7 @@ export function CragGeminiKernelRow({
       !downloadAllowed
     )
       return
+    submit.reset?.()
     setConfirm({ ...action, force: false })
   }
 
@@ -408,17 +413,16 @@ export function CragGeminiKernelRow({
       confirm.request.action !== 'diagnose'
         ? { ...confirm.request, force: true }
         : confirm.request
-    setConfirm(null)
     submit.mutate(req)
   }
 
   async function copyBootstrapCommand() {
-    try {
-      await navigator.clipboard.writeText(GEMINI_INSTALL_COMMAND)
+    const { copyText } = await import('@/lib/clipboard')
+    if (await copyText(GEMINI_INSTALL_COMMAND)) {
       setCopiedBootstrap(true)
       toast.success('已复制宿主机初始化命令')
       setTimeout(() => setCopiedBootstrap(false), 2000)
-    } catch {
+    } else {
       toast.error('无法访问剪贴板，请手动复制命令')
     }
   }
@@ -504,7 +508,10 @@ export function CragGeminiKernelRow({
               </span>
             ) : (
               <span className='inline-flex items-center gap-1.5 text-muted-foreground'>
-                <Loader2 aria-hidden='true' className='size-4 animate-spin' />
+                <Loader2
+                  aria-hidden='true'
+                  className='size-4 animate-spin motion-reduce:animate-none'
+                />
                 正在读取宿主状态…
               </span>
             )
@@ -519,7 +526,10 @@ export function CragGeminiKernelRow({
                 {payloadReady ? (
                   <CheckCircle2 aria-hidden='true' className='size-4' />
                 ) : payload.state === 'unverified' ? (
-                  <Loader2 aria-hidden='true' className='size-4 animate-spin' />
+                  <Loader2
+                    aria-hidden='true'
+                    className='size-4 animate-spin motion-reduce:animate-none'
+                  />
                 ) : (
                   <TriangleAlert aria-hidden='true' className='size-4' />
                 )}
@@ -762,27 +772,11 @@ export function CragGeminiKernelRow({
                 {item.installed ? ' · 已安装' : ''}
               </SelectItem>
             ))}
-            {supportsRemote && versionsFetching ? (
-              <div
-                role='status'
-                className='px-2 py-1.5 text-sm text-muted-foreground'
-              >
-                正在读取历史版本…
-              </div>
-            ) : null}
-            {supportsRemote && versionsError ? (
-              <div
-                role='status'
-                className='px-2 py-1.5 text-sm text-muted-foreground'
-              >
-                历史版本暂不可用，重开菜单可重试
-              </div>
-            ) : null}
-            {!supportsRemote && !options.length ? (
-              <div className='px-2 py-1.5 text-sm text-muted-foreground'>
-                暂无可选版本
-              </div>
-            ) : null}
+            <VersionSelectNotices
+              fetching={supportsRemote && versionsFetching}
+              error={supportsRemote && versionsError}
+              empty={!supportsRemote && !options.length}
+            />
           </SelectContent>
         </Select>
 
@@ -806,98 +800,107 @@ export function CragGeminiKernelRow({
                 : '安装 CRAGGemini'}
           </Button>
         ) : (
-          <>
-            <Button
-              className='h-11'
-              aria-label={`一键将 CRAGGemini 更新到最新版本${latestOption ? ` ${latestOption.version}` : ''}`}
-              disabled={
-                !canEdit ||
-                busy ||
-                !snapshot ||
-                !latestOption ||
-                !downloadAllowed
-              }
-              loading={
-                (submit.isPending || running) &&
-                (submit.variables?.action === 'update_native' ||
-                  job?.action === 'update_native')
-              }
-              onClick={() => requestUpdate(latestOption, 'latest')}
-            >
-              <RefreshCw aria-hidden='true' />
-              一键更新到最新
-              {latestOption ? ` ${latestOption.version}` : ''}
-            </Button>
-            {effectiveSelected !== 'latest' ? (
-              <Button
-                variant='outline'
-                className='h-11'
-                aria-label={`更新 CRAGGemini 到 ${resolvedTarget?.version || '所选版本'}`}
-                disabled={
-                  !canEdit ||
-                  busy ||
-                  !snapshot ||
-                  !resolvedTarget ||
-                  !downloadAllowed
-                }
-                loading={
-                  (submit.isPending || running) &&
-                  (submit.variables?.action === 'update_native' ||
-                    job?.action === 'update_native')
-                }
-                onClick={() => requestUpdate(resolvedTarget, 'selected')}
-              >
-                <Download aria-hidden='true' />
-                更新到所选版本
-              </Button>
-            ) : null}
-            {pinOption ? (
-              <Button
-                variant='outline'
-                className='h-11'
-                aria-label={`将 CRAGGemini 升级到锁定版本 ${pinOption.tag}`}
-                disabled={!canEdit || busy || !snapshot || !downloadAllowed}
-                loading={
-                  (submit.isPending || running) &&
-                  (submit.variables?.action === 'update_native' ||
-                    job?.action === 'update_native')
-                }
-                onClick={() => requestUpdate(pinOption, 'pin')}
-              >
-                <RefreshCw aria-hidden='true' />
-                升级到锁定版本 {pinOption.version}
-              </Button>
-            ) : null}
-          </>
-        )}
-
-        {snapshot?.rollback.available ? (
-          <Button
-            variant='outline'
-            className='h-11'
-            aria-label={`回滚 CRAGGemini 到上一版${snapshot.rollback.version ? ` ${snapshot.rollback.version}` : ''}`}
-            disabled={!canEdit || busy}
-            loading={
+          (() => {
+            const actRunning = (action: 'update_native' | 'rollback') =>
               (submit.isPending || running) &&
-              (submit.variables?.action === 'rollback' ||
-                job?.action === 'rollback')
+              (submit.variables?.action === action || job?.action === action)
+            const hasSel = effectiveSelected !== 'latest'
+            const hasPin = Boolean(pinOption)
+            const hasRb = Boolean(snapshot?.rollback.available)
+            const overflow = hasSel && hasPin && hasRb
+            const updDis = !canEdit || busy || !snapshot || !downloadAllowed
+            const updLoading = actRunning('update_native')
+            const pinItem = {
+              key: 'pin',
+              label: `升级到锁定版本 ${pinOption?.version ?? ''}`,
+              icon: <RefreshCw aria-hidden='true' />,
+              disabled: updDis,
+              onSelect: () => requestUpdate(pinOption, 'pin'),
             }
-            onClick={requestRollback}
-          >
-            <RotateCcw aria-hidden='true' />
-            回滚
-            {snapshot.rollback.version
-              ? ` ${snapshot.rollback.version}`
-              : '上一版'}
-          </Button>
-        ) : null}
+            const rbItem = {
+              key: 'rollback',
+              label: `回滚${snapshot?.rollback.version ? ` ${snapshot.rollback.version}` : '上一版'}`,
+              icon: <RotateCcw aria-hidden='true' />,
+              disabled: !canEdit || busy,
+              danger: true,
+              onSelect: requestRollback,
+            }
+            return (
+              <>
+                <Button
+                  className='h-11'
+                  aria-label={`一键将 CRAGGemini 更新到最新版本${latestOption ? ` ${latestOption.version}` : ''}`}
+                  disabled={updDis || !latestOption}
+                  loading={updLoading}
+                  onClick={() => requestUpdate(latestOption, 'latest')}
+                >
+                  <RefreshCw aria-hidden='true' />
+                  一键更新到最新
+                  {latestOption ? ` ${latestOption.version}` : ''}
+                </Button>
+                {hasSel ? (
+                  <Button
+                    variant='outline'
+                    className='h-11'
+                    aria-label={`更新 CRAGGemini 到 ${resolvedTarget?.version || '所选版本'}`}
+                    disabled={updDis || !resolvedTarget}
+                    loading={updLoading}
+                    onClick={() => requestUpdate(resolvedTarget, 'selected')}
+                  >
+                    <Download aria-hidden='true' />
+                    更新到所选版本
+                  </Button>
+                ) : null}
+                {hasPin && !overflow ? (
+                  <Button
+                    variant='outline'
+                    className='h-11'
+                    aria-label={`将 CRAGGemini 升级到锁定版本 ${pinOption!.tag}`}
+                    disabled={updDis}
+                    loading={updLoading}
+                    onClick={pinItem.onSelect}
+                  >
+                    <RefreshCw aria-hidden='true' />
+                    {pinItem.label}
+                  </Button>
+                ) : null}
+                {hasRb && !overflow ? (
+                  <Button
+                    variant='destructive-outline'
+                    className='h-11'
+                    aria-label={`回滚 CRAGGemini 到上一版${snapshot?.rollback.version ? ` ${snapshot.rollback.version}` : ''}`}
+                    disabled={!canEdit || busy}
+                    loading={actRunning('rollback')}
+                    onClick={requestRollback}
+                  >
+                    <RotateCcw aria-hidden='true' />
+                    {rbItem.label}
+                  </Button>
+                ) : null}
+                {overflow ? (
+                  <KernelOverflowMenu
+                    size='icon'
+                    className='size-11'
+                    ariaLabel='更多 CRAGGemini 操作'
+                    tip='更多操作'
+                    disabled={!canEdit || busy}
+                    items={[pinItem, rbItem]}
+                  />
+                ) : null}
+              </>
+            )
+          })()
+        )}
       </div>
 
       {confirm ? (
         <ConfirmDialog
           open
           onOpenChange={(open) => {
-            if (!open) setConfirm(null)
+            if (!open && !submit.isPending) {
+              setConfirm(null)
+              submit.reset?.()
+            }
           }}
           title={confirm.title}
           desc={
@@ -940,11 +943,20 @@ export function CragGeminiKernelRow({
           }
           confirmText={confirm.confirmText}
           cancelBtnText='取消'
+          isLoading={submit.isPending}
           disabled={!canEdit || busy}
           destructive
           className='motion-reduce:animate-none [&_button]:min-h-11'
           handleConfirm={executeConfirm}
-        />
+        >
+          {submit.isError ? (
+            <p role='alert' className='text-sm text-destructive'>
+              {submit.error instanceof Error
+                ? maintenanceErrorText(submit.error)
+                : '操作提交失败'}
+            </p>
+          ) : null}
+        </ConfirmDialog>
       ) : null}
     </div>
   )

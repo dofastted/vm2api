@@ -1,3 +1,4 @@
+import type { CragGeminiUsageMaskPresets } from '@/types/panel-routing'
 import { PREVIEW_CALLER_SYSTEM } from '@/lib/persona-template'
 
 export const GOOGLE_PREVIEW_CALLER_SYSTEM = PREVIEW_CALLER_SYSTEM.replace(
@@ -6,7 +7,43 @@ export const GOOGLE_PREVIEW_CALLER_SYSTEM = PREVIEW_CALLER_SYSTEM.replace(
 )
 
 type Compat = Record<string, unknown>
-export type CragGeminiPersona = 'official_full' | 'zero'
+export const CRAGGEMINI_PERSONA_PRESETS = ['official_full', 'zero'] as const
+export type CragGeminiPersona = (typeof CRAGGEMINI_PERSONA_PRESETS)[number]
+export const GOOGLE_USAGE_MASK_FIELD = 'craggemini_usage_passthrough_presets'
+
+export function cragGeminiUsageMaskEnabled(
+  compat: Compat | undefined,
+  preset: CragGeminiPersona
+): boolean {
+  return asRecord(compat?.[GOOGLE_USAGE_MASK_FIELD])?.[preset] === true
+}
+
+export function setCragGeminiUsageMask(
+  compat: Compat,
+  preset: CragGeminiPersona,
+  enabled: boolean,
+  server?: Compat
+): Compat {
+  const next = { ...compat }
+  const flags: CragGeminiUsageMaskPresets = {
+    ...asRecord(compat[GOOGLE_USAGE_MASK_FIELD]),
+  }
+  if (
+    !enabled &&
+    asRecord(server?.[GOOGLE_USAGE_MASK_FIELD])?.[preset] === undefined
+  ) {
+    delete flags[preset]
+  } else {
+    flags[preset] = enabled
+  }
+  if (Object.keys(flags).length || server?.[GOOGLE_USAGE_MASK_FIELD]) {
+    next[GOOGLE_USAGE_MASK_FIELD] = flags
+  } else {
+    delete next[GOOGLE_USAGE_MASK_FIELD]
+  }
+  return next
+}
+
 export type CragGeminiInboundSystemMode =
   'default' | 'strict_pure' | 'keyword_replace'
 export type CragGeminiSystemPlacement = 'system_prompt_append' | 'contents'
@@ -130,7 +167,12 @@ const LOOKBEHIND_RE = /\(\?<[=!]/
 export function cragGeminiPersonaFromCompat(
   compat: Compat | undefined
 ): CragGeminiPersona {
-  const raw = String(compat?.craggemini_persona_preset ?? '')
+  const raw = String(
+    compat?.craggemini_persona_preset ??
+      compat?.persona_preset ??
+      compat?.preset ??
+      ''
+  )
     .trim()
     .toLowerCase()
     .replace(/_/g, '-')
@@ -142,6 +184,25 @@ export function cragGeminiPersonaFromCompat(
     raw === 'zero-inject'
     ? 'zero'
     : 'official_full'
+}
+
+export function setCragGeminiPersona(
+  compat: Compat,
+  preset: CragGeminiPersona,
+  server?: Compat
+): Compat {
+  const next = { ...compat }
+  // Undo restores the original spelling or absence, even on legacy inherited configurations.
+  if (server && preset === cragGeminiPersonaFromCompat(server)) {
+    if ('craggemini_persona_preset' in server) {
+      next.craggemini_persona_preset = server.craggemini_persona_preset
+      return next
+    }
+    delete next.craggemini_persona_preset
+    if (cragGeminiPersonaFromCompat(next) === preset) return next
+  }
+  next.craggemini_persona_preset = preset
+  return next
 }
 
 export function cragGeminiGlobalPromptFromCompat(

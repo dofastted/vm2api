@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useState } from 'react'
+import { lazy, Suspense, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
@@ -29,6 +29,7 @@ import {
   enableGeminiEnvironment,
   fetchGeminiCredentialJson,
   geminiResource,
+  probeGeminiEnvironmentUsage,
   syncGeminiEnvironment,
   triggerGeminiCredentialJsonDownload,
   unwrapGeminiEnvironment,
@@ -48,6 +49,8 @@ import {
 import { VmAssignOwnerDialog } from '@/features/vm/vm-assign-owner-dialog'
 import { VmDetailCard } from '@/features/vm/vm-detail-card'
 import { canReclaimVm, patchVmOwner } from '@/features/vm/vm-owner'
+import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
+import { vmPermsFor } from '@/features/vm/vm-perms'
 import { VmSeats } from '@/features/vm/vm-rack-blade'
 import { VmReauthDialog } from '@/features/vm/vm-reauth-dialog'
 import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
@@ -73,14 +76,22 @@ export function VmActionsProvider({
 }: {
   slots?: Vm[]
   accounts?: UsageAccountRow[]
-  onReset?: (vm: Vm) => void
-  onDelete?: (vm: Vm) => void
+  onReset?: (vm: Vm, trigger?: HTMLElement | null) => void
+  onDelete?: (vm: Vm, trigger?: HTMLElement | null) => void
   children: React.ReactNode
 }) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
-  const list = useQuery(vmsListQueryOptions())
+  const isAfoMode =
+    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
+  const perms = useMemo(() => vmPermsFor(me.data?.role), [me.data?.role])
+  const hasExternalSlots = slots !== undefined
+  const list = useQuery({
+    ...vmsListQueryOptions(),
+    enabled: !hasExternalSlots,
+    subscribed: !hasExternalSlots,
+  })
   const [detailId, setDetailId] = useState<string | null>(null)
   const [geminiTarget, setGeminiTarget] = useState<{
     vm: Vm
@@ -94,16 +105,19 @@ export function VmActionsProvider({
   if (statsId != null && !statsOpened) setStatsOpened(true)
   const [reauthId, setReauthId] = useState<string | null>(null)
   const [recoveryId, setRecoveryId] = useState<string | null>(null)
+  const [packageTarget, setPackageTarget] = useState<{
+    id: string
+    kind: 'vm' | 'gemini'
+  } | null>(null)
   const [assignId, setAssignId] = useState<string | null>(null)
   const [supplierTagId, setSupplierTagId] = useState<string | null>(null)
   const [subExpiryId, setSubExpiryId] = useState<string | null>(null)
   const [reclaimTarget, setReclaimTarget] = useState<Vm | null>(null)
-  const items = list.data?.items
+  const [recoverTarget, setRecoverTarget] = useState<Vm | null>(null)
+  const recoverReturnRef = useRef<HTMLElement | null>(null)
+  const items = hasExternalSlots ? slots : list.data?.items
   const byId = (id: string | null) =>
-    (id &&
-      (slots?.find((vm) => vm.id === id) ||
-        items?.find((vm) => vm.id === id))) ||
-    null
+    (id && items?.find((vm) => vm.id === id)) || null
 
   const invalidate = (vm: Vm) =>
     Promise.all([
@@ -114,6 +128,8 @@ export function VmActionsProvider({
         ? [qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })]
         : []),
     ])
+
+  const onToastError = (error: Error) => toast.error(error.message)
 
   const {
     mutate: refreshToken,
@@ -142,7 +158,24 @@ export function VmActionsProvider({
       toast.success(`已刷新令牌 ${vm.id}`)
       await invalidate(vm)
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: onToastError,
+  })
+  const {
+    mutate: probeGeminiUsage,
+    isPending: probeUsagePending,
+    variables: probeUsageVars,
+  } = useMutation({
+    mutationFn: (vm: Vm) => probeGeminiEnvironmentUsage(vm.id),
+    onSuccess: async (payload, vm) => {
+      const updated = unwrapGeminiEnvironment(payload)
+      if (updated) {
+        await syncGeminiEnvironment(qc, updated)
+      } else {
+        await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+      }
+      toast.success(`已通过 agy /usage 更新额度 ${vm.name || vm.id}`)
+    },
+    onError: onToastError,
   })
   const {
     mutate: pullModels,
@@ -157,7 +190,7 @@ export function VmActionsProvider({
       await syncGeminiEnvironment(qc, data)
       toast.success(`已拉取模型 ${vm.name || vm.id}`)
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: onToastError,
   })
   const {
     mutate: downloadGeminiJson,
@@ -190,7 +223,7 @@ export function VmActionsProvider({
       await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
       toast.success(`已停用 ${vm.name || vm.id}`)
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: onToastError,
   })
   const {
     mutate: enableGemini,
@@ -208,7 +241,7 @@ export function VmActionsProvider({
       await invalidate(vm)
       toast.success(`已启用 ${vm.name || vm.id}`)
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: onToastError,
   })
   const {
     mutate: recoverState,
@@ -218,39 +251,26 @@ export function VmActionsProvider({
     mutationFn: (vm: Vm) => clearVmRestriction(vm),
     onSuccess: async (_data, vm) => {
       toast.success('已清除冷却 / 熔断并刷新状态')
+      setRecoverTarget(null)
       await invalidate(vm)
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: onToastError,
   })
   const {
-    mutate: activateVm,
-    isPending: activatePending,
-    variables: activateVars,
+    mutate: toggleActive,
+    isPending: activePending,
+    variables: activeVars,
   } = useMutation({
-    mutationFn: (vm: Vm) =>
-      api(`/api/panel/vms/${encodeURIComponent(vm.id)}/activate`, {
-        method: 'POST',
-      }),
-    onSuccess: async (_data, vm) => {
-      toast.success(`已设为活跃槽 ${vm.id}`)
+    mutationFn: ({ vm, active }: { vm: Vm; active: boolean }) =>
+      api(
+        `/api/panel/vms/${encodeURIComponent(vm.id)}/${active ? 'activate' : 'deactivate'}`,
+        { method: 'POST' }
+      ),
+    onSuccess: async (_data, { vm, active }) => {
+      toast.success(`${active ? '已设为活跃槽' : '已取消活跃槽'} ${vm.id}`)
       await invalidate(vm)
     },
-    onError: (error: Error) => toast.error(error.message),
-  })
-  const {
-    mutate: deactivateVm,
-    isPending: deactivatePending,
-    variables: deactivateVars,
-  } = useMutation({
-    mutationFn: (vm: Vm) =>
-      api(`/api/panel/vms/${encodeURIComponent(vm.id)}/deactivate`, {
-        method: 'POST',
-      }),
-    onSuccess: async (_data, vm) => {
-      toast.success(`已取消活跃槽 ${vm.id}`)
-      await invalidate(vm)
-    },
-    onError: (error: Error) => toast.error(error.message),
+    onError: onToastError,
   })
   const {
     mutate: setOwner,
@@ -265,91 +285,103 @@ export function VmActionsProvider({
       setReclaimTarget(null)
       await invalidate(vm)
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: onToastError,
   })
 
-  const ownerBusyId = ownerPending ? (ownerVars?.vm.id ?? null) : null
+  const busyId = (p: boolean, v?: { id: string } | null) =>
+    p ? (v?.id ?? null) : null
+  const ownerBusyId = busyId(ownerPending, ownerVars?.vm)
+  const refreshingId = busyId(refreshPending, refreshVars)
+  const probingUsageId = busyId(probeUsagePending, probeUsageVars)
+  const pullingModelsId = busyId(pullModelsPending, pullModelsVars)
+  const downloadingJsonId = busyId(downloadJsonPending, downloadJsonVars)
+  const disablingId = busyId(disablePending, disableVars)
+  const enablingId = busyId(enablePending, enableVars)
+  const recoveringId = busyId(recoverPending, recoverVars)
+  const activatingId = busyId(activePending, activeVars?.vm)
 
   const actions = useMemo<VmActions>(
     () => ({
-      openDetail: (vm) => {
-        if (vm.gemini) setGeminiTarget({ vm, tab: 'account' })
-        else setDetailId(vm.id)
-      },
-      openTest: (vm) => {
-        if (vm.gemini) setGeminiTarget({ vm, tab: 'test' })
-        else setTestId(vm.id)
-      },
+      openDetail: (vm) =>
+        vm.gemini
+          ? setGeminiTarget({ vm, tab: 'account' })
+          : setDetailId(vm.id),
+      openTest: (vm) =>
+        vm.gemini ? setGeminiTarget({ vm, tab: 'test' }) : setTestId(vm.id),
       openProxy: (vm) => {
         if (vm.gemini) setGeminiTarget({ vm, tab: 'proxy' })
       },
+      ...(isAdmin
+        ? {
+            openPackage: (vm) =>
+              setPackageTarget({
+                id: vm.id,
+                kind: vm.gemini ? 'gemini' : 'vm',
+              }),
+          }
+        : {}),
       openStats: (vm) => setStatsId(vm.id),
-      openReauth: (vm) => {
-        if (vm.gemini) setGeminiTarget({ vm, tab: 'account', reauthOpen: true })
-        else setReauthId(vm.id)
-      },
+      openReauth: (vm) =>
+        vm.gemini
+          ? setGeminiTarget({ vm, tab: 'account', reauthOpen: true })
+          : setReauthId(vm.id),
       openRecovery: (vm) => setRecoveryId(vm.id),
       refreshToken,
+      probeGeminiUsage,
       pullModels,
       ...(isAdmin ? { downloadGeminiJson } : {}),
       disableGemini,
       enableGemini,
-      recover: recoverState,
-      refreshingId: refreshPending ? (refreshVars?.id ?? null) : null,
-      pullingModelsId: pullModelsPending ? (pullModelsVars?.id ?? null) : null,
-      downloadingJsonId: downloadJsonPending
-        ? (downloadJsonVars?.id ?? null)
-        : null,
-      disablingId: disablePending ? (disableVars?.id ?? null) : null,
-      enablingId: enablePending ? (enableVars?.id ?? null) : null,
-      recoveringId: recoverPending ? (recoverVars?.id ?? null) : null,
+      recover: (vm, trigger) => {
+        recoverReturnRef.current = trigger ?? null
+        setRecoverTarget(vm)
+      },
+      refreshingId,
+      probingUsageId,
+      pullingModelsId,
+      downloadingJsonId,
+      disablingId,
+      enablingId,
+      recoveringId,
       reset: onReset,
       remove: onDelete,
-      activate: activateVm,
-      deactivate: deactivateVm,
-      activatingId: activatePending
-        ? (activateVars?.id ?? null)
-        : deactivatePending
-          ? (deactivateVars?.id ?? null)
-          : null,
+      activate: (vm) => toggleActive({ vm, active: true }),
+      deactivate: (vm) => toggleActive({ vm, active: false }),
+      activatingId,
+      isAdmin,
+      isAfoMode,
+      perms,
       ...(isAdmin
         ? {
-            openAssignOwner: (vm: Vm) => setAssignId(vm.id),
-            reclaimOwner: (vm: Vm) => setReclaimTarget(vm),
-            openSupplierTag: (vm: Vm) => setSupplierTagId(vm.id),
-            openSubscriptionExpiry: (vm: Vm) => setSubExpiryId(vm.id),
+            openAssignOwner: (vm) => setAssignId(vm.id),
+            reclaimOwner: (vm) => setReclaimTarget(vm),
+            openSupplierTag: (vm) => setSupplierTagId(vm.id),
+            openSubscriptionExpiry: (vm) => setSubExpiryId(vm.id),
             ownerBusyId,
           }
         : {}),
     }),
     [
       refreshToken,
+      probeGeminiUsage,
       pullModels,
       downloadGeminiJson,
       disableGemini,
       enableGemini,
-      recoverState,
-      refreshPending,
-      refreshVars,
-      pullModelsPending,
-      pullModelsVars,
-      downloadJsonPending,
-      downloadJsonVars,
-      disablePending,
-      disableVars,
-      enablePending,
-      enableVars,
-      recoverPending,
-      recoverVars,
+      refreshingId,
+      probingUsageId,
+      pullingModelsId,
+      downloadingJsonId,
+      disablingId,
+      enablingId,
+      recoveringId,
       onReset,
       onDelete,
-      activateVm,
-      activatePending,
-      activateVars,
-      deactivateVm,
-      deactivatePending,
-      deactivateVars,
+      toggleActive,
+      activatingId,
       isAdmin,
+      isAfoMode,
+      perms,
       ownerBusyId,
     ]
   )
@@ -441,6 +473,32 @@ export function VmActionsProvider({
         open={recoveryId != null}
         onOpenChange={(open) => !open && setRecoveryId(null)}
       />
+      <ConfirmDialog
+        open={recoverTarget != null}
+        onOpenChange={(open) => !open && setRecoverTarget(null)}
+        title='清除冷却 / 熔断'
+        desc={
+          recoverTarget
+            ? `清除 ${recoverTarget.id} 冷却或熔断限制并恢复调度。`
+            : ''
+        }
+        confirmText='确认清除'
+        destructive
+        isLoading={recoverPending}
+        returnFocusRef={recoverReturnRef}
+        handleConfirm={() => recoverTarget && recoverState(recoverTarget)}
+      />
+      {isAdmin && packageTarget ? (
+        <VmPackageDialog
+          key={`${packageTarget.kind}:${packageTarget.id}`}
+          kind={packageTarget.kind}
+          vmId={packageTarget.id}
+          open
+          onOpenChange={(open) => {
+            if (!open) setPackageTarget(null)
+          }}
+        />
+      ) : null}
       {isAdmin ? (
         <>
           <VmAssignOwnerDialog
@@ -478,16 +536,13 @@ export function VmActionsProvider({
                 ''
               )
             }
-            cancelBtnText='取消'
             confirmText='确认收回'
             destructive
             isLoading={ownerPending && ownerVars?.user_id === null}
             disabled={reclaimTarget != null && !canReclaimVm(reclaimTarget)}
-            handleConfirm={() => {
-              if (reclaimTarget && canReclaimVm(reclaimTarget)) {
-                setOwner({ vm: reclaimTarget, user_id: null })
-              }
-            }}
+            handleConfirm={() =>
+              reclaimTarget && setOwner({ vm: reclaimTarget, user_id: null })
+            }
           />
         </>
       ) : null}

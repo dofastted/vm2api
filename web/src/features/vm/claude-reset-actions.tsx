@@ -6,7 +6,6 @@ import { RefreshCw, RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
-import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { dashboardQueryOptions } from '@/features/overview/queries'
@@ -77,17 +76,13 @@ function CompactResetActions({ vm }: { vm: Vm }) {
       <Button
         size='sm'
         variant='ghost'
-        disabled={queryCredits.isPending}
+        loading={queryCredits.isPending}
         title='查询 Claude 原生限额重置卡（只读，不消耗）'
         className='h-6 gap-1 px-1.5 text-[11px] text-muted-foreground'
         onClick={() => queryCredits.mutate()}
       >
-        <RefreshCw
-          className={cn('size-3', queryCredits.isPending && 'animate-spin')}
-        />
-        {queryCredits.isPending
-          ? '查询中'
-          : `限额查询${credits ? ` ${count}` : ''}`}
+        <RefreshCw className='size-3' aria-hidden='true' />
+        {`限额查询${credits ? ` ${count}` : ''}`}
       </Button>
       <Button
         size='sm'
@@ -194,13 +189,12 @@ function FullResetActions({
             size='sm'
             variant='outline'
             disabled={busy}
+            loading={queryCredits.isPending}
             title='查询 Claude 原生限额重置卡（只读，不消耗）'
             onClick={() => queryCredits.mutate()}
           >
-            <RefreshCw
-              className={cn('size-3', queryCredits.isPending && 'animate-spin')}
-            />
-            {queryCredits.isPending ? '查询中' : '限额查询'}
+            <RefreshCw className='size-3' aria-hidden='true' />
+            限额查询
           </Button>
         </span>
       </div>
@@ -231,21 +225,17 @@ function FullResetActions({
                 </div>
                 <Button
                   size='sm'
-                  variant='outline'
+                  variant='destructive-outline'
                   className='row-span-3'
                   disabled={busy || state !== 'ready'}
+                  loading={
+                    redeem.isPending && redeem.variables?.ref === card.ref
+                  }
                   title={`使用${spaced(kindName(card.kind))}`}
                   onClick={() => openConfirm(card)}
                 >
-                  <RotateCcw
-                    className={cn(
-                      'size-3',
-                      redeem.isPending &&
-                        redeem.variables?.ref === card.ref &&
-                        'animate-spin'
-                    )}
-                  />
-                  使用
+                  <RotateCcw className='size-3' aria-hidden='true' />
+                  使用{kindName(card.kind)}
                 </Button>
                 <div className='text-[11px] text-muted-foreground'>
                   {clearsText(card)}

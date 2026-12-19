@@ -26,7 +26,9 @@ import {
   restrictionBadgeText,
   restrictionCopy,
   scheduleStateLabel,
+  seatTitle,
   vmRequestingCount,
+  vmSessionOccupancy,
   vmCircuit,
   vmCircuitTitle,
   vmFailedAt,
@@ -1444,9 +1446,7 @@ describe('saturation-split restrict reasons each get their own badge', () => {
   })
 
   it('seats_full keeps its 会话占位已满 label', () => {
-    expect(restrictionCopy(restrictedWith(['seats_full']))).toBe(
-      '会话占位已满'
-    )
+    expect(restrictionCopy(restrictedWith(['seats_full']))).toBe('会话占位已满')
   })
 })
 
@@ -1485,6 +1485,82 @@ describe('saturation-split multi-reason badge priority: slot-level causes win', 
   })
 
   it('sessions_full alone still shows 对话窗口满', () => {
-    expect(restrictionCopy(restrictedWith(['sessions_full']))).toBe('对话窗口满')
+    expect(restrictionCopy(restrictedWith(['sessions_full']))).toBe(
+      '对话窗口满'
+    )
+  })
+})
+
+describe('vmSessionOccupancy & seatTitle for OpenAI / Claude / Gemini', () => {
+  it('separates OpenAI session occupancy from live inflight request count (capped and uncapped)', () => {
+    const cappedCodex: Vm = {
+      id: 'vm-c1',
+      platform: 'openai',
+      seats_used: null,
+      seats_max: null,
+      seat_sessions: null,
+      inflight: 1,
+      max_concurrency: 4,
+      queue_depth: 1,
+      session_active: 2,
+      session_max: 6,
+      sessions: {
+        active: 2,
+        max: 6,
+        idle_min: 5,
+        items: [
+          {
+            index: 1,
+            session_id: 'sess-alpha-1234',
+            state: 'active',
+            inflight: 1,
+          },
+          {
+            index: 2,
+            session_id: 'sess-beta-5678',
+            state: 'held',
+            inflight: 0,
+          },
+        ],
+      },
+    }
+    const occ = vmSessionOccupancy(cappedCodex)
+    expect(occ).toMatchObject({
+      kind: 'codex',
+      used: 2,
+      max: 6,
+      isFull: false,
+      label: '会话占用',
+    })
+    expect(occ?.sessions).toHaveLength(2)
+    expect(vmRequestingCount(cappedCodex)).toBe(1)
+    const tip = seatTitle(cappedCodex)
+    expect(tip).toContain('会话占用 2/6')
+    expect(tip).toContain('请求中 1/4')
+    expect(tip).toContain('排队 1')
+    expect(tip).toContain('进行中')
+    expect(tip).toContain('粘性保留')
+
+    const uncappedCodex: Vm = {
+      id: 'vm-c2',
+      platform: 'openai',
+      seats_used: null,
+      seats_max: null,
+      seat_sessions: null,
+      inflight: 3,
+      max_concurrency: 4,
+      session_active: 2,
+      session_max: 0,
+      sessions: { active: 2, max: 0 },
+    }
+    expect(vmSessionOccupancy(uncappedCodex)).toMatchObject({
+      kind: 'codex',
+      used: 2,
+      max: null,
+      isFull: false,
+    })
+    expect(vmRequestingCount(uncappedCodex)).toBe(3)
+    expect(seatTitle(uncappedCodex)).toContain('会话占用 2/不限')
+    expect(seatTitle(uncappedCodex)).toContain('请求中 3/4')
   })
 })

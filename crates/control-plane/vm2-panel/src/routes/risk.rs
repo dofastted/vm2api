@@ -23,9 +23,13 @@ pub const ROUTES: &[RouteSpec] = &[
     get("/api/panel/protocol-entry").done(),
     get("/api/panel/protocol-entry/events").done(),
     delete("/api/panel/refusal-device-blocks").done(),
+    post("/api/panel/refusal-device-blocks").done(),
     get("/api/panel/refusal-guards").done(),
     put("/api/panel/refusal-guards").done(),
     delete("/api/panel/refusal-guards").done(),
     delete("/api/panel/refusal-guards/:id").done(),
     delete("/api/panel/refusal-session-blocks").done(),
+    post("/api/panel/refusal-session-blocks").done(),
+    get("/api/panel/risk/aggregated-logs").done(),
+    post("/api/panel/risk/dynamic-rules").done(),
 ];

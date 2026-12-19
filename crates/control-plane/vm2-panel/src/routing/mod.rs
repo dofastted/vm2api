@@ -563,10 +563,7 @@ impl RoutingRuntime {
             prop(prop(c, "compatibility"), "persona_preset")
                 .or_else(|| prop(prop(c, "compatibility"), "crag_persona_preset")),
         )));
-        let prev_craggemini_preset = normalize_craggemini_persona_preset(prop(
-            prop(c, "compatibility"),
-            "craggemini_persona_preset",
-        ));
+        let prev_craggemini_preset = effective_craggemini_preset(prop(c, "compatibility"));
         let prev_craggemini_agent = normalize_craggemini_custom_agent_profile(prop(
             prop(c, "compatibility"),
             "craggemini_custom_agent_profile",
@@ -657,14 +654,11 @@ impl RoutingRuntime {
                 .filter(|v| truthy(Some(v)))
                 .cloned();
             let mut nc = merge2(prev_c.as_ref(), Some(cp));
-            if let Some(pb) = plain_object(cpm.get("blocked_clients")) {
-                let base = prop(prev_c.as_ref(), "blocked_clients")
-                    .filter(|v| plain_object(Some(v)).is_some());
-                set(
-                    &mut nc,
-                    "blocked_clients",
-                    Value::Object(merge2(base, Some(&Value::Object(pb.clone())))),
-                );
+            for key in ["blocked_clients", "craggemini_usage_passthrough_presets"] {
+                if let Some(patch) = cpm.get(key).filter(|v| v.is_object()) {
+                    let base = prop(prev_c.as_ref(), key).filter(|v| v.is_object());
+                    set(&mut nc, key, Value::Object(merge2(base, Some(patch))));
+                }
             }
             nc.shift_remove("persona_rules");
             nc.shift_remove("persona_leak_append");
@@ -1081,10 +1075,7 @@ impl RoutingRuntime {
             self.record("kernel_reload", json!({ "idle_only": true }));
             kernel_reload = num(n);
         }
-        let next_craggemini_preset = normalize_craggemini_persona_preset(prop(
-            prop(rv, "compatibility"),
-            "craggemini_persona_preset",
-        ));
+        let next_craggemini_preset = effective_craggemini_preset(prop(rv, "compatibility"));
         let next_craggemini_agent = normalize_craggemini_custom_agent_profile(prop(
             prop(rv, "compatibility"),
             "craggemini_custom_agent_profile",
@@ -1168,6 +1159,14 @@ fn gemini_policy_with_effective_strategy(r: &Value, preset: &str, agent: &str) -
     set(&mut m, "default_system_prompt_mode", s(preset));
     set(&mut m, "default_custom_agent_profile", s(agent));
     Value::Object(m)
+}
+
+fn effective_craggemini_preset(compat: Js<'_>) -> &'static str {
+    normalize_craggemini_persona_preset(
+        prop(compat, "craggemini_persona_preset")
+            .or_else(|| prop(compat, "persona_preset"))
+            .or_else(|| prop(compat, "preset")),
+    )
 }
 
 /// Normalize `compatibility.craggemini_persona_preset` to `"zero"` or `"official_full"`.
@@ -1458,6 +1457,58 @@ mod tests {
         );
         assert_eq!(hooks.broadcasts.lock().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn google_mask_patch_is_independent_and_does_not_broadcast() {
+        assert_eq!(
+            effective_craggemini_preset(Some(&json!({"persona_preset":"zero"}))),
+            "zero"
+        );
+        assert_eq!(
+            effective_craggemini_preset(Some(
+                &json!({"persona_preset":"zero","craggemini_persona_preset":"official_full"})
+            )),
+            "official_full"
+        );
+        let dir =
+            std::env::temp_dir().join(format!("vm2-panel-google-mask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hooks = Arc::new(RecordingHooks {
+            broadcasts: StdMutex::new(Vec::new()),
+        });
+        let seed = json!({"compatibility":{"usage_passthrough_presets":{"zero":true}},"gemini":{}});
+        let rt = RoutingRuntime::new(dir.join("routing.json"), seed, hooks.clone());
+        let field = "craggemini_usage_passthrough_presets";
+        for bad in [
+            json!(null),
+            json!([]),
+            json!({"official":true}),
+            json!({"zero":null}),
+            json!({"official_full":"true"}),
+        ] {
+            let patch = json!({"compatibility":{(field): bad}});
+            assert_eq!(
+                rt.put(patch.clone()).await.unwrap_err().status,
+                400,
+                "{bad}"
+            );
+            assert!(rt.persist_patch(&patch).await.is_err(), "{bad}");
+        }
+        for (preset, enabled) in [("official_full", true), ("zero", false)] {
+            let saved = rt
+                .put(json!({"compatibility":{(field):{(preset):enabled}}}))
+                .await
+                .unwrap();
+            assert_eq!(saved["compatibility"][field][preset], enabled);
+            assert!(saved["kernel_persona"].is_null());
+        }
+        let doc = rt.view().await;
+        let compat = &doc["data"]["compatibility"];
+        assert_eq!(compat[field], json!({"official_full":true,"zero":false}));
+        assert_eq!(compat["usage_passthrough_presets"], json!({"zero":true}));
+        assert!(hooks.broadcasts.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
