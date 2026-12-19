@@ -47,12 +47,11 @@ import { EventIcon } from '@/features/vm/detail-visuals'
 import { HealthEvidenceDialog } from '@/features/vm/health-status-badges'
 import { OpenaiQuotaPanel } from '@/features/vm/openai-quota-panel'
 import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
-import type { TestChatResult } from '@/features/vm/test-chat-types'
 import {
   ClaudeQuotaObservations,
   VmQuotaActions,
 } from '@/features/vm/usage-windows'
-import { useVmTestChat } from '@/features/vm/use-vm-test-chat'
+import type { useVmTestChat } from '@/features/vm/use-vm-test-chat'
 import { VmNameField } from '@/features/vm/vm-name-field'
 import { VmOwnerAdminCard } from '@/features/vm/vm-owner-admin-card'
 import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
@@ -243,11 +242,6 @@ function QuotaDetailBody({
   )
 }
 
-function TestScheduleBody({ vm }: { vm: Vm }) {
-  const test = useVmTestChat(vm, true)
-  return <VmTestSchedule key={vm.id} vm={vm} {...test} />
-}
-
 export type DetailMoreDialogsProps = {
   modal: VmDetailModalKind | null
   onClose: () => void
@@ -281,7 +275,7 @@ export type DetailMoreDialogsProps = {
     msg: string
   ) => Promise<boolean>
   onGeoJob: () => void
-  onTestResult?: (result: TestChatResult, model: string) => void
+  testChat: ReturnType<typeof useVmTestChat>
   cost?: VmCostSummary
   conc?: ConcurrencyInfo
   rpm?: RpmInfo | null
@@ -316,7 +310,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
     onBindIdChange,
     onProxyJob,
     onGeoJob,
-    onTestResult,
+    testChat,
   } = props
 
   const gpt = isCodexVm(vm)
@@ -327,7 +321,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
       <VmTestDialog
         vm={modal === 'test' ? vm : null}
         onOpenChange={(open) => !open && onClose()}
-        onResult={onTestResult}
+        chat={testChat}
         returnFocusRef={returnFocusRef}
       />
 
@@ -503,7 +497,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
         description={`${vm.name || vm.id} · 自动测活与续热计划`}
         returnFocusRef={returnFocusRef}
       >
-        <TestScheduleBody vm={vm} />
+        <VmTestSchedule key={vm.id} vm={vm} {...testChat} />
       </ModalShell>
 
       <ModalShell

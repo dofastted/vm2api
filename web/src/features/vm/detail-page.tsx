@@ -28,7 +28,7 @@ import {
   Globe,
   History,
   KeyRound,
-  Layers,
+  Users,
   LifeBuoy,
   Monitor,
   MoreHorizontal,
@@ -196,12 +196,16 @@ import { resetNotice } from '@/features/vm/reset-start-copy'
 import { vmSchedulableProps } from '@/features/vm/schedulable-switch'
 import { seedSaveState } from '@/features/vm/seed-settings'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
+import { useVmTestChat } from '@/features/vm/use-vm-test-chat'
 import { resolveOwnerUsername, vmOriginLabel } from '@/features/vm/vm-owner'
 import { pickBindTarget, useVmPerms } from '@/features/vm/vm-perms'
 import { vmWindows } from '@/features/vm/vm-rack-model'
 import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
 import { restoreDialogFocus } from './dialog-focus'
-import { batchActionPermissions } from './vm-action-permissions'
+import {
+  batchActionPermissions,
+  supportsVmTerminal,
+} from './vm-action-permissions'
 
 const StatsBody = lazy(() =>
   import('@/features/vm/vm-stats-dialog').then((m) => ({
@@ -383,11 +387,14 @@ export function VmDetailBody({
   const tab = normalizeDetailTab(wantedTab, perms.proxy)
   const gpt = isCodexVm(vm)
   const remote = isRemoteVm(vm)
-  const native = vm.node_platform === 'darwin' || vmRuntimeTypeOf(vm) === 'host'
+  const terminalSupported = supportsVmTerminal(vm)
   const desktopSupported =
     perms.admin &&
     (data.desktop_supported ??
-      (!!detailVm && !gpt && !native && vmRuntimeTypeOf(vm) === 'docker'))
+      (!!detailVm &&
+        !gpt &&
+        terminalSupported &&
+        vmRuntimeTypeOf(vm) === 'docker'))
   const now = useNow()
 
   const title = slotCustomName(vm) || slotDisplayTitle(vm)
@@ -658,16 +665,30 @@ export function VmDetailBody({
     : refreshClaudeQuota.isPending
 
   const lifecycle = data.credential_lifecycle ?? vm.credential_lifecycle
+  const testChat = useVmTestChat(
+    vm,
+    modal === 'test' || modal === 'schedule-test',
+    (res, model) => {
+      setSessionTest({
+        ok: res.ok,
+        model,
+        durationMs: res.duration_ms ?? null,
+        errorMessage: res.error?.message,
+        atMs: Date.now(),
+      })
+    }
+  )
   const events = useMemo(
     () =>
       buildVmRecentEvents({
         vm,
+        autoStop: data.auto_stop,
         acc,
         proxy,
         lifecycle,
         sessionTest,
       }),
-    [vm, acc, proxy, lifecycle, sessionTest]
+    [vm, data.auto_stop, acc, proxy, lifecycle, sessionTest]
   )
 
   const subExpiry = resolveSubscriptionExpiry(vm, now)
@@ -966,7 +987,7 @@ export function VmDetailBody({
                   ) : null}
                   {isAdmin ? (
                     <DropdownMenuItem onSelect={() => openModal('owner')}>
-                      <Layers />
+                      <Users />
                       管理归属
                     </DropdownMenuItem>
                   ) : null}
@@ -1014,7 +1035,7 @@ export function VmDetailBody({
                       浏览器桌面
                     </DropdownMenuItem>
                   ) : null}
-                  {isAdmin && !gpt && !native ? (
+                  {isAdmin && !gpt && terminalSupported ? (
                     <DropdownMenuItem onSelect={() => openModal('shell')}>
                       <Cpu />
                       槽位终端
@@ -1770,7 +1791,9 @@ export function VmDetailBody({
               ? modal
               : null
           }
-          onClose={() => setModal(null)}
+          onClose={() =>
+            setModal((current) => (current === modal ? null : current))
+          }
           onSwitchModal={(next) => setModal(next)}
           returnFocusRef={returnFocusRef}
           vm={vm}
@@ -1825,15 +1848,7 @@ export function VmDetailBody({
               },
             })
           }
-          onTestResult={(res, model) =>
-            setSessionTest({
-              ok: Boolean(res.ok),
-              model,
-              durationMs: res.duration_ms ?? null,
-              errorMessage: res.error?.message,
-              atMs: Date.now(),
-            })
-          }
+          testChat={testChat}
         />
 
         {/* 危险操作确认框（同步挂载，保焦点且不依赖 autoFocus） */}

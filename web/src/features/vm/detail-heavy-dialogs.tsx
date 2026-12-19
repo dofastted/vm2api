@@ -1,4 +1,4 @@
-import type { RefObject } from 'react'
+import { lazy, Suspense, type RefObject } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type {
   Vm,
@@ -7,7 +7,7 @@ import type {
   VmSeedSettings,
 } from '@/types/panel-vm'
 import { cn } from '@/lib/utils'
-import { isCodexVm, isRemoteVm } from '@/lib/vm-kind'
+import { isRemoteVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -17,15 +17,21 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { CragLicenseEditor } from '@/features/vm/crag-license-editor'
-import { VmOpsPanel } from '@/features/vm/detail-ops-tab'
-import { VmPersonaEditor } from '@/features/vm/persona-editor'
 import { vmCragLicenseQueryOptions } from '@/features/vm/queries'
-import { SeedPolicyCard } from '@/features/vm/seed-policy-card'
 import { VmDesktopCard } from '@/features/vm/vm-desktop-card'
-import { VmMemoryBlock } from '@/features/vm/vm-memory-block'
-import { VmShellCard } from '@/features/vm/vm-shell-card'
+import { isActiveVmPointer } from './active-vm'
 import { restoreDialogFocus } from './dialog-focus'
+import { NodeChip } from './node-chip'
 import { useSessionPanel } from './use-session-panel'
+import { shellBindings } from './vm-shell-bindings'
+
+const VmMaintenance = lazy(() => import('./detail-maintenance'))
+const SeedPolicyCard = lazy(() =>
+  import('./seed-policy-card').then((m) => ({ default: m.SeedPolicyCard }))
+)
+const VmShellCard = lazy(() =>
+  import('./vm-shell-card').then((m) => ({ default: m.VmShellCard }))
+)
 
 export type VmHeavyModalKind = 'ops' | 'seed' | 'license' | 'desktop' | 'shell'
 
@@ -55,7 +61,18 @@ function HeavyModalShell({
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3 pb-1'>
-          {children}
+          <Suspense
+            fallback={
+              <p
+                role='status'
+                className='py-6 text-center text-sm text-muted-foreground'
+              >
+                正在加载{title}…
+              </p>
+            }
+          >
+            {children}
+          </Suspense>
         </div>
       </DialogContent>
     </Dialog>
@@ -134,7 +151,6 @@ export function DetailHeavyDialogs(props: {
     desktopSupported,
   } = props
 
-  const gpt = isCodexVm(vm)
   const remote = isRemoteVm(vm)
   const desktop = useSessionPanel(
     desktopSupported ? (
@@ -165,25 +181,20 @@ export function DetailHeavyDialogs(props: {
         description={`${vm.name || vm.id} · 容器/宿主机、内核、硬件特征与环境时区`}
         returnFocusRef={returnFocusRef}
       >
-        <div className='space-y-3'>
-          <VmOpsPanel
-            vm={vm}
-            kernel={kernel}
-            proxy={proxy}
-            savingTimezone={savingTimezone}
-            onAction={onAction}
-            busy={busy}
-            onRefresh={onRefresh}
-            onTimezoneSave={onTimezoneSave}
-            onTimezoneFollowProxy={onTimezoneFollowProxy}
-            onReset={onReset}
-            onDelete={onDelete}
-            showOwnerCard={false}
-            showShellCard={false}
-          />
-          <VmMemoryBlock vm={vm} />
-          {gpt ? null : <VmPersonaEditor id={vm.id} vm={vm} />}
-        </div>
+        <VmMaintenance
+          vm={vm}
+          kernel={kernel}
+          proxy={proxy}
+          savingTimezone={savingTimezone}
+          onAction={onAction}
+          busy={busy}
+          active={isActiveVmPointer(vm)}
+          node={<NodeChip nodeId={vm.node_id} className='text-[11px]' />}
+          onTimezoneSave={onTimezoneSave}
+          onTimezoneFollowProxy={onTimezoneFollowProxy}
+          onReset={onReset}
+          onDelete={onDelete}
+        />
       </HeavyModalShell>
 
       <HeavyModalShell
@@ -262,7 +273,7 @@ export function DetailHeavyDialogs(props: {
         description={`${vm.name || vm.id} · ${remote ? '远端容器' : '容器'}命令行与快捷指令`}
         returnFocusRef={returnFocusRef}
       >
-        <VmShellCard vm={vm} onChanged={onRefresh} />
+        <VmShellCard {...shellBindings} vm={vm} onChanged={onRefresh} />
       </HeavyModalShell>
     </>
   )

@@ -1,4 +1,10 @@
 import type { PanelRole } from '@/types/panel-auth'
+import type { Vm } from '@/types/panel-vm'
+import { isHostRuntimeVm } from '@/lib/vm-kind'
+
+export function supportsVmTerminal(vm: Vm) {
+  return vm.node_platform !== 'darwin' && !isHostRuntimeVm(vm)
+}
 
 export type VmBatchPermissions = {
   recover: boolean

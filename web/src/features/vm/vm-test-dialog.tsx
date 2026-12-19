@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from 'react'
+import type { RefObject } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { credTypeOf } from '@/lib/cred-type'
 import { isCodexVm } from '@/lib/vm-kind'
@@ -11,25 +11,17 @@ import {
 } from '@/components/ui/dialog'
 import { SlotIdentity } from '@/components/platform-chip'
 import { VmTestPanel } from '@/features/vm/detail-test-tab'
-import type { TestChatResult } from '@/features/vm/test-chat-types'
 import { useVmTestChat } from '@/features/vm/use-vm-test-chat'
 import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
 
-function TestBody({
-  vm,
-  onResult,
-}: {
-  vm: Vm
-  onResult?: (result: TestChatResult, model: string) => void
-}) {
+type TestChat = ReturnType<typeof useVmTestChat>
+
+function ListTestBody({ vm }: { vm: Vm }) {
   const chat = useVmTestChat(vm)
-  const lastReported = useRef<TestChatResult | null>(null)
-  useEffect(() => {
-    if (chat.result && chat.result !== lastReported.current) {
-      lastReported.current = chat.result
-      onResult?.(chat.result, chat.model)
-    }
-  }, [chat.result, chat.model, onResult])
+  return <TestBody vm={vm} chat={chat} />
+}
+
+function TestBody({ vm, chat }: { vm: Vm; chat: TestChat }) {
   return (
     <VmTestPanel
       {...chat}
@@ -47,12 +39,12 @@ function TestBody({
 export function VmTestDialog({
   vm,
   onOpenChange,
-  onResult,
+  chat,
   returnFocusRef,
 }: {
   vm: Vm | null
   onOpenChange: (open: boolean) => void
-  onResult?: (result: TestChatResult, model: string) => void
+  chat?: TestChat
   returnFocusRef?: RefObject<HTMLElement | null>
 }) {
   return (
@@ -78,7 +70,12 @@ export function VmTestDialog({
         </DialogHeader>
         <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'>
           <div className='space-y-3 pb-1'>
-            {vm ? <TestBody key={vm.id} vm={vm} onResult={onResult} /> : null}
+            {vm &&
+              (chat ? (
+                <TestBody vm={vm} chat={chat} />
+              ) : (
+                <ListTestBody key={vm.id} vm={vm} />
+              ))}
           </div>
         </div>
       </DialogContent>

@@ -4,7 +4,6 @@ import type {
   VmProxySnap,
 } from '@/types/panel-vm'
 import { credTypeLabel, credTypeOf } from '@/lib/cred-type'
-import { fmtResetClock } from '@/lib/fable-status'
 import { isCodexVm } from '@/lib/vm-kind'
 import { restrictReasonLabel } from '@/lib/vm-status'
 import {
@@ -48,8 +47,28 @@ function parseTs(value: unknown): number | null {
   return null
 }
 
-function fmtClock(ms: number): string {
-  return fmtResetClock(new Date(ms).toISOString()) || '—'
+/** 与上海自然日统计一致，避免浏览器本地时区改变事件和采样时间。 */
+export function fmtClock(ms: number): string {
+  const local = new Date(ms + 8 * 3_600_000)
+  return Number.isFinite(local.getTime())
+    ? local.toISOString().slice(5, 19).replace('T', ' ')
+    : '—'
+}
+
+export function windowSample(vm: Vm, key: string) {
+  if (key !== '5h' && key !== '7d') return null
+  const observations = vm.quota_observations
+  const official = observations?.official?.[key]
+  const passive = observations?.passive?.[key]
+  const officialAt = parseTs(official?.sampled_at) ?? 0
+  const passiveAt = parseTs(passive?.sampled_at) ?? 0
+  const usePassive = passiveAt > officialAt
+  const sampledAt = Math.max(officialAt, passiveAt)
+  return {
+    clock: sampledAt ? fmtClock(sampledAt) : null,
+    passive: usePassive,
+    stale: Boolean((usePassive ? passive : official)?.stale),
+  }
 }
 
 export function quotaEvidence(vm: Vm, acc: Record<string, unknown>) {
@@ -101,13 +120,21 @@ export function quotaEvidence(vm: Vm, acc: Record<string, unknown>) {
  * 不编造缺失时间戳，缺数据时少显示。
  */
 export function buildVmRecentEvents(params: {
-  vm: Vm
+  vm: Vm & { refresh_error_at?: string | number | null }
+  autoStop?: Vm['auto_stop']
   acc?: Record<string, unknown>
   proxy?: VmProxySnap
   lifecycle?: CredentialLifecycleSummary | null
   sessionTest?: SessionTestRecord | null
 }): VmRecentEvent[] {
-  const { vm, acc = {}, proxy, lifecycle, sessionTest } = params
+  const {
+    vm,
+    acc = {},
+    proxy,
+    lifecycle,
+    sessionTest,
+    autoStop = vm.auto_stop,
+  } = params
   const events: VmRecentEvent[] = []
   const gpt = isCodexVm(vm)
   const credType = credTypeOf(vm)
@@ -200,13 +227,12 @@ export function buildVmRecentEvents(params: {
     parseTs(lifecycle?.last_refreshed_at) ?? 0
   )
   if (refreshAt) {
-    const hasErr = refreshAt === slotRefreshAt && Boolean(vm.refresh_error)
     events.push({
       id: `refresh-${refreshAt}`,
       kind: 'credential',
-      tone: hasErr ? 'bad' : 'ok',
-      title: hasErr ? '凭据刷新失败' : '凭据刷新成功',
-      detail: hasErr ? String(vm.refresh_error) : `${credName} · 有效期已更新`,
+      tone: 'ok',
+      title: '凭据刷新成功',
+      detail: credName,
       timeMs: refreshAt,
       timeText: fmtClock(refreshAt),
     })
@@ -225,6 +251,19 @@ export function buildVmRecentEvents(params: {
         timeText: fmtClock(loadedAt),
       })
     }
+  }
+
+  const refreshErrorAt = parseTs(vm.refresh_error_at)
+  if (refreshErrorAt && vm.refresh_error) {
+    events.push({
+      id: `refresh-error-${refreshErrorAt}`,
+      kind: 'credential',
+      tone: 'bad',
+      title: '凭据刷新失败',
+      detail: vm.refresh_error,
+      timeMs: refreshErrorAt,
+      timeText: fmtClock(refreshErrorAt),
+    })
   }
 
   const proxyAt = parseTs(proxy?.last_probe_at)
@@ -277,18 +316,34 @@ export function buildVmRecentEvents(params: {
     })
   }
 
-  const autoStopAt =
-    parseTs(vm.auto_stop?.stopped_at) ?? parseTs(vm.auto_stop?.detected_at)
-  if (autoStopAt != null && vm.auto_stop) {
+  const stop =
+    autoStop &&
+    ({
+      pending: {
+        at: autoStop.detected_at,
+        tone: 'caution',
+        title: '已安排自动关机',
+      },
+      completed: {
+        at: autoStop.stopped_at,
+        tone: 'warn',
+        title: '自动关机已执行',
+      },
+      cancelled: {
+        at: autoStop.cancelled_at,
+        tone: 'info',
+        title: '自动关机已取消',
+      },
+    } as const)
+  const stopEvent = autoStop && stop?.[autoStop.state]
+  const autoStopAt = parseTs(stopEvent?.at)
+  if (autoStopAt && stopEvent) {
     events.push({
       id: `autostop-${autoStopAt}`,
       kind: 'stop',
-      tone: vm.auto_stop.state === 'completed' ? 'warn' : 'caution',
-      title:
-        vm.auto_stop.state === 'completed'
-          ? '自动关机已执行'
-          : '已安排自动关机',
-      detail: vm.auto_stop.reason || '异常保护触发',
+      tone: stopEvent.tone,
+      title: stopEvent.title,
+      detail: autoStop.reason || '',
       timeMs: autoStopAt,
       timeText: fmtClock(autoStopAt),
     })

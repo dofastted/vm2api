@@ -1,11 +1,10 @@
 import { useMemo, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { api } from '@/lib/api'
-import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { type SlashCommand, WsTerminal } from '@/components/ws-terminal-lazy'
-import { probeSourceLabel } from '@/features/vm/probe-status'
+import type { SlashCommand } from '@/components/ws-terminal-lazy'
+import type { shellBindings } from './vm-shell-bindings'
 
 const RED = '\x1b[31m'
 const GREEN = '\x1b[32m'
@@ -45,7 +44,9 @@ type Step = {
   error?: string
 } | null
 
-function windowRow(label: string, w: UsageWindow): string {
+type UsageFormat = typeof shellBindings.format
+
+function windowRow(label: string, w: UsageWindow, format: UsageFormat): string {
   const head = `  ${label.padEnd(8)}`
   const ratio = Number(w?.utilization)
   if (w?.utilization == null || !Number.isFinite(ratio)) {
@@ -55,8 +56,8 @@ function windowRow(label: string, w: UsageWindow): string {
   const fill = Math.min(BAR, Math.round((used / 100) * BAR))
   const tone = used >= 90 ? RED : used >= 70 ? YELLOW : GREEN
   const bar = `${tone}${'█'.repeat(fill)}${DIM}${'░'.repeat(BAR - fill)}${RESET}`
-  const reset = fmtResetClock(w.resets_at)
-  const left = resetCountdown(w.resets_at)
+  const reset = format.fmtResetClock(w.resets_at)
+  const left = format.resetCountdown(w.resets_at)
   const tail = reset
     ? `  ${DIM}重置 ${reset}${left ? `（${left}）` : ''}${RESET}`
     : ''
@@ -65,22 +66,24 @@ function windowRow(label: string, w: UsageWindow): string {
   return `${head}${bar} ${tone}${String(used).padStart(3)}%${RESET}${tail}${status}`
 }
 
-function usageLines(p: UsageProbe): string[] {
+function usageLines(p: UsageProbe, format: UsageFormat): string[] {
   const meta = [
     p.subscription_type ? `套餐 ${p.subscription_type}` : null,
-    `来源 ${probeSourceLabel(p.source)}${p.via ? ` · ${p.via}` : ''}`,
-    fmtResetClock(p.probed_at),
+    `来源 ${format.probeSourceLabel(p.source)}${p.via ? ` · ${p.via}` : ''}`,
+    format.fmtResetClock(p.probed_at),
   ]
     .filter(Boolean)
     .join(' · ')
   const lines = [
     `${DIM}${meta}${RESET}`,
-    windowRow('5h', p.five_hour),
-    windowRow('7d', p.seven_day),
+    windowRow('5h', p.five_hour, format),
+    windowRow('7d', p.seven_day, format),
   ]
-  if (p.seven_day_oi) lines.push(windowRow('Fable', p.seven_day_oi))
-  if (p.seven_day_sonnet) lines.push(windowRow('Sonnet', p.seven_day_sonnet))
-  if (p.extra_usage?.is_enabled) lines.push(windowRow('Extra', p.extra_usage))
+  if (p.seven_day_oi) lines.push(windowRow('Fable', p.seven_day_oi, format))
+  if (p.seven_day_sonnet)
+    lines.push(windowRow('Sonnet', p.seven_day_sonnet, format))
+  if (p.extra_usage?.is_enabled)
+    lines.push(windowRow('Extra', p.extra_usage, format))
   if (p.ok === false || p.error) {
     lines.push(`${RED}✗ ${p.error || '探测失败'}${RESET}`)
   }
@@ -112,7 +115,9 @@ function postVm<T>(id: string, path: string) {
 export function VmShellCard({
   vm,
   onChanged,
-}: {
+  Terminal,
+  format,
+}: typeof shellBindings & {
   vm: Vm
   onChanged: () => void
 }) {
@@ -146,7 +151,7 @@ export function VmShellCard({
         run: async () => {
           const probe = await postVm<UsageProbe>(id, '/probe')
           onChanged()
-          return usageLines(probe)
+          return usageLines(probe, format)
         },
       },
       {
@@ -185,7 +190,7 @@ export function VmShellCard({
         },
       },
     ],
-    [id, onChanged]
+    [id, onChanged, format]
   )
 
   return (
@@ -206,7 +211,7 @@ export function VmShellCard({
       <CardContent className='pt-0'>
         {open ? (
           <div className='h-[320px] max-w-full min-w-0 overflow-hidden sm:h-[420px]'>
-            <WsTerminal
+            <Terminal
               key={`${id}:${vm.resolved_dataplane}:${vm.resolved_crag_kernel_version}`}
               ticketPath={`/api/panel/vms/${encodeURIComponent(id)}/shell-ticket`}
               socketPath={`/api/panel/vms/${encodeURIComponent(id)}/shell`}

@@ -4,14 +4,18 @@ import {
   expiresAtToMs,
   fableCap,
   fableCardInfo,
-  fmtResetClock,
   resetCountdown,
 } from '@/lib/fable-status'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
-import { quotaEvidence, ringToneForPct } from '@/features/vm/detail-events'
+import {
+  fmtClock,
+  quotaEvidence,
+  ringToneForPct,
+  windowSample,
+} from '@/features/vm/detail-events'
 import {
   QuotaRing,
   SevenDayRequestsChart,
@@ -23,14 +27,14 @@ import { summarizeUsageStats } from '@/features/vm/vm-stats-model'
 
 function windowSubLabel(
   w: WindowReadout | undefined,
-  hasToken: boolean,
-  now: number,
-  sampleClock: string | null,
-  passive: boolean
+  vm: Vm,
+  now: number
 ): string {
-  if (!hasToken) return '未绑定凭据'
+  if (!vm.has_token) return '未绑定凭据'
   if (!w) return '未提供'
-  if (w.note === '待刷新') {
+  const sample = windowSample(vm, w.key)
+  const sampleClock = sample?.clock
+  if (w.note === '待刷新' || sample?.stale) {
     return sampleClock ? `已过期 · 采样于 ${sampleClock}` : '已过期 · 待刷新'
   }
   const reset = resetCountdown(w.reset, now)
@@ -39,7 +43,7 @@ function windowSubLabel(
   if (resetMs > 0 && resetMs <= now) {
     return sampleClock ? `已过期 · 采样于 ${sampleClock}` : '已过期'
   }
-  const prefix = passive ? '被动采样于' : '采样于'
+  const prefix = sample?.passive ? '被动采样于' : '采样于'
   if (w.pct == null) return sampleClock ? `${prefix} ${sampleClock}` : '未探测'
   return sampleClock ? `${prefix} ${sampleClock}` : '已同步'
 }
@@ -62,21 +66,12 @@ export function VmDetailMetrics({
 }) {
   const acc = (detail?.account as Record<string, unknown> | undefined) || {}
   const gpt = isCodexVm(vm)
-  const hasToken = Boolean(vm.has_token)
   const ringWindows = summaryWindows(vm, now)
   const sample = quotaEvidence(vm, acc)
-  const sampleClock = sample.sampledAt
-    ? (fmtResetClock(new Date(sample.sampledAt).toISOString()) ?? null)
-    : null
+  const sampleClock = sample.sampledAt ? fmtClock(sample.sampledAt) : null
 
   const fable = !gpt ? fableCardInfo(vm, fableCap(undefined)) : null
   const creditView = gpt ? describeCodexCredits(vm, now) : null
-  const anyStale =
-    ringWindows.some((r) => r.window?.note === '待刷新') ||
-    Boolean(
-      vm.quota_observations?.official?.['5h']?.stale ||
-      vm.quota_observations?.official?.['7d']?.stale
-    )
 
   const usageStats = detail?.billing?.usage_stats
   const recent7 = usageStats?.history?.length
@@ -143,13 +138,7 @@ export function VmDetailMetrics({
                     ? 'caution'
                     : 'none'
               }
-              subLabel={windowSubLabel(
-                item.window,
-                hasToken,
-                now,
-                sampleClock,
-                sample.passive
-              )}
+              subLabel={windowSubLabel(item.window, vm, now)}
               className={cn(
                 'px-2',
                 idx > 0 && 'border-l border-[color:var(--hairline)]'
@@ -172,7 +161,7 @@ export function VmDetailMetrics({
           </span>
           <span className='text-xs text-muted-foreground tabular-nums'>
             {sampleClock
-              ? `${anyStale ? '已过期 · 最近采样' : sample.passive ? '被动采样于' : '采样于'} ${sampleClock}`
+              ? `${sample.passive ? '被动采样于' : '采样于'} ${sampleClock}`
               : '尚未采样'}
           </span>
         </div>

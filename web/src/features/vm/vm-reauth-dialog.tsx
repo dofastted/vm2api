@@ -1,4 +1,10 @@
-import { useState, type RefObject } from 'react'
+import {
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
@@ -36,24 +42,40 @@ export function VmReauthDialog({
 }) {
   const qc = useQueryClient()
   const [revision, setRevision] = useState(0)
+  const blocked = vm?.can_import_credential === false
+  const vmId = vm?.id
+  const owner = useMemo(
+    () => (vmId && !blocked ? { vmId, revision } : null),
+    [vmId, blocked, revision]
+  )
+  const current = useRef<{ owner: typeof owner; open: boolean } | null>(null)
+  useLayoutEffect(() => {
+    current.current = { owner, open }
+    return () => {
+      current.current = null
+    }
+  }, [owner, open])
+
   const handleCommitted = async (
     _data: unknown,
-    vmId: string,
+    committedId: string,
     what: string
   ) => {
     toast.success(what)
-    setRevision((n) => n + 1)
-    onOpenChange(false)
+    // 保活面板可在切换弹窗后完成。只重置提交时的会话，刷新始终归原槽位。
+    if (owner?.vmId === committedId && current.current?.owner === owner) {
+      setRevision(revision + 1)
+      if (current.current.open) onOpenChange(false)
+    }
     await Promise.all([
       qc.invalidateQueries({
-        queryKey: vmQueryOptions(vmId).queryKey,
+        queryKey: vmQueryOptions(committedId).queryKey,
       }),
       qc.invalidateQueries({
         queryKey: vmsListQueryOptions().queryKey,
       }),
     ])
   }
-  const blocked = vm?.can_import_credential === false
   const session = useSessionPanel(
     vm && !blocked ? (
       <div key={`${vm.id}-${revision}`}>
@@ -62,6 +84,7 @@ export function VmReauthDialog({
         ) : (
           <CredentialPanel
             vm={vm}
+            desktopSupported={Boolean(onOpenDesktop)}
             showConvert={false}
             onCommitted={handleCommitted}
           />

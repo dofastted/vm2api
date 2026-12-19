@@ -11,7 +11,11 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '@/lib/api'
 import { useCreateExit } from './create-exit-field'
-import { buildVmRecentEvents, quotaEvidence } from './detail-events'
+import {
+  buildVmRecentEvents,
+  quotaEvidence,
+  windowSample,
+} from './detail-events'
 import { VmDetailBody, VmDetailPage } from './detail-page'
 import { VmListEmptyState, VmListPage } from './list-page'
 import {
@@ -2662,6 +2666,91 @@ describe('unified VM detail skeleton and quick look', () => {
     expect(events).toMatchObject([
       { tone: 'warn', detail: 'timeout', title: 'Codex 降级检查失败' },
     ])
+  })
+
+  it('keeps successful refresh, later errors and auto-stop cancellation on their own Shanghai clocks', () => {
+    const vm = {
+      id: 'slot',
+      refreshed_at: '2026-12-19T09:00:00Z',
+      refresh_error: 'invalid_grant',
+      refresh_error_at: '2026-12-19T13:00:00Z',
+    }
+    const autoStop = {
+      state: 'cancelled' as const,
+      reason: 'cancel',
+      detected_at: '2026-12-19T08:00:00Z',
+      due_at: '2026-12-19T12:00:00Z',
+      cancelled_at: '2026-12-19T11:00:00Z',
+      stopped_at: null,
+      remaining_sec: null,
+      attempts: 0,
+      last_error: null,
+    }
+    expect(buildVmRecentEvents({ vm, autoStop })).toMatchObject([
+      {
+        title: '凭据刷新失败',
+        timeText: '12-19 21:00:00',
+        detail: 'invalid_grant',
+      },
+      { title: '自动关机已取消', timeText: '12-19 19:00:00' },
+      { title: '凭据刷新成功', timeText: '12-19 17:00:00' },
+    ])
+    expect(
+      buildVmRecentEvents({ vm: { ...vm, refreshed_at: undefined } })
+    ).toMatchObject([{ title: '凭据刷新失败' }])
+    expect(
+      buildVmRecentEvents({
+        vm: { ...vm, refresh_error_at: undefined },
+        autoStop: { ...autoStop, cancelled_at: null },
+      })
+    ).toMatchObject([{ title: '凭据刷新成功' }])
+  })
+
+  it('keeps each ring on its own official or passive sample even when the summary is newer', () => {
+    const sample = {
+      sampled_at: '2026-12-19T08:30:00Z',
+      stale: true,
+      utilization: 0.5,
+      status: null,
+      reset: null,
+    }
+    const week = { ...sample, sampled_at: '2026-12-19T14:00:00Z', stale: false }
+    const vm = {
+      id: 'slot',
+      quota_observations: {
+        official: { '5h': sample, '7d': week, updated_at: week.sampled_at },
+        passive: { '5h': null, '7d': null },
+      },
+    }
+    expect(windowSample(vm, '5h')).toMatchObject({
+      clock: '12-19 16:30:00',
+      stale: true,
+    })
+    expect(windowSample(vm, '7d')).toMatchObject({
+      clock: '12-19 22:00:00',
+      stale: false,
+    })
+    expect(windowSample(vm, '24h')).toBeNull()
+    const missing = {
+      ...vm,
+      quota_observations: {
+        ...vm.quota_observations,
+        official: { ...vm.quota_observations.official, '5h': null },
+      },
+    }
+    expect(windowSample(missing, '5h')?.clock).toBeNull()
+    expect(
+      windowSample(
+        {
+          ...missing,
+          quota_observations: {
+            ...missing.quota_observations,
+            passive: { '5h': sample, '7d': null },
+          },
+        },
+        '5h'
+      )
+    ).toMatchObject({ clock: '12-19 16:30:00', passive: true })
   })
 
   it('renders compact quick-look summary strip in VmRowDetail for non-Gemini VMs', () => {
