@@ -359,14 +359,8 @@ pub(super) async fn execute_codex_account_op_with_failover(
                     } else {
                         Some(raw_text.as_str())
                     };
-                    let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
-                        &dp.engine,
+                    dp.failover.apply_codex_response(
                         node.node_key.clone(),
-                        resp.status,
-                        &resp.headers,
-                        body_opt,
-                    );
-                    dp.failover.record_codex_runtime_response(
                         &vm_id,
                         resp.status,
                         &resp.headers,
