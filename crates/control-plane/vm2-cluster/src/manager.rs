@@ -233,10 +233,31 @@ struct DirectState {
 /// One slot's local relays.
 struct SlotRelays {
     node_id: String,
+    link: Arc<SshLink>,
     kernel: Arc<SocketRelay>,
     worker: Arc<SocketRelay>,
     activation_epoch: u64,
 }
+
+/// Compile-time proof that the caller holds the per-slot mutex for `vm_id`.
+struct SlotRelayGuard<'a> {
+    _guard: parking_lot::MutexGuard<'a, ()>,
+    vm_id: &'a str,
+}
+
+impl<'a> SlotRelayGuard<'a> {
+    fn lock(lock: &'a Mutex<()>, vm_id: &'a str) -> Self {
+        Self {
+            _guard: lock.lock(),
+            vm_id,
+        }
+    }
+}
+
+#[cfg(test)]
+type AfterSlotDropRemoveHook = Arc<dyn Fn(&str) + Send + Sync>;
+#[cfg(test)]
+type BeforeSlotPublishHook = Arc<dyn Fn(&str, &str, &Arc<SshLink>) + Send + Sync>;
 
 /// Docker install job (`startDockerInstall`).
 #[derive(Clone, Debug, PartialEq)]
@@ -360,9 +381,13 @@ pub struct ClusterManager {
     /// Per-node attach serialization (`P1-2`): prevents `promote_to_leader`, `start`, and
     /// `health_tick` from racing across `repo.secrets()` awaits and binding bridges to a losing link.
     attach_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Per-slot relay serialization (`Round 20 P1-2`): serializes liveness check, teardown,
-    /// Unix socket bind, publication, and failed-promotion rollback for each `vm_id`.
-    slot_relay_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-slot relay serialization (`Round 20 P1-2`, `Round 21 P1-1`): synchronous per-slot mutex
+    /// serializing liveness check, public/internal teardown (`drop_slot_relays`, `demote_relays`,
+    /// `stop`, `detach_node_under_lock`, `rollback_failed_promotion`), Unix socket bind, and
+    /// publication for each `vm_id`.
+    /// Strict lock order: `node_attach_lock` -> `slot_relay_lock` -> `links` -> `slot_relays`
+    /// (`prewarmed` is never nested with `links` or `slot_relays`).
+    slot_relay_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     bridges: Mutex<BTreeMap<String, Arc<SocketRelay>>>,
     slot_relays: Mutex<BTreeMap<String, SlotRelays>>,
     /// Host facts per connection (`hosts` WeakMap keyed by client) and per node (`hostFacts`).
@@ -384,6 +409,10 @@ pub struct ClusterManager {
     activation_epoch: AtomicU64,
     #[cfg(test)]
     pre_slot_bind_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    after_slot_drop_remove_hook: Mutex<Option<AfterSlotDropRemoveHook>>,
+    #[cfg(test)]
+    before_slot_publish_hook: Mutex<Option<BeforeSlotPublishHook>>,
 }
 
 impl ClusterManager {
@@ -426,6 +455,10 @@ impl ClusterManager {
             activation_epoch: AtomicU64::new(0),
             #[cfg(test)]
             pre_slot_bind_barrier: Mutex::new(None),
+            #[cfg(test)]
+            after_slot_drop_remove_hook: Mutex::new(None),
+            #[cfg(test)]
+            before_slot_publish_hook: Mutex::new(None),
         })
     }
 
@@ -437,11 +470,11 @@ impl ClusterManager {
             .clone()
     }
 
-    fn slot_relay_lock(&self, vm_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn slot_relay_lock(&self, vm_id: &str) -> Arc<Mutex<()>> {
         self.slot_relay_locks
             .lock()
             .entry(vm_id.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
 
@@ -636,14 +669,18 @@ impl ClusterManager {
             .collect();
         for vm in slot_ids {
             let slock = self.slot_relay_lock(&vm);
-            let _sguard = slock.lock().await;
-            let matches_node = self
-                .slot_relays
-                .lock()
-                .get(&vm)
-                .is_some_and(|r| r.node_id == id);
-            if matches_node {
-                self.drop_slot_relays_unlocked(&vm);
+            let guard = SlotRelayGuard::lock(&slock, &vm);
+            let should_drop = {
+                let links = self.links.lock();
+                let relays = self.slot_relays.lock();
+                relays.get(&vm).is_some_and(|r| {
+                    r.node_id == id
+                        && (Arc::ptr_eq(&r.link, &old_link)
+                            || links.get(id).is_none_or(|cur| !Arc::ptr_eq(&r.link, cur)))
+                })
+            };
+            if should_drop {
+                self.drop_slot_relays_locked(&vm, &guard);
             }
         }
     }
@@ -706,9 +743,15 @@ impl ClusterManager {
         my_epoch: u64,
         newly_attached: &[(String, Arc<SshLink>)],
     ) {
+        let rollback_epoch = my_epoch + 1;
         if self
             .activation_epoch
-            .compare_exchange(my_epoch, my_epoch + 1, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                my_epoch,
+                rollback_epoch,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_err()
         {
             return;
@@ -727,14 +770,14 @@ impl ClusterManager {
         let slot_ids: Vec<String> = self.slot_relays.lock().keys().cloned().collect();
         for vm in slot_ids {
             let slock = self.slot_relay_lock(&vm);
-            let _sguard = slock.lock().await;
+            let guard = SlotRelayGuard::lock(&slock, &vm);
             let should_drop = self
                 .slot_relays
                 .lock()
                 .get(&vm)
-                .is_some_and(|r| r.activation_epoch == my_epoch || !self.is_leader());
+                .is_some_and(|r| r.activation_epoch <= rollback_epoch || !self.is_leader());
             if should_drop {
-                self.drop_slot_relays_unlocked(&vm);
+                self.drop_slot_relays_locked(&vm, &guard);
             }
         }
         for (id, link) in newly_attached {
@@ -824,14 +867,30 @@ impl ClusterManager {
     /// Demote from Leader (e.g. `SIGUSR1` standby handover): stop and drop all local Docker and
     /// slot relay listeners while keeping SSH links alive.
     pub fn demote_relays(&self, unlink: bool) {
-        self.activation_epoch.fetch_add(1, Ordering::AcqRel);
+        let demote_epoch = self.activation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.set_leader(false);
         for b in std::mem::take(&mut *self.bridges.lock()).into_values() {
             b.stop(unlink);
         }
-        for r in std::mem::take(&mut *self.slot_relays.lock()).into_values() {
-            r.kernel.stop(unlink);
-            r.worker.stop(unlink);
+        let slot_ids: Vec<String> = self.slot_relays.lock().keys().cloned().collect();
+        for vm in slot_ids {
+            let slock = self.slot_relay_lock(&vm);
+            let _guard = slock.lock();
+            let removed = {
+                let mut relays = self.slot_relays.lock();
+                if relays
+                    .get(&vm)
+                    .is_some_and(|r| r.activation_epoch <= demote_epoch || !self.is_leader())
+                {
+                    relays.remove(&vm)
+                } else {
+                    None
+                }
+            };
+            if let Some(r) = removed {
+                r.kernel.stop(unlink);
+                r.worker.stop(unlink);
+            }
         }
     }
 
@@ -875,9 +934,14 @@ impl ClusterManager {
         for b in std::mem::take(&mut *self.bridges.lock()).into_values() {
             b.stop(unlink);
         }
-        for r in std::mem::take(&mut *self.slot_relays.lock()).into_values() {
-            r.kernel.stop(unlink);
-            r.worker.stop(unlink);
+        let slot_ids: Vec<String> = self.slot_relays.lock().keys().cloned().collect();
+        for vm in slot_ids {
+            let slock = self.slot_relay_lock(&vm);
+            let _guard = slock.lock();
+            if let Some(r) = self.slot_relays.lock().remove(&vm) {
+                r.kernel.stop(unlink);
+                r.worker.stop(unlink);
+            }
         }
         self.attach_locks.lock().clear();
         self.slot_relay_locks.lock().clear();
@@ -1764,15 +1828,16 @@ impl ClusterManager {
 
     /// `slotDataPath(nodeId, vmId)`.
     pub fn slot_data_path(&self, node_id: &str, vm_id: &str) -> DataPath {
-        let state = self.link(node_id).map(|l| l.state());
+        let link = self.link(node_id);
+        let state = link.as_ref().map(|l| l.state());
         if state == Some(LinkState::Ready) {
             return DataPath::Ssh;
         }
-        let relays_alive = self
-            .slot_relays
-            .lock()
-            .get(vm_id)
-            .is_some_and(|r| r.node_id == node_id && r.kernel.alive());
+        let relays_alive = self.slot_relays.lock().get(vm_id).is_some_and(|r| {
+            r.node_id == node_id
+                && link.as_ref().is_some_and(|cur| Arc::ptr_eq(&r.link, cur))
+                && r.kernel.alive()
+        });
         if matches!(state, Some(LinkState::Backoff | LinkState::Connecting))
             && relays_alive
             && self.direct_healthy(node_id)
@@ -1815,32 +1880,44 @@ impl ClusterManager {
             }
         }
         let slock = self.slot_relay_lock(vm_id);
-        let _sguard = slock.lock().await;
+        let guard = SlotRelayGuard::lock(&slock, vm_id);
         self.require_leader("槽位中继绑定")?;
-        if let Some(ep) = expected_epoch
-            && self.activation_epoch.load(Ordering::Acquire) != ep
-        {
-            return Err(ClusterError::new(
-                409,
-                "not_leader",
-                "Leader 提升过程中失去领导权",
-            ));
-        }
-        if !force {
-            let existing = {
-                let g = self.slot_relays.lock();
-                g.get(vm_id)
-                    .filter(|r| r.node_id == node_id && r.kernel.alive() && r.worker.alive())
-                    .map(|r| (r.kernel.socket_path.clone(), r.worker.socket_path.clone()))
-            };
-            if let Some((kp, wp)) = existing {
-                return Ok((kp, wp, false));
+        // Snapshot the current epoch, winning `Arc<SshLink>`, and any reusable live relay pair
+        // atomically under strict lock order `slot_relay_lock` -> `links` -> `slot_relays`.
+        let (start_epoch, link) = {
+            let links = self.links.lock();
+            let ep = self.activation_epoch.load(Ordering::Acquire);
+            if let Some(expected) = expected_epoch
+                && ep != expected
+            {
+                return Err(ClusterError::new(
+                    409,
+                    "not_leader",
+                    "Leader 提升过程中失去领导权",
+                ));
             }
-        }
-        let link = self
-            .link(node_id)
-            .ok_or_else(|| ClusterError::new(404, "node_not_found", "节点不存在"))?;
-        self.drop_slot_relays_unlocked(vm_id);
+            let link = links
+                .get(node_id)
+                .cloned()
+                .ok_or_else(|| ClusterError::new(404, "node_not_found", "节点不存在"))?;
+            if !force {
+                let relays = self.slot_relays.lock();
+                if let Some(r) = relays.get(vm_id)
+                    && r.node_id == node_id
+                    && Arc::ptr_eq(&r.link, &link)
+                    && r.kernel.alive()
+                    && r.worker.alive()
+                {
+                    return Ok((
+                        r.kernel.socket_path.clone(),
+                        r.worker.socket_path.clone(),
+                        false,
+                    ));
+                }
+            }
+            (ep, link)
+        };
+        self.drop_slot_relays_locked(vm_id, &guard);
         let (kp, wp) = self.slot_relay_paths(node_id, vm_id);
         let mk = |name: &'static str, path: PathBuf| {
             let l = link.clone();
@@ -1885,44 +1962,96 @@ impl ClusterManager {
         if let Err(e) = started {
             kernel.stop(true);
             worker.stop(true);
+            if !self.slot_relays.lock().contains_key(vm_id)
+                && let Some(dir) = kp.parent()
+            {
+                let _ = std::fs::remove_dir_all(dir);
+            }
             return Err(e);
         }
-        let cur_epoch = self.activation_epoch.load(Ordering::Acquire);
-        if !self.is_leader() || expected_epoch.is_some_and(|ep| ep != cur_epoch) {
+        #[cfg(test)]
+        {
+            let hook = self.before_slot_publish_hook.lock().clone();
+            if let Some(f) = hook {
+                f(node_id, vm_id, &link);
+            }
+        }
+        // Atomic final validation & publication (`Round 21 P1-2`): acquire `links` -> `slot_relays`
+        // while STILL holding `slot_relay_lock(vm_id)` so leadership, activation epoch, and exact
+        // `Arc<SshLink>` identity are checked atomically with map insertion.
+        let published = {
+            let links = self.links.lock();
+            let mut relays = self.slot_relays.lock();
+            let cur_epoch = self.activation_epoch.load(Ordering::Acquire);
+            let still_valid = self.is_leader()
+                && expected_epoch.is_none_or(|ep| ep == cur_epoch)
+                && cur_epoch == start_epoch
+                && links
+                    .get(node_id)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &link));
+            if still_valid {
+                relays.insert(
+                    vm_id.to_string(),
+                    SlotRelays {
+                        node_id: node_id.to_string(),
+                        link: link.clone(),
+                        kernel: kernel.clone(),
+                        worker: worker.clone(),
+                        activation_epoch: cur_epoch,
+                    },
+                );
+                true
+            } else {
+                false
+            }
+        };
+        if !published {
             kernel.stop(true);
             worker.stop(true);
+            if !self.slot_relays.lock().contains_key(vm_id)
+                && let Some(dir) = kp.parent()
+            {
+                let _ = std::fs::remove_dir_all(dir);
+            }
             return Err(ClusterError::new(
                 409,
                 "not_leader",
-                "槽位中继绑定期间失去领导权",
+                "槽位中继绑定期间领导权或节点连接已变更",
             ));
         }
-        self.slot_relays.lock().insert(
-            vm_id.to_string(),
-            SlotRelays {
-                node_id: node_id.to_string(),
-                kernel,
-                worker,
-                activation_epoch: cur_epoch,
-            },
-        );
         Ok((kp, wp, true))
     }
 
-    fn drop_slot_relays_unlocked(&self, vm_id: &str) {
+    /// Tear down and remove a slot's local relays and directory while holding `slot_relay_lock`.
+    fn drop_slot_relays_locked(&self, vm_id: &str, guard: &SlotRelayGuard<'_>) {
+        debug_assert_eq!(guard.vm_id, vm_id);
         let Some(r) = self.slot_relays.lock().remove(vm_id) else {
             return;
         };
+        #[cfg(test)]
+        {
+            let hook = self.after_slot_drop_remove_hook.lock().clone();
+            if let Some(f) = hook {
+                f(vm_id);
+            }
+        }
         r.kernel.stop(true);
         r.worker.stop(true);
-        if let Some(dir) = r.kernel.socket_path.parent() {
+        // Only remove the slot directory after owning/dropping the entry and confirming no
+        // replacement exists while still holding `slot_relay_lock(vm_id)`.
+        if !self.slot_relays.lock().contains_key(vm_id)
+            && let Some(dir) = r.kernel.socket_path.parent()
+        {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
 
-    /// `dropSlotRelays(vmId)`.
+    /// `dropSlotRelays(vmId)`: serialized with per-slot `slot_relay_lock` so public teardown
+    /// (migration / slot destruction) can never race a concurrent binder and unlink a replacement.
     pub fn drop_slot_relays(&self, vm_id: &str) {
-        self.drop_slot_relays_unlocked(vm_id);
+        let slock = self.slot_relay_lock(vm_id);
+        let guard = SlotRelayGuard::lock(&slock, vm_id);
+        self.drop_slot_relays_locked(vm_id, &guard);
     }
 
     pub fn has_slot_relays(&self, vm_id: &str) -> bool {
@@ -1931,15 +2060,21 @@ impl ClusterManager {
 
     /// `slotBridgeStatus(nodeId, vmId)` as the bridge healer reads it (slot-recovery.mjs:805-807):
     /// `(link.state === 'ready', bridge.alive && relays.kernel.alive && relays.worker.alive)`;
-    /// relays registered for another node do not count.
+    /// relays registered for another node or an outdated `SshLink` do not count.
     pub fn slot_bridge_alive(&self, node_id: &str, vm_id: &str) -> (bool, bool) {
-        let ready = self.link_ready(node_id);
         let bridge = self.bridges.lock().get(node_id).is_some_and(|b| b.alive());
-        let relays = self
-            .slot_relays
-            .lock()
-            .get(vm_id)
-            .is_some_and(|r| r.node_id == node_id && r.kernel.alive() && r.worker.alive());
+        let (ready, relays) = {
+            let links = self.links.lock();
+            let cur_link = links.get(node_id);
+            let ready = cur_link.is_some_and(|l| l.state() == LinkState::Ready);
+            let relays = self.slot_relays.lock().get(vm_id).is_some_and(|r| {
+                r.node_id == node_id
+                    && cur_link.is_some_and(|cur| Arc::ptr_eq(&r.link, cur))
+                    && r.kernel.alive()
+                    && r.worker.alive()
+            });
+            (ready, relays)
+        };
         (ready, bridge && relays)
     }
 
@@ -2548,6 +2683,25 @@ impl ClusterManager {
         }
         if let Some(b) = self.bridges.lock().remove(id) {
             b.stop(true);
+        }
+        let slot_ids: Vec<String> = self
+            .slot_relays
+            .lock()
+            .iter()
+            .filter(|(_, r)| r.node_id == id)
+            .map(|(vm, _)| vm.clone())
+            .collect();
+        for vm in slot_ids {
+            let slock = self.slot_relay_lock(&vm);
+            let guard = SlotRelayGuard::lock(&slock, &vm);
+            if self
+                .slot_relays
+                .lock()
+                .get(&vm)
+                .is_some_and(|r| r.node_id == id)
+            {
+                self.drop_slot_relays_locked(&vm, &guard);
+            }
         }
         let _ = std::fs::remove_dir_all(self.cfg.socket_dir.join(id));
         self.health.lock().remove(id);
@@ -3946,6 +4100,336 @@ mod standby_promotion_tests {
             mgr.link_fingerprints.lock().get("n-edit").cloned(),
             Some(expected_fp3)
         );
+
+        mgr.stop(true).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round21_p1_1_multithread_public_drop_slot_relays_serializes_with_concurrent_rebind() {
+        let tmp = short_test_socket_dir("r21p11");
+        let repo = Arc::new(MemoryRepo::default());
+        repo.insert(&node_spec("n-drop", 1)).await.unwrap();
+        let mut slots_by_node = BTreeMap::new();
+        slots_by_node.insert("n-drop".to_owned(), vec!["vm-drop".to_owned()]);
+        let hooks = Arc::new(ToggleHooks {
+            leader: AtomicBool::new(true),
+            overlap: AtomicBool::new(false),
+            slots_by_node,
+        });
+        let mgr = ClusterManager::new(
+            repo,
+            ManagerConfig {
+                socket_dir: tmp.clone(),
+                public_ip: "127.0.0.1".to_owned(),
+            },
+            hooks,
+        );
+        mgr.set_leader(true);
+        mgr.promote_to_leader().await.unwrap();
+        assert!(mgr.has_slot_relays("vm-drop"));
+
+        let entered = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let fired = Arc::new(AtomicBool::new(false));
+        {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            let fired = Arc::clone(&fired);
+            *mgr.after_slot_drop_remove_hook.lock() = Some(Arc::new(move |vm_id: &str| {
+                if vm_id == "vm-drop" && !fired.swap(true, Ordering::AcqRel) {
+                    {
+                        let mut flag = entered.0.lock().unwrap();
+                        *flag = true;
+                        entered.1.notify_all();
+                    }
+                    let mut go = release.0.lock().unwrap();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while !*go {
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (g, _) = release.1.wait_timeout(go, rem).unwrap();
+                        go = g;
+                    }
+                }
+            }));
+        }
+
+        // Thread 1: public `drop_slot_relays("vm-drop")` pauses right after removing from map,
+        // BEFORE `stop(true)` and `remove_dir_all`.
+        let m_drop = Arc::clone(&mgr);
+        let drop_task = tokio::task::spawn_blocking(move || {
+            m_drop.drop_slot_relays("vm-drop");
+        });
+
+        // Wait until teardown has removed the map entry and paused before `remove_dir_all`.
+        let entered_wait = Arc::clone(&entered);
+        tokio::task::spawn_blocking(move || {
+            let mut flag = entered_wait.0.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !*flag {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for drop_slot_relays hook"
+                );
+                let (g, _) = entered_wait.1.wait_timeout(flag, rem).unwrap();
+                flag = g;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !mgr.has_slot_relays("vm-drop"),
+            "map entry must be removed while teardown is paused before remove_dir_all"
+        );
+
+        // Thread 2: concurrent rebind on the exact same `vm-drop` while teardown is paused.
+        let m_rebind = Arc::clone(&mgr);
+        let rebind_task =
+            tokio::spawn(async move { m_rebind.ensure_slot_relays("n-drop", "vm-drop").await });
+
+        // Give the rebind task time to contend on the per-slot lock; it MUST wait until teardown
+        // finishes `remove_dir_all` rather than publishing replacement sockets into a doomed dir.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !mgr.has_slot_relays("vm-drop"),
+            "rebind must remain serialized behind public drop_slot_relays until teardown completes"
+        );
+
+        // Resume teardown so it runs `stop(true)` + `remove_dir_all`, then releases the slot lock.
+        {
+            let mut go = release.0.lock().unwrap();
+            *go = true;
+            release.1.notify_all();
+        }
+
+        let (drop_res, rebind_res) = tokio::time::timeout(Duration::from_secs(10), async {
+            (drop_task.await, rebind_task.await.unwrap())
+        })
+        .await
+        .expect("concurrent drop_slot_relays + ensure_slot_relays must not deadlock");
+        drop_res.unwrap();
+        let (kp, wp) = rebind_res.expect("replacement rebind must succeed");
+        *mgr.after_slot_drop_remove_hook.lock() = None;
+
+        // Replacement relay pair MUST survive intact in `slot_relays` and accept connections on disk.
+        let winning_link = mgr.link("n-drop").unwrap();
+        assert!(
+            mgr.slot_relays.lock().get("vm-drop").is_some_and(|r| {
+                r.node_id == "n-drop"
+                    && Arc::ptr_eq(&r.link, &winning_link)
+                    && r.kernel.alive()
+                    && r.worker.alive()
+            }),
+            "replacement slot relay entry must survive public teardown"
+        );
+        assert!(
+            kp.exists() && wp.exists(),
+            "replacement kernel.sock and worker.sock must survive teardown remove_dir_all"
+        );
+        let _kconn = tokio::net::UnixStream::connect(&kp)
+            .await
+            .expect("replacement kernel.sock must remain connectable");
+        let _wconn = tokio::net::UnixStream::connect(&wp)
+            .await
+            .expect("replacement worker.sock must remain connectable");
+
+        mgr.stop(true).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round21_p1_2_multithread_inflight_health_repair_vs_same_id_edit_and_promotion_retry() {
+        let tmp = short_test_socket_dir("r21p12");
+        let repo = Arc::new(MemoryRepo::default());
+        let initial_rec = repo.insert(&node_spec("n-retry", 1)).await.unwrap();
+        let mut slots_by_node = BTreeMap::new();
+        slots_by_node.insert("n-retry".to_owned(), vec!["vm-retry".to_owned()]);
+        let hooks = Arc::new(ToggleHooks {
+            leader: AtomicBool::new(true),
+            overlap: AtomicBool::new(false),
+            slots_by_node,
+        });
+        let mgr = ClusterManager::new(
+            repo.clone(),
+            ManagerConfig {
+                socket_dir: tmp.clone(),
+                public_ip: "127.0.0.1".to_owned(),
+            },
+            hooks,
+        );
+        mgr.set_leader(true);
+
+        // Initial promotion attaches `old_link` and binds `vm-retry`.
+        mgr.promote_to_leader().await.unwrap();
+        let old_link = mgr.link("n-retry").unwrap();
+        // Drop `vm-retry` so it is unpublished when health repair starts (matching the exact
+        // interleaving where promotion's detach snapshots only published slot_relays keys).
+        mgr.drop_slot_relays("vm-retry");
+        assert!(!mgr.has_slot_relays("vm-retry"));
+
+        let captured = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let fired = Arc::new(AtomicBool::new(false));
+        {
+            let captured = Arc::clone(&captured);
+            let release = Arc::clone(&release);
+            let fired = Arc::clone(&fired);
+            let old_link_ref = Arc::clone(&old_link);
+            *mgr.before_slot_publish_hook.lock() = Some(Arc::new(
+                move |nid: &str, vid: &str, link: &Arc<SshLink>| {
+                    if nid == "n-retry"
+                        && vid == "vm-retry"
+                        && Arc::ptr_eq(link, &old_link_ref)
+                        && !fired.swap(true, Ordering::AcqRel)
+                    {
+                        {
+                            let mut flag = captured.0.lock().unwrap();
+                            *flag = true;
+                            captured.1.notify_all();
+                        }
+                        let mut go = release.0.lock().unwrap();
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while !*go {
+                            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let (g, _) = release.1.wait_timeout(go, rem).unwrap();
+                            go = g;
+                        }
+                    }
+                },
+            ));
+        }
+
+        // Thread 1: in-flight health repair retains `old_link` without revalidation, captures it
+        // in the relay closures, starts the sockets, and pauses right before final publication.
+        let m_repair = Arc::clone(&mgr);
+        let repair_task = tokio::spawn(async move {
+            m_repair.health_tick().await;
+        });
+
+        let captured_wait = Arc::clone(&captured);
+        tokio::task::spawn_blocking(move || {
+            let mut flag = captured_wait.0.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !*flag {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for health repair to capture old link"
+                );
+                let (g, _) = captured_wait.1.wait_timeout(flag, rem).unwrap();
+                flag = g;
+            }
+        })
+        .await
+        .unwrap();
+
+        // While health repair is paused holding `old_link`, edit `n-retry` endpoint & password
+        // in PG and trigger a promotion retry.
+        let mut edited = node_spec("n-retry", 2222);
+        edited.host = "127.0.0.2".to_owned();
+        edited.password = Some("rotated-retry-pass".to_owned());
+        repo.update("n-retry", &edited, &initial_rec.updated_at())
+            .await
+            .unwrap()
+            .expect("same-ID node edit must succeed");
+
+        let m_promote = Arc::clone(&mgr);
+        let promote_task = tokio::spawn(async move { m_promote.promote_to_leader().await });
+
+        // Wait until promotion has rejected `old_link`'s fingerprint, stopped `old_link`, and
+        // installed the NEW winning link in `self.links` (before releasing the paused repair!).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let winning_link = loop {
+            if let Some(cur) = mgr.link("n-retry")
+                && !Arc::ptr_eq(&cur, &old_link)
+            {
+                break cur;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for promotion retry to replace old_link"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert!(
+            !mgr.has_slot_relays("vm-retry"),
+            "paused stale repair must not have published before barrier release"
+        );
+
+        // Release the paused health repair: atomic publication check MUST reject `old_link`,
+        // clean up its sockets, and let promotion publish a pair bound to `winning_link`.
+        {
+            let mut go = release.0.lock().unwrap();
+            *go = true;
+            release.1.notify_all();
+        }
+
+        let (repair_res, promote_res) = tokio::time::timeout(Duration::from_secs(10), async {
+            (repair_task.await, promote_task.await.unwrap())
+        })
+        .await
+        .expect("paused repair + promotion retry must complete without deadlock");
+        repair_res.unwrap();
+        promote_res.expect("promotion retry must succeed");
+        *mgr.before_slot_publish_hook.lock() = None;
+
+        // (a) Stale repair MUST NOT leave `old_link` bound, and (b) the published relay pair
+        // MUST use `winning_link` and accept connections on disk.
+        assert!(
+            mgr.link("n-retry")
+                .is_some_and(|cur| Arc::ptr_eq(&cur, &winning_link)),
+            "winning_link must remain active in self.links"
+        );
+        assert!(
+            mgr.slot_relays.lock().get("vm-retry").is_some_and(|r| {
+                r.node_id == "n-retry"
+                    && Arc::ptr_eq(&r.link, &winning_link)
+                    && !Arc::ptr_eq(&r.link, &old_link)
+                    && r.kernel.alive()
+                    && r.worker.alive()
+            }),
+            "published slot relay pair must be bound to winning_link, never stopped old_link"
+        );
+        let (kp, wp) = mgr.slot_relay_paths("n-retry", "vm-retry");
+        assert!(kp.exists() && wp.exists());
+        let _kconn = tokio::net::UnixStream::connect(&kp)
+            .await
+            .expect("winning kernel.sock must accept connections");
+        let _wconn = tokio::net::UnixStream::connect(&wp)
+            .await
+            .expect("winning worker.sock must accept connections");
+
+        // Also verify reuse check directly rejects a mismatched `SshLink` even when sockets are
+        // alive: simulate a stale `SlotRelays.link` pointing at `old_link`, verify
+        // `slot_bridge_alive` reports unhealthy and `ensure_slot_relays` rebinds to `winning_link`.
+        mgr.slot_relays.lock().get_mut("vm-retry").unwrap().link = old_link.clone();
+        assert!(
+            !mgr.slot_bridge_alive("n-retry", "vm-retry").1,
+            "slot_bridge_alive must treat relay bound to outdated SshLink as unhealthy"
+        );
+        let (kp2, wp2) = mgr.ensure_slot_relays("n-retry", "vm-retry").await.unwrap();
+        assert!(
+            mgr.slot_relays
+                .lock()
+                .get("vm-retry")
+                .is_some_and(|r| Arc::ptr_eq(&r.link, &winning_link)
+                    && r.kernel.alive()
+                    && r.worker.alive()),
+            "ensure_slot_relays must NOT reuse a relay bound to an outdated SshLink"
+        );
+        let _kconn2 = tokio::net::UnixStream::connect(&kp2)
+            .await
+            .expect("rebound kernel.sock must accept connections");
+        let _wconn2 = tokio::net::UnixStream::connect(&wp2)
+            .await
+            .expect("rebound worker.sock must accept connections");
 
         mgr.stop(true).await;
         let _ = std::fs::remove_dir_all(&tmp);
