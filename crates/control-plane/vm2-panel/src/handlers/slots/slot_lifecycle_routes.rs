@@ -453,13 +453,21 @@ pub async fn lifecycle_archived(State(state): State<PanelState>) -> Response {
                 "proxy_id": rec.pointer("/proxy/id").cloned().unwrap_or(Value::Null),
                 "deferred_remote": rec.get("deferred_remote").cloned().unwrap_or(Value::Null),
             }),
-            Err(err) => json!({
-                "slot_id": a.slot_id,
-                "invalid": true,
-                "record_error": err,
-                "archived_at": crate::jscompat_local::iso_from_ms(a.at_ms),
-                "bytes": a.bytes,
-            }),
+            Err(err) => {
+                tracing::warn!(
+                    slot_id = %a.slot_id,
+                    code = err.code,
+                    detail = %err.detail,
+                    "[lifecycle-archived] invalid archived slot record"
+                );
+                json!({
+                    "slot_id": a.slot_id,
+                    "invalid": true,
+                    "record_error": err.code,
+                    "archived_at": crate::jscompat_local::iso_from_ms(a.at_ms),
+                    "bytes": a.bytes,
+                })
+            }
         })
         .collect();
     let usage = slot_archive_usage(&root);
@@ -493,6 +501,9 @@ pub async fn lifecycle_reconcile_get(
         );
     }
     let (last, running, last_error) = b.reconciler.read_last();
+    let safe_last_error = last_error
+        .as_deref()
+        .map(crate::slot_reconciler::sanitize_error_for_http);
     match last {
         None => json(
             StatusCode::NOT_FOUND,
@@ -502,13 +513,13 @@ pub async fn lifecycle_reconcile_get(
                     "code": "inventory_not_run",
                     "message": "还没有盘点结果，加 ?run=1 开始一次（只读）",
                     "running": running,
-                    "last_error": last_error
+                    "last_error": safe_last_error
                 }
             }),
         ),
         Some(r) => json(
             StatusCode::OK,
-            &json!({ "ok": true, "data": r, "running": running, "last_error": last_error }),
+            &json!({ "ok": true, "data": r, "running": running, "last_error": safe_last_error }),
         ),
     }
 }
@@ -608,14 +619,26 @@ pub async fn lifecycle_reconcile_fix(State(state): State<PanelState>, body: Body
             StatusCode::OK,
             &json!({ "ok": true, "data": { "dry_run": false, "reconcile": report.get("reconcile").cloned().unwrap_or(Value::Null) } }),
         ),
-        Ok(Ok(Err(err))) => json(
-            StatusCode::CONFLICT,
-            &json!({ "ok": false, "error": { "code": "reconcile_failed", "message": err } }),
-        ),
-        Ok(Err(join_err)) => json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({ "ok": false, "error": { "code": "reconcile_panic", "message": join_err.to_string() } }),
-        ),
+        Ok(Ok(Err(err))) => {
+            tracing::warn!(error = %err, "[lifecycle-reconcile-fix] reconcile failed");
+            json(
+                StatusCode::CONFLICT,
+                &json!({
+                    "ok": false,
+                    "error": {
+                        "code": "reconcile_failed",
+                        "message": crate::slot_reconciler::sanitize_error_for_http(&err),
+                    }
+                }),
+            )
+        }
+        Ok(Err(join_err)) => {
+            tracing::error!(error = %join_err, "[lifecycle-reconcile-fix] reconcile task panicked");
+            json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "ok": false, "error": { "code": "reconcile_panic", "message": "reconcile_panic" } }),
+            )
+        }
     }
 }
 
@@ -773,4 +796,385 @@ pub async fn vm_retire_cancel(
         StatusCode::OK,
         &json!({ "ok": true, "data": { "id": id, "cancelled": true } }),
     )
+}
+
+#[cfg(test)]
+mod p1_3_and_p2_2_archive_http_tests {
+    use super::*;
+    use crate::auth::AuthKind;
+    use crate::config::PanelConfig;
+    use crate::handlers::slots::list::{SlotDataSource, SlotsService};
+    use crate::handlers::slots::view::ListInputs;
+    use crate::slot_reconciler::SlotReconcileRuntime;
+    use crate::slot_retire::SlotRetireRuntime;
+    use crate::state::PanelStateBuilder;
+    use crate::store::{MemorySessions, MemorySettings, MemoryUsers, SettingsStore};
+    use async_trait::async_trait;
+    use http_body_util::BodyExt;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    struct EmptySlotData;
+    #[async_trait]
+    impl SlotDataSource for EmptySlotData {
+        async fn records(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        async fn inputs(&self, _records: &[Value], _bypass: bool) -> ListInputs {
+            ListInputs::default()
+        }
+    }
+
+    struct NoopJudgeRt;
+    #[async_trait]
+    impl SlotJudgeRuntime for NoopJudgeRt {
+        async fn live_nodes(&self) -> HashMap<String, Value> {
+            HashMap::new()
+        }
+        async fn unrest_node(&self, _vm_id: &str) {}
+        async fn probe_slot(&self, _vm_id: &str) -> Value {
+            json!({ "ok": true })
+        }
+        async fn refresh_slot(&self, _vm_id: &str) -> Value {
+            json!({ "ok": true })
+        }
+        async fn record_event(&self, _event: Value) {}
+    }
+
+    struct NoopRetireRt(PathBuf);
+    #[async_trait]
+    impl SlotRetireRuntime for NoopRetireRt {
+        fn project_root(&self) -> PathBuf {
+            self.0.clone()
+        }
+        fn data_dir(&self) -> PathBuf {
+            self.0.join("data")
+        }
+        fn active_vm_id(&self) -> Option<String> {
+            None
+        }
+        fn proxy_row(&self, _proxy_id: &str) -> Option<Value> {
+            None
+        }
+        async fn wait_drain(&self, _vm_id: &str, _timeout_ms: u64) -> (bool, u64) {
+            (true, 0)
+        }
+        async fn export_package(&self, _vm_id: &str) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        async fn teardown_slot(
+            &self,
+            _vm_id: &str,
+            _vm: &Value,
+            _force: bool,
+        ) -> Result<Value, String> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn release_proxy(
+            &self,
+            _vm_id: &str,
+            _vm: &Value,
+            _only_if_lost: bool,
+        ) -> Result<Value, String> {
+            Ok(json!({ "released": true }))
+        }
+        async fn remove_slot_files(&self, _vm_id: &str, _actor: &str) -> Result<Value, String> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn delete_vm_db(&self, _vm_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn cleanup_after_retire(&self, _vm_id: &str, _vm_snapshot: &Value) {}
+        async fn record_event(&self, _event: Value) {}
+    }
+
+    struct H1HttpReconcileRt {
+        archive_root: PathBuf,
+        now_ms: i64,
+    }
+    #[async_trait]
+    impl SlotReconcileRuntime for H1HttpReconcileRt {
+        async fn scan_inventory(&self) -> Result<(usize, Vec<Value>), String> {
+            Ok((
+                1,
+                vec![json!({
+                    "check": "H1",
+                    "id": "archive",
+                    "expired": 1,
+                    "detail": "slot archive exceeds cap or retention window"
+                })],
+            ))
+        }
+        async fn fix_item(&self, item: &Value) -> Result<Value, String> {
+            if item.get("check").and_then(Value::as_str) == Some("H1") {
+                let rep = crate::slot_archive::prune_slot_archives_checked(
+                    &self.archive_root,
+                    self.now_ms,
+                    1,
+                    0,
+                );
+                let fixed = rep.removed > 0;
+                return Ok(json!({
+                    "fixed": fixed,
+                    "skipped": !fixed,
+                    "check": "H1",
+                    "pruned": [rep.removed, rep.freed],
+                    "skipped_pending": rep.skipped_pending,
+                    "unlink_errors": rep.unlink_errors,
+                    "skipped_errors": rep.skipped_errors,
+                }));
+            }
+            Ok(json!({ "fixed": false, "skipped": true }))
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_3_and_p2_2_archive_lists_and_h1_reconcile_flag_invalid_and_redact_paths() {
+        let now_ms = 1_800_000_000_000i64;
+        // Put archives within RECENT_ARCHIVED_WINDOW_MS (for /vms?include=archived) AND older than
+        // 1 day (so H1 retention pruning examines them!).
+        let arch_ts = now_ms - 2 * 86_400_000;
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-secret-archive-path-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+
+        let bad_cleared = crate::slot_archive::archive_slot_from_package(
+            &data_dir,
+            &json!({ "id": "vm-http-bad-clear", "node_id": "n1" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-http-bad-clear" } }),
+            None,
+            &json!({ "run_id": "run-1" }),
+            false,
+            arch_ts,
+        )
+        .unwrap();
+        std::fs::write(
+            bad_cleared.dir.join("record.json"),
+            serde_json::to_vec(&json!({
+                "slot_id": "vm-http-bad-clear",
+                "retired_at_ms": arch_ts,
+                "deferred_remote": { "cleared_at": "broken" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let bad_date = crate::slot_archive::archive_slot_from_package(
+            &data_dir,
+            &json!({ "id": "vm-http-bad-date" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-http-bad-date" } }),
+            None,
+            &json!({ "run_id": "run-2" }),
+            false,
+            arch_ts,
+        )
+        .unwrap();
+        std::fs::write(
+            bad_date.dir.join("record.json"),
+            serde_json::to_vec(&json!({
+                "slot_id": "vm-http-bad-date",
+                "retired_at": "not-a-date"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let corrupt = crate::slot_archive::archive_slot_from_package(
+            &data_dir,
+            &json!({ "id": "vm-http-corrupt" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-http-corrupt" } }),
+            None,
+            &json!({ "run_id": "run-3" }),
+            false,
+            arch_ts,
+        )
+        .unwrap();
+        std::fs::write(corrupt.dir.join("record.json"), b"{corrupt").unwrap();
+
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettings::default());
+        let judge_rt: Arc<dyn SlotJudgeRuntime> = Arc::new(NoopJudgeRt);
+        let judge = Arc::new(SlotJudge::new(
+            lc.clone(),
+            settings.clone(),
+            judge_rt.clone(),
+            None,
+        ));
+        let retirer = Arc::new(SlotRetirer::new(
+            lc.clone(),
+            Arc::new(NoopRetireRt(tmp.clone())),
+        ));
+        let rec_clock = Arc::new(AtomicI64::new(now_ms));
+        let rec_clock_ref = Arc::clone(&rec_clock);
+        let reconciler = Arc::new(SlotReconciler::new(
+            settings.clone(),
+            judge.clone(),
+            Arc::new(H1HttpReconcileRt {
+                archive_root: slot_archive_root(&data_dir),
+                now_ms,
+            }),
+            Arc::new(move || rec_clock_ref.load(Ordering::Acquire)),
+        ));
+        // Confirm H1 across 2 scans so `reconcile/fix` executes it.
+        let _ = reconciler.scan_once().await.unwrap();
+        rec_clock.fetch_add(10 * 60 * 1000 + 1_000, Ordering::AcqRel);
+
+        let svc = SlotsService::new(Arc::new(EmptySlotData), Arc::new(move || now_ms));
+        let bundle = Arc::new(SlotLifecycleBundle {
+            data_dir: data_dir.clone(),
+            judge,
+            judge_runtime: judge_rt,
+            retirer,
+            reconciler,
+        });
+        let state = PanelStateBuilder::new(
+            PanelConfig::default(),
+            settings,
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .slots(Arc::new(svc))
+        .slot_lifecycle(bundle)
+        .build();
+
+        let secret_path = tmp.to_string_lossy().to_string();
+
+        // 1. Endpoint A: `GET /api/panel/lifecycle/archived`
+        let resp_a = lifecycle_archived(State(state.clone())).await;
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        let raw_a = String::from_utf8(
+            resp_a
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            !raw_a.contains(&secret_path),
+            "Round 11 P2-2: /lifecycle/archived leaked internal path {secret_path}: {raw_a}"
+        );
+        let doc_a: Value = serde_json::from_str(&raw_a).unwrap();
+        let items_a = doc_a["data"]["items"].as_array().unwrap();
+        for (sid, expected_code) in [
+            ("vm-http-bad-clear", "archive_deferred_remote_missing_node"),
+            ("vm-http-bad-date", "archive_record_invalid_timestamp"),
+            ("vm-http-corrupt", "archive_record_corrupt_json"),
+        ] {
+            let it = items_a
+                .iter()
+                .find(|x| x["slot_id"].as_str() == Some(sid))
+                .unwrap_or_else(|| panic!("missing {sid} in /lifecycle/archived"));
+            assert_eq!(
+                it["invalid"],
+                json!(true),
+                "P1-3: {sid} must be invalid=true"
+            );
+            assert_eq!(it["record_error"], json!(expected_code));
+        }
+
+        // 2. Endpoint B: `GET /api/panel/vms?include=archived`
+        let resp_b = super::super::list::list_vms(
+            State(state.clone()),
+            Extension(RequestMeta {
+                method: "GET".into(),
+                raw_url: "/api/panel/vms?include=archived".into(),
+                path: "/api/panel/vms".into(),
+                search: "?include=archived".into(),
+                headers: Default::default(),
+                remote_addr: None,
+                encrypted: false,
+            }),
+            Extension(AuthContext {
+                kind: AuthKind::Session,
+                user: Some("admin".into()),
+                role: Some("admin".into()),
+                user_id: Some("admin".into()),
+                vm_create_quota: None,
+                buyer_owner: None,
+                token: String::new(),
+                key_scope: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let raw_b = String::from_utf8(
+            resp_b
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            !raw_b.contains(&secret_path),
+            "Round 11 P2-2: /vms?include=archived leaked internal path {secret_path}: {raw_b}"
+        );
+        let doc_b: Value = serde_json::from_str(&raw_b).unwrap();
+        let items_b = doc_b["data"]["archived"].as_array().unwrap();
+        for (sid, expected_code) in [
+            ("vm-http-bad-clear", "archive_deferred_remote_missing_node"),
+            ("vm-http-bad-date", "archive_record_invalid_timestamp"),
+            ("vm-http-corrupt", "archive_record_corrupt_json"),
+        ] {
+            let it = items_b
+                .iter()
+                .find(|x| x["id"].as_str() == Some(sid))
+                .unwrap_or_else(|| panic!("missing {sid} in /vms?include=archived"));
+            assert_eq!(
+                it["invalid"],
+                json!(true),
+                "P1-3: {sid} must be invalid=true"
+            );
+            assert_eq!(it["record_error"], json!(expected_code));
+        }
+
+        // 3. Endpoint C: `POST /api/panel/lifecycle/reconcile/fix` with `classes: ["H1"], dry_run: false`
+        let resp_c = lifecycle_reconcile_fix(
+            State(state),
+            Body::from(r#"{"classes":["H1"],"dry_run":false}"#),
+        )
+        .await;
+        assert_eq!(resp_c.status(), StatusCode::OK);
+        let raw_c = String::from_utf8(
+            resp_c
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            !raw_c.contains(&secret_path),
+            "Round 11 P2-2: /lifecycle/reconcile/fix leaked internal path {secret_path}: {raw_c}"
+        );
+        let doc_c: Value = serde_json::from_str(&raw_c).unwrap();
+        assert_eq!(doc_c["data"]["reconcile"]["fixed"], json!(0));
+        assert_eq!(doc_c["data"]["reconcile"]["skipped"], json!(1));
+        assert!(
+            doc_c["data"]["reconcile"]["error_count"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 3
+        );
+        // All 3 invalid archives MUST remain preserved untouched on disk!
+        assert!(bad_cleared.dir.exists());
+        assert!(bad_date.dir.exists());
+        assert!(corrupt.dir.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -388,7 +388,8 @@ impl SlotReconciler {
         let res = self.run_inner(explicit_classes).await;
         self.running.store(false, Ordering::Release);
         if let Err(ref e) = res {
-            self.inner.lock().last_error = Some(e.clone());
+            tracing::warn!(error = %e, "[slot-reconciler] run failed");
+            self.inner.lock().last_error = Some(sanitize_error_for_http(e));
         }
         res
     }
@@ -413,6 +414,8 @@ impl SlotReconciler {
         let mut total_fixed = 0usize;
         let mut total_failed = 0usize;
         let mut total_skipped = 0usize;
+        let mut skipped_pending_by_check: HashMap<String, usize> = HashMap::new();
+        let mut unlink_errors_by_check: HashMap<String, usize> = HashMap::new();
         let mut skipped_errors: Vec<String> = Vec::new();
         let mut rounds = 0usize;
         let mut by_class: Map<String, Value> = Map::new();
@@ -482,9 +485,18 @@ impl SlotReconciler {
                 match self.runtime.fix_item(item).await {
                     Ok(res) => {
                         let did_fix = res.get("fixed").and_then(Value::as_bool).unwrap_or(true);
+                        if let Some(n) = res.get("skipped_pending").and_then(Value::as_u64) {
+                            skipped_pending_by_check.insert(check.clone(), n as usize);
+                        }
+                        if let Some(n) = res.get("unlink_errors").and_then(Value::as_u64) {
+                            unlink_errors_by_check.insert(check.clone(), n as usize);
+                        }
                         if let Some(errs) = res.get("skipped_errors").and_then(Value::as_array) {
                             for e in errs.iter().filter_map(Value::as_str) {
-                                skipped_errors.push(e.to_owned());
+                                let safe = sanitize_error_for_http(e);
+                                if !skipped_errors.contains(&safe) {
+                                    skipped_errors.push(safe);
+                                }
                             }
                         }
                         if did_fix {
@@ -509,6 +521,8 @@ impl SlotReconciler {
             }
         }
 
+        let total_skipped_pending: usize = skipped_pending_by_check.values().sum();
+        let total_unlink_errors: usize = unlink_errors_by_check.values().sum();
         if let Some(rec) = last_report
             .get_mut("reconcile")
             .and_then(Value::as_object_mut)
@@ -516,6 +530,8 @@ impl SlotReconciler {
             rec.insert("fixed".into(), json!(total_fixed));
             rec.insert("failed".into(), json!(total_failed));
             rec.insert("skipped".into(), json!(total_skipped));
+            rec.insert("skipped_pending".into(), json!(total_skipped_pending));
+            rec.insert("unlink_errors".into(), json!(total_unlink_errors));
             rec.insert(
                 "error_count".into(),
                 json!(total_failed + skipped_errors.len()),
@@ -527,6 +543,33 @@ impl SlotReconciler {
         self.inner.lock().last_report = Some(last_report.clone());
         Ok(last_report)
     }
+}
+
+/// Sanitize a reconciler/archive error string for HTTP responses so internal filesystem paths
+/// are NEVER leaked to API clients (`P2-2`). Preserves clean `code` or `code:archive_id` tokens.
+pub(crate) fn sanitize_error_for_http(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "reconcile_error".into();
+    }
+    let is_safe_tok = |s: &str| {
+        !s.is_empty()
+            && !s.contains('/')
+            && !s.contains('\\')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    };
+    if is_safe_tok(trimmed) {
+        return trimmed.to_owned();
+    }
+    if let Some(head) = trimmed
+        .split(|c: char| c.is_whitespace() || c == ':')
+        .next()
+        && is_safe_tok(head)
+    {
+        return head.to_owned();
+    }
+    "reconcile_error".into()
 }
 
 #[cfg(test)]
@@ -699,6 +742,7 @@ mod p1_4_d3_reconciler_tests {
                         "check": "H1",
                         "pruned": [rep.removed, rep.freed],
                         "skipped_pending": rep.skipped_pending,
+                        "unlink_errors": rep.unlink_errors,
                         "skipped_errors": rep.skipped_errors,
                     }));
                 }
@@ -765,6 +809,161 @@ mod p1_4_d3_reconciler_tests {
             "P2-2: reconciler must stop after 1 round when 0 items were fixed"
         );
         assert!(corrupt.dir.exists());
+        // Round 11 P2-2: H1 reconciliation report MUST NEVER leak internal filesystem paths!
+        let report_json = serde_json::to_string(&r).unwrap();
+        let tmp_str = tmp.to_string_lossy().to_string();
+        assert!(
+            !report_json.contains(&tmp_str),
+            "Round 11 P2-2: H1 reconcile response leaked internal path {tmp_str}: {report_json}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p2_1_h1_reconcile_preserves_skipped_pending_and_unlink_errors() {
+        struct H1MixedRuntime {
+            archive_root: std::path::PathBuf,
+            inject_unlink_err: bool,
+        }
+        #[async_trait]
+        impl SlotReconcileRuntime for H1MixedRuntime {
+            async fn scan_inventory(&self) -> Result<(usize, Vec<Value>), String> {
+                Ok((
+                    1,
+                    vec![json!({
+                        "check": "H1",
+                        "id": "archive",
+                        "expired": 1,
+                        "detail": "slot archive exceeds cap or retention window"
+                    })],
+                ))
+            }
+            async fn fix_item(&self, item: &Value) -> Result<Value, String> {
+                if item.get("check").and_then(Value::as_str) == Some("H1") {
+                    let mut rep = crate::slot_archive::prune_slot_archives_checked(
+                        &self.archive_root,
+                        1_800_000_000_000,
+                        1,
+                        0,
+                    );
+                    if self.inject_unlink_err {
+                        rep.unlink_errors += 1;
+                        rep.skipped_errors
+                            .push("archive_remove_failed:vm-ro-1577836800000".into());
+                    }
+                    let fixed = rep.removed > 0;
+                    return Ok(json!({
+                        "fixed": fixed,
+                        "skipped": !fixed,
+                        "check": "H1",
+                        "pruned": [rep.removed, rep.freed],
+                        "skipped_pending": rep.skipped_pending,
+                        "unlink_errors": rep.unlink_errors,
+                        "skipped_errors": rep.skipped_errors,
+                    }));
+                }
+                Ok(json!({ "fixed": false, "skipped": true }))
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-reconcile-h1-p21-mixed-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let old_ts = 1_577_836_800_000i64;
+        // 1 prunable archive + 2 pending B4 archives!
+        let prunable = crate::slot_archive::archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-h1-ok" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-h1-ok" } }),
+            None,
+            &json!({ "run_id": "run-ok" }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+        let pend1 = crate::slot_archive::archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-h1-pend1", "node_id": "n1" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-h1-pend1" } }),
+            None,
+            &json!({ "run_id": "run-p1", "deferred_remote": { "node_id": "n1" } }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+        let pend2 = crate::slot_archive::archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-h1-pend2", "node_id": "n2" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-h1-pend2" } }),
+            None,
+            &json!({ "run_id": "run-p2", "deferred_remote": { "node_id": "n2" } }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettings::default());
+        let judge = Arc::new(SlotJudge::new(
+            lc.clone(),
+            settings.clone(),
+            Arc::new(NoopJudgeRt),
+            None,
+        ));
+        let clock = Arc::new(AtomicI64::new(1_800_000_000_000));
+        let clock_ref = Arc::clone(&clock);
+        let rec = SlotReconciler::new(
+            settings.clone(),
+            judge.clone(),
+            Arc::new(H1MixedRuntime {
+                archive_root: crate::slot_archive::slot_archive_root(&tmp),
+                inject_unlink_err: false,
+            }),
+            Arc::new(move || clock_ref.load(Ordering::Acquire)),
+        );
+        let _ = rec.scan_once().await.unwrap();
+        clock.fetch_add(CONFIRM_AGE_MS + 1_000, Ordering::AcqRel);
+        let r = rec.run_now(Some(vec!["H1".to_owned()])).await.unwrap();
+        assert_eq!(r["reconcile"]["fixed"], json!(1), "1 prunable pass fixed");
+        assert_eq!(
+            r["reconcile"]["skipped_pending"],
+            json!(2),
+            "Round 11 P2-1: mixed pass must preserve exact skipped_pending=2 without double counting: {r}"
+        );
+        assert_eq!(r["reconcile"]["unlink_errors"], json!(0));
+        assert!(!prunable.dir.exists());
+        assert!(pend1.dir.exists() && pend2.dir.exists());
+
+        // Case 2: Unlink failure surfaced in `unlink_errors` + `error_count` + sanitized `skipped_errors`!
+        let clock2 = Arc::new(AtomicI64::new(1_800_000_000_000));
+        let clock2_ref = Arc::clone(&clock2);
+        let rec2 = SlotReconciler::new(
+            settings,
+            judge,
+            Arc::new(H1MixedRuntime {
+                archive_root: crate::slot_archive::slot_archive_root(&tmp),
+                inject_unlink_err: true,
+            }),
+            Arc::new(move || clock2_ref.load(Ordering::Acquire)),
+        );
+        let _ = rec2.scan_once().await.unwrap();
+        clock2.fetch_add(CONFIRM_AGE_MS + 1_000, Ordering::AcqRel);
+        let r2 = rec2.run_now(Some(vec!["H1".to_owned()])).await.unwrap();
+        assert_eq!(r2["reconcile"]["fixed"], json!(0));
+        assert_eq!(r2["reconcile"]["skipped"], json!(1));
+        assert_eq!(r2["reconcile"]["skipped_pending"], json!(2));
+        assert_eq!(r2["reconcile"]["unlink_errors"], json!(1));
+        assert_eq!(r2["reconcile"]["error_count"], json!(1));
+        assert_eq!(
+            r2["reconcile"]["skipped_errors"],
+            json!(["archive_remove_failed:vm-ro-1577836800000"])
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

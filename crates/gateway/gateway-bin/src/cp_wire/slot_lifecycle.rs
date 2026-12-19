@@ -2076,6 +2076,7 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                     "check": "H1",
                     "pruned": [rep.removed, rep.freed],
                     "skipped_pending": rep.skipped_pending,
+                    "unlink_errors": rep.unlink_errors,
                     "skipped_errors": rep.skipped_errors,
                 }))
             }

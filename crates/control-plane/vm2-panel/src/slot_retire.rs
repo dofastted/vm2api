@@ -383,10 +383,11 @@ fn verified_archive_dir(id: &str, vm: &Value) -> Result<(PathBuf, Value), String
         ));
     }
     // P1-1: Match `package_import.rs:1238-1243` structural requirements:
-    // - supported `type == "vm2api-vm-package"` AND `version` in {1, 2};
+    // - exact `type == "vm2api-vm-package"` (no trimming!) AND `version` in {1, 2};
     // - non-null JSON object `vm` field;
-    // - when `vm.id` is present, it MUST equal `id` (portable exports may omit `vm.id`).
-    let pkg_type_ok = nonempty_str(pkg_obj.get("type")) == Some("vm2api-vm-package");
+    // - if `vm` contains key `"id"`, it MUST be a JSON string equal to `id` (reject non-string,
+    //   null, blank, or whitespace values; ONLY allow key `"id"` to be completely absent).
+    let pkg_type_ok = pkg_obj.get("type").and_then(Value::as_str) == Some("vm2api-vm-package");
     let pkg_ver_ok = matches!(pkg_obj.get("version").and_then(Value::as_u64), Some(1 | 2));
     let Some(pkg_vm_obj) = pkg_obj.get("vm").and_then(Value::as_object) else {
         return Err(format!(
@@ -400,12 +401,17 @@ fn verified_archive_dir(id: &str, vm: &Value) -> Result<(PathBuf, Value), String
             pkg_path.display()
         ));
     }
-    if let Some(pkg_vm_id) = nonempty_str(pkg_vm_obj.get("id"))
-        && pkg_vm_id != id
-    {
-        return Err(format!(
-            "archive_package_vm_id_mismatch: package vm.id={pkg_vm_id} != retiring slot {id}"
-        ));
+    if let Some(raw_vm_id) = pkg_vm_obj.get("id") {
+        let Some(pkg_vm_id) = raw_vm_id.as_str() else {
+            return Err(format!(
+                "archive_package_vm_id_invalid: package vm.id must be a string equal to {id}"
+            ));
+        };
+        if pkg_vm_id != id {
+            return Err(format!(
+                "archive_package_vm_id_mismatch: package vm.id={pkg_vm_id:?} != retiring slot {id}"
+            ));
+        }
     }
     let actual_sha = {
         use sha2::{Digest, Sha256};
@@ -3121,6 +3127,63 @@ mod tests {
         assert!(
             verified_archive_dir(r10_id, &vm_omitted_id).is_ok(),
             "Round 10 P1-1: valid portable package with omitted vm.id must succeed"
+        );
+
+        // (f) Round 11 P1-1: Exact `type` (no trimming) and strict explicit `vm.id` check (reject
+        // non-string, null, and whitespace `vm.id`) with matching run & digest, asserting zero teardown!
+        let teardown_before_r11 = rt.teardown_force_seen.lock().len();
+        for (label, bad_pkg, expected_err) in [
+            (
+                "trailing-space type",
+                json!({ "type": "vm2api-vm-package ", "version": 2, "vm": {} }),
+                "archive_unverified_package",
+            ),
+            (
+                "non-string vm.id",
+                json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": 42 } }),
+                "archive_package_vm_id_invalid",
+            ),
+            (
+                "null vm.id",
+                json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": null } }),
+                "archive_package_vm_id_invalid",
+            ),
+            (
+                "blank vm.id",
+                json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": " " } }),
+                "archive_package_vm_id_mismatch",
+            ),
+        ] {
+            let (vm_bad, _) = make_vm_and_record(&bad_pkg);
+            let err = verified_archive_dir(r10_id, &vm_bad).unwrap_err();
+            assert!(
+                err.contains(expected_err),
+                "Round 11 P1-1 ({label}): expected {expected_err}, got {err}"
+            );
+            std::fs::write(
+                tmp.join(format!("vms/{r10_id}.json")),
+                serde_json::to_string(&vm_bad).unwrap(),
+            )
+            .unwrap();
+            let res = retirer
+                .advance(
+                    r10_id,
+                    &RetireOptions {
+                        force: false,
+                        skip_drain: true,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(
+                !res.finished && res.code.as_deref() == Some("archive_missing_before_teardown"),
+                "Round 11 P1-1 ({label}): advance must refuse teardown, got {res:?}"
+            );
+        }
+        assert_eq!(
+            rt.teardown_force_seen.lock().len(),
+            teardown_before_r11,
+            "Round 11 P1-1: invalid package type/vm.id must perform ZERO teardown"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

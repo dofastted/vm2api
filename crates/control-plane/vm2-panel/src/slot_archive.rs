@@ -574,16 +574,43 @@ fn archive_dir_lock(dir: &Path) -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-fn read_archive_record_strict(rec_path: &Path) -> Result<Value, String> {
-    let raw = fs::read_to_string(rec_path)
-        .map_err(|e| format!("read {} failed: {e}", rec_path.display()))?;
-    let doc: Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("parse {} failed: {e}", rec_path.display()))?;
+/// Structured archive record error carrying a stable HTTP-safe `code` (ZERO filesystem paths!)
+/// and server-log-only `detail` (`P1-3` + `P2-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveRecordError {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+fn archive_id_of(dir: &Path) -> String {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_owned()
+}
+
+fn parse_valid_iso_ts(s: &str) -> Option<i64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    crate::jscompat_local::parse_iso_ms(trimmed).filter(|&ms| ms > 0)
+}
+
+fn read_archive_record_strict(rec_path: &Path) -> Result<Value, ArchiveRecordError> {
+    let raw = fs::read_to_string(rec_path).map_err(|e| ArchiveRecordError {
+        code: "archive_record_read_failed",
+        detail: format!("read {} failed: {e}", rec_path.display()),
+    })?;
+    let doc: Value = serde_json::from_str(&raw).map_err(|e| ArchiveRecordError {
+        code: "archive_record_corrupt_json",
+        detail: format!("parse {} failed: {e}", rec_path.display()),
+    })?;
     if !doc.is_object() {
-        return Err(format!(
-            "archive record {} is not a JSON object",
-            rec_path.display()
-        ));
+        return Err(ArchiveRecordError {
+            code: "archive_record_not_object",
+            detail: format!("archive record {} is not a JSON object", rec_path.display()),
+        });
     }
     Ok(doc)
 }
@@ -593,19 +620,21 @@ pub struct ArchiveEntry {
     pub slot_id: String,
     pub at_ms: i64,
     pub dir: PathBuf,
-    /// Explicitly represents readable JSON object records (`Ok`) vs unreadable/corrupt archive
-    /// records (`Err`) so callers and retention pruning NEVER confuse an unreadable archive with
-    /// a clean prunable record (`P1-4`).
-    pub record: Result<Value, String>,
+    /// Explicitly represents readable & structurally valid JSON object records (`Ok`) vs
+    /// unreadable/corrupt/invalid archive records (`Err`) so BOTH archive listing endpoints and
+    /// retention pruning share ONE structural validator and NEVER leak filesystem paths (`P1-3`/`P2-2`).
+    pub record: Result<Value, ArchiveRecordError>,
     pub bytes: u64,
 }
 
-/// Structured outcome of [`prune_slot_archives_checked`] (`P1-4` + `P2-2`).
+/// Structured outcome of [`prune_slot_archives_checked`] (`P1-4` + `P2-1` + `P2-2`).
 #[derive(Clone, Debug, Default)]
 pub struct PruneReport {
     pub removed: usize,
     pub freed: u64,
     pub skipped_pending: usize,
+    pub unlink_errors: usize,
+    /// HTTP-safe `"{code}:{archive_id}"` error tokens (NEVER contains internal directory paths).
     pub skipped_errors: Vec<String>,
 }
 
@@ -658,7 +687,8 @@ pub fn list_slot_archive_records(
                 continue;
             };
             let rec_path = path.join("record.json");
-            let record = read_archive_record_strict(&rec_path);
+            let record = read_archive_record_strict(&rec_path)
+                .and_then(|doc| validate_archive_record_for_prune(&doc, &slot_id).map(|_| doc));
             let bytes = dir_size_bytes(&path);
             entries.push(ArchiveEntry {
                 slot_id,
@@ -692,22 +722,27 @@ pub fn slot_archive_usage(root: &Path) -> Value {
     })
 }
 
-/// Validate archive record structure and any `deferred_remote` pending-marker structure (`P1-4`).
+/// Unified structural validator shared across archive listing endpoints AND both retention pruning
+/// passes (`P1-3` + `P1-4`):
+/// - requires valid object matching `expected_slot_id`;
+/// - requires at least one valid parseable retirement timestamp (positive finite `retired_at_ms`
+///   and/or RFC3339/ISO parseable `retired_at`; rejects unparseable strings like `"not-a-date"`!);
+/// - for any non-null `deferred_remote`, validates required `node_id` BEFORE checking `cleared_at`,
+///   and requires `cleared_at` (when present) to be a genuinely parseable RFC3339/ISO timestamp!
 ///
 /// Returns:
-/// - `Ok(true)` if the archive has a valid pending (uncleared) B4 `deferred_remote` marker;
-/// - `Ok(false)` if the record is structurally valid and has NO pending B4 marker;
-/// - `Err(reason)` if the archive record structure is invalid OR if `deferred_remote` is present
-///   and non-null but damaged/indeterminate (e.g. missing `node_id` and missing `cleared_at`) —
-///   retention pruning MUST preserve `Err(_)` entries untouched and surface the error!
+/// - `Ok(true)` if structurally valid with a pending (uncleared) B4 `deferred_remote` marker;
+/// - `Ok(false)` if structurally valid with NO pending B4 marker;
+/// - `Err(ArchiveRecordError)` with stable HTTP-safe `code` (ZERO paths) on any structural error.
 pub fn validate_archive_record_for_prune(
     record: &Value,
     expected_slot_id: &str,
-) -> Result<bool, String> {
+) -> Result<bool, ArchiveRecordError> {
     let Some(obj) = record.as_object() else {
-        return Err(format!(
-            "archive_record_invalid_structure: {expected_slot_id} record is not an object"
-        ));
+        return Err(ArchiveRecordError {
+            code: "archive_record_not_object",
+            detail: format!("{expected_slot_id}: record is not a JSON object"),
+        });
     };
     let doc_slot_id = obj
         .get("slot_id")
@@ -716,20 +751,41 @@ pub fn validate_archive_record_for_prune(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if doc_slot_id != Some(expected_slot_id) {
-        return Err(format!(
-            "archive_record_invalid_structure: expected slot_id={expected_slot_id}, got {doc_slot_id:?}"
-        ));
+        return Err(ArchiveRecordError {
+            code: "archive_record_slot_id_mismatch",
+            detail: format!("expected slot_id={expected_slot_id}, got {doc_slot_id:?}"),
+        });
     }
-    let has_ts = obj.get("retired_at_ms").and_then(Value::as_i64).is_some()
-        || obj
-            .get("retired_at")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-    if !has_ts {
-        return Err(format!(
-            "archive_record_invalid_structure: {expected_slot_id} missing retired_at/retired_at_ms"
-        ));
+    let mut has_valid_ts = false;
+    if let Some(raw_ms) = obj.get("retired_at_ms")
+        && !raw_ms.is_null()
+    {
+        if raw_ms.as_i64().is_some_and(|n| n > 0) {
+            has_valid_ts = true;
+        } else {
+            return Err(ArchiveRecordError {
+                code: "archive_record_invalid_timestamp",
+                detail: format!("{expected_slot_id}: invalid retired_at_ms={raw_ms}"),
+            });
+        }
+    }
+    if let Some(raw_iso) = obj.get("retired_at")
+        && !raw_iso.is_null()
+    {
+        if raw_iso.as_str().and_then(parse_valid_iso_ts).is_some() {
+            has_valid_ts = true;
+        } else {
+            return Err(ArchiveRecordError {
+                code: "archive_record_invalid_timestamp",
+                detail: format!("{expected_slot_id}: unparseable retired_at={raw_iso}"),
+            });
+        }
+    }
+    if !has_valid_ts {
+        return Err(ArchiveRecordError {
+            code: "archive_record_missing_timestamp",
+            detail: format!("{expected_slot_id}: missing retired_at/retired_at_ms"),
+        });
     }
     let mut pending = false;
     for ptr in ["/retire/deferred_remote", "/deferred_remote"] {
@@ -740,29 +796,37 @@ pub fn validate_archive_record_for_prune(
             continue;
         }
         let Some(dr) = v.as_object() else {
-            return Err(format!(
-                "archive_deferred_remote_malformed: {expected_slot_id} {ptr} is not an object"
-            ));
+            return Err(ArchiveRecordError {
+                code: "archive_deferred_remote_malformed",
+                detail: format!("{expected_slot_id}: {ptr} is not an object"),
+            });
         };
-        let cleared = dr
-            .get("cleared_at")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-        if cleared {
-            continue;
-        }
+        // P1-3: Validate required `node_id` BEFORE inspecting `cleared_at`!
         let has_node = dr
             .get("node_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
-        if has_node {
-            pending = true;
-        } else {
-            return Err(format!(
-                "archive_deferred_remote_indeterminate: {expected_slot_id} {ptr} is non-null and uncleared but missing node_id"
-            ));
+        if !has_node {
+            return Err(ArchiveRecordError {
+                code: "archive_deferred_remote_missing_node",
+                detail: format!("{expected_slot_id}: {ptr} missing required node_id"),
+            });
+        }
+        match dr.get("cleared_at") {
+            None | Some(Value::Null) => {
+                pending = true;
+            }
+            Some(raw_cleared) => {
+                if raw_cleared.as_str().and_then(parse_valid_iso_ts).is_none() {
+                    return Err(ArchiveRecordError {
+                        code: "archive_deferred_remote_invalid_cleared_at",
+                        detail: format!(
+                            "{expected_slot_id}: {ptr}.cleared_at is unparseable ({raw_cleared})"
+                        ),
+                    });
+                }
+            }
         }
     }
     Ok(pending)
@@ -783,8 +847,8 @@ pub fn has_pending_deferred_remote(record: &Value) -> bool {
         let cleared = obj
             .get("cleared_at")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
+            .and_then(parse_valid_iso_ts)
+            .is_some();
         if !cleared {
             return true;
         }
@@ -794,7 +858,7 @@ pub fn has_pending_deferred_remote(record: &Value) -> bool {
 
 /// Prune archive directories older than `max_age_days` or exceeding `max_bytes`, returning a
 /// full [`PruneReport`] including any unreadable/corrupt/indeterminate archive errors AND
-/// directory removal failures (`P1-4` + `P2-2`).
+/// directory removal failures with sanitized HTTP-safe error tokens (`P1-3` + `P2-1` + `P2-2`).
 pub fn prune_slot_archives_checked(
     root: &Path,
     now_ms: i64,
@@ -807,15 +871,19 @@ pub fn prune_slot_archives_checked(
     let mut remaining_bytes: u64 = entries.iter().map(|e| e.bytes).sum();
     for entry in entries.drain(..) {
         let over_limit = entry.at_ms < cutoff || remaining_bytes > max_bytes;
+        let archive_id = archive_id_of(&entry.dir);
         let doc = match &entry.record {
             Ok(doc) => doc,
             Err(err) => {
                 tracing::warn!(
                     dir = %entry.dir.display(),
-                    error = %err,
-                    "[slot-archive] keeping unreadable/corrupt archive fail-closed during retention pruning"
+                    code = err.code,
+                    detail = %err.detail,
+                    "[slot-archive] keeping unreadable/corrupt/invalid archive fail-closed during retention pruning"
                 );
-                report.skipped_errors.push(err.clone());
+                report
+                    .skipped_errors
+                    .push(format!("{}:{archive_id}", err.code));
                 continue;
             }
         };
@@ -829,10 +897,13 @@ pub fn prune_slot_archives_checked(
             Err(err) => {
                 tracing::warn!(
                     dir = %entry.dir.display(),
-                    error = %err,
+                    code = err.code,
+                    detail = %err.detail,
                     "[slot-archive] keeping structurally invalid/indeterminate archive fail-closed during retention pruning"
                 );
-                report.skipped_errors.push(err);
+                report
+                    .skipped_errors
+                    .push(format!("{}:{archive_id}", err.code));
                 continue;
             }
             Ok(false) => {}
@@ -847,10 +918,13 @@ pub fn prune_slot_archives_checked(
                 Err(err) => {
                     tracing::warn!(
                         dir = %entry.dir.display(),
-                        error = %err,
+                        code = err.code,
+                        detail = %err.detail,
                         "[slot-archive] keeping archive fail-closed: recheck read/parse failed before prune"
                     );
-                    report.skipped_errors.push(err);
+                    report
+                        .skipped_errors
+                        .push(format!("{}:{archive_id}", err.code));
                     continue;
                 }
             };
@@ -862,10 +936,13 @@ pub fn prune_slot_archives_checked(
                 Err(err) => {
                     tracing::warn!(
                         dir = %entry.dir.display(),
-                        error = %err,
+                        code = err.code,
+                        detail = %err.detail,
                         "[slot-archive] keeping archive fail-closed: recheck validation failed before prune"
                     );
-                    report.skipped_errors.push(err);
+                    report
+                        .skipped_errors
+                        .push(format!("{}:{archive_id}", err.code));
                     continue;
                 }
                 Ok(false) => {}
@@ -877,9 +954,15 @@ pub fn prune_slot_archives_checked(
                     remaining_bytes = remaining_bytes.saturating_sub(entry.bytes);
                 }
                 Err(e) => {
-                    let msg = format!("remove {} failed: {e}", entry.dir.display());
-                    tracing::warn!(dir = %entry.dir.display(), error = %e, "[slot-archive] failed to remove pruned archive directory");
-                    report.skipped_errors.push(msg);
+                    tracing::warn!(
+                        dir = %entry.dir.display(),
+                        error = %e,
+                        "[slot-archive] failed to remove pruned archive directory"
+                    );
+                    report.unlink_errors += 1;
+                    report
+                        .skipped_errors
+                        .push(format!("archive_remove_failed:{archive_id}"));
                 }
             }
         }
@@ -914,7 +997,8 @@ pub fn list_deferred_remote_records(archive_root: &Path) -> Vec<Value> {
         if obj
             .get("cleared_at")
             .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
+            .and_then(parse_valid_iso_ts)
+            .is_some()
         {
             continue;
         }
@@ -1241,6 +1325,70 @@ mod tests {
         )
         .unwrap();
 
+        // Round 11 P1-3:
+        // (a) Missing `node_id` + `"cleared_at":"broken"` -> preserved untouched & flagged invalid!
+        // (b) Arbitrary unparseable `"retired_at":"not-a-date"` -> preserved untouched & flagged invalid!
+        let bad_cleared = archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-bad-cleared", "node_id": "node-1" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-bad-cleared" } }),
+            None,
+            &json!({ "run_id": "run-badclear" }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+        fs::write(
+            bad_cleared.dir.join("record.json"),
+            serde_json::to_vec(&json!({
+                "slot_id": "vm-bad-cleared",
+                "retired_at_ms": old_ts,
+                "deferred_remote": { "cleared_at": "broken" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let bad_retired_at = archive_slot_from_package(
+            &tmp,
+            &json!({ "id": "vm-bad-date", "node_id": "node-1" }),
+            &json!({ "type": "vm2api-vm-package", "version": 2, "vm": { "id": "vm-bad-date" } }),
+            None,
+            &json!({ "run_id": "run-baddate" }),
+            false,
+            old_ts,
+        )
+        .unwrap();
+        fs::write(
+            bad_retired_at.dir.join("record.json"),
+            serde_json::to_vec(&json!({
+                "slot_id": "vm-bad-date",
+                "retired_at": "not-a-date"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let listed_before = list_slot_archive_records(&root, true, 0);
+        let find_listed = |sid: &str| {
+            listed_before
+                .iter()
+                .find(|e| e.slot_id == sid)
+                .unwrap_or_else(|| panic!("missing listed entry {sid}"))
+        };
+        assert_eq!(
+            find_listed("vm-bad-cleared")
+                .record
+                .as_ref()
+                .unwrap_err()
+                .code,
+            "archive_deferred_remote_missing_node"
+        );
+        assert_eq!(
+            find_listed("vm-bad-date").record.as_ref().unwrap_err().code,
+            "archive_record_invalid_timestamp"
+        );
+
         let now_ms = 1_800_000_000_000i64;
         let report = prune_slot_archives_checked(&root, now_ms, 1, 0);
         assert_eq!(
@@ -1248,11 +1396,20 @@ mod tests {
             "only cleared structurally valid archive may be pruned"
         );
         assert_eq!(report.skipped_pending, 1);
+        assert_eq!(report.unlink_errors, 0);
         assert!(
-            report.skipped_errors.len() >= 3,
-            "P1-4: corrupt JSON, damaged deferred_remote, and invalid structure must ALL be reported: {:?}",
+            report.skipped_errors.len() >= 5,
+            "P1-3/P1-4: corrupt JSON, damaged deferred_remote, missing ts, bad cleared_at, and unparseable retired_at must ALL be reported: {:?}",
             report.skipped_errors
         );
+        // Round 11 P2-2: ZERO internal filesystem paths in `report.skipped_errors`!
+        let tmp_str = tmp.to_string_lossy().to_string();
+        for tok in &report.skipped_errors {
+            assert!(
+                !tok.contains(&tmp_str) && !tok.contains('/'),
+                "Round 11 P2-2: skipped_errors token must not leak filesystem paths: {tok}"
+            );
+        }
         assert!(
             pending.dir.exists(),
             "P1-4: pending B4 archive must be retained through age & size pruning"
@@ -1268,6 +1425,14 @@ mod tests {
         assert!(
             bad_struct.dir.exists(),
             "Round 10 P1-4: structurally invalid archive record must be preserved fail-closed"
+        );
+        assert!(
+            bad_cleared.dir.exists(),
+            "Round 11 P1-3: missing node_id + cleared_at=broken must be preserved fail-closed"
+        );
+        assert!(
+            bad_retired_at.dir.exists(),
+            "Round 11 P1-3: unparseable retired_at='not-a-date' must be preserved fail-closed"
         );
         assert!(
             !cleared.dir.exists(),

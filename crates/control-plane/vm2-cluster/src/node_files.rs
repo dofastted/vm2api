@@ -113,18 +113,35 @@ pub fn prepare_remote_dir_script(
         "set -eu; umask 077; \
          LOCK={lock}; GEN={gen_q}; MF={mf}; MT={mt}; command -v flock >/dev/null 2>&1 || {{ echo LOCK_UNAVAILABLE >&2; exit 1; }}; \
          mkdir -p \"$(dirname \"$LOCK\")\"; exec 9>\"$LOCK\"; flock -w 15 9; \
+         if [ -L \"$MF\" ]; then echo MARKER_NOT_FILE >&2; exit 1; fi; \
          if [ -e \"$MF\" ]; then \
-           if [ ! -f \"$MF\" ] || [ -L \"$MF\" ]; then echo MARKER_NOT_FILE >&2; exit 1; fi; \
-           set +e; ACT=$(tr -d '\\r\\n' < \"$MF\" 2>/dev/null); RC=$?; set -e; \
-           if [ \"$RC\" -ne 0 ]; then echo MARKER_UNREADABLE >&2; exit 1; fi; \
+           if [ ! -f \"$MF\" ]; then echo MARKER_NOT_FILE >&2; exit 1; fi; \
+           if [ ! -r \"$MF\" ]; then echo MARKER_UNREADABLE >&2; exit 1; fi; \
+           CR=$(printf '\\r'); ACT=''; EXTRA=''; R1=99; \
+           set +e; \
+           {{ IFS= read -r ACT; R1=$?; if [ \"$R1\" -eq 0 ]; then if IFS= read -r EXTRA || [ -n \"$EXTRA\" ]; then R1=2; fi; fi; }} <\"$MF\"; \
+           set -e; \
+           if [ \"$R1\" -eq 99 ]; then echo MARKER_UNREADABLE >&2; exit 1; fi; \
+           if [ \"$R1\" -eq 2 ]; then echo MARKER_MULTILINE >&2; exit 1; fi; \
+           ACT=\"${{ACT%$CR}}\"; \
+           case \"$ACT\" in *\"$CR\"*) echo MARKER_MULTILINE >&2; exit 1 ;; esac; \
            if [ -z \"$ACT\" ]; then echo MARKER_EMPTY >&2; exit 1; fi; \
            if [ -z \"$GEN\" ]; then printf 'MARKER_UNVERIFIABLE:%s\\n' \"$ACT\" >&2; exit 1; fi; \
            if [ \"$ACT\" != \"$GEN\" ]; then printf 'MARKER_MISMATCH:%s\\n' \"$ACT\" >&2; exit 1; fi; \
          fi; \
          mkdir -p {roots} {bin_dir} && chmod 700 {d} {roots} && chmod 755 {bin_dir}{chown} && {{ {private_script} :; }} && \
+         if [ -L \"$MF\" ]; then echo MARKER_NOT_FILE >&2; exit 1; fi; \
+         if [ -L \"$MT\" ]; then rm -f \"$MT\"; fi; \
          if [ -n \"$GEN\" ]; then \
+           BOUND_GEN=\"$GEN\"; \
            if [ ! -e \"$MF\" ]; then printf '%s\\n' \"$GEN\" > \"$MT\" && chmod 600 \"$MT\" && mv -f \"$MT\" \"$MF\"; fi; \
-         elif [ ! -e \"$MF\" ]; then NEW_GEN=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || date +%s%N); printf '%s\\n' \"$NEW_GEN\" > \"$MT\" && chmod 600 \"$MT\" && mv -f \"$MT\" \"$MF\"; fi",
+         elif [ ! -e \"$MF\" ]; then \
+           BOUND_GEN=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || date +%s%N); \
+           printf '%s\\n' \"$BOUND_GEN\" > \"$MT\" && chmod 600 \"$MT\" && mv -f \"$MT\" \"$MF\"; \
+         else \
+           echo MARKER_UNVERIFIABLE >&2; exit 1; \
+         fi; \
+         printf 'BOUND_GEN:%s\\n' \"$BOUND_GEN\"",
         lock = shell_quote(&lock_path),
         d = shell_quote(dir),
         mf = shell_quote(&marker_file),
@@ -133,13 +150,14 @@ pub fn prepare_remote_dir_script(
 }
 
 /// Lightweight check verifying that the remote slot directory's durable generation marker still
-/// exists (and matches `generation` when provided) before reusing a [`Prepared`] cache hit (`P1-4`).
+/// exists and matches `generation` before reusing a [`Prepared`] cache hit (`P1-4` / `P1-2`).
 ///
 /// Explicitly exits non-zero with distinct status codes & stdout tokens on every non-MATCH path:
-/// - `0` / `MATCH`: regular marker exists and matches `generation` (or non-empty if none given);
-/// - `2` / `ABSENT`: marker file does not exist;
+/// - `0` / `MATCH`: single-line regular non-symlink marker exists and matches `generation`;
+/// - `2` / `ABSENT`: marker file does not exist (and is not a dangling symlink);
 /// - `3` / `MISMATCH:<actual>`: marker exists with a DIFFERENT generation (NEVER overwrite!);
-/// - `4` / `ERR_*`: non-regular file, symlink, unreadable, or empty marker (fail closed).
+/// - `4` / `ERR_*`: symlink (including dangling), non-regular file, unreadable, multi-line,
+///   empty marker, or missing expected generation (fail closed).
 pub fn verify_remote_dir_marker_script(dir: &str, generation: Option<&str>) -> String {
     let marker_file = format!(
         "{}/{}",
@@ -149,21 +167,30 @@ pub fn verify_remote_dir_marker_script(dir: &str, generation: Option<&str>) -> S
     let gen_q = shell_quote(generation.map(str::trim).unwrap_or(""));
     format!(
         "set -eu; GEN={gen_q}; MF={mf}; \
+         if [ -L \"$MF\" ]; then echo ERR_NOT_FILE; exit 4; fi; \
          if [ ! -e \"$MF\" ]; then echo ABSENT; exit 2; fi; \
-         if [ ! -f \"$MF\" ] || [ -L \"$MF\" ]; then echo ERR_NOT_FILE; exit 4; fi; \
-         set +e; ACT=$(tr -d '\\r\\n' < \"$MF\" 2>/dev/null); RC=$?; set -e; \
-         if [ \"$RC\" -ne 0 ]; then echo ERR_READ; exit 4; fi; \
+         if [ ! -f \"$MF\" ]; then echo ERR_NOT_FILE; exit 4; fi; \
+         if [ ! -r \"$MF\" ]; then echo ERR_READ; exit 4; fi; \
+         CR=$(printf '\\r'); ACT=''; EXTRA=''; R1=99; \
+         set +e; \
+         {{ IFS= read -r ACT; R1=$?; if [ \"$R1\" -eq 0 ]; then if IFS= read -r EXTRA || [ -n \"$EXTRA\" ]; then R1=2; fi; fi; }} <\"$MF\"; \
+         set -e; \
+         if [ \"$R1\" -eq 99 ]; then echo ERR_READ; exit 4; fi; \
+         if [ \"$R1\" -eq 2 ]; then echo ERR_MULTILINE; exit 4; fi; \
+         ACT=\"${{ACT%$CR}}\"; \
+         case \"$ACT\" in *\"$CR\"*) echo ERR_MULTILINE; exit 4 ;; esac; \
          if [ -z \"$ACT\" ]; then echo ERR_EMPTY; exit 4; fi; \
-         if [ -n \"$GEN\" ] && [ \"$ACT\" != \"$GEN\" ]; then printf 'MISMATCH:%s\\n' \"$ACT\"; exit 3; fi; \
+         if [ -z \"$GEN\" ]; then printf 'ERR_NO_GEN:%s\\n' \"$ACT\"; exit 4; fi; \
+         if [ \"$ACT\" != \"$GEN\" ]; then printf 'MISMATCH:%s\\n' \"$ACT\"; exit 3; fi; \
          echo MATCH",
         mf = shell_quote(&marker_file),
     )
 }
 
-/// `prepared` WeakMap: slot dirs already prepared on one connection.
+/// `prepared` WeakMap: slot dirs already prepared on one connection (`key -> bound generation`).
 #[derive(Default)]
 pub struct Prepared {
-    done: Mutex<HashMap<u64, BTreeSet<String>>>,
+    done: Mutex<HashMap<u64, HashMap<String, String>>>,
 }
 
 impl Prepared {
@@ -176,17 +203,20 @@ impl Prepared {
         root_owner: Option<Owner>,
         generation: Option<&str>,
     ) -> ClusterResult<()> {
-        let key = format!("{vm_id}:{}", generation.map(str::trim).unwrap_or(""));
-        let cached = self
+        let req_gen = generation.map(str::trim).filter(|g| !g.is_empty());
+        let key = format!("{vm_id}:{}", req_gen.unwrap_or(""));
+        let cached_gen = self
             .done
             .lock()
             .get(&s.conn_id())
-            .is_some_and(|d| d.contains(&key));
-        if cached {
-            // P1-4 (N2): Confirm the remote marker still exists and matches before accepting a
-            // cache hit; clearly distinguish `ABSENT` (re-prepare) from `MISMATCH` / `ERR`
-            // (fail closed — NEVER overwrite a newer generation marker G2 with stale cached G1!).
-            let verify_script = verify_remote_dir_marker_script(dir, generation);
+            .and_then(|d| d.get(&key))
+            .cloned();
+        if let Some(bound_gen) = cached_gen {
+            // P1-4 (N2) + P1-2: Always verify the EXACT bound generation (including generations
+            // minted on an initial empty-generation prepare!) before accepting a cache hit; clearly
+            // distinguish `ABSENT` (re-prepare) from `MISMATCH` / `ERR_*` (fail closed — NEVER
+            // overwrite a newer generation marker G2 with a stale cache entry!).
+            let verify_script = verify_remote_dir_marker_script(dir, Some(&bound_gen));
             let res = exec_collect(
                 s,
                 &format!("sh -c {}", shell_quote(&verify_script)),
@@ -226,14 +256,40 @@ impl Prepared {
                 ));
             }
         }
-        run_remote(
+        let stdout = run_remote(
             s,
             &prepare_remote_dir_script(dir, root_owner, generation),
             Some(Duration::from_millis(20_000)),
             None,
         )
         .await?;
-        self.done.lock().entry(s.conn_id()).or_default().insert(key);
+        let bound_gen = stdout
+            .lines()
+            .rev()
+            .find_map(|l| l.trim().strip_prefix("BOUND_GEN:"))
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .ok_or_else(|| {
+                ClusterError::new(
+                    502,
+                    "remote_dir_marker_verify_failed",
+                    "远端槽目录初始化未返回有效世代标记，拒绝缓存",
+                )
+            })?;
+        if let Some(expected) = req_gen
+            && bound_gen != expected
+        {
+            return Err(ClusterError::new(
+                409,
+                "remote_dir_generation_mismatch",
+                format!("远端槽目录绑定世代（{bound_gen}）与请求世代（{expected}）不匹配"),
+            ));
+        }
+        self.done
+            .lock()
+            .entry(s.conn_id())
+            .or_default()
+            .insert(key, bound_gen.to_owned());
         Ok(())
     }
 
@@ -241,7 +297,7 @@ impl Prepared {
     pub fn forget(&self, conn_id: u64, vm_id: &str) {
         let prefix = format!("{vm_id}:");
         if let Some(d) = self.done.lock().get_mut(&conn_id) {
-            d.retain(|k| !k.starts_with(&prefix));
+            d.retain(|k, _| !k.starts_with(&prefix));
         }
     }
 
@@ -250,7 +306,7 @@ impl Prepared {
         let prefix = format!("{vm_id}:");
         let mut guard = self.done.lock();
         for d in guard.values_mut() {
-            d.retain(|k| !k.starts_with(&prefix));
+            d.retain(|k, _| !k.starts_with(&prefix));
         }
     }
 }
@@ -1620,6 +1676,119 @@ mod kvm_fp_tests {
             String::from_utf8_lossy(&no_gen_out.stderr).contains("MARKER_UNVERIFIABLE:gen-2"),
             "expected MARKER_UNVERIFIABLE:gen-2 stderr, got: {}",
             String::from_utf8_lossy(&no_gen_out.stderr)
+        );
+
+        // 5. Round 11 P1-2: Dangling symlinks BEFORE `-e`, multi-line marker rejection, AND
+        //    bound-generation enforcement on cache hit after empty-generation init!
+        // (a) Dangling symlink rejected for BOTH `G1` and empty generation (symlink untouched)!
+        let dangle_slot = root.join("slot-dangle");
+        std::fs::create_dir_all(&dangle_slot).unwrap();
+        let dangle_marker = dangle_slot.join(crate::remote_slot::REMOTE_SLOT_GEN_FILE);
+        let nonexistent_target = root.join("does-not-exist-target");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&nonexistent_target, &dangle_marker).unwrap();
+        for gen_arg in [Some("G1"), None] {
+            let sc = prepare_remote_dir_script(&dangle_slot.to_string_lossy(), None, gen_arg);
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&sc)
+                .output()
+                .unwrap();
+            assert!(
+                !out.status.success(),
+                "Round 11 P1-2: dangling symlink must fail cold script for gen={gen_arg:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("MARKER_NOT_FILE"),
+                "expected MARKER_NOT_FILE for dangling symlink, got: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let meta = std::fs::symlink_metadata(&dangle_marker).unwrap();
+            assert!(
+                meta.file_type().is_symlink(),
+                "Round 11 P1-2: dangling symlink must remain untouched"
+            );
+            assert_eq!(
+                std::fs::read_link(&dangle_marker).unwrap(),
+                nonexistent_target
+            );
+        }
+        let dangle_verify =
+            verify_remote_dir_marker_script(&dangle_slot.to_string_lossy(), Some("G1"));
+        let dv_out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&dangle_verify)
+            .output()
+            .unwrap();
+        assert_eq!(dv_out.status.code(), Some(4));
+        assert_eq!(
+            String::from_utf8_lossy(&dv_out.stdout).trim(),
+            "ERR_NOT_FILE"
+        );
+
+        // (b) Multi-line `"G\n1\n"` rejected on BOTH cold and cache-check paths (never collapsed
+        //     into `"G1"` via `tr -d`!)
+        let ml_slot = root.join("slot-multiline");
+        std::fs::create_dir_all(&ml_slot).unwrap();
+        let ml_marker = ml_slot.join(crate::remote_slot::REMOTE_SLOT_GEN_FILE);
+        std::fs::write(&ml_marker, b"G\n1\n").unwrap();
+        let ml_cold = prepare_remote_dir_script(&ml_slot.to_string_lossy(), None, Some("G1"));
+        let ml_cold_out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&ml_cold)
+            .output()
+            .unwrap();
+        assert!(
+            !ml_cold_out.status.success(),
+            "Round 11 P1-2: multi-line marker must fail cold script"
+        );
+        assert!(
+            String::from_utf8_lossy(&ml_cold_out.stderr).contains("MARKER_MULTILINE"),
+            "expected MARKER_MULTILINE, got: {}",
+            String::from_utf8_lossy(&ml_cold_out.stderr)
+        );
+        let ml_verify = verify_remote_dir_marker_script(&ml_slot.to_string_lossy(), Some("G1"));
+        let ml_verify_out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&ml_verify)
+            .output()
+            .unwrap();
+        assert_eq!(ml_verify_out.status.code(), Some(4));
+        assert_eq!(
+            String::from_utf8_lossy(&ml_verify_out.stdout).trim(),
+            "ERR_MULTILINE"
+        );
+
+        // (c) Empty-generation init binds its generated token in cache; cache hit verifies that
+        //     exact bound token and REJECTS a marker replaced with `G2`!
+        let empty_init_slot = root.join("slot-empty-gen-init");
+        let empty_init_s = empty_init_slot.to_string_lossy().to_string();
+        let empty_init_marker = empty_init_slot.join(crate::remote_slot::REMOTE_SLOT_GEN_FILE);
+        prepared
+            .ensure(&sess, &empty_init_s, "slot-empty-gen-init", None, None)
+            .await
+            .expect("empty-gen cold init on fresh dir must succeed");
+        let minted = std::fs::read_to_string(&empty_init_marker)
+            .unwrap()
+            .trim()
+            .to_owned();
+        assert!(!minted.is_empty());
+        // Cache hit while marker still matches minted generation succeeds!
+        prepared
+            .ensure(&sess, &empty_init_s, "slot-empty-gen-init", None, None)
+            .await
+            .expect("cache hit with unchanged minted generation must succeed");
+        // Replace marker with `G2` -> cache hit MUST fail closed with generation mismatch!
+        std::fs::write(&empty_init_marker, "G2\n").unwrap();
+        let replaced_err = prepared
+            .ensure(&sess, &empty_init_s, "slot-empty-gen-init", None, None)
+            .await
+            .expect_err("Round 11 P1-2: cache hit after empty-gen init must reject G2 replacement");
+        assert_eq!(replaced_err.code, "remote_dir_generation_mismatch");
+        assert_eq!(
+            std::fs::read_to_string(&empty_init_marker).unwrap().trim(),
+            "G2",
+            "G2 marker must remain untouched"
         );
 
         let _ = std::fs::remove_dir_all(&root);
