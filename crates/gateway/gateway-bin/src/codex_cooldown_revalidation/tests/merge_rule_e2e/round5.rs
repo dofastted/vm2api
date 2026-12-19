@@ -28,6 +28,18 @@ fn stream_frame(tap: &mut CodexRateLimitTap, limits: Value) {
     tap.observe(format!("event: response\ndata: {frame}\n\n").as_bytes());
 }
 
+/// A standby: booted from the records committed at that moment and seeded like a restart.
+fn boot_standby(
+    vm: &Value,
+    persisted: Option<&Value>,
+    now: u64,
+) -> (Arc<SchedulerEngine>, Arc<scheduler_core::ManualClock>) {
+    let (engine, clock) = boot_codex_engine_from_records(vm, persisted);
+    clock.set(now);
+    seed_scheduler_from_codex_slots(&engine, [(vm.clone(), persisted.cloned())], now as i64);
+    (Arc::new(engine), clock)
+}
+
 fn drain(rx: &mut Receiver<CodexRuntimePersistEvent>) -> Vec<CodexRuntimePersistEvent> {
     std::iter::from_fn(|| rx.try_recv().ok()).collect()
 }
@@ -59,6 +71,9 @@ enum Event {
     Gate,
     FutureSample(u64, bool),
     Restart,
+    /// The standby boots now from the committed disk and row (no time passes).
+    StandbyBoot,
+    /// The standby, which never saw the leader's traffic, takes over through the reseed.
     Promotion,
 }
 
@@ -154,6 +169,7 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
     write_vm(&root, &vm);
     let (engine, mut clock) = boot_codex_engine_from_records(&vm, None);
     let mut engine = Arc::new(engine);
+    let (mut standby, mut standby_clock) = boot_standby(&vm, None, CLOCK_T0);
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     let mut stream = None;
     let mut row: Option<CodexSlotRuntimeRecord> = None;
@@ -166,12 +182,13 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         if i > 0
             && !matches!(
                 event,
-                TiedPassive | TiedProbe | TiedCreditFrame | Tick | SwitchParked
+                TiedPassive | TiedProbe | TiedCreditFrame | Tick | SwitchParked | StandbyBoot
             )
         {
             now += 1000;
         }
         clock.set(now);
+        standby_clock.set(now);
         writer.set(now as i64);
         let pct = (seed.wrapping_mul(31) + i as u64 * 17) % 98 + 2;
         let mut values = [None; 5];
@@ -387,7 +404,7 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
                 log.clear();
                 disk_log.clear();
             }
-            Restart | Promotion | Tick => {}
+            Restart | Promotion | Tick | StandbyBoot => {}
         }
         let passive = matches!(
             event,
@@ -405,6 +422,7 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
             // A control-plane read can see just the same-ms probe before the batch commits.
             control_plane_tick(&engine, &vm, None);
             control_plane_tick(&engine, &vm, persisted.as_ref());
+            control_plane_tick(&standby, &vm, persisted.as_ref());
         }
         if let Some(saved) = &row {
             let owner = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm);
@@ -433,13 +451,25 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         } else {
             assert_eq!(expected, [None; 5], "{context} missing row");
         }
-        if matches!(event, Restart | Switch | SwitchParked | Promotion) {
-            if !matches!(event, Promotion) {
-                let (boot, boot_clock) = boot_codex_engine_from_records(&vm, persisted.as_ref());
-                (engine, clock) = (Arc::new(boot), boot_clock);
-                clock.set(now);
-            }
+        if matches!(event, Restart | Switch | SwitchParked) {
+            let (boot, boot_clock) = boot_codex_engine_from_records(&vm, persisted.as_ref());
+            (engine, clock) = (Arc::new(boot), boot_clock);
+            clock.set(now);
             seed_scheduler_from_codex_slots(&engine, [(vm.clone(), persisted.clone())], now as i64);
+        }
+        if matches!(event, Promotion) {
+            seed_scheduler_from_codex_slots(
+                &standby,
+                [(vm.clone(), persisted.clone())],
+                now as i64,
+            );
+            (engine, clock) = (Arc::clone(&standby), Arc::clone(&standby_clock));
+        }
+        if matches!(
+            event,
+            Restart | Switch | SwitchParked | Promotion | StandbyBoot
+        ) {
+            (standby, standby_clock) = boot_standby(&vm, persisted.as_ref(), now);
         }
         let view =
             vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, persisted.as_ref(), now as f64);
@@ -551,6 +581,27 @@ async fn database() -> Option<vm2_store::Store> {
     }
 }
 
+/// #4663 review P1-2: the standby seeded the probe's spendable credits; the leader then took a
+/// same-ms passive "none spendable" frame and committed it. Promotion must agree with a cold start.
+#[tokio::test]
+async fn review_promotion_credit() {
+    let _guard = PG_SLOT.lock().await;
+    run(
+        10008,
+        &[
+            Gate,
+            CreditProbe,
+            StandbyBoot,
+            TiedCreditFrame,
+            Tick,
+            Promotion,
+            Restart,
+        ],
+        database().await.as_ref(),
+    )
+    .await;
+}
+
 /// #4663 review P1-1: a stream's later 7d-only event carries its stale same-ms 5h reading.
 #[tokio::test]
 async fn review_stream_tie() {
@@ -617,6 +668,32 @@ async fn reset_only_retains_usage_across_seed() {
 #[tokio::test]
 async fn mixed_custom_frame_keeps_standard_windows() {
     run(10003, &[Passive, Custom, Restart], None).await;
+}
+
+/// #4663 review P1-2, the other half: a same-ms seed replaces a held official copy but not a
+/// passive frame this node took itself and has not flushed yet.
+#[test]
+fn seed_tie_keeps_unflushed_local_passive() {
+    let (root, store) = temp_vm_store("round5-unflushed");
+    let vm = codex_vm_with_account("fake-b");
+    write_vm(&root, &vm);
+    let (disk, row, _) = persist_probe_answer_for_test(
+        &store,
+        "vm-test",
+        &wham_payload(CLOCK_T0, Some(100.0), Some(40.0), Some((true, false))),
+        CLOCK_T0 as i64,
+        CLOCK_T0 as i64,
+        None,
+    );
+    std::fs::remove_dir_all(root).unwrap();
+    let (disk, row) = (disk.unwrap(), Some(serde_json::to_value(row).unwrap()));
+    let (engine, _) = boot_codex_engine_from_records(&disk, row.as_ref());
+    seed_scheduler_from_codex_slots(&engine, [(disk.clone(), row.clone())], CLOCK_T0 as i64);
+    assert_eq!(live_spendable(&engine), Some(true));
+    push_traffic_headers(&engine, &credits_headers("false", "false"));
+    seed_scheduler_from_codex_slots(&engine, [(disk, row)], CLOCK_T0 as i64);
+    assert_eq!(live_spendable(&engine), Some(false));
+    assert!(gate_reached(&engine));
 }
 
 #[test]
@@ -827,7 +904,7 @@ async fn deterministic_quota_interleavings() {
                 Restart,
                 FutureSample(0, true),
             ]);
-            events.extend([CreditProbe, TiedCreditFrame, Tick]);
+            events.extend([CreditProbe, StandbyBoot, TiedCreditFrame, Tick, Promotion]);
             events.extend_from_slice(&block[split..]);
         }
         run(seed, &events, pg.as_ref()).await;
