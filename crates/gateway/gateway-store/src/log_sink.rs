@@ -8,7 +8,7 @@ use crate::models::{
 };
 use crate::observability::{
     LIVE_RECENT_MAX_ENTRIES, LIVE_RECENT_REQ_PREFIX, LIVE_RECENT_TRIM_INTERVAL_MS,
-    LIVE_RECENT_TTL_MS, LIVE_RECENT_ZSET_KEY, LiveRecentEntry, format_live_recent_from_usage_log,
+    LIVE_RECENT_TTL_MS, LIVE_RECENT_ZSET_KEY, live_recent_row,
 };
 use crate::traits::LogSink;
 use async_trait::async_trait;
@@ -791,7 +791,7 @@ fn normalize_session_key(raw: Option<&str>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u64) -> String {
+fn live_inflight_row(req_id: &str, meta: &InflightMeta, started_at_ms: u64) -> serde_json::Value {
     let created_at = ms_to_iso(started_at_ms);
     let phase = if meta.phase.is_empty() {
         "routing"
@@ -848,7 +848,10 @@ fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u
             "active_provider": serde_json::Value::Null,
         }
     })
-    .to_string()
+}
+
+fn format_live_inflight_json(req_id: &str, meta: &InflightMeta, started_at_ms: u64) -> String {
+    live_inflight_row(req_id, meta, started_at_ms).to_string()
 }
 
 fn schedule_stale_finishes(
@@ -924,6 +927,7 @@ pub struct GatewayLogSink {
     max_debug_bytes: usize,
     queues: Mutex<Queues>,
     inflight: DashMap<CompactString, InflightMeta>,
+    pub panel_recent: OnceLock<PanelRecent>,
     live_sync: Mutex<LiveSyncState>,
     live_wake: Notify,
     live_flush_lock: tokio::sync::Mutex<()>,
@@ -934,6 +938,9 @@ pub struct GatewayLogSink {
     closing: AtomicBool,
     closed: AtomicBool,
 }
+
+pub type PanelRecent =
+    Box<dyn Fn(&str, &serde_json::Map<String, serde_json::Value>, u64) + Send + Sync>;
 
 impl GatewayLogSink {
     pub fn new(db: StoreDatabase, config: LogSinkConfig) -> Arc<Self> {
@@ -961,6 +968,7 @@ impl GatewayLogSink {
                 merges: VecDeque::new(),
             }),
             inflight: DashMap::new(),
+            panel_recent: OnceLock::new(),
             live_sync: Mutex::new(LiveSyncState::default()),
             live_wake: Notify::new(),
             live_flush_lock: tokio::sync::Mutex::new(()),
@@ -1642,6 +1650,13 @@ impl GatewayLogSink {
         self.inflight.iter().map(|e| e.value().clone()).collect()
     }
 
+    pub fn panel_inflight(&self) -> Vec<serde_json::Value> {
+        self.inflight
+            .iter()
+            .map(|entry| live_inflight_row(entry.key(), entry.value(), entry.started_at_ms))
+            .collect()
+    }
+
     async fn run_flush_loop(self: Arc<Self>) {
         let mut consecutive_failures: u32 = 0;
         loop {
@@ -1845,16 +1860,24 @@ impl GatewayLogSink {
         self.counters.live_recent_enqueued.load(Ordering::Relaxed)
     }
 
-    fn enqueue_live_recent_entry(&self, entry: LiveRecentEntry) {
-        let req_id = entry.request_id;
-        if req_id.trim().is_empty() || entry.payload_json.is_empty() {
+    fn enqueue_live_recent_entry(
+        &self,
+        (req_id, completed_at_ms, summary): (
+            String,
+            u64,
+            serde_json::Map<String, serde_json::Value>,
+        ),
+    ) {
+        if let Some(publish) = self.panel_recent.get() {
+            publish(&req_id, &summary, completed_at_ms);
+        }
+        if self.cache.is_none() {
             return;
         }
         self.counters
             .live_recent_enqueued
             .fetch_add(1, Ordering::Relaxed);
-        let completed_at_ms = entry.completed_at_ms;
-        let payload_json = entry.payload_json;
+        let payload_json = serde_json::Value::Object(summary).to_string();
         let should_wake_live = {
             let mut state = self.live_sync.lock();
             if let Some(LiveInflightOp::Finish { recent, .. }) = state.pending.get_mut(&req_id) {
@@ -1889,10 +1912,10 @@ impl LogSink for GatewayLogSink {
             self.counters.dropped_usage.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let recent_bridge = if self.cache.is_some()
+        let recent_bridge = if (self.cache.is_some() || self.panel_recent.get().is_some())
             && (!row.request_id.trim().is_empty() || !row.id.trim().is_empty())
         {
-            Some(format_live_recent_from_usage_log(&row, current_time_ms()))
+            Some(live_recent_row(&row, current_time_ms()))
         } else {
             None
         };
@@ -1921,13 +1944,15 @@ impl LogSink for GatewayLogSink {
     }
 
     fn record_live_recent(&self, row: &UsageLogRow, completed_at_ms: u64) {
-        if self.cache.is_none() || self.closed.load(Ordering::Acquire) {
+        if (self.cache.is_none() && self.panel_recent.get().is_none())
+            || self.closed.load(Ordering::Acquire)
+        {
             return;
         }
         if row.request_id.trim().is_empty() && row.id.trim().is_empty() {
             return;
         }
-        self.enqueue_live_recent_entry(format_live_recent_from_usage_log(row, completed_at_ms));
+        self.enqueue_live_recent_entry(live_recent_row(row, completed_at_ms));
     }
 
     fn enqueue_attempt(&self, row: RequestAttemptRow) {

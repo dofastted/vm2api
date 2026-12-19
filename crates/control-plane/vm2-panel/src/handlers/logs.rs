@@ -18,7 +18,9 @@ use axum::response::Response;
 use axum::routing::{MethodRouter, get};
 use http::StatusCode;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
+use vm2_store::usage_logs_view::{Filters, SessionFilter, UsageLogsView};
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![(Method::Get, "/api/panel/usage-logs", get(usage_logs))]
@@ -51,13 +53,53 @@ async fn usage_logs(
     }
 }
 
+pub(super) async fn session_context(
+    d: &UsageDeps,
+    view: &UsageLogsView,
+    filters: &Filters,
+    fetch: usize,
+    now: i64,
+) -> vm2_store::Result<(SessionFilter, Vec<Value>, HashSet<String>)> {
+    let owner = filters
+        .get("owner_user_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    // A mapping can live outside the first page, including on cursor reads. Only
+    // the first page displays live rows, but all pages need the same PG predicate.
+    let live = if SessionFilter::from_filters(filters).active() {
+        d.live.list_live_and_recent(usize::MAX, true, now)
+    } else if fetch > 0 {
+        d.live.list_live_and_recent(fetch, true, now)
+    } else {
+        Vec::new()
+    };
+    let (sessions, keys) = tokio::join!(view.resolve_sessions(filters), async {
+        match owner {
+            Some(o) if !live.is_empty() => crate::handlers::usage_logs::owner_key_ids(d, o)
+                .await
+                .into_iter()
+                .collect(),
+            _ => HashSet::new(),
+        }
+    });
+    let mut sessions = sessions?;
+    if sessions.active() {
+        for row in &live {
+            if crate::live_logs::entry_belongs_to_owner(row, owner, &keys) {
+                sessions.learn(row);
+            }
+        }
+    }
+    Ok((sessions, if fetch == 0 { Vec::new() } else { live }, keys))
+}
+
 /// `UsageLogsView.listBatchAsync(filters)`: the PG page (F5 raw rows) hydrated with names and
 /// merged with the live in-flight / recent entries on the first page.
 pub async fn list_batch(
     d: &UsageDeps,
     filters: &serde_json::Map<String, Value>,
 ) -> vm2_store::Result<Value> {
-    use vm2_store::jscompat_local::{js_trim, to_js_string, truthy};
+    use vm2_store::jscompat_local::{to_js_string, truthy};
     let limit = {
         let v = filters
             .get("limit")
@@ -69,32 +111,17 @@ pub async fn list_batch(
     };
     let has_cursor = filters.get("cursor_created_at").is_some_and(truthy)
         && filters.get("cursor_id").is_some_and(truthy);
-    let owner = filters
-        .get("owner_user_id")
-        .filter(|v| truthy(v))
-        .map(|v| js_trim(&to_js_string(v)).to_owned());
     let now = d.store.now_ms();
     let view = d.store.usage_logs_view(Some(d.muted()));
-    let raw_live = if has_cursor {
-        Vec::new()
+    let fetch = if has_cursor {
+        0
+    } else if filters.get("owner_user_id").is_some_and(truthy) {
+        (limit * 4).clamp(200, 500)
     } else {
-        let fetch = if owner.is_some() {
-            (limit * 4).clamp(200, 500)
-        } else {
-            (limit * 2).clamp(50, 500)
-        };
-        d.live.list_live_and_recent(fetch, true, now)
+        (limit * 2).clamp(50, 500)
     };
-    let (page, owner_keys) = tokio::join!(view.list_batch(filters), async {
-        match (&owner, has_cursor || raw_live.is_empty()) {
-            (Some(o), false) => crate::handlers::usage_logs::owner_key_ids(d, o)
-                .await
-                .into_iter()
-                .collect(),
-            _ => std::collections::HashSet::new(),
-        }
-    });
-    let page = page?;
+    let (sessions, raw_live, owner_keys) = session_context(d, &view, filters, fetch, now).await?;
+    let page = view.list_batch_with_sessions(filters, &sessions).await?;
     let pg_ids: std::collections::HashSet<String> = page
         .rows
         .iter()
@@ -113,7 +140,7 @@ pub async fn list_batch(
             continue;
         }
         if let Some(row) =
-            crate::live_logs::match_and_normalize(e, filters, &muted, now, &owner_keys)
+            crate::live_logs::match_with_sessions(e, filters, &muted, now, &owner_keys, &sessions)
         {
             seen.insert(id);
             filtered_live.push((e.clone(), row));
@@ -174,4 +201,109 @@ pub async fn list_batch(
         page.has_more,
         now,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_store::{GatewayLogSink, InflightMeta, LogSink};
+
+    #[tokio::test]
+    async fn session_filter_joins_gateway_and_history_only_for_the_same_user() {
+        let Ok(url) = std::env::var("VM2API_TEST_PG_URL") else {
+            return;
+        };
+        let admin = gateway_store::build_pg_pool(&url, 1).unwrap();
+        let schema = format!("session_logs_{}", std::process::id());
+        let conn = admin.get().await.unwrap();
+        conn.batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let url = format!("{url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let db = vm2_store::pool::Db::from_pool(gateway_store::build_pg_pool(&url, 4).unwrap());
+        db.heavy().await.unwrap().batch_execute(
+            "INSERT INTO usage_logs (id, request_id, created_at, user_id, session_id, outbound_session_id, status) VALUES
+             ('1','H','2025-01-01T00:00:00.000Z','A','C','S',200),
+             ('2','other','2025-01-01T00:00:00.000Z','B','C','private',200),
+             ('3','partial','2025-01-02T00:00:00.000Z','A',NULL,'new',200)"
+        ).await.unwrap();
+        let sink = GatewayLogSink::new(db.store_database(), Default::default());
+        let d = UsageDeps::new(vm2_store::Store::new(
+            db,
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        ));
+        let gateway = sink.clone();
+        d.live
+            .gateway_inflight
+            .get_or_init(|| Box::new(move || gateway.panel_inflight()));
+        for (id, owner) in [("L", "A"), ("foreign", "B")] {
+            sink.mark_inflight(
+                id,
+                &InflightMeta {
+                    request_id: id.into(),
+                    owner_id: Some(owner.into()),
+                    session_id: Some("C".into()),
+                    started_at_ms: d.store.now_ms() as u64,
+                    ..Default::default()
+                },
+            );
+        }
+        let list = async |filters: Value| {
+            let page = list_batch(&d, filters.as_object().unwrap()).await.unwrap();
+            page["logs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| json!([row["requestId"], row["inFlight"]]))
+                .collect::<Vec<_>>()
+        };
+        for filters in [
+            json!({"session_id":"S"}),
+            json!({"session_id":"C","owner_user_id":"A"}),
+        ] {
+            assert_eq!(
+                list(filters).await,
+                [json!(["L", true]), json!(["H", false])]
+            );
+        }
+        assert!(
+            list(json!({"owner_user_id":"A","session_id":"private"}))
+                .await
+                .is_empty()
+        );
+        d.live.start(
+            "pair",
+            json!({"user_id":"A","session_id":"C","outbound_session_id":"new"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            d.store.now_ms(),
+        );
+        assert_eq!(
+            list(json!({"session_id":"C","status_code":"200","owner_user_id":"A"})).await,
+            [json!(["partial", false]), json!(["H", false])]
+        );
+        conn.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+    }
 }

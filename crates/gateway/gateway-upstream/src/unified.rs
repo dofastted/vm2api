@@ -416,12 +416,8 @@ impl FailoverRunner {
                 group_id: group_id_for_log(&ctx.api_key),
                 protocol: CompactString::from(ctx.endpoint_kind.log_protocol()),
                 model: CompactString::from(facts.requested_model.as_str()),
-                session_id: facts
-                    .session_key
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(CompactString::from)
-                    .or_else(|| effective_pre_session_id.clone()),
+                session_id: session_id_for_log(effective_client_session_id.as_deref())
+                    .map(CompactString::from),
                 vm_id: None,
                 started_at_ms: self.engine().now_ms(),
                 phase: CompactString::const_new("routing"),
@@ -1023,6 +1019,7 @@ impl FailoverRunner {
                     CompactString::const_new("upstream")
                 };
                 m.vm_id = Some(CompactString::from(logged_vm_id.as_str()));
+                m.outbound_session_id = None;
                 m.account_id = Some(account_id.clone());
                 m.vm_owner_user_id = self
                     .engine()
@@ -1046,7 +1043,7 @@ impl FailoverRunner {
                 ActiveLeaseHeartbeatGuard::spawn(
                     Arc::clone(self.engine()),
                     guard.lease_id().clone(),
-                    inflight_guard.snapshot_meta(),
+                    Some(&inflight_guard),
                 )
             });
             let attempt_prep::AssembledAttemptSlotContext {
@@ -1170,6 +1167,7 @@ impl FailoverRunner {
                 if hop_in_slot > 1 {
                     inflight_guard.update_phase(|m| {
                         m.phase = CompactString::const_new("retrying");
+                        m.outbound_session_id = None;
                         m.attempt_count = total_hops as u32;
                     });
                 }
@@ -1408,6 +1406,7 @@ impl FailoverRunner {
                         turn_binding,
                         turn_session.as_deref(),
                         Some(deadline),
+                        Some(&mut inflight_guard),
                     ),
                 )
                 .await
@@ -4523,7 +4522,7 @@ impl FailoverRunner {
                     let outbound_epoch_str = attempt_outbound_epoch.clone();
                     let jev_state_clone = jev_state.clone();
                     let intercept_clone = attempt_intercept.clone();
-                    let client_session_clone = facts.session_key.clone();
+                    let client_session_clone = effective_client_session_id.clone();
                     let resume_session_key_clone = (!is_official_aux
                         && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens)
                         .then(|| facts.session_key.clone())
