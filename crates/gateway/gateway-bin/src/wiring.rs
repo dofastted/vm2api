@@ -2180,9 +2180,9 @@ pub(crate) fn build_codex_runtime_persist_hook(
 }
 
 #[cfg(test)]
-mod quota_pg_tests;
+pub(crate) mod quota_pg_tests;
 
-async fn persist_refresh_result(
+pub(crate) async fn persist_refresh_result(
     store: vm2_store::Store,
     vm_id: String,
     reason: Option<String>,
@@ -4742,7 +4742,7 @@ mod tests {
         let now = clock.now_ms();
         let make_vm = |id: &str, acct: &str, sampled_ms: u64, used_5h: f64| {
             let now_s = (sampled_ms / 1000) as i64;
-            let (extra, usage) = crate::cp_routes::vm_codex::build_extra_and_usage(
+            let (mut extra, usage) = crate::cp_routes::vm_codex::build_extra_and_usage(
                 &serde_json::json!({
                     "primary_window": {
                         "used_percent": used_5h,
@@ -4758,6 +4758,13 @@ mod tests {
                     },
                 }),
                 sampled_ms as i64,
+            );
+            let account = vm2_schedcfg::codex::resolve_codex_account_session_key(
+                &serde_json::json!({"codex":{"chatgpt_account_id":acct}}),
+            );
+            extra.insert(
+                vm2_schedcfg::codex_quota_record::ACCOUNT_KEY.into(),
+                Value::String(account),
             );
             serde_json::json!({
                 "id": id,

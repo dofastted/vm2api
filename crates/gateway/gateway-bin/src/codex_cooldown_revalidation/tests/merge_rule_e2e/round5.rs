@@ -1,0 +1,505 @@
+use super::*;
+use crate::cp_routes::vm_codex::persist_probe_answer_for_test;
+use crate::wiring::apply_queued_codex_event;
+use gateway_upstream::quota_headers::extract_codex_runtime_persist_event;
+use vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord;
+
+#[derive(Clone, Copy, Debug)]
+enum Event {
+    Passive,
+    Probe,
+    Credits,
+    Weekly,
+    Reset,
+    Custom,
+    Limited,
+    RefreshError,
+    Switch,
+    OldFrame,
+    Future,
+    Restart,
+    Promotion,
+}
+
+use Event::*;
+
+// Each account tenure starts a new history. Replay the log independently for each column.
+// Values are integral percentages, absolute reset milliseconds and the credits flag (0/1).
+type Values = [Option<u64>; 5];
+
+fn replay(log: &[(u64, Values)]) -> Values {
+    std::array::from_fn(|field| {
+        log.iter()
+            .enumerate()
+            .filter_map(|(i, (at, values))| Some(((*at, std::cmp::Reverse(i)), values[field]?)))
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, value)| value)
+    })
+}
+
+fn check_node(engine: &SchedulerEngine, expected: Values, context: &str) {
+    let node = live_node(engine);
+    let rt = engine.config_snapshot();
+    let state = rt.get_node_rt(NODE_KEY).unwrap().inner.lock();
+    assert_eq!(
+        (
+            node.quota_util_5h_pct,
+            node.quota_util_7d_pct,
+            state.quota_reset_5h_at_ms,
+            state.quota_reset_7d_at_ms,
+            state.has_spendable_credits_live
+        ),
+        (
+            expected[0].unwrap_or(0) as f32,
+            expected[1].unwrap_or(0) as f32,
+            expected[2],
+            expected[3],
+            expected[4].map(|v| v == 1)
+        ),
+        "{context} live"
+    );
+}
+
+type Row = Option<CodexSlotRuntimeRecord>;
+
+// CI uses the existing in-memory row fixture. On PG the same closure receives the
+// locked row, and the assertions read the committed data through a fresh query.
+async fn merge_row(pg: Option<&vm2_store::Store>, row: &mut Row, merge: impl FnOnce(Row) -> Row) {
+    if let Some(store) = pg {
+        let _ = store
+            .codex_slot_runtime()
+            .merge_with("vm-test", merge)
+            .await
+            .unwrap()
+            .into_parts();
+    } else if let Some(saved) = merge(row.clone()) {
+        *row = Some(saved);
+    }
+}
+
+async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
+    if let Some(store) = pg {
+        let _ = store
+            .codex_slot_runtime()
+            .delete("vm-test")
+            .await
+            .unwrap()
+            .into_parts();
+    }
+    let (root, store) = temp_vm_store(&format!("round5-{seed}"));
+    let mut vm = codex_vm_with_account("fake-a");
+    write_vm(&root, &vm);
+    let (mut engine, mut clock) = boot_codex_engine_from_records(&vm, None);
+    let mut row: Option<CodexSlotRuntimeRecord> = None;
+    let mut log = Vec::new();
+    let mut previous = codex_vm_with_account("fake-previous");
+    for (i, &event) in events.iter().enumerate() {
+        let now = CLOCK_T0 + (i as u64 + 1) * 1000;
+        clock.set(now);
+        let pct = (seed.wrapping_mul(31) + i as u64 * 17) % 98 + 2;
+        let mut values = [None; 5];
+        let mut at = now;
+        match event {
+            Passive | Reset | Custom | Limited | OldFrame => {
+                let mut status = http::StatusCode::OK;
+                let headers = match event {
+                    Reset => {
+                        values[2] = Some(now + 3_500_000);
+                        header_map(&[
+                            ("x-codex-primary-window-minutes", "300"),
+                            ("x-codex-primary-reset-after-seconds", "3500"),
+                        ])
+                    }
+                    Custom => {
+                        values[0] = Some(pct);
+                        header_map(&[
+                            ("x-codex-primary-window-minutes", "300"),
+                            ("x-codex-primary-used-percent", &pct.to_string()),
+                            ("x-codex-secondary-window-minutes", "1440"),
+                            ("x-codex-secondary-used-percent", "20"),
+                        ])
+                    }
+                    Limited => {
+                        status = http::StatusCode::TOO_MANY_REQUESTS;
+                        http::HeaderMap::new()
+                    }
+                    OldFrame => codex_rate_limit_headers("13", "14"),
+                    _ => {
+                        values = [
+                            Some(100),
+                            Some(42),
+                            Some(now + 3_600_000),
+                            Some(now + 86_400_000),
+                            None,
+                        ];
+                        codex_rate_limit_headers("100", "42")
+                    }
+                };
+                let old = matches!(event, OldFrame);
+                let owner = if old { &previous } else { &vm };
+                let mut frame = extract_codex_runtime_persist_event(
+                    "vm-test",
+                    status,
+                    &headers,
+                    None,
+                    if old { now - 2000 } else { now },
+                )
+                .unwrap();
+                frame.account_key =
+                    vm2_schedcfg::codex::resolve_codex_account_session_key(owner).into();
+                if !old && status.is_success() {
+                    push_traffic_headers(&engine, &headers);
+                }
+                merge_row(pg, &mut row, |held| {
+                    apply_queued_codex_event(&engine, held, &frame, now).map(|(saved, _)| saved)
+                })
+                .await;
+            }
+            Probe | Credits | Weekly | Future => {
+                at = match event {
+                    Future => now + 86_400_000,
+                    Credits | Weekly => now - 1500,
+                    _ => now - 250,
+                };
+                let has = pct % 2 == 0;
+                if matches!(event, Probe) {
+                    values[0] = Some(pct);
+                    values[2] = Some(at / 1000 * 1000 + 3_600_000);
+                }
+                if matches!(event, Probe | Weekly) {
+                    values[1] = Some(100 - pct);
+                    values[3] = Some(at / 1000 * 1000 + 86_400_000);
+                }
+                if !matches!(event, Weekly) {
+                    values[4] = Some(u64::from(has));
+                }
+                let payload = wham_payload(
+                    at,
+                    values[0].map(|x| x as f64),
+                    values[1].map(|x| x as f64),
+                    values[4].map(|_| (has, false)),
+                );
+                let mut usage = None;
+                merge_row(pg, &mut row, |held| {
+                    let (disk, saved, answer) = persist_probe_answer_for_test(
+                        &store,
+                        "vm-test",
+                        &payload,
+                        at as i64,
+                        now as i64,
+                        held.as_ref(),
+                    );
+                    assert!(disk.is_some());
+                    usage = Some(answer);
+                    Some(saved)
+                })
+                .await;
+                let mut credits = payload.get("credits").cloned();
+                if let Some(c) = &mut credits {
+                    c["fetched_at"] = json!(at);
+                }
+                push_persisted_quota_reading(
+                    &engine,
+                    "vm-test",
+                    &usage.unwrap(),
+                    credits.as_ref(),
+                    at as i64,
+                );
+            }
+            RefreshError => {
+                let error = Some("fake-grant-error".to_owned());
+                if let Some(store) = pg {
+                    crate::wiring::persist_refresh_result(
+                        store.clone(),
+                        "vm-test".into(),
+                        error,
+                        iso(now),
+                    )
+                    .await;
+                    assert_eq!(
+                        store
+                            .codex_slot_runtime()
+                            .get("vm-test")
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .refresh_error_at,
+                        Some(iso(now))
+                    );
+                } else {
+                    let saved = row.get_or_insert_with(Default::default);
+                    saved.refresh_error = error;
+                    saved.refresh_error_at = Some(iso(now));
+                    saved.updated_at = iso(now);
+                }
+            }
+            Switch => {
+                previous = vm.clone();
+                vm["codex"]["chatgpt_account_id"] = json!(format!("fake-b-{i}"));
+                write_vm(&root, &vm);
+                log.clear();
+            }
+            Restart | Promotion => {}
+        }
+        log.push((at.min(now), values));
+        let expected = replay(&log);
+        let context = format!("seed={seed} step={i} {event:?}");
+        if let Some(store) = pg {
+            row = store.codex_slot_runtime().get("vm-test").await.unwrap();
+        }
+        vm = read_vm(&root, "vm-test");
+        let persisted = row.as_ref().map(|r| serde_json::to_value(r).unwrap());
+        if let Some(saved) = &row {
+            let owner = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm);
+            let columns = if saved.extra["codex_quota_account"] == owner {
+                [
+                    saved.used_5h_pct.map(|p| p as u64),
+                    saved.used_7d_pct.map(|p| p as u64),
+                    saved
+                        .reset_5h_at
+                        .as_deref()
+                        .and_then(scheduler_proto::codex_quota::parse_sample_time_str),
+                    saved
+                        .reset_7d_at
+                        .as_deref()
+                        .and_then(scheduler_proto::codex_quota::parse_sample_time_str),
+                    saved
+                        .credits
+                        .as_ref()
+                        .and_then(|c| c["has_credits"].as_bool())
+                        .map(u64::from),
+                ]
+            } else {
+                [None; 5]
+            };
+            assert_eq!(columns, expected, "{context} runtime columns");
+        }
+        if matches!(event, Restart | Switch | Promotion) {
+            if !matches!(event, Promotion) {
+                (engine, clock) = boot_codex_engine_from_records(&vm, persisted.as_ref());
+                clock.set(now);
+            }
+            seed_scheduler_from_codex_slots(&engine, [(vm.clone(), persisted.clone())], now as i64);
+        }
+        check_node(&engine, expected, &context);
+        let picked =
+            vm2_schedcfg::codex_quota_record::newest_codex_reading(&vm, persisted.as_ref(), now);
+        let window = |field| match picked.get(field).map(|s| &s.value) {
+            Some(FieldValue::Window(w)) => (
+                w.used_percent.map(|v| v as u64),
+                scheduler_proto::codex_quota::parse_sample_time(&w.absolute_reset()),
+            ),
+            _ => (None, None),
+        };
+        let (u5, _) = window(QuotaField::Window5h);
+        let (_, r5) = window(QuotaField::Reset5h);
+        let (u7, _) = window(QuotaField::Window7d);
+        let (_, r7) = window(QuotaField::Reset7d);
+        let credits = match picked.get(QuotaField::Credits).map(|s| &s.value) {
+            Some(FieldValue::Credits(c)) => c["has_credits"].as_bool().map(u64::from),
+            _ => None,
+        };
+        assert_eq!([u5, u7, r5, r7, credits], expected, "{context} persisted");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn late_frame_cannot_replace_the_current_account() {
+    run(10001, &[Probe, Switch, Passive, OldFrame, Restart], None).await;
+}
+
+#[tokio::test]
+async fn reset_only_retains_usage_across_seed() {
+    run(10002, &[Passive, Reset, Restart, Promotion], None).await;
+}
+
+#[tokio::test]
+async fn mixed_custom_frame_keeps_standard_windows() {
+    run(10003, &[Passive, Custom, Restart], None).await;
+}
+
+#[test]
+fn unmarked_disk_windows_are_not_relabelled() {
+    let (root, store) = temp_vm_store("round5-unmarked");
+    let mut vm = codex_vm_with_account("fake-b");
+    vm["codex"]["extra"] = json!({"codex_primary_used_percent":100,"codex_primary_window_minutes":300,
+        "codex_usage_updated_at":iso(CLOCK_T0-2000)});
+    write_vm(&root, &vm);
+    let (disk, _, _) = persist_probe_answer_for_test(
+        &store,
+        "vm-test",
+        &wham_payload(CLOCK_T0, None, Some(22.0), None),
+        CLOCK_T0 as i64,
+        CLOCK_T0 as i64,
+        None,
+    );
+    std::fs::remove_dir_all(root).unwrap();
+    let vm = disk.unwrap();
+    let (engine, _) = boot_codex_engine_from_records(&vm, None);
+    seed_scheduler_from_codex_slots(&engine, [(vm, None)], CLOCK_T0 as i64);
+    assert_eq!(windows(&engine), (0.0, 22.0));
+}
+
+#[test]
+fn unmarked_credits_have_no_known_owner() {
+    for has in [true, false] {
+        let mut vm = codex_vm_with_account("fake-b");
+        vm["codex"]["credits"] =
+            json!({"has_credits":has,"unlimited":false,"fetched_at":CLOCK_T0.to_string()});
+        let (engine, _) = boot_codex_engine_from_records(&vm, None);
+        control_plane_tick(&engine, &vm, None);
+        assert_eq!(live_spendable(&engine), None);
+        let picked = vm2_schedcfg::codex_quota_record::newest_codex_reading(&vm, None, CLOCK_T0);
+        assert!(picked.get(QuotaField::Credits).is_none());
+    }
+}
+
+#[test]
+fn no_row_filters_old_account_credits() {
+    let mut vm = codex_vm_with_account("fake-b");
+    let key =
+        vm2_schedcfg::codex::resolve_codex_account_session_key(&codex_vm_with_account("fake-a"));
+    vm["codex"]["extra"] = json!({"codex_quota_account":key});
+    vm["codex"]["credits"] = json!({"has_credits":true,"unlimited":false,"fetched_at":CLOCK_T0});
+    let (engine, _) = boot_codex_engine_from_records(&vm, None);
+    push_traffic_headers(&engine, &codex_rate_limit_headers("100", "20"));
+    let boot_gate = gate_reached(&engine);
+    control_plane_tick(&engine, &vm, None);
+    assert!(boot_gate && gate_reached(&engine) && live_spendable(&engine) != Some(true));
+}
+
+#[test]
+fn stale_mixed_frame_cannot_overwrite_newer_usage() {
+    let row = passive_frame_into_row(None, &codex_rate_limit_headers("100", "40"), CLOCK_T0);
+    let headers = header_map(&[
+        ("x-codex-primary-window-minutes", "300"),
+        ("x-codex-primary-used-percent", "30"),
+        ("x-codex-secondary-window-minutes", "1440"),
+        ("x-codex-secondary-used-percent", "20"),
+    ]);
+    let saved = passive_frame_into_row(Some(row), &headers, CLOCK_T0 - 1000);
+    assert_eq!(
+        (saved.used_5h_pct, saved.used_7d_pct),
+        (Some(100.0), Some(40.0))
+    );
+}
+
+#[test]
+fn first_future_heartbeat_preserves_real_credits() {
+    let (engine, clock) = boot_codex_engine_with_clock();
+    let mut headers = codex_rate_limit_headers("100", "40");
+    headers.extend(credits_headers("false", "false"));
+    push_traffic_headers(&engine, &headers);
+    clock.advance_ms(1000);
+    let mut vm = blank_vm();
+    vm["codex"]["credits"] =
+        json!({"has_credits":true,"unlimited":false,"fetched_at":CLOCK_T0+86_400_000});
+    control_plane_tick(&engine, &vm, None);
+    assert_eq!(live_spendable(&engine), Some(false));
+    assert!(gate_reached(&engine));
+}
+
+#[test]
+fn alternating_future_credits_cannot_reopen_gate() {
+    let (engine, clock) = boot_codex_engine_with_clock();
+    let mut vm = blank_vm();
+    push_traffic_headers(&engine, &codex_rate_limit_headers("100", "40"));
+    let mut readings = Vec::new();
+    for (offset, has) in [(0, true), (2000, false), (0, true)] {
+        clock.advance_ms(1000);
+        vm["codex"]["credits"] = json!({"has_credits":has,"unlimited":false,"fetched_at":CLOCK_T0 + 86_400_000 + offset});
+        control_plane_tick(&engine, &vm, None);
+        readings.push(live_spendable(&engine));
+    }
+    assert_eq!(readings, [Some(true), Some(false), Some(false)]);
+}
+
+#[test]
+fn late_credits_preserve_limit_error_and_watermark() {
+    let (root, store) = temp_vm_store("round5-limit");
+    write_vm(&root, &blank_vm());
+    let first = passive_frame_into_row(
+        None,
+        &codex_rate_limit_headers("100", "40"),
+        CLOCK_T0 - 2000,
+    );
+    let limit = extract_codex_runtime_persist_event(
+        "vm-test",
+        http::StatusCode::TOO_MANY_REQUESTS,
+        &http::HeaderMap::new(),
+        None,
+        CLOCK_T0,
+    )
+    .unwrap();
+    let mut row =
+        crate::wiring::apply_codex_runtime_event_to_record(Some(first), &limit, CLOCK_T0).0;
+    row.refresh_error = Some("fake-error".into());
+    row.refresh_error_at = Some(iso(CLOCK_T0));
+    let at = CLOCK_T0 - 1000;
+    let (_, saved, _) = persist_probe_answer_for_test(
+        &store,
+        "vm-test",
+        &wham_payload(at, None, None, Some((false, false))),
+        at as i64,
+        CLOCK_T0 as i64,
+        Some(&row),
+    );
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(row.limited_until_ms.is_some());
+    assert_eq!(
+        (
+            saved.updated_at,
+            saved.limited_until_ms,
+            saved.refresh_error,
+            saved.usage_updated_at
+        ),
+        (
+            row.updated_at,
+            row.limited_until_ms,
+            row.refresh_error,
+            row.usage_updated_at
+        )
+    );
+}
+
+#[tokio::test]
+async fn deterministic_quota_interleavings() {
+    let pg = if std::env::var_os("QUOTA_TEST_DATABASE_URL").is_some() {
+        Some(crate::wiring::quota_pg_tests::isolated_store().await)
+    } else {
+        None
+    };
+    let seeds = std::env::var("CODEX_QUOTA_SEEDS")
+        .map(|s| s.parse::<u64>().unwrap())
+        .unwrap_or(16);
+    for seed in 1..=seeds {
+        let mut rng = seed;
+        let mut events = Vec::new();
+        for _ in 0..4 {
+            let mut block = [
+                Passive,
+                Probe,
+                Credits,
+                Weekly,
+                Reset,
+                Custom,
+                Limited,
+                RefreshError,
+                Switch,
+                OldFrame,
+                Future,
+                Restart,
+                Promotion,
+            ];
+            for i in (1..block.len()).rev() {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                block.swap(i, (rng % (i + 1) as u64) as usize);
+            }
+            events.extend(block);
+        }
+        run(seed, &events, pg.as_ref()).await;
+    }
+}

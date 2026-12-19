@@ -2,8 +2,12 @@ use super::*;
 use gateway_store::{DbBackend, StoreConfig};
 use vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord;
 
-async fn isolated_store() -> vm2_store::Store {
-    let root = std::env::temp_dir().join(format!("quota-pg-{}", std::process::id()));
+pub(crate) async fn isolated_store() -> vm2_store::Store {
+    let root = std::env::temp_dir().join(format!(
+        "quota-pg-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
     std::fs::create_dir_all(&root).unwrap();
     let gateway = GatewayStore::open(&StoreConfig {
         project_root: root.clone(),

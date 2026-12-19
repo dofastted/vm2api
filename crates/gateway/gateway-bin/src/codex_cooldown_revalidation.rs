@@ -2536,6 +2536,7 @@ mod tests {
             "id": "vm-test", "platform": "openai", "status": "running",
             "codex": {
                 "chatgpt_account_id": "acct-fixture-2",
+                "extra": { "codex_quota_account": vm2_schedcfg::codex::resolve_codex_account_session_key(&codex_vm_with_account("acct-fixture-2")) },
                 "credits": { "has_credits": false, "unlimited": false,
                              "fetched_at": iso(CLOCK_T0 - 30_000) },
             },
@@ -2866,6 +2867,8 @@ mod tests {
     /// The per-field rule itself is table-tested in `scheduler_proto::codex_quota`.
     mod merge_rule_e2e {
         use super::*;
+
+        mod round5;
 
         fn header_map(pairs: &[(&str, &str)]) -> http::HeaderMap {
             let mut headers = http::HeaderMap::new();
