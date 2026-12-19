@@ -19,6 +19,13 @@ pub const MISSING_TENANT_SENTINEL: &str = "__missing_tenant_id__";
 /// Receiver of an accepted request-log mode ([`UsageDeps::mode_sink`]).
 pub type ModeSink = Arc<dyn Fn(&str) + Send + Sync>;
 
+pub struct LogLimits {
+    pub retain_days: f64,
+    pub debug_retain_days: f64,
+    pub max_mb: f64,
+    pub debug_body_chars: usize,
+}
+
 /// What the P4 handlers need from the rest of vm2d.
 pub struct UsageDeps {
     pub store: Store,
@@ -35,6 +42,7 @@ pub struct UsageDeps {
     /// FIX1: where an accepted mode also goes (vm2d: the data plane's request logger). Node has one
     /// `requestLog` object, so a panel `logging.mode` change also switches what gets written.
     pub mode_sink: std::sync::OnceLock<ModeSink>,
+    pub log_limits: std::sync::OnceLock<Box<dyn Fn() -> LogLimits + Send + Sync>>,
     /// `_totalRowsCache` (pg_class estimate, 30 s).
     total_rows: parking_lot::Mutex<(Option<i64>, i64)>,
     /// Prices for `pricing/reprice` (vm2d wires the dataplane price catalog; `None` → 503).
@@ -89,6 +97,7 @@ impl UsageDeps {
             agg: Arc::new(crate::aggregator::AggState::new()),
             mode: parking_lot::RwLock::new("normal".into()),
             mode_sink: std::sync::OnceLock::new(),
+            log_limits: std::sync::OnceLock::new(),
             total_rows: parking_lot::Mutex::new((None, 0)),
             price_engine: None,
             reprice_running: std::sync::atomic::AtomicBool::new(false),

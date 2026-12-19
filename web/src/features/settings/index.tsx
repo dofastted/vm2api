@@ -538,6 +538,11 @@ export function SettingsPage() {
                 {tab === 'logs' ? (
                   <LogsPane
                     value={logging}
+                    debugCharsFallback={
+                      typeof draft.debug_body_chars_fallback === 'number'
+                        ? draft.debug_body_chars_fallback
+                        : undefined
+                    }
                     onChange={(next) => setDraft({ ...draft, logging: next })}
                   />
                 ) : null}
