@@ -1056,12 +1056,16 @@ fn parse_active_vm_setting_target(raw_val: &str) -> String {
 }
 
 /// Parse archive retirement timestamp from BOTH Rust `retired_at_ms` AND legacy Node ISO
-/// `retired_at` (`Node/slot-archive.mjs:93`, `P1-3 / P1-C`), falling back to `deferred_remote.at`.
+/// `retired_at` (`Node/slot-archive.mjs:93`, `P1-3 / P1-C`), preferring archive creation time
+/// over any later resume timestamp so a post-archive replacement dir can never slip inside the window.
 fn parse_archive_retired_at_ms(doc: &Value, dr: &serde_json::Map<String, Value>) -> Option<i64> {
     doc.get("retired_at_ms")
         .and_then(Value::as_i64)
+        .or_else(|| doc.get("archived_at_ms").and_then(Value::as_i64))
         .or_else(|| {
             doc.get("retired_at")
+                .or_else(|| doc.get("archived_at"))
+                .or_else(|| doc.get("at"))
                 .and_then(Value::as_str)
                 .and_then(vm2_slot::lifecycle::parse_iso_ms)
         })
@@ -1072,14 +1076,16 @@ fn parse_archive_retired_at_ms(doc: &Value, dr: &serde_json::Map<String, Value>)
         })
 }
 
-/// Conditional compare-and-delete for PG-backed D3 `active_vm*` settings (`P1-9 / N5`):
-/// locks the setting row `FOR UPDATE`, verifies its live target still equals `expected_vm_id`,
-/// executes `DELETE FROM settings WHERE key = $1 AND value = $2`, checks affected count == 1,
-/// commits, and invalidates `entity:setting:<key>` AFTER commit!
+/// Conditional compare-and-delete for PG-backed D3 `active_vm*` settings (`P1-4 / P1-9 / N5`):
+/// locks the setting row `FOR UPDATE`, compares the live row against the **exact scanned raw value**
+/// (`expected_raw_value`) AND target (`expected_vm_id`), executes
+/// `DELETE FROM settings WHERE key = $1 AND value = $2` using `expected_raw_value`, checks affected
+/// count == 1, commits, and invalidates `entity:setting:<key>` AFTER commit!
 async fn d3_delete_pg_setting_if_matches(
     store: &Vm2Store,
     setting_key: &str,
     expected_vm_id: &str,
+    expected_raw_value: &str,
 ) -> Result<bool, String> {
     let mut conn = store
         .db()
@@ -1102,14 +1108,14 @@ async fn d3_delete_pg_setting_if_matches(
         return Ok(false);
     };
     let raw_val: String = row.get("value");
-    if parse_active_vm_setting_target(&raw_val) != expected_vm_id {
+    if raw_val != expected_raw_value || parse_active_vm_setting_target(&raw_val) != expected_vm_id {
         let _ = tx.rollback().await;
         return Ok(false);
     }
     let affected = tx
         .execute(
             "DELETE FROM settings WHERE key = $1 AND value = $2",
-            &[&setting_key, &raw_val],
+            &[&setting_key, &expected_raw_value],
         )
         .await
         .map_err(|e| format!("d3_setting_delete_failed: {e}"))?;
@@ -1126,6 +1132,20 @@ async fn d3_delete_pg_setting_if_matches(
         prefixes: vec![cache_key],
     });
     Ok(true)
+}
+
+/// Remove file-backed `vms/active.json` for D3 repair (`P1-4`): checks and propagates any I/O
+/// error other than `NotFound` BEFORE reporting success or clearing in-memory active state.
+fn d3_remove_active_vm_file(project_root: &std::path::Path) -> Result<(), String> {
+    let active_path = project_root.join("vms").join("active.json");
+    match std::fs::remove_file(&active_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "d3_active_file_remove_failed: {}: {e}",
+            active_path.display()
+        )),
+    }
 }
 
 #[async_trait]
@@ -1371,6 +1391,7 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                         "source": "pg_setting",
                         "kind": "active_vm_setting",
                         "setting_key": key,
+                        "raw_value": raw_val,
                         "detail": "scoped active_vm setting points to non-existent slot",
                     }));
                 }
@@ -1661,6 +1682,8 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                                 || lower.contains("remote_slot_identity_unverifiable")
                                 || lower.contains("remote_dir_identity_unverifiable")
                                 || lower.contains("remote_dir_modified_after_archive")
+                                || lower.contains("remote_dir_marker_mismatch")
+                                || lower.contains("remote_dir_cleanup_locked")
                             {
                                 Ok(json!({
                                     "fixed": false,
@@ -1793,11 +1816,20 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                     } else {
                         kind
                     });
-                    // P1-9 (N5): Conditional compare-and-delete inside PG tx (`FOR UPDATE` +
-                    // `DELETE ... WHERE key = $1 AND value = $2`, check affected rows, and
-                    // invalidate settings cache AFTER commit!).
-                    let deleted =
-                        d3_delete_pg_setting_if_matches(&self.store, setting_key, vm_id).await?;
+                    let expected_raw_value = item
+                        .get("raw_value")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("d3_missing_raw_value for setting {setting_key}"))?;
+                    // P1-4 (P1-9 / N5): Conditional compare-and-delete inside PG tx (`FOR UPDATE`
+                    // comparing exact scanned `raw_value` + `DELETE ... WHERE key = $1 AND value = $2`,
+                    // checking affected rows, and invalidating settings cache AFTER commit!).
+                    let deleted = d3_delete_pg_setting_if_matches(
+                        &self.store,
+                        setting_key,
+                        vm_id,
+                        expected_raw_value,
+                    )
+                    .await?;
                     if !deleted {
                         return Ok(json!({
                             "fixed": false,
@@ -1822,9 +1854,7 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                     {
                         return Ok(json!({ "fixed": false, "skipped": "active_vm_moved" }));
                     }
-                    let _ = std::fs::remove_file(
-                        self.slots.project_root.join("vms").join("active.json"),
-                    );
+                    d3_remove_active_vm_file(&self.slots.project_root)?;
                     self.slots.lifecycle.deps.panel.active_cleared();
                     return Ok(json!({
                         "fixed": true,
@@ -2712,40 +2742,236 @@ mod tests {
                 Some("pool_ffffffff")
             );
 
-            // 4e. P1-9 (N5): D3 PG setting compare-and-delete MUST NOT delete a pointer that was
-            // switched to a live slot between scan and repair, and MUST delete & invalidate cache
-            // when the scanned orphan value still matches!
+            // 4d2. P1-8 (Round 6 / N5): Race `POST /api/panel/pools/:id/keys` (bind) AND a
+            // binding-changing `PATCH /api/panel/api-keys/:id` on `app1` against
+            // `DELETE /api/panel/pools/:id?force=1` on `app2` across TWO SEPARATE PG stores ->
+            // ZERO deadlocks (no 500s from PG 40P01!), pool cleanly deleted, and key mirror
+            // columns (`default_pool_id`, `vm_pool_id`) NEVER dangle to the deleted pool!
+            for round in 0..4 {
+                let del_pool = format!("pool_d100000{round}");
+                let keep_pool = "pool_ffffffff";
+                let race_kid = format!("key_p18_force_del_{round}");
+                c.execute(
+                    "INSERT INTO scheduler_pools (id, slug, name, created_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, $4)",
+                    &[&del_pool, &format!("del-{round}"), &format!("Del {round}"), &now_iso],
+                )
+                .await
+                .expect("insert disposable pool for force-delete race");
+                c.execute(
+                    "INSERT INTO api_keys (id, name, key, key_prefix, key_hash, status, default_pool_id, vm_pool_id, pool_binding_mode, created_at, updated_at) \
+                     VALUES ($1, 'fd-orig', $2, 'sk-fdr-', $3, 'active', $4, $4, 'strict_pool', $5, $5)",
+                    &[
+                        &race_kid,
+                        &format!("hmac:fdr-{round}"),
+                        &format!("hash-fdr-{round}"),
+                        &del_pool,
+                        &now_iso,
+                    ],
+                )
+                .await
+                .expect("insert key bound to disposable pool");
+                c.execute(
+                    "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at) \
+                     VALUES ($1, $2, 1, $3), ($1, $4, 0, $3)",
+                    &[&race_kid, &del_pool, &now_iso, &keep_pool],
+                )
+                .await
+                .expect("insert bindings for force-delete race");
+
+                let req_bind = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/panel/pools/{del_pool}/keys"))
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-master-secret")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({
+                            "api_key_id": race_kid,
+                            "is_default": true,
+                            "pool_binding_mode": "strict_pool"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap();
+                let req_patch_bind = axum::http::Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/panel/api-keys/{race_kid}"))
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-master-secret")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({
+                            "name": format!("fd-patched-{round}"),
+                            "pool_binding_mode": "strict_pool",
+                            "default_pool_id": del_pool,
+                            "allowed_pool_ids": [del_pool, keep_pool],
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap();
+                let req_force_del = axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/panel/pools/{del_pool}?force=1"))
+                    .header("authorization", "Bearer test-master-secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+
+                let (r_bind, r_patch, r_del) = tokio::join!(
+                    app1.clone().oneshot(req_bind),
+                    app1.clone().oneshot(req_patch_bind),
+                    app2.clone().oneshot(req_force_del),
+                );
+                let s_bind = r_bind.unwrap().status();
+                let s_patch = r_patch.unwrap().status();
+                let s_del = r_del.unwrap().status();
+                assert_eq!(
+                    s_del,
+                    axum::http::StatusCode::OK,
+                    "P1-8 round {round}: force_remove must succeed without deadlock (status={s_del})"
+                );
+                assert!(
+                    s_bind == axum::http::StatusCode::OK
+                        || s_bind == axum::http::StatusCode::NOT_FOUND,
+                    "P1-8 round {round}: bind racing force_remove must return 200 or 404 (not 500 deadlock/FK), got {s_bind}"
+                );
+                assert!(
+                    s_patch == axum::http::StatusCode::OK
+                        || s_patch == axum::http::StatusCode::BAD_REQUEST
+                        || s_patch == axum::http::StatusCode::NOT_FOUND,
+                    "P1-8 round {round}: binding-changing PATCH racing force_remove must return 200/400/404 (not 500 deadlock/FK), got {s_patch}"
+                );
+                // Pool MUST be gone, no dangling bindings, and key mirror columns must NOT point to deleted pool!
+                assert!(
+                    c.query_opt("SELECT id FROM scheduler_pools WHERE id = $1", &[&del_pool])
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                let dangling: i64 = c
+                    .query_one(
+                        "SELECT COUNT(*)::bigint FROM api_key_pool_bindings WHERE pool_id = $1",
+                        &[&del_pool],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                assert_eq!(dangling, 0);
+                let kr = c
+                    .query_one(
+                        "SELECT default_pool_id, vm_pool_id FROM api_keys WHERE id = $1",
+                        &[&race_kid],
+                    )
+                    .await
+                    .unwrap();
+                assert_ne!(
+                    kr.get::<_, Option<String>>("default_pool_id").as_deref(),
+                    Some(del_pool.as_str()),
+                    "default_pool_id must not dangle to deleted pool"
+                );
+                assert_ne!(
+                    kr.get::<_, Option<String>>("vm_pool_id").as_deref(),
+                    Some(del_pool.as_str()),
+                    "vm_pool_id must not dangle to deleted pool"
+                );
+            }
+
+            // 4e. P1-4 (P1-9 / N5): D3 producer-consumer alignment + exact scanned raw_value
+            // compare-and-delete + file removal error propagation!
+            let d3_file_item = json!({
+                "check": "D3",
+                "id": "vm-orphan-old",
+                "source": "file",
+                "kind": "active_vm_file",
+            });
+            let d3_setting_a = json!({
+                "check": "D3",
+                "id": "vm-orphan-old",
+                "source": "pg_setting",
+                "kind": "active_vm_setting",
+                "setting_key": "active_vm:default",
+                "raw_value": "{\"active_vm\":\"vm-orphan-old\",\"v\":1}",
+            });
+            let d3_setting_b = json!({
+                "check": "D3",
+                "id": "vm-orphan-old",
+                "source": "pg_setting",
+                "kind": "active_vm_setting",
+                "setting_key": "active_vm:u1",
+                "raw_value": "\"vm-orphan-old\"",
+            });
+            let empty_db_rows = std::collections::HashSet::new();
+            assert!(
+                vm2_panel::slot_reconciler::fixable_item(&d3_file_item, &empty_db_rows),
+                "P1-4: fixable_item must accept emitted kind=active_vm_file"
+            );
+            assert!(
+                vm2_panel::slot_reconciler::fixable_item(&d3_setting_a, &empty_db_rows),
+                "P1-4: fixable_item must accept emitted kind=active_vm_setting"
+            );
+            assert_ne!(
+                vm2_panel::slot_reconciler::SlotReconciler::item_key(&d3_setting_a),
+                vm2_panel::slot_reconciler::SlotReconciler::item_key(&d3_setting_b),
+                "P1-4: item_key must distinguish D3 items by setting_key"
+            );
+
+            // Seed PG `active_vm:default` with raw JSON v2 (same target `vm-orphan-old`, different raw JSON!)
+            let raw_v1 = r#"{"active_vm":"vm-orphan-old","v":1}"#;
+            let raw_v2 = r#"{"active_vm":"vm-orphan-old","v":2}"#;
             c.execute(
-                "INSERT INTO settings (key, value, updated_at) VALUES ('active_vm:default', '\"vm-live-new\"', $1) \
+                "INSERT INTO settings (key, value, updated_at) VALUES ('active_vm:default', $1, $2) \
                  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
-                &[&now_iso],
+                &[&raw_v2, &now_iso],
             )
             .await
             .expect("insert PG active_vm:default");
-            let skipped = d3_delete_pg_setting_if_matches(&store, "active_vm:default", "vm-orphan-old")
-                .await
-                .expect("d3 compare-and-delete when moved");
+            // Same target, DIFFERENT raw value (v1 scanned vs v2 live) -> MUST NOT delete!
+            let skipped_same_target = d3_delete_pg_setting_if_matches(
+                &store,
+                "active_vm:default",
+                "vm-orphan-old",
+                raw_v1,
+            )
+            .await
+            .expect("d3 compare-and-delete when raw value changed with same target");
             assert!(
-                !skipped,
-                "P1-9/N5: D3 must skip delete when active_vm:default switched concurrently to vm-live-new"
+                !skipped_same_target,
+                "P1-4: D3 must reject same-target raw value change instead of deleting freshly read raw value"
             );
-            let still_live: String = c
+            let still_v2: String = c
                 .query_one("SELECT value FROM settings WHERE key = 'active_vm:default'", &[])
                 .await
-                .expect("live active_vm:default must still exist")
+                .expect("active_vm:default v2 must still exist")
                 .get("value");
-            assert_eq!(parse_active_vm_setting_target(&still_live), "vm-live-new");
+            assert_eq!(still_v2, raw_v2);
 
-            let deleted = d3_delete_pg_setting_if_matches(&store, "active_vm:default", "vm-live-new")
-                .await
-                .expect("d3 compare-and-delete when matching");
-            assert!(deleted, "P1-9/N5: matching scanned orphan value must be deleted");
+            // Exact matching raw value -> deleted!
+            let deleted = d3_delete_pg_setting_if_matches(
+                &store,
+                "active_vm:default",
+                "vm-orphan-old",
+                raw_v2,
+            )
+            .await
+            .expect("d3 compare-and-delete when exact raw value matches");
+            assert!(deleted, "P1-4: matching scanned exact raw value must be deleted");
             assert!(
                 c.query_opt("SELECT value FROM settings WHERE key = 'active_vm:default'", &[])
                     .await
                     .unwrap()
                     .is_none()
             );
+
+            // File removal error propagation: if `vms/active.json` is a non-empty directory so
+            // `remove_file` fails with EISDIR/EPERM, `d3_remove_active_vm_file` MUST return Err!
+            let d3_err_root = std::env::temp_dir().join(format!(
+                "vm2-d3-rm-err-{}-{}",
+                std::process::id(),
+                now_ms()
+            ));
+            std::fs::create_dir_all(d3_err_root.join("vms/active.json/nested")).unwrap();
+            let rm_err = d3_remove_active_vm_file(&d3_err_root)
+                .expect_err("P1-4: remove_file failure on active.json must propagate Err");
+            assert!(rm_err.contains("d3_active_file_remove_failed"));
+            let _ = std::fs::remove_dir_all(&d3_err_root);
 
             // 4f. P1-3 (P1-C): Legacy Node archive with ISO `retired_at` only (no `retired_at_ms`).
             let legacy_doc = json!({ "retired_at": "2026-01-01T12:00:00Z" });

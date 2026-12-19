@@ -1442,7 +1442,10 @@ impl CodexKernelSupervisor {
                         st.child = pid.map(|p| ManagedChild {
                             pid: p,
                             child: None,
-                            bin_digest: marker_digest.or_else(|| self.bin_digest_for(&bin_path)),
+                            // P2-2 (N7): Never stamp the installed binary's digest onto an
+                            // adopted daemon whose marker is missing — treat missing marker as
+                            // unknown (`None`) so stale-binary replacement still runs!
+                            bin_digest: marker_digest,
                             started_at_ms: now_ms(),
                             adopted: true,
                             socket_key: sock_key,
@@ -2841,6 +2844,16 @@ impl CodexKernelSupervisor {
                             .store(false, Ordering::Release);
                         self.shared_binary_recycle_pending
                             .store(false, Ordering::Release);
+                        // P2-4 (N7): Clear any earlier startup-recovery `"shared"` failure from
+                        // the same pass once verified replacement succeeded with matching digest,
+                        // so `RecycleOutcome` never reports both `recycled_shared=true` and
+                        // `failed=["shared"]`.
+                        if failed.iter().any(|f| f == "shared") {
+                            warn!(
+                                "earlier shared Codex startup recovery failure resolved by verified stale-binary replacement in same pass"
+                            );
+                            failed.retain(|f| f != "shared");
+                        }
                         recycled_shared = true;
                     } else {
                         if !res.ok {
@@ -2860,6 +2873,12 @@ impl CodexKernelSupervisor {
                 } else {
                     self.shared_binary_recycle_pending
                         .store(false, Ordering::Release);
+                    if failed.iter().any(|f| f == "shared") {
+                        warn!(
+                            "earlier shared Codex startup recovery failure resolved by shared kernel stop in same pass"
+                        );
+                        failed.retain(|f| f != "shared");
+                    }
                     recycled_shared = true;
                 }
             }
@@ -4288,8 +4307,213 @@ mod diagnose_kernel_tests {
             "P2-2/N7: failed stale stop must appear in outcome.failed: {out:?}"
         );
 
+        // P2-2 (Round 6): Adopted ABI2 daemon with NO `bin_marker_path` MUST treat its digest as
+        // unknown (`None`), NEVER substituting the installed binary's digest!
+        let _ = fs::remove_file(&paths.bin_marker_path);
+        sup.shared.lock().child = None;
+        sup.startup_reconcile_incomplete
+            .store(true, Ordering::Release);
+        sup.shared_binary_recycle_pending
+            .store(false, Ordering::Release);
+        let out_no_marker = sup
+            .recycle_stale_codex_kernels(
+                true,
+                0,
+                &[json!({
+                    "id": "vm-stale-1",
+                    "platform": "openai",
+                    "codex_kernel": true,
+                    "status": "running"
+                })],
+                &json!({}),
+            )
+            .await;
+        assert!(
+            !out_no_marker.recycled_shared,
+            "P2-2 (Round 6): adopted daemon without marker must NOT report recycled_shared=true: {out_no_marker:?}"
+        );
+        assert!(
+            sup.shared_binary_recycle_pending.load(Ordering::Acquire),
+            "P2-2 (Round 6): adopted daemon without marker must keep replacement pending"
+        );
+        assert!(
+            sup.shared
+                .lock()
+                .child
+                .as_ref()
+                .is_none_or(|c| c.bin_digest.is_none()),
+            "P2-2 (Round 6): adopted daemon without marker must keep bin_digest=None"
+        );
+
         stub.abort();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn p2_4_verified_replacement_clears_earlier_shared_failure_in_same_pass() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root =
+            std::env::temp_dir().join(format!("vm2-codex-p24-{}-{}", std::process::id(), now_ms()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Executable stub `kin-codex-kernel` that reads `socket_path` from `--shared <cfg_path>`,
+        // serves healthy ABI2 + accounts endpoints, and exits cleanly on SIGTERM.
+        let fake_bin = root.join("fake-codex-kernel-new");
+        let py_script = r#"#!/usr/bin/env python3
+import os, sys, socket, signal, json
+
+args = sys.argv[1:]
+cfg_path = None
+for i, a in enumerate(args):
+    if a == "--shared" and i + 1 < len(args):
+        cfg_path = args[i + 1]
+if not cfg_path:
+    sys.exit(2)
+with open(cfg_path, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+sock_path = cfg.get("socket_path")
+if not sock_path:
+    sys.exit(2)
+try:
+    os.unlink(sock_path)
+except FileNotFoundError:
+    pass
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(16)
+running = True
+def stop_handler(_sig, _frm):
+    global running
+    running = False
+    try:
+        srv.close()
+    except Exception:
+        pass
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop_handler)
+signal.signal(signal.SIGINT, stop_handler)
+pid = os.getpid()
+while running:
+    try:
+        conn, _ = srv.accept()
+    except Exception:
+        break
+    data = conn.recv(4096).decode("utf-8", "ignore")
+    if "/internal/health" in data:
+        body = json.dumps({"ok": True, "pid": pid})
+    elif "/internal/v1/describe" in data:
+        body = json.dumps({"abi_version": 2, "capabilities": ["shared_host_v2"], "version": "new"})
+    elif "/internal/v1/accounts/reconcile" in data:
+        body = json.dumps({"ok": True, "removed": 0})
+    else:
+        body = json.dumps({"accounts": [{"ref": "vm-p24-1"}]})
+    resp = f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n{body}"
+    try:
+        conn.sendall(resp.encode("utf-8"))
+    finally:
+        conn.close()
+"#;
+        fs::write(&fake_bin, py_script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut sup = CodexKernelSupervisor::new(root.clone());
+        sup.mode = CodexKernelMode::Shared;
+        sup.bin_override = Some(fake_bin.clone());
+        sup.startup_reconcile_incomplete
+            .store(true, Ordering::Release);
+
+        let paths = sup.shared_paths();
+        fs::create_dir_all(&paths.run_dir).unwrap();
+        // Write a STALE binary marker so `shared_stale == true` after startup recovery fails!
+        fs::write(&paths.bin_marker_path, "stale-old-digest-p24\n").unwrap();
+
+        // Spawn an owned old child (`sleep 30`) so `stop_shared_codex_kernel_inner(true)` can
+        // cleanly terminate it and unlink the socket, then launch `fake_bin`!
+        let old_child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn dummy old child");
+        let old_pid = old_child.id();
+
+        // Old socket answers health + describe OK, but FAILS `PUT /internal/v1/accounts/` with 500
+        // so the initial `shared_gone` startup recovery pushes `"shared"` to `failed`!
+        let listener = tokio::net::UnixListener::bind(&paths.sock_path).unwrap();
+        let sock_key = socket_stat_key(&paths.sock_path);
+        sup.shared.lock().child = Some(ManagedChild {
+            pid: old_pid,
+            child: Some(old_child),
+            bin_digest: Some("stale-old-digest-p24".to_owned()),
+            started_at_ms: now_ms(),
+            adopted: false,
+            socket_key: sock_key,
+        });
+        let stub = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.contains("/internal/health") {
+                    ("200 OK", format!(r#"{{"ok":true,"pid":{old_pid}}}"#))
+                } else if req.contains("/internal/v1/describe") {
+                    (
+                        "200 OK",
+                        r#"{"abi_version":2,"capabilities":["shared_host_v2"],"version":"old"}"#
+                            .to_owned(),
+                    )
+                } else if req.contains("/internal/v1/accounts/reconcile") {
+                    ("500 Internal Server Error", r#"{"ok":false}"#.to_owned())
+                } else {
+                    ("200 OK", r#"{"accounts":[]}"#.to_owned())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let out = sup
+            .recycle_stale_codex_kernels(
+                true,
+                0,
+                &[json!({
+                    "id": "vm-p24-1",
+                    "platform": "openai",
+                    "codex_kernel": true,
+                    "status": "running"
+                })],
+                &json!({}),
+            )
+            .await;
+
+        let pending_after = sup.shared_binary_recycle_pending.load(Ordering::Acquire);
+        let _ = sup.stop_all_codex_kernels().await;
+        stub.abort();
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            out.recycled_shared,
+            "P2-4: verified replacement in same pass must succeed: {out:?}"
+        );
+        assert!(
+            !out.failed.contains(&"shared".to_owned()),
+            "P2-4: RecycleOutcome must NOT simultaneously report recycled_shared=true and failed=[\"shared\"]: {out:?}"
+        );
+        assert!(
+            !pending_after,
+            "P2-4: pending flag must be cleared after verified replacement"
+        );
     }
 }
 

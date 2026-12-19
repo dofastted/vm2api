@@ -249,6 +249,18 @@ impl SlotLifecycle {
         Ok(f().await)
     }
 
+    /// Restore a trashed slot entry through this owning `SlotLifecycle`'s shared `SlotExecutor`
+    /// (`P2-1`), guaranteeing exclusive serialization and post-lock identity re-validation.
+    pub async fn restore_from_trash(
+        &self,
+        entry: &str,
+    ) -> Result<crate::trash::TrashEntry, crate::trash::TrashError> {
+        self.deps
+            .trash
+            .restore_with_executor(entry, &self.exec)
+            .await
+    }
+
     /// The command body (already on the slot's queue).
     pub async fn run(&self, vm_id: &str, cmd: SlotCmd) -> CmdResult {
         if let Some(vm) = self.read(vm_id) {

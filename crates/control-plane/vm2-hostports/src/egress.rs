@@ -152,7 +152,16 @@ pub fn network_create_body(req: &NetworkCreate) -> Value {
 impl EgressDocker for EngineEgressDocker {
     async fn network_inspect(&self, name: &str) -> Result<Option<NetworkView>, DockerError> {
         match self.0.inspect_network(name).await {
-            Ok(Some(doc)) => Ok(Some(network_view(&doc))),
+            Ok(Some(doc)) => {
+                let view = network_view(&doc);
+                if view.name.trim().is_empty() {
+                    return Err(DockerError::Api {
+                        status: 502,
+                        message: format!("malformed network inspect for {name}: empty Name"),
+                    });
+                }
+                Ok(Some(view))
+            }
             Ok(None) => Ok(None),
             Err(e) => Err(docker_err(e, Missing::Network)),
         }
@@ -189,7 +198,18 @@ impl EgressDocker for EngineEgressDocker {
             .list_networks()
             .await
             .map_err(|e| docker_err(e, Missing::Network))?;
-        Ok(rows.iter().map(|n| s(n.get("Name"))).collect())
+        let mut out = Vec::with_capacity(rows.len());
+        for n in &rows {
+            let name = s(n.get("Name"));
+            if name.trim().is_empty() {
+                return Err(DockerError::Api {
+                    status: 502,
+                    message: "malformed network list: entry missing non-empty Name".into(),
+                });
+            }
+            out.push(name);
+        }
+        Ok(out)
     }
     async fn network_create(&self, req: &NetworkCreate) -> Result<bool, DockerError> {
         let body = from_serde(&network_create_body(req));

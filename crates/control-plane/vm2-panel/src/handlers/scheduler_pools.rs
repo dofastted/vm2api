@@ -337,6 +337,19 @@ async fn keys_bind(
         {
             return crate::response::internal_error();
         }
+        // P1-8: Re-verify pool still exists AFTER acquiring Level-1 pool advisory lock so a
+        // concurrent `DELETE /pools/:id?force=1` returns clean 404 instead of FK violation.
+        match tx
+            .query_opt("SELECT id FROM scheduler_pools WHERE id = $1", &[&id])
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return pool_not_found();
+            }
+            Err(_) => return crate::response::internal_error(),
+        }
         let Ok(locked_key_opt) = deps
             .store
             .api_keys()
@@ -382,12 +395,18 @@ async fn keys_bind(
         } else {
             cur_default.unwrap_or_else(|| id.clone())
         };
-        if !pre_locked_pools.iter().any(|p| p == &next_default) {
+        let missing_pools: Vec<String> = next_allowed
+            .iter()
+            .chain(std::iter::once(&next_default))
+            .filter(|p| !pre_locked_pools.iter().any(|l| l == *p))
+            .cloned()
+            .collect();
+        if !missing_pools.is_empty() {
             let _ = tx.rollback().await;
-            if attempt >= 3 {
+            if attempt >= 5 {
                 return crate::response::internal_error();
             }
-            pre_locked_pools.push(next_default);
+            pre_locked_pools.extend(missing_pools);
             pre_locked_pools.sort();
             pre_locked_pools.dedup();
             continue;
@@ -528,14 +547,18 @@ async fn keys_unbind(
             Some(d) if d != id && remaining.iter().any(|p| p == d) => Some(d.to_owned()),
             _ => remaining.first().cloned(),
         };
-        if let Some(ref nd) = next_default
-            && !pre_locked_pools.iter().any(|p| p == nd)
-        {
+        let missing_pools: Vec<String> = remaining
+            .iter()
+            .chain(next_default.iter())
+            .filter(|p| !pre_locked_pools.iter().any(|l| l == *p))
+            .cloned()
+            .collect();
+        if !missing_pools.is_empty() {
             let _ = tx.rollback().await;
-            if attempt >= 3 {
+            if attempt >= 5 {
                 return crate::response::internal_error();
             }
-            pre_locked_pools.push(nd.clone());
+            pre_locked_pools.extend(missing_pools);
             pre_locked_pools.sort();
             pre_locked_pools.dedup();
             continue;

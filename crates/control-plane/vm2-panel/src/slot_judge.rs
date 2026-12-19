@@ -22,9 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use vm2_slot::jscompat_local::json::JsValue;
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::lifecycle::SlotLifecycle;
-use vm2_slot::schedule_state::{
-    apply_clear_unschedulable, apply_schedule_off, apply_unschedulable,
-};
+use vm2_slot::schedule_state::{apply_clear_unschedulable, apply_unschedulable};
 use vm2_slot::vm_file::Patch;
 
 const BREAKER_WINDOW_MS: i64 = 60 * 60 * 1000;
@@ -376,6 +374,7 @@ struct JudgeInner {
     last_tick_ms: u64,
     total_runs: u64,
     last_counts: Map<String, Value>,
+    last_error: Option<String>,
 }
 
 pub struct SlotJudge {
@@ -385,6 +384,8 @@ pub struct SlotJudge {
     retirer: Option<Arc<SlotRetirer>>,
     running: AtomicBool,
     inner: Mutex<JudgeInner>,
+    #[cfg(test)]
+    fail_next_patch: AtomicBool,
 }
 
 impl SlotJudge {
@@ -401,6 +402,8 @@ impl SlotJudge {
             retirer,
             running: AtomicBool::new(false),
             inner: Mutex::new(JudgeInner::default()),
+            #[cfg(test)]
+            fail_next_patch: AtomicBool::new(false),
         }
     }
 
@@ -428,6 +431,7 @@ impl SlotJudge {
             "last_tick_ms": g.last_tick_ms,
             "total_runs": g.total_runs,
             "counts": Value::Object(g.last_counts.clone()),
+            "last_error": g.last_error,
             "breaker": {
                 "tripped": g.breaker_tripped,
                 "tripped_at": g.breaker_tripped_at,
@@ -464,13 +468,47 @@ impl SlotJudge {
             .map(|o| to_serde(&JsValue::Object(o)))
     }
 
-    async fn lifecycle_config(&self) -> Value {
-        self.settings
-            .get("slot_lifecycle")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| json!({}))
+    /// Patch a VM record fail-closed (`P1-5 / N2`): treats both `Err(_)` AND `Ok(None)` (record
+    /// disappeared before write) as explicit failures so callers NEVER return HTTP 200, emit
+    /// lifecycle events, or invoke `unrest_node` on unpersisted state!
+    fn patch_vm_checked<F>(&self, id: &str, f: F) -> Result<(), Value>
+    where
+        F: FnOnce(&mut vm2_slot::jscompat_local::json::JsObject) -> Patch,
+    {
+        #[cfg(test)]
+        if self.fail_next_patch.swap(false, Ordering::AcqRel) {
+            return Err(json!({
+                "ok": false,
+                "status": 500,
+                "code": "lifecycle_persist_failed",
+                "error": "injected_lifecycle_patch_failure",
+            }));
+        }
+        match self.lifecycle.deps.store.patch(id, f) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(json!({
+                "ok": false,
+                "status": 404,
+                "code": "vm_not_found",
+                "error": "slot disappeared before lifecycle persistence completed",
+            })),
+            Err(e) => Err(json!({
+                "ok": false,
+                "status": 500,
+                "code": "lifecycle_persist_failed",
+                "error": format!("failed to persist lifecycle state: {e}"),
+            })),
+        }
+    }
+
+    /// Read `settings['slot_lifecycle']` distinguishing genuinely absent (`Ok(None)` -> `{}`)
+    /// from transient DB/settings read failures (`Err(_)`, `P1-7 / N4`).
+    async fn lifecycle_config(&self) -> Result<Value, String> {
+        match self.settings.get("slot_lifecycle").await {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => Ok(json!({})),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn record_incident_and_check_breaker(&self, total_slots: usize, now_ms: i64) -> bool {
@@ -549,11 +587,11 @@ impl SlotJudge {
                 if is_retiring(&fresh) {
                     return Err(json!({ "ok": false, "status": 409, "code": "slot_retiring", "error": "slot is retiring" }));
                 }
-                let _ = self.lifecycle.deps.store.patch(id, |rec| {
+                self.patch_vm_checked(id, |rec| {
                     rec.set("lifecycle", lc_js.clone());
                     let _ = apply_unschedulable(rec, "quarantined", note.map(JsValue::from), now);
                     Patch::Mutated
-                });
+                })?;
                 Ok(())
             })
             .await;
@@ -812,12 +850,15 @@ impl SlotJudge {
                     "evidence": fresh.pointer("/lifecycle/evidence").cloned().unwrap_or_else(|| json!([])),
                 });
                 let lc_js = from_serde(&lc_val);
-                let _ = self.lifecycle.deps.store.patch(id, |rec| {
+                // P0 (N1): Clear ONLY the quarantine restriction (`apply_clear_unschedulable`),
+                // matching `Node/vm/slot-judge.mjs:362` and `Node/pool/schedule-state.mjs:258`.
+                // NEVER touch independent operator `schedule_off` / `schedule_off_reason`!
+                // P1-5 (N2): Fail closed if atomic persistence fails or record disappears!
+                self.patch_vm_checked(id, |rec| {
                     rec.set("lifecycle", lc_js.clone());
                     let _ = apply_clear_unschedulable(rec, "lifecycle", now);
-                    apply_schedule_off(rec, false, None, now, true);
                     Patch::Mutated
-                });
+                })?;
                 Ok(lc_val)
             })
             .await;
@@ -1015,9 +1056,20 @@ impl SlotJudge {
         {
             return self.stats();
         }
-        let _running_guard = RunningGuard(&self.running);
+        let running_guard = RunningGuard(&self.running);
         let started = self.now_ms();
-        let cfg = self.lifecycle_config().await;
+        // P1-7 (N4): Distinguish missing setting (`Ok(None)`) from transient read failure (`Err`):
+        // NEVER default a failed settings read to `{}` (where `enabled` defaults true)!
+        let cfg = match self.lifecycle_config().await {
+            Ok(c) => c,
+            Err(err) => {
+                let msg = format!("lifecycle_config_read_failed: {err}");
+                tracing::warn!(error = %err, "[slot-judge] skipping tick fail-closed on settings read failure");
+                self.inner.lock().last_error = Some(msg);
+                drop(running_guard);
+                return self.stats();
+            }
+        };
         // Respect Node's `settings().enabled` (`slot-judge.mjs:262,612`): either top-level
         // `enabled: false` or `judge.enabled: false` disables background judge ticks.
         let top_enabled = cfg.get("enabled").and_then(Value::as_bool).unwrap_or(true);
@@ -1026,8 +1078,11 @@ impl SlotJudge {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         if !top_enabled || !judge_enabled {
+            self.inner.lock().last_error = None;
+            drop(running_guard);
             return self.stats();
         }
+        let mut tick_error: Option<String> = None;
         let auto_quarantine = cfg
             .pointer("/judge/auto_quarantine")
             .and_then(Value::as_bool)
@@ -1135,7 +1190,7 @@ impl SlotJudge {
                     if res_str == "alive" {
                         // Single probe per decision: commit release directly with `res` inside the
                         // shared slot executor (do NOT call `self.restore` which probes again!).
-                        let _ = self
+                        let rel = self
                             .release_quarantined_locked(
                                 id,
                                 expected_since.as_deref(),
@@ -1144,6 +1199,14 @@ impl SlotJudge {
                                 &res,
                             )
                             .await;
+                        if rel.get("ok").and_then(Value::as_bool) != Some(true) {
+                            let err_s = rel
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("release_failed");
+                            tracing::warn!(slot = %id, error = %err_s, "[slot-judge] background release failed");
+                            tick_error = Some(format!("{id}: {err_s}"));
+                        }
                         continue;
                     }
                     let existing_due = vm.pointer("/lifecycle/recheck/due_at").cloned();
@@ -1152,21 +1215,21 @@ impl SlotJudge {
                         merged_recheck.entry("due_at".to_owned()).or_insert(d);
                     }
                     let merged_val = Value::Object(merged_recheck);
-                    let _ = self
+                    let patch_out = self
                         .lifecycle
                         .run_exclusive_op(id, || async {
                             let Some(fresh) = self.read_vm(id) else {
-                                return;
+                                return Ok(());
                             };
                             if !is_quarantined(&fresh) || is_retiring(&fresh) {
-                                return;
+                                return Ok(());
                             }
                             if fresh.pointer("/lifecycle/since").and_then(Value::as_str)
                                 != expected_since.as_deref()
                             {
-                                return;
+                                return Ok(());
                             }
-                            let _ = self.lifecycle.deps.store.patch(id, |rec| {
+                            self.patch_vm_checked(id, |rec| {
                                 let mut cur = to_serde(&JsValue::Object(rec.clone()));
                                 if let Some(lc_obj) =
                                     cur.get_mut("lifecycle").and_then(Value::as_object_mut)
@@ -1179,9 +1242,17 @@ impl SlotJudge {
                                     rec.set("lifecycle", lc_js);
                                 }
                                 Patch::Mutated
-                            });
+                            })
                         })
                         .await;
+                    if let Ok(Err(e)) = patch_out {
+                        let err_s = e
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("recheck_persist_failed");
+                        tracing::warn!(slot = %id, error = %err_s, "[slot-judge] background recheck persist failed");
+                        tick_error = Some(format!("{id}: {err_s}"));
+                    }
                     continue;
                 }
             }
@@ -1218,6 +1289,10 @@ impl SlotJudge {
                     continue;
                 }
                 check_budget -= 1;
+                let expected_since_str = vm
+                    .pointer("/lifecycle/since")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 let fresh_vm = self.read_vm(id).unwrap_or_else(|| vm.clone());
                 let recheck = self.recheck_fresh(&fresh_vm).await;
                 let recheck_res = recheck
@@ -1228,10 +1303,17 @@ impl SlotJudge {
                     .get("death_level")
                     .and_then(Value::as_str)
                     .unwrap_or("token");
-                if recheck_res == "dead" && recheck_level == "account" {
+                if recheck_res == "dead"
+                    && recheck_level == "account"
+                    && let Some(ref exp_since) = expected_since_str
+                {
+                    // P1-6 (N3): Revalidate the EXACT same quarantine generation (`since`),
+                    // non-manual/non-review status, and account-level eligibility INSIDE the
+                    // shared slot executor right before calling `begin_locked`!
                     let out = retirer
-                        .begin(
+                        .begin_if_auto_retire_eligible(
                             id,
+                            exp_since,
                             RetireOptions {
                                 actor: "slot-judge".into(),
                                 source: "auto_retire".into(),
@@ -1265,7 +1347,11 @@ impl SlotJudge {
             g.last_tick_ms = elapsed;
             g.total_runs += 1;
             g.last_counts = class_counts;
+            g.last_error = tick_error;
         }
+        // P2-3 (N6): Drop `running_guard` BEFORE capturing completion `stats()` so
+        // `run_once().await["running"]` is `false`!
+        drop(running_guard);
         self.stats()
     }
 }
@@ -2003,7 +2089,9 @@ mod tests {
             "P1-6/N2: aborting run_once mid-flight MUST release running flag via RAII Drop guard"
         );
 
-        // 4. P1-6 (N2): 10-check per-tick budget & SINGLE probe per alive decision!
+        // 4. P1-6 (N2) + P0 (N1) + P2-3 (N6): 10-check per-tick budget, SINGLE probe per alive
+        // decision, PRESERVING independent operator `schedule_off=true` + reason on release, AND
+        // returning `running: false` in completion stats!
         let _ = std::fs::remove_file(tmp.join("vms/vm-abort-1.json"));
         rt.probe_calls.store(0, Ordering::Release);
         for i in 0..15 {
@@ -2012,6 +2100,9 @@ mod tests {
                 serde_json::to_string(&json!({
                     "id": format!("vm-due-{i:02}"),
                     "status": "running",
+                    "schedule_off": true,
+                    "schedule_off_reason": "operator_maintenance_hold",
+                    "unschedulable": { "reason": "quarantined", "at": old_iso },
                     "lifecycle": {
                         "state": "quarantined",
                         "since": old_iso,
@@ -2024,14 +2115,44 @@ mod tests {
             )
             .unwrap();
         }
-        judge.run_once().await;
+        let completion_stats = judge.run_once().await;
+        assert_eq!(
+            completion_stats["running"],
+            json!(false),
+            "P2-3/N6: completion stats() must report running=false"
+        );
         assert_eq!(
             rt.probe_calls.load(Ordering::Acquire),
             MAX_CHECKS_PER_TICK,
             "P1-6/N2: tick must cap checks at MAX_CHECKS_PER_TICK=10 AND run only 1 probe per alive decision"
         );
+        // P0 (N1): Verify released due slots cleared quarantine (`state=active`, `unschedulable`
+        // cleared) while PRESERVING independent operator `schedule_off=true` + reason!
+        let mut released_count = 0usize;
+        for i in 0..15 {
+            let v = judge.read_vm(&format!("vm-due-{i:02}")).unwrap();
+            if v["lifecycle"]["state"] == json!("active") {
+                released_count += 1;
+                assert_eq!(
+                    v["schedule_off"],
+                    json!(true),
+                    "P0/N1: quarantine release MUST preserve independent operator schedule_off=true"
+                );
+                assert_eq!(
+                    v["schedule_off_reason"],
+                    json!("operator_maintenance_hold"),
+                    "P0/N1: quarantine release MUST preserve operator schedule_off_reason"
+                );
+                assert!(
+                    v.get("unschedulable").is_none() || v["unschedulable"].is_null(),
+                    "quarantine unschedulable restriction should be cleared"
+                );
+            }
+        }
+        assert_eq!(released_count, MAX_CHECKS_PER_TICK);
 
-        // 5. P0 (N1): `enabled: false` disables background judge tick completely.
+        // 5. P0 (N1) + P2-3 (N6): `enabled: false` disables background judge tick completely AND
+        // returns `running: false` in stats!
         rt.probe_calls.store(0, Ordering::Release);
         settings
             .set(
@@ -2041,12 +2162,330 @@ mod tests {
             )
             .await
             .unwrap();
-        judge.run_once().await;
+        let disabled_stats = judge.run_once().await;
+        assert_eq!(disabled_stats["running"], json!(false));
         assert_eq!(
             rt.probe_calls.load(Ordering::Acquire),
             0,
             "P0/N1: enabled=false must skip background judge probes"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_5_p1_6_p1_7_judge_persist_fail_closed_auto_retire_revalidation_and_settings_err() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ErrSettings;
+        #[async_trait]
+        impl SettingsStore for ErrSettings {
+            async fn get(&self, _key: &str) -> Result<Option<Value>, crate::store::StoreError> {
+                Err(crate::store::StoreError::Unavailable(
+                    "pg_settings_down".into(),
+                ))
+            }
+            async fn set(
+                &self,
+                _key: &str,
+                _value: &Value,
+                _at_iso: &str,
+            ) -> Result<(), crate::store::StoreError> {
+                Ok(())
+            }
+            async fn remove(&self, _key: &str) -> Result<(), crate::store::StoreError> {
+                Ok(())
+            }
+        }
+
+        struct RaceRuntime {
+            probe_calls: AtomicUsize,
+            unrest_calls: AtomicUsize,
+            events: Mutex<Vec<Value>>,
+            probe_resp: Mutex<Value>,
+            gate_entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            gate_release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        }
+        #[async_trait]
+        impl SlotJudgeRuntime for RaceRuntime {
+            async fn live_nodes(&self) -> HashMap<String, Value> {
+                HashMap::new()
+            }
+            async fn probe_slot(&self, _vm_id: &str) -> Value {
+                self.probe_calls.fetch_add(1, Ordering::AcqRel);
+                if let Some(tx) = self.gate_entered.lock().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.gate_release.lock().await.take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                self.probe_resp.lock().clone()
+            }
+            async fn refresh_slot(&self, _vm_id: &str) -> Value {
+                json!({ "ok": true })
+            }
+            async fn unrest_node(&self, _vm_id: &str) {
+                self.unrest_calls.fetch_add(1, Ordering::AcqRel);
+            }
+            async fn record_event(&self, event: Value) {
+                self.events.lock().push(event);
+            }
+        }
+
+        struct DummyRetireRt(std::path::PathBuf);
+        #[async_trait]
+        impl crate::slot_retire::SlotRetireRuntime for DummyRetireRt {
+            fn project_root(&self) -> std::path::PathBuf {
+                self.0.clone()
+            }
+            fn data_dir(&self) -> std::path::PathBuf {
+                self.0.join("data")
+            }
+            fn active_vm_id(&self) -> Option<String> {
+                None
+            }
+            fn proxy_row(&self, _proxy_id: &str) -> Option<Value> {
+                None
+            }
+            async fn wait_drain(&self, _vm_id: &str, _timeout_ms: u64) -> (bool, u64) {
+                (true, 0)
+            }
+            async fn export_package(&self, vm_id: &str) -> Result<Value, String> {
+                Ok(json!({ "vm": { "id": vm_id } }))
+            }
+            async fn teardown_slot(
+                &self,
+                _vm_id: &str,
+                _vm: &Value,
+                _force: bool,
+            ) -> Result<Value, String> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn release_proxy(
+                &self,
+                _vm_id: &str,
+                _vm: &Value,
+                _only_if_lost: bool,
+            ) -> Result<Value, String> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn remove_slot_files(&self, _vm_id: &str, _actor: &str) -> Result<Value, String> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn delete_vm_db(&self, _vm_id: &str) -> Result<(), String> {
+                Ok(())
+            }
+            async fn cleanup_after_retire(&self, _vm_id: &str, _vm_snapshot: &Value) {}
+            async fn record_event(&self, _event: Value) {}
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-judge-r6-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(tmp.join("vms"));
+        let _ = std::fs::create_dir_all(tmp.join("data"));
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let old_iso = "2025-01-01T00:00:00Z";
+
+        // 1. P1-7 (N4): Settings read failure MUST skip tick fail-closed with ZERO probes/mutations
+        // AND report `running: false` + non-null `last_error`!
+        std::fs::write(
+            tmp.join("vms/vm-err-settings.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-err-settings",
+                "status": "running",
+                "lifecycle": {
+                    "state": "quarantined",
+                    "since": old_iso,
+                    "reason": "account_disabled",
+                    "manual": false,
+                    "recheck": { "due_at": old_iso }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rt_err = Arc::new(RaceRuntime {
+            probe_calls: AtomicUsize::new(0),
+            unrest_calls: AtomicUsize::new(0),
+            events: Mutex::new(Vec::new()),
+            probe_resp: Mutex::new(
+                json!({ "ok": true, "data": { "ok": true, "via": "oauth-api" } }),
+            ),
+            gate_entered: Mutex::new(None),
+            gate_release: tokio::sync::Mutex::new(None),
+        });
+        let judge_err = SlotJudge::new(lc.clone(), Arc::new(ErrSettings), rt_err.clone(), None);
+        let err_stats = judge_err.run_once().await;
+        assert_eq!(err_stats["running"], json!(false));
+        assert!(
+            err_stats["last_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("lifecycle_config_read_failed")),
+            "P1-7/N4: settings read failure must surface in stats.last_error: {err_stats}"
+        );
+        assert_eq!(
+            rt_err.probe_calls.load(Ordering::Acquire),
+            0,
+            "P1-7/N4: settings read failure must make ZERO probes/mutations"
+        );
+        assert_eq!(
+            judge_err.read_vm("vm-err-settings").unwrap()["lifecycle"]["state"],
+            json!("quarantined")
+        );
+
+        // 2. P1-5 (N2): Failed persistence during manual quarantine, restore, AND background
+        // release MUST fail closed (non-2xx / stats.last_error) with ZERO events and ZERO unrest_node!
+        let settings = Arc::new(crate::store::MemorySettings::new());
+        settings
+            .set(
+                "slot_lifecycle",
+                &json!({ "judge": { "auto_retire": "account_level" } }),
+                "2026-01-01T00:00:00Z",
+            )
+            .await
+            .unwrap();
+        let retirer = Arc::new(SlotRetirer::new(
+            lc.clone(),
+            Arc::new(DummyRetireRt(tmp.clone())),
+        ));
+        let rt = Arc::new(RaceRuntime {
+            probe_calls: AtomicUsize::new(0),
+            unrest_calls: AtomicUsize::new(0),
+            events: Mutex::new(Vec::new()),
+            probe_resp: Mutex::new(
+                json!({ "ok": true, "data": { "ok": true, "via": "oauth-api" } }),
+            ),
+            gate_entered: Mutex::new(None),
+            gate_release: tokio::sync::Mutex::new(None),
+        });
+        let judge = Arc::new(SlotJudge::new(
+            lc.clone(),
+            settings.clone(),
+            rt.clone(),
+            Some(retirer),
+        ));
+
+        // 2a. Manual quarantine write failure -> 500, no event, slot remains unchanged.
+        std::fs::write(
+            tmp.join("vms/vm-persist-fail.json"),
+            serde_json::to_string(&json!({ "id": "vm-persist-fail", "status": "running" }))
+                .unwrap(),
+        )
+        .unwrap();
+        judge.fail_next_patch.store(true, Ordering::Release);
+        let q_fail = judge
+            .quarantine("vm-persist-fail", "op", Some("hold"))
+            .await;
+        assert_eq!(q_fail["ok"], json!(false));
+        assert_eq!(q_fail["status"], json!(500));
+        assert_eq!(q_fail["code"], json!("lifecycle_persist_failed"));
+        assert!(rt.events.lock().is_empty());
+
+        // 2b. Restore write failure -> 500, NO unrest_node, NO lifecycle_active event!
+        let q_ok = judge
+            .quarantine("vm-persist-fail", "op", Some("hold"))
+            .await;
+        assert_eq!(q_ok["ok"], json!(true));
+        rt.events.lock().clear();
+        judge.fail_next_patch.store(true, Ordering::Release);
+        let r_fail = judge.restore("vm-persist-fail", "op", false).await;
+        assert_eq!(r_fail["ok"], json!(false));
+        assert_eq!(r_fail["status"], json!(500));
+        assert_eq!(r_fail["code"], json!("lifecycle_persist_failed"));
+        assert_eq!(
+            rt.unrest_calls.load(Ordering::Acquire),
+            0,
+            "P1-5/N2: failed restore persistence must NOT call unrest_node"
+        );
+        assert!(
+            rt.events.lock().is_empty(),
+            "P1-5/N2: failed restore persistence must NOT emit lifecycle_active event"
+        );
+
+        // 2c. Background due release write failure -> surfaces in stats.last_error, NO unrest_node!
+        let _ = std::fs::remove_file(tmp.join("vms/vm-persist-fail.json"));
+        judge.fail_next_patch.store(true, Ordering::Release);
+        let bg_stats = judge.run_once().await;
+        assert_eq!(bg_stats["running"], json!(false));
+        assert!(
+            bg_stats["last_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("injected_lifecycle_patch_failure")),
+            "P1-5/N2: background release persistence failure must surface in stats.last_error: {bg_stats}"
+        );
+        assert_eq!(rt.unrest_calls.load(Ordering::Acquire), 0);
+        let _ = std::fs::remove_file(tmp.join("vms/vm-err-settings.json"));
+
+        // 3. P1-6 (N3): Pause final account-dead pre-retire probe, switch slot to manual
+        // quarantine (case A) or restore to active (case B) while probe is in flight, then let
+        // probe return account-dead -> auto-retirement MUST abort without calling `begin_locked`!
+        for case in ["manual_switch", "restored_active"] {
+            let sid = format!("vm-autoretire-race-{case}");
+            std::fs::write(
+                tmp.join(format!("vms/{sid}.json")),
+                serde_json::to_string(&json!({
+                    "id": sid,
+                    "status": "running",
+                    "unschedulable": { "reason": "organization_disabled" },
+                    "lifecycle": {
+                        "state": "quarantined",
+                        "since": old_iso,
+                        "reason": "organization_disabled",
+                        "manual": false,
+                        "recheck": { "result": "dead", "death_level": "account", "done_at": old_iso }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            *rt.probe_resp.lock() = json!({
+                "ok": true,
+                "data": { "ok": false, "error": "403 organization_disabled", "via": "oauth-api" }
+            });
+            let (etx, erx) = tokio::sync::oneshot::channel();
+            let (rtx, rrx) = tokio::sync::oneshot::channel();
+            *rt.gate_entered.lock() = Some(etx);
+            *rt.gate_release.lock().await = Some(rrx);
+            let j_run = Arc::clone(&judge);
+            let tick = tokio::spawn(async move { j_run.run_once().await });
+            erx.await.unwrap();
+            // Mutate slot WHILE the final account-dead probe is in flight!
+            if case == "manual_switch" {
+                let mq = judge
+                    .quarantine(&sid, "op", Some("operator manual hold"))
+                    .await;
+                assert_eq!(mq["ok"], json!(true));
+            } else {
+                let _ = lc
+                    .run_exclusive_op(&sid, || async {
+                        let _ = lc.deps.store.patch(&sid, |rec| {
+                            rec.set(
+                                "lifecycle",
+                                from_serde(
+                                    &json!({ "state": "active", "since": "2026-01-03T00:00:00Z" }),
+                                ),
+                            );
+                            Patch::Mutated
+                        });
+                    })
+                    .await;
+            }
+            let _ = rtx.send(());
+            let _ = tick.await.unwrap();
+            let after = judge.read_vm(&sid).unwrap();
+            assert!(
+                !is_retiring(&after),
+                "P1-6/N3 ({case}): slot mutated during pre-retire probe MUST NOT enter retirement: {after}"
+            );
+            let _ = std::fs::remove_file(tmp.join(format!("vms/{sid}.json")));
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

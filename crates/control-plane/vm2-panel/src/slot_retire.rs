@@ -257,6 +257,65 @@ fn active_external_lease(vm: &Value, now_ms: i64) -> Option<(String, i64)> {
     Some((owner, until_ms))
 }
 
+/// Verify that the slot retirement record references an existing archive directory with a
+/// readable JSON object `record.json` on disk (P1-1 / P1-A).
+fn verified_archive_dir(vm: &Value) -> Result<(PathBuf, Value), String> {
+    let dir_str = vm
+        .pointer("/lifecycle/retire/steps/archive/dir")
+        .or_else(|| vm.pointer("/lifecycle/retire/archive/dir"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing archive directory in retire state".to_owned())?;
+    let dir = PathBuf::from(dir_str);
+    let rec_path = dir.join("record.json");
+    let raw = std::fs::read_to_string(&rec_path)
+        .map_err(|e| format!("unreadable archive record {}: {e}", rec_path.display()))?;
+    let doc: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid archive record {}: {e}", rec_path.display()))?;
+    if !doc.is_object() {
+        return Err(format!(
+            "archive record {} is not a JSON object",
+            rec_path.display()
+        ));
+    }
+    Ok((dir, doc))
+}
+
+fn valid_deferred_remote_marker(v: &Value) -> Option<Value> {
+    let obj = v.as_object()?;
+    let nid = obj
+        .get("node_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let _ = nid;
+    Some(v.clone())
+}
+
+fn archive_doc_deferred_remote(doc: &Value) -> Option<Value> {
+    doc.pointer("/retire/deferred_remote")
+        .and_then(valid_deferred_remote_marker)
+        .or_else(|| {
+            doc.get("deferred_remote")
+                .and_then(valid_deferred_remote_marker)
+        })
+}
+
+fn teardown_confirmed_non_deferred(vm: &Value) -> bool {
+    vm.pointer("/lifecycle/retire/steps/destroy_and_release/ok") == Some(&json!(true))
+        && vm
+            .pointer("/lifecycle/retire/steps/destroy_and_release/teardown")
+            .is_some_and(Value::is_object)
+        && vm
+            .pointer("/lifecycle/retire/steps/destroy_and_release/teardown/node")
+            .is_none()
+        && vm
+            .pointer("/lifecycle/retire/deferred_remote")
+            .and_then(valid_deferred_remote_marker)
+            .is_none()
+}
+
 fn pending_retire_dir(data_dir: &std::path::Path) -> PathBuf {
     data_dir.join("slot-retire-pending")
 }
@@ -557,6 +616,76 @@ impl SlotRetirer {
                 .and_then(lifecycle_view)
                 .and_then(|l| l.get("retire").cloned()),
         }
+    }
+
+    /// Begin retirement ONLY after revalidating inside the shared slot executor (`P1-6 / N3`)
+    /// that the slot is STILL quarantined at the exact `expected_since` generation, has NOT been
+    /// switched to manual quarantine or review during the pre-retire probe, and still holds
+    /// `recheck.death_level == "account"`.
+    pub async fn begin_if_auto_retire_eligible(
+        &self,
+        id: &str,
+        expected_since: &str,
+        opts: RetireOptions,
+    ) -> RetireOutcome {
+        self.lifecycle
+            .run_exclusive_op(id, || async {
+                let Some(vm) = self.read_vm(id) else {
+                    return RetireOutcome::err(404, "vm_not_found", "vm not found");
+                };
+                if is_retiring(&vm) {
+                    return RetireOutcome::err(409, "slot_retiring", "slot is already retiring");
+                }
+                if !crate::slot_archive::is_quarantined(&vm) {
+                    return RetireOutcome::err(
+                        409,
+                        "auto_retire_not_quarantined",
+                        "slot is no longer quarantined after pre-retire probe",
+                    );
+                }
+                if vm.pointer("/lifecycle/since").and_then(Value::as_str) != Some(expected_since) {
+                    return RetireOutcome::err(
+                        409,
+                        "auto_retire_generation_changed",
+                        "quarantine generation changed during pre-retire probe",
+                    );
+                }
+                let is_manual = match vm.pointer("/lifecycle/manual") {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::Object(_)) | Some(Value::Array(_)) => true,
+                    Some(Value::String(s)) => !s.is_empty(),
+                    Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+                    None | Some(Value::Null) => false,
+                };
+                let has_review = match vm.pointer("/lifecycle/review") {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::String(s)) => !s.is_empty(),
+                    Some(Value::Object(_)) | Some(Value::Array(_)) => true,
+                    Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+                    None | Some(Value::Null) => false,
+                };
+                if is_manual || has_review {
+                    return RetireOutcome::err(
+                        409,
+                        "auto_retire_manual_or_review",
+                        "slot switched to manual quarantine or review during pre-retire probe",
+                    );
+                }
+                if vm
+                    .pointer("/lifecycle/recheck/death_level")
+                    .and_then(Value::as_str)
+                    != Some("account")
+                {
+                    return RetireOutcome::err(
+                        409,
+                        "auto_retire_not_account_level",
+                        "slot is no longer account-level dead",
+                    );
+                }
+                self.begin_locked(id, opts).await
+            })
+            .await
+            .unwrap_or_else(|e| RetireOutcome::err(409, "slot_busy", e.to_string()))
     }
 
     /// Step 1: mark the slot `retiring` and lock scheduling (serialized via shared slot executor).
@@ -865,8 +994,9 @@ impl SlotRetirer {
             }
         }
 
-        // Step 4: destroy_and_release — recheck `active_vm` & local-force guard right before
-        // teardown (protects resumed/swept retirements and forced remote retirements alike).
+        // Pre-Step-4 guards: enforce local-force & active-VM checks before teardown, and validate
+        // that a readable archive directory with `record.json` exists on disk BEFORE teardown,
+        // proxy release, or trash (P1-1 / P1-A).
         if !step_is_done(&vm, "destroy_and_release") {
             if opts.force && !is_remote_slot(&vm) {
                 return RetireOutcome::err(400, "force_delete_local_slot", "本机槽位不能强制删除");
@@ -878,13 +1008,34 @@ impl SlotRetirer {
                     "cannot delete active VM, switch active first",
                 );
             }
+        }
+        let (verified_archive, mut archive_doc) = match verified_archive_dir(&vm) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.set_step(
+                    id,
+                    "archive",
+                    json!({ "ok": false, "code": "archive_missing_before_teardown", "error": err }),
+                );
+                return self.pending_outcome(
+                    id,
+                    false,
+                    Some("archive_missing_before_teardown"),
+                    err,
+                );
+            }
+        };
+
+        // Step 4: destroy_and_release — teardown remote/local slot and persist any deferred_remote
+        // B4 marker atomically (fail-closed on BOTH `Err(_)` AND `Ok(None)`!).
+        if !step_is_done(&vm, "destroy_and_release") {
             let effective_force = opts.force && is_remote_slot(&vm);
             match self.runtime.teardown_slot(id, &vm, effective_force).await {
                 Ok(info) => {
-                    // P1-A: When forced remote teardown skipped an unreachable node (`info.node`),
-                    // P1-A / P1-1: Persist `lifecycle.retire.deferred_remote` AND `steps.destroy_and_release`
-                    // atomically in ONE patch and FAIL CLOSED if persistence fails so we NEVER mark
-                    // teardown complete or trash the live slot record without a durable B4 marker!
+                    // P1-A / P1-1: Persist `lifecycle.retire.deferred_remote` AND
+                    // `steps.destroy_and_release` atomically in ONE patch and FAIL CLOSED on BOTH
+                    // `Err(_)` AND `Ok(None)` so we NEVER mark teardown complete or trash the live
+                    // slot record without a durable B4 marker!
                     let deferred_remote = info
                         .get("node")
                         .and_then(Value::as_object)
@@ -905,8 +1056,19 @@ impl SlotRetirer {
                                 "run_id": retire_token_of(&vm, self.now_ms()),
                             }))
                         });
+                    if let Some(ref dr) = deferred_remote
+                        && let Err(err) =
+                            update_slot_archive_record(&verified_archive, None, Some(dr))
+                    {
+                        return self.pending_outcome(
+                            id,
+                            archived,
+                            Some("archive_b4_marker_failed"),
+                            format!("failed to persist deferred_remote marker in archive: {err}"),
+                        );
+                    }
                     let step_val = json!({ "ok": true, "teardown": info });
-                    if let Err(err) = self.patch_vm_record(id, |rec| {
+                    match self.patch_vm_record(id, |rec| {
                         let mut cur = to_serde(&JsValue::Object(rec.clone()));
                         if let Some(r_obj) = cur
                             .pointer_mut("/lifecycle/retire")
@@ -936,12 +1098,24 @@ impl SlotRetirer {
                         }
                         Patch::Mutated
                     }) {
-                        return self.pending_outcome(
-                            id,
-                            archived,
-                            Some("deferred_remote_persist_failed"),
-                            format!("failed to persist teardown/deferred_remote marker: {err}"),
-                        );
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            return self.pending_outcome(
+                                id,
+                                archived,
+                                Some("deferred_remote_persist_failed"),
+                                "failed to persist teardown/deferred_remote marker: vm_not_found"
+                                    .to_owned(),
+                            );
+                        }
+                        Err(err) => {
+                            return self.pending_outcome(
+                                id,
+                                archived,
+                                Some("deferred_remote_persist_failed"),
+                                format!("failed to persist teardown/deferred_remote marker: {err}"),
+                            );
+                        }
                     }
                 }
                 Err(err) => {
@@ -955,6 +1129,87 @@ impl SlotRetirer {
             }
             if let Some(fresh) = self.read_vm(id) {
                 vm = fresh;
+            }
+            if let Ok((_, fresh_doc)) = verified_archive_dir(&vm) {
+                archive_doc = fresh_doc;
+            }
+        }
+
+        // P1-1 (P1-A): Before proxy release OR trash, validate forced remote B4 marker invariants!
+        // On forced remote resume (including Node `done: ["lock","drain","archive","destroy"]`),
+        // NEVER proceed to proxy release or trash unless teardown explicitly confirmed non-deferred
+        // remote destruction OR a durable `deferred_remote` B4 marker is persisted in the archive.
+        let is_forced_remote = is_remote_slot(&vm)
+            && (opts.force || vm.pointer("/lifecycle/retire/force") == Some(&json!(true)));
+        let deferred_remote = vm
+            .pointer("/lifecycle/retire/deferred_remote")
+            .and_then(valid_deferred_remote_marker)
+            .or_else(|| {
+                let node_obj = vm
+                    .pointer("/lifecycle/retire/steps/destroy_and_release/teardown/node")
+                    .and_then(Value::as_object)?;
+                let nid = node_obj
+                    .get("id")
+                    .or_else(|| node_obj.get("node_id"))
+                    .and_then(Value::as_str)
+                    .or_else(|| vm.get("node_id").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                Some(json!({
+                    "node_id": nid,
+                    "state": node_obj.get("state").cloned().unwrap_or(Value::Null),
+                    "at": crate::jscompat_local::iso_from_ms(self.now_ms()),
+                    "container_id": vm.get("container_id").cloned().unwrap_or(Value::Null),
+                    "slot_created_at": vm.get("created_at").cloned().unwrap_or(Value::Null),
+                    "run_id": retire_token_of(&vm, self.now_ms()),
+                }))
+            })
+            .or_else(|| archive_doc_deferred_remote(&archive_doc));
+
+        if is_forced_remote && !teardown_confirmed_non_deferred(&vm) {
+            let Some(ref dr) = deferred_remote else {
+                let err = "forced remote retirement marked destroyed without confirmed teardown or durable B4 marker".to_owned();
+                self.set_step(
+                    id,
+                    "records",
+                    json!({ "ok": false, "code": "forced_remote_b4_marker_unverified", "error": err }),
+                );
+                return self.pending_outcome(
+                    id,
+                    archived,
+                    Some("forced_remote_b4_marker_unverified"),
+                    err,
+                );
+            };
+            if let Err(err) = update_slot_archive_record(&verified_archive, None, Some(dr)) {
+                self.set_step(
+                    id,
+                    "records",
+                    json!({ "ok": false, "code": "archive_b4_marker_failed", "error": err }),
+                );
+                return self.pending_outcome(id, archived, Some("archive_b4_marker_failed"), err);
+            }
+            // Verify durable B4 marker readback from disk before proxy release / trash.
+            match verified_archive_dir(&vm) {
+                Ok((_, fresh_doc)) if archive_doc_deferred_remote(&fresh_doc).is_some() => {}
+                Ok(_) => {
+                    let err = "archive record missing verified deferred_remote marker after write"
+                        .to_owned();
+                    return self.pending_outcome(
+                        id,
+                        archived,
+                        Some("archive_b4_marker_failed"),
+                        err,
+                    );
+                }
+                Err(err) => {
+                    return self.pending_outcome(
+                        id,
+                        archived,
+                        Some("archive_b4_marker_failed"),
+                        err,
+                    );
+                }
             }
         }
 
@@ -991,69 +1246,28 @@ impl SlotRetirer {
             return self.pending_outcome(id, archived, Some("proxy_recheck_failed"), err);
         }
 
-        // P1-A / P1-1: Mirror `2.0.214-retire-recheck/vm/slot-retire.mjs:392-401`: update the
-        // archive `record.json` with `final` metadata and any `deferred_remote` B4 marker BEFORE
-        // removing slot files. Recover `deferred_remote` from teardown step info on resume if
-        // absent, and REQUIRE both a valid archive directory AND successful durable write whenever
-        // `deferred_remote` is present (never skip archive update and trash the live record!).
-        let archive_dir_opt = vm
-            .pointer("/lifecycle/retire/steps/archive/dir")
-            .or_else(|| vm.pointer("/lifecycle/retire/archive/dir"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        let deferred_remote = vm
-            .pointer("/lifecycle/retire/deferred_remote")
-            .filter(|v| v.is_object())
-            .cloned()
-            .or_else(|| {
-                let node_obj = vm
-                    .pointer("/lifecycle/retire/steps/destroy_and_release/teardown/node")
-                    .and_then(Value::as_object)?;
-                let nid = node_obj
-                    .get("id")
-                    .or_else(|| node_obj.get("node_id"))
-                    .and_then(Value::as_str)
-                    .or_else(|| vm.get("node_id").and_then(Value::as_str))
-                    .filter(|s| !s.is_empty())?;
-                Some(json!({
-                    "node_id": nid,
-                    "state": node_obj.get("state").cloned().unwrap_or(Value::Null),
-                    "at": crate::jscompat_local::iso_from_ms(self.now_ms()),
-                    "container_id": vm.get("container_id").cloned().unwrap_or(Value::Null),
-                    "slot_created_at": vm.get("created_at").cloned().unwrap_or(Value::Null),
-                    "run_id": retire_token_of(&vm, self.now_ms()),
-                }))
-            });
-        if let Some(ref dr) = deferred_remote {
-            let Some(dir) = archive_dir_opt else {
-                let err = "missing archive directory for deferred_remote B4 marker".to_owned();
-                self.set_step(
-                    id,
-                    "records",
-                    json!({ "ok": false, "code": "archive_b4_marker_failed", "error": err }),
-                );
-                return self.pending_outcome(id, archived, Some("archive_b4_marker_failed"), err);
+        // P1-A / P1-1: Finalize archive `record.json` with `final` metadata and any
+        // `deferred_remote` B4 marker BEFORE removing slot files, failing closed on ANY error.
+        let final_meta = json!({
+            "state": "archived",
+            "finished_at": crate::jscompat_local::iso_from_ms(self.now_ms()),
+        });
+        if let Err(err) = update_slot_archive_record(
+            &verified_archive,
+            Some(&final_meta),
+            deferred_remote.as_ref(),
+        ) {
+            let code = if deferred_remote.is_some() {
+                "archive_b4_marker_failed"
+            } else {
+                "archive_finalize_failed"
             };
-            let final_meta = json!({
-                "state": "archived",
-                "finished_at": crate::jscompat_local::iso_from_ms(self.now_ms()),
-            });
-            if let Err(err) =
-                update_slot_archive_record(std::path::Path::new(dir), Some(&final_meta), Some(dr))
-            {
-                self.set_step(
-                    id,
-                    "records",
-                    json!({ "ok": false, "code": "archive_b4_marker_failed", "error": err }),
-                );
-                return self.pending_outcome(id, archived, Some("archive_b4_marker_failed"), err);
-            }
-        } else if let Some(dir) = archive_dir_opt {
-            let final_meta = json!({
-                "state": "archived",
-                "finished_at": crate::jscompat_local::iso_from_ms(self.now_ms()),
-            });
-            let _ = update_slot_archive_record(std::path::Path::new(dir), Some(&final_meta), None);
+            self.set_step(
+                id,
+                "records",
+                json!({ "ok": false, "code": code, "error": err }),
+            );
+            return self.pending_outcome(id, archived, Some(code), err);
         }
 
         // Persist durable post-trash cleanup intent BEFORE removing `vms/<id>.json` so a crash or
@@ -1372,6 +1586,7 @@ mod tests {
         deferred_remote_node: SyncMutex<Option<String>>,
         inflight: AtomicUsize,
         teardown_force_seen: SyncMutex<Vec<bool>>,
+        release_calls: SyncMutex<Vec<String>>,
         remove_files_calls: AtomicUsize,
         delete_db_calls: AtomicUsize,
         cleanup_calls: AtomicUsize,
@@ -1392,6 +1607,7 @@ mod tests {
                 deferred_remote_node: SyncMutex::new(None),
                 inflight: AtomicUsize::new(0),
                 teardown_force_seen: SyncMutex::new(Vec::new()),
+                release_calls: SyncMutex::new(Vec::new()),
                 remove_files_calls: AtomicUsize::new(0),
                 delete_db_calls: AtomicUsize::new(0),
                 cleanup_calls: AtomicUsize::new(0),
@@ -1446,10 +1662,11 @@ mod tests {
         }
         async fn release_proxy(
             &self,
-            _vm_id: &str,
+            vm_id: &str,
             _vm: &Value,
             only_if_lost: bool,
         ) -> Result<Value, String> {
+            self.release_calls.lock().push(vm_id.to_owned());
             if only_if_lost && self.fail_recheck_proxy.load(Ordering::Acquire) {
                 return Err("proxy_persist_failed".into());
             }
@@ -2142,6 +2359,114 @@ mod tests {
         assert!(
             !step_is_done(&still_live, "destroy_and_release"),
             "P1-1: destroy_and_release must NOT be marked done when B4 marker patch failed"
+        );
+
+        // 8. P1-1 (Round 6): Resuming a forced remote retirement with Node-format
+        // `done: ["lock","drain","archive","destroy"]` and missing archive OR missing B4 marker
+        // MUST fail closed BEFORE proxy release or trash!
+        let r6_no_arch_id = "vm-remote-resume-no-archive";
+        std::fs::write(
+            tmp.join(format!("vms/{r6_no_arch_id}.json")),
+            serde_json::to_string(&json!({
+                "id": r6_no_arch_id,
+                "node_id": "node-offline-3",
+                "runtime_type": "remote",
+                "lifecycle": {
+                    "state": "retiring",
+                    "retire": {
+                        "run_id": "run-r6-no-arch",
+                        "force": true,
+                        "opts": { "force": true, "skip_drain": true, "drain_timeout_sec": 10 },
+                        "done": ["lock", "drain", "archive", "destroy"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let release_before = rt.release_calls.lock().len();
+        let no_arch_res = retirer
+            .advance(
+                r6_no_arch_id,
+                &RetireOptions {
+                    force: true,
+                    skip_drain: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(!no_arch_res.finished, "missing archive must fail closed");
+        assert_eq!(
+            no_arch_res.code.as_deref(),
+            Some("archive_missing_before_teardown")
+        );
+        assert_eq!(
+            rt.release_calls.lock().len(),
+            release_before,
+            "missing archive must fail closed BEFORE proxy release"
+        );
+        assert!(
+            tmp.join(format!("vms/{r6_no_arch_id}.json")).exists(),
+            "missing archive must NOT trash live slot record"
+        );
+
+        // Now give it a valid archive directory WITHOUT any `deferred_remote` B4 marker AND without
+        // confirmed teardown payload — must STILL fail closed BEFORE proxy release or trash!
+        let bare_arch_dir = tmp.join("data/bare-archive-no-b4");
+        std::fs::create_dir_all(&bare_arch_dir).unwrap();
+        std::fs::write(
+            bare_arch_dir.join("record.json"),
+            serde_json::to_string(&json!({ "slot_id": "vm-remote-resume-no-b4" })).unwrap(),
+        )
+        .unwrap();
+        let r6_no_b4_id = "vm-remote-resume-no-b4";
+        std::fs::write(
+            tmp.join(format!("vms/{r6_no_b4_id}.json")),
+            serde_json::to_string(&json!({
+                "id": r6_no_b4_id,
+                "node_id": "node-offline-3",
+                "runtime_type": "remote",
+                "lifecycle": {
+                    "state": "retiring",
+                    "retire": {
+                        "run_id": "run-r6-no-b4",
+                        "force": true,
+                        "opts": { "force": true, "skip_drain": true, "drain_timeout_sec": 10 },
+                        "done": ["lock", "drain", "archive", "destroy"],
+                        "archive": { "dir": bare_arch_dir.display().to_string() }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let release_before_b4 = rt.release_calls.lock().len();
+        let no_b4_res = retirer
+            .advance(
+                r6_no_b4_id,
+                &RetireOptions {
+                    force: true,
+                    skip_drain: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            !no_b4_res.finished,
+            "forced remote resume without confirmed teardown or B4 marker must fail closed"
+        );
+        assert_eq!(
+            no_b4_res.code.as_deref(),
+            Some("forced_remote_b4_marker_unverified")
+        );
+        assert_eq!(
+            rt.release_calls.lock().len(),
+            release_before_b4,
+            "missing B4 marker must fail closed BEFORE proxy release"
+        );
+        assert!(
+            tmp.join(format!("vms/{r6_no_b4_id}.json")).exists(),
+            "missing B4 marker must NOT trash live slot record"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

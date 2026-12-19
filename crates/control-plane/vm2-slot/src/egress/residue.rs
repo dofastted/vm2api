@@ -363,14 +363,14 @@ pub async fn scan_residue<D: EgressDocker, H: HostNet>(
     match docker.network_names().await {
         Ok(names) => {
             let mut views = Vec::new();
-            let mut ok = true;
+            let mut ok = !names.iter().any(|n| n.trim().is_empty());
             for n in names.iter().filter(|n| network_owned(n)) {
                 match docker.network_inspect(n).await {
-                    Ok(Some(v)) => views.push(v),
-                    // P1-2 (P1-B): A listed network returning None or Err leaves the network
-                    // inventory incomplete; mark `ok = false` so dependent bridges/iptables/rundirs
-                    // are NEVER classified as orphaned!
-                    Ok(None) | Err(_) => ok = false,
+                    Ok(Some(v)) if !v.name.trim().is_empty() => views.push(v),
+                    // P1-2 (P1-B): A listed network returning None, Err, or an empty-name object
+                    // leaves the network inventory incomplete; mark `ok = false` so dependent
+                    // bridges/iptables/rundirs are NEVER classified as orphaned!
+                    Ok(Some(_)) | Ok(None) | Err(_) => ok = false,
                 }
             }
             if !ok {
@@ -653,7 +653,12 @@ mod p1_b_tests {
             if self.fail_inspect {
                 return Err(DockerError::Unreachable("simulated inspect failure".into()));
             }
-            Ok(self.views.iter().find(|v| v.name == name).cloned())
+            Ok(self
+                .views
+                .iter()
+                .find(|v| v.name == name)
+                .or_else(|| self.views.iter().find(|v| v.name.is_empty()))
+                .cloned())
         }
         async fn network_subnets(&self) -> Result<Vec<String>, DockerError> {
             Ok(Vec::new())
@@ -776,6 +781,46 @@ mod p1_b_tests {
         );
         assert!(residue_items(&scan2b, true).is_empty());
         assert!(cleanup_plan(&scan2b, true).is_empty());
+
+        // 2c. P1-2 (Round 6): Empty-name row in `network_names` (e.g. `[{}]`) MUST mark network
+        // inventory unavailable and emit ZERO orphans!
+        let d_empty_name_list = StubDocker {
+            inner: MemoryDocker::new(),
+            fail_names: false,
+            fail_inspect: false,
+            names: vec![String::new()],
+            views: Vec::new(),
+        };
+        let scan2c = scan_residue(
+            tmp.to_str().unwrap(),
+            &d_empty_name_list,
+            &StubHostNet,
+            &live,
+        )
+        .await;
+        assert!(
+            scan2c.unavailable.contains(&"network"),
+            "unnamed row in network_names must mark network inventory unavailable"
+        );
+        assert!(residue_items(&scan2c, true).is_empty());
+        assert!(cleanup_plan(&scan2c, true).is_empty());
+
+        // 2d. P1-2 (Round 6): Empty-name NetworkView returned from `network_inspect` (e.g. `{}`)
+        // MUST mark network inventory unavailable instead of being silently dropped by judge_networks!
+        let d_empty_view = StubDocker {
+            inner: MemoryDocker::new(),
+            fail_names: false,
+            fail_inspect: false,
+            names: vec!["kin-eg-px-live".into()],
+            views: vec![NetworkView::default()], // empty `name`!
+        };
+        let scan2d = scan_residue(tmp.to_str().unwrap(), &d_empty_view, &StubHostNet, &live).await;
+        assert!(
+            scan2d.unavailable.contains(&"network"),
+            "empty-name NetworkView must mark network inventory unavailable"
+        );
+        assert!(residue_items(&scan2d, true).is_empty());
+        assert!(cleanup_plan(&scan2d, true).is_empty());
 
         // 3. Complete Docker scan with an unreferenced rundir under canonical `data/run/egress` DOES report it.
         let orphan_rundir = tmp.join("data/run/egress/px-orphan");

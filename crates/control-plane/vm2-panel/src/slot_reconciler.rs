@@ -83,7 +83,13 @@ pub fn fixable_item(it: &Value, db_row_ids: &HashSet<String>) -> bool {
         "A2" => !id.is_empty() && it.get("host").and_then(Value::as_str) == Some("local"),
         "A2_full" => !id.is_empty() && !kind.is_empty(),
         "B4" | "C2" | "H1" => !id.is_empty(),
-        "D3" => !id.is_empty() && (kind == "test_schedule" || kind.starts_with("active_vm:")),
+        "D3" => {
+            !id.is_empty()
+                && (kind == "test_schedule"
+                    || kind == "active_vm_file"
+                    || kind == "active_vm_setting"
+                    || kind.starts_with("active_vm:"))
+        }
         "D1" => {
             let table = it.get("table").and_then(Value::as_str).unwrap_or("");
             let node_type_ok = match it.get("node_type").and_then(Value::as_str) {
@@ -206,13 +212,26 @@ impl SlotReconciler {
         out
     }
 
-    /// Exact Node `itemKey(it)` (`slot-reconciler.mjs:59-64`).
+    /// Exact Node `itemKey(it)` (`slot-reconciler.mjs:59-64`), extended with `setting_key` for
+    /// PG-backed D3 items so multiple scoped `active_vm:*` settings targeting the same orphan slot
+    /// never collide (`P1-4 / P1-9`).
     pub fn item_key(item: &Value) -> String {
         let check = item.get("check").and_then(Value::as_str).unwrap_or("");
         let id = item.get("id").and_then(Value::as_str).unwrap_or("");
         if check == "A1" {
             let vm_id = item.get("vm_id").and_then(Value::as_str).unwrap_or("");
             return format!("A1|{id}|{vm_id}");
+        }
+        if check == "D3" {
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            let setting_key = item
+                .get("setting_key")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !setting_key.is_empty() {
+                return format!("D3|{id}|{kind}|{setting_key}");
+            }
+            return format!("D3|{id}|{kind}");
         }
         let extra = item
             .get("table")
@@ -492,5 +511,143 @@ impl SlotReconciler {
         }
         self.inner.lock().last_report = Some(last_report.clone());
         Ok(last_report)
+    }
+}
+
+#[cfg(test)]
+mod p1_4_d3_reconciler_tests {
+    use super::*;
+    use crate::slot_judge::SlotJudgeRuntime;
+    use crate::store::MemorySettings;
+    use std::sync::atomic::AtomicI64;
+
+    struct NoopJudgeRt;
+    #[async_trait]
+    impl SlotJudgeRuntime for NoopJudgeRt {
+        async fn live_nodes(&self) -> HashMap<String, Value> {
+            HashMap::new()
+        }
+        async fn unrest_node(&self, _vm_id: &str) {}
+        async fn probe_slot(&self, _vm_id: &str) -> Value {
+            json!({ "ok": true })
+        }
+        async fn refresh_slot(&self, _vm_id: &str) -> Value {
+            json!({ "ok": true })
+        }
+        async fn record_event(&self, _event: Value) {}
+    }
+
+    struct D3ScanFixRuntime {
+        fixed: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl SlotReconcileRuntime for D3ScanFixRuntime {
+        async fn scan_inventory(&self) -> Result<(usize, Vec<Value>), String> {
+            let done = self.fixed.lock();
+            let mut items = Vec::new();
+            let all = vec![
+                json!({
+                    "check": "D3",
+                    "id": "vm-orphan-1",
+                    "source": "file",
+                    "kind": "active_vm_file",
+                }),
+                json!({
+                    "check": "D3",
+                    "id": "vm-orphan-1",
+                    "source": "pg_setting",
+                    "kind": "active_vm_setting",
+                    "setting_key": "active_vm:default",
+                    "raw_value": "\"vm-orphan-1\"",
+                }),
+                json!({
+                    "check": "D3",
+                    "id": "vm-orphan-1",
+                    "source": "pg_setting",
+                    "kind": "active_vm_setting",
+                    "setting_key": "active_vm:u2",
+                    "raw_value": "{\"active_vm\":\"vm-orphan-1\"}",
+                }),
+            ];
+            for it in all {
+                let k = SlotReconciler::item_key(&it);
+                if !done.iter().any(|f| SlotReconciler::item_key(f) == k) {
+                    items.push(it);
+                }
+            }
+            Ok((5, items))
+        }
+
+        async fn fix_item(&self, item: &Value) -> Result<Value, String> {
+            self.fixed.lock().push(item.clone());
+            Ok(json!({ "fixed": true }))
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_4_d3_scan_through_repair_executes_file_and_multi_setting_items() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-reconciler-p14-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(tmp.join("vms"));
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettings::default());
+        let judge = Arc::new(SlotJudge::new(
+            lc,
+            settings.clone(),
+            Arc::new(NoopJudgeRt),
+            None,
+        ));
+        let rt = Arc::new(D3ScanFixRuntime {
+            fixed: Mutex::new(Vec::new()),
+        });
+        let clock = Arc::new(AtomicI64::new(1_750_000_000_000));
+        let clock_ref = Arc::clone(&clock);
+        let rec = SlotReconciler::new(
+            settings,
+            judge,
+            rt.clone(),
+            Arc::new(move || clock_ref.load(Ordering::Acquire)),
+        );
+
+        let r1 = rec.scan_once().await.expect("scan 1");
+        assert_eq!(r1["items"].as_array().unwrap().len(), 3);
+        assert!(
+            r1["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|it| it["fixable"] == json!(true)),
+            "all 3 emitted D3 items (active_vm_file + 2 active_vm_setting) must be fixable"
+        );
+
+        // Advance past CONFIRM_AGE_MS (10 min) and run explicit D3 drain -> all 3 items execute!
+        clock.fetch_add(CONFIRM_AGE_MS + 1_000, Ordering::AcqRel);
+        let r2 = rec
+            .run_now(Some(vec!["D3".to_owned()]))
+            .await
+            .expect("run D3 repair");
+        assert_eq!(r2["reconcile"]["fixed"], json!(3));
+        let fixed = rt.fixed.lock().clone();
+        assert_eq!(fixed.len(), 3);
+        assert!(fixed.iter().any(|it| it["kind"] == json!("active_vm_file")));
+        assert!(
+            fixed
+                .iter()
+                .any(|it| it["setting_key"] == json!("active_vm:default"))
+        );
+        assert!(
+            fixed
+                .iter()
+                .any(|it| it["setting_key"] == json!("active_vm:u2"))
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

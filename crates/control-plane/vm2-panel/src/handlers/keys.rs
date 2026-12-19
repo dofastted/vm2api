@@ -2151,11 +2151,19 @@ async fn update_inner(
     let mut pre_locked_pools: Vec<String> = Vec::new();
     for cand in [
         get(initial_current, "vm_pool_id").and_then(Value::as_str),
+        get(initial_current, "default_pool_id").and_then(Value::as_str),
         get(body, "vm_pool_id").and_then(Value::as_str),
         get(body, "default_pool_id").and_then(Value::as_str),
     ] {
         if let Some(p) = cand.map(js_trim).filter(|s| !s.is_empty()) {
             pre_locked_pools.push(p.to_owned());
+        }
+    }
+    if let Some(arr) = get(body, "allowed_pool_ids").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(p) = v.as_str().map(js_trim).filter(|s| !s.is_empty()) {
+                pre_locked_pools.push(p.to_owned());
+            }
         }
     }
     pre_locked_pools.sort();
@@ -2304,6 +2312,7 @@ async fn update_inner(
             let touches_binding = has_own(body, "pool_binding_mode")
                 || has_own(body, "default_pool_id")
                 || has_own(body, "allowed_pool_ids");
+            let mut tx_cur_bindings: Vec<String> = Vec::new();
             let binding = if admin && touches_binding {
                 let rows = tx
                     .query(
@@ -2316,12 +2325,24 @@ async fn update_inner(
                     .into_iter()
                     .filter_map(|r| r.try_get::<_, String>("pool_id").ok())
                     .collect();
+                tx_cur_bindings = cur_bindings.clone();
+                // P1-8: Re-check live scheduler_pools inside the locked tx so a pool deleted
+                // concurrently by `force_remove` is cleanly rejected instead of causing an FK error.
+                let live_rows = tx
+                    .query("SELECT id FROM scheduler_pools", &[])
+                    .await
+                    .map_err(|e| store_err(e.into()))?;
+                let live_sched_ids: Vec<String> = live_rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<_, String>("id").ok())
+                    .collect();
+                let live_sched_exists = |pid: &str| live_sched_ids.iter().any(|p| p == pid);
                 ks::normalize_key_pool_binding_input(
                     body,
                     Some(&current),
                     &cur_bindings,
                     true,
-                    &sched_exists,
+                    &live_sched_exists,
                 )?
             } else {
                 None
@@ -2553,21 +2574,38 @@ async fn update_inner(
                 }
             }
             let (rec_t, reset_quota) = apply_update(data, &current, &input).await?;
-            // P1-G: If the locked row's derived pool ref wasn't in our Level-1 `pre_locked_pools`,
-            // rollback and retry acquiring Level-1 lock FIRST so we NEVER invert lock order!
+            // P1-G / P1-8: Collect EVERY pool touched by this tx (legacy mirror + current bindings
+            // + next bindings). If ANY touched pool wasn't in our Level-1 `pre_locked_pools`,
+            // rollback and retry acquiring Level-1 locks FIRST so we NEVER invert lock order!
+            let mut missing_pools: Vec<String> = Vec::new();
             if let Some(pool_ref) =
                 vm2_store::repos::api_keys::ApiKeysRepo::advisory_pool_ref_for(&rec_t)
                 && !pre_locked_pools.iter().any(|p| p == &pool_ref)
             {
+                missing_pools.push(pool_ref);
+            }
+            for p in &tx_cur_bindings {
+                if !pre_locked_pools.iter().any(|l| l == p) {
+                    missing_pools.push(p.clone());
+                }
+            }
+            if let Some(ref b) = binding {
+                for p in b.allowed_pool_ids.iter().chain(b.default_pool_id.iter()) {
+                    if !pre_locked_pools.iter().any(|l| l == p) {
+                        missing_pools.push(p.clone());
+                    }
+                }
+            }
+            if !missing_pools.is_empty() {
                 let _ = tx.rollback().await;
-                if attempt >= 3 {
+                if attempt >= 5 {
                     return Err(KeyError::new(
                         "key_concurrent_modification",
                         "API key pool binding changed concurrently; please retry",
                     )
                     .with_status(409));
                 }
-                pre_locked_pools.push(pool_ref);
+                pre_locked_pools.extend(missing_pools);
                 pre_locked_pools.sort();
                 pre_locked_pools.dedup();
                 continue;

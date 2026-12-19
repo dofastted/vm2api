@@ -758,6 +758,19 @@ async fn p1_c_partial_unreadable_vm_json_detected_and_unsupported_classes_classi
         ),
         "D1 must never touch Gemini IDs"
     );
+    // P1-4 (Round 6): Verify `fixable_item` & `item_key` align with emitted D3 kinds & `setting_key`.
+    let d3_file =
+        json!({ "check": "D3", "id": "vm-orphan-1", "source": "file", "kind": "active_vm_file" });
+    let d3_s1 = json!({ "check": "D3", "id": "vm-orphan-1", "source": "pg_setting", "kind": "active_vm_setting", "setting_key": "active_vm:default" });
+    let d3_s2 = json!({ "check": "D3", "id": "vm-orphan-1", "source": "pg_setting", "kind": "active_vm_setting", "setting_key": "active_vm:u2" });
+    assert!(vm2_panel::slot_reconciler::fixable_item(
+        &d3_file, &empty_e1
+    ));
+    assert!(vm2_panel::slot_reconciler::fixable_item(&d3_s1, &empty_e1));
+    assert_ne!(
+        vm2_panel::slot_reconciler::SlotReconciler::item_key(&d3_s1),
+        vm2_panel::slot_reconciler::SlotReconciler::item_key(&d3_s2),
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

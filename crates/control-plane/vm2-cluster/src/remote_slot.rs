@@ -196,41 +196,196 @@ pub fn verify_deferred_remote_identity(
     Ok(())
 }
 
-/// Pure fail-closed directory mtime guard for B4 deferred remote cleanup when the remote
-/// container is already absent (`P1-3 / P1-C`):
-/// - `mtime_sec == None`: directory already absent -> safe (`Ok(false)` = nothing to delete).
-/// - `mtime_sec == Some(sec)`: requires `archived_at_ms == Some(arch_ms)` AND `sec * 1000 <= arch_ms`;
-///   if `archived_at_ms` is missing or the directory was modified AFTER archiving, refuses with 409
-///   so a newly-reused remote slot directory is never blindly deleted!
-pub fn verify_remote_dir_mtime_for_archive(
-    mtime_sec: Option<i64>,
+/// Pure fail-closed nanosecond directory identity/generation guard for B4 deferred remote cleanup
+/// (`P1-3 / P1-C`) used on BOTH container-present and container-absent branches:
+/// - `mtime_ns == None && ctime_ns == None`: directory already absent -> `Ok(false)`.
+/// - If a directory container-id marker is present and `expected_container_id` is known and differs,
+///   refuses with `409 remote_dir_marker_mismatch`.
+/// - Requires `archived_at_ms == Some(arch_ms)` AND `max(mtime_ns, ctime_ns) <= arch_ms * 1_000_000`
+///   (sub-second nanosecond precision so a same-second `T+900ms` replacement dir vs `T+100ms`
+///   archive is ALWAYS refused with `409 remote_dir_modified_after_archive`!).
+pub fn verify_remote_dir_identity_ns_for_archive(
+    mtime_ns: Option<i128>,
+    ctime_ns: Option<i128>,
     archived_at_ms: Option<i64>,
+    dir_marker_cid: Option<&str>,
+    expected_container_id: Option<&str>,
 ) -> ClusterResult<bool> {
-    let Some(sec) = mtime_sec else {
-        return Ok(false);
+    let dir_ts_ns = match (mtime_ns, ctime_ns) {
+        (None, None) => return Ok(false),
+        (Some(m), Some(c)) => m.max(c),
+        (Some(m), None) => m,
+        (None, Some(c)) => c,
     };
+    if let (Some(actual), Some(expected)) = (
+        dir_marker_cid.map(str::trim).filter(|s| !s.is_empty()),
+        expected_container_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) && actual != expected
+    {
+        return Err(ClusterError::new(
+            409,
+            "remote_dir_marker_mismatch",
+            "远端槽目录世代标记与归档容器 ID 不一致，疑似同名复用，拒绝清理",
+        ));
+    }
     let Some(arch_ms) = archived_at_ms else {
         return Err(ClusterError::new(
             409,
             "remote_dir_identity_unverifiable",
-            "远端容器已不存在且归档缺少时间戳，无法确认远端目录未被同名复用，延迟清理",
+            "归档缺少精确时间戳，无法确认远端目录未被同名复用，延迟清理",
         ));
     };
-    if sec.saturating_mul(1000) > arch_ms {
+    let arch_ns = i128::from(arch_ms).saturating_mul(1_000_000);
+    if dir_ts_ns > arch_ns {
         return Err(ClusterError::new(
             409,
             "remote_dir_modified_after_archive",
-            "远端槽目录修改时间晚于归档时间，疑似同名复用，拒绝清理",
+            "远端槽目录修改/变更时间晚于归档时间，疑似同名复用，拒绝清理",
         ));
     }
     Ok(true)
 }
 
+/// Build ONE single atomic remote shell script (under a per-slot flock) that verifies sub-second
+/// directory timestamps (`max(st_mtime_ns, st_ctime_ns)` across the slot dir & subdirs), optional
+/// `.kin-slot-container-id` marker, and absence of a recreated live container BEFORE `rm -rf`.
+pub fn build_atomic_b4_dir_cleanup_script(
+    dir: &str,
+    lock_path: &str,
+    container_name: Option<&str>,
+    expected_container_id: Option<&str>,
+    archived_at_ms: Option<i64>,
+) -> String {
+    let Some(arch_ms) = archived_at_ms else {
+        return "echo UNVERIFIABLE".to_owned();
+    };
+    let arch_ns = i128::from(arch_ms).saturating_mul(1_000_000);
+    let d_q = shell_quote(dir);
+    let l_q = shell_quote(lock_path);
+    let exp_q = shell_quote(expected_container_id.unwrap_or(""));
+    let cname_check = if let Some(cn) = container_name.filter(|s| !s.is_empty()) {
+        format!(
+            "if command -v docker >/dev/null 2>&1 && docker inspect {c} >/dev/null 2>&1; then echo CONTAINER_LIVE; exit 0; fi; ",
+            c = shell_quote(cn)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "set -eu; \
+         LOCK={l_q}; DIR={d_q}; EXP_CID={exp_q}; ARCH_NS={arch_ns}; \
+         if command -v flock >/dev/null 2>&1; then \
+           exec 9>\"$LOCK\"; \
+           flock -n 9 || {{ echo LOCKED; exit 0; }}; \
+         fi; \
+         if [ ! -e \"$DIR\" ]; then echo ABSENT; exit 0; fi; \
+         {cname_check}\
+         if [ -n \"$EXP_CID\" ] && [ -f \"$DIR/.kin-slot-container-id\" ]; then \
+           ACT_CID=$(tr -d '\\r\\n' < \"$DIR/.kin-slot-container-id\" 2>/dev/null || true); \
+           if [ -n \"$ACT_CID\" ] && [ \"$ACT_CID\" != \"$EXP_CID\" ]; then echo MARKER_MISMATCH; exit 0; fi; \
+         fi; \
+         TS_NS=\"\"; \
+         if command -v python3 >/dev/null 2>&1; then \
+           TS_NS=$(python3 -c 'import os,sys; d=sys.argv[1]; st=os.lstat(d); mx=max(st.st_mtime_ns, st.st_ctime_ns); \
+             [mx:=max(mx, max(s.st_mtime_ns, s.st_ctime_ns)) for sub in (\"run\",\"cli-home\",\".kin-slot-container-id\") for p in [os.path.join(d,sub)] if os.path.exists(p) for s in [os.lstat(p)]]; \
+             print(mx)' \"$DIR\" 2>/dev/null || true); \
+         fi; \
+         if [ -z \"$TS_NS\" ]; then \
+           CAND=$(date -r \"$DIR\" +%s%N 2>/dev/null || true); \
+           case \"$CAND\" in ''|*[!0-9]*) TS_NS=\"\" ;; *) if [ \"${{#CAND}}\" -ge 16 ]; then TS_NS=\"$CAND\"; fi ;; esac; \
+         fi; \
+         case \"$TS_NS\" in ''|*[!0-9]*) echo UNVERIFIABLE; exit 0 ;; esac; \
+         if [ \"$TS_NS\" -gt \"$ARCH_NS\" ]; then echo MODIFIED_AFTER_ARCHIVE; exit 0; fi; \
+         rm -rf \"$DIR\"; \
+         echo REMOVED"
+    )
+}
+
+/// Interpret the output of [`build_atomic_b4_dir_cleanup_script`] fail-closed.
+pub fn parse_atomic_b4_dir_cleanup_outcome(stdout: &str) -> ClusterResult<bool> {
+    let token = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    match token {
+        "ABSENT" => Ok(false),
+        "REMOVED" => Ok(true),
+        "MODIFIED_AFTER_ARCHIVE" => Err(ClusterError::new(
+            409,
+            "remote_dir_modified_after_archive",
+            "远端槽目录修改/变更时间晚于归档时间，疑似同名复用，拒绝清理",
+        )),
+        "MARKER_MISMATCH" => Err(ClusterError::new(
+            409,
+            "remote_dir_marker_mismatch",
+            "远端槽目录世代标记与归档容器 ID 不一致，疑似同名复用，拒绝清理",
+        )),
+        "CONTAINER_LIVE" => Err(ClusterError::new(
+            409,
+            "remote_slot_reused_generation_mismatch",
+            "远端同名容器已重新出现，拒绝清理目录",
+        )),
+        "LOCKED" => Err(ClusterError::new(
+            409,
+            "remote_dir_cleanup_locked",
+            "远端槽目录清理锁被占用，延迟清理",
+        )),
+        _ => Err(ClusterError::new(
+            409,
+            "remote_dir_identity_unverifiable",
+            "无法以亚秒级精度确认远端槽目录世代，拒绝盲删，延迟清理",
+        )),
+    }
+}
+
+async fn remove_remote_slot_dir_if_verified(
+    s: &NodeSession,
+    vm_id: &str,
+    expected_container_id: Option<&str>,
+    archived_at_ms: Option<i64>,
+) -> ClusterResult<bool> {
+    if archived_at_ms.is_none() {
+        return Err(ClusterError::new(
+            409,
+            "remote_dir_identity_unverifiable",
+            "归档缺少时间戳，无法确认远端目录未被同名复用，延迟清理",
+        ));
+    }
+    let dir = remote_slot_dir(&s.host, vm_id);
+    let parent = std::path::Path::new(&dir)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "/tmp".to_owned());
+    let lock_path = format!("{parent}/.kin-b4-{vm_id}.lock");
+    let cname = container_name(vm_id);
+    let script = build_atomic_b4_dir_cleanup_script(
+        &dir,
+        &lock_path,
+        Some(&cname),
+        expected_container_id,
+        archived_at_ms,
+    );
+    let out = run_remote(
+        &*s.conn.session,
+        &script,
+        Some(Duration::from_millis(30_000)),
+        None,
+    )
+    .await?;
+    parse_atomic_b4_dir_cleanup_outcome(&out)
+}
+
 /// Safe B4 deferred-remote cleanup (`P1-C` / `P1-3`):
 /// - Inspects the remote container, verifies archived generation/identity (`verify_deferred_remote_identity`),
 ///   and removes by IMMUTABLE inspected container ID (`live_cid`), NEVER by reusable container name!
-/// - When no container exists, verifies remote directory mtime against `archived_at_ms` via
-///   [`verify_remote_dir_mtime_for_archive`] and defers unverifiable directory cleanup!
+/// - On BOTH container-present and container-absent branches, verifies remote directory identity &
+///   sub-second nanosecond mtime/ctime atomically under a per-slot remote flock BEFORE `rm -rf`,
+///   deferring fail-closed whenever identity cannot be unambiguously verified!
 pub async fn destroy_deferred_remote_slot(
     mgr: &Arc<ClusterManager>,
     vm_id: &str,
@@ -275,39 +430,19 @@ pub async fn destroy_deferred_remote_slot(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             release_remote_egress(&s, net).await?;
-            remove_remote_slot_dir(&s, vm_id).await?;
+            // P1-3 (Round 6): Verify directory identity/sub-second mtime atomically on the
+            // container-present branch too (NEVER blindly `rm -rf` a reusable path!).
+            remove_remote_slot_dir_if_verified(&s, vm_id, Some(live_cid), archived_at_ms).await?;
         } else {
-            // Container already absent: probe remote slot directory mtime before deleting so an
-            // unverifiable or post-archive reused directory is deferred rather than blindly wiped!
-            let dir = remote_slot_dir(&s.host, vm_id);
-            let probe_cmd = format!(
-                "if [ ! -e {d} ]; then echo ABSENT; else stat -c %Y {d} 2>/dev/null || echo UNKNOWN; fi",
-                d = shell_quote(&dir)
-            );
-            let out = run_remote(
-                &*s.conn.session,
-                &probe_cmd,
-                Some(Duration::from_millis(15_000)),
-                None,
+            // Container already absent: verify & remove remote slot dir atomically in ONE locked
+            // remote script execution with nanosecond precision!
+            remove_remote_slot_dir_if_verified(
+                &s,
+                vm_id,
+                expected_container_id,
+                archived_at_ms,
             )
             .await?;
-            let trimmed = out.trim();
-            let mtime_sec = if trimmed == "ABSENT" {
-                None
-            } else {
-                let parsed = trimmed.parse::<i64>().ok();
-                if parsed.is_none() {
-                    return Err(ClusterError::new(
-                        409,
-                        "remote_dir_identity_unverifiable",
-                        "无法读取远端槽目录修改时间，拒绝盲删，延迟清理",
-                    ));
-                }
-                parsed
-            };
-            if verify_remote_dir_mtime_for_archive(mtime_sec, archived_at_ms)? {
-                remove_remote_slot_dir(&s, vm_id).await?;
-            }
         }
         mgr.drop_slot_relays(vm_id);
         Ok(json!({"ok": true, "action": if info.is_some() { "removed" } else { "absent" }, "teardownConfirmed": true}))
@@ -436,15 +571,130 @@ mod p1_c_tests {
         let err = verify_deferred_remote_identity(&ok_inspected, None, None).unwrap_err();
         assert_eq!(err.code, "remote_slot_identity_unverifiable");
 
-        // P1-3: Missing container with unverifiable or post-archive remote dir mtime MUST defer
-        // (refuse 409) instead of blindly deleting a potentially reused directory!
-        let arch_sec = arch_ms / 1000;
-        assert!(!verify_remote_dir_mtime_for_archive(None, None).unwrap());
-        assert!(verify_remote_dir_mtime_for_archive(Some(arch_sec - 60), Some(arch_ms)).unwrap());
-        let err_unver = verify_remote_dir_mtime_for_archive(Some(arch_sec - 60), None).unwrap_err();
+        // P1-3 (Round 6): Sub-second nanosecond comparison catches SAME-SECOND replacement
+        // (`T+100ms` archive vs `T+900ms` replacement directory in the exact same Unix second!).
+        let base_sec = arch_ms / 1000;
+        let arch_t100_ms = base_sec * 1000 + 100;
+        let dir_t900_ns = i128::from(base_sec * 1000 + 900) * 1_000_000;
+        let dir_t050_ns = i128::from(base_sec * 1000 + 50) * 1_000_000;
+        assert!(!verify_remote_dir_identity_ns_for_archive(None, None, None, None, None).unwrap());
+        assert!(
+            verify_remote_dir_identity_ns_for_archive(
+                Some(dir_t050_ns),
+                Some(dir_t050_ns),
+                Some(arch_t100_ms),
+                Some("ctr-old-1"),
+                Some("ctr-old-1"),
+            )
+            .unwrap()
+        );
+        let err_same_sec = verify_remote_dir_identity_ns_for_archive(
+            Some(dir_t900_ns),
+            Some(dir_t900_ns),
+            Some(arch_t100_ms),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_same_sec.code, "remote_dir_modified_after_archive");
+
+        // Container-present branch directory marker mismatch MUST also defer (409)!
+        let err_marker = verify_remote_dir_identity_ns_for_archive(
+            Some(dir_t050_ns),
+            Some(dir_t050_ns),
+            Some(arch_t100_ms),
+            Some("ctr-reused-2"),
+            Some("ctr-old-1"),
+        )
+        .unwrap_err();
+        assert_eq!(err_marker.code, "remote_dir_marker_mismatch");
+
+        let err_unver =
+            verify_remote_dir_identity_ns_for_archive(Some(dir_t050_ns), None, None, None, None)
+                .unwrap_err();
         assert_eq!(err_unver.code, "remote_dir_identity_unverifiable");
-        let err_newer =
-            verify_remote_dir_mtime_for_archive(Some(arch_sec + 60), Some(arch_ms)).unwrap_err();
-        assert_eq!(err_newer.code, "remote_dir_modified_after_archive");
+
+        // Real atomic shell script execution test on local filesystem:
+        // 1. Replacement dir created AFTER archive timestamp (even within the same second!) -> refused, dir preserved.
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-b4-script-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let slot_dir = tmp.join("vm-b4-1");
+        let lock_file = tmp.join(".kin-b4-vm-b4-1.lock");
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        // Archive timestamp 200ms earlier than dir creation (typically same or prior second) -> refused!
+        let script_newer = build_atomic_b4_dir_cleanup_script(
+            slot_dir.to_str().unwrap(),
+            lock_file.to_str().unwrap(),
+            None,
+            Some("ctr-old-1"),
+            Some(now_ms - 200),
+        );
+        let out_newer = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script_newer)
+            .output()
+            .unwrap();
+        let res_newer =
+            parse_atomic_b4_dir_cleanup_outcome(&String::from_utf8_lossy(&out_newer.stdout));
+        assert_eq!(
+            res_newer.unwrap_err().code,
+            "remote_dir_modified_after_archive"
+        );
+        assert!(
+            slot_dir.exists(),
+            "newer replacement dir must NOT be deleted"
+        );
+
+        // 2. Marker mismatch on container-present branch -> refused, dir preserved.
+        std::fs::write(slot_dir.join(".kin-slot-container-id"), "ctr-reused-new\n").unwrap();
+        let script_mismatch = build_atomic_b4_dir_cleanup_script(
+            slot_dir.to_str().unwrap(),
+            lock_file.to_str().unwrap(),
+            None,
+            Some("ctr-old-1"),
+            Some(now_ms + 60_000),
+        );
+        let out_mm = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script_mismatch)
+            .output()
+            .unwrap();
+        let res_mm = parse_atomic_b4_dir_cleanup_outcome(&String::from_utf8_lossy(&out_mm.stdout));
+        assert_eq!(res_mm.unwrap_err().code, "remote_dir_marker_mismatch");
+        assert!(
+            slot_dir.exists(),
+            "mismatched marker dir must NOT be deleted"
+        );
+
+        // 3. Matching marker + archive time strictly after dir mtime/ctime -> atomically removed!
+        std::fs::write(slot_dir.join(".kin-slot-container-id"), "ctr-old-1\n").unwrap();
+        let script_ok = build_atomic_b4_dir_cleanup_script(
+            slot_dir.to_str().unwrap(),
+            lock_file.to_str().unwrap(),
+            None,
+            Some("ctr-old-1"),
+            Some(now_ms + 60_000),
+        );
+        let out_ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script_ok)
+            .output()
+            .unwrap();
+        assert!(
+            parse_atomic_b4_dir_cleanup_outcome(&String::from_utf8_lossy(&out_ok.stdout)).unwrap(),
+            "matching verified dir must be removed atomically"
+        );
+        assert!(!slot_dir.exists(), "verified dir must be removed");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

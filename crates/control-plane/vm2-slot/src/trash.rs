@@ -692,8 +692,9 @@ impl SlotTrash {
     }
 
     /// Put an entry back while holding the target slot's shared [`crate::executor::SlotExecutor`]
-    /// exclusively (`P1-4 / P1-H`), serializing trash restoration against concurrent retirement,
-    /// create, and pending post-trash sweep for the same slot ID.
+    /// exclusively (`P1-4 / P2-1`), serializing trash restoration against concurrent retirement,
+    /// create, and pending post-trash sweep for the same slot ID, and re-validating entry identity
+    /// and generation after acquiring the exclusive lock.
     pub async fn restore_with_executor(
         &self,
         entry: &str,
@@ -710,20 +711,36 @@ impl SlotTrash {
         if !is_valid_vm_id(&meta.slot_id) || listed.meta_only {
             return Err(TrashError::Damaged(listed.name));
         }
-        let _guard = exec.acquire_exclusive(&meta.slot_id).await.map_err(|e| {
-            TrashError::Io(std::io::Error::other(format!(
-                "slot executor unavailable for {}: {e}",
-                meta.slot_id
-            )))
-        })?;
-        self.restore(entry)
+        let expected_slot_id = meta.slot_id.clone();
+        let expected_trashed_at_ms = meta.trashed_at_ms;
+        let expected_area = listed.area;
+        let _guard = exec
+            .acquire_exclusive(&expected_slot_id)
+            .await
+            .map_err(|e| {
+                TrashError::Io(std::io::Error::other(format!(
+                    "slot executor unavailable for {expected_slot_id}: {e}"
+                )))
+            })?;
+        self.restore_unlocked(
+            entry,
+            Some((&expected_slot_id, expected_trashed_at_ms, expected_area)),
+        )
     }
 
-    /// Put an entry back. Refuses when the id is in use (record or directory), when the entry
-    /// holds nothing, and when it is on another filesystem (an old `data/slot-trash` entry in
-    /// production): nothing is copied. Callers operating on a live `SlotLifecycle` should use
-    /// [`Self::restore_with_executor`] so restore serializes on the shared slot executor.
-    pub fn restore(&self, entry: &str) -> Result<TrashEntry, TrashError> {
+    #[cfg(test)]
+    pub(crate) fn restore(&self, entry: &str) -> Result<TrashEntry, TrashError> {
+        self.restore_unlocked(entry, None)
+    }
+
+    /// Unlocked restore implementation — ONLY reachable through [`Self::restore_with_executor`]
+    /// (or `SlotLifecycle::restore_from_trash`) in non-test builds so trash restoration always
+    /// serializes on the shared `SlotExecutor` and re-validates identity inside the lock.
+    fn restore_unlocked(
+        &self,
+        entry: &str,
+        expected: Option<(&str, i64, TrashArea)>,
+    ) -> Result<TrashEntry, TrashError> {
         let listed = self
             .list_all()?
             .into_iter()
@@ -734,6 +751,11 @@ impl SlotTrash {
             .meta
             .ok_or_else(|| TrashError::Damaged(name.clone()))?;
         if !is_valid_vm_id(&meta.slot_id) || listed.meta_only {
+            return Err(TrashError::Damaged(name));
+        }
+        if let Some((exp_slot, exp_ts, exp_area)) = expected
+            && (meta.slot_id != exp_slot || meta.trashed_at_ms != exp_ts || listed.area != exp_area)
+        {
             return Err(TrashError::Damaged(name));
         }
         let record = self.vm_record(&meta.slot_id);
@@ -1025,5 +1047,104 @@ impl SlotTrash {
             .ok_or_else(|| TrashError::NoSuchEntry(entry.into()))?;
         fs::remove_dir_all(path)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod p2_1_trash_executor_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn p2_1_restore_with_executor_revalidates_entry_identity_after_lock() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-trash-p21-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = tmp.to_string_lossy().into_owned();
+        let vms = tmp.join("vms");
+        fs::create_dir_all(&vms).unwrap();
+        let trash = Arc::new(SlotTrash::new(
+            root.clone(),
+            Arc::new(crate::util::SystemClock),
+        ));
+        let exec = Arc::new(crate::executor::SlotExecutor::new());
+
+        // Seed a valid trash entry for `vm-tr-1`.
+        let entry_name = "vm-tr-1.1700000000000.abcd";
+        let entry_dir = PathBuf::from(trash.trash_dir()).join(entry_name);
+        fs::create_dir_all(entry_dir.join(SLOT_SUBDIR)).unwrap();
+        fs::write(
+            entry_dir.join(RECORD_FILE),
+            r#"{"id":"vm-tr-1","name":"restorable"}"#,
+        )
+        .unwrap();
+        let meta1 = TrashEntry {
+            entry: entry_name.into(),
+            slot_id: "vm-tr-1".into(),
+            reason: TrashReason::Delete.as_str().into(),
+            trashed_at_ms: 1_700_000_000_000,
+            expires_at_ms: 1_700_000_000_000 + TRASH_RETENTION_MS,
+            bytes: 32,
+            had_record: true,
+            had_dir: true,
+            actor: "op".into(),
+        };
+        fs::write(
+            entry_dir.join(META_FILE),
+            jsjson::stringify_pretty(&JsValue::Object(meta1.to_json())),
+        )
+        .unwrap();
+
+        // Hold exclusive executor lock on `vm-tr-1` while restore starts!
+        let hold = exec.acquire_exclusive("vm-tr-1").await.unwrap();
+        let t_clone = Arc::clone(&trash);
+        let e_clone = Arc::clone(&exec);
+        let task =
+            tokio::spawn(async move { t_clone.restore_with_executor(entry_name, &e_clone).await });
+        tokio::task::yield_now().await;
+        assert!(
+            !task.is_finished(),
+            "restore_with_executor must wait on shared SlotExecutor"
+        );
+
+        // Mutate the trash entry's generation (`trashed_at_ms`) while lock is held!
+        let meta2 = TrashEntry {
+            entry: entry_name.into(),
+            slot_id: "vm-tr-1".into(),
+            reason: TrashReason::Delete.as_str().into(),
+            trashed_at_ms: 1_700_086_400_000,
+            expires_at_ms: 1_700_086_400_000 + TRASH_RETENTION_MS,
+            bytes: 32,
+            had_record: true,
+            had_dir: true,
+            actor: "op".into(),
+        };
+        fs::write(
+            entry_dir.join(META_FILE),
+            jsjson::stringify_pretty(&JsValue::Object(meta2.to_json())),
+        )
+        .unwrap();
+        drop(hold);
+
+        let err = task
+            .await
+            .unwrap()
+            .expect_err("swapped trash entry identity after lock acquisition must fail closed");
+        assert!(
+            matches!(err, TrashError::Damaged(_)),
+            "expected TrashError::Damaged on generation swap, got {err:?}"
+        );
+        assert!(
+            !vms.join("vm-tr-1.json").exists(),
+            "swapped trash entry must NOT be restored to vms/"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -1494,9 +1494,9 @@ impl<C: DockerConnector> Engine<C> {
     // -- networks ----------------------------------------------------------
 
     /// `listNetworks`.
-    /// P1-2 (P1-B): Fail closed with `Err` if HTTP 200 returns malformed or non-array JSON
-    /// (NEVER silently turn malformed/non-array output into `[]`, which would make live egress
-    /// bridges/rundirs look orphaned!).
+    /// P1-2 (P1-B): Fail closed with `Err` if HTTP 200 returns malformed, non-array, or
+    /// structurally invalid network entries (e.g. `[{}]` with missing/empty `Id` or `Name`),
+    /// so live egress bridges/rundirs can NEVER look orphaned due to a truncated/corrupt response.
     pub async fn list_networks(&self) -> Result<Vec<JsValue>, EngineError> {
         let res = self
             .request("GET", "/networks", None, Duration::from_secs(20))
@@ -1504,20 +1504,41 @@ impl<C: DockerConnector> Engine<C> {
         if res.status != 200 {
             return Err(EngineError::answer("docker_api_error", &res));
         }
-        match res.json() {
-            Some(JsValue::Array(arr)) => Ok(arr),
-            _ => Err(EngineError {
+        let Some(JsValue::Array(arr)) = res.json() else {
+            return Err(EngineError {
                 status: 502,
                 code: "docker_invalid_json",
                 message: "docker GET /networks returned non-array or malformed JSON".into(),
                 http_status: Some(res.status),
-            }),
+            });
+        };
+        for item in &arr {
+            let valid = item.as_object().is_some_and(|obj| {
+                let id_ok = obj
+                    .get("Id")
+                    .and_then(JsValue::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let name_ok = obj
+                    .get("Name")
+                    .and_then(JsValue::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                id_ok && name_ok
+            });
+            if !valid {
+                return Err(EngineError {
+                    status: 502,
+                    code: "docker_invalid_json",
+                    message: "docker GET /networks entry missing non-empty Id/Name".into(),
+                    http_status: Some(res.status),
+                });
+            }
         }
+        Ok(arr)
     }
 
     /// `inspectNetworkOrNull`.
     /// P1-2 (P1-B): Return `Ok(None)` ONLY on HTTP 404; fail closed with `Err` on HTTP 200 with
-    /// malformed/non-object JSON!
+    /// malformed, non-object, or structurally invalid JSON (e.g. `{}` missing `Id`/`Name`).
     pub async fn inspect_network(&self, name: &str) -> Result<Option<JsValue>, EngineError> {
         let path = format!("/networks/{}", encode_uri_component(name));
         let res = self
@@ -1530,7 +1551,25 @@ impl<C: DockerConnector> Engine<C> {
             return Err(EngineError::answer("docker_api_error", &res));
         }
         match res.json() {
-            Some(v @ JsValue::Object(_)) => Ok(Some(v)),
+            Some(v @ JsValue::Object(_)) => {
+                let id_ok = v
+                    .get("Id")
+                    .and_then(JsValue::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let name_ok = v
+                    .get("Name")
+                    .and_then(JsValue::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !id_ok || !name_ok {
+                    return Err(EngineError {
+                        status: 502,
+                        code: "docker_invalid_json",
+                        message: format!("docker GET {path} object missing non-empty Id/Name"),
+                        http_status: Some(res.status),
+                    });
+                }
+                Ok(Some(v))
+            }
             _ => Err(EngineError {
                 status: 502,
                 code: "docker_invalid_json",
@@ -1841,7 +1880,8 @@ mod p1_2_network_json_tests {
         let _ = std::fs::remove_file(&sock);
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         let srv = tokio::spawn(async move {
-            for _ in 0..3 {
+            let mut list_calls = 0usize;
+            for _ in 0..5 {
                 let Ok((mut s, _)) = listener.accept().await else {
                     break;
                 };
@@ -1850,11 +1890,20 @@ mod p1_2_network_json_tests {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let (status, body) = if req.starts_with("GET /networks/kin-eg-bad ") {
                     ("200 OK", "{not-valid-json")
+                } else if req.starts_with("GET /networks/kin-eg-empty ") {
+                    // Valid JSON object `{}` missing Id/Name!
+                    ("200 OK", "{}")
                 } else if req.starts_with("GET /networks/kin-eg-404 ") {
                     ("404 Not Found", "{\"message\":\"no such network\"}")
                 } else {
-                    // HTTP 200 returning a JSON object instead of an array!
-                    ("200 OK", "{\"unexpected\":\"object\"}")
+                    list_calls += 1;
+                    if list_calls == 1 {
+                        // HTTP 200 returning a JSON object instead of an array!
+                        ("200 OK", "{\"unexpected\":\"object\"}")
+                    } else {
+                        // Valid JSON array containing unnamed object `[{}]`!
+                        ("200 OK", "[{}]")
+                    }
                 };
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1871,11 +1920,23 @@ mod p1_2_network_json_tests {
             .expect_err("200 non-array /networks must return Err, never []");
         assert_eq!(err_list.code, "docker_invalid_json");
 
+        let err_empty_row = eng
+            .list_networks()
+            .await
+            .expect_err("200 [{}] /networks must return Err, never unnamed rows");
+        assert_eq!(err_empty_row.code, "docker_invalid_json");
+
         let err_insp = eng
             .inspect_network("kin-eg-bad")
             .await
             .expect_err("200 malformed /networks/<name> must return Err, never Ok(None)");
         assert_eq!(err_insp.code, "docker_invalid_json");
+
+        let err_empty_insp = eng
+            .inspect_network("kin-eg-empty")
+            .await
+            .expect_err("200 {} /networks/<name> must return Err, never empty NetworkView");
+        assert_eq!(err_empty_insp.code, "docker_invalid_json");
 
         let ok_404 = eng
             .inspect_network("kin-eg-404")
