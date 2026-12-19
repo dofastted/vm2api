@@ -89,3 +89,39 @@ async fn refresh_result_preserves_concurrent_quota() {
     }
     assert_eq!(readings, [(Some(100.0), Some(40.0)); 2]);
 }
+#[tokio::test]
+#[ignore = "requires isolated QUOTA_TEST_DATABASE_URL"]
+async fn passive_comparison_clock_follows_lock_wait() {
+    let store = isolated_store().await;
+    let id = "fake-clock-race";
+    let repo = store.codex_slot_runtime();
+    let _ = repo.delete(id).await.unwrap().into_parts();
+    let mut client = store.db().write().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtext('codex_slot_runtime'), hashtext($1))",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    let ev = CodexRuntimePersistEvent {
+        vm_id: id.into(),
+        observed_at_ms: store.now_ms() as u64 - 2000,
+        used_5h_pct: Some(30.0),
+        ..Default::default()
+    };
+    let writer = store.clone();
+    let task = tokio::spawn(async move {
+        let mut batch = HashMap::from([(id.to_owned(), ev)]);
+        flush_codex_runtime_batch(&writer, &mut batch, None, &Arc::default(), &mut None).await;
+    });
+    wait_for_blocked_writer(&tx).await;
+    tokio::time::sleep(std::time::Duration::from_millis(31)).await;
+    let at = store.now_iso();
+    let extra = serde_json::json!({"codex_primary_window_minutes":300,"codex_primary_used_percent":100,"codex_usage_updated_at":at}).to_string();
+    tx.execute("INSERT INTO codex_slot_runtime (vm_id,used_5h_pct,extra_json,updated_at) VALUES ($1,100,$2,$3)", &[&id,&extra,&at]).await.unwrap();
+    tx.commit().await.unwrap();
+    task.await.unwrap();
+    let row = repo.get(id).await.unwrap().unwrap();
+    assert_eq!(row.used_5h_pct, Some(100.0));
+}

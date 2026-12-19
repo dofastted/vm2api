@@ -2166,17 +2166,14 @@ async fn flush_codex_runtime_batch(
     let mut persisted_any = false;
     let mut batch_critical = false;
 
-    // The writer's clock: a stored sample time ahead of it ranks oldest, an incoming one is
-    // clamped to it (`scheduler_proto::codex_quota`).
-    let writer_now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
     for (vm_id, ev) in drained {
         // Read, merge and write under the row lock: an official probe merging the same row
         // in between is neither lost nor overwritten.
         let mut credits_changed = false;
         let merged = repo
             .merge_with(&vm_id, |existing| {
+                // A pre-lock clock would rank writes committed during our wait as future.
+                let writer_now_ms = vm2_store.now_ms() as u64;
                 let (next, changed) =
                     apply_codex_runtime_event_to_record(existing, &ev, writer_now_ms);
                 credits_changed = changed;

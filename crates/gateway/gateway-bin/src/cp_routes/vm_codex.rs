@@ -1211,9 +1211,8 @@ struct QuotaRecordPatch<'a> {
     plan_type: Option<&'a str>,
     email: Option<&'a str>,
     sampled_at_ms: i64,
-    /// The wall clock at write time (the store's clock, the one stamping `updated_at`): an
-    /// on-disk sample time ahead of it counts as now.
-    wall_now_ms: i64,
+    /// Read only after the locked record is available, including on a contended patch.
+    wall_now_ms: &'a dyn Fn() -> i64,
 }
 
 fn probe_account_changed(requested: Option<&str>, codex: &Value) -> bool {
@@ -1236,10 +1235,11 @@ fn patch_vm_quota_record(
     vm_id: &str,
     p: &QuotaRecordPatch<'_>,
 ) -> Option<(Value, bool)> {
-    let now_iso = vm2_store::jscompat_local::iso_from_ms(p.wall_now_ms);
     let mut written = false;
     let patched = vm_store
         .patch(vm_id, |rec| {
+            let wall_now_ms = (p.wall_now_ms)();
+            let now_iso = vm2_store::jscompat_local::iso_from_ms(wall_now_ms);
             let mut codex = match rec.get("codex") {
                 Some(JsValue::Object(o)) => o.clone(),
                 _ => JsObject::new(),
@@ -1257,7 +1257,7 @@ fn patch_vm_quota_record(
                 p.extra,
                 p.credits,
                 account.as_deref(),
-                u64::try_from(p.wall_now_ms).unwrap_or(0),
+                u64::try_from(wall_now_ms).unwrap_or(0),
                 scheduler_proto::codex_quota::SampleOrder::Timestamp,
             );
             written = merged.applied.contains(&true);
@@ -1314,7 +1314,7 @@ pub(crate) fn patch_vm_quota_record_for_test(
             plan_type: None,
             email: None,
             sampled_at_ms,
-            wall_now_ms: vm_store.now_ms(),
+            wall_now_ms: &|| vm_store.now_ms(),
         },
     )
     .map(|(_, written)| written)
@@ -1370,7 +1370,7 @@ pub(crate) fn persist_probe_answer_for_test(
             plan_type: None,
             email: None,
             sampled_at_ms,
-            wall_now_ms,
+            wall_now_ms: &|| wall_now_ms,
         },
     );
     let vm_after = patched.map(|(vm, _)| vm);
@@ -1517,7 +1517,7 @@ async fn persist_quota_snapshot_and_runtime(
             plan_type,
             email,
             sampled_at_ms: now_ms,
-            wall_now_ms: cp.vm_store.now_ms(),
+            wall_now_ms: &|| cp.vm_store.now_ms(),
         },
     ) {
         if probe_account_changed(requested_account, &patched["codex"]) {
@@ -1539,7 +1539,6 @@ async fn persist_quota_snapshot_and_runtime(
 
     // The row lands under the same rule, read and written under its row lock so a concurrent
     // write-behind of a passive frame is neither lost nor overwritten.
-    let wall_now_ms = cp.vm_store.now_ms();
     let merged = cp
         .vm2_store
         .codex_slot_runtime()
@@ -1555,7 +1554,7 @@ async fn persist_quota_snapshot_and_runtime(
                 plan_type,
                 email,
                 now_ms,
-                wall_now_ms,
+                cp.vm_store.now_ms(),
             ))
         })
         .await;
