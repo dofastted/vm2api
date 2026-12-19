@@ -674,6 +674,72 @@ fn codex_request(session: &str, parent: Option<&str>) -> AcquireRequest {
     req
 }
 
+fn seat_counts(engine: &SchedulerEngine) -> (u32, u32, u32, u32) {
+    let node = &engine.live_snapshot().nodes[0];
+    (
+        node.online_sessions.unwrap(),
+        node.held_sessions.unwrap(),
+        node.sessions.iter().map(|row| row.subagents_running).sum(),
+        node.sessions.iter().map(|row| row.subagents_queued).sum(),
+    )
+}
+
+#[tokio::test]
+async fn session_gate_waiters_observe_shrunk_vm_limits() {
+    let mut results = Vec::new();
+    for codex in [false, true] {
+        let config = if codex { codex_boot } else { boot };
+        let input = |id, parent| {
+            if codex {
+                codex_request(id, parent)
+            } else {
+                request("A", id, parent)
+            }
+        };
+        for parent in [None, Some("P")] {
+            let engine = SchedulerEngine::new(EngineOptions::default());
+            engine.bootstrap(config(3));
+            let mut q = input("Q", parent);
+            let mut leases = Vec::new();
+            for req in [input("P", None), q.clone()] {
+                let lease = engine.acquire(req).await.unwrap();
+                assert!(
+                    engine
+                        .commit(scheduler_proto::CommitRequest {
+                            lease_id: lease.lease_id.clone()
+                        })
+                        .committed
+                );
+                leases.push(lease.lease_id);
+            }
+            q.request_id = "waiting-Q".into();
+            let mut waiting = std::pin::pin!(engine.acquire(q));
+            tokio::select! { biased; result = &mut waiting => panic!("unexpected {result:?}"), _ = tokio::task::yield_now() => {} }
+            assert_eq!(engine.live_snapshot().nodes[0].session_queue_depth, 1);
+            if parent.is_some() {
+                assert_eq!(seat_counts(&engine), (1, 0, 1, 1));
+            }
+            let mut config_snapshot = config(1).config_snapshot;
+            config_snapshot.nodes[0].capacity.max_subagents_per_session = Some(0);
+            assert!(
+                engine
+                    .sync_config(scheduler_proto::ConfigSyncRequest {
+                        config_version: 2,
+                        config_snapshot
+                    })
+                    .applied
+            );
+            engine.release(ReleaseRequest {
+                lease_id: leases.pop().unwrap(),
+                outcome: ReleaseOutcome::Aborted,
+                ..Default::default()
+            });
+            results.push((waiting.await.is_err(), seat_counts(&engine)));
+        }
+    }
+    assert_eq!(results, [(true, (1, 0, 0, 0)); 4]);
+}
+
 #[tokio::test]
 async fn codex_parent_needs_an_online_or_held_root() {
     for (outcome, elapsed, children) in [

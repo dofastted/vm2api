@@ -231,6 +231,12 @@ impl SchedulerEngine {
         let (lease_id, daily_check_info) = {
             let mut st = rt.inner.lock();
 
+            // Selection, the CAS and queue handoff may all precede a sync.
+            // Only charge the selected capacity while its version is current.
+            if self.config.load().config_version() != snap.config_version() {
+                return None;
+            }
+
             // Also covers pinned diagnostics, queue handoff and marks learned since selection.
             if req.input_audio
                 && node.node_type == NodeType::CodexVm

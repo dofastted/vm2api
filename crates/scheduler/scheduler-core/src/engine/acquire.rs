@@ -1048,6 +1048,23 @@ impl SchedulerEngine {
         slot_switch: Option<SlotSwitchExplain>,
         req_deadline: Option<tokio::time::Instant>,
     ) -> Result<AcquireResponse, ScheduleError> {
+        // A gate or spill wait can span a control-plane sync. Keep the gate's
+        // namespace, but re-authorize and plan against the published snapshot.
+        let current = self.config_snapshot();
+        let (snap, start_pool) = if snap.config_version() == current.config_version() {
+            (snap, start_pool)
+        } else {
+            if req.api_key_scope.image_model_ids.is_some() {
+                return Err(ScheduleError::Forbidden("image_policy_conflict".into()));
+            }
+            let origin = current.resolve_authorized_pool(&req.origin_pool_id, &req.api_key_scope)?;
+            let pool = if is_downgraded {
+                current.resolve_trusted_downgrade_pool(&start_pool.id, &req.api_key_scope)?
+            } else {
+                origin
+            };
+            (current.as_ref(), pool)
+        };
         let is_slot_switch = slot_switch.is_some();
         let mut probe_budget = SelectionProbeBudget::default();
         let mut explain = DecisionExplain::new(
