@@ -294,7 +294,10 @@ fn telemetry_runtime_for_vm(vm: &Value) -> Option<Value> {
 }
 
 /// The error code of a `kin-codex-kernel` answer: `{"error":{"code":...}}` (0.5.9 `ErrorBody`),
-/// falling back to a top-level `code` or string `error`.
+/// falling back to a top-level `code` or string `error`. Only an identifier-shaped value
+/// ([`is_error_code`]) is a code: a free-text string `error` can echo the upstream body, and the
+/// code is shown and persisted unmasked (`Display`, `refresh_error`), #4635 review P2-3. That
+/// text still reaches the (masked) message.
 pub fn kernel_error_code(resp: &CodexUdsJsonResponse) -> Option<String> {
     let json = resp.json.as_ref()?;
     json.get("error")
@@ -303,8 +306,16 @@ pub fn kernel_error_code(resp: &CodexUdsJsonResponse) -> Option<String> {
         .or_else(|| json.get("error").filter(|e| e.is_string()))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_error_code(s))
         .map(str::to_owned)
+}
+
+/// A short machine code (`account_not_found`, `invalid_grant`, `kernel.busy`): ASCII letters,
+/// digits and `_` `-` `.` `:` only.
+fn is_error_code(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
 }
 
 /// The kernel's error text with credential-shaped substrings masked: it reaches logs and the
@@ -681,5 +692,33 @@ mod kernel_error_redaction_tests {
             );
         }
         assert!(err.message.contains("invalid_request"), "{}", err.message);
+    }
+
+    /// P2-3 (#4635 review): a kernel answer whose `error` is a plain string becomes the error's
+    /// `code`, which `Display` prints next to the message. The string can echo the upstream body:
+    /// neither the code nor the Display may carry its credential values.
+    #[test]
+    fn a_string_kernel_error_does_not_reach_display_verbatim() {
+        let resp = CodexUdsJsonResponse {
+            status: 502,
+            ok: false,
+            json: Some(json!({
+                "error": "upstream 400: refresh_token=fake-refresh-value-0201 Authorization: Bearer fake-bearer-value-0202",
+            })),
+            raw: String::new(),
+            error: None,
+        };
+
+        let err = CodexKernelOpError::from_resp(&resp, "refresh_failed");
+        let shown = err.to_string();
+
+        for secret in ["fake-refresh-value-0201", "fake-bearer-value-0202"] {
+            assert!(!err.code.contains(secret), "code leaks: {}", err.code);
+            assert!(!shown.contains(secret), "display leaks: {shown}");
+        }
+        assert!(
+            shown.contains("upstream 400"),
+            "keeps the diagnosis: {shown}"
+        );
     }
 }

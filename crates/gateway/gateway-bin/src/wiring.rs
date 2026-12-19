@@ -1899,13 +1899,14 @@ pub(crate) fn apply_codex_runtime_event_to_record(
         ev_has_window && existing_window_ms.is_none_or(|existing_ms| ev_window_ms >= existing_ms);
 
     if apply_window {
-        if let Some(obj) = rec.extra.as_object_mut() {
-            for (k, v) in &ev.extra_patch {
-                if k != "codex_limited_until" {
-                    obj.insert(k.clone(), v.clone());
-                }
-            }
-        }
+        // Window by window (#4635 review P1-3): a frame without one of the standard windows
+        // keeps the row's reading of it, with that reading's own sample time.
+        let mut patch = ev.extra_patch.clone();
+        patch.remove("codex_limited_until");
+        rec.extra = Value::Object(vm2_schedcfg::codex::merge_codex_extra(
+            Some(&rec.extra),
+            &patch,
+        ));
         if let Some(pct) = ev.used_5h_pct {
             rec.used_5h_pct = Some(pct);
         }
