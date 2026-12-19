@@ -39,6 +39,7 @@ use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::lifecycle::{SlotCmd, SlotLifecycle, StepError};
 use vm2_slot::vm_file::{Patch, is_valid_vm_id};
+use vm2_store::repos::credential_lifecycles::LifecycleScope;
 
 /// A service answer `{ status, body }` (Node's `{ status, body }` results and thrown typed errors).
 #[derive(Clone, Debug, PartialEq)]
@@ -106,13 +107,20 @@ pub trait SlotOpsRuntime: Send + Sync {
     fn test_schedule_save_default(&self, schedule: &Value) -> Result<Value, OpsError>;
     fn test_schedule_clear_default(&self);
     fn test_schedule_sync(&self, body: &Value) -> Result<Value, OpsError>;
+    /// Current VM IDs and raw Gemini environment IDs for this tenant.
+    async fn lifecycle_slots(&self, owner: &str) -> Option<(Vec<String>, Vec<String>)>;
     /// `lifecycleTracker.queryLifecyclesWithSummaryAsync` (`with_summary`) / `listLifecyclesAsync`;
     /// `None` = no tracker.
-    async fn lifecycles(&self, filters: &Value, with_summary: bool) -> Option<Value>;
+    async fn lifecycles(
+        &self,
+        filters: &Value,
+        scope: &LifecycleScope,
+        with_summary: bool,
+    ) -> Option<Value>;
     /// `lifecycleTracker.getUsageHistoryBackfill()`.
     fn usage_history(&self) -> Option<Value>;
     /// `lifecycleTracker.queryEventsAsync(filters)`; `None` = no tracker.
-    async fn lifecycle_events(&self, filters: &Value) -> Option<Value>;
+    async fn lifecycle_events(&self, filters: &Value, scope: &LifecycleScope) -> Option<Value>;
     /// `requestLog.healthBuckets(...)` / `topErrors(...)`; `None` = request log unavailable.
     fn health(
         &self,
@@ -1100,28 +1108,26 @@ fn q_joined(search: &str, name: &str) -> Option<String> {
     }
 }
 
-/// The tenant filter: a user sees only their own rows; an admin may pass `owner_user_id`.
-fn lifecycle_owner(auth: &AuthContext, search: &str) -> (bool, Option<String>) {
-    if auth.identity().role == PanelRole::User {
-        (
-            true,
-            normalize_owner(
-                auth.user_id
-                    .as_ref()
-                    .map(|s| Value::String(s.clone()))
-                    .as_ref(),
-            ),
-        )
-    } else {
-        (
-            false,
-            normalize_owner(
-                query_param(search, "owner_user_id")
-                    .map(Value::String)
-                    .as_ref(),
-            ),
-        )
+/// Only operators can select a historical owner. Missing identity or a failed
+/// ownership lookup must never fall back to an unrestricted query.
+async fn lifecycle_scope(
+    auth: &AuthContext,
+    search: &str,
+    rt: &dyn SlotOpsRuntime,
+) -> Option<LifecycleScope> {
+    if auth.identity().role != PanelRole::User {
+        return Some(LifecycleScope::Operator(q_trim(search, "owner_user_id")));
     }
+    let owner = trim(auth.user_id.as_deref()?);
+    if owner.is_empty() {
+        return None;
+    }
+    let (vm_ids, gemini_env_ids) = rt.lifecycle_slots(owner).await?;
+    Some(LifecycleScope::Tenant {
+        owner: owner.to_owned(),
+        vm_ids,
+        gemini_env_ids,
+    })
 }
 
 /// `GET /api/panel/credentials/lifecycles`.
@@ -1147,10 +1153,9 @@ pub async fn credential_lifecycles(
         Ok(v) => v,
         Err(_) => return empty(),
     };
-    let (is_user, owner) = lifecycle_owner(&auth, s);
-    if is_user && owner.is_none() {
+    let Some(scope) = lifecycle_scope(&auth, s, rt.as_ref()).await else {
         return empty();
-    }
+    };
     let (limit, offset) = q_limit_offset(s);
     let mut f = Map::new();
     let put = |f: &mut Map<String, Value>, k: &str, v: Option<String>| {
@@ -1165,7 +1170,6 @@ pub async fn credential_lifecycles(
     );
     put(&mut f, "slotId", q_trim(s, "slot_id"));
     put(&mut f, "credentialKey", q_trim(s, "credential_key"));
-    put(&mut f, "ownerUserId", owner);
     put(&mut f, "status", q_joined(s, "status"));
     put(&mut f, "endReason", q_trim(s, "end_reason"));
     put(&mut f, "q", q_trim(s, "q"));
@@ -1176,7 +1180,7 @@ pub async fn credential_lifecycles(
     f.insert("limit".into(), super::js::num(limit));
     f.insert("offset".into(), super::js::num(offset));
     let filters = Value::Object(f);
-    let Some(res) = rt.lifecycles(&filters, include_summary).await else {
+    let Some(res) = rt.lifecycles(&filters, &scope, include_summary).await else {
         return empty();
     };
     let items = res
@@ -1213,10 +1217,9 @@ pub async fn credential_lifecycle_events(
         Ok(v) => v,
         Err(_) => return empty(),
     };
-    let (is_user, owner) = lifecycle_owner(&auth, s);
-    if is_user && owner.is_none() {
+    let Some(scope) = lifecycle_scope(&auth, s, rt.as_ref()).await else {
         return empty();
-    }
+    };
     let (limit, offset) = q_limit_offset(s);
     let mut f = Map::new();
     let put = |f: &mut Map<String, Value>, k: &str, v: Option<String>| {
@@ -1232,14 +1235,13 @@ pub async fn credential_lifecycle_events(
     put(&mut f, "slotId", q_trim(s, "slot_id"));
     put(&mut f, "lifecycleId", q_trim(s, "lifecycle_id"));
     put(&mut f, "credentialKey", q_trim(s, "credential_key"));
-    put(&mut f, "ownerUserId", owner);
     put(&mut f, "eventType", q_joined(s, "event_type"));
     put(&mut f, "q", q_trim(s, "q"));
     put(&mut f, "since", q_trim(s, "since"));
     put(&mut f, "until", q_trim(s, "until"));
     f.insert("limit".into(), super::js::num(limit));
     f.insert("offset".into(), super::js::num(offset));
-    let Some(res) = rt.lifecycle_events(&Value::Object(f)).await else {
+    let Some(res) = rt.lifecycle_events(&Value::Object(f), &scope).await else {
         return empty();
     };
     ok(json!({
