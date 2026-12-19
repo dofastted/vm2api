@@ -1795,11 +1795,12 @@ pub(crate) fn apply_codex_runtime_event_to_record(
     if !rec.extra.is_object() {
         rec.extra = Value::Object(Map::new());
     }
-    if let Some(obj) = rec.extra.as_object_mut() {
-        for (k, v) in &ev.extra_patch {
-            obj.insert(k.clone(), v.clone());
-        }
-    }
+    // Window by window (#4635 review P1-3): a frame without one of the standard windows keeps
+    // the row's reading of it, with that reading's own sample time.
+    rec.extra = Value::Object(vm2_schedcfg::codex::merge_codex_extra(
+        Some(&rec.extra),
+        &ev.extra_patch,
+    ));
     if let Some(pct) = ev.used_5h_pct {
         rec.used_5h_pct = Some(pct);
     }

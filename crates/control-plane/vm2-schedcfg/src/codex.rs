@@ -365,15 +365,7 @@ pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
         Some(v @ (Value::Object(_) | Value::Array(_))) => v,
         _ => &empty,
     };
-    let snapshot = if is_codex_snapshot(Some(input)) {
-        input.clone()
-    } else if is_codex_snapshot(prop(Some(input), "snapshot")) {
-        prop(Some(input), "snapshot")
-            .cloned()
-            .unwrap_or(Value::Null)
-    } else {
-        extra_to_codex_snapshot(Some(input))
-    };
+    let snapshot = snapshot_of(input);
     let extracted = extract_codex_windows(&snapshot);
     let limits = limits_of(&extracted);
     let quota = codex_limits_to_quota(&limits, now);
@@ -411,6 +403,19 @@ pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
     })
 }
 
+/// The snapshot `buildCodexUsageView` reads out of an extra, a snapshot or a built view.
+fn snapshot_of(input: &Value) -> Value {
+    if is_codex_snapshot(Some(input)) {
+        input.clone()
+    } else if is_codex_snapshot(prop(Some(input), "snapshot")) {
+        prop(Some(input), "snapshot")
+            .cloned()
+            .unwrap_or(Value::Null)
+    } else {
+        extra_to_codex_snapshot(Some(input))
+    }
+}
+
 /// A persisted sample time: epoch milliseconds as a number or as a numeric string (older writers
 /// stringify epoch ms, which the restart seed parsed before #4635), or a date string. `None` for
 /// anything else, non-finite or not positive.
@@ -441,6 +446,165 @@ pub fn codex_window_reading_sampled_ms(reading: &Value, now: f64) -> Option<i64>
         return None;
     }
     codex_sample_time_ms(path(Some(&view), &["snapshot", "updated_at"]))
+}
+
+/// One standard window of a persisted Codex reading, classified the way the usage view does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodexWindowReading {
+    pub used_percent: Option<f64>,
+    /// As stored (ISO string or epoch number), `Null` when absent.
+    pub reset_at: Value,
+    pub reset_after_seconds: Option<f64>,
+    /// When this window was sampled: its own `codex_<id>_sampled_at` when a merge carried it
+    /// over from an older reading ([`merge_codex_extra`]), else the reading's sample time.
+    pub sampled_ms: Option<i64>,
+}
+
+impl CodexWindowReading {
+    /// The absolute reset, resolving a relative one (`reset_after_seconds`) from the window's
+    /// own sample time.
+    fn absolute_reset(&self) -> Value {
+        if truthy(Some(&self.reset_at)) {
+            return self.reset_at.clone();
+        }
+        match (self.reset_after_seconds, self.sampled_ms) {
+            (Some(after), Some(at)) if after > 0.0 => {
+                iso_millis(at as f64 + after * 1000.0).map_or(Value::Null, Value::String)
+            }
+            _ => Value::Null,
+        }
+    }
+}
+
+/// Window `id` (`"5h"` or `"7d"`) of a persisted reading (an extra, a snapshot or a built view),
+/// `None` when the reading carries no used percent or reset for it.
+pub fn codex_window_reading(reading: &Value, id: &str) -> Option<CodexWindowReading> {
+    let snapshot = snapshot_of(reading);
+    let win = extract_codex_windows(&snapshot)
+        .into_iter()
+        .find(|w| w.id == id)
+        .filter(|w| w.used.is_some() || w.reset_after.is_some() || truthy(Some(&w.reset_at)))?;
+    let own = codex_sample_time_ms(prop(Some(reading), &format!("codex_{id}_sampled_at")));
+    Some(CodexWindowReading {
+        used_percent: win.used,
+        reset_at: win.reset_at,
+        reset_after_seconds: win.reset_after,
+        sampled_ms: own.or_else(|| codex_sample_time_ms(prop(Some(&snapshot), "updated_at"))),
+    })
+}
+
+/// Whether `extra` carries data (a used percent or a reset) in the `codex_<role>_*` keys.
+fn role_has_data(extra: &Map<String, Value>, role: &str) -> bool {
+    ["used_percent", "reset_at", "reset_after_seconds"]
+        .iter()
+        .any(|f| truthy_or_null(extra.get(&format!("codex_{role}_{f}"))) != Value::Null)
+        || num_of(extra.get(&format!("codex_{role}_used_percent"))).is_some()
+}
+
+/// Overlay a newer Codex reading `patch` (role-keyed `codex_primary_*` / `codex_secondary_*`,
+/// `codex_usage_updated_at`) on the extra it lands on (vm.json `codex.extra` or a runtime row's
+/// `extra`), window by window (#4635 review P1-3). A standard window (5h / 7d) the patch does not
+/// carry keeps the older reading instead of being dropped: a frame or an answer with only the 7d
+/// window, or one that files its 7d under the role the older reading used for 5h (the probe files
+/// 5h as `primary`, the passive headers default `primary` to 7d), must not zero the 5h window.
+/// A window kept this way keeps its own sample time (`codex_<id>_sampled_at`), so the restart
+/// seed does not take it for as new as the patch.
+///
+/// Plain key overlay (Node's `{ ...extra, ...patch }`) when nothing is lost; when the overlay
+/// would lose a window, both standard windows are written back under their canonical roles
+/// (`primary` = 5h, `secondary` = 7d, explicit `window_minutes`). A patch with a non-standard
+/// window (24h, …) in both roles keeps the plain overlay.
+pub fn merge_codex_extra(older: Option<&Value>, patch: &Map<String, Value>) -> Map<String, Value> {
+    let mut merged = older
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (k, v) in patch {
+        merged.insert(k.clone(), v.clone());
+    }
+    let Some(older) = older.filter(|o| o.as_object().is_some_and(|m| !m.is_empty())) else {
+        return merged;
+    };
+    let patch_value = Value::Object(patch.clone());
+    let patch_moves_time = truthy(patch.get("codex_usage_updated_at"));
+    let mut kept: Vec<(&str, CodexWindowReading)> = Vec::new();
+    let mut lost = false;
+    for id in ["5h", "7d"] {
+        if codex_window_reading(&patch_value, id).is_some() {
+            merged.remove(&format!("codex_{id}_sampled_at"));
+            continue;
+        }
+        let Some(old) = codex_window_reading(older, id) else {
+            continue;
+        };
+        let still = codex_window_reading(&Value::Object(merged.clone()), id);
+        if still.as_ref().map(|w| (w.used_percent, &w.reset_at))
+            != Some((old.used_percent, &old.reset_at))
+        {
+            lost = true;
+        }
+        if patch_moves_time && let Some(at) = old.sampled_ms {
+            merged.insert(format!("codex_{id}_sampled_at"), json!(at));
+        }
+        kept.push((id, old));
+    }
+    if !lost {
+        return merged;
+    }
+    let patch_role = |role: &str| role_has_data(patch, role);
+    let patch_custom = ["primary", "secondary"].iter().any(|role| {
+        patch_role(role)
+            && num_of(patch.get(&format!("codex_{role}_window_minutes")))
+                .and_then(|m| codex_window_id_from_minutes(Some(m)))
+                .is_some_and(|id| id != "5h" && id != "7d")
+    });
+    if patch_custom {
+        return merged;
+    }
+    let mut windows: Vec<(&str, CodexWindowReading)> = Vec::new();
+    for id in ["5h", "7d"] {
+        if let Some(w) = codex_window_reading(&patch_value, id) {
+            windows.push((id, w));
+        } else if let Some((_, w)) = kept.iter().find(|(k, _)| *k == id) {
+            windows.push((id, w.clone()));
+        }
+    }
+    for (role, id) in [("primary", "5h"), ("secondary", "7d")] {
+        let w = windows.iter().find(|(k, _)| *k == id).map(|(_, w)| w);
+        let minutes = if id == "5h" { 300 } else { 10080 };
+        let carried = kept.iter().any(|(k, _)| *k == id);
+        merged.insert(
+            format!("codex_{role}_used_percent"),
+            opt_num(w.and_then(|w| w.used_percent)),
+        );
+        merged.insert(
+            format!("codex_{role}_window_minutes"),
+            if w.is_some() {
+                json!(minutes)
+            } else {
+                Value::Null
+            },
+        );
+        merged.insert(
+            format!("codex_{role}_reset_at"),
+            w.map_or(Value::Null, CodexWindowReading::absolute_reset),
+        );
+        // A carried window's relative reset counted from its own, older sample time.
+        merged.insert(
+            format!("codex_{role}_reset_after_seconds"),
+            opt_num(w.filter(|_| !carried).and_then(|w| w.reset_after_seconds)),
+        );
+        // The normalized `codex_<id>_*` copy the probe writes next to the role keys (the patch
+        // writes it as null for the window it lacks).
+        if carried && merged.contains_key(&format!("codex_{id}_used_percent")) {
+            let w = w.expect("a carried window is present");
+            merged.insert(format!("codex_{id}_used_percent"), opt_num(w.used_percent));
+            merged.insert(format!("codex_{id}_window_minutes"), json!(minutes));
+            merged.insert(format!("codex_{id}_reset_at"), w.absolute_reset());
+            merged.insert(format!("codex_{id}_reset_after_seconds"), Value::Null);
+        }
+    }
+    merged
 }
 
 /// `codexUnifiedForUsageProbe(viewOrExtra)` (codex-usage.mjs:238): the account-shaped `unified` the
@@ -1614,6 +1778,72 @@ mod codex_credits_tests {
         )
         .expect("codex update");
         assert!(upd_none.get("daily_sessions_used").is_none());
+    }
+
+    /// P1-3 (#4635 review): a patch without the 5h window keeps the older 5h reading, dated by
+    /// its own sample time, even when the patch files its 7d under the role the older reading
+    /// used for 5h.
+    #[test]
+    fn merge_codex_extra_keeps_a_window_the_patch_lacks_with_its_own_sample_time() {
+        let older = json!({
+            "codex_usage_updated_at": "2027-01-15T04:00:00.000Z",
+            "codex_primary_used_percent": 100, "codex_primary_window_minutes": 300,
+            "codex_primary_reset_at": "2027-01-15T05:00:00.000Z",
+            "codex_secondary_used_percent": 40, "codex_secondary_window_minutes": 10080,
+            "codex_secondary_reset_at": "2027-01-16T04:00:00.000Z",
+        });
+        // A passive frame with only the 7d window under `primary` (no window minutes: the
+        // passive default files a lone primary as 7d).
+        let patch = json!({
+            "codex_usage_updated_at": "2027-01-15T04:05:00.000Z",
+            "codex_primary_used_percent": 50, "codex_primary_window_minutes": null,
+            "codex_primary_reset_at": "2027-01-16T04:05:00.000Z",
+            "codex_primary_reset_after_seconds": 86400,
+        });
+        let merged = Value::Object(merge_codex_extra(Some(&older), patch.as_object().unwrap()));
+
+        let w5 = codex_window_reading(&merged, "5h").expect("5h kept");
+        let w7 = codex_window_reading(&merged, "7d").expect("7d from the patch");
+        assert_eq!(w5.used_percent, Some(100.0));
+        assert_eq!(
+            w5.sampled_ms,
+            date_parse("2027-01-15T04:00:00.000Z").map(|ms| ms as i64)
+        );
+        assert_eq!(w7.used_percent, Some(50.0));
+        assert_eq!(
+            w7.sampled_ms,
+            date_parse("2027-01-15T04:05:00.000Z").map(|ms| ms as i64)
+        );
+
+        // A later patch carrying the 5h window drops the carried sample time.
+        let patch = json!({
+            "codex_usage_updated_at": "2027-01-15T04:10:00.000Z",
+            "codex_primary_used_percent": 20, "codex_primary_window_minutes": 300,
+            "codex_secondary_used_percent": 55, "codex_secondary_window_minutes": 10080,
+        });
+        let merged = merge_codex_extra(Some(&merged), patch.as_object().unwrap());
+        assert!(!merged.contains_key("codex_5h_sampled_at"));
+    }
+
+    /// A patch with a custom-length window keeps the plain key overlay (Node's spread).
+    #[test]
+    fn merge_codex_extra_keeps_the_plain_overlay_for_a_custom_window() {
+        let older = json!({
+            "codex_usage_updated_at": "2027-01-15T04:00:00.000Z",
+            "codex_primary_used_percent": 100, "codex_primary_window_minutes": 300,
+            "codex_secondary_used_percent": 40, "codex_secondary_window_minutes": 10080,
+        });
+        let patch = json!({
+            "codex_usage_updated_at": "2027-01-15T04:05:00.000Z",
+            "codex_primary_used_percent": 30, "codex_primary_window_minutes": 1440,
+            "codex_secondary_used_percent": 45, "codex_secondary_window_minutes": 10080,
+        });
+        let merged = merge_codex_extra(Some(&older), patch.as_object().unwrap());
+        assert_eq!(
+            merged.get("codex_primary_window_minutes"),
+            Some(&json!(1440))
+        );
+        assert_eq!(merged.get("codex_primary_used_percent"), Some(&json!(30)));
     }
 
     /// P2-1 (#4635 review): a sample time stored as a numeric-milliseconds string (older writers
