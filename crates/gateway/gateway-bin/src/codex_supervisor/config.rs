@@ -624,6 +624,25 @@ pub fn codex_kernel_env() -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod kernel_error_redaction_tests {
+
+    /// P2-3 (#4649 review): a string `error` shaped like `<short field>:<value>` passes the
+    /// identifier check (`:` is allowed) and reaches `code` and `Display` unmasked.
+    #[test]
+    fn a_short_field_colon_value_error_is_not_taken_as_a_code() {
+        for raw in ["rt:fake-refresh-value-0311", "token:fake-refresh-value-0311"] {
+            let resp = CodexUdsJsonResponse {
+                status: 502,
+                ok: false,
+                json: Some(json!({ "error": raw })),
+                raw: String::new(),
+                error: None,
+            };
+            let err = CodexKernelOpError::from_resp(&resp, "refresh_failed");
+            let shown = err.to_string();
+            assert!(!err.code.contains("fake-refresh-value-0311"), "code leaks: {}", err.code);
+            assert!(!shown.contains("fake-refresh-value-0311"), "display leaks: {shown}");
+        }
+    }
     use super::*;
 
     /// A kernel error body that echoes credential material (an upstream OAuth error carrying the

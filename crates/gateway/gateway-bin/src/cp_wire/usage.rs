@@ -1234,6 +1234,26 @@ mod codex_monitor_tests {
         ));
     }
 
+    /// P2-4 (#4649 review): the monitor's Codex test must be the slot-kind rule
+    /// (`vm2_sched_helpers::slot::kind::normalize_vm_kind`). An explicit `anthropic` record with a
+    /// leftover empty `codex` block and no `claude` block is Claude (stays a target on
+    /// `refresh_token_reused`); a `kind: codex_vm` record is Codex (excluded).
+    #[test]
+    fn refresh_token_reused_classification_follows_the_slot_kind_rule() {
+        let anthropic = json!({
+            "id": "vm-an", "platform": "anthropic", "status": "running", "has_refresh": true,
+            "proxy": { "id": "px-local" }, "codex": {},
+            "refresh_error": "refresh_token_reused",
+        });
+        assert!(vm2_oauth::usage_monitor::is_usage_probe_target(&anthropic, false));
+        let codex_kind = json!({
+            "id": "vm-ck", "kind": "codex_vm", "status": "running", "has_refresh": true,
+            "proxy": { "id": "px-local" },
+            "refresh_error": "refresh_token_reused",
+        });
+        assert!(!vm2_oauth::usage_monitor::is_usage_probe_target(&codex_kind, false));
+    }
+
     /// A healthy runtime row (the shape `codex_slot_runtime().get` decodes to) keeps the slot a
     /// usage-probe target: merging the row must not drop what `isUsageProbeTarget` reads.
     #[test]
