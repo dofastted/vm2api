@@ -85,7 +85,11 @@ mod safe_inventory_io {
     /// Open `<data_dir>/slot-inventory` without following symlinks on either `data_dir` or
     /// `slot-inventory`. When `create` is true, creates `slot-inventory` via `mkdirat` and sets
     /// mode `0700` via `fchmod` on the verified directory FD (never path-based `chmod`).
-    fn open_inventory_dir(data_dir: &Path, create: bool) -> std::io::Result<OwnedFd> {
+    fn open_inventory_dir_with(
+        data_dir: &Path,
+        create: bool,
+        fchmod_fn: &dyn Fn(libc::c_int, libc::mode_t) -> std::io::Result<()>,
+    ) -> std::io::Result<OwnedFd> {
         let data_c = cstr_path(data_dir)?;
         let data_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: `data_c` is a valid NUL-terminated path and flags do not require a mode arg.
@@ -134,14 +138,37 @@ mod safe_inventory_io {
             ));
         }
         if create {
-            // SAFETY: `dir_fd` is verified as a real non-symlink directory FD.
-            let _ = unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700 as libc::mode_t) };
+            // P1-3: Propagate directory permission tightening failure instead of publishing
+            // into a directory whose permissions could not be locked to 0700.
+            fchmod_fn(dir_fd.as_raw_fd(), 0o700 as libc::mode_t)?;
         }
         Ok(dir_fd)
     }
 
+    fn real_fchmod(fd: libc::c_int, mode: libc::mode_t) -> std::io::Result<()> {
+        // SAFETY: caller passes a verified open FD.
+        if unsafe { libc::fchmod(fd, mode) } < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn real_fstatat(
+        dir_fd: libc::c_int,
+        name: *const libc::c_char,
+        st: *mut libc::stat,
+    ) -> std::io::Result<()> {
+        // SAFETY: `dir_fd` is a verified directory FD and `AT_SYMLINK_NOFOLLOW` inspects the entry itself.
+        if unsafe { libc::fstatat(dir_fd, name, st, libc::AT_SYMLINK_NOFOLLOW) } < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
     pub(super) fn read_last_json(data_dir: &Path) -> Option<Value> {
-        let dir_fd = open_inventory_dir(data_dir, false).ok()?;
+        let dir_fd = open_inventory_dir_with(data_dir, false, &real_fchmod).ok()?;
         let name = cstr_name("last.json").ok()?;
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
         // SAFETY: `dir_fd` is a verified directory FD; `O_NOFOLLOW | O_NONBLOCK` prevents
@@ -172,28 +199,40 @@ mod safe_inventory_io {
         bytes: &[u8],
         leader_check: &dyn Fn() -> bool,
     ) -> std::io::Result<()> {
+        write_last_json_with(data_dir, bytes, leader_check, &real_fchmod, &real_fstatat)
+    }
+
+    pub(super) fn write_last_json_with(
+        data_dir: &Path,
+        bytes: &[u8],
+        leader_check: &dyn Fn() -> bool,
+        fchmod_fn: &dyn Fn(libc::c_int, libc::mode_t) -> std::io::Result<()>,
+        fstatat_fn: &dyn Fn(
+            libc::c_int,
+            *const libc::c_char,
+            *mut libc::stat,
+        ) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         if !leader_check() {
             return Ok(());
         }
-        let dir_fd = open_inventory_dir(data_dir, true)?;
+        let dir_fd = open_inventory_dir_with(data_dir, true, fchmod_fn)?;
         let target = cstr_name("last.json")?;
 
-        // Refuse to replace or touch an existing non-regular entry (symlink, FIFO, dir) at `last.json`.
+        // Refuse to replace or touch an existing non-regular entry (symlink, FIFO, dir) at
+        // `last.json`, and allow ONLY `ENOENT` for a missing target (`P1-3`).
         let mut target_st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `dir_fd` is a verified directory FD and `AT_SYMLINK_NOFOLLOW` inspects the entry itself.
-        let stat_rc = unsafe {
-            libc::fstatat(
-                dir_fd.as_raw_fd(),
-                target.as_ptr(),
-                &mut target_st,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if stat_rc == 0 && (target_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "refusing to overwrite non-regular last.json",
-            ));
+        match fstatat_fn(dir_fd.as_raw_fd(), target.as_ptr(), &mut target_st) {
+            Ok(()) => {
+                if (target_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing to overwrite non-regular last.json",
+                    ));
+                }
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(err) => return Err(err),
         }
 
         let nanos = std::time::SystemTime::now()
@@ -222,8 +261,8 @@ mod safe_inventory_io {
         // SAFETY: `tmp_raw` is a freshly created FD owned exclusively by `tmp_file`.
         let mut tmp_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(tmp_raw) });
         let write_res = (|| -> std::io::Result<()> {
-            // SAFETY: `tmp_file` is our exclusively created regular file FD.
-            let _ = unsafe { libc::fchmod(tmp_file.as_raw_fd(), 0o600 as libc::mode_t) };
+            // P1-3: Propagate temp-file chmod failure and unlink temp file without publishing.
+            fchmod_fn(tmp_file.as_raw_fd(), 0o600 as libc::mode_t)?;
             tmp_file.write_all(bytes)?;
             tmp_file.sync_all()?;
             Ok(())
@@ -1814,6 +1853,126 @@ mod p1_4_d3_reconciler_tests {
             disk_after_demoted["totals"]["vms"],
             json!(42),
             "P2-1: demoted color must NEVER overwrite active leader's last.json"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p1_3_permission_and_fstatat_failures_abort_publish_and_preserve_previous_report() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-reconcile-p13-perm-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let prev = json!({
+            "version": 2,
+            "generated_at": "2026-04-17T08:00:00.000Z",
+            "totals": { "vms": 55 },
+            "items": []
+        });
+        let next = json!({
+            "version": 2,
+            "generated_at": "2026-04-17T09:00:00.000Z",
+            "totals": { "vms": 1 },
+            "items": []
+        });
+        let prev_bytes = serde_json::to_vec(&prev).unwrap();
+        let next_bytes = serde_json::to_vec(&next).unwrap();
+
+        // Baseline publish succeeds.
+        safe_inventory_io::write_last_json(&tmp, &prev_bytes, &|| true).unwrap();
+        assert_eq!(
+            safe_inventory_io::read_last_json(&tmp).unwrap()["totals"]["vms"],
+            json!(55)
+        );
+
+        let inv_dir = tmp.join("slot-inventory");
+        let leftover_tmps = || -> usize {
+            std::fs::read_dir(&inv_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".last.json.tmp.")
+                })
+                .count()
+        };
+
+        // 1. Directory `fchmod(0700)` failure (EPERM) must abort BEFORE creating temp/renaming.
+        let dir_err = safe_inventory_io::write_last_json_with(
+            &tmp,
+            &next_bytes,
+            &|| true,
+            &|_fd, mode| {
+                if mode == 0o700 as libc::mode_t {
+                    Err(std::io::Error::from_raw_os_error(libc::EPERM))
+                } else {
+                    Ok(())
+                }
+            },
+            &|_dfd, _name, _st| Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
+        )
+        .unwrap_err();
+        assert_eq!(dir_err.raw_os_error(), Some(libc::EPERM));
+        assert_eq!(
+            safe_inventory_io::read_last_json(&tmp).unwrap()["totals"]["vms"],
+            json!(55),
+            "previous report must remain intact after dir fchmod failure"
+        );
+        assert_eq!(leftover_tmps(), 0);
+
+        // 2. Non-ENOENT `fstatat` failure (EACCES) must abort without publishing.
+        let stat_err = safe_inventory_io::write_last_json_with(
+            &tmp,
+            &next_bytes,
+            &|| true,
+            &|_fd, _mode| Ok(()),
+            &|_dfd, _name, _st| Err(std::io::Error::from_raw_os_error(libc::EACCES)),
+        )
+        .unwrap_err();
+        assert_eq!(stat_err.raw_os_error(), Some(libc::EACCES));
+        assert_eq!(
+            safe_inventory_io::read_last_json(&tmp).unwrap()["totals"]["vms"],
+            json!(55),
+            "previous report must remain intact after non-ENOENT fstatat failure"
+        );
+        assert_eq!(leftover_tmps(), 0);
+
+        // 3. Temp-file `fchmod(0600)` failure (EPERM) must abort, unlink temp file, and preserve previous report.
+        let file_err = safe_inventory_io::write_last_json_with(
+            &tmp,
+            &next_bytes,
+            &|| true,
+            &|_fd, mode| {
+                if mode == 0o600 as libc::mode_t {
+                    Err(std::io::Error::from_raw_os_error(libc::EPERM))
+                } else {
+                    Ok(())
+                }
+            },
+            &|dfd, name, st| {
+                if unsafe { libc::fstatat(dfd, name, st, libc::AT_SYMLINK_NOFOLLOW) } < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(file_err.raw_os_error(), Some(libc::EPERM));
+        assert_eq!(
+            safe_inventory_io::read_last_json(&tmp).unwrap()["totals"]["vms"],
+            json!(55),
+            "previous report must remain intact after temp fchmod failure"
+        );
+        assert_eq!(
+            leftover_tmps(),
+            0,
+            "temp file must be unlinked when temp fchmod fails"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
