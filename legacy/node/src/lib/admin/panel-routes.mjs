@@ -4761,14 +4761,19 @@ export function createPanelHandler(ctx) {
         const u = new URL(req.url, 'http://x')
         const filters = usageLogFilters(req, u)
         const view = usageLogsView()
-        const data =
-          typeof view.listBatchAsync === 'function'
-            ? await view.listBatchAsync(
-                filters,
-                useNativePgView() ? {} : { baseLoader: (f) => readView('listBatch', f) },
-              )
-            : await readView('listBatch', filters)
-        return json(res, 200, panel.ok(data))
+        try {
+          const data =
+            typeof view.listBatchAsync === 'function'
+              ? await view.listBatchAsync(
+                  filters,
+                  useNativePgView() ? {} : { baseLoader: (f) => readView('listBatch', f) },
+                )
+              : await readView('listBatch', filters)
+          return json(res, 200, panel.ok(data))
+        } catch (err) {
+          if (err?.code !== 'cursor_expired') throw err
+          return json(res, 400, { ok: false, error: { code: err.code, message: err.message } })
+        }
       }
       if (req.method === 'GET' && p === '/api/panel/usage-logs/summary') {
         const u = new URL(req.url, 'http://x')

@@ -43,6 +43,11 @@ const LIST_LIMIT_MAX = 100
 const INFLIGHT_CURSOR = '~inflight:'
 const PAGE_TTL_MS = 900_000
 const localPages = new BoundedLruCache(128)
+
+function cursorExpired() {
+  return Object.assign(new Error('日志游标已过期，请刷新列表'), { code: 'cursor_expired' })
+}
+
 /** Rows read per round trip when classes must be filtered in JS. */
 const SCAN_CHUNK = 500
 /** Rows one list call may read before handing the cursor back to the client. */
@@ -1563,7 +1568,7 @@ export class UsageLogsView {
     return { ...filters, _sessions: sessions }
   }
 
-  async _liveContext(filters, pool, cache, now, includeLive = false) {
+  async _liveContext(filters, pool, cache, now, includeLive = false, snapshotIds = []) {
     const owner = filters.owner_user_id
     const filtered = Boolean(filters.session_id || filters.session_key)
     if (!includeLive && !filtered) return { sessions: null }
@@ -1574,6 +1579,7 @@ export class UsageLogsView {
         const entries = await liveLogs.listLiveAndRecent({
           // A pre-filter top-N would make older streams unreachable on later pages.
           sessionScan: true,
+          snapshotIds,
           includeRecent: true,
           now,
         })
@@ -1862,7 +1868,7 @@ export class UsageLogsView {
     if (token) {
       const key = `log-page:${token[1]}`
       const saved = localPages.get(key).value ?? (await client?.get(key))?.value
-      if (!saved) throw new Error('usage log cursor expired')
+      if (!saved) throw cursorExpired()
       snapshot = new Map(saved)
       filters = { ...filters, cursor_id: filters.cursor_id.slice(token[0].length) }
     }
@@ -1876,21 +1882,33 @@ export class UsageLogsView {
           }
         : null
     const pool = this._resolvePgPool(pgPool)
-    const { live, getOwnerKeyIds, sessions } = await this._liveContext(filters, pool, cache, now, true)
+    const pending = snapshot
+      ? [...snapshot.keys()].filter((id) => !cursor || comparePageRows(snapshot.get(id), cursor) > 0)
+      : []
+    const unresolved = new Set(pending)
+    const { live, getOwnerKeyIds, sessions } = await this._liveContext(filters, pool, cache, now, true, pending)
     const candidates = new Map()
+    const persistedFilters = { ...filters, owner_user_id: null }
     const add = (entry, persisted = false) => {
       const id = entry?.request_id
       if (!id || (snapshot && !snapshot.has(id))) return
-      const row = matchAndNormalizeLiveEntry(entry, filters, this.mutedErrorClasses, { now, getOwnerKeyIds, sessions })
+      // A display filter may hide a row, but only a tenant-verified source can
+      // resolve a pinned position. The persisted query already applies ownerPred.
+      if (snapshot && (persisted || entryBelongsToOwner(entry, filters.owner_user_id, getOwnerKeyIds))) {
+        unresolved.delete(id)
+      }
+      const row = matchAndNormalizeLiveEntry(entry, persisted ? persistedFilters : filters, this.mutedErrorClasses, {
+        now,
+        getOwnerKeyIds,
+        sessions,
+      })
       if (row) candidates.set(id, { entry, row, persisted })
     }
     for (const entry of live) add(entry)
 
     // Probe the tenant's full history before the keyset read. A persisted row wins
     // even when the cursor or a display filter puts it outside the current page.
-    const ids = [...(snapshot ?? candidates).keys()].filter(
-      (id) => !snapshot || !cursor || comparePageRows(snapshot.get(id), cursor) > 0,
-    )
+    const ids = snapshot ? pending : [...candidates.keys()]
     if (ids.length) {
       const owner = pool ? ownerPredPg(filters.owner_user_id, 1) : ownerPred(filters.owner_user_id)
       const params = [...owner.params]
@@ -1902,6 +1920,7 @@ export class UsageLogsView {
         if (snapshot) add(entry, true)
       }
     }
+    if (unresolved.size) throw cursorExpired()
     // Freeze positions only. Payloads, status and tenant visibility are evaluated anew on every page.
     const keys =
       snapshot ??

@@ -75,12 +75,24 @@ const LIVE_BATCH_SIZE: usize = 64;
 const SESSION_BATCH_LUA: &str = r#"
 local expiry, owners = KEYS[1], KEYS[2]
 local now, ttl = tonumber(ARGV[1]), tonumber(ARGV[2])
+-- Legacy counters have no membership information. Mirror only verified members.
+local function update(key, id, op)
+  local members = owners .. ':v2:' .. key
+  redis.call(op, members, id)
+  local count = redis.call('SCARD', members)
+  if count == 0 then
+    redis.call('DEL', key)
+  else
+    redis.call('PEXPIRE', members, ttl)
+    redis.call('SET', key, count, 'PX', ttl)
+  end
+end
 local function remove(id)
   local key = redis.call('HGET', owners, id)
   redis.call('ZREM', expiry, id)
   if key then
     redis.call('HDEL', owners, id)
-    if redis.call('DECR', key) <= 0 then redis.call('DEL', key) end
+    update(key, id, 'SREM')
   end
 end
 for _, id in ipairs(redis.call('ZRANGEBYSCORE', expiry, '-inf', now - 1)) do remove(id) end
@@ -93,9 +105,8 @@ for i = 3, #ARGV, 3 do
     if prev ~= key then
       if prev then remove(id) end
       redis.call('HSET', owners, id, key)
-      redis.call('INCR', key)
     end
-    redis.call('PEXPIRE', key, ttl)
+    update(key, id, 'SADD')
     redis.call('ZADD', expiry, deadline, id)
   end
 end

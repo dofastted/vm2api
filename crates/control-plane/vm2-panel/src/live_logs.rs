@@ -1107,6 +1107,13 @@ pub fn live_entry_to_row(raw: &Value, names: &Names, now: i64, row: &Value) -> V
 pub(crate) type PageKeys = std::collections::BTreeMap<String, (String, bool, String)>;
 const SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(900);
 
+pub(crate) fn cursor_expired() -> vm2_store::StoreError {
+    vm2_store::StoreError::Rejected {
+        code: "cursor_expired",
+        message: "日志游标已过期，请刷新列表".into(),
+    }
+}
+
 pub(crate) fn resume_page(
     d: &UsageDeps,
     filters: &mut Filters,
@@ -1124,10 +1131,7 @@ pub(crate) fn resume_page(
         .cache()
         .gateway()
         .get_l1(&format!("log-page:{token}"))
-        .ok_or_else(|| vm2_store::StoreError::Rejected {
-            code: "cursor_expired",
-            message: "日志游标已过期，请刷新列表".into(),
-        })?;
+        .ok_or_else(cursor_expired)?;
     filters.insert("cursor_id".into(), json!(id));
     Ok(Some(keys))
 }

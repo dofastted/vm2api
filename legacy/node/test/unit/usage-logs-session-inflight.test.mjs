@@ -50,11 +50,17 @@ test('heartbeats preserve long streams across live and historical cursor pages',
   const start = Date.now() - 280_000
   const now = start + 300_001
   await pgPool.query(
-    `INSERT INTO usage_logs (id, request_id, created_at, session_id, outbound_session_id, status)
-    VALUES ('zz','H',$1,'C','S',200)`,
+    `INSERT INTO usage_logs (id, request_id, created_at, user_id, session_id, outbound_session_id, status)
+    VALUES ('zz','H',$1,'A','C','S',200)`,
     [new Date(start).toISOString()],
   )
-  for (const id of ['L1', 'L2', 'stale']) await writer.startRequest(id, { started_at: start, session_id: 'C' })
+  if (url) {
+    await client.redis.set(client.redisKey('live:sess:conc:C'), '1')
+    assert.equal((await reader.getActiveSessionCounts(['C'])).get('C'), 0)
+  }
+  for (const id of ['L1', 'L2', 'stale']) {
+    await writer.startRequest(id, { started_at: start, session_id: 'C', user_id: 'A' })
+  }
   await writer.flushPending()
   for (const id of ['L1', 'L2']) writer.updatePhase(id, { phase: 'streaming' })
   const clock = t.mock.method(Date, 'now', () => now)
@@ -64,7 +70,7 @@ test('heartbeats preserve long streams across live and historical cursor pages',
     assert.equal(await client.redis.get(client.redisKey('live:sess:conc:C')), '2')
   }
   clock.mock.restore()
-  const filters = { limit: 1, session_id: 'S' }
+  const filters = { limit: 1, session_id: 'S', owner_user_id: 'A' }
   for (const id of ['L2', 'L1', 'H']) {
     const page = await view.listBatchAsync(filters, { now })
     assert.deepEqual(
@@ -72,20 +78,42 @@ test('heartbeats preserve long streams across live and historical cursor pages',
       [id],
     )
     assert.equal(page.hasMore, id !== 'H')
+    filters.cursor_created_at = page.nextCursor?.createdAt
+    filters.cursor_id = page.nextCursor?.id
     if (id === 'L2') {
       assert.equal(page.logs[0].durationMs, 300_001)
       assert.equal((await reader.listLiveAndRecent({ now })).length, 2)
+      if (url) {
+        const redis = client.redis
+        const recent = client.redisKey('live:recent:req:L1')
+        const mget = redis.mget.bind(redis)
+        const hook = t.mock.method(redis, 'mget', async (...keys) => {
+          if (keys.includes(client.redisKey('live:req:L1'))) {
+            hook.mock.restore()
+            await writer.finishRequest('L1', { status: 200, completed_at: now })
+            await writer.flushPending()
+          }
+          return mget(...keys)
+        })
+        const resumed = await view.listBatchAsync(filters, { now })
+        assert.deepEqual(resumed.logs.map((row) => [row.requestId, row.inFlight]), [['L1', false]])
+        await redis.zrem(client.redisKey('live:recent'), 'L1')
+        assert.equal((await view.listBatchAsync(filters, { now })).logs[0].requestId, 'L1')
+        const foreign = { ...JSON.parse(await redis.get(recent)), user_id: 'B' }
+        await redis.set(recent, JSON.stringify(foreign))
+        await assert.rejects(view.listBatchAsync(filters, { now }), { code: 'cursor_expired' })
+        await redis.del(recent)
+      } else {
+        await writer.finishRequest('L1')
+      }
+      await assert.rejects(view.listBatchAsync(filters, { now }), { code: 'cursor_expired' })
       await pgPool.query(
-        `INSERT INTO usage_logs (id, request_id, created_at, session_id, status)
-        VALUES ('done1','L1',$1,'C',200), ('done2','L2',$1,'C',200)`,
+        `INSERT INTO usage_logs (id, request_id, created_at, user_id, session_id, status)
+        VALUES ('done1','L1',$1,'A','C',200), ('done2','L2',$1,'A','C',200)`,
         [new Date(now).toISOString()],
       )
-      await writer.finishRequest('L1')
-      await writer.flushPending()
       if (url) assert.equal((await reader.getActiveSessionCounts(['C'])).get('C'), 1)
     } else assert.equal(page.logs[0].inFlight, false)
-    filters.cursor_created_at = page.nextCursor?.createdAt
-    filters.cursor_id = page.nextCursor?.id
   }
   assert.equal(
     (await reader.listLiveAndRecent({ now })).some((row) => row.request_id === 'L1'),
@@ -105,4 +133,5 @@ test('heartbeats preserve long streams across live and historical cursor pages',
   }
   assert.equal(await reader.getInflightCount({ now: now + 300_001 }), 0)
   assert.equal((await reader.getActiveSessionCounts(['C'])).get('C'), 0)
+  if (url) assert.equal(await client.redis.get(client.redisKey('live:sess:conc:C')), null)
 })

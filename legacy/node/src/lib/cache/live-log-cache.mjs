@@ -7,7 +7,7 @@
  * Key layout (under cacheClient keyPrefix, default `vm2api:`):
  * - `live:req:{id}`             String JSON (TTL 300s) — in-flight request snapshot + `_live`
  * - `live:inflight`             ZSET (score = updated_at ms, member = requestId)
- * - `live:sess:conc:{session}`  String counter (INCR / atomic DECR->DEL when <=0, TTL 600s)
+ * - `live:sess:conc:{session}`  String mirror of the versioned session membership count
  * - `live:recent`               ZSET (score = completed_at ms, member = requestId, periodically trimmed to 2000)
  * - `live:recent:req:{id}`      String JSON (TTL 15s) — bridges 200ms async write-behind flush window
  *
@@ -139,12 +139,24 @@ const RECENT_ENTRY_WHITELIST = [
 const SESSION_BATCH_LUA = `
 local expiry, owners = KEYS[1], KEYS[2]
 local now, ttl = tonumber(ARGV[1]), tonumber(ARGV[2])
+-- Legacy counters have no membership information. Mirror only verified members.
+local function update(key, id, op)
+  local members = owners .. ':v2:' .. key
+  redis.call(op, members, id)
+  local count = redis.call('SCARD', members)
+  if count == 0 then
+    redis.call('DEL', key)
+  else
+    redis.call('PEXPIRE', members, ttl)
+    redis.call('SET', key, count, 'PX', ttl)
+  end
+end
 local function remove(id)
   local key = redis.call('HGET', owners, id)
   redis.call('ZREM', expiry, id)
   if key then
     redis.call('HDEL', owners, id)
-    if redis.call('DECR', key) <= 0 then redis.call('DEL', key) end
+    update(key, id, 'SREM')
   end
 end
 for _, id in ipairs(redis.call('ZRANGEBYSCORE', expiry, '-inf', now - 1)) do remove(id) end
@@ -157,9 +169,8 @@ for i = 3, #ARGV, 3 do
     if prev ~= key then
       if prev then remove(id) end
       redis.call('HSET', owners, id, key)
-      redis.call('INCR', key)
     end
-    redis.call('PEXPIRE', key, ttl)
+    update(key, id, 'SADD')
     redis.call('ZADD', expiry, deadline, id)
   end
 end
@@ -167,7 +178,9 @@ if #ARGV > 2 then
   redis.call('PEXPIRE', expiry, ttl)
   redis.call('PEXPIRE', owners, ttl)
 end
-return 1
+local counts = {}
+for i = 3, #KEYS do counts[i-2] = redis.call('SCARD', owners .. ':v2:' .. KEYS[i]) end
+return counts
 `
 
 const FINISH_REQUEST_LUA = `
@@ -503,7 +516,7 @@ export class LiveLogCache {
     return flushPromise
   }
 
-  _queueSessions(pipe, now, ops = []) {
+  _queueSessions(pipe, now, ops = [], counters = []) {
     const state = this.stateCache
     const args = [now, Math.max(this.sessionConcTtlSec * 1000, this.reqTtlMs * 2)]
     for (const op of ops) {
@@ -517,17 +530,19 @@ export class LiveLogCache {
       }
     }
     if (ops.length && args.length === 2 && ops.every((op) => op.kind === 'finish_unflushed')) return false
-    pipe.eval(SESSION_BATCH_LUA, 2, state.redisKey('live:sess:expiry'), state.redisKey('live:sess:owners'), ...args)
+    const keys = [state.redisKey('live:sess:expiry'), state.redisKey('live:sess:owners'), ...counters]
+    pipe.eval(SESSION_BATCH_LUA, keys.length, ...keys, ...args)
     return true
   }
 
-  async _flushSessions(now, ops = []) {
+  async _flushSessions(now, ops = [], counters = []) {
     if (!this.stateCache?.hasRedis) return
     try {
       const pipe = this.stateCache.redis.pipeline()
-      if (this._queueSessions(pipe, now, ops)) {
-        const [[err]] = await pipe.exec()
+      if (this._queueSessions(pipe, now, ops, counters)) {
+        const [[err, counts]] = await pipe.exec()
         if (err) throw err
+        return counts
       }
     } catch {
       this.stateCache.l2Errors += 1
@@ -901,50 +916,51 @@ export class LiveLogCache {
           ? results[recentIdx][1]
           : []
 
-      const allKeys = [
-        ...inflightIds.map((id) => this.cache.redisKey(`${REQ_PREFIX}${id}`)),
-        ...recentIds.map((id) => this.cache.redisKey(`${RECENT_REQ_PREFIX}${id}`)),
-      ]
-
-      const rawValues = []
-      for (let start = 0; start < allKeys.length; start += 1000) {
-        rawValues.push(...(await this.cache.redis.mget(...allKeys.slice(start, start + 1000))))
-      }
-      const inflightItems = []
-      const recentItems = []
-
-      // Leave orphan removal to score-based pruning. A blind ZREM after MGET
-      // can undo a concurrent heartbeat that recreated the payload.
-      for (let i = 0; i < inflightIds.length; i += 1) {
-        const raw = rawValues[i]
-        if (!raw) continue
-        try {
-          const parsed = JSON.parse(raw)
-          if (lastActivity(parsed) < inflightCutoff) continue
-          const formatted = formatInflightEntry(parsed, now)
-          if (formatted) inflightItems.push(formatted)
-        } catch {
-          this.cache.l2Errors += 1
-        }
-      }
-
-      const offset = inflightIds.length
-      for (let i = 0; i < recentIds.length; i += 1) {
-        const raw = rawValues[offset + i]
-        if (!raw) continue
-        try {
-          const parsed = JSON.parse(raw)
-          const completedAt = Number(parsed.completed_at) || Date.parse(parsed.created_at) || 0
-          if (completedAt < recentCutoff) continue
-          const formatted = formatRecentEntry(parsed)
-          if (formatted) recentItems.push(formatted)
-        } catch {}
-      }
-      return { inflightItems, recentItems }
+      const ids = [...new Set([...inflightIds, ...recentIds])]
+      return await this._readRedisEntries(ids, ageLimit, includeRecent, now)
     } catch {
       this.cache.l2Errors += 1
       return { inflightItems: null, recentItems: null }
     }
+  }
+
+  async _readRedisEntries(ids, ageLimit, includeRecent, now) {
+    const inflightItems = []
+    const recentItems = []
+    // A finish moves the payload atomically after ZREVRANGE. Read both keys for
+    // each live id in the same MGET, even across batch boundaries.
+    for (let start = 0; start < ids.length; start += 500) {
+      const batch = ids.slice(start, start + 500)
+      const keys = []
+      for (const id of batch) {
+        keys.push(this.cache.redisKey(`${REQ_PREFIX}${id}`))
+        if (includeRecent) keys.push(this.cache.redisKey(`${RECENT_REQ_PREFIX}${id}`))
+      }
+      const values = await this.cache.redis.mget(...keys)
+      for (const [index, id] of batch.entries()) {
+        const current = values[includeRecent ? 2 * index : index]
+        const recent = includeRecent && values[2 * index + 1]
+        try {
+          if (recent) {
+            const entry = JSON.parse(recent)
+            const at = Number(entry.completed_at) || Date.parse(entry.created_at) || 0
+            if (entry.request_id === id && at >= now - this.recentTtlMs) {
+              recentItems.push(formatRecentEntry(entry))
+              continue
+            }
+          }
+          if (current) {
+            const entry = JSON.parse(current)
+            if (entry.request_id === id && lastActivity(entry) >= now - ageLimit) {
+              inflightItems.push(formatInflightEntry(entry, now))
+            }
+          }
+        } catch {
+          this.cache.l2Errors += 1
+        }
+      }
+    }
+    return { inflightItems, recentItems }
   }
 
   /**
@@ -955,6 +971,7 @@ export class LiveLogCache {
   async listLiveAndRecent({
     limit = 50,
     sessionScan = false,
+    snapshotIds = [],
     maxAgeMs = this.reqTtlMs,
     ownerUserId = null,
     ownerKeyIds = null,
@@ -1073,13 +1090,25 @@ export class LiveLogCache {
       byId.set(item.request_id, item)
     }
 
+    // A bounded index can evict an id while its payload is still available.
+    if (snapshotIds.length && this.cache?.hasRedis) {
+      const missing = snapshotIds.filter((id) => !byId.has(id))
+      try {
+        const entries = await this._readRedisEntries(missing, ageLimit, includeRecent, now)
+        for (const entry of [...entries.inflightItems, ...entries.recentItems]) {
+          if (matchesOwner(entry)) byId.set(entry.request_id, entry)
+        }
+      } catch {
+        this.cache.l2Errors += 1
+      }
+    }
     const merged = [...byId.values()]
     merged.sort((a, b) => {
       const ta = Number(a.completed_at ?? a.started_at) || Date.parse(a.created_at || '') || 0
       const tb = Number(b.completed_at ?? b.started_at) || Date.parse(b.created_at || '') || 0
       return tb - ta
     })
-    return merged.slice(0, cap)
+    return snapshotIds.length ? merged : merged.slice(0, cap)
   }
 
   /** Total currently in-flight requests (after pruning timed-out orphans). */
@@ -1129,19 +1158,11 @@ export class LiveLogCache {
     }
 
     if (this.stateCache?.hasRedis) {
-      try {
-        await this._flushSessions(Date.now())
-        const rKeys = unique.map((k) => this.stateCache.redisKey(`${SESS_CONC_PREFIX}${k}`))
-        const vals = await this.stateCache.redis.mget(...rKeys)
-        if (Array.isArray(vals)) {
-          for (let i = 0; i < unique.length; i += 1) {
-            const n = Number.parseInt(String(vals[i] ?? '0'), 10)
-            out.set(unique[i], Number.isFinite(n) && n > 0 ? n : 0)
-          }
-          return out
-        }
-      } catch {
-        this.stateCache.l2Errors += 1
+      const counters = unique.map((k) => this.stateCache.redisKey(`${SESS_CONC_PREFIX}${k}`))
+      const counts = await this._flushSessions(Date.now(), [], counters)
+      if (Array.isArray(counts)) {
+        unique.forEach((key, index) => out.set(key, counts[index]))
+        return out
       }
     }
 

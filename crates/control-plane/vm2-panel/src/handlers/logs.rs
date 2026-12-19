@@ -121,12 +121,23 @@ pub async fn list_batch(
     let filters = &query;
     let (sessions, raw_live, owner_keys) = session_context(d, &view, filters, true, now).await?;
     let muted = d.muted();
+    let owner = filters.get("owner_user_id").and_then(Value::as_str);
+    let pending: Vec<_> = snapshot
+        .iter()
+        .flatten()
+        .filter(|(_, (at, flight, id))| in_page((at, *flight, id), filters, None))
+        .map(|(req, _)| req.clone())
+        .collect();
+    let mut unresolved: HashSet<_> = pending.iter().cloned().collect();
     let mut candidates = std::collections::HashMap::new();
     for entry in raw_live {
         let Some(id) = entry.get("request_id").and_then(Value::as_str) else {
             continue;
         };
-        if snapshot.as_ref().is_some_and(|keys| !keys.contains_key(id)) {
+        if snapshot.is_some()
+            && (!crate::live_logs::entry_belongs_to_owner(&entry, owner, &owner_keys)
+                || !unresolved.remove(id))
+        {
             continue;
         }
         if let Some(row) = crate::live_logs::match_with_sessions(
@@ -140,13 +151,10 @@ pub async fn list_batch(
             candidates.insert(id.to_owned(), (entry, row));
         }
     }
-    let ids = match &snapshot {
-        Some(keys) => keys
-            .iter()
-            .filter(|(_, (at, flight, id))| in_page((at, *flight, id), filters, None))
-            .map(|(req, _)| req.clone())
-            .collect(),
-        None => candidates.keys().cloned().collect(),
+    let ids = if snapshot.is_some() {
+        pending
+    } else {
+        candidates.keys().cloned().collect()
     };
     // Probe before reading history so a concurrent insert is either in PG or pinned
     // at the position seen in the live snapshot, never between the two reads.
@@ -162,6 +170,7 @@ pub async fn list_batch(
             continue;
         };
         candidates.remove(id);
+        unresolved.remove(id);
         if snapshot.is_some() {
             if let Some(row) = crate::live_logs::match_with_sessions(
                 &entry,
@@ -175,6 +184,11 @@ pub async fn list_batch(
                 candidates.insert(id.to_owned(), (entry, row));
             }
         }
+    }
+    // Display filters can hide a resolved row. An absent row may still be in the
+    // write-behind queue, so excluding its id from history would skip it forever.
+    if !unresolved.is_empty() {
+        return Err(crate::live_logs::cursor_expired());
     }
     let keys = snapshot.unwrap_or_else(|| {
         let mut keys = PageKeys::new();
@@ -389,11 +403,20 @@ mod tests {
             let page = list_batch(&d, filters.as_object().unwrap()).await.unwrap();
             assert_eq!(page["logs"][0]["requestId"], id);
             assert_eq!(page["hasMore"], id != "H");
+            filters["cursor_created_at"] = page["nextCursor"]["createdAt"].clone();
+            filters["cursor_id"] = page["nextCursor"]["id"].clone();
             if id == "L2" {
                 assert_eq!(page["logs"][0]["durationMs"], 300_001);
                 // Both the emitted and the pending request move above the boundary.
                 // Keep L2 in the gateway snapshot to simulate delayed removal.
                 d.live.finish("L1", None, d.store.now_ms());
+                assert!(matches!(
+                    list_batch(&d, filters.as_object().unwrap()).await,
+                    Err(vm2_store::StoreError::Rejected {
+                        code: "cursor_expired",
+                        ..
+                    })
+                ));
                 d.store.db().heavy().await.unwrap().execute(
                     "INSERT INTO usage_logs (id, request_id, created_at, user_id, session_id, status) VALUES
                     ('done1','L1',$1,'A','C',200), ('done2','L2',$1,'A','C',200)",
@@ -402,8 +425,6 @@ mod tests {
             } else {
                 assert_eq!(page["logs"][0]["inFlight"], false);
             }
-            filters["cursor_created_at"] = page["nextCursor"]["createdAt"].clone();
-            filters["cursor_id"] = page["nextCursor"]["id"].clone();
         }
         assert_eq!(
             list(json!({"owner_user_id":"A","session_id":"S"})).await,
