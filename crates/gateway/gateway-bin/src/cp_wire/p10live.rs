@@ -1071,7 +1071,17 @@ pub async fn live_credentials(
             .await
             .ok()
             .flatten();
-            let health = host.supervisor.health(&vm, 1200).await;
+            // A stopped slot has no kernel UDS to probe, but still keeps the local credential
+            // file fallback so the panel shows its latest expiry.
+            let stopped = vm
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("stopped"));
+            let health = if stopped {
+                json!({ "ok": false, "code": "worker_unavailable", "error": "slot stopped" })
+            } else {
+                host.supervisor.health(&vm, 1200).await
+            };
             (health, file)
         })
     });

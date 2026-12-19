@@ -727,58 +727,60 @@ fn opt_non_empty_str(v: Option<&Value>) -> Option<String> {
 }
 
 impl GeminiSlotSync {
+    fn format_gemini_slot_code(seq: i64) -> String {
+        vm2_slot::slot_code::format_slot_code("gemini", seq as f64)
+            .unwrap_or_else(|| format!("G{seq:03}"))
+    }
+
     async fn ensure_gemini_slot_identity(
         store: &vm2_store::Store,
         raw_id: &str,
         email: Option<&str>,
         display_name: Option<&str>,
         created_at: Option<&str>,
-    ) {
+    ) -> bool {
         let slot_id = canonical_gemini_slot_id(raw_id);
         let raw = raw_id
             .trim()
             .strip_prefix("gemini:")
             .unwrap_or(raw_id.trim());
         let repo = store.slot_identities();
-        if repo.get(&slot_id).await.ok().flatten().is_some() {
-            if email.is_some() || display_name.is_some() {
-                let mut patch = Map::new();
-                if let Some(e) = email {
-                    patch.insert("email".into(), json!(e));
-                }
-                if let Some(d) = display_name {
-                    patch.insert("display_name".into(), json!(d));
-                }
-                let _ = repo.update_metadata(&slot_id, &patch).await;
-            }
-            return;
-        }
-        let next_seq = repo
-            .max_seq_by_provider()
+        let entry = vm2_store::repos::slot_identities::NewSlotIdentity {
+            slot_id: slot_id.clone(),
+            raw_id: raw.to_owned(),
+            email: email.map(str::to_owned),
+            display_name: display_name.map(str::to_owned),
+            created_at: created_at.map(str::to_owned),
+        };
+        match repo
+            .ensure_missing_for_provider("gemini", &[entry], Self::format_gemini_slot_code)
             .await
-            .ok()
-            .and_then(|m| m.get("gemini").copied())
-            .unwrap_or(0)
-            + 1;
-        let slot_code = vm2_slot::slot_code::format_slot_code("gemini", next_seq as f64)
-            .unwrap_or_else(|| format!("G{next_seq:03}"));
-        let mut rec = Map::new();
-        rec.insert("slot_id".into(), json!(slot_id));
-        rec.insert("raw_id".into(), json!(raw));
-        rec.insert("provider".into(), json!("gemini"));
-        rec.insert("slot_code".into(), json!(slot_code));
-        rec.insert("slot_seq".into(), json!(next_seq));
-        rec.insert("active".into(), json!(1));
-        if let Some(e) = email {
-            rec.insert("email".into(), json!(e));
+        {
+            Ok(c) => {
+                let inserted = *c.value();
+                let _ = c.publish(store.cache().as_ref());
+                if inserted > 0 {
+                    return true;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, slot_id = %slot_id, "[gemini] slot identity insert failed");
+                return false;
+            }
         }
-        if let Some(d) = display_name {
-            rec.insert("display_name".into(), json!(d));
+        if email.is_some() || display_name.is_some() {
+            let mut patch = Map::new();
+            if let Some(e) = email {
+                patch.insert("email".into(), json!(e));
+            }
+            if let Some(d) = display_name {
+                patch.insert("display_name".into(), json!(d));
+            }
+            if let Ok(c) = repo.update_metadata(&slot_id, &patch).await {
+                let _ = c.publish(store.cache().as_ref());
+            }
         }
-        if let Some(c) = created_at {
-            rec.insert("created_at".into(), json!(c));
-        }
-        let _ = repo.upsert(&rec, false).await;
+        false
     }
 }
 
@@ -791,10 +793,9 @@ struct EnsureRow {
 }
 
 impl GeminiSlotSync {
-    /// `syncEnvsForRead` over a whole list: one read of the existing identities, inserts only for
-    /// missing slots, and one diff-only metadata update (zero writes when nothing changed). The
-    /// previous per-row `get` + unconditional `UPDATE` cost two statements per environment on
-    /// every inventory load.
+    /// `syncEnvsForRead` over a whole list: one read of the existing identities, serialized
+    /// transaction insert only for truly missing slots (returning exact inserted count), and one
+    /// diff-only metadata update (zero writes when nothing changed).
     async fn sync_rows(store: &vm2_store::Store, rows: Vec<EnsureRow>) -> (usize, u64) {
         let repo = store.slot_identities();
         let ids: Vec<String> = rows
@@ -821,20 +822,41 @@ impl GeminiSlotSync {
                         updates.push((slot_id, row.email, row.display));
                     }
                 }
-                None => missing.push(row),
+                None => {
+                    let raw = row
+                        .raw_id
+                        .trim()
+                        .strip_prefix("gemini:")
+                        .unwrap_or(row.raw_id.trim())
+                        .to_owned();
+                    missing.push(vm2_store::repos::slot_identities::NewSlotIdentity {
+                        slot_id,
+                        raw_id: raw,
+                        email: row.email,
+                        display_name: row.display,
+                        created_at: row.created,
+                    });
+                }
             }
         }
-        let inserted = missing.len();
-        for row in missing {
-            Self::ensure_gemini_slot_identity(
-                store,
-                &row.raw_id,
-                row.email.as_deref(),
-                row.display.as_deref(),
-                row.created.as_deref(),
-            )
-            .await;
-        }
+        let inserted = if missing.is_empty() {
+            0
+        } else {
+            match repo
+                .ensure_missing_for_provider("gemini", &missing, Self::format_gemini_slot_code)
+                .await
+            {
+                Ok(c) => {
+                    let n = *c.value();
+                    let _ = c.publish(store.cache().as_ref());
+                    n
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "[gemini] slot identity batch insert failed");
+                    0
+                }
+            }
+        };
         let updated = match repo.sync_metadata_many(&updates).await {
             Ok(c) => {
                 let n = *c.value();
@@ -2755,6 +2777,42 @@ mod tests {
             .expect("row");
         assert_eq!(ident.display_name.as_deref(), Some("renamed-7"));
         assert_eq!(writes().await.1, after_insert.1 + 1);
+        // Concurrent sync_rows calls adding overlapping & disjoint new environments must
+        // serialize slot_seq allocation (zero duplicate slot_seq/slot_code) and report the exact
+        // count of rows actually inserted.
+        let batch_a: Vec<EnsureRow> = (60..70)
+            .map(|i| EnsureRow {
+                raw_id: format!("gemini-sync-{i:02}"),
+                email: Some(format!("g{i}@example.com")),
+                display: Some(format!("g-{i:02}")),
+                created: None,
+            })
+            .collect();
+        let batch_b: Vec<EnsureRow> = (65..75)
+            .map(|i| EnsureRow {
+                raw_id: format!("gemini-sync-{i:02}"),
+                email: Some(format!("g{i}@example.com")),
+                display: Some(format!("g-{i:02}")),
+                created: None,
+            })
+            .collect();
+        let ((ins_a, _), (ins_b, _)) = tokio::join!(
+            GeminiSlotSync::sync_rows(&store, batch_a),
+            GeminiSlotSync::sync_rows(&store, batch_b),
+        );
+        assert_eq!(ins_a + ins_b, 15, "exact count of unique new rows inserted");
+        let all = store
+            .slot_identities()
+            .list(Some("gemini"), false)
+            .await
+            .expect("list");
+        assert_eq!(all.len(), 75);
+        let seqs: std::collections::HashSet<i64> = all.iter().map(|r| r.slot_seq).collect();
+        assert_eq!(
+            seqs.len(),
+            75,
+            "every gemini slot must have a unique slot_seq"
+        );
         drop(pool);
         admin
             .get()

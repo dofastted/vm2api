@@ -91,10 +91,6 @@ const BILLING_STATS_CACHE_TTL_MS = 10_000
 const BILLING_BACKFILL_INTERVAL_MS = 60_000
 const MAX_INLINE_ALIGNED_WINDOWS = 250
 const ROLLUP_HOUR_MS = 3_600_000
-// VALID_ISO_TS_SQL on the health query's minute bucket (`SUBSTR(created_at, 1, 16)`): the same
-// prefix/length checks, run on the bucket text (Rust billing_stats.rs `VALID_ISO_TS_BUCKET`).
-const VALID_ISO_TS_BUCKET_SQL =
-  "(LENGTH(bucket) = 16 AND bucket >= '0000-01-01T00:00' AND bucket < '9999-12-31T23:59' AND SUBSTR(bucket, 5, 1) = '-' AND SUBSTR(bucket, 8, 1) = '-' AND SUBSTR(bucket, 11, 1) = 'T')"
 
 function posSql(col) {
   return `GREATEST(COALESCE(${col}, 0), 0)`
@@ -3057,9 +3053,7 @@ export class UsageLogsRepo {
         pgPool ? this._readHeavyRowsAsync(pgPool, sql, params, opts) : this._readRowsAsync(sql, params)
       ;[lifetimeRows, rawRollupRows, healthRows, originRow, schemaRow, prunedRow] = await Promise.all([
         this._readRowsAsync('SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive'),
-        aggRollup
-          ? heavy(aggRollup.sql, aggRollup.params)
-          : heavy(rollup.sql, rollup.params, { translate: true }),
+        aggRollup ? heavy(aggRollup.sql, aggRollup.params) : heavy(rollup.sql, rollup.params, { translate: true }),
         heavy(healthQuery.sql, healthQuery.params, { translate: true }),
         readOriginRow(),
         readSchemaRow(),
@@ -3189,44 +3183,16 @@ export class UsageLogsRepo {
     const start = now - slots * slotMs
     const sinceIso = new Date(start).toISOString()
     const nowIso = new Date(now).toISOString()
+    const isPg = this.db?.engine === 'postgres'
+    const slotExpr = isPg
+      ? 'LEAST(CAST(? AS INTEGER) - 1, GREATEST(0, FLOOR(((EXTRACT(EPOCH FROM created_at::timestamptz) * 1000.0) - CAST(? AS DOUBLE PRECISION)) / CAST(? AS DOUBLE PRECISION))::int))'
+      : 'MIN(? - 1, MAX(0, CAST((ROUND((julianday(created_at) - 2440587.5) * 86400000.0) - ?) / ? AS INTEGER)))'
     const vmCond = vmId ? vmIdMatchCond(vmId) : null
-    if (this.db?.engine === 'postgres') {
-      // Two stages (Rust `health_query`): collapse the 24h of rows to (minute, ids) first, then
-      // place each minute in its slot, so the timestamp parse runs once per minute bucket
-      // instead of once per row. A row lands in the slot of its minute's start (UTC).
-      const sql = `
-      WITH minute_buckets AS (
-        SELECT
-          SUBSTR(created_at, 1, 16) AS bucket,
-          final_account_id,
-          account_id,
-          vm_id,
-          via,
-          SUM(CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END) AS success,
-          SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END) AS errors
-        FROM usage_logs
-        WHERE created_at >= ? AND created_at <= ?
-          AND ((${SLA_SUCCESS_PRED}) OR (${SLA_ERROR_PRED}))${vmCond ? ` AND ${vmCond.sql}` : ''}
-        GROUP BY 1, 2, 3, 4, 5
-      )
-      SELECT
-        COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
-        ${canonicalUsageVmIdSql('vm_id', 'via')} AS vm_id,
-        LEAST(CAST(? AS INTEGER) - 1, GREATEST(0, FLOOR(((EXTRACT(EPOCH FROM (bucket || ':00Z')::timestamptz) * 1000.0) - CAST(? AS DOUBLE PRECISION)) / CAST(? AS DOUBLE PRECISION))::int)) AS slot_idx,
-        SUM(success) AS success,
-        SUM(errors) AS errors
-      FROM minute_buckets
-      WHERE ${VALID_ISO_TS_BUCKET_SQL}
-      GROUP BY 1, 2, 3
-    `
-      const params = [sinceIso, nowIso, ...(vmCond ? vmCond.params : []), slots, start, slotMs]
-      return { sql, params, slotMs, start }
-    }
     const sql = `
       SELECT
         COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
         ${canonicalUsageVmIdSql('vm_id', 'via')} AS vm_id,
-        MIN(? - 1, MAX(0, CAST((ROUND((julianday(created_at) - 2440587.5) * 86400000.0) - ?) / ? AS INTEGER))) AS slot_idx,
+        ${slotExpr} AS slot_idx,
         SUM(CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END) AS success,
         SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END) AS errors
       FROM usage_logs

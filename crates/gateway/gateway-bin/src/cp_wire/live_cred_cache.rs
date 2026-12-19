@@ -156,14 +156,6 @@ impl LiveCredCache {
             let g = self.state.lock();
             for vm in records {
                 let Some(id) = record_id(vm) else { continue };
-                // A stopped slot has no kernel to ask: probing it only waits out the timeout.
-                if vm
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("stopped"))
-                {
-                    continue;
-                }
                 let key = cache_key(project_root, &id);
                 if cache_ms > 0.0 {
                     if let Some((at, hit)) = g.cache.get(&key) {
@@ -282,15 +274,32 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[tokio::test]
-    async fn collect_skips_stopped_slots_and_reuses_probes_across_a_panel_poll() {
+    async fn collect_caches_running_and_stopped_slots_preserving_file_fallback() {
         let now = Arc::new(parking_lot::Mutex::new(1_000_000.0));
         let n = now.clone();
         let cache = LiveCredCache::new(Arc::new(move || *n.lock()));
-        let probes = Arc::new(AtomicUsize::new(0));
-        let p = probes.clone();
-        let probe: ProbeFn = Arc::new(move |_vm| {
-            p.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { (json!({"ok": true}), None) })
+        let health_probes = Arc::new(AtomicUsize::new(0));
+        let file_reads = Arc::new(AtomicUsize::new(0));
+        let (hp, fr) = (health_probes.clone(), file_reads.clone());
+        let probe: ProbeFn = Arc::new(move |vm| {
+            let (hp, fr) = (hp.clone(), fr.clone());
+            Box::pin(async move {
+                fr.fetch_add(1, Ordering::SeqCst);
+                let stopped = vm
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("stopped"));
+                let health = if stopped {
+                    json!({"ok": false, "code": "worker_unavailable"})
+                } else {
+                    hp.fetch_add(1, Ordering::SeqCst);
+                    json!({"ok": true})
+                };
+                (
+                    health,
+                    Some(json!({"has_access": true, "expires_at": 1_900_000_000_000_i64})),
+                )
+            })
         });
         let records = [
             json!({"id": "vm-run", "status": "running"}),
@@ -300,17 +309,25 @@ mod tests {
             .collect("/p", &records, LIVE_CREDENTIAL_CACHE_MS, 32, probe.clone())
             .await;
         assert_eq!(
-            probes.load(Ordering::SeqCst),
+            health_probes.load(Ordering::SeqCst),
             1,
-            "the stopped slot is not probed"
+            "the stopped slot skips the kernel UDS health probe"
         );
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].0, "vm-run");
-        // The next 5 s panel poll is served from the cache.
+        assert_eq!(
+            file_reads.load(Ordering::SeqCst),
+            2,
+            "both running and stopped slots keep credential file fallback"
+        );
+        assert_eq!(got.len(), 2);
+        let stopped_entry = got.iter().find(|(id, _)| id == "vm-off").unwrap();
+        assert_eq!(stopped_entry.1.0["ok"], false);
+        assert!(stopped_entry.1.1.is_some());
+        // The next 5 s panel poll is served from the cache for both slots.
         *now.lock() += 5_000.0;
         cache
             .collect("/p", &records, LIVE_CREDENTIAL_CACHE_MS, 32, probe)
             .await;
-        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert_eq!(health_probes.load(Ordering::SeqCst), 1);
+        assert_eq!(file_reads.load(Ordering::SeqCst), 2);
     }
 }

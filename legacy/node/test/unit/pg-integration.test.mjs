@@ -1107,9 +1107,6 @@ test('Phase 4 PG18 regressions: SQL health buckets, coverageMetaCache, aggregate
         vmId: null,
       })
       assert.deepEqual([...asyncHealth.entries()].sort(), [...syncHealth.entries()].sort())
-      // Two stages like Rust health_query: minute buckets anchored to UTC, then slots.
-      assert.match(healthQuery.sql, /WITH minute_buckets AS/)
-      assert.ok(healthQuery.sql.includes("(bucket || ':00Z')::timestamptz"), healthQuery.sql)
 
       // 5b. The heavy billing reads run with jit off on their own client; the pool keeps its default.
       {
@@ -1124,7 +1121,7 @@ test('Phase 4 PG18 regressions: SQL health buckets, coverageMetaCache, aggregate
         const jitOff = spy.clients.filter((seen) => seen.includes('SET LOCAL jit = off'))
         assert.equal(jitOff.length, 2, 'main rollup + health each on a jit-off client')
         assert.ok(
-          jitOff.some((seen) => seen.some((t) => /minute_buckets/.test(t))),
+          jitOff.some((seen) => seen.some((t) => /AS slot_idx/.test(t))),
           'health query runs with jit off',
         )
         for (const seen of jitOff) {

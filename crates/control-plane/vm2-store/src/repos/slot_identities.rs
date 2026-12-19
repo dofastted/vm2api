@@ -51,6 +51,16 @@ pub struct SlotIdentity {
     pub updated_at: String,
 }
 
+/// Input row for [`SlotIdentitiesRepo::ensure_missing_for_provider`].
+#[derive(Clone, Debug)]
+pub struct NewSlotIdentity {
+    pub slot_id: String,
+    pub raw_id: String,
+    pub email: Option<String>,
+    pub display_name: Option<String>,
+    pub created_at: Option<String>,
+}
+
 /// `decodeSlotIdentityRow(row)` (`None` for rows missing provider / seq / code).
 fn decode(r: &Row, now_iso: &str) -> Option<SlotIdentity> {
     let slot_id: String = r.get("slot_id");
@@ -433,6 +443,102 @@ impl SlotIdentitiesRepo {
             )
             .await?;
         Ok(committed_if(n, n > 0, &["slot_identities"]))
+    }
+
+    /// Insert only truly missing rows for `provider` inside a single transaction serialized by a
+    /// provider-scoped advisory lock (`pg_advisory_xact_lock`), so concurrent callers never
+    /// allocate duplicate `slot_seq` / `slot_code` values or overwrite an existing row. Returns
+    /// the exact number of rows actually inserted.
+    pub async fn ensure_missing_for_provider(
+        &self,
+        provider: &str,
+        rows: &[NewSlotIdentity],
+        format_code: impl Fn(i64) -> String,
+    ) -> Result<Committed<usize>> {
+        let provider = clean_provider(provider);
+        if provider.is_empty() || rows.is_empty() {
+            return Ok(Committed::new(0, super::Invalidation::none()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut deduped: Vec<&NewSlotIdentity> = Vec::new();
+        for r in rows {
+            if !r.slot_id.is_empty() && seen.insert(r.slot_id.as_str()) {
+                deduped.push(r);
+            }
+        }
+        if deduped.is_empty() {
+            return Ok(Committed::new(0, super::Invalidation::none()));
+        }
+        let now = self.store.now_iso();
+        let mut conn = self.store.db().write().await?;
+        let tx = conn.transaction().await?;
+        let lock_key = format!("slot_identities:seq:{provider}");
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext($1)::bigint)",
+            &[&lock_key],
+        )
+        .await?;
+        let ids: Vec<String> = deduped.iter().map(|r| r.slot_id.clone()).collect();
+        let existing: std::collections::HashSet<String> = tx
+            .query(
+                "SELECT slot_id FROM slot_identities WHERE slot_id = ANY($1::text[])",
+                &[&ids],
+            )
+            .await?
+            .into_iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect();
+        let to_insert: Vec<&NewSlotIdentity> = deduped
+            .into_iter()
+            .filter(|r| !existing.contains(&r.slot_id))
+            .collect();
+        if to_insert.is_empty() {
+            tx.commit().await?;
+            return Ok(Committed::new(0, super::Invalidation::none()));
+        }
+        let max_row = tx
+            .query_one(
+                "SELECT COALESCE(MAX(slot_seq), 0) FROM slot_identities WHERE provider = $1",
+                &[&provider],
+            )
+            .await?;
+        let mut next_seq = max_row.get::<_, i32>(0) as i64;
+        let mut inserted = 0usize;
+        for row in to_insert {
+            next_seq += 1;
+            let seq_i32 = next_seq.min(i32::MAX as i64) as i32;
+            let slot_code = format_code(next_seq);
+            let raw_id = clean_str(Some(&row.raw_id)).unwrap_or_else(|| row.slot_id.clone());
+            let email = row.email.as_deref().and_then(|e| clean_str(Some(e)));
+            let display_name = row.display_name.as_deref().and_then(|d| clean_str(Some(d)));
+            let created_at = row
+                .created_at
+                .as_deref()
+                .and_then(|c| clean_str(Some(c)))
+                .unwrap_or_else(|| now.clone());
+            let n = tx
+                .execute(
+                    "INSERT INTO slot_identities (slot_id, raw_id, provider, slot_seq, slot_code, \
+                     email, display_name, active, created_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9) \
+                     ON CONFLICT (slot_id) DO NOTHING",
+                    &[
+                        &row.slot_id,
+                        &raw_id,
+                        &provider,
+                        &seq_i32,
+                        &slot_code,
+                        &email,
+                        &display_name,
+                        &created_at,
+                        &now,
+                    ],
+                )
+                .await?;
+            inserted += n as usize;
+        }
+        tx.commit().await?;
+        Ok(committed_if(inserted, inserted > 0, &["slot_identities"]))
     }
 
     /// `markInactive(slotId, nowIso)`.

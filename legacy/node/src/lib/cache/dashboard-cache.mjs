@@ -108,16 +108,20 @@ export class DashboardCache {
       return withMeta ? { value, etag: computeEtag(value), cacheStatus: 'bypass' } : value
     }
     const key = stableKey(ns, keyOrParams)
-    let fresh = freshTtlMs
-    const markedAt = this._staleSince.get(ns)
-    if (markedAt !== undefined) {
-      const sinceMark = (now ?? Date.now()) - markedAt
-      // Past the configured fresh window every pre-mark entry is stale anyway: drop the mark.
-      if (sinceMark >= (Number(freshTtlMs) || Math.floor(ttlMs / 2))) this._staleSince.delete(ns)
-      else fresh = Math.max(1, sinceMark - 1)
+    // Entries written at or before the mark are stale; compared on the envelope's own `ts`, so
+    // a mark right after a write still triggers the refresh (no fresh-window floor in the way).
+    let staleBefore = this._staleSince.get(ns)
+    if (staleBefore !== undefined) {
+      const sinceMark = (now ?? Date.now()) - staleBefore
+      // Past the hard TTL no pre-mark entry is left: drop the mark.
+      if (sinceMark > (Number(ttlMs) || 0)) {
+        this._staleSince.delete(ns)
+        staleBefore = undefined
+      }
     }
     return this.cache.getOrSetSWR(key, loader, {
-      freshTtlMs: fresh,
+      freshTtlMs,
+      ...(staleBefore !== undefined ? { staleBefore } : {}),
       ttlMs,
       prefixes: [PREFIX, `${PREFIX}${ns}:`],
       jitter,

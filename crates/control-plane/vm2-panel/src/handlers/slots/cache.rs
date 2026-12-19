@@ -173,8 +173,45 @@ struct Inner {
     map: HashMap<String, Stored>,
     inflight: HashMap<String, (u64, Shared)>,
     refreshing: HashMap<String, u64>,
+    key_gen: HashMap<String, u64>,
     generation: u64,
     seq: u64,
+}
+
+/// Ensures an inflight/refreshing registration is removed (only if its token still owns the slot)
+/// even if the spawned load task fails or panics.
+struct FlightCleanup {
+    cache: Arc<ListCache>,
+    key: String,
+    token: u64,
+    is_refresh: bool,
+    armed: bool,
+}
+
+impl FlightCleanup {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for FlightCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut g = self.cache.inner.lock();
+        if self.is_refresh {
+            if g.refreshing.get(&self.key) == Some(&self.token) {
+                g.refreshing.remove(&self.key);
+            }
+        } else if g
+            .inflight
+            .get(&self.key)
+            .is_some_and(|(t, _)| *t == self.token)
+        {
+            g.inflight.remove(&self.key);
+        }
+    }
 }
 
 /// The SWR store (one per panel process).
@@ -200,6 +237,7 @@ impl ListCache {
         g.map.clear();
         g.inflight.clear();
         g.refreshing.clear();
+        g.key_gen.clear();
         g.generation += 1;
     }
 
@@ -216,32 +254,42 @@ impl ListCache {
         }
     }
 
-    fn spawn_load(self: &Arc<Self>, key: &str, load: LoadFut) -> Shared {
-        use futures_util::FutureExt;
-        let this = self.clone();
-        let key_owned = key.to_owned();
-        let generation = self.inner.lock().generation;
-        let fut: Pin<Box<dyn Future<Output = Result<Built, String>> + Send>> =
-            Box::pin(async move {
-                let value = load.await?;
-                let built = tokio::task::spawn_blocking(move || Built::new(value))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let now = (this.clock)();
-                let mut g = this.inner.lock();
-                if g.generation == generation {
-                    g.map.insert(
-                        key_owned.clone(),
-                        Stored {
-                            built: built.clone(),
-                            at: now,
-                        },
-                    );
-                }
-                g.inflight.remove(&key_owned);
-                Ok(built)
-            });
-        fut.shared()
+    fn finish_load(
+        &self,
+        key: &str,
+        start_gen: u64,
+        start_kgen: u64,
+        token: u64,
+        is_refresh: bool,
+        res: &Result<Built, String>,
+    ) {
+        let now = (self.clock)();
+        let mut g = self.inner.lock();
+        let still_current = g.generation == start_gen
+            && g.key_gen.get(key).copied().unwrap_or(0) == start_kgen
+            && if is_refresh {
+                g.refreshing.get(key) == Some(&token)
+            } else {
+                g.inflight.get(key).is_some_and(|(t, _)| *t == token)
+            };
+        if let Ok(built) = res
+            && still_current
+        {
+            g.map.insert(
+                key.to_owned(),
+                Stored {
+                    built: built.clone(),
+                    at: now,
+                },
+            );
+        }
+        if is_refresh {
+            if g.refreshing.get(key) == Some(&token) {
+                g.refreshing.remove(key);
+            }
+        } else if g.inflight.get(key).is_some_and(|(t, _)| *t == token) {
+            g.inflight.remove(key);
+        }
     }
 
     /// `getOrSetSWRWithMeta` → `(built, cacheStatus)`.
@@ -251,71 +299,136 @@ impl ListCache {
         bypass: bool,
         loader: impl FnOnce() -> LoadFut,
     ) -> Result<(Built, &'static str), String> {
+        use futures_util::FutureExt;
         enum Step {
             Fresh(Built),
-            Stale(Built, Option<u64>),
+            Stale(Built, Option<(u64, u64, u64)>),
             Join(Shared),
-            Load,
+            Load {
+                start_gen: u64,
+                start_kgen: u64,
+                token: u64,
+                tx: tokio::sync::oneshot::Sender<Result<Built, String>>,
+                shared: Shared,
+            },
         }
         let now = (self.clock)();
         let step = {
             let mut g = self.inner.lock();
-            let mut step = Step::Load;
+            let mut step = None;
             if !bypass {
                 if let Some(s) = g.map.get(key) {
                     let age = (now - s.at).max(0);
                     if age <= FRESH_MS {
-                        step = Step::Fresh(s.built.clone());
+                        step = Some(Step::Fresh(s.built.clone()));
                     } else if age <= TTL_MS {
                         let built = s.built.clone();
-                        let token = if g.refreshing.contains_key(key) {
+                        let bg = if g.refreshing.contains_key(key) {
                             None
                         } else {
                             g.seq += 1;
-                            let t = g.seq;
-                            g.refreshing.insert(key.to_owned(), t);
-                            Some(t)
+                            let token = g.seq;
+                            let start_gen = g.generation;
+                            let start_kgen = g.key_gen.get(key).copied().unwrap_or(0);
+                            g.refreshing.insert(key.to_owned(), token);
+                            Some((start_gen, start_kgen, token))
                         };
-                        step = Step::Stale(built, token);
+                        step = Some(Step::Stale(built, bg));
                     }
                 }
-                if matches!(step, Step::Load) {
-                    if let Some((_, f)) = g.inflight.get(key) {
-                        step = Step::Join(f.clone());
-                    }
+                if step.is_none()
+                    && let Some((_, f)) = g.inflight.get(key)
+                {
+                    step = Some(Step::Join(f.clone()));
                 }
-            } else {
-                g.inflight.remove(key);
-                g.refreshing.remove(key);
             }
-            step
+            match step {
+                Some(s) => s,
+                None => {
+                    // Atomically register the shared inflight slot while holding the lock so two
+                    // concurrent misses never race into separate loader invocations. Bumping
+                    // `key_gen` supersedes any earlier background refresh or superseded bypass.
+                    g.seq += 1;
+                    let token = g.seq;
+                    let start_gen = g.generation;
+                    let kgen = g.key_gen.entry(key.to_owned()).or_insert(0);
+                    *kgen += 1;
+                    let start_kgen = *kgen;
+                    g.refreshing.remove(key);
+                    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Built, String>>();
+                    let shared: Shared = async move {
+                        rx.await
+                            .unwrap_or_else(|_| Err("list cache load cancelled".into()))
+                    }
+                    .boxed()
+                    .shared();
+                    g.inflight.insert(key.to_owned(), (token, shared.clone()));
+                    Step::Load {
+                        start_gen,
+                        start_kgen,
+                        token,
+                        tx,
+                        shared,
+                    }
+                }
+            }
         };
         match step {
             Step::Fresh(b) => Ok((b, "hit")),
-            Step::Stale(b, token) => {
-                if let Some(token) = token {
-                    let fut = self.spawn_load(key, loader());
+            Step::Stale(b, bg) => {
+                if let Some((start_gen, start_kgen, token)) = bg {
+                    let load = loader();
                     let this = self.clone();
                     let k = key.to_owned();
                     tokio::spawn(async move {
-                        let _ = fut.await;
-                        let mut g = this.inner.lock();
-                        if g.refreshing.get(&k) == Some(&token) {
-                            g.refreshing.remove(&k);
-                        }
+                        let mut guard = FlightCleanup {
+                            cache: this.clone(),
+                            key: k.clone(),
+                            token,
+                            is_refresh: true,
+                            armed: true,
+                        };
+                        let res = match load.await {
+                            Ok(value) => tokio::task::spawn_blocking(move || Built::new(value))
+                                .await
+                                .map_err(|e| e.to_string()),
+                            Err(e) => Err(e),
+                        };
+                        this.finish_load(&k, start_gen, start_kgen, token, true, &res);
+                        guard.disarm();
                     });
                 }
                 Ok((b, "stale"))
             }
             Step::Join(f) => f.await.map(|b| (b, "hit")),
-            Step::Load => {
-                let shared = self.spawn_load(key, loader());
-                {
-                    let mut g = self.inner.lock();
-                    g.seq += 1;
-                    let token = g.seq;
-                    g.inflight.insert(key.to_owned(), (token, shared.clone()));
-                }
+            Step::Load {
+                start_gen,
+                start_kgen,
+                token,
+                tx,
+                shared,
+            } => {
+                let load = loader();
+                let this = self.clone();
+                let k = key.to_owned();
+                tokio::spawn(async move {
+                    let mut guard = FlightCleanup {
+                        cache: this.clone(),
+                        key: k.clone(),
+                        token,
+                        is_refresh: false,
+                        armed: true,
+                    };
+                    let res = match load.await {
+                        Ok(value) => tokio::task::spawn_blocking(move || Built::new(value))
+                            .await
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(e),
+                    };
+                    this.finish_load(&k, start_gen, start_kgen, token, false, &res);
+                    guard.disarm();
+                    let _ = tx.send(res);
+                });
                 let built = shared.await?;
                 Ok((built, if bypass { "bypass" } else { "miss" }))
             }
@@ -435,5 +548,153 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(s, "miss");
+    }
+
+    #[tokio::test]
+    async fn cold_load_error_clears_inflight_so_next_request_retries() {
+        let (c, _clock) = cache();
+        let loads = Arc::new(AtomicUsize::new(0));
+        let l1 = loads.clone();
+        let err = c
+            .get_or_load("k", false, || {
+                Box::pin(async move {
+                    l1.fetch_add(1, Ordering::SeqCst);
+                    Err("boom".to_owned())
+                })
+            })
+            .await;
+        assert!(err.is_err());
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        // Subsequent load must NOT reuse the failed future: it retries and succeeds.
+        let (b, s) = c
+            .get_or_load("k", false, || counting(&loads, None))
+            .await
+            .unwrap();
+        assert_eq!(s, "miss");
+        assert_eq!(b.value["n"], json!(2));
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn background_refresh_cannot_overwrite_bypass_or_remove_new_flight() {
+        let (c, _clock) = cache();
+        let loads = Arc::new(AtomicUsize::new(0));
+        c.get_or_load("k", false, || counting(&loads, None))
+            .await
+            .unwrap();
+        c.mark_stale();
+        let bg_entered = Arc::new(tokio::sync::Notify::new());
+        let bg_release = Arc::new(tokio::sync::Notify::new());
+        let (e1, r1, l1) = (bg_entered.clone(), bg_release.clone(), loads.clone());
+        let (stale, st) = c
+            .get_or_load("k", false, move || {
+                Box::pin(async move {
+                    e1.notify_one();
+                    r1.notified().await;
+                    let n = l1.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(json!({ "from": "stale-bg", "n": n }))
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(st, "stale");
+        assert_eq!(stale.value["n"], json!(1));
+        bg_entered.notified().await;
+
+        // While stale-bg is running, a bypass load starts and finishes with newer data.
+        let bypass_gate = Arc::new(tokio::sync::Notify::new());
+        let bypass_entered = Arc::new(tokio::sync::Notify::new());
+        let (be, bg, c_b) = (bypass_entered.clone(), bypass_gate.clone(), c.clone());
+        let bypass_task = tokio::spawn(async move {
+            c_b.get_or_load("k", true, move || {
+                Box::pin(async move {
+                    be.notify_one();
+                    bg.notified().await;
+                    Ok(json!({ "from": "bypass" }))
+                })
+            })
+            .await
+        });
+        bypass_entered.notified().await;
+
+        // Release stale-bg while bypass is STILL in flight: stale-bg must neither overwrite `map`
+        // nor remove the bypass flight from `inflight`.
+        bg_release.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // A concurrent non-bypass miss should join the running bypass flight (proving stale-bg
+        // did NOT delete bypass's inflight entry).
+        let c_join = c.clone();
+        let joined_calls = Arc::new(AtomicUsize::new(0));
+        let jc = joined_calls.clone();
+        let join_task = tokio::spawn(async move {
+            // Make map entry hard-expired so this reader goes to inflight.
+            c_join.inner.lock().map.clear();
+            c_join.get_or_load("k", false, || counting(&jc, None)).await
+        });
+        tokio::task::yield_now().await;
+        bypass_gate.notify_one();
+
+        let (b_res, b_st) = bypass_task.await.unwrap().unwrap();
+        assert_eq!(b_st, "bypass");
+        assert_eq!(b_res.value["from"], json!("bypass"));
+        let (j_res, j_st) = join_task.await.unwrap().unwrap();
+        assert_eq!(j_st, "hit");
+        assert_eq!(j_res.value["from"], json!("bypass"));
+        assert_eq!(joined_calls.load(Ordering::SeqCst), 0);
+
+        // Cache holds the bypass value, never overwritten by stale-bg.
+        let (cur, cur_st) = c
+            .get_or_load("k", false, || counting(&loads, None))
+            .await
+            .unwrap();
+        assert_eq!(cur_st, "hit");
+        assert_eq!(cur.value["from"], json!("bypass"));
+    }
+
+    #[tokio::test]
+    async fn background_refresh_after_hard_expiry_does_not_overwrite_fresh_miss() {
+        let (c, clock) = cache();
+        let loads = Arc::new(AtomicUsize::new(0));
+        c.get_or_load("k", false, || counting(&loads, None))
+            .await
+            .unwrap();
+        c.mark_stale();
+        let bg_entered = Arc::new(tokio::sync::Notify::new());
+        let bg_release = Arc::new(tokio::sync::Notify::new());
+        let (e1, r1) = (bg_entered.clone(), bg_release.clone());
+        let (_, st) = c
+            .get_or_load("k", false, move || {
+                Box::pin(async move {
+                    e1.notify_one();
+                    r1.notified().await;
+                    Ok(json!({ "from": "old-bg" }))
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(st, "stale");
+        bg_entered.notified().await;
+
+        // Hard-expire the entry and complete a fresh miss load.
+        clock.fetch_add(TTL_MS + 1, Ordering::SeqCst);
+        let (fresh, fst) = c
+            .get_or_load("k", false, || {
+                Box::pin(async move { Ok(json!({ "from": "fresh-miss" })) })
+            })
+            .await
+            .unwrap();
+        assert_eq!(fst, "miss");
+        assert_eq!(fresh.value["from"], json!("fresh-miss"));
+
+        // Now let old-bg finish: it must NOT overwrite the fresher miss result.
+        bg_release.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let (cur, cst) = c
+            .get_or_load("k", false, || counting(&loads, None))
+            .await
+            .unwrap();
+        assert_eq!(cst, "hit");
+        assert_eq!(cur.value["from"], json!("fresh-miss"));
     }
 }

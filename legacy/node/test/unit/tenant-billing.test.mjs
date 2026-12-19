@@ -156,12 +156,9 @@ test('billingStats and billingStatsAsync push aligned windows and healthBuckets 
   )
   assert.ok(
     usageLogQueries.some(
-      (s) =>
-        /WITH minute_buckets AS/i.test(s) &&
-        s.includes("EXTRACT(EPOCH FROM (bucket || ':00Z')::timestamptz)") &&
-        /GROUP BY 1, 2, 3/i.test(s),
+      (s) => /EXTRACT\(EPOCH FROM created_at::timestamptz\)/i.test(s) && /GROUP BY 1, 2, 3/i.test(s),
     ),
-    'PG18 healthBuckets must bucket 30m slots directly in SQL (minute buckets first, like Rust)',
+    'PG18 healthBuckets must bucket 30m slots directly in SQL',
   )
 
   for (const stats of [syncStats, asyncStats]) {

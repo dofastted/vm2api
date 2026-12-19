@@ -143,10 +143,16 @@ async function probeSingleVmCredential(projectRoot, vm, { timeoutMs, mirror }) {
   if (!exec) return null
   const file = readSlotCredentialIdentity(exec.homeDir)
   let health = null
-  try {
-    health = await rustKernelHealth(exec, { timeoutMs })
-  } catch (error) {
-    health = { ok: false, code: 'worker_unavailable', error: String(error.message || error) }
+  // A stopped slot has no kernel UDS to probe, but keeps the local credential file fallback so
+  // the panel continues to show its latest credential expiry.
+  if (String(vm?.status || '').toLowerCase() === 'stopped') {
+    health = { ok: false, code: 'worker_unavailable', error: 'slot stopped' }
+  } else {
+    try {
+      health = await rustKernelHealth(exec, { timeoutMs })
+    } catch (error) {
+      health = { ok: false, code: 'worker_unavailable', error: String(error.message || error) }
+    }
   }
   const live = publicLiveCredential(health, file)
   if (!live.has_access && !live.has_refresh && !live.expires_at) return null
@@ -169,8 +175,6 @@ export async function collectLivePanelCredentials(
   const stale = []
 
   for (const vm of list) {
-    // A stopped slot has no kernel to ask: probing it only waits out the timeout.
-    if (String(vm.status || '').toLowerCase() === 'stopped') continue
     const key = vmCacheKey(projectRoot, vm.id)
     if (cacheMs > 0) {
       const hit = perVmCache.get(key)

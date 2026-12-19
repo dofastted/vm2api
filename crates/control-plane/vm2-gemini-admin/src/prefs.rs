@@ -1049,9 +1049,12 @@ impl SlotPrefs {
     /// `snapshot()`: the prefs map and global config read once for a batch projection (the
     /// inventory poll), pruning transient marks the way per-id [`SlotPrefs::get`] does.
     pub fn snapshot(&self) -> PrefsSnapshot {
+        // Read-only: transient marks are pruned on this copy only. Writing the whole map back
+        // here would race a concurrent `patch` of another environment (read-modify-write of the
+        // one settings key) and persist the stale copy over it. The per-id `get` and the write
+        // paths still prune persistently.
         let mut store = self.read_all();
         let now = self.now();
-        let mut mutated = false;
         let ids: Vec<String> = store.keys().cloned().collect();
         for id in ids {
             let had_transient = store
@@ -1068,10 +1071,6 @@ impl SlotPrefs {
             } else {
                 store.insert(id, Value::Object(entry));
             }
-            mutated = true;
-        }
-        if mutated {
-            self.write_all(store.clone());
         }
         PrefsSnapshot {
             store,
@@ -1518,4 +1517,79 @@ pub fn merge_slot_prefs_into_envs(envs: &[Value], prefs: &SlotPrefs) -> Vec<Valu
             Value::Object(m)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use serde_json::json;
+
+    type OnReadHook = Box<dyn Fn(&Kv) + Send + Sync>;
+
+    /// A settings table that counts writes and can inject a concurrent PATCH mid-read.
+    #[derive(Default)]
+    struct Kv {
+        map: Mutex<Map<String, Value>>,
+        writes: std::sync::atomic::AtomicUsize,
+        on_read: Mutex<Option<OnReadHook>>,
+    }
+
+    impl SettingsKv for Kv {
+        fn get(&self, key: &str) -> Option<Value> {
+            let v = self.map.lock().get(key).cloned();
+            if key == GEMINI_SLOT_PREFS_KEY {
+                let hook = self.on_read.lock().take();
+                if let Some(hook) = hook {
+                    hook(self);
+                }
+            }
+            v
+        }
+        fn set(&self, key: &str, value: &Value) {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.map.lock().insert(key.to_owned(), value.clone());
+        }
+    }
+
+    #[test]
+    fn a_snapshot_prunes_transient_marks_in_memory_and_never_writes_back() {
+        let kv = Arc::new(Kv::default());
+        kv.map.lock().insert(
+            GEMINI_SLOT_PREFS_KEY.into(),
+            json!({
+                "env-a": { "unschedulable": { "reason": "upstream_502", "detail": "x" } },
+                "env-b": { "display_name": "B" },
+            }),
+        );
+        let prefs = Arc::new(SlotPrefs::new(
+            Some(kv.clone() as Arc<dyn SettingsKv>),
+            Arc::new(|| 1_000),
+        ));
+        let snap = prefs.snapshot();
+        // The transient mark is gone from what the poll projects ...
+        assert!(
+            snap.get("env-a")["unschedulable"].is_null(),
+            "{}",
+            snap.get("env-a")
+        );
+        // ... and nothing was persisted by the read.
+        assert_eq!(kv.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Simulate a concurrent PATCH on env-b landing right after snapshot() reads the old
+        // settings map (which still holds env-a's transient mark). Because snapshot() never writes
+        // back the whole map, the concurrent PATCH is preserved.
+        let prefs_for_hook = prefs.clone();
+        *kv.on_read.lock() = Some(Box::new(move |_| {
+            let mut update = Map::new();
+            update.insert("schedulable".into(), Value::Bool(false));
+            update.insert("display_name".into(), Value::from("B-renamed"));
+            prefs_for_hook.patch("env-b", &update).expect("patch");
+        }));
+        let _ = prefs.snapshot();
+        let stored = kv.get(GEMINI_SLOT_PREFS_KEY).unwrap();
+        assert_eq!(stored["env-b"]["schedulable"], false, "{stored}");
+        assert_eq!(stored["env-b"]["display_name"], "B-renamed", "{stored}");
+        assert_eq!(kv.writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

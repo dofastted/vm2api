@@ -282,6 +282,45 @@ pub fn send_cached_json(
     answer
 }
 
+/// True when a previously rendered view row must be re-projected at `ctx.now` even if its
+/// non-overlay inputs and overlay stamp match (aged past [`VIEW_REUSE_MAX_AGE_MS`], pending
+/// `auto_stop` countdown ticked, or `quota_status` passed `reset_at` / 1h freshness).
+fn row_needs_reproject(kept: &Value, id: &str, rendered: i64, ctx: &InvCtx) -> bool {
+    if ctx.now - rendered > VIEW_REUSE_MAX_AGE_MS {
+        return true;
+    }
+    if kept
+        .get("auto_stop")
+        .and_then(|a| a.get("state"))
+        .and_then(Value::as_str)
+        == Some("pending")
+    {
+        let fresh =
+            crate::prefs::summarize_auto_stop(ctx.prefs.resolved(id).get("auto_stop"), ctx.now);
+        if kept.get("auto_stop") != Some(&fresh) {
+            return true;
+        }
+    }
+    if let Some(q) = kept.get("quota_status") {
+        if q.get("reset_at")
+            .and_then(Value::as_str)
+            .and_then(crate::jsv::date_parse)
+            .is_some_and(|ms| ms <= ctx.now as f64)
+        {
+            return true;
+        }
+        if q.get("snapshot_state").and_then(Value::as_str) == Some("fresh")
+            && q.get("checked_at")
+                .and_then(Value::as_str)
+                .and_then(crate::jsv::date_parse)
+                .is_some_and(|ms| ctx.now as f64 - ms > 3_600_000.0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl GeminiPanel {
     /// `envOwnerOf(envId)`.
     pub(crate) fn env_owner_of(&self, env_id: &str) -> Option<String> {
@@ -537,7 +576,7 @@ impl GeminiPanel {
                 && r.overlay_rows.get(id) == overlay.rows.get(id)
                 && let Some((prev_key, rendered)) = r.row_keys.get(id)
                 && prev_key == key
-                && ctx.now - rendered <= VIEW_REUSE_MAX_AGE_MS
+                && !row_needs_reproject(kept, id, *rendered, ctx)
             {
                 views_by_id.insert(id.to_owned(), kept.clone());
                 row_keys.insert(id.to_owned(), (prev_key.clone(), *rendered));
@@ -692,7 +731,11 @@ impl GeminiPanel {
         let ctx = self.inventory_ctx(&live_ids, slots.map(Arc::new));
         let overlay = self.compute_overlay(&view["environments"], &ctx);
         let overlay_ms = overlay_started.elapsed().as_millis();
-        let previous = self.inv.lock().last.clone();
+        let previous = if force_refresh {
+            None
+        } else {
+            self.inv.lock().last.clone()
+        };
         let project_started = Instant::now();
         let entry = Arc::new(self.project_entry(
             ctx.now,
@@ -817,7 +860,12 @@ impl GeminiPanel {
             let ids = env_ids_of(&base.raw_view["environments"]);
             let ctx = self.inventory_ctx(&ids, base.slots.clone());
             let current = self.compute_overlay(&base.raw_view["environments"], &ctx);
-            if current.stamp != base.overlay_stamp {
+            let any_row_expired = base.row_keys.iter().any(|(id, (_, rendered))| {
+                base.views_by_id
+                    .get(id)
+                    .is_some_and(|kept| row_needs_reproject(kept, id, *rendered, &ctx))
+            });
+            if current.stamp != base.overlay_stamp || any_row_expired {
                 let re = Arc::new(self.project_entry(
                     base.at,
                     base.raw_view.clone(),
@@ -1202,6 +1250,81 @@ mod tests {
         f.clock.fetch_add(VIEW_REUSE_MAX_AGE_MS, Ordering::Relaxed);
         let c = f.panel.clone().load_base_inventory(false).await.unwrap();
         assert!(c.row_keys.values().all(|(_, at)| *at > first.at));
+    }
+
+    #[tokio::test]
+    async fn refresh_bypass_skips_old_row_reuse() {
+        let f = fixture();
+        let _ = get(&f.panel).await;
+        let first_at = f.panel.inv.lock().last.clone().unwrap().at;
+        // 1s later a forced refresh (`refresh=1`) must NOT reuse rows rendered at `first_at`.
+        f.clock.fetch_add(1_000, Ordering::Relaxed);
+        let req = PanelRequest::new("GET", &format!("{PANEL_PATH}?refresh=1"));
+        let ans = f.panel.inventory(&req).await.expect("refresh");
+        assert_eq!(ans.header("X-Snapshot-Cache"), Some("bypass"));
+        let entry = f.panel.inv.lock().last.clone().unwrap();
+        assert!(
+            entry.row_keys.values().all(|(_, at)| *at > first_at),
+            "bypass must re-render every row rather than reusing prior rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn hit_reprojects_pending_auto_stop_and_aged_rows_even_when_stamp_matches() {
+        let f = fixture();
+        // Set a pending auto_stop on env-1 whose due_at is 30s in the future.
+        let start = f.clock.load(Ordering::Relaxed);
+        let due_iso = crate::jsv::iso((start + 30_000) as f64).unwrap();
+        let mut patch = Map::new();
+        patch.insert(
+            "auto_stop".into(),
+            json!({
+                "state": "pending",
+                "reason": "quota_exhausted",
+                "detected_at": crate::jsv::iso(start as f64).unwrap(),
+                "due_at": due_iso,
+            }),
+        );
+        f.panel
+            .deps
+            .prefs
+            .patch(&env_id(1), &patch)
+            .expect("patch auto_stop");
+        let a = get(&f.panel).await;
+        let rem_a =
+            a.body.as_ref().unwrap()["data"]["environments"][1]["auto_stop"]["remaining_sec"]
+                .as_i64()
+                .unwrap();
+        assert_eq!(rem_a, 30);
+
+        // 1.5s later: still within SWR fresh window (2s) and overlay stamp is identical,
+        // yet remaining_sec ticked down from 30 -> 29, so the hit must re-project that row.
+        f.clock.fetch_add(1_500, Ordering::Relaxed);
+        let b = get(&f.panel).await;
+        assert_eq!(b.header("X-Snapshot-Cache"), Some("hit"));
+        let rem_b =
+            b.body.as_ref().unwrap()["data"]["environments"][1]["auto_stop"]["remaining_sec"]
+                .as_i64()
+                .unwrap();
+        assert_eq!(
+            rem_b, 29,
+            "pending auto_stop remaining_sec must not freeze on hit"
+        );
+
+        // Carry-over reuse age test: at t + 8s do a background load that reuses env-2 (rendered at start),
+        // then at t + 11s hit the cache (3s after base.at, so stale window): env-2 is >10s old and
+        // must re-project even though overlay_stamp is unchanged.
+        f.clock.store(start + 8_000, Ordering::Relaxed);
+        let mid = f.panel.clone().load_base_inventory(false).await.unwrap();
+        assert_eq!(mid.row_keys.get(&env_id(2)).unwrap().1, start);
+        f.clock
+            .store(start + VIEW_REUSE_MAX_AGE_MS + 1_000, Ordering::Relaxed);
+        let _ = get(&f.panel).await;
+        let after = f.panel.inv.lock().cache.clone().unwrap();
+        assert!(
+            after.row_keys.get(&env_id(2)).unwrap().1 > start,
+            "aged row (> VIEW_REUSE_MAX_AGE_MS) must re-project on cache hit/stale"
+        );
     }
 
     #[test]

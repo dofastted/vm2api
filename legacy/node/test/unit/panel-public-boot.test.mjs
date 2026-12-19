@@ -649,12 +649,13 @@ test('a quota mark serves panel-vms once stale and keeps the load in flight', as
   assert.equal((await first).cacheStatus, 'miss')
   assert.equal((await second).cacheStatus, 'hit')
   assert.equal(builds, 1)
-  // A later mark: served once from cache as stale, rebuilt in the background, then fresh.
+  // A later mark immediately after write (<250ms, no fresh-window floor): served once from cache
+  // as stale, rebuilt in the background, then fresh.
   const markedAt = Date.now()
   dashboard.markNamespaceStale('panel-vms', markedAt)
   // The background rebuild must be stamped after the mark (not within the same millisecond).
   await new Promise((r) => setTimeout(r, 5))
-  const stale = await read({ now: markedAt + 400 })
+  const stale = await read({ now: markedAt + 10 })
   assert.equal(stale.cacheStatus, 'stale')
   assert.equal(stale.value.items[0].build, 1)
   for (let i = 0; i < 50 && builds < 2; i += 1) await new Promise((r) => setTimeout(r, 5))
