@@ -1,4 +1,4 @@
-import type { ComponentType } from 'react'
+import { type ComponentType, type LazyExoticComponent, lazy } from 'react'
 import { resolveByDashPrefix } from './dash-prefix-lookup'
 import {
   iconFileForVendor,
@@ -7,6 +7,7 @@ import {
 
 export type VendorIconComponent = ComponentType<{ className?: string }>
 export type VendorIconLoader = () => Promise<{ default: VendorIconComponent }>
+export type LazyVendorIconComponent = LazyExoticComponent<VendorIconComponent>
 
 // 按变体深导入：根入口每个图标会挂上 Avatar/Combine（依赖 @lobehub/ui + antd-style），
 // 打包器摇不掉，日志页因此多拉 1.2MB。共用 loader 的别名复用同一引用以便 Promise 缓存命中。
@@ -116,78 +117,54 @@ const VENDOR_ICON_LOADERS: Record<string, VendorIconLoader> = {
 
 const iconPromises = new Map<
   VendorIconLoader,
-  Promise<VendorIconComponent | null>
+  Promise<{ default: VendorIconComponent }>
 >()
-const resolvedIcons = new Map<VendorIconLoader, VendorIconComponent>()
-const iconListeners = new Map<VendorIconLoader, Set<() => void>>()
+const lazyVendorIcons = new WeakMap<VendorIconLoader, LazyVendorIconComponent>()
 
 /** slug 精确命中 -> 最长 dash 前缀家族回退(与 SVG 映射规则一致) */
 export function getVendorIconLoader(slug: string): VendorIconLoader | null {
   return resolveByDashPrefix(slug, VENDOR_ICON_LOADERS)
 }
 
-/** 同步读取已加载完成的图标组件，未加载则返回 null。 */
-export function getLoadedVendorIcon(
-  loader: VendorIconLoader | null
-): VendorIconComponent | null {
-  return loader ? (resolvedIcons.get(loader) ?? null) : null
-}
-
 /** 按需加载图标组件，同一个 loader 全局只 import 一次。 */
 export function loadVendorIcon(
   loader: VendorIconLoader
-): Promise<VendorIconComponent | null> {
+): Promise<{ default: VendorIconComponent }> {
   const existing = iconPromises.get(loader)
   if (existing) return existing
   const promise = loader()
-    .then((mod) => {
-      resolvedIcons.set(loader, mod.default)
-      for (const listener of iconListeners.get(loader) ?? []) {
-        listener()
-      }
-      return mod.default
-    })
-    .catch(() => null)
   iconPromises.set(loader, promise)
   return promise
 }
 
-/** 订阅图标按需加载完成事件（供 useSyncExternalStore 使用）。 */
-export function subscribeVendorIcon(
-  loader: VendorIconLoader | null,
-  onStoreChange: () => void
-): () => void {
-  if (!loader || resolvedIcons.has(loader)) {
-    return () => {}
-  }
-  let listeners = iconListeners.get(loader)
-  if (!listeners) {
-    listeners = new Set()
-    iconListeners.set(loader, listeners)
-  }
-  listeners.add(onStoreChange)
-  void loadVendorIcon(loader)
-  return () => {
-    listeners.delete(onStoreChange)
-    if (listeners.size === 0) {
-      iconListeners.delete(loader)
-    }
-  }
+/** 获取由 React.lazy 管理的按需图标组件，别名共用同一 loader 时复用同一组件实例。 */
+export function getLazyVendorIcon(
+  loader: VendorIconLoader
+): LazyVendorIconComponent {
+  const existing = lazyVendorIcons.get(loader)
+  if (existing) return existing
+  const LazyIcon = lazy(() => loadVendorIcon(loader))
+  lazyVendorIcons.set(loader, LazyIcon)
+  return LazyIcon
 }
 
 export interface ModelVendorEntry {
   vendor: string
   /** 按需加载的本地图标组件 loader(可能为空,走静态 SVG/monogram 兜底) */
   iconLoader: VendorIconLoader | null
+  /** React.lazy 包装的按需图标组件(由框架管理加载结果) */
+  lazyIcon: LazyVendorIconComponent | null
   /** public/model-icons 下的静态 SVG */
   iconFile: VendorIconFileEntry | null
 }
 
 /** 按 vendor slug 组装图标条目 */
 export function getVendorEntry(vendor: string): ModelVendorEntry {
+  const iconLoader = getVendorIconLoader(vendor)
   return {
     vendor,
-    iconLoader: getVendorIconLoader(vendor),
+    iconLoader,
+    lazyIcon: iconLoader ? getLazyVendorIcon(iconLoader) : null,
     iconFile: iconFileForVendor(vendor),
   }
 }
