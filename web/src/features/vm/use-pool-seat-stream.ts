@@ -251,7 +251,7 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
       vm.sessions || nextSessionItems !== undefined
         ? {
             ...(vm.sessions ?? {
-              max: Number(vm.session_max ?? vm.max_sessions ?? vm.seats_max ?? 0) || 0,
+              max: Number(vm.session_max ?? vm.max_sessions ?? 0) || 0,
             }),
             active: nextSessionActive,
             ...(nextSessionItems !== undefined

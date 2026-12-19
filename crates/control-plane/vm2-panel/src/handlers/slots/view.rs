@@ -2814,16 +2814,13 @@ pub fn enrich_vm_with(
         is_codex.then(|| {
             json!({
                 "active": num(codex_active),
-                "max": num(codex_session_cap.max(lim_primary.unwrap_or(0.0))),
+                "max": num(codex_session_cap),
                 "items": codex_session_items,
             })
         }),
     )
     .opt("session_active", is_codex.then(|| num(codex_active)))
-    .opt(
-        "session_max",
-        is_codex.then(|| num(codex_session_cap.max(lim_primary.unwrap_or(0.0)))),
-    )
+    .opt("session_max", is_codex.then(|| num(codex_session_cap)))
     .set("kernel_ready_slots", json!(kernel_ready_slots))
     .set(
         "seat_sessions",
