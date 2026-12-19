@@ -1,9 +1,18 @@
-import { useState } from 'react'
+import {
+  createElement,
+  useCallback,
+  useState,
+  useSyncExternalStore,
+} from 'react'
 import {
   accentColorOf,
   modelIconUrl,
 } from '@/lib/model-vendor/vendor-icon-files'
-import { getVendorEntry } from '@/lib/model-vendor/vendor-icons'
+import {
+  getLoadedVendorIcon,
+  getVendorEntry,
+  subscribeVendorIcon,
+} from '@/lib/model-vendor/vendor-icons'
 import {
   inferVendorFromModelName,
   UNKNOWN_VENDOR,
@@ -36,6 +45,29 @@ function MonogramIcon({
   )
 }
 
+function VendorIconImage({
+  file,
+  mono,
+  className,
+  onError,
+}: {
+  file: string
+  mono: boolean
+  className: string
+  onError?: () => void
+}) {
+  return (
+    <img
+      src={modelIconUrl(file)}
+      alt=''
+      aria-hidden='true'
+      loading='lazy'
+      onError={onError}
+      className={cn('select-none', mono && 'dark:invert', className)}
+    />
+  )
+}
+
 function StaticVendorIcon({
   file,
   mono,
@@ -53,20 +85,19 @@ function StaticVendorIcon({
     return <MonogramIcon seed={fallbackSeed} className={className} />
   }
   return (
-    <img
-      src={modelIconUrl(file)}
-      alt=''
-      aria-hidden='true'
-      loading='lazy'
+    <VendorIconImage
+      file={file}
+      mono={mono}
       onError={() => setFailedFile(file)}
-      className={cn('select-none', mono && 'dark:invert', className)}
+      className={className}
     />
   )
 }
 
 /**
  * 模型厂商图标。
- * 解析顺序：按模型名推断 vendor -> 本地打包的 @lobehub/icons 组件
+ * 解析顺序：按模型名推断 vendor -> 按需加载的 @lobehub/icons 组件
+ * （加载前优先用 public/model-icons 静态 SVG 或 monogram 同尺寸占位）
  * -> public/model-icons 静态 SVG -> 字母 monogram。
  */
 export function ModelVendorIcon({
@@ -78,15 +109,34 @@ export function ModelVendorIcon({
 }) {
   const cls = cn('h-3.5 w-3.5 shrink-0', className)
   const vendor = inferVendorFromModelName(modelId)
-  if (vendor === UNKNOWN_VENDOR) {
+  const entry = vendor === UNKNOWN_VENDOR ? null : getVendorEntry(vendor)
+  const loader = entry?.iconLoader ?? null
+
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => subscribeVendorIcon(loader, onStoreChange),
+    [loader]
+  )
+  const getSnapshot = useCallback(() => getLoadedVendorIcon(loader), [loader])
+  const Icon = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+
+  if (!entry) {
     return <MonogramIcon seed={modelId} className={cls} />
   }
-  const entry = getVendorEntry(vendor)
-  if (entry.icon) {
-    const Icon = entry.icon
-    return <Icon className={cls} />
+  if (Icon) {
+    return createElement(Icon, { className: cls })
   }
   if (entry.iconFile) {
+    // 有按需 loader 时先渲染无状态静态 SVG 占位，避免额外 useState 破坏测试 hook 槽位；
+    // 纯静态 SVG 厂商仍保留 StaticVendorIcon 的 onError -> monogram 兜底。
+    if (loader) {
+      return (
+        <VendorIconImage
+          file={entry.iconFile.file}
+          mono={entry.iconFile.mono === true}
+          className={cls}
+        />
+      )
+    }
     return (
       <StaticVendorIcon
         file={entry.iconFile.file}
