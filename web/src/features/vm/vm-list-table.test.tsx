@@ -3700,6 +3700,10 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
         memos[idx] = { value: fn, deps }
         return fn
       },
+      useReducer: (_reducer: unknown, initial: unknown) => [initial, () => {}],
+      useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) =>
+        getSnapshot(),
+      useLayoutEffect: () => {},
       useEffect: () => {},
     }))
 
@@ -3734,13 +3738,24 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
         if (!node || typeof node !== 'object') return node
         if (Array.isArray(node)) return node.map(expandFn)
         const el = node as El
+        const fnType =
+          typeof el.type === 'function'
+            ? (el.type as ((p: Record<string, unknown>) => ReactNode) & {
+                name?: string
+              })
+            : el.type &&
+                typeof el.type === 'object' &&
+                'type' in (el.type as Record<string, unknown>) &&
+                typeof (el.type as { type?: unknown }).type === 'function'
+              ? ((el.type as { type: unknown }).type as ((
+                  p: Record<string, unknown>
+                ) => ReactNode) & { name?: string })
+              : null
         if (
-          typeof el.type === 'function' &&
-          (el.type as { name?: string }).name === 'ProdCell'
+          fnType &&
+          (fnType.name === 'ProdCell' || fnType.name === 'VmTableRow')
         ) {
-          const out = (el.type as (p: Record<string, unknown>) => ReactNode)(
-            el.props
-          )
+          const out = fnType(el.props)
           return expandFn(out)
         }
         if (el.props?.children) {
@@ -3878,5 +3893,94 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       vi.doUnmock('@tanstack/react-query')
       vi.doUnmock('./vm-actions-context')
     }
+  })
+
+  it('virtualizes VmTable, VmRack, and VmHeatmapMatrix above 40 slots while keeping small lists unvirtualized', () => {
+    const makeSlots = (count: number): Vm[] =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `vm-${String(idx + 1).padStart(3, '0')}`,
+        name: `slot-${idx + 1}`,
+        email: `acct${idx + 1}@example.com`,
+        has_token: true,
+        schedulable: true,
+        availability_state: 'available',
+        schedule_level: 5,
+        schedule_level_mode: 'auto',
+      }))
+
+    const small = makeSlots(10)
+    const large = makeSlots(80)
+    const qc = new QueryClient()
+    const selection = {
+      selectedIds: new Set<string>(['vm-001']),
+      onToggle: vi.fn(),
+      onToggleMany: vi.fn(),
+    }
+
+    // Small list (10 <= 40): no virtualization, all 10 rows rendered
+    const smallTableHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <VmTable vms={small} selection={selection} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(smallTableHtml).not.toContain('data-virtualized="true"')
+    expect(smallTableHtml.match(/data-vm-row="true"/g)?.length).toBe(10)
+
+    // Large list (80 > 40): VmTable virtualizes and bounds rendered DOM rows
+    const largeTableHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <VmTable vms={large} selection={selection} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    const tableRowCount =
+      largeTableHtml.match(/data-vm-row="true"/g)?.length ?? 0
+    expect(largeTableHtml).toContain('data-virtualized="true"')
+    expect(largeTableHtml).toContain('data-virtual-spacer="bottom"')
+    expect(tableRowCount).toBeGreaterThan(0)
+    expect(tableRowCount).toBeLessThan(45)
+    expect(largeTableHtml).toContain('aria-label="选择 slot-1"')
+
+    // Large list (80 > 40): VmRack (l & s) virtualizes and bounds rendered card articles
+    const largeRackLargeHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <VmRack vms={large} filter='all' size='l' selection={selection} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    const rackLargeCards = largeRackLargeHtml.match(/<article\b/g)?.length ?? 0
+    expect(largeRackLargeHtml).toContain('data-virtualized="true"')
+    expect(rackLargeCards).toBeGreaterThan(0)
+    expect(rackLargeCards).toBeLessThan(40)
+
+    const largeRackSmallHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <VmRack vms={large} filter='all' size='s' selection={selection} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    const rackSmallCards = largeRackSmallHtml.match(/<article\b/g)?.length ?? 0
+    expect(largeRackSmallHtml).toContain('data-virtualized="true"')
+    expect(rackSmallCards).toBeGreaterThan(0)
+    expect(rackSmallCards).toBeLessThan(65)
+
+    // Large list (80 > 40): VmHeatmapMatrix virtualizes and bounds rendered HeatCard nodes
+    const largeHeatHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <VmHeatmapMatrix vms={large} selection={selection} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    const heatCardCount =
+      largeHeatHtml.match(/data-vm-heat-card="vm-/g)?.length ?? 0
+    expect(largeHeatHtml).toContain('data-virtualized="true"')
+    expect(heatCardCount).toBeGreaterThan(0)
+    expect(heatCardCount).toBeLessThan(45)
   })
 })

@@ -318,6 +318,110 @@ type VmList = {
 }
 type Dashboard = { vms?: Vm[] }
 
+function sameMainPoolSummary(
+  a: MainPoolLiveSummary | undefined,
+  b: MainPoolLiveSummary | undefined
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (
+    a.main_pool !== b.main_pool ||
+    a.pool_id !== b.pool_id ||
+    a.strategy !== b.strategy ||
+    a.available_count !== b.available_count ||
+    a.unrestricted_count !== b.unrestricted_count ||
+    a.restricted_count !== b.restricted_count ||
+    a.unavailable_count !== b.unavailable_count ||
+    a.queue_depth !== b.queue_depth ||
+    a.queue_max !== b.queue_max
+  ) {
+    return false
+  }
+  const an = a.nodes
+  const bn = b.nodes
+  if (an === bn) return true
+  if (!an || !bn || an.length !== bn.length) return false
+  return an.every((node, i) => {
+    const other = bn[i]
+    return (
+      node.node_key === other?.node_key &&
+      (node.rank ?? null) === (other?.rank ?? null) &&
+      node.availability_state === other?.availability_state &&
+      node.restricted === other?.restricted &&
+      node.effective_weight_tier === other?.effective_weight_tier &&
+      node.effective_sub_weight === other?.effective_sub_weight &&
+      sameStringArray(node.restrict_reasons, other?.restrict_reasons) &&
+      sameStringArray(node.unavailable_reasons, other?.unavailable_reasons)
+    )
+  })
+}
+
+function sameMainPools(
+  a: Partial<Record<MainPoolKind, MainPoolLiveSummary>> | undefined,
+  b: Partial<Record<MainPoolKind, MainPoolLiveSummary>> | undefined
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  const keysA = Object.keys(a) as MainPoolKind[]
+  const keysB = Object.keys(b) as MainPoolKind[]
+  if (keysA.length !== keysB.length) return false
+  return keysA.every((key) => sameMainPoolSummary(a[key], b[key]))
+}
+
+/**
+ * 原地稳定地把 SSE 补丁写进 VM 列表缓存：
+ * 未变化的槽位保留原项引用，整帧无变化时直接返回原 `prev` 对象，
+ * 避免每 250ms–1s 的 SSE 心跳帧击穿 `React.memo` 触发整页重渲。
+ */
+export function patchVmList(
+  prev: VmList | undefined,
+  patch: (vm: Vm) => Vm,
+  queue?: PoolSeatSnapshot
+): VmList | undefined {
+  if (!prev) return prev
+  let itemsChanged = false
+  const nextItems = prev.items.map((item) => {
+    const next = patch(item)
+    if (next !== item) itemsChanged = true
+    return next
+  })
+  const nextQueue = queue
+    ? mergePoolQueue(prev.pool_queue, queue)
+    : prev.pool_queue
+  const queueChanged = Boolean(queue && nextQueue !== prev.pool_queue)
+  const nextMainPools = queue?.main_pools
+    ? sameMainPools(prev.main_pools, queue.main_pools)
+      ? prev.main_pools
+      : queue.main_pools
+    : prev.main_pools
+  const mainPoolsChanged = nextMainPools !== prev.main_pools
+  if (!itemsChanged && !queueChanged && !mainPoolsChanged) return prev
+  return {
+    ...prev,
+    items: itemsChanged ? nextItems : prev.items,
+    ...(queue
+      ? {
+          pool_queue: nextQueue,
+          ...(queue.main_pools ? { main_pools: nextMainPools } : {}),
+        }
+      : {}),
+  }
+}
+
+export function patchDashboardVms(
+  prev: Dashboard | undefined,
+  patch: (vm: Vm) => Vm
+): Dashboard | undefined {
+  if (!prev?.vms) return prev
+  let changed = false
+  const vms = prev.vms.map((item) => {
+    const next = patch(item)
+    if (next !== item) changed = true
+    return next
+  })
+  return changed ? { ...prev, vms } : prev
+}
+
 /**
  * 订阅 `/api/panel/pool/stream`，把会话占位/在飞/排队与代理健康写进 VM 列表、
  * 总览和详情缓存。EventSource 不能带 Bearer，所以用 fetch 读流；断线期间
@@ -336,24 +440,11 @@ export function usePoolSeatStream() {
 
     const patchVms = (patch: (vm: Vm) => Vm, queue?: PoolSeatSnapshot) => {
       qc.setQueryData<VmList>(listKey, (prev) =>
-        prev
-          ? {
-              ...prev,
-              items: prev.items.map(patch),
-              ...(queue
-                ? {
-                    pool_queue: mergePoolQueue(prev.pool_queue, queue),
-                    ...(queue.main_pools
-                      ? { main_pools: queue.main_pools }
-                      : {}),
-                  }
-                : {}),
-            }
-          : prev
+        patchVmList(prev, patch, queue)
       )
       qc.setQueriesData<Dashboard>(
         { queryKey: ['panel', 'dashboard'] },
-        (prev) => (prev?.vms ? { ...prev, vms: prev.vms.map(patch) } : prev)
+        (prev) => patchDashboardVms(prev, patch)
       )
       // 详情页 `['panel','vm',id]`；子查询（seed / credential …）键更长，跳过。
       qc.setQueriesData<VmDetailPayload>(
@@ -426,12 +517,10 @@ export function usePoolSeatStream() {
             })
           } else if (key[1] === 'dashboard') {
             qc.setQueryData<Dashboard>(key, (old) =>
-              old?.vms ? { ...old, vms: old.vms.map(merge) } : old
+              patchDashboardVms(old, merge)
             )
           } else {
-            qc.setQueryData<VmList>(key, (old) =>
-              old ? { ...old, items: old.items.map(merge) } : old
-            )
+            qc.setQueryData<VmList>(key, (old) => patchVmList(old, merge))
           }
         }
       } finally {

@@ -1,5 +1,4 @@
-import { useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useRef } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import {
   Ban,
@@ -21,7 +20,6 @@ import {
   Undo2,
   UserRoundPlus,
 } from 'lucide-react'
-import { toast } from 'sonner'
 import { canRefreshCredential, credTypeOf } from '@/lib/cred-type'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -37,18 +35,10 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { meQueryOptions } from '@/features/auth/queries'
-import {
-  GEMINI_INVENTORY_KEY,
-  probeGeminiEnvironmentUsage,
-  syncGeminiEnvironment,
-  unwrapGeminiEnvironment,
-} from '@/features/import/gemini-operations'
 import { isActiveVmPointer } from '@/features/vm/active-vm'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import { canReclaimVm } from '@/features/vm/vm-owner'
-import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
 import { useVmPerms } from '@/features/vm/vm-perms'
 
 /** 无法刷新时给出原因，与详情页 refreshBlocked 文案一致。 */
@@ -107,23 +97,9 @@ export function VmActionMenu({
   vm: Vm
   className?: string
 }) {
-  const qc = useQueryClient()
   const actions = useVmActions()
-  const me = useQuery(meQueryOptions())
-  const [packOpen, setPackOpen] = useState(false)
-  const usageProbe = useMutation({
-    mutationFn: (target: Vm) => probeGeminiEnvironmentUsage(target.id),
-    onSuccess: async (payload, target) => {
-      const updated = unwrapGeminiEnvironment(payload)
-      if (updated) {
-        await syncGeminiEnvironment(qc, updated)
-      } else {
-        await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
-      }
-      toast.success(`已通过 agy /usage 更新额度 ${target.name || target.id}`)
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
+  const perms = useVmPerms(actions.perms)
+  const admin = actions.isAdmin ?? perms.admin
   const blocked = refreshBlockedReason(vm)
   const restricted = restrictionTitle(vm)
   const restrictedHint =
@@ -132,8 +108,6 @@ export function VmActionMenu({
     (vm.restriction_reason === 'kernel_faulted'
       ? '内核故障：自动恢复预算已耗尽'
       : '当前没有冷却或熔断')
-  const admin = me.data?.role === 'admin'
-  const perms = useVmPerms()
   const moreBtnRef = useRef<HTMLButtonElement>(null)
   const withTrigger = (fn?: (vm: Vm, trigger?: HTMLElement | null) => void) =>
     fn?.(vm, moreBtnRef.current)
@@ -218,19 +192,21 @@ export function VmActionMenu({
                 下载原始 JSON
               </DropdownMenuItem>
             ) : null}
-            {admin ? (
-              <DropdownMenuItem onSelect={() => setPackOpen(true)}>
+            {admin && actions.openPackage ? (
+              <DropdownMenuItem onSelect={() => actions.openPackage?.(vm)}>
                 <Download />
                 打包 JSON
               </DropdownMenuItem>
             ) : null}
-            <DropdownMenuItem
-              disabled={!canUsage || usageProbe.isPending}
-              onSelect={() => usageProbe.mutate(vm)}
-            >
-              <Gauge />
-              探测额度 (agy /usage)
-            </DropdownMenuItem>
+            {actions.probeGeminiUsage ? (
+              <DropdownMenuItem
+                disabled={!canUsage || actions.probingUsageId === vm.id}
+                onSelect={() => actions.probeGeminiUsage?.(vm)}
+              >
+                <Gauge />
+                探测额度 (agy /usage)
+              </DropdownMenuItem>
+            ) : null}
             <DropdownMenuItem
               disabled={!canRefresh || actions.refreshingId === vm.id}
               onSelect={() => actions.refreshToken(vm)}
@@ -299,14 +275,6 @@ export function VmActionMenu({
             ) : null}
           </DropdownMenuContent>
         </DropdownMenu>
-        {admin ? (
-          <VmPackageDialog
-            kind='gemini'
-            vmId={env.id}
-            open={packOpen}
-            onOpenChange={setPackOpen}
-          />
-        ) : null}
       </>
     )
   }
@@ -345,8 +313,8 @@ export function VmActionMenu({
               </DropdownMenuItem>
             </>
           ) : null}
-          {admin ? (
-            <DropdownMenuItem onSelect={() => setPackOpen(true)}>
+          {admin && actions.openPackage ? (
+            <DropdownMenuItem onSelect={() => actions.openPackage?.(vm)}>
               <Download />
               打包 JSON
             </DropdownMenuItem>
@@ -421,13 +389,6 @@ export function VmActionMenu({
           ) : null}
         </DropdownMenuContent>
       </DropdownMenu>
-      {admin ? (
-        <VmPackageDialog
-          vmId={vm.id}
-          open={packOpen}
-          onOpenChange={setPackOpen}
-        />
-      ) : null}
     </>
   )
 }

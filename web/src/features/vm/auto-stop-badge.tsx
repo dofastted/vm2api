@@ -97,7 +97,7 @@ export function AutoStopBadge({
   className?: string
 }) {
   const qc = useQueryClient()
-  const now = useNow(30_000)
+  const now = useNow(30_000, autoStop?.state === 'pending')
   const verb = isGemini ? '自动停用' : '自动关机'
   const mutation = useMutation({
     mutationFn: () =>

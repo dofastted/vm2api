@@ -29,6 +29,7 @@ import {
   enableGeminiEnvironment,
   fetchGeminiCredentialJson,
   geminiResource,
+  probeGeminiEnvironmentUsage,
   syncGeminiEnvironment,
   triggerGeminiCredentialJsonDownload,
   unwrapGeminiEnvironment,
@@ -48,6 +49,8 @@ import {
 import { VmAssignOwnerDialog } from '@/features/vm/vm-assign-owner-dialog'
 import { VmDetailCard } from '@/features/vm/vm-detail-card'
 import { canReclaimVm, patchVmOwner } from '@/features/vm/vm-owner'
+import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
+import { vmPermsFor } from '@/features/vm/vm-perms'
 import { VmSeats } from '@/features/vm/vm-rack-blade'
 import { VmReauthDialog } from '@/features/vm/vm-reauth-dialog'
 import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
@@ -80,6 +83,9 @@ export function VmActionsProvider({
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
+  const isAfoMode =
+    me.data?.backend_mode === 'afo' || me.data?.afo_mode?.enabled === true
+  const perms = useMemo(() => vmPermsFor(me.data?.role), [me.data?.role])
   const hasExternalSlots = slots !== undefined
   const list = useQuery({
     ...vmsListQueryOptions(),
@@ -99,6 +105,10 @@ export function VmActionsProvider({
   if (statsId != null && !statsOpened) setStatsOpened(true)
   const [reauthId, setReauthId] = useState<string | null>(null)
   const [recoveryId, setRecoveryId] = useState<string | null>(null)
+  const [packageTarget, setPackageTarget] = useState<{
+    id: string
+    kind: 'vm' | 'gemini'
+  } | null>(null)
   const [assignId, setAssignId] = useState<string | null>(null)
   const [supplierTagId, setSupplierTagId] = useState<string | null>(null)
   const [subExpiryId, setSubExpiryId] = useState<string | null>(null)
@@ -147,6 +157,23 @@ export function VmActionsProvider({
       }
       toast.success(`已刷新令牌 ${vm.id}`)
       await invalidate(vm)
+    },
+    onError: onToastError,
+  })
+  const {
+    mutate: probeGeminiUsage,
+    isPending: probeUsagePending,
+    variables: probeUsageVars,
+  } = useMutation({
+    mutationFn: (vm: Vm) => probeGeminiEnvironmentUsage(vm.id),
+    onSuccess: async (payload, vm) => {
+      const updated = unwrapGeminiEnvironment(payload)
+      if (updated) {
+        await syncGeminiEnvironment(qc, updated)
+      } else {
+        await qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+      }
+      toast.success(`已通过 agy /usage 更新额度 ${vm.name || vm.id}`)
     },
     onError: onToastError,
   })
@@ -265,6 +292,7 @@ export function VmActionsProvider({
     p ? (v?.id ?? null) : null
   const ownerBusyId = busyId(ownerPending, ownerVars?.vm)
   const refreshingId = busyId(refreshPending, refreshVars)
+  const probingUsageId = busyId(probeUsagePending, probeUsageVars)
   const pullingModelsId = busyId(pullModelsPending, pullModelsVars)
   const downloadingJsonId = busyId(downloadJsonPending, downloadJsonVars)
   const disablingId = busyId(disablePending, disableVars)
@@ -283,6 +311,15 @@ export function VmActionsProvider({
       openProxy: (vm) => {
         if (vm.gemini) setGeminiTarget({ vm, tab: 'proxy' })
       },
+      ...(isAdmin
+        ? {
+            openPackage: (vm) =>
+              setPackageTarget({
+                id: vm.id,
+                kind: vm.gemini ? 'gemini' : 'vm',
+              }),
+          }
+        : {}),
       openStats: (vm) => setStatsId(vm.id),
       openReauth: (vm) =>
         vm.gemini
@@ -290,6 +327,7 @@ export function VmActionsProvider({
           : setReauthId(vm.id),
       openRecovery: (vm) => setRecoveryId(vm.id),
       refreshToken,
+      probeGeminiUsage,
       pullModels,
       ...(isAdmin ? { downloadGeminiJson } : {}),
       disableGemini,
@@ -299,6 +337,7 @@ export function VmActionsProvider({
         setRecoverTarget(vm)
       },
       refreshingId,
+      probingUsageId,
       pullingModelsId,
       downloadingJsonId,
       disablingId,
@@ -309,6 +348,9 @@ export function VmActionsProvider({
       activate: (vm) => toggleActive({ vm, active: true }),
       deactivate: (vm) => toggleActive({ vm, active: false }),
       activatingId,
+      isAdmin,
+      isAfoMode,
+      perms,
       ...(isAdmin
         ? {
             openAssignOwner: (vm) => setAssignId(vm.id),
@@ -321,11 +363,13 @@ export function VmActionsProvider({
     }),
     [
       refreshToken,
+      probeGeminiUsage,
       pullModels,
       downloadGeminiJson,
       disableGemini,
       enableGemini,
       refreshingId,
+      probingUsageId,
       pullingModelsId,
       downloadingJsonId,
       disablingId,
@@ -336,6 +380,8 @@ export function VmActionsProvider({
       toggleActive,
       activatingId,
       isAdmin,
+      isAfoMode,
+      perms,
       ownerBusyId,
     ]
   )
@@ -442,6 +488,17 @@ export function VmActionsProvider({
         returnFocusRef={recoverReturnRef}
         handleConfirm={() => recoverTarget && recoverState(recoverTarget)}
       />
+      {isAdmin && packageTarget ? (
+        <VmPackageDialog
+          key={`${packageTarget.kind}:${packageTarget.id}`}
+          kind={packageTarget.kind}
+          vmId={packageTarget.id}
+          open
+          onOpenChange={(open) => {
+            if (!open) setPackageTarget(null)
+          }}
+        />
+      ) : null}
       {isAdmin ? (
         <>
           <VmAssignOwnerDialog

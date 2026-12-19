@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
-import { geminiQuotaWindows, geminiSlot } from './gemini-slot'
+import { buildProxyMap, geminiQuotaWindows, geminiSlot } from './gemini-slot'
 
 const now = '2026-11-29T12:00:00Z'
 const future = '2026-11-30T12:00:00Z'
@@ -548,5 +548,25 @@ describe('Gemini quota window freshness', () => {
     expect(apiKeySlot.seats_used).toBe(3)
     expect(apiKeySlot.seats_max).toBe(12)
     expect(apiKeySlot.inflight).toBe(3)
+  })
+
+  it('resolves proxies via pre-built Map in O(1) with the same fallback behavior as array lookup', () => {
+    const env = environment()
+    env.proxy_id = 'px-42'
+    const proxyList = Array.from({ length: 100 }, (_, i) => ({
+      id: `px-${i + 1}`,
+      host: `10.0.0.${i + 1}`,
+      status: 'ok',
+    }))
+    const proxyMap = buildProxyMap(proxyList)
+    const viaMap = geminiSlot(env, undefined, proxyMap)
+    const viaArray = geminiSlot(env, undefined, proxyList)
+    expect(viaMap.proxy).toBe(proxyList[41])
+    expect(viaMap.proxy).toEqual(viaArray.proxy)
+
+    const missingEnv = { ...env, proxy_id: 'px-missing' }
+    expect(geminiSlot(missingEnv, undefined, proxyMap).proxy).toEqual({
+      id: 'px-missing',
+    })
   })
 })

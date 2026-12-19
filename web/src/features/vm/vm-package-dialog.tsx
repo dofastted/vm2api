@@ -57,7 +57,9 @@ export function VmPackageButton({
       >
         完整虚拟机信息
       </Button>
-      <VmPackageDialog vmId={vmId} open={open} onOpenChange={setOpen} />
+      {open ? (
+        <VmPackageDialog vmId={vmId} open={open} onOpenChange={setOpen} />
+      ) : null}
     </>
   )
 }

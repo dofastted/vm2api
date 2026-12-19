@@ -91,7 +91,7 @@ export const VmUnit = memo(function VmUnit({
   showSlotCode?: boolean
   theme?: VmPageTheme
   selected?: boolean
-  onToggleSelect?: (shiftKey: boolean) => void
+  onToggleSelect?: (id: string, shiftKey: boolean) => void
 }) {
   const actions = useVmActions()
   const state = bladeState(vm)
@@ -133,7 +133,9 @@ export const VmUnit = memo(function VmUnit({
         selected={selected}
         selectable={Boolean(onToggleSelect)}
         onClick={(shiftKey) =>
-          onToggleSelect ? onToggleSelect(shiftKey) : actions.openDetail(vm)
+          onToggleSelect
+            ? onToggleSelect(vm.id, shiftKey)
+            : actions.openDetail(vm)
         }
       />
       <div
@@ -153,7 +155,7 @@ export const VmUnit = memo(function VmUnit({
             aria-label={`选择 ${vm.name || vm.id}`}
             onClick={(e) => {
               e.stopPropagation()
-              onToggleSelect(e.shiftKey)
+              onToggleSelect(vm.id, e.shiftKey)
             }}
           />
         </span>

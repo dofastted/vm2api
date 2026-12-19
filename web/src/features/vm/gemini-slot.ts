@@ -149,10 +149,21 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
   }
 }
 
+export function buildProxyMap(
+  proxies?: readonly VmProxySnap[]
+): ReadonlyMap<string, VmProxySnap> {
+  const map = new Map<string, VmProxySnap>()
+  if (!proxies) return map
+  for (const proxy of proxies) {
+    if (proxy.id) map.set(proxy.id, proxy)
+  }
+  return map
+}
+
 export function geminiSlot(
   environment: GeminiEnvironment,
   inventory?: GeminiInventory,
-  proxies?: VmProxySnap[]
+  proxies?: VmProxySnap[] | ReadonlyMap<string, VmProxySnap>
 ): Vm {
   const { auth_state: auth, account, usage } = environment
   const quota = geminiQuotaWindows(environment)
@@ -364,7 +375,9 @@ export function geminiSlot(
       ? { auto_stop: environment.auto_stop }
       : {}),
     // Same pool row a normal slot carries, so ProxyChip renders one way for both.
-    proxy: proxies?.find((p) => p.id === environment.proxy_id) ?? {
+    proxy: (Array.isArray(proxies)
+      ? proxies.find((p) => p.id === environment.proxy_id)
+      : proxies?.get(environment.proxy_id)) ?? {
       id: environment.proxy_id,
     },
     proxy_id: environment.proxy_id,

@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useMemo, useRef } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { Plus, Server } from 'lucide-react'
@@ -7,6 +7,13 @@ import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
 import type { FleetGroup } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
+import {
+  DEFAULT_VIRTUAL_WINDOW_RECT,
+  LIST_VIRTUALIZE_THRESHOLD,
+  useElementScrollMargin,
+  useResponsiveGridColumns,
+  useWindowVirtualizer,
+} from '@/hooks/use-virtualizer'
 import { StatusMark } from '@/components/status-mark'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
@@ -29,6 +36,126 @@ const BLADE_MIN: Record<RackSize, string> = {
   s: '168px',
   m: '300px',
   l: '380px',
+}
+
+const BLADE_MIN_PX: Record<RackSize, number> = {
+  s: 168,
+  m: 300,
+  l: 380,
+}
+
+const BLADE_ROW_HEIGHT_PX: Record<RackSize, number> = {
+  s: 144,
+  m: 260,
+  l: 300,
+}
+
+function RackZoneGrid({
+  zoneVms,
+  accounts,
+  size,
+  now,
+  showSlotCode,
+  theme,
+  selectedIds,
+  onToggleSelect,
+}: {
+  zoneVms: Vm[]
+  accounts?: UsageAccountRow[]
+  size: RackSize
+  now: number
+  showSlotCode: boolean
+  theme: VmPageTheme
+  selectedIds?: ReadonlySet<string>
+  onToggleSelect?: (id: string, shiftKey: boolean) => void
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const shouldVirtualize = zoneVms.length > LIST_VIRTUALIZE_THRESHOLD
+  const cols = useResponsiveGridColumns(
+    containerRef,
+    BLADE_MIN_PX[size],
+    8,
+    shouldVirtualize
+  )
+  const scrollMargin = useElementScrollMargin(containerRef, shouldVirtualize)
+  const rowCount = Math.ceil(zoneVms.length / cols)
+  const rowVirtualizer = useWindowVirtualizer({
+    count: shouldVirtualize ? rowCount : 0,
+    estimateSize: () => BLADE_ROW_HEIGHT_PX[size],
+    overscan: 3,
+    scrollMargin,
+    initialRect: DEFAULT_VIRTUAL_WINDOW_RECT,
+  })
+  const virtualRows = shouldVirtualize ? rowVirtualizer.getVirtualItems() : []
+  const topPad =
+    shouldVirtualize && virtualRows.length > 0
+      ? Math.max(0, virtualRows[0].start - scrollMargin)
+      : 0
+  const bottomPad =
+    shouldVirtualize && virtualRows.length > 0
+      ? Math.max(
+          0,
+          rowVirtualizer.getTotalSize() -
+            (virtualRows[virtualRows.length - 1].end - scrollMargin)
+        )
+      : 0
+  const visibleVms = shouldVirtualize
+    ? virtualRows.length > 0
+      ? zoneVms.slice(
+          virtualRows[0].index * cols,
+          (virtualRows[virtualRows.length - 1].index + 1) * cols
+        )
+      : []
+    : zoneVms
+
+  return (
+    <div
+      ref={containerRef}
+      data-virtualized={shouldVirtualize ? 'true' : undefined}
+      style={
+        shouldVirtualize
+          ? {
+              paddingTop: `${topPad}px`,
+              paddingBottom: `${bottomPad}px`,
+            }
+          : undefined
+      }
+    >
+      <div
+        className='grid gap-2 p-2 sm:px-3 sm:pt-2.5 sm:pb-3'
+        style={{
+          gridTemplateColumns: `repeat(auto-fill, minmax(min(100%, ${BLADE_MIN[size]}), 1fr))`,
+        }}
+      >
+        {visibleVms.map((vm) =>
+          size === 's' ? (
+            <VmUnit
+              key={vm.id}
+              vm={vm}
+              accounts={accounts}
+              now={now}
+              showSlotCode={showSlotCode}
+              theme={theme}
+              selected={selectedIds?.has(vm.id)}
+              onToggleSelect={onToggleSelect}
+            />
+          ) : (
+            <VmBlade
+              key={vm.id}
+              vm={vm}
+              accounts={accounts}
+              size={size}
+              now={now}
+              showSlotCode={showSlotCode}
+              theme={theme}
+              selected={selectedIds?.has(vm.id)}
+              onToggleSelect={onToggleSelect}
+            />
+          )
+        )}
+      </div>
+    </div>
+  )
 }
 
 function RackHeader({
@@ -149,6 +276,7 @@ export function VmRack({
   const now = useNow(60_000)
   const racks = useMemo(() => buildRacks(vms, filter), [vms, filter])
   const isOps = theme === 'ops'
+  const onToggleSelect = selection?.onToggle
   return (
     <div className={cn('grid', isOps ? 'gap-2.5' : 'gap-3.5')}>
       {racks.map((rack) => (
@@ -207,47 +335,16 @@ export function VmRack({
                     </button>
                   ) : null}
                 </div>
-                <div
-                  className='grid gap-2 p-2 sm:px-3 sm:pt-2.5 sm:pb-3'
-                  style={{
-                    gridTemplateColumns: `repeat(auto-fill, minmax(min(100%, ${BLADE_MIN[size]}), 1fr))`,
-                  }}
-                >
-                  {zoneVms.map((vm) =>
-                    size === 's' ? (
-                      <VmUnit
-                        key={vm.id}
-                        vm={vm}
-                        accounts={accounts}
-                        now={now}
-                        showSlotCode={showSlotCode}
-                        theme={theme}
-                        selected={selection?.selectedIds.has(vm.id)}
-                        onToggleSelect={
-                          selection
-                            ? (shift) => selection.onToggle(vm.id, shift)
-                            : undefined
-                        }
-                      />
-                    ) : (
-                      <VmBlade
-                        key={vm.id}
-                        vm={vm}
-                        accounts={accounts}
-                        size={size}
-                        now={now}
-                        showSlotCode={showSlotCode}
-                        theme={theme}
-                        selected={selection?.selectedIds.has(vm.id)}
-                        onToggleSelect={
-                          selection
-                            ? (shift) => selection.onToggle(vm.id, shift)
-                            : undefined
-                        }
-                      />
-                    )
-                  )}
-                </div>
+                <RackZoneGrid
+                  zoneVms={zoneVms}
+                  accounts={accounts}
+                  size={size}
+                  now={now}
+                  showSlotCode={showSlotCode}
+                  theme={theme}
+                  selectedIds={selection?.selectedIds}
+                  onToggleSelect={onToggleSelect}
+                />
               </div>
             )
           })}
