@@ -293,7 +293,7 @@ async fn switched_response(ordinary: bool) {
     let saved = committed(pg.as_ref(), &mut row).await;
     let selected = engine.config_snapshot().get_node(NODE_KEY).unwrap().clone();
     let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
-    let send = crate::wiring::build_codex_runtime_persist_hook(tx.clone());
+    let send = crate::wiring::build_codex_runtime_persist_hook(engine.clone(), tx.clone());
     if ordinary {
         switch_slot(&engine, &vm, &saved);
         clock.set(CLOCK_T0 + 1000);

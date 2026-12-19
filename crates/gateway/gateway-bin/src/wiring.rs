@@ -2078,7 +2078,7 @@ pub(crate) fn ack_committed_codex_event(
 ) {
     engine.ack_codex_passive(
         &format!("codex_vm:{}", ev.vm_id),
-        &ev.grant.account_key,
+        &ev.grant,
         ev.passive_gens,
         applied,
         Some(rev),
@@ -2247,11 +2247,22 @@ pub(crate) fn should_trigger_codex_runtime_topology_resync(
 }
 
 pub(crate) fn build_codex_runtime_persist_hook(
+    engine: Arc<SchedulerEngine>,
     tx: tokio::sync::mpsc::Sender<CodexRuntimePersistEvent>,
 ) -> CodexRuntimePersistHook {
     Arc::new(move |ev: CodexRuntimePersistEvent| {
         if let Err(err) = tx.try_send(ev) {
-            debug!(error = %err, "codex_slot_runtime write-behind channel full or closed; dropping non-blocking event");
+            let dropped = err.into_inner();
+            // Carried fields may still have their own in-flight event. Release only
+            // this delta, and only if it is still the node's latest generation.
+            engine.ack_codex_passive(
+                &format!("codex_vm:{}", dropped.vm_id),
+                &dropped.grant,
+                dropped.passive_gens,
+                dropped.carried.map(|carried| !carried),
+                None,
+            );
+            debug!("codex_slot_runtime queue full or closed; released dropped delta");
         }
     })
 }
@@ -2356,7 +2367,7 @@ async fn flush_codex_runtime_batch(
                 // so a later seed can reconcile them without inventing a commit.
                 engine.ack_codex_passive(
                     &format!("codex_vm:{vm_id}"),
-                    &ev.grant.account_key,
+                    &ev.grant,
                     ev.passive_gens,
                     [true; 5],
                     None,
@@ -2980,7 +2991,8 @@ impl WiredGatewayRuntime {
         let codex_vm2_store = vm2_store::Store::from_gateway(&store);
         let (codex_runtime_tx, mut codex_runtime_rx) =
             tokio::sync::mpsc::channel::<CodexRuntimePersistEvent>(CODEX_RUNTIME_QUEUE_CAPACITY);
-        let codex_runtime_persist_hook = build_codex_runtime_persist_hook(codex_runtime_tx);
+        let codex_runtime_persist_hook =
+            build_codex_runtime_persist_hook(engine.clone(), codex_runtime_tx);
         let codex_runtime_topology_trigger: Arc<OnceLock<CodexRuntimeTopologyTrigger>> =
             Arc::new(OnceLock::new());
         let codex_runtime_list_cache_invalidator: Arc<OnceLock<CodexRuntimeListCacheInvalidator>> =

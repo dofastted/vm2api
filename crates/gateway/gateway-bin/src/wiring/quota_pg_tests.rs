@@ -9,11 +9,10 @@ pub(crate) async fn flush_test_frames(
     frames: Vec<CodexRuntimePersistEvent>,
 ) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(frames.len());
-    let send = build_codex_runtime_persist_hook(tx);
     for frame in frames {
-        send(frame);
+        tx.try_send(frame).unwrap();
     }
-    drop(send);
+    drop(tx);
     let mut pending = HashMap::new();
     while let Some(frame) = rx.recv().await {
         queue_codex_event(engine, &mut pending, frame);

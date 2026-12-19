@@ -41,7 +41,7 @@ fn reverse_queue(
     now: u64,
 ) -> Vec<gateway_upstream::CodexRuntimePersistEvent> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-    let send = crate::wiring::build_codex_runtime_persist_hook(tx.clone());
+    let send = crate::wiring::build_codex_runtime_persist_hook(engine.clone(), tx.clone());
     let (entered, paused) = std::sync::mpsc::channel();
     let release = Arc::new(std::sync::Barrier::new(2));
     let wait = release.clone();

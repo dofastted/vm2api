@@ -16,7 +16,10 @@ pub(super) fn stream_tap(
 ) -> CodexRateLimitTap {
     gateway_upstream::FailoverRunner::codex_rate_limit_tap_on(
         Arc::clone(engine),
-        Some(crate::wiring::build_codex_runtime_persist_hook(tx.clone())),
+        Some(crate::wiring::build_codex_runtime_persist_hook(
+            engine.clone(),
+            tx.clone(),
+        )),
         NodeKey::from(NODE_KEY),
         "vm-test",
         engine.config_snapshot().codex_grant(NODE_KEY).unwrap(),

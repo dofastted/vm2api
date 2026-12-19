@@ -30,7 +30,10 @@ async fn release_after_frame(switch: bool) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let qh = FailoverRunner::apply_codex_response_on(
         &engine,
-        Some(&crate::wiring::build_codex_runtime_persist_hook(tx)),
+        Some(&crate::wiring::build_codex_runtime_persist_hook(
+            engine.clone(),
+            tx,
+        )),
         NODE_KEY.into(),
         ("vm-test", &grant),
         http::StatusCode::OK,
@@ -91,7 +94,7 @@ async fn obs_stream_image() {
     switch_slot(&engine, &b, &saved);
     clock.set(CLOCK_T0 + 1);
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-    let hook = crate::wiring::build_codex_runtime_persist_hook(tx);
+    let hook = crate::wiring::build_codex_runtime_persist_hook(engine.clone(), tx);
     for status in [http::StatusCode::BAD_REQUEST, http::StatusCode::OK] {
         assert!(
             FailoverRunner::apply_codex_response_on(
@@ -514,4 +517,33 @@ async fn obs_grant_dead() {
 async fn obs_dead_pg() {
     let _guard = PG_SLOT.lock().await;
     delayed_dead(Some(&fresh_database(CLOCK_T0 + 1).await.unwrap()), CLOCK_T0).await;
+}
+
+async fn terminal_drop(pg: Option<&vm2_store::Store>, t: u64) {
+    let vm = codex_vm_with_account("fake-b");
+    let (engine, _) = boot_standby(&vm, None, t);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut tap = stream_tap(&engine, &tx);
+    let mut row = None;
+    stream_frame(
+        &mut tap,
+        json!({"secondary":{"window_minutes":10080,"used_percent":40}}),
+    );
+    stream_frame(
+        &mut tap,
+        json!({"primary":{"window_minutes":300,"used_percent":30}}),
+    );
+    tap.finish();
+    flush_test_frames(&engine, pg, &mut row, drain(&mut rx)).await;
+    let other = boot_standby(&vm, None, t).0;
+    let saved = write_five(&other, pg, &mut row, 100).await;
+    seed_scheduler_from_codex_slots(&engine, [(vm.clone(), Some(saved.clone()))], t as i64);
+    assert_eq!(windows(&engine), (100.0, 40.0));
+    assert!(gate_reached(&boot_standby(&vm, Some(&saved), t).0));
+}
+
+#[tokio::test]
+async fn obs_terminal_drop() {
+    let _guard = PG_SLOT.lock().await;
+    terminal_drop(fresh_database(CLOCK_T0).await.as_ref(), CLOCK_T0).await;
 }

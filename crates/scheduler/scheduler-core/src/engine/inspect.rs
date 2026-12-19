@@ -88,7 +88,7 @@ impl SchedulerEngine {
     pub fn ack_codex_passive(
         &self,
         node_key: &str,
-        account: &str,
+        grant: &scheduler_proto::CodexGrant,
         gens: [u64; 5],
         applied: [bool; 5],
         rev: Option<u64>,
@@ -98,7 +98,7 @@ impl SchedulerEngine {
             return;
         };
         let mut st = rt.inner.lock();
-        if st.quota_sample_account.as_deref() != Some(account) {
+        if st.codex_grant.as_ref() != Some(grant) {
             return;
         }
         for (i, origin) in st.quota_reading_origin.iter_mut().enumerate() {
