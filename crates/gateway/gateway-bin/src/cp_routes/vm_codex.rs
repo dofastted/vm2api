@@ -1203,6 +1203,7 @@ fn normalize_codex_credits(raw: Option<&Value>, now_ms: i64) -> Option<Value> {
 
 /// What one `openai-quota/refresh` reading writes into the slot's vm.json `codex` block.
 struct QuotaRecordPatch<'a> {
+    requested_account: Option<&'a str>,
     extra: &'a Map<String, Value>,
     usage: &'a Value,
     reset_credits: &'a Value,
@@ -1215,9 +1216,18 @@ struct QuotaRecordPatch<'a> {
     wall_now_ms: i64,
 }
 
+fn probe_account_changed(requested: Option<&str>, codex: &Value) -> bool {
+    let current = codex
+        .get("chatgpt_account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    matches!((requested, current), (Some(want), Some(have)) if want != have)
+}
+
 /// Write a probe reading into vm.json under the one merge rule
 /// ([`vm2_schedcfg::codex_quota_record::merge_codex_reading`], #4649 review round 4): 5h, 7d and
-/// credits each land only when sampled at or after the value on disk (an answer without one of
+/// credits each land only when sampled after the value on disk (an answer without one of
 /// them keeps it), a value of another ChatGPT account is dropped first, and the sample time is
 /// clamped to the store's wall clock (the one stamping `updated_at`). Returns the record as it is
 /// on disk afterwards and whether any field of this reading was written.
@@ -1226,7 +1236,7 @@ fn patch_vm_quota_record(
     vm_id: &str,
     p: &QuotaRecordPatch<'_>,
 ) -> Option<(Value, bool)> {
-    let now_iso = vm2_store::jscompat_local::iso_from_ms(p.sampled_at_ms);
+    let now_iso = vm2_store::jscompat_local::iso_from_ms(p.wall_now_ms);
     let mut written = false;
     let patched = vm_store
         .patch(vm_id, |rec| {
@@ -1235,11 +1245,14 @@ fn patch_vm_quota_record(
                 _ => JsObject::new(),
             };
             let codex_val = to_serde(&JsValue::Object(codex.clone()));
+            if probe_account_changed(p.requested_account, &codex_val) {
+                return Patch::Skip;
+            }
             let account = vm2_schedcfg::codex::codex_chatgpt_account_session_key(
                 &json!({ "codex": codex_val }),
             );
             let merged = vm2_schedcfg::codex_quota_record::merge_codex_reading(
-                codex_val.get("extra"),
+                vm2_schedcfg::codex_quota_record::stored_windows(&codex_val),
                 codex_val.get("credits"),
                 p.extra,
                 p.credits,
@@ -1292,6 +1305,7 @@ pub(crate) fn patch_vm_quota_record_for_test(
         vm_store,
         "vm-test",
         &QuotaRecordPatch {
+            requested_account: None,
             extra,
             usage,
             reset_credits: &Value::Null,
@@ -1347,6 +1361,7 @@ pub(crate) fn persist_probe_answer_for_test(
         vm_store,
         vm_id,
         &QuotaRecordPatch {
+            requested_account: None,
             extra: &extra,
             usage: &usage,
             reset_credits: &reset_credits,
@@ -1392,14 +1407,27 @@ fn probe_runtime_record(
 ) -> CodexSlotRuntimeRecord {
     let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms);
     let account = vm_after.and_then(vm2_schedcfg::codex::codex_chatgpt_account_session_key);
+    let held_extra = existing.map(|r| {
+        let mut extra = r.extra.clone();
+        vm2_schedcfg::codex_quota_record::identify_runtime_extra(
+            &mut extra,
+            r.chatgpt_account_id.as_deref(),
+        );
+        extra
+    });
     let merged = vm2_schedcfg::codex_quota_record::merge_codex_reading(
-        existing.map(|r| &r.extra),
+        held_extra.as_ref(),
         existing.and_then(|r| r.credits.as_ref()),
         extra,
         credits,
         account.as_deref(),
         u64::try_from(wall_now_ms).unwrap_or(0),
     );
+    if let Some(row) = existing
+        && !merged.applied.contains(&true)
+    {
+        return row.clone();
+    }
     let extra_val = Value::Object(merged.extra);
     let merged_usage = merged_usage_view(&extra_val, usage, now_ms);
     let usage = &merged_usage;
@@ -1463,6 +1491,7 @@ fn probe_runtime_record(
 async fn persist_quota_snapshot_and_runtime(
     cp: &CpRoutesState,
     vm_id: &str,
+    slot: &LoadedCodexSlot,
     extra: &Map<String, Value>,
     usage: &Value,
     reset_credits: &Value,
@@ -1471,12 +1500,14 @@ async fn persist_quota_snapshot_and_runtime(
     email: Option<&str>,
     now_ms: i64,
 ) {
-    let mut updated_vm_opt: Option<Value> = None;
+    let requested_account = (!slot.account_id.is_empty()).then_some(slot.account_id.as_str());
+    let mut updated_vm_opt = None;
 
     if let Some((patched, written)) = patch_vm_quota_record(
         &cp.vm_store,
         vm_id,
         &QuotaRecordPatch {
+            requested_account,
             extra,
             usage,
             reset_credits,
@@ -1487,6 +1518,13 @@ async fn persist_quota_snapshot_and_runtime(
             wall_now_ms: cp.vm_store.now_ms(),
         },
     ) {
+        if probe_account_changed(requested_account, &patched["codex"]) {
+            tracing::info!(
+                vm_id,
+                "discarding Codex probe completed after account switch"
+            );
+            return;
+        }
         if !written {
             tracing::info!(
                 vm_id,
@@ -1506,7 +1544,7 @@ async fn persist_quota_snapshot_and_runtime(
         .merge_with(vm_id, |existing| {
             Some(probe_runtime_record(
                 vm_id,
-                updated_vm_opt.as_ref(),
+                Some(updated_vm_opt.as_ref().unwrap_or(&slot.vm)),
                 existing.as_ref(),
                 extra,
                 usage,
@@ -1570,18 +1608,16 @@ async fn mark_refresh_error(cp: &CpRoutesState, vm_id: &str, code: &str) {
         rec.set("updated_at", JsValue::String(now_iso.clone()));
         Patch::Mutated
     });
-    if let Ok(existing) = cp.vm2_store.codex_slot_runtime().get(vm_id).await {
-        let mut runtime_rec = existing.unwrap_or_else(|| CodexSlotRuntimeRecord {
-            vm_id: vm_id.to_owned(),
-            extra: json!({}),
-            ..Default::default()
-        });
-        runtime_rec.refresh_error = Some(code.to_owned());
-        runtime_rec.refresh_error_at = Some(now_iso.clone());
-        runtime_rec.updated_at = now_iso;
-        if let Ok(committed) = cp.vm2_store.codex_slot_runtime().upsert(&runtime_rec).await {
+    match cp
+        .vm2_store
+        .codex_slot_runtime()
+        .set_refresh_error(vm_id, code, &now_iso)
+        .await
+    {
+        Ok(committed) => {
             committed.publish(cp.vm2_store.cache().as_ref());
         }
+        Err(e) => tracing::warn!(vm_id, error = %e, "Codex runtime refresh error write failed"),
     }
     cp.notify_topology_resync("openai_quota_refresh_error", &["codex_slot_runtime", "vms"]);
 }
@@ -1730,6 +1766,7 @@ async fn query_openai_quota_upstream(
     persist_quota_snapshot_and_runtime(
         cp,
         vm_id,
+        &slot,
         &extra,
         &usage,
         &reset_credits,

@@ -1995,6 +1995,10 @@ pub(crate) fn apply_codex_runtime_event_to_record(
     if !rec.extra.is_object() {
         rec.extra = Value::Object(Map::new());
     }
+    vm2_schedcfg::codex_quota_record::identify_runtime_extra(
+        &mut rec.extra,
+        rec.chatgpt_account_id.as_deref(),
+    );
 
     // The write-behind queue can drain after a newer explicit refresh committed: 5h, 7d and
     // credits each land only when sampled after the row's value, under the one merge rule

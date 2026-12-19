@@ -145,7 +145,7 @@ pub fn merge_codex_reading(
     let (merged, applied) = merge_fields(held, incoming, now_ms);
 
     let mut extra = held_extra
-        .filter(|_| !switched)
+        .filter(|e| !switched && e.get("snapshot").is_none())
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
@@ -266,6 +266,17 @@ pub fn stored_windows(codex: &Value) -> Option<&Value> {
         .get("extra")
         .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
         .or_else(|| codex.get("usage"))
+}
+
+/// A legacy runtime row may have recorded the account only in the dedicated PG column.
+pub fn identify_runtime_extra(extra: &mut Value, account_id: Option<&str>) {
+    if let Some(fields) = extra.as_object_mut()
+        && !fields.contains_key(ACCOUNT_KEY)
+        && let Some(id) = account_id
+        && let Some(key) = crate::codex::chatgpt_account_key(Some(&json!(id)))
+    {
+        fields.insert(ACCOUNT_KEY.into(), Value::String(key));
+    }
 }
 
 /// The seed and control plane use the same sources and account identity, including rows
