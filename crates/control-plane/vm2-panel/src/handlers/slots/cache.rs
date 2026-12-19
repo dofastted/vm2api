@@ -323,7 +323,7 @@ impl ListCache {
                         step = Some(Step::Fresh(s.built.clone()));
                     } else if age <= TTL_MS {
                         let built = s.built.clone();
-                        let bg = if g.refreshing.contains_key(key) {
+                        let bg = if g.refreshing.contains_key(key) || g.inflight.contains_key(key) {
                             None
                         } else {
                             g.seq += 1;
@@ -696,5 +696,65 @@ mod tests {
             .unwrap();
         assert_eq!(cst, "hit");
         assert_eq!(cur.value["from"], json!("fresh-miss"));
+    }
+
+    #[tokio::test]
+    async fn stale_read_during_inflight_bypass_does_not_spawn_extra_refresh_or_clobber_bypass() {
+        let (c, _clock) = cache();
+        let loads = Arc::new(AtomicUsize::new(0));
+        c.get_or_load("k", false, || counting(&loads, None))
+            .await
+            .unwrap();
+        c.mark_stale();
+
+        // Start a bypass=true load while the cached entry is in the stale window.
+        let bypass_entered = Arc::new(tokio::sync::Notify::new());
+        let bypass_release = Arc::new(tokio::sync::Notify::new());
+        let (be, br, cb) = (bypass_entered.clone(), bypass_release.clone(), c.clone());
+        let bypass_task = tokio::spawn(async move {
+            cb.get_or_load("k", true, move || {
+                Box::pin(async move {
+                    be.notify_one();
+                    br.notified().await;
+                    Ok(json!({ "from": "bypass" }))
+                })
+            })
+            .await
+        });
+        bypass_entered.notified().await;
+
+        // A concurrent non-bypass read in the stale window serves the stale entry immediately,
+        // MUST NOT spawn a redundant non-bypass background refresh while `bypass` is in flight,
+        // and therefore cannot overwrite `map["k"]` after `bypass` completes.
+        let extra_bg_calls = Arc::new(AtomicUsize::new(0));
+        let ebc = extra_bg_calls.clone();
+        let (stale, st) = c
+            .get_or_load("k", false, move || {
+                ebc.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { Ok(json!({ "from": "redundant-bg" })) })
+            })
+            .await
+            .unwrap();
+        assert_eq!(st, "stale");
+        assert_eq!(stale.value["n"], json!(1));
+        assert_eq!(
+            extra_bg_calls.load(Ordering::SeqCst),
+            0,
+            "stale read must not spawn a redundant background refresh while bypass is in flight"
+        );
+
+        bypass_release.notify_one();
+        let (b_res, b_st) = bypass_task.await.unwrap().unwrap();
+        assert_eq!(b_st, "bypass");
+        assert_eq!(b_res.value["from"], json!("bypass"));
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let (cur, cur_st) = c
+            .get_or_load("k", false, || counting(&loads, None))
+            .await
+            .unwrap();
+        assert_eq!(cur_st, "hit");
+        assert_eq!(cur.value["from"], json!("bypass"));
+        assert_eq!(extra_bg_calls.load(Ordering::SeqCst), 0);
     }
 }
