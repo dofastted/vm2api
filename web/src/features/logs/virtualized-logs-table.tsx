@@ -80,6 +80,22 @@ import { RelativeTime } from './relative-time'
 
 const SCROLL_TOP_THRESHOLD = 500
 const TIME_MODE_STORAGE_KEY = 'kin.logs.time-mode'
+const MAX_ENTER_ANIMATION_ROWS = 20
+const ENTER_ANIMATION_CLEANUP_MS = 220
+
+function collectTopUnseenKeys(
+  logs: readonly UsageLogRow[],
+  seenKeys: ReadonlySet<string>
+): string[] {
+  const keys: string[] = []
+  for (const row of logs) {
+    const key = logRowKey(row)
+    if (!key) continue
+    if (seenKeys.has(key)) break
+    keys.push(key)
+  }
+  return keys
+}
 
 function readTimeMode(): 'relative' | 'absolute' {
   try {
@@ -1102,6 +1118,138 @@ export function VirtualizedLogsTable({
     resetRef.current()
   }, [filtersKey])
 
+  const [enteringKeys, setEnteringKeys] = useState<ReadonlySet<string>>(
+    () => new Set()
+  )
+  const seenBaselineRef = useRef<{
+    filtersKey: string
+    initialized: boolean
+    keys: Set<string>
+  }>({ filtersKey, initialized: false, keys: new Set() })
+  const pendingEnterRef = useRef<string[]>([])
+  const enterFlushHandleRef = useRef<{
+    id: number | ReturnType<typeof setTimeout>
+    isTimeout: boolean
+  } | null>(null)
+  const cleanupTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
+
+  const clearEnterAnimations = useCallback(() => {
+    const handle = enterFlushHandleRef.current
+    if (handle) {
+      if (handle.isTimeout) {
+        globalThis.clearTimeout(handle.id as ReturnType<typeof setTimeout>)
+      } else if (
+        typeof window !== 'undefined' &&
+        typeof window.cancelAnimationFrame === 'function'
+      ) {
+        window.cancelAnimationFrame(handle.id as number)
+      }
+      enterFlushHandleRef.current = null
+    }
+    for (const timer of cleanupTimersRef.current) {
+      globalThis.clearTimeout(timer)
+    }
+    cleanupTimersRef.current.clear()
+    pendingEnterRef.current = []
+    setEnteringKeys((prev) => (prev.size === 0 ? prev : new Set()))
+  }, [])
+
+  useEffect(() => clearEnterAnimations, [clearEnterAnimations])
+
+  useEffect(() => {
+    const baseline = seenBaselineRef.current
+    if (baseline.filtersKey !== filtersKey) {
+      baseline.filtersKey = filtersKey
+      baseline.initialized = false
+      baseline.keys.clear()
+      clearEnterAnimations()
+    }
+    if (query.isLoading) {
+      baseline.initialized = false
+      baseline.keys.clear()
+      clearEnterAnimations()
+      return
+    }
+    if (isPlaceholderData || allLogs.length === 0) return
+
+    if (!baseline.initialized) {
+      for (const row of allLogs) {
+        const key = logRowKey(row)
+        if (key) baseline.keys.add(key)
+      }
+      baseline.initialized = true
+      return
+    }
+
+    const newTopKeys = collectTopUnseenKeys(allLogs, baseline.keys)
+    for (const row of allLogs) {
+      const key = logRowKey(row)
+      if (key) baseline.keys.add(key)
+    }
+    if (newTopKeys.length === 0) return
+
+    const existing = new Set(newTopKeys)
+    pendingEnterRef.current = [
+      ...newTopKeys,
+      ...pendingEnterRef.current.filter((key) => !existing.has(key)),
+    ].slice(0, MAX_ENTER_ANIMATION_ROWS)
+
+    if (enterFlushHandleRef.current != null) return
+
+    const flushBatch = () => {
+      enterFlushHandleRef.current = null
+      const batch = pendingEnterRef.current.slice(0, MAX_ENTER_ANIMATION_ROWS)
+      pendingEnterRef.current = []
+      if (batch.length === 0) return
+
+      setEnteringKeys((prev) => {
+        const next = new Set(prev)
+        for (const key of batch) next.add(key)
+        return next
+      })
+
+      const batchSet = new Set(batch)
+      const timer = globalThis.setTimeout(() => {
+        cleanupTimersRef.current.delete(timer)
+        setEnteringKeys((prev) => {
+          let changed = false
+          for (const key of batchSet) {
+            if (prev.has(key)) {
+              changed = true
+              break
+            }
+          }
+          if (!changed) return prev
+          const next = new Set(prev)
+          for (const key of batchSet) next.delete(key)
+          return next
+        })
+      }, ENTER_ANIMATION_CLEANUP_MS)
+      cleanupTimersRef.current.add(timer)
+    }
+
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.requestAnimationFrame === 'function'
+    ) {
+      enterFlushHandleRef.current = {
+        id: window.requestAnimationFrame(flushBatch),
+        isTimeout: false,
+      }
+    } else {
+      enterFlushHandleRef.current = {
+        id: globalThis.setTimeout(flushBatch, 0),
+        isTimeout: true,
+      }
+    }
+  }, [
+    filtersKey,
+    query.isLoading,
+    isPlaceholderData,
+    allLogs,
+    clearEnterAnimations,
+  ])
+
   const isHidden = useCallback(
     (column: LogsTableColumn) => hiddenColumns?.includes(column) ?? false,
     [hiddenColumns]
@@ -1555,7 +1703,10 @@ export function VirtualizedLogsTable({
                     </div>
                   )
                 }
-                const rowKey = logRowKey(row) || `row-${virtualRow.index}`
+                const realRowKey = logRowKey(row)
+                const rowKey = realRowKey || `row-${virtualRow.index}`
+                const isEntering =
+                  realRowKey !== '' && enteringKeys.has(realRowKey)
                 const inFlight = isInFlightLog(row)
                 const committedFail = isCommittedFailure(
                   row.statusCode,
@@ -1570,49 +1721,53 @@ export function VirtualizedLogsTable({
                     committedFail)
                 const isNonBilling = isNonBillingEndpoint(row.endpoint)
                 return (
-                  <div
-                    key={rowKey}
-                    style={style}
-                    role={isMobile ? 'listitem' : 'row'}
-                    aria-rowindex={isMobile ? undefined : virtualRow.index + 2}
-                    data-logs-row=''
-                    data-row-even={
-                      virtualRow.index % 2 === 1 && !isNonBilling
-                        ? 'true'
-                        : undefined
-                    }
-                    data-in-flight={inFlight ? 'true' : undefined}
-                    data-error-row={
-                      isFatalError ? '5xx' : isWarnError ? 'warn' : undefined
-                    }
-                    className={cn(
-                      'logs-text-body flex cursor-pointer items-center border-b transition-colors outline-none focus-within:bg-accent/50',
-                      inFlight && 'bg-sky-50/40 dark:bg-sky-950/20',
-                      isFatalError && 'bg-[color:var(--status-bad-bg)]/35',
-                      isWarnError && 'bg-[color:var(--status-warn-bg)]/35',
-                      !inFlight &&
-                        !isFatalError &&
-                        !isWarnError &&
-                        isNonBilling &&
-                        'bg-muted/30 text-muted-foreground dark:bg-muted/15'
-                    )}
-                  >
-                    {isMobile ? (
-                      <MobileLogRow
-                        row={row}
-                        hidden={isHidden}
-                        timeMode={timeMode}
-                        onOpenDetail={onOpenDetail}
-                      />
-                    ) : (
-                      <LogRow
-                        row={row}
-                        hidden={isHidden}
-                        timeMode={timeMode}
-                        columnStyles={columnStyles}
-                        onOpenDetail={onOpenDetail}
-                      />
-                    )}
+                  <div key={rowKey} style={style} role='presentation'>
+                    <div
+                      role={isMobile ? 'listitem' : 'row'}
+                      aria-rowindex={
+                        isMobile ? undefined : virtualRow.index + 2
+                      }
+                      data-logs-row=''
+                      data-log-entering={isEntering ? 'true' : undefined}
+                      data-row-even={
+                        virtualRow.index % 2 === 1 && !isNonBilling
+                          ? 'true'
+                          : undefined
+                      }
+                      data-in-flight={inFlight ? 'true' : undefined}
+                      data-error-row={
+                        isFatalError ? '5xx' : isWarnError ? 'warn' : undefined
+                      }
+                      className={cn(
+                        'logs-text-body relative flex h-full w-full cursor-pointer items-center border-b transition-colors outline-none focus-within:bg-accent/50',
+                        isEntering && 'animate-log-row-enter',
+                        inFlight && 'bg-sky-50/40 dark:bg-sky-950/20',
+                        isFatalError && 'bg-[color:var(--status-bad-bg)]/35',
+                        isWarnError && 'bg-[color:var(--status-warn-bg)]/35',
+                        !inFlight &&
+                          !isFatalError &&
+                          !isWarnError &&
+                          isNonBilling &&
+                          'bg-muted/30 text-muted-foreground dark:bg-muted/15'
+                      )}
+                    >
+                      {isMobile ? (
+                        <MobileLogRow
+                          row={row}
+                          hidden={isHidden}
+                          timeMode={timeMode}
+                          onOpenDetail={onOpenDetail}
+                        />
+                      ) : (
+                        <LogRow
+                          row={row}
+                          hidden={isHidden}
+                          timeMode={timeMode}
+                          columnStyles={columnStyles}
+                          onOpenDetail={onOpenDetail}
+                        />
+                      )}
+                    </div>
                   </div>
                 )
               })}
