@@ -2700,14 +2700,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
-        let tmp = std::env::temp_dir().join(format!(
-            "kin-gemini-admin-large-uds-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let tmp = std::path::PathBuf::from(format!("/tmp/kin-gem150-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
         // Build a realistic >1.5 MiB (150-env) `/list` payload matching claudeify's exact

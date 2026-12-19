@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -235,6 +235,7 @@ struct SlotRelays {
     node_id: String,
     kernel: Arc<SocketRelay>,
     worker: Arc<SocketRelay>,
+    activation_epoch: u64,
 }
 
 /// Docker install job (`startDockerInstall`).
@@ -352,9 +353,16 @@ pub struct ClusterManager {
     hooks: Arc<dyn ManagerHooks>,
     clock: Arc<dyn LinkClock>,
     links: Mutex<BTreeMap<String, Arc<SshLink>>>,
+    /// Last validated PG connection/credential fingerprint per attached node (`P1-3`).
+    link_fingerprints: Mutex<BTreeMap<String, String>>,
+    /// Per-node watcher task handles so stale/rolled-back links abort cleanly without leaking (`P1-3`).
+    link_watchers: Mutex<BTreeMap<String, Vec<tokio::task::JoinHandle<()>>>>,
     /// Per-node attach serialization (`P1-2`): prevents `promote_to_leader`, `start`, and
     /// `health_tick` from racing across `repo.secrets()` awaits and binding bridges to a losing link.
     attach_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-slot relay serialization (`Round 20 P1-2`): serializes liveness check, teardown,
+    /// Unix socket bind, publication, and failed-promotion rollback for each `vm_id`.
+    slot_relay_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     bridges: Mutex<BTreeMap<String, Arc<SocketRelay>>>,
     slot_relays: Mutex<BTreeMap<String, SlotRelays>>,
     /// Host facts per connection (`hosts` WeakMap keyed by client) and per node (`hostFacts`).
@@ -371,6 +379,11 @@ pub struct ClusterManager {
     /// Explicit leadership gate (AND-ed with `hooks.is_leader()`): prevents non-Leader processes
     /// from ever binding Docker or slot Unix relay sockets.
     leader: AtomicBool,
+    /// Monotonic activation epoch bumped on every promotion/demotion so a failed promotion's
+    /// rollback never tears down listeners belonging to a newer winning activation (`Round 20 P1-2`).
+    activation_epoch: AtomicU64,
+    #[cfg(test)]
+    pre_slot_bind_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
 }
 
 impl ClusterManager {
@@ -394,7 +407,10 @@ impl ClusterManager {
             hooks,
             clock,
             links: Mutex::new(BTreeMap::new()),
+            link_fingerprints: Mutex::new(BTreeMap::new()),
+            link_watchers: Mutex::new(BTreeMap::new()),
             attach_locks: Mutex::new(BTreeMap::new()),
+            slot_relay_locks: Mutex::new(BTreeMap::new()),
             bridges: Mutex::new(BTreeMap::new()),
             slot_relays: Mutex::new(BTreeMap::new()),
             hosts: Mutex::new(BTreeMap::new()),
@@ -407,6 +423,9 @@ impl ClusterManager {
             gate_bin: Mutex::new(None),
             deferred_gates: Mutex::new(DeferredGateState::default()),
             leader: AtomicBool::new(true),
+            activation_epoch: AtomicU64::new(0),
+            #[cfg(test)]
+            pre_slot_bind_barrier: Mutex::new(None),
         })
     }
 
@@ -414,6 +433,14 @@ impl ClusterManager {
         self.attach_locks
             .lock()
             .entry(id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn slot_relay_lock(&self, vm_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.slot_relay_locks
+            .lock()
+            .entry(vm_id.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -575,60 +602,184 @@ impl ClusterManager {
         }
     }
 
+    /// Tear down a node's existing link, watcher tasks, bridge, and slot relays while holding
+    /// `node_attach_lock(id)` (used on stale/errored link replacement and failed-promotion rollback).
+    async fn detach_node_under_lock(&self, id: &str, expected_link: Option<&Arc<SshLink>>) {
+        let removed = {
+            let mut links = self.links.lock();
+            match links.get(id) {
+                Some(cur) if expected_link.is_none_or(|exp| Arc::ptr_eq(cur, exp)) => {
+                    links.remove(id)
+                }
+                _ => None,
+            }
+        };
+        let Some(old_link) = removed else {
+            return;
+        };
+        self.link_fingerprints.lock().remove(id);
+        if let Some(handles) = self.link_watchers.lock().remove(id) {
+            for h in handles {
+                h.abort();
+            }
+        }
+        old_link.stop();
+        if let Some(b) = self.bridges.lock().remove(id) {
+            b.stop(true);
+        }
+        let slot_ids: Vec<String> = self
+            .slot_relays
+            .lock()
+            .iter()
+            .filter(|(_, r)| r.node_id == id)
+            .map(|(vm, _)| vm.clone())
+            .collect();
+        for vm in slot_ids {
+            let slock = self.slot_relay_lock(&vm);
+            let _sguard = slock.lock().await;
+            let matches_node = self
+                .slot_relays
+                .lock()
+                .get(&vm)
+                .is_some_and(|r| r.node_id == id);
+            if matches_node {
+                self.drop_slot_relays_unlocked(&vm);
+            }
+        }
+    }
+
     /// Serialize per-node attachment across `promote_to_leader`, `start`, and `health_tick` so
     /// concurrent PG secret reads can never replace a winning `SshLink` or bind a bridge to a
     /// losing session (`P1-2`). Rechecks leadership and membership AFTER awaiting PG secrets.
+    /// When `revalidate_existing` is true (promotion), also checks whether a retained link's PG
+    /// connection/credential fingerprint changed or entered fatal `LinkState::Error` (`Round 20 P1-3`),
+    /// replacing stale links cleanly before reuse. Returns `(link, newly_attached)`.
     async fn attach_node_serialized(
         self: &Arc<Self>,
         node: &NodeRecord,
         all_nodes: &[NodeRecord],
         require_leader: bool,
         bind_bridge: bool,
-    ) -> Option<Arc<SshLink>> {
+        revalidate_existing: bool,
+    ) -> Option<(Arc<SshLink>, bool)> {
         let id = node.id();
         let lock = self.node_attach_lock(&id);
         let _guard = lock.lock().await;
         if require_leader && !self.is_leader() {
             return None;
         }
-        if let Some(existing) = self.link(&id) {
-            return Some(existing);
+        if !revalidate_existing && let Some(existing) = self.link(&id) {
+            return Some((existing, false));
         }
         let fp = self.warm_node_fingerprint(node, all_nodes).await;
         if require_leader && !self.is_leader() {
             return None;
         }
         if let Some(existing) = self.link(&id) {
-            return Some(existing);
+            if !revalidate_existing {
+                return Some((existing, false));
+            }
+            let prev_fp = self.link_fingerprints.lock().get(&id).cloned();
+            let valid = existing.state() != LinkState::Error
+                && fp
+                    .as_deref()
+                    .is_some_and(|cur| !cur.is_empty() && prev_fp.as_deref() == Some(cur));
+            if valid {
+                return Some((existing, false));
+            }
+            tracing::info!(
+                node = %id,
+                state = existing.state().as_str(),
+                "[cluster] discarding stale or errored retained SSH link on promotion; redialing from current PG config"
+            );
+            self.detach_node_under_lock(&id, Some(&existing)).await;
         }
-        let (link, _) = self.attach_with_fingerprint(node, fp.as_deref(), bind_bridge);
-        Some(link)
+        let (link, inserted) = self.attach_with_fingerprint(node, fp.as_deref(), bind_bridge);
+        Some((link, inserted))
+    }
+
+    /// Roll back partial bridges, slot relays, and newly attached links from a failed promotion
+    /// attempt ONLY if `my_epoch` is still the active epoch (never touching listeners owned by a
+    /// newer winning activation, `Round 20 P1-2 / P1-3`).
+    async fn rollback_failed_promotion(
+        &self,
+        my_epoch: u64,
+        newly_attached: &[(String, Arc<SshLink>)],
+    ) {
+        if self
+            .activation_epoch
+            .compare_exchange(my_epoch, my_epoch + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.set_leader(false);
+        let bridge_ids: Vec<String> = self.bridges.lock().keys().cloned().collect();
+        for id in bridge_ids {
+            let lock = self.node_attach_lock(&id);
+            let _guard = lock.lock().await;
+            if !self.is_leader()
+                && let Some(b) = self.bridges.lock().remove(&id)
+            {
+                b.stop(true);
+            }
+        }
+        let slot_ids: Vec<String> = self.slot_relays.lock().keys().cloned().collect();
+        for vm in slot_ids {
+            let slock = self.slot_relay_lock(&vm);
+            let _sguard = slock.lock().await;
+            let should_drop = self
+                .slot_relays
+                .lock()
+                .get(&vm)
+                .is_some_and(|r| r.activation_epoch == my_epoch || !self.is_leader());
+            if should_drop {
+                self.drop_slot_relays_unlocked(&vm);
+            }
+        }
+        for (id, link) in newly_attached {
+            let lock = self.node_attach_lock(id);
+            let _guard = lock.lock().await;
+            if !self.is_leader() {
+                self.detach_node_under_lock(id, Some(link)).await;
+            }
+        }
     }
 
     /// Promote this manager to Leader: enable relay binding, load/adopt all stored & prewarmed
     /// cluster nodes into `self.links` from a SINGLE validated PG node list (retrying transient
-    /// PG errors within activation budget, invalidating stale/fatal warm links via fingerprint),
-    /// start Docker bridge relays, and restore slot kernel/worker relays AFTER all nodes attach.
-    /// Any required bridge or slot relay bind failure unwinds all partial listeners and returns
-    /// `Err` so `SIGUSR2` never acknowledges a broken activation (`P1-1`).
+    /// PG errors within activation budget, invalidating stale/fatal warm or retained links via
+    /// fingerprint), start Docker bridge relays, and restore slot kernel/worker relays AFTER all
+    /// nodes attach. Any required bridge or slot relay bind failure unwinds all partial listeners
+    /// and newly attached links and returns `Err` so `SIGUSR2` never acknowledges a broken
+    /// activation (`P1-1`, `Round 20 P1-2 / P1-3`).
     pub async fn promote_to_leader(self: &Arc<Self>) -> ClusterResult<()> {
+        let my_epoch = self.activation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.set_leader(true);
         self.require_leader("Leader 提升与中继绑定")?;
         let nodes = match self.list_nodes_with_retry(&[150, 350, 750]).await {
             Ok(n) => n,
             Err(e) => {
-                self.demote_relays(true);
+                self.rollback_failed_promotion(my_epoch, &[]).await;
                 return Err(e);
             }
         };
         let mut winning_links: Vec<(String, Arc<SshLink>)> = Vec::with_capacity(nodes.len());
+        let mut newly_attached: Vec<(String, Arc<SshLink>)> = Vec::new();
         for node in &nodes {
-            if let Some(link) = self.attach_node_serialized(node, &nodes, true, false).await {
+            if let Some((link, inserted)) = self
+                .attach_node_serialized(node, &nodes, true, false, true)
+                .await
+            {
+                if inserted {
+                    newly_attached.push((node.id(), link.clone()));
+                }
                 winning_links.push((node.id(), link));
             }
         }
-        if !self.is_leader() {
-            self.demote_relays(true);
+        if !self.is_leader() || self.activation_epoch.load(Ordering::Acquire) != my_epoch {
+            self.rollback_failed_promotion(my_epoch, &newly_attached)
+                .await;
             return Err(ClusterError::new(
                 409,
                 "not_leader",
@@ -640,15 +791,31 @@ impl ClusterManager {
             orphan.link.stop();
         }
         for (id, link) in winning_links {
-            let lock = self.node_attach_lock(&id);
-            let _guard = lock.lock().await;
-            if let Err(e) = self.start_bridge_relay(&id, &link) {
-                self.demote_relays(true);
+            let step_res = {
+                let lock = self.node_attach_lock(&id);
+                let _guard = lock.lock().await;
+                if self.activation_epoch.load(Ordering::Acquire) != my_epoch {
+                    Err(ClusterError::new(
+                        409,
+                        "not_leader",
+                        "Leader 提升过程中失去领导权",
+                    ))
+                } else {
+                    self.start_bridge_relay(&id, &link)
+                }
+            };
+            if let Err(e) = step_res {
+                self.rollback_failed_promotion(my_epoch, &newly_attached)
+                    .await;
                 return Err(e);
             }
         }
-        if let Err(e) = self.restore_slot_relays_for(&nodes, true).await {
-            self.demote_relays(true);
+        if let Err(e) = self
+            .restore_slot_relays_for(&nodes, true, Some(my_epoch))
+            .await
+        {
+            self.rollback_failed_promotion(my_epoch, &newly_attached)
+                .await;
             return Err(e);
         }
         Ok(())
@@ -657,6 +824,7 @@ impl ClusterManager {
     /// Demote from Leader (e.g. `SIGUSR1` standby handover): stop and drop all local Docker and
     /// slot relay listeners while keeping SSH links alive.
     pub fn demote_relays(&self, unlink: bool) {
+        self.activation_epoch.fetch_add(1, Ordering::AcqRel);
         self.set_leader(false);
         for b in std::mem::take(&mut *self.bridges.lock()).into_values() {
             b.stop(unlink);
@@ -677,7 +845,9 @@ impl ClusterManager {
     pub async fn start(self: &Arc<Self>) -> ClusterResult<()> {
         let nodes = self.repo.list().await?;
         for node in &nodes {
-            let _ = self.attach_node_serialized(node, &nodes, false, true).await;
+            let _ = self
+                .attach_node_serialized(node, &nodes, false, true, false)
+                .await;
         }
         for orphan in std::mem::take(&mut *self.prewarmed.lock()).into_values() {
             orphan.link.stop();
@@ -686,26 +856,31 @@ impl ClusterManager {
     }
 
     pub async fn stop(&self, unlink: bool) {
+        self.activation_epoch.fetch_add(1, Ordering::AcqRel);
         for t in self.tasks.lock().drain(..) {
             t.abort();
         }
-        for l in self.links.lock().values() {
+        for handles in std::mem::take(&mut *self.link_watchers.lock()).into_values() {
+            for h in handles {
+                h.abort();
+            }
+        }
+        for l in std::mem::take(&mut *self.links.lock()).into_values() {
             l.stop();
         }
+        self.link_fingerprints.lock().clear();
         for w in std::mem::take(&mut *self.prewarmed.lock()).into_values() {
             w.link.stop();
         }
-        for b in self.bridges.lock().values() {
+        for b in std::mem::take(&mut *self.bridges.lock()).into_values() {
             b.stop(unlink);
         }
-        for r in self.slot_relays.lock().values() {
+        for r in std::mem::take(&mut *self.slot_relays.lock()).into_values() {
             r.kernel.stop(unlink);
             r.worker.stop(unlink);
         }
-        self.links.lock().clear();
         self.attach_locks.lock().clear();
-        self.bridges.lock().clear();
-        self.slot_relays.lock().clear();
+        self.slot_relay_locks.lock().clear();
         self.direct.lock().clear();
     }
 
@@ -750,38 +925,53 @@ impl ClusterManager {
         bind_bridge: bool,
     ) -> (Arc<SshLink>, bool) {
         let id = node.id();
-        // Hold `self.links` across the membership check & insert so no two callers can ever
-        // replace a winning link (`P1-2`).
-        let (link, was_warm) = {
+        // Round 20 P1-1: NEVER nest `self.links` and `self.prewarmed` locks! Acquire and release
+        // each lock independently to guarantee zero lock-order inversion with `prewarm_ready`.
+        if let Some(existing) = self.links.lock().get(&id).cloned() {
+            return (existing, false);
+        }
+        let warm = self.prewarmed.lock().remove(&id);
+        let adopted_link = match warm {
+            Some(w)
+                if w.link.state() != LinkState::Error
+                    && current_fp.is_some_and(|fp| !fp.is_empty() && fp == w.fingerprint) =>
+            {
+                Some(w.link)
+            }
+            Some(stale) => {
+                tracing::info!(
+                    node = %id,
+                    state = stale.link.state().as_str(),
+                    "[cluster] discarding stale or errored warm SSH link; redialing from current PG config"
+                );
+                stale.link.stop();
+                None
+            }
+            None => None,
+        };
+        let was_warm = adopted_link.is_some();
+        let candidate = adopted_link
+            .unwrap_or_else(|| SshLink::new(&id, self.connector(&id), self.clock.clone()));
+        let (link, inserted) = {
             let mut links = self.links.lock();
             if let Some(existing) = links.get(&id).cloned() {
-                return (existing, false);
+                (existing, false)
+            } else {
+                links.insert(id.clone(), candidate.clone());
+                (candidate.clone(), true)
             }
-            let warm = self.prewarmed.lock().remove(&id);
-            let adopted_link = match warm {
-                Some(w)
-                    if w.link.state() != LinkState::Error
-                        && current_fp.is_some_and(|fp| !fp.is_empty() && fp == w.fingerprint) =>
-                {
-                    Some(w.link)
-                }
-                Some(stale) => {
-                    tracing::info!(
-                        node = %id,
-                        state = stale.link.state().as_str(),
-                        "[cluster] discarding stale or errored warm SSH link; redialing from current PG config"
-                    );
-                    stale.link.stop();
-                    None
-                }
-                None => None,
-            };
-            let was_warm = adopted_link.is_some();
-            let link = adopted_link
-                .unwrap_or_else(|| SshLink::new(&id, self.connector(&id), self.clock.clone()));
-            links.insert(id.clone(), link.clone());
-            (link, was_warm)
         };
+        if !inserted {
+            candidate.stop();
+            return (link, false);
+        }
+        if let Some(fp) = current_fp.filter(|s| !s.is_empty()) {
+            self.link_fingerprints
+                .lock()
+                .insert(id.clone(), fp.to_owned());
+        } else {
+            self.link_fingerprints.lock().remove(&id);
+        }
         // Strict Leader-only relay binding: standby instances never bind local relay sockets.
         if bind_bridge && self.is_leader() {
             let _ = self.start_bridge_relay(&id, &link);
@@ -810,7 +1000,7 @@ impl ClusterManager {
                 m.hooks.link_state(&nid, st);
             }
         });
-        self.tasks.lock().push(t);
+        let mut node_handles = vec![t];
         if !was_warm {
             link.start();
         } else if link.state() != LinkState::Idle {
@@ -830,8 +1020,13 @@ impl ClusterManager {
                 }
                 m.hooks.link_state(&nid, st);
             });
-            self.tasks.lock().push(t);
+            node_handles.push(t);
         }
+        self.link_watchers
+            .lock()
+            .entry(id)
+            .or_default()
+            .extend(node_handles);
         (link, true)
     }
 
@@ -842,7 +1037,9 @@ impl ClusterManager {
         let nodes = self.repo.list().await?;
         for node in &nodes {
             let id = node.id();
-            if self.links.lock().contains_key(&id) || self.prewarmed.lock().contains_key(&id) {
+            let already_linked = self.links.lock().contains_key(&id);
+            let already_prewarmed = self.prewarmed.lock().contains_key(&id);
+            if already_linked || already_prewarmed {
                 continue;
             }
             let fp = self
@@ -867,13 +1064,15 @@ impl ClusterManager {
     pub async fn prewarm_ready(&self, timeout: Duration, poll: Duration) -> (usize, usize) {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let links: Vec<Arc<SshLink>> = self
+            // Round 20 P1-1: Snapshot `prewarmed` and `links` independently (never holding both
+            // locks simultaneously) so `prewarm_ready` cannot deadlock with `attach_with_fingerprint`.
+            let mut links: Vec<Arc<SshLink>> = self
                 .prewarmed
                 .lock()
                 .values()
                 .map(|w| w.link.clone())
-                .chain(self.links.lock().values().cloned())
                 .collect();
+            links.extend(self.links.lock().values().cloned());
             let ready = links
                 .iter()
                 .filter(|l| l.state() == LinkState::Ready)
@@ -1189,7 +1388,9 @@ impl ClusterManager {
         {
             for node in &nodes {
                 let id = node.id();
-                let Some(link) = self.attach_node_serialized(node, &nodes, true, false).await
+                let Some((link, _)) = self
+                    .attach_node_serialized(node, &nodes, true, false, false)
+                    .await
                 else {
                     continue;
                 };
@@ -1204,7 +1405,7 @@ impl ClusterManager {
                 }
             }
             if self.is_leader() {
-                let _ = self.restore_slot_relays_for(&nodes, false).await;
+                let _ = self.restore_slot_relays_for(&nodes, false, None).await;
             }
         }
         let ids: Vec<String> = self.links.lock().keys().cloned().collect();
@@ -1585,25 +1786,61 @@ impl ClusterManager {
 
     /// `ensureSlotRelays(nodeId, vmId)` → local (kernel, worker) socket paths.
     /// Strict Leader-only: refuses with 409 `not_leader` on non-Leader instances.
+    /// Serialized per `vm_id` (`Round 20 P1-2`) across liveness recheck, teardown, bind, and
+    /// publication so concurrent promotion / `health_tick` / `heal_slot_bridges` callers can never
+    /// unlink each other's Unix sockets or drop a freshly bound relay pair.
     pub async fn ensure_slot_relays(
         self: &Arc<Self>,
         node_id: &str,
         vm_id: &str,
     ) -> ClusterResult<(PathBuf, PathBuf)> {
-        self.require_leader("槽位中继绑定")?;
+        let (kp, wp, _) = self
+            .ensure_slot_relays_inner(node_id, vm_id, false, None)
+            .await?;
+        Ok((kp, wp))
+    }
+
+    async fn ensure_slot_relays_inner(
+        self: &Arc<Self>,
+        node_id: &str,
+        vm_id: &str,
+        force: bool,
+        expected_epoch: Option<u64>,
+    ) -> ClusterResult<(PathBuf, PathBuf, bool)> {
+        #[cfg(test)]
         {
-            let g = self.slot_relays.lock();
-            if let Some(r) = g
-                .get(vm_id)
-                .filter(|r| r.node_id == node_id && r.kernel.alive() && r.worker.alive())
-            {
-                return Ok((r.kernel.socket_path.clone(), r.worker.socket_path.clone()));
+            let barrier = self.pre_slot_bind_barrier.lock().clone();
+            if let Some(b) = barrier {
+                b.wait().await;
             }
         }
-        self.drop_slot_relays(vm_id);
+        let slock = self.slot_relay_lock(vm_id);
+        let _sguard = slock.lock().await;
+        self.require_leader("槽位中继绑定")?;
+        if let Some(ep) = expected_epoch
+            && self.activation_epoch.load(Ordering::Acquire) != ep
+        {
+            return Err(ClusterError::new(
+                409,
+                "not_leader",
+                "Leader 提升过程中失去领导权",
+            ));
+        }
+        if !force {
+            let existing = {
+                let g = self.slot_relays.lock();
+                g.get(vm_id)
+                    .filter(|r| r.node_id == node_id && r.kernel.alive() && r.worker.alive())
+                    .map(|r| (r.kernel.socket_path.clone(), r.worker.socket_path.clone()))
+            };
+            if let Some((kp, wp)) = existing {
+                return Ok((kp, wp, false));
+            }
+        }
         let link = self
             .link(node_id)
             .ok_or_else(|| ClusterError::new(404, "node_not_found", "节点不存在"))?;
+        self.drop_slot_relays_unlocked(vm_id);
         let (kp, wp) = self.slot_relay_paths(node_id, vm_id);
         let mk = |name: &'static str, path: PathBuf| {
             let l = link.clone();
@@ -1650,19 +1887,29 @@ impl ClusterManager {
             worker.stop(true);
             return Err(e);
         }
+        let cur_epoch = self.activation_epoch.load(Ordering::Acquire);
+        if !self.is_leader() || expected_epoch.is_some_and(|ep| ep != cur_epoch) {
+            kernel.stop(true);
+            worker.stop(true);
+            return Err(ClusterError::new(
+                409,
+                "not_leader",
+                "槽位中继绑定期间失去领导权",
+            ));
+        }
         self.slot_relays.lock().insert(
             vm_id.to_string(),
             SlotRelays {
                 node_id: node_id.to_string(),
                 kernel,
                 worker,
+                activation_epoch: cur_epoch,
             },
         );
-        Ok((kp, wp))
+        Ok((kp, wp, true))
     }
 
-    /// `dropSlotRelays(vmId)`.
-    pub fn drop_slot_relays(&self, vm_id: &str) {
+    fn drop_slot_relays_unlocked(&self, vm_id: &str) {
         let Some(r) = self.slot_relays.lock().remove(vm_id) else {
             return;
         };
@@ -1671,6 +1918,11 @@ impl ClusterManager {
         if let Some(dir) = r.kernel.socket_path.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// `dropSlotRelays(vmId)`.
+    pub fn drop_slot_relays(&self, vm_id: &str) {
+        self.drop_slot_relays_unlocked(vm_id);
     }
 
     pub fn has_slot_relays(&self, vm_id: &str) -> bool {
@@ -1717,14 +1969,10 @@ impl ClusterManager {
             self.start_bridge_relay(node_id, &link)?;
             healed.push("bridge");
         }
-        let alive = self
-            .slot_relays
-            .lock()
-            .get(vm_id)
-            .is_some_and(|r| r.node_id == node_id && r.kernel.alive() && r.worker.alive());
-        if force || !alive {
-            self.drop_slot_relays(vm_id);
-            self.ensure_slot_relays(node_id, vm_id).await?;
+        let (_, _, rebuilt) = self
+            .ensure_slot_relays_inner(node_id, vm_id, force, None)
+            .await?;
+        if rebuilt {
             healed.push("relay");
         }
         Ok(healed)
@@ -1738,13 +1986,14 @@ impl ClusterManager {
         let Ok(nodes) = self.repo.list().await else {
             return;
         };
-        let _ = self.restore_slot_relays_for(&nodes, false).await;
+        let _ = self.restore_slot_relays_for(&nodes, false, None).await;
     }
 
     async fn restore_slot_relays_for(
         self: &Arc<Self>,
         nodes: &[NodeRecord],
         fail_fast: bool,
+        expected_epoch: Option<u64>,
     ) -> ClusterResult<()> {
         if !self.is_leader() {
             return Ok(());
@@ -1752,19 +2001,10 @@ impl ClusterManager {
         for n in nodes {
             let nid = n.id();
             for vm in self.hooks.vms_on_node(&nid) {
-                let alive = self
-                    .slot_relays
-                    .lock()
-                    .get(&vm)
-                    .is_some_and(|r| r.node_id == nid && r.kernel.alive() && r.worker.alive());
-                if alive {
-                    continue;
-                }
-                let has_entry = self.slot_relays.lock().contains_key(&vm);
-                if has_entry {
-                    self.drop_slot_relays(&vm);
-                }
-                if let Err(e) = self.ensure_slot_relays(&nid, &vm).await {
+                if let Err(e) = self
+                    .ensure_slot_relays_inner(&nid, &vm, false, expected_epoch)
+                    .await
+                {
                     tracing::warn!("[cluster] slot relay {vm} on {nid}: {}", e.message);
                     if fail_fast {
                         return Err(e);
@@ -2255,6 +2495,11 @@ impl ClusterManager {
                     self.hosts.lock().insert(key, h.clone());
                     self.learn_host(id, &h).await;
                 }
+                if let Ok(all) = self.repo.list().await
+                    && let Some(fp) = self.warm_node_fingerprint(&rec, &all).await
+                {
+                    self.link_fingerprints.lock().insert(id.to_string(), fp);
+                }
                 Ok(rec)
             }
             (Ok(rec), None) => Ok(rec),
@@ -2290,6 +2535,12 @@ impl ClusterManager {
         }
         if let Some(l) = self.links.lock().remove(id) {
             l.stop();
+        }
+        self.link_fingerprints.lock().remove(id);
+        if let Some(handles) = self.link_watchers.lock().remove(id) {
+            for h in handles {
+                h.abort();
+            }
         }
         self.attach_locks.lock().remove(id);
         if let Some(l) = self.prewarmed.lock().remove(id) {
@@ -3286,7 +3537,10 @@ mod standby_promotion_tests {
         // (1 for `warm_node_fingerprint` + 1 for the single winning SshLink's connector), and the
         // Docker bridge + slot relays are bound to the winning link and alive.
         assert_eq!(
-            mgr.tasks.lock().len(),
+            mgr.link_watchers
+                .lock()
+                .get("node-race")
+                .map_or(0, Vec::len),
             1,
             "overlapping promote_to_leader + health_tick must attach node-race exactly once"
         );
@@ -3453,6 +3707,244 @@ mod standby_promotion_tests {
         assert_eq!(
             dl.cert_sha256.as_deref(),
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+
+        mgr.stop(true).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round20_p1_1_multithread_prewarm_ready_and_attachment_never_deadlock() {
+        let tmp = short_test_socket_dir("r20p11");
+        let repo = Arc::new(MemoryRepo::default());
+        for i in 0..8u16 {
+            repo.insert(&node_spec(&format!("node-mt-{i}"), i + 1))
+                .await
+                .unwrap();
+        }
+        let hooks = Arc::new(ToggleHooks {
+            leader: AtomicBool::new(true),
+            overlap: AtomicBool::new(false),
+            slots_by_node: BTreeMap::new(),
+        });
+        let mgr = ClusterManager::new(
+            repo.clone(),
+            ManagerConfig {
+                socket_dir: tmp.clone(),
+                public_ip: "127.0.0.1".to_owned(),
+            },
+            hooks,
+        );
+        mgr.set_leader(false);
+        mgr.prewarm_links().await.unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let m = Arc::clone(&mgr);
+            let s = Arc::clone(&stop);
+            readers.push(tokio::spawn(async move {
+                while !s.load(Ordering::Acquire) {
+                    let _ = m
+                        .prewarm_ready(Duration::from_millis(1), Duration::from_millis(1))
+                        .await;
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+
+        // Concurrently attach/adopt links across multiple rounds under a hard timeout:
+        // any lock-order inversion between `links` and `prewarmed` would deadlock here.
+        let attach_mgr = Arc::clone(&mgr);
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            for round in 0..10 {
+                if round % 2 == 0 {
+                    attach_mgr.start().await.unwrap();
+                } else {
+                    // Reset links back to prewarmed to repeatedly hammer the adoption lock path.
+                    for id in attach_mgr.node_ids() {
+                        if let Some(l) = attach_mgr.links.lock().remove(&id) {
+                            l.stop();
+                        }
+                    }
+                    attach_mgr.prewarm_links().await.unwrap();
+                }
+            }
+        })
+        .await
+        .expect("prewarm_ready + attach_with_fingerprint must never deadlock");
+
+        stop.store(true, Ordering::Release);
+        for r in readers {
+            r.await.unwrap();
+        }
+
+        mgr.stop(true).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn round20_p1_2_multithread_concurrent_promote_and_health_tick_barrier_preserves_live_slot_relays()
+     {
+        let tmp = short_test_socket_dir("r20p12");
+        let repo = Arc::new(MemoryRepo::default());
+        repo.insert(&node_spec("n-slot", 1)).await.unwrap();
+        let mut slots_by_node = BTreeMap::new();
+        slots_by_node.insert("n-slot".to_owned(), vec!["vm-race".to_owned()]);
+        let hooks = Arc::new(ToggleHooks {
+            leader: AtomicBool::new(true),
+            overlap: AtomicBool::new(false),
+            slots_by_node,
+        });
+        let mgr = ClusterManager::new(
+            repo,
+            ManagerConfig {
+                socket_dir: tmp.clone(),
+                public_ip: "127.0.0.1".to_owned(),
+            },
+            hooks,
+        );
+        mgr.set_leader(true);
+
+        // Force both `promote_to_leader` and `health_tick` on two OS worker threads to hit
+        // `ensure_slot_relays_inner` for `vm-race` at the exact same instant.
+        *mgr.pre_slot_bind_barrier.lock() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+
+        let m1 = Arc::clone(&mgr);
+        let m2 = Arc::clone(&mgr);
+        let t1 = tokio::spawn(async move { m1.promote_to_leader().await });
+        let t2 = tokio::spawn(async move {
+            m2.health_tick().await;
+        });
+
+        let (r1, r2) = tokio::time::timeout(Duration::from_secs(10), async {
+            (t1.await.unwrap(), t2.await)
+        })
+        .await
+        .expect("concurrent promote_to_leader + health_tick must complete without deadlock");
+        r1.expect("promote_to_leader must succeed");
+        r2.unwrap();
+        *mgr.pre_slot_bind_barrier.lock() = None;
+
+        // Verify a single live relay pair is published AND both Unix sockets are actually
+        // bound & connectable on disk (neither thread unlinked the winner!).
+        assert!(
+            mgr.slot_relays
+                .lock()
+                .get("vm-race")
+                .is_some_and(|r| r.node_id == "n-slot" && r.kernel.alive() && r.worker.alive()),
+            "slot relay pair must remain alive in slot_relays"
+        );
+        let (kp, wp) = mgr.slot_relay_paths("n-slot", "vm-race");
+        assert!(
+            kp.exists() && wp.exists(),
+            "both relay sockets must exist on disk"
+        );
+        let _kconn = tokio::net::UnixStream::connect(&kp)
+            .await
+            .expect("kernel.sock must accept connections (not unlinked by racing thread)");
+        let _wconn = tokio::net::UnixStream::connect(&wp)
+            .await
+            .expect("worker.sock must accept connections (not unlinked by racing thread)");
+
+        mgr.stop(true).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn round20_p1_3_failed_promotion_rolls_back_and_retry_after_pg_edit_dials_new_identity() {
+        let tmp = short_test_socket_dir("r20p13");
+        let repo = Arc::new(MemoryRepo::default());
+        let initial_rec = repo.insert(&node_spec("n-edit", 1)).await.unwrap();
+        let mut slots_by_node = BTreeMap::new();
+        slots_by_node.insert("n-edit".to_owned(), vec!["vm-e1".to_owned()]);
+        let hooks = Arc::new(ToggleHooks {
+            leader: AtomicBool::new(true),
+            overlap: AtomicBool::new(false),
+            slots_by_node,
+        });
+        let mgr = ClusterManager::new(
+            repo.clone(),
+            ManagerConfig {
+                socket_dir: tmp.clone(),
+                public_ip: "127.0.0.1".to_owned(),
+            },
+            hooks,
+        );
+        mgr.set_leader(false);
+
+        // Prewarm with old endpoint/password, then block slot relay bind so 1st promotion fails!
+        mgr.prewarm_links().await.unwrap();
+        let old_warm_link = mgr.prewarmed.lock().get("n-edit").unwrap().link.clone();
+        let blocking_slots_file = tmp.join("n-edit").join("slots");
+        std::fs::create_dir_all(blocking_slots_file.parent().unwrap()).unwrap();
+        std::fs::write(&blocking_slots_file, b"block-mkdir").unwrap();
+
+        assert!(
+            mgr.promote_to_leader().await.is_err(),
+            "1st promotion must fail on blocked slot relay dir"
+        );
+        // Rollback must have unwound BOTH listeners AND the newly attached link/watchers!
+        assert!(
+            mgr.link("n-edit").is_none(),
+            "failed promotion must roll back newly attached link so retry cannot reuse stale identity"
+        );
+        assert!(mgr.bridges.lock().is_empty());
+        assert!(mgr.slot_relays.lock().is_empty());
+
+        // Edit the same node ID's endpoint & password in PG between failure and retry.
+        let mut edited = node_spec("n-edit", 2222);
+        edited.host = "127.0.0.2".to_owned();
+        edited.password = Some("new-rotated-pass".to_owned());
+        let rec2 = repo
+            .update("n-edit", &edited, &initial_rec.updated_at())
+            .await
+            .unwrap()
+            .expect("node edit must succeed");
+        std::fs::remove_file(&blocking_slots_file).unwrap();
+
+        // Retry promotion: MUST dial a brand-new link matching the edited PG fingerprint!
+        mgr.promote_to_leader().await.unwrap();
+        let retried_link = mgr.link("n-edit").expect("retry must attach n-edit");
+        assert!(
+            !Arc::ptr_eq(&old_warm_link, &retried_link),
+            "retry after failed promotion + PG edit must NOT reuse pre-edit link"
+        );
+        let expected_fp = mgr
+            .warm_node_fingerprint(&rec2, std::slice::from_ref(&rec2))
+            .await
+            .unwrap();
+        assert_eq!(
+            mgr.link_fingerprints.lock().get("n-edit").cloned(),
+            Some(expected_fp)
+        );
+
+        // Case 2: Even if a link WAS retained from an earlier successful promotion (not rolled back),
+        // a subsequent PG edit + promotion MUST detect the fingerprint mismatch and replace it!
+        let mut edited2 = edited.clone();
+        edited2.port = 2223;
+        edited2.password = Some("third-pass".to_owned());
+        let rec3 = repo
+            .update("n-edit", &edited2, &rec2.updated_at())
+            .await
+            .unwrap()
+            .expect("second node edit must succeed");
+        mgr.demote_relays(true);
+        mgr.promote_to_leader().await.unwrap();
+        let replaced_link = mgr
+            .link("n-edit")
+            .expect("second promotion must attach n-edit");
+        assert!(
+            !Arc::ptr_eq(&retried_link, &replaced_link),
+            "revalidation on promotion must replace retained link whose PG fingerprint changed"
+        );
+        let expected_fp3 = mgr
+            .warm_node_fingerprint(&rec3, std::slice::from_ref(&rec3))
+            .await
+            .unwrap();
+        assert_eq!(
+            mgr.link_fingerprints.lock().get("n-edit").cloned(),
+            Some(expected_fp3)
         );
 
         mgr.stop(true).await;
