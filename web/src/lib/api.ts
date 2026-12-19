@@ -32,6 +32,42 @@ function readSessionStamp(): string {
   return `${epoch}:${sessionToken()}`
 }
 
+function readSessionPrincipal(): string {
+  try {
+    if (typeof panelSession.storedUser === 'function') {
+      return panelSession.storedUser().trim()
+    }
+  } catch {
+    // Partial test mocks of `@/lib/session` only stub token/base helpers.
+  }
+  return ''
+}
+
+function isReadMethod(method?: string): boolean {
+  const normalized = (method || 'GET').toUpperCase()
+  return normalized === 'GET' || normalized === 'HEAD'
+}
+
+function hasSessionPrincipalChanged(beforePrincipal: string): boolean {
+  if (!hasSession()) return true
+  return readSessionPrincipal() !== beforePrincipal
+}
+
+export const SESSION_PRINCIPAL_CHANGED_CODE = 'session_principal_changed'
+export const SESSION_PRINCIPAL_CHANGED_WRITE_MESSAGE = '操作已提交，请刷新核实'
+
+export function isSessionChangedError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const rec = error as { name?: unknown; message?: unknown }
+  return rec.name === 'AbortError' && rec.message === 'Session changed'
+}
+
+export function isSessionPrincipalChangedError(error: unknown): boolean {
+  return (
+    error instanceof ApiError && error.code === SESSION_PRINCIPAL_CHANGED_CODE
+  )
+}
+
 export type PanelErrorMetadata = {
   type?: string
   code?: string
@@ -188,9 +224,15 @@ function isPanelApiPath(path: string): boolean {
 async function fetchPanelWithStamp(
   path: string,
   opts: RequestInit = {}
-): Promise<{ res: Response; staleSession: boolean; stamp: string }> {
+): Promise<{
+  res: Response
+  staleSession: boolean
+  stamp: string
+  principal: string
+}> {
   const url = `${apiBase() || ''}${path}`
   const stamp = readSessionStamp()
+  const principal = readSessionPrincipal()
   const res = await fetch(url, {
     ...opts,
     credentials: 'include',
@@ -201,7 +243,7 @@ async function fetchPanelWithStamp(
   if (res.status === 401 && panelPath && !staleSession) {
     expirePanelSession()
   }
-  return { res, staleSession, stamp }
+  return { res, staleSession, stamp, principal }
 }
 
 export async function panelFetch(
@@ -217,16 +259,16 @@ export async function api<T = unknown>(
   opts: RequestInit = {}
 ): Promise<T> {
   if (!hasSession()) throw new ApiError('未登录', 401)
-  const { res, staleSession, stamp } = await fetchPanelWithStamp(path, opts)
+  const { res, staleSession, stamp, principal } = await fetchPanelWithStamp(
+    path,
+    opts
+  )
   const json = (await res.json().catch(() => ({}))) as Json
-  if (staleSession) {
-    throw new DOMException('Session changed', 'AbortError')
-  }
   if (res.status === 401) {
+    if (staleSession) {
+      throw new DOMException('Session changed', 'AbortError')
+    }
     throw apiErrorFrom(json, res.status, '登录已过期')
-  }
-  if (isPanelApiPath(path) && readSessionStamp() !== stamp) {
-    throw new DOMException('Session changed', 'AbortError')
   }
   if (!res.ok) {
     throw apiErrorFrom(
@@ -235,7 +277,18 @@ export async function api<T = unknown>(
       transportFailure(res.status, res.statusText)
     )
   }
-  return unwrapEnvelope(json, res.status) as T
+  const data = unwrapEnvelope(json, res.status) as T
+  const sessionChanged =
+    staleSession || (isPanelApiPath(path) && readSessionStamp() !== stamp)
+  if (sessionChanged && hasSessionPrincipalChanged(principal)) {
+    if (isReadMethod(opts.method)) {
+      throw new DOMException('Session changed', 'AbortError')
+    }
+    throw new ApiError(SESSION_PRINCIPAL_CHANGED_WRITE_MESSAGE, res.status, {
+      code: SESSION_PRINCIPAL_CHANGED_CODE,
+    })
+  }
+  return data
 }
 
 export async function cragDeviceApi<T>(path: string, opts: RequestInit = {}) {

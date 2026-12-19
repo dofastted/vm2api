@@ -1,4 +1,4 @@
-import { ApiError } from '@/lib/api'
+import { ApiError, isSessionChangedError } from '@/lib/api'
 
 export type QueryErrorContext = {
   meta?: Record<string, unknown>
@@ -8,7 +8,7 @@ export type QueryErrorContext = {
 
 /**
  * Global QueryCache toast policy (P2⑦):
- * - Suppress 401 (handled by session expiry) and explicit `meta.silent`.
+ * - Suppress 401 (handled by session expiry), session-change aborts, and explicit `meta.silent`.
  * - Suppress hover/loader prefetches (`observers === 0`) so background preloads
  *   never pop unexpected toasts.
  * - Suppress background polling / SWR revalidation when cached data already
@@ -20,6 +20,7 @@ export function shouldNotifyQueryError(
   query: QueryErrorContext
 ): boolean {
   if (error instanceof ApiError && error.status === 401) return false
+  if (isSessionChangedError(error)) return false
   if (query.meta?.silent) return false
   if (query.getObserversCount() === 0) return false
   if (query.state.data !== undefined) return false

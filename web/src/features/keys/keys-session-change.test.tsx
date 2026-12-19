@@ -1,0 +1,335 @@
+import type { ReactNode } from 'react'
+import {
+  QueryClient,
+  QueryClientProvider,
+  type UseMutationOptions,
+  type useMutation as UseMutationFn,
+} from '@tanstack/react-query'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { LS_TOKEN, LS_USER, setSession } from '@/lib/session'
+import { KeysPage } from './index'
+import type { KeyLimitsDraft } from './key-payload'
+import type { RevealedKey } from './key-reveal-dialog'
+import { apiKeysQueryOptions } from './queries'
+
+const harness = vi.hoisted(() => ({
+  hooks: null as null | { values: unknown[]; cursor: number },
+  toastSuccess: vi.fn(),
+  toastWarning: vi.fn(),
+  toastError: vi.fn(),
+  createDialogProps: null as null | {
+    open: boolean
+    onSubmit: (draft: KeyLimitsDraft) => void
+  },
+  revealedValue: null as RevealedKey | null,
+  mutations: [] as Array<{
+    options: UseMutationOptions<unknown, Error, unknown, unknown>
+    run: (vars: unknown) => Promise<void>
+  }>,
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      if (!harness.hooks) return actual.useState(initial as never)
+      const idx = harness.hooks.cursor++
+      if (idx >= harness.hooks.values.length) {
+        harness.hooks.values[idx] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        harness.hooks.values[idx],
+        (next: unknown) => {
+          harness.hooks!.values[idx] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(harness.hooks!.values[idx])
+              : next
+        },
+      ]
+    },
+    useEffect: (
+      effect: () => void | (() => void),
+      deps?: readonly unknown[]
+    ) => {
+      if (harness.hooks) return
+      return actual.useEffect(effect, deps)
+    },
+  }
+})
+
+vi.mock('sonner', () => ({
+  toast: {
+    success: harness.toastSuccess,
+    warning: harness.toastWarning,
+    error: harness.toastError,
+  },
+}))
+
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
+}))
+
+vi.mock('@tanstack/react-query', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tanstack/react-query')>()
+  return {
+    ...actual,
+    useQuery: (opts: { queryKey: readonly unknown[] }) => {
+      const key = opts.queryKey
+      if (key[0] === 'panel' && key[1] === 'me') {
+        return {
+          data: { role: 'user', user: 'alice', views: ['keys'] },
+          isLoading: false,
+          error: null,
+        }
+      }
+      if (key[0] === 'panel' && key[1] === 'api-keys') {
+        return {
+          data: { keys: [] },
+          isLoading: false,
+          error: null,
+          refetch: vi.fn(),
+        }
+      }
+      return {
+        data: undefined,
+        isLoading: false,
+        isPending: false,
+        isFetching: false,
+        isSuccess: true,
+        isError: false,
+        error: null,
+      }
+    },
+    useMutation: ((
+      options: UseMutationOptions<unknown, Error, unknown, unknown>,
+      qc?: QueryClient
+    ) => {
+      const result = (actual.useMutation as typeof UseMutationFn)(options, qc)
+      const run = async (vars: unknown) => {
+        try {
+          const data = await options.mutationFn?.(vars, {} as never)
+          await options.onSuccess?.(data, vars, undefined, {} as never)
+          await options.onSettled?.(data, null, vars, undefined, {} as never)
+        } catch (err) {
+          await options.onError?.(err as Error, vars, undefined, {} as never)
+          await options.onSettled?.(
+            undefined,
+            err as Error,
+            vars,
+            undefined,
+            {} as never
+          )
+        }
+      }
+      harness.mutations.push({ options, run })
+      return {
+        ...result,
+        mutate: (vars: unknown) => {
+          void run(vars)
+        },
+      }
+    }) as typeof UseMutationFn,
+  }
+})
+
+vi.mock('./key-limits-dialog', () => ({
+  KeyLimitsDialog: (props: {
+    mode: 'create' | 'edit'
+    open: boolean
+    onSubmit: (draft: KeyLimitsDraft) => void
+  }) => {
+    if (props.mode === 'create') {
+      harness.createDialogProps = {
+        open: props.open,
+        onSubmit: props.onSubmit,
+      }
+    }
+    return null
+  },
+}))
+
+vi.mock('./key-reveal-dialog', () => ({
+  KeyRevealDialog: (props: { value: RevealedKey | null }) => {
+    harness.revealedValue = props.value
+    return null
+  },
+}))
+
+function installBrowser() {
+  const values = new Map<string, string>()
+  vi.stubGlobal('location', { hostname: 'console.example', protocol: 'https:' })
+  vi.stubGlobal('document', { cookie: '' })
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => values.delete(key),
+    clear: () => values.clear(),
+  })
+  return values
+}
+
+function makeDraft(name = 'Prod Key'): KeyLimitsDraft {
+  return {
+    name,
+    category: 'oauth',
+    group_type: 'anthropic',
+    allowed_vms: ['vm-1'],
+    allowed_models: '',
+    max_concurrency: 0,
+    quota_requests: 0,
+    quota_usd: 0,
+    rpm: 0,
+    expires_in_days: 0,
+  }
+}
+
+describe('P2①: KeysPage create mutation during cross-tab session changes', () => {
+  beforeEach(() => {
+    harness.hooks = { values: [], cursor: 0 }
+    harness.toastSuccess.mockReset()
+    harness.toastWarning.mockReset()
+    harness.toastError.mockReset()
+    harness.createDialogProps = null
+    harness.revealedValue = null
+    harness.mutations = []
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('reveals the created key, refreshes list, shows no error, and posts once when same account rotates token', async () => {
+    const storage = installBrowser()
+    setSession('token-a', 'alice')
+
+    let resolvePost!: (res: Response) => void
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvePost = resolve
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const qc = new QueryClient()
+    const invalidateSpy = vi
+      .spyOn(qc, 'invalidateQueries')
+      .mockResolvedValue(undefined)
+
+    const renderPage = () => {
+      harness.hooks!.cursor = 0
+      harness.mutations = []
+      renderToStaticMarkup(
+        <QueryClientProvider client={qc}>
+          <KeysPage />
+        </QueryClientProvider>
+      )
+    }
+
+    renderPage()
+    // Open create dialog (index 0 in KeysPage useState is createOpen)
+    harness.hooks!.values[0] = true
+    renderPage()
+    expect(harness.createDialogProps?.open).toBe(true)
+
+    // Submit create mutation (0th useMutation in KeysPage is `create`)
+    const createMutation = harness.mutations[0]
+    expect(createMutation).toBeDefined()
+    const inflight = createMutation.run(makeDraft('Prod Key'))
+
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+
+    // Another tab logs in as the SAME account and rotates localStorage token.
+    storage.set(LS_TOKEN, 'token-b')
+    storage.set(LS_USER, 'alice')
+
+    resolvePost(
+      Response.json({
+        ok: true,
+        data: { id: 'k-new', name: 'Prod Key', key: 'sk-vm-created-123' },
+      })
+    )
+    await inflight
+
+    renderPage()
+
+    expect(harness.createDialogProps?.open).toBe(false)
+    expect(harness.revealedValue).toEqual({
+      title: '已生成',
+      name: 'Prod Key',
+      key: 'sk-vm-created-123',
+    })
+    expect(harness.toastError).not.toHaveBeenCalled()
+    expect(harness.toastWarning).not.toHaveBeenCalled()
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: apiKeysQueryOptions().queryKey,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not swallow the write, prompts user to verify, refreshes list, and does not replay when principal changes', async () => {
+    const storage = installBrowser()
+    setSession('token-a', 'alice')
+
+    let resolvePost!: (res: Response) => void
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvePost = resolve
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const qc = new QueryClient()
+    const invalidateSpy = vi
+      .spyOn(qc, 'invalidateQueries')
+      .mockResolvedValue(undefined)
+
+    const renderPage = () => {
+      harness.hooks!.cursor = 0
+      harness.mutations = []
+      renderToStaticMarkup(
+        <QueryClientProvider client={qc}>
+          <KeysPage />
+        </QueryClientProvider>
+      )
+    }
+
+    renderPage()
+    harness.hooks!.values[0] = true
+    renderPage()
+    expect(harness.createDialogProps?.open).toBe(true)
+
+    const createMutation = harness.mutations[0]
+    const inflight = createMutation.run(makeDraft('Alice Key'))
+
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+
+    // Another tab switches to a DIFFERENT account while POST is in flight.
+    storage.set(LS_TOKEN, 'token-b')
+    storage.set(LS_USER, 'bob')
+
+    resolvePost(
+      Response.json({
+        ok: true,
+        data: { id: 'k-alice', name: 'Alice Key', key: 'sk-vm-alice-secret' },
+      })
+    )
+    await inflight
+
+    renderPage()
+
+    expect(harness.createDialogProps?.open).toBe(false)
+    expect(harness.revealedValue).toBeNull()
+    expect(harness.toastWarning).toHaveBeenCalledWith('操作已提交，请刷新核实')
+    expect(harness.toastError).not.toHaveBeenCalled()
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: apiKeysQueryOptions().queryKey,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
