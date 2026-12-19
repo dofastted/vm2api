@@ -9,7 +9,13 @@ import {
 import { useAuthStore } from '@/stores/auth-store'
 import { ApiError } from '@/lib/api'
 import { hasSession } from '@/lib/session'
+import { Skeleton } from '@/components/ui/skeleton'
 import { AuthenticatedLayout } from '@/components/layout/authenticated-layout'
+import {
+  CardGridSkeleton,
+  PageHeaderSkeleton,
+  SectionSkeleton,
+} from '@/components/page-skeletons'
 import { AuthenticatedError } from '@/features/auth/authenticated-route-shell'
 import { meQueryOptions } from '@/features/auth/queries'
 import { guardPanelRoute } from '@/features/auth/route-guard'
@@ -29,17 +35,46 @@ export const Route = createFileRoute('/_authenticated')({
     })
   },
   pendingMs: 150,
-  pendingMinMs: 0,
+  pendingMinMs: 200,
   pendingComponent: () => (
-    <main
-      id='main-content'
-      tabIndex={-1}
-      aria-busy='true'
-      className='mx-auto max-w-7xl space-y-4 p-4'
+    <div
+      data-shell='authenticated-pending-shell'
+      className='flex min-h-dvh w-full bg-background'
     >
-      <div className='h-7 w-48 rounded-md bg-accent motion-safe:animate-pulse' />
-      <div className='h-64 rounded-xl bg-accent motion-safe:animate-pulse' />
-    </main>
+      <aside
+        aria-hidden='true'
+        className='hidden w-64 shrink-0 flex-col gap-3 border-r bg-sidebar p-4 md:flex'
+      >
+        <Skeleton className='h-8 w-36' />
+        <div className='mt-2 space-y-2'>
+          {Array.from({ length: 8 }).map((_, i) => (
+            <Skeleton key={i} className='h-8 w-full' />
+          ))}
+        </div>
+      </aside>
+      <div className='flex min-w-0 flex-1 flex-col'>
+        <header
+          aria-hidden='true'
+          className='flex h-14 items-center justify-between border-b px-4'
+        >
+          <Skeleton className='h-6 w-32' />
+          <div className='flex items-center gap-2'>
+            <Skeleton className='h-8 w-24' />
+            <Skeleton className='size-8 rounded-full' />
+          </div>
+        </header>
+        <main
+          id='main-content'
+          tabIndex={-1}
+          aria-busy='true'
+          className='mx-auto w-full max-w-7xl space-y-4 p-4'
+        >
+          <PageHeaderSkeleton />
+          <CardGridSkeleton cards={4} />
+          <SectionSkeleton rows={4} />
+        </main>
+      </div>
+    </div>
   ),
   errorComponent: AuthenticatedError,
   component: Authenticated,

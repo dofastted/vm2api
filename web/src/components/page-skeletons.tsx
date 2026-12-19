@@ -177,3 +177,94 @@ export function ListSkeleton({
     </div>
   )
 }
+
+/** 表格工具栏占位：右对齐的实际按钮数 × h-9（§4.2 ①）。 */
+export function TableToolbarSkeleton({
+  buttons = 2,
+  buttonWidths,
+  className,
+}: {
+  buttons?: number
+  buttonWidths?: string[]
+  className?: string
+}) {
+  const widths =
+    buttonWidths && buttonWidths.length > 0
+      ? buttonWidths
+      : Array.from({ length: buttons }, () => 'w-24')
+  return (
+    <div
+      className={cn('flex flex-wrap items-center justify-end gap-2', className)}
+    >
+      {widths.map((width, index) => (
+        <Skeleton key={`toolbar-btn-${index}`} className={cn('h-9', width)} />
+      ))}
+    </div>
+  )
+}
+
+/**
+ * 图表骨架（§4.2 ③）：指标 tab 条 + 4 条等距横向网格线 + X 轴刻度。
+ * 在卡片内部已有真实 tab 条时传 `showTabs={false}`。
+ */
+export function ChartSkeleton({
+  height = 240,
+  tabs = 3,
+  showTabs = true,
+  gridLines = 4,
+  xTicks = 5,
+  className,
+}: {
+  height?: number
+  tabs?: number
+  showTabs?: boolean
+  gridLines?: number
+  xTicks?: number
+  className?: string
+}) {
+  return (
+    <div
+      data-slot='chart-skeleton'
+      aria-hidden='true'
+      className={cn('space-y-3', className)}
+    >
+      {showTabs ? (
+        <div
+          className='grid gap-2'
+          style={{
+            gridTemplateColumns: `repeat(${tabs}, minmax(0, 1fr))`,
+          }}
+        >
+          {Array.from({ length: tabs }).map((_, index) => (
+            <Skeleton
+              key={`chart-tab-${index}`}
+              data-chart-tab-skeleton=''
+              className='h-8 w-full'
+            />
+          ))}
+        </div>
+      ) : null}
+      <div className='relative overflow-hidden rounded-md' style={{ height }}>
+        <Skeleton className='h-full w-full' />
+        <div className='pointer-events-none absolute inset-0 flex flex-col justify-between py-6'>
+          {Array.from({ length: gridLines }).map((_, index) => (
+            <div
+              key={`chart-grid-${index}`}
+              data-chart-gridline=''
+              className='h-px w-full bg-border opacity-40'
+            />
+          ))}
+        </div>
+      </div>
+      <div className='flex items-center justify-between gap-2 pt-0.5'>
+        {Array.from({ length: xTicks }).map((_, index) => (
+          <Skeleton
+            key={`chart-xtick-${index}`}
+            data-chart-xtick=''
+            className='h-3 w-10'
+          />
+        ))}
+      </div>
+    </div>
+  )
+}

@@ -58,7 +58,7 @@ const router = createRouter({
   history: createHashHistory(),
   context: { queryClient },
   defaultPreload: 'intent',
-  defaultPreloadStaleTime: 0,
+  defaultPreloadStaleTime: 30_000,
 })
 
 declare module '@tanstack/react-router' {
