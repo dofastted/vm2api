@@ -1,5 +1,12 @@
 import {
+  Children,
+  isValidElement,
+  type ReactElement,
+  type ReactNode,
+} from 'react'
+import {
   QueryClient,
+  QueryClientProvider,
   keepPreviousData,
   type InfiniteData,
 } from '@tanstack/react-query'
@@ -72,13 +79,66 @@ const mockState = vi.hoisted(() => ({
     cursor: number
     effects: Array<() => void | (() => void)>
   },
+  statefulHarness: null as null | {
+    states: unknown[]
+    stateCursor: number
+    refs: Array<{ current: unknown }>
+    refCursor: number
+    memos: Array<{ value: unknown; deps: readonly unknown[] | undefined }>
+    memoCursor: number
+    callbacks: Array<{ fn: unknown; deps: readonly unknown[] | undefined }>
+    callbackCursor: number
+    effects: Array<{
+      index: number
+      fn: () => void | (() => void)
+    }>
+    cleanups: Array<(() => void) | undefined>
+    prevDeps: Array<readonly unknown[] | undefined>
+    effectCursor: number
+  },
+  showScrollToTop: false,
+  scrollToTopSpy: vi.fn(),
+  stableScrollToTop: () => {
+    mockState.scrollToTopSpy()
+  },
 }))
+
+function depsChanged(
+  prev: readonly unknown[] | undefined,
+  next: readonly unknown[] | undefined
+) {
+  return (
+    !prev ||
+    !next ||
+    prev.length !== next.length ||
+    next.some((d, idx) => !Object.is(d, prev[idx]))
+  )
+}
 
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>()
   return {
     ...actual,
     useState: (initial: unknown) => {
+      const sh = mockState.statefulHarness
+      if (sh) {
+        const index = sh.stateCursor++
+        if (index >= sh.states.length) {
+          sh.states[index] =
+            typeof initial === 'function'
+              ? (initial as () => unknown)()
+              : initial
+        }
+        return [
+          sh.states[index],
+          (next: unknown) => {
+            sh.states[index] =
+              typeof next === 'function'
+                ? (next as (prev: unknown) => unknown)(sh.states[index])
+                : next
+          },
+        ]
+      }
       const harness = mockState.hookHarness
       if (!harness) {
         return actual.useState(initial as never)
@@ -98,10 +158,54 @@ vi.mock('react', async (importOriginal) => {
         },
       ]
     },
+    useRef: (initial: unknown) => {
+      const sh = mockState.statefulHarness
+      if (sh) {
+        const index = sh.refCursor++
+        if (index >= sh.refs.length) {
+          sh.refs[index] = { current: initial }
+        }
+        return sh.refs[index]
+      }
+      return actual.useRef(initial)
+    },
+    useMemo: (factory: () => unknown, deps: readonly unknown[]) => {
+      const sh = mockState.statefulHarness
+      if (sh) {
+        const index = sh.memoCursor++
+        const prev = sh.memos[index]
+        if (!prev || depsChanged(prev.deps, deps)) {
+          sh.memos[index] = { value: factory(), deps }
+        }
+        return sh.memos[index].value
+      }
+      return actual.useMemo(factory, deps)
+    },
+    useCallback: (fn: unknown, deps: readonly unknown[]) => {
+      const sh = mockState.statefulHarness
+      if (sh) {
+        const index = sh.callbackCursor++
+        const prev = sh.callbacks[index]
+        if (!prev || depsChanged(prev.deps, deps)) {
+          sh.callbacks[index] = { fn, deps }
+        }
+        return sh.callbacks[index].fn
+      }
+      return actual.useCallback(fn as never, deps)
+    },
     useEffect: (
       effect: () => void | (() => void),
       deps?: readonly unknown[]
     ) => {
+      const sh = mockState.statefulHarness
+      if (sh) {
+        const index = sh.effectCursor++
+        if (depsChanged(sh.prevDeps[index], deps)) {
+          sh.prevDeps[index] = deps
+          sh.effects.push({ index, fn: effect })
+        }
+        return
+      }
       const harness = mockState.hookHarness
       if (harness) {
         harness.effects.push(effect)
@@ -164,9 +268,9 @@ vi.mock('@/hooks/use-virtualized-infinite-list', () => ({
       parentRef: { current: null },
       rowVirtualizer: { getTotalSize: () => opts.itemCount * size },
       virtualItems,
-      showScrollToTop: false,
+      showScrollToTop: mockState.showScrollToTop,
       handleScroll: () => {},
-      scrollToTop: () => {},
+      scrollToTop: mockState.stableScrollToTop,
       resetScrollPosition: () => {},
     }
   },
@@ -271,10 +375,15 @@ beforeEach(() => {
   mockState.lastUseQueryOptions = null
   mockState.capturedItemKeys = []
   mockState.hookHarness = null
+  mockState.statefulHarness = null
+  mockState.showScrollToTop = false
+  mockState.scrollToTopSpy = vi.fn()
 })
 
 afterEach(() => {
   mockState.hookHarness = null
+  mockState.statefulHarness = null
+  mockState.showScrollToTop = false
   vi.unstubAllGlobals()
   vi.useRealTimers()
 })
@@ -1527,5 +1636,663 @@ describe('VirtualizedLogsTable column resize, appearance, and progressive cache-
     expect(mobileHtml).toContain('data-cache-read-tier="t1m"')
     expect(mobileHtml).toContain('data-cache-read-tier="t2m"')
     expect(mobileHtml).toContain(cacheReadTokenStyle(560_000).className)
+  })
+})
+
+function createStatefulTableHarness(): NonNullable<
+  typeof mockState.statefulHarness
+> {
+  return {
+    states: [],
+    stateCursor: 0,
+    refs: [],
+    refCursor: 0,
+    memos: [],
+    memoCursor: 0,
+    callbacks: [],
+    callbackCursor: 0,
+    effects: [],
+    cleanups: [],
+    prevDeps: [],
+    effectCursor: 0,
+  }
+}
+
+function stepTable(
+  harness: NonNullable<typeof mockState.statefulHarness>,
+  props: Parameters<typeof VirtualizedLogsTable>[0],
+  qc?: QueryClient
+) {
+  harness.stateCursor = 0
+  harness.refCursor = 0
+  harness.memoCursor = 0
+  harness.callbackCursor = 0
+  harness.effectCursor = 0
+  let tree: ReactElement | null = null
+  function Probe() {
+    mockState.statefulHarness = harness
+    try {
+      tree = VirtualizedLogsTable(props) as ReactElement
+    } finally {
+      mockState.statefulHarness = null
+    }
+    return tree
+  }
+  const html = renderToStaticMarkup(
+    qc ? (
+      <QueryClientProvider client={qc}>
+        <Probe />
+      </QueryClientProvider>
+    ) : (
+      <Probe />
+    )
+  )
+  const pending = harness.effects.splice(0, harness.effects.length)
+  for (const effect of pending) {
+    harness.cleanups[effect.index]?.()
+    const cleanup = effect.fn()
+    harness.cleanups[effect.index] =
+      typeof cleanup === 'function' ? cleanup : undefined
+  }
+  return { html, tree: tree! }
+}
+
+function unmountTableHarness(
+  harness: NonNullable<typeof mockState.statefulHarness>
+) {
+  for (const cleanup of harness.cleanups) {
+    cleanup?.()
+  }
+}
+
+function findElement(
+  node: ReactNode,
+  pred: (el: ReactElement<Record<string, unknown>>) => boolean
+): ReactElement<Record<string, unknown>> | undefined {
+  if (!isValidElement<Record<string, unknown>>(node)) return undefined
+  if (pred(node)) return node
+  for (const child of Children.toArray(node.props.children as ReactNode)) {
+    const hit = findElement(child, pred)
+    if (hit) return hit
+  }
+  return undefined
+}
+
+function findAllElements(
+  node: ReactNode,
+  pred: (el: ReactElement<Record<string, unknown>>) => boolean,
+  acc: Array<ReactElement<Record<string, unknown>>> = []
+): Array<ReactElement<Record<string, unknown>>> {
+  if (!isValidElement<Record<string, unknown>>(node)) return acc
+  if (pred(node)) acc.push(node)
+  for (const child of Children.toArray(node.props.children as ReactNode)) {
+    findAllElements(child, pred, acc)
+  }
+  return acc
+}
+
+function setupBrowserTimersStub() {
+  vi.useFakeTimers()
+  vi.stubGlobal('window', {
+    setInterval: (...args: Parameters<typeof setInterval>) =>
+      globalThis.setInterval(...args),
+    clearInterval: (id: ReturnType<typeof setInterval>) =>
+      globalThis.clearInterval(id),
+    requestAnimationFrame: (cb: (ts: number) => void) =>
+      globalThis.setTimeout(() => cb(Date.now()), 16),
+    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) =>
+      globalThis.clearTimeout(id),
+  })
+}
+
+describe('logs waterfall entrance animation and scrolled-down new-logs banner', () => {
+  it('does not animate on initial load, filter change (including placeholderData), or bottom pagination', () => {
+    setupBrowserTimersStub()
+    const harness = createStatefulTableHarness()
+    const r1 = makeLogRow({ id: 'log_1', requestId: 'req_init_1' })
+    const r2 = makeLogRow({ id: 'log_2', requestId: 'req_init_2' })
+    const f1 = makeLogRow({
+      id: 'log_3',
+      requestId: 'req_filter_1',
+      model: 'model-filter-1',
+    })
+    const hist1 = makeLogRow({
+      id: 'log_4',
+      requestId: 'req_hist_1',
+      model: 'model-hist-1',
+    })
+
+    // 1. 首次加载中 -> 拿到第一批数据：不应播放入场动画。
+    mockState.infiniteResult = {
+      data: undefined,
+      error: null,
+      isLoading: true,
+      isPlaceholderData: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+
+    mockState.infiniteResult = {
+      data: { pages: [{ logs: [r1, r2], nextCursor: null, hasMore: false }] },
+      error: null,
+      isLoading: false,
+      isPlaceholderData: false,
+      hasNextPage: true,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    vi.advanceTimersByTime(50)
+    const afterInitial = stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    expect(afterInitial.html).not.toContain('data-log-entering="true"')
+    expect(afterInitial.html).not.toContain('animate-log-row-enter')
+
+    // 2. 切换筛选条件（先展示 keepPreviousData 占位，再切到新结果）：均不播放动画。
+    mockState.infiniteResult = {
+      data: { pages: [{ logs: [r1, r2], nextCursor: null, hasMore: false }] },
+      error: null,
+      isLoading: false,
+      isPlaceholderData: true,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    stepTable(harness, {
+      filters: { model: 'claude' },
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    vi.advanceTimersByTime(50)
+    const duringPlaceholder = stepTable(harness, {
+      filters: { model: 'claude' },
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    expect(duringPlaceholder.html).not.toContain('data-log-entering="true"')
+
+    mockState.infiniteResult = {
+      data: { pages: [{ logs: [f1], nextCursor: null, hasMore: true }] },
+      error: null,
+      isLoading: false,
+      isPlaceholderData: false,
+      hasNextPage: true,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    stepTable(harness, {
+      filters: { model: 'claude' },
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    vi.advanceTimersByTime(50)
+    const afterFilterLoaded = stepTable(harness, {
+      filters: { model: 'claude' },
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    expect(afterFilterLoaded.html).not.toContain('data-log-entering="true"')
+
+    // 3. 向下翻页底部追加历史页：不播放动画。
+    mockState.infiniteResult = {
+      data: {
+        pages: [
+          {
+            logs: [f1],
+            nextCursor: { createdAt: f1.createdAt, id: f1.id },
+            hasMore: true,
+          },
+          { logs: [hist1], nextCursor: null, hasMore: false },
+        ],
+      },
+      error: null,
+      isLoading: false,
+      isPlaceholderData: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    stepTable(harness, {
+      filters: { model: 'claude' },
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    vi.advanceTimersByTime(50)
+    const afterPagination = stepTable(harness, {
+      filters: { model: 'claude' },
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    expect(afterPagination.html).not.toContain('data-log-entering="true"')
+    expect(afterPagination.html).toContain('model-hist-1')
+    expect(mockState.capturedItemKeys).toContain('req:req_hist_1')
+    unmountTableHarness(harness)
+  })
+
+  it('animates only newly inserted top rowKeys in a batch without duplicating on settled in-flight rows or outer translateY wrapper', () => {
+    setupBrowserTimersStub()
+    const harness = createStatefulTableHarness()
+    const liveRow = makeLogRow({
+      id: 'live_1',
+      requestId: 'req_live_same',
+      model: 'model-live-existing',
+      statusCode: null,
+      in_flight: true,
+      _live: { phase: 'streaming', started_at: Date.now() - 500 },
+    })
+    const oldRow = makeLogRow({
+      id: 'log_old',
+      requestId: 'req_old_existing',
+      model: 'model-old-existing',
+    })
+
+    mockState.infiniteResult = {
+      data: {
+        pages: [{ logs: [liveRow, oldRow], nextCursor: null, hasMore: false }],
+      },
+      error: null,
+      isLoading: false,
+      isPlaceholderData: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+
+    // 同一筛选下顶部插入 1 条新行，且原在飞态 rowKey 落盘完成（id 变化但 requestId 未变）。
+    const newTop = makeLogRow({
+      id: 'log_new_1',
+      requestId: 'req_new_top',
+      model: 'model-brand-new',
+    })
+    const settledSameKey = makeLogRow({
+      id: 'log_pg_1',
+      requestId: 'req_live_same',
+      model: 'model-live-existing',
+      statusCode: 200,
+      in_flight: false,
+      _live: null,
+    })
+    mockState.infiniteResult = {
+      data: {
+        pages: [
+          {
+            logs: [newTop, settledSameKey, oldRow],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+      },
+      error: null,
+      isLoading: false,
+      isPlaceholderData: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+
+    // rAF 批量 flush 后仅新顶部行带入场动画标记。
+    vi.advanceTimersByTime(16)
+    const duringEnter = stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+
+    expect(duringEnter.html.match(/data-log-entering="true"/g)).toHaveLength(1)
+    expect(duringEnter.html.match(/animate-log-row-enter/g)).toHaveLength(1)
+
+    // 校验外层虚拟定位壳（含 transform: translateY）与内层 animate-log-row-enter 严格分离。
+    const outerShells = findAllElements(
+      duringEnter.tree,
+      (el) =>
+        el.props.role === 'presentation' &&
+        typeof el.props.style === 'object' &&
+        el.props.style !== null
+    )
+    expect(outerShells).toHaveLength(3)
+    for (const shell of outerShells) {
+      const styleObj = shell.props.style as { transform?: string }
+      expect(styleObj.transform).toContain('translateY(')
+      expect(String(shell.props.className ?? '')).not.toContain(
+        'animate-log-row-enter'
+      )
+    }
+
+    const rowNodes = findAllElements(
+      duringEnter.tree,
+      (el) => el.props['data-logs-row'] === ''
+    )
+    expect(rowNodes).toHaveLength(3)
+    expect(rowNodes[0].props['data-log-entering']).toBe('true')
+    expect(String(rowNodes[0].props.className)).toContain(
+      'animate-log-row-enter'
+    )
+    expect(rowNodes[1].props['data-log-entering']).toBeUndefined()
+    expect(String(rowNodes[1].props.className)).not.toContain(
+      'animate-log-row-enter'
+    )
+    expect(rowNodes[2].props['data-log-entering']).toBeUndefined()
+
+    // 动画过期（220ms）后自动清除入场标记，再次渲染不重播。
+    vi.advanceTimersByTime(220)
+    const afterExpiry = stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    expect(afterExpiry.html).not.toContain('data-log-entering="true"')
+    expect(afterExpiry.html).not.toContain('animate-log-row-enter')
+
+    // 同一批超出 20 条新行时，仅前 20 条加动画标记。
+    const burst = Array.from({ length: 25 }, (_, i) =>
+      makeLogRow({ id: `burst_${i}`, requestId: `req_burst_${i}` })
+    )
+    mockState.infiniteResult = {
+      data: {
+        pages: [
+          {
+            logs: [...burst, newTop, settledSameKey, oldRow],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+      },
+      error: null,
+      isLoading: false,
+      isPlaceholderData: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    vi.advanceTimersByTime(16)
+    const burstEnter = stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    expect(burstEnter.html.match(/data-log-entering="true"/g)).toHaveLength(20)
+
+    vi.advanceTimersByTime(220)
+    const burstExpired = stepTable(harness, {
+      filters: {},
+      autoRefreshEnabled: true,
+      onOpenDetail: () => {},
+    })
+    expect(burstExpired.html).not.toContain('data-log-entering="true"')
+    unmountTableHarness(harness)
+  })
+
+  it('shows N new logs banner when scrolled down without mutating list, merges snapshot on click and scrolls to top, and clears on filter change', async () => {
+    setupBrowserTimersStub()
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const harness = createStatefulTableHarness()
+    const oldRow = makeLogRow({ id: 'log_old', requestId: 'req_scroll_old' })
+    const new1 = makeLogRow({ id: 'log_new_1', requestId: 'req_scroll_new_1' })
+    const new2 = makeLogRow({ id: 'log_new_2', requestId: 'req_scroll_new_2' })
+
+    const baseKey = usageLogsBatchQueryOptions({
+      filters: {},
+      pollMs: 5000,
+      shouldPoll: () => false,
+    }).queryKey
+    qc.setQueryData<InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>>(
+      baseKey,
+      {
+        pages: [{ logs: [oldRow], nextCursor: null, hasMore: false }],
+        pageParams: [null],
+      }
+    )
+
+    const syncInfiniteFromCache = (filters: Record<string, unknown>) => {
+      const key = usageLogsBatchQueryOptions({
+        filters,
+        pollMs: 5000,
+        shouldPoll: () => false,
+      }).queryKey
+      const cached =
+        qc.getQueryData<
+          InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+        >(key)
+      mockState.infiniteResult = {
+        data: cached ?? {
+          pages: [{ logs: [], nextCursor: null, hasMore: false }],
+          pageParams: [null],
+        },
+        error: null,
+        isLoading: false,
+        isPlaceholderData: false,
+        hasNextPage: false,
+        isFetchingNextPage: false,
+        fetchNextPage: () => {},
+      }
+    }
+
+    // 1. 顶部初始化基线。
+    mockState.showScrollToTop = false
+    syncInfiniteFromCache({})
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+
+    // 2. 用户向下滚动后，探测到 2 条新日志，展示按钮但不改动当前缓存列表。
+    mockState.showScrollToTop = true
+    const apiSpy = vi.spyOn(apiModule, 'api').mockResolvedValue({
+      logs: [new2, new1, oldRow],
+      nextCursor: null,
+      hasMore: false,
+    })
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(apiSpy).toHaveBeenCalledTimes(1)
+    expect(
+      qc
+        .getQueryData<
+          InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+        >(baseKey)
+        ?.pages[0]?.logs.map((r) => r.requestId)
+    ).toEqual(['req_scroll_old'])
+
+    const bannerStep = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    expect(bannerStep.html).toContain('aria-live="polite"')
+    expect(bannerStep.html).toContain('data-new-logs-banner=""')
+    expect(bannerStep.html).toContain('2 条新日志')
+
+    // 3. 点击「2 条新日志」按钮：复用暂存快照直接合并（不重发请求），清空计数并回到顶部。
+    const bannerBtn = findElement(
+      bannerStep.tree,
+      (el) => el.props['data-new-logs-banner'] === ''
+    )
+    expect(bannerBtn).toBeDefined()
+    ;(bannerBtn!.props.onClick as () => void)()
+
+    expect(apiSpy).toHaveBeenCalledTimes(1)
+    expect(mockState.scrollToTopSpy).toHaveBeenCalledTimes(1)
+    expect(
+      qc
+        .getQueryData<
+          InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+        >(baseKey)
+        ?.pages[0]?.logs.map((r) => r.requestId)
+    ).toEqual(['req_scroll_new_2', 'req_scroll_new_1', 'req_scroll_old'])
+
+    mockState.showScrollToTop = false
+    syncInfiniteFromCache({})
+    const afterClick = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    expect(afterClick.html).not.toContain('data-new-logs-banner=""')
+
+    // 点击合并展开的新顶部行应播放一次入场动画并在 220ms 后清除。
+    vi.advanceTimersByTime(16)
+    const enteringStep = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    expect(enteringStep.html.match(/data-log-entering="true"/g)).toHaveLength(2)
+    vi.advanceTimersByTime(220)
+
+    // 4. 再次向下滚动并探测到 1 条新日志后切换筛选条件：立即清空待看计数且不串入新筛选。
+    const new3 = makeLogRow({ id: 'log_new_3', requestId: 'req_scroll_new_3' })
+    apiSpy.mockResolvedValue({
+      logs: [new3, new2, new1, oldRow],
+      nextCursor: null,
+      hasMore: false,
+    })
+    mockState.showScrollToTop = true
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+
+    const secondBanner = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    expect(secondBanner.html).toContain('1 条新日志')
+
+    const filteredKey = usageLogsBatchQueryOptions({
+      filters: { model: 'claude' },
+      pollMs: 5000,
+      shouldPoll: () => false,
+    }).queryKey
+    const filteredRow = makeLogRow({
+      id: 'log_filtered',
+      requestId: 'req_filtered_only',
+    })
+    qc.setQueryData<InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>>(
+      filteredKey,
+      {
+        pages: [{ logs: [filteredRow], nextCursor: null, hasMore: false }],
+        pageParams: [null],
+      }
+    )
+    mockState.showScrollToTop = false
+    syncInfiniteFromCache({ model: 'claude' })
+    const afterFilterSwitch = stepTable(
+      harness,
+      {
+        filters: { model: 'claude' },
+        autoRefreshEnabled: true,
+        onOpenDetail: () => {},
+      },
+      qc
+    )
+    expect(afterFilterSwitch.html).not.toContain('data-new-logs-banner=""')
+    expect(
+      qc
+        .getQueryData<
+          InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+        >(filteredKey)
+        ?.pages[0]?.logs.map((r) => r.requestId)
+    ).toEqual(['req_filtered_only'])
+
+    // 5. 手动滚回顶部（不点击提示条）：也应立即合并暂存快照并清空提示条。
+    const new4 = makeLogRow({ id: 'log_new_4', requestId: 'req_scroll_new_4' })
+    apiSpy.mockResolvedValue({
+      logs: [new4, filteredRow],
+      nextCursor: null,
+      hasMore: false,
+    })
+    mockState.showScrollToTop = true
+    stepTable(
+      harness,
+      {
+        filters: { model: 'claude' },
+        autoRefreshEnabled: true,
+        onOpenDetail: () => {},
+      },
+      qc
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+
+    const manualPending = stepTable(
+      harness,
+      {
+        filters: { model: 'claude' },
+        autoRefreshEnabled: true,
+        onOpenDetail: () => {},
+      },
+      qc
+    )
+    expect(manualPending.html).toContain('1 条新日志')
+
+    mockState.showScrollToTop = false
+    stepTable(
+      harness,
+      {
+        filters: { model: 'claude' },
+        autoRefreshEnabled: true,
+        onOpenDetail: () => {},
+      },
+      qc
+    )
+    expect(
+      qc
+        .getQueryData<
+          InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+        >(filteredKey)
+        ?.pages[0]?.logs.map((r) => r.requestId)
+    ).toEqual(['req_scroll_new_4', 'req_filtered_only'])
+    syncInfiniteFromCache({ model: 'claude' })
+    const afterManualTop = stepTable(
+      harness,
+      {
+        filters: { model: 'claude' },
+        autoRefreshEnabled: true,
+        onOpenDetail: () => {},
+      },
+      qc
+    )
+    expect(afterManualTop.html).not.toContain('data-new-logs-banner=""')
+
+    apiSpy.mockRestore()
+    unmountTableHarness(harness)
   })
 })
