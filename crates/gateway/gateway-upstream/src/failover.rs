@@ -1035,6 +1035,16 @@ pub(crate) fn extract_rejected_betas_from_error_body(
     found
 }
 
+/// The `account_session_key` of slot `vm_id`'s Codex node right now: the account a passive
+/// reading of this response belongs to (the quota merge rule keys on it).
+fn codex_node_account_key(engine: &SchedulerEngine, vm_id: &str) -> CompactString {
+    engine
+        .config_snapshot()
+        .get_node(&format!("codex_vm:{vm_id}"))
+        .and_then(|n| n.account_session_key.clone())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod keep_session_home_tests {
     use super::*;
@@ -1168,14 +1178,4 @@ mod keep_session_home_tests {
         );
         assert_eq!(parsed["error"]["details"]["attempt_count"], 3);
     }
-}
-
-/// The `account_session_key` of slot `vm_id`'s Codex node right now: the account a passive
-/// reading of this response belongs to (the quota merge rule keys on it).
-fn codex_node_account_key(engine: &SchedulerEngine, vm_id: &str) -> CompactString {
-    engine
-        .config_snapshot()
-        .get_node(&format!("codex_vm:{vm_id}"))
-        .and_then(|n| n.account_session_key.clone())
-        .unwrap_or_default()
 }
