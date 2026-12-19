@@ -514,3 +514,9 @@ async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_risk_store() {
     failover_and_routing::upstream_400_copy_distinguishes_unblocked_from_timed_out_risk_store()
         .await;
 }
+
+#[tokio::test]
+async fn codex_billing_canonicalizes_openai_usage_account_and_fast_alias_priority() {
+    billing_crag_and_audit::codex_billing_canonicalizes_openai_usage_account_and_fast_alias_priority()
+        .await;
+}
