@@ -114,6 +114,7 @@ export function startUsageLogsStream(
   let attemptReader: ReadableStreamDefaultReader<Uint8Array> | null = null
   let consecutiveFailures = 0
   let downgradedToPolling = false
+  let explicitFallback = false
   let stopped = false
 
   const fetcher = options.fetcher ?? panelFetch
@@ -207,6 +208,7 @@ export function startUsageLogsStream(
         cursor = ''
         cursorEpoch += 1
         downgradedToPolling = false
+        explicitFallback = false
         options.onSnapshotRequired()
         options.onStatus('reconnecting')
         retryOverrideMs = RETRY_409_MS
@@ -214,17 +216,20 @@ export function startUsageLogsStream(
       }
       if (res.status === 401 || res.status === 403) {
         fatal = true
+        explicitFallback = true
         options.onStatus('polling', `无权访问日志流 (${res.status})`)
         return
       }
       if (res.status === 404) {
         consecutiveFailures++
         downgradedToPolling = true
+        explicitFallback = true
         options.onStatus('polling', '日志流端点尚未启用 (404)')
         return
       }
       if (res.status === 503) {
         downgradedToPolling = true
+        explicitFallback = true
         options.onStatus('polling', '日志流暂不可用 (503)')
         retryOverrideMs = RETRY_503_MS
         return
@@ -232,11 +237,15 @@ export function startUsageLogsStream(
       if (!res.ok || !res.body) {
         consecutiveFailures++
         if (consecutiveFailures >= 2) downgradedToPolling = true
-        options.onStatus(
+        const status =
           consecutiveFailures >= 2 || downgradedToPolling
             ? 'polling'
-            : 'reconnecting',
-          `HTTP ${res.status}`
+            : 'reconnecting'
+        options.onStatus(
+          status,
+          status === 'polling' && !explicitFallback
+            ? `transient:HTTP ${res.status}`
+            : `HTTP ${res.status}`
         )
         return
       }
@@ -255,6 +264,7 @@ export function startUsageLogsStream(
         receivedFrame = true
         consecutiveFailures = 0
         downgradedToPolling = false
+        explicitFallback = false
         options.onConnected?.({ resumed })
         options.onStatus('live')
       }
@@ -284,6 +294,7 @@ export function startUsageLogsStream(
             receivedFrame = true
             consecutiveFailures = 0
             downgradedToPolling = false
+            explicitFallback = false
             if (!connectedNotified) {
               notifyConnectedAndLive()
             }
@@ -394,10 +405,15 @@ export function startUsageLogsStream(
           consecutiveFailures++
           if (consecutiveFailures >= 2) downgradedToPolling = true
         }
-        options.onStatus(
+        const status =
           consecutiveFailures >= 2 || downgradedToPolling
             ? 'polling'
             : 'reconnecting'
+        options.onStatus(
+          status,
+          status === 'polling' && !explicitFallback
+            ? 'transient:eof'
+            : undefined
         )
       }
     } catch {
@@ -408,10 +424,15 @@ export function startUsageLogsStream(
           consecutiveFailures++
           if (consecutiveFailures >= 2) downgradedToPolling = true
         }
-        options.onStatus(
+        const status =
           consecutiveFailures >= 2 || downgradedToPolling
             ? 'polling'
             : 'reconnecting'
+        options.onStatus(
+          status,
+          status === 'polling' && !explicitFallback
+            ? 'transient:network'
+            : undefined
         )
       }
     } finally {

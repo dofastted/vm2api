@@ -11,7 +11,7 @@ import type {
 } from '@/types/panel-usage-logs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MAX_PAUSED_BUFFER, HIDDEN_DISCONNECT_MS } from './live-merge'
-import { startUsageLogsStream } from './live-stream'
+import { startUsageLogsStream, type LiveLogsStatus } from './live-stream'
 import {
   USAGE_LOGS_BATCH_QUERY_KEY,
   mergeFirstUsageLogsPage,
@@ -1155,5 +1155,73 @@ describe('useLiveUsageLogs real QueryClient + simulated stream (Round-2)', () =>
     expect(subscribedFilters).toEqual([{ model: 'm1' }, { model: 'm2' }])
 
     hook.unmount()
+  })
+
+  it('Round-7: transient network failures under 45s stay reconnecting without early polling fallback', async () => {
+    vi.useFakeTimers()
+    try {
+      const qc = createRealQueryClient()
+      const key = [...USAGE_LOGS_BATCH_QUERY_KEY, {}] as const
+      qc.setQueryData<
+        InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+      >(key, {
+        pages: [
+          {
+            logs: [makeRow('log_seed', '2026-12-19T10:00:00.000Z')],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+        pageParams: [null],
+      })
+
+      let onStatus!: (status: LiveLogsStatus, reason?: string) => void
+      const startStream = vi.fn((opts) => {
+        onStatus = opts.onStatus
+        opts.onStatus('live')
+        return () => {}
+      })
+
+      const el = createFakeScrollEl()
+      const hook = mountHook({
+        filters: {},
+        enabled: true,
+        snapshotReady: true,
+        queryKey: key,
+        scrollRef: { current: el },
+        detailOpen: false,
+        startStream,
+      })
+
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(hook.current.status).toBe('live')
+      expect(hook.current.pollingFallback).toBe(false)
+
+      // 10s transient network outage: even after consecutive failures emit
+      // transient polling status from live-stream, hook must stay reconnecting
+      // and keep pollingFallback=false until the 45s cumulative threshold.
+      onStatus('reconnecting')
+      await vi.advanceTimersByTimeAsync(2000)
+      onStatus('polling', 'transient:network')
+      await vi.advanceTimersByTimeAsync(8000)
+      expect(hook.current.status).toBe('reconnecting')
+      expect(hook.current.pollingFallback).toBe(false)
+
+      // Recovery at 10s returns to live without ever entering polling fallback.
+      onStatus('live')
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(hook.current.status).toBe('live')
+      expect(hook.current.pollingFallback).toBe(false)
+
+      // Sustained transient outage past 45s DOES activate pollingFallback.
+      onStatus('polling', 'transient:network')
+      await vi.advanceTimersByTimeAsync(45_000)
+      expect(hook.current.status).toBe('polling')
+      expect(hook.current.pollingFallback).toBe(true)
+
+      hook.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -1547,12 +1547,17 @@ export function useLiveUsageLogs(
       initialCursor: cursorRef.current || undefined,
       getCursor: () => cursorRef.current || undefined,
       signal: controller.signal,
-      onStatus: (nextStatus) => {
+      onStatus: (nextStatus, reason) => {
         if (controller.signal.aborted || unmountedRef.current) return
-        streamStatusRef.current = nextStatus
-        setStreamStatus(nextStatus)
+        // 瞬时网络/传输异常由 45s 非 confirmed-live 累计超时统一决策降级，不因短断网提前进入轮询。
+        const effectiveStatus: LiveLogsStatus =
+          nextStatus === 'polling' && reason?.startsWith('transient:')
+            ? 'reconnecting'
+            : nextStatus
+        streamStatusRef.current = effectiveStatus
+        setStreamStatus(effectiveStatus)
         if (
-          nextStatus === 'polling' &&
+          effectiveStatus === 'polling' &&
           recoveringToSinglePageRef.current &&
           !snapshotAbortRef.current &&
           !snapshotRetryTimerRef.current
