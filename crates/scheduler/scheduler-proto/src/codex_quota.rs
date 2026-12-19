@@ -8,9 +8,9 @@
 //! - **Key = (account key, window, field).** A window is identified by its length
 //!   (`window_minutes`: 300 = 5h, 10080 = 7d), never by the `primary` / `secondary` role it was
 //!   filed under. Credits are a field of their own.
-//! - **Each value carries its own sample time**; a value replaces the held one only when it was
-//!   sampled strictly later. A tie keeps the held value except for ordered traffic frames:
-//!   an opening header and multiple later frames can all arrive in the same millisecond.
+//! - **Each value carries its own sample time**. Newer wins. At the same millisecond a probe or
+//!   control-plane replay keeps the held field, while ordered passive frames win in arrival order.
+//!   Only the runtime row includes those frames, so its committed field wins a tie with disk.
 //! - **Missing means no information**, not zero: a field the incoming reading does not carry
 //!   keeps the held value.
 //! - **An account change resets**: the held fields of another account are dropped, a field the
@@ -331,7 +331,8 @@ pub fn merge_fields<T>(
 
 /// Pick, field by field, the newest of several held readings (the restart / promotion seed over
 /// vm.json and the runtime row). Readings of an account other than `account` (when given) are
-/// skipped; a tie keeps the earlier source.
+/// skipped. Pass disk first and the committed runtime row last, since the latter also receives
+/// ordered traffic frames. A deferred seed is itself a replay against the live node.
 pub fn newest_fields<T: Clone>(
     sources: &[&QuotaFields<T>],
     account: Option<&str>,
@@ -350,10 +351,9 @@ pub fn newest_fields<T: Clone>(
         for f in QuotaField::ALL {
             let Some(cand) = src.get(f) else { continue };
             let rank = cand.at.map(|at| held_rank(at, now_ms));
-            if out
-                .get(f)
-                .is_none_or(|best| incoming_wins(rank, Some(best.at.unwrap_or(0)), now_ms))
-            {
+            if out.get(f).is_none_or(|best| {
+                SampleOrder::PassiveFrame.accepts(rank, Some(best.at.unwrap_or(0)), now_ms)
+            }) {
                 out.set(f, Some(cand.clone()));
             }
         }
