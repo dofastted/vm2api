@@ -700,3 +700,48 @@ impl VmStore {
             .unwrap_or(false)
     }
 }
+
+/// Serialize `vms/active.json` activation, deactivation, and D3 stale-pointer cleanup (`P1-6 / N2`)
+/// across both in-process threads (via [`with_record_lock`]) and concurrent processes (via OS
+/// `flock(LOCK_EX)` on sibling `.active.json.lock`).
+pub fn with_active_pointer_lock<R>(
+    active_path: &str,
+    f: impl FnOnce(&Path) -> R,
+) -> Result<R, String> {
+    use std::os::fd::AsRawFd;
+    with_record_lock(active_path, || {
+        let active = Path::new(active_path);
+        let parent = active
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("active_pointer_lock_dir_failed: {}: {e}", parent.display()))?;
+        let lock_path = parent.join(".active.json.lock");
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                format!(
+                    "active_pointer_lock_open_failed: {}: {e}",
+                    lock_path.display()
+                )
+            })?;
+        // Acquire blocking exclusive flock (serialized across processes; unlocked automatically on Drop).
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "active_pointer_flock_failed: {}: {err}",
+                lock_path.display()
+            ));
+        }
+        let out = f(active);
+        let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
+        drop(lock_file);
+        Ok(out)
+    })
+}

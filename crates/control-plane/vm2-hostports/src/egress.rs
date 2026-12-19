@@ -153,11 +153,23 @@ impl EgressDocker for EngineEgressDocker {
     async fn network_inspect(&self, name: &str) -> Result<Option<NetworkView>, DockerError> {
         match self.0.inspect_network(name).await {
             Ok(Some(doc)) => {
+                let driver = s(doc.get("Driver"));
                 let view = network_view(&doc);
-                if view.name.trim().is_empty() {
+                if view.name.trim().is_empty() || driver.trim().is_empty() {
                     return Err(DockerError::Api {
                         status: 502,
-                        message: format!("malformed network inspect for {name}: empty Name"),
+                        message: format!(
+                            "malformed network inspect for {name}: missing Name or Driver"
+                        ),
+                    });
+                }
+                if view.name != name {
+                    return Err(DockerError::Api {
+                        status: 502,
+                        message: format!(
+                            "mismatched network inspect for {name}: got Name={}",
+                            view.name
+                        ),
                     });
                 }
                 Ok(Some(view))

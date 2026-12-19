@@ -1522,13 +1522,17 @@ impl<C: DockerConnector> Engine<C> {
                     .get("Name")
                     .and_then(JsValue::as_str)
                     .is_some_and(|s| !s.trim().is_empty());
-                id_ok && name_ok
+                let driver_ok = obj
+                    .get("Driver")
+                    .and_then(JsValue::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                id_ok && name_ok && driver_ok
             });
             if !valid {
                 return Err(EngineError {
                     status: 502,
                     code: "docker_invalid_json",
-                    message: "docker GET /networks entry missing non-empty Id/Name".into(),
+                    message: "docker GET /networks entry missing non-empty Id/Name/Driver".into(),
                     http_status: Some(res.status),
                 });
             }
@@ -1538,7 +1542,8 @@ impl<C: DockerConnector> Engine<C> {
 
     /// `inspectNetworkOrNull`.
     /// P1-2 (P1-B): Return `Ok(None)` ONLY on HTTP 404; fail closed with `Err` on HTTP 200 with
-    /// malformed, non-object, or structurally invalid JSON (e.g. `{}` missing `Id`/`Name`).
+    /// malformed, non-object, incomplete (`{Id, Name}` without `Driver`, or owned `kin-eg-*`
+    /// missing `Options["com.docker.network.bridge.name"]`), or identity-mismatched JSON!
     pub async fn inspect_network(&self, name: &str) -> Result<Option<JsValue>, EngineError> {
         let path = format!("/networks/{}", encode_uri_component(name));
         let res = self
@@ -1552,19 +1557,40 @@ impl<C: DockerConnector> Engine<C> {
         }
         match res.json() {
             Some(v @ JsValue::Object(_)) => {
-                let id_ok = v
+                let id_str = v
                     .get("Id")
                     .and_then(JsValue::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-                let name_ok = v
+                    .map(str::trim)
+                    .unwrap_or("");
+                let name_str = v
                     .get("Name")
                     .and_then(JsValue::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-                if !id_ok || !name_ok {
+                    .map(str::trim)
+                    .unwrap_or("");
+                let driver_str = v
+                    .get("Driver")
+                    .and_then(JsValue::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if id_str.is_empty() || name_str.is_empty() || driver_str.is_empty() {
                     return Err(EngineError {
                         status: 502,
                         code: "docker_invalid_json",
-                        message: format!("docker GET {path} object missing non-empty Id/Name"),
+                        message: format!(
+                            "docker GET {path} object missing non-empty Id/Name/Driver"
+                        ),
+                        http_status: Some(res.status),
+                    });
+                }
+                let identity_matches =
+                    name_str == name || id_str == name || id_str.starts_with(name);
+                if !identity_matches {
+                    return Err(EngineError {
+                        status: 502,
+                        code: "docker_invalid_json",
+                        message: format!(
+                            "docker GET {path} identity mismatch: got Name={name_str}, Id={id_str}"
+                        ),
                         http_status: Some(res.status),
                     });
                 }
@@ -1881,7 +1907,7 @@ mod p1_2_network_json_tests {
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         let srv = tokio::spawn(async move {
             let mut list_calls = 0usize;
-            for _ in 0..5 {
+            for _ in 0..7 {
                 let Ok((mut s, _)) = listener.accept().await else {
                     break;
                 };
@@ -1891,8 +1917,17 @@ mod p1_2_network_json_tests {
                 let (status, body) = if req.starts_with("GET /networks/kin-eg-bad ") {
                     ("200 OK", "{not-valid-json")
                 } else if req.starts_with("GET /networks/kin-eg-empty ") {
-                    // Valid JSON object `{}` missing Id/Name!
+                    // Valid JSON object `{}` missing Id/Name/Driver!
                     ("200 OK", "{}")
+                } else if req.starts_with("GET /networks/kin-eg-px-live ") {
+                    // Valid JSON `{Id, Name}` without Driver or bridge!
+                    ("200 OK", r#"{"Id":"net-1","Name":"kin-eg-px-live"}"#)
+                } else if req.starts_with("GET /networks/kin-eg-mismatch ") {
+                    // Inspect returns a DIFFERENT network Name/Id than requested!
+                    (
+                        "200 OK",
+                        r#"{"Id":"net-other","Name":"kin-eg-other","Driver":"bridge","Options":{"com.docker.network.bridge.name":"kegother"}}"#,
+                    )
                 } else if req.starts_with("GET /networks/kin-eg-404 ") {
                     ("404 Not Found", "{\"message\":\"no such network\"}")
                 } else {
@@ -1901,7 +1936,7 @@ mod p1_2_network_json_tests {
                         // HTTP 200 returning a JSON object instead of an array!
                         ("200 OK", "{\"unexpected\":\"object\"}")
                     } else {
-                        // Valid JSON array containing unnamed object `[{}]`!
+                        // Valid JSON array containing unnamed/driverless object `[{}]`!
                         ("200 OK", "[{}]")
                     }
                 };
@@ -1937,6 +1972,18 @@ mod p1_2_network_json_tests {
             .await
             .expect_err("200 {} /networks/<name> must return Err, never empty NetworkView");
         assert_eq!(err_empty_insp.code, "docker_invalid_json");
+
+        let err_partial = eng
+            .inspect_network("kin-eg-px-live")
+            .await
+            .expect_err("200 {Id,Name} without Driver/bridge must return Err");
+        assert_eq!(err_partial.code, "docker_invalid_json");
+
+        let err_mismatch = eng
+            .inspect_network("kin-eg-mismatch")
+            .await
+            .expect_err("200 inspect returning wrong Name/Id must return Err");
+        assert_eq!(err_mismatch.code, "docker_invalid_json");
 
         let ok_404 = eng
             .inspect_network("kin-eg-404")

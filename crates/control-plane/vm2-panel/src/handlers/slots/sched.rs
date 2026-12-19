@@ -565,11 +565,20 @@ pub async fn activate(
     let text = vm2_slot::jscompat_local::json::stringify_pretty(
         &vm2_slot::json_bridge::from_serde(&json!({ "active_vm": id, "updated_at": at })),
     );
-    if vm2_slot::vm_file::write_atomic_text(&active_path(&lc), &text, None).is_err() {
+    let path = active_path(&lc);
+    // P1-6 (N2): Hold shared `active.json` pointer lock across atomic write AND runtime notification
+    // so concurrent D3 stale-pointer cleanup can never race and remove a newly activated live slot.
+    let write_ok = vm2_slot::vm_file::with_active_pointer_lock(&path, |_| {
+        if vm2_slot::vm_file::write_atomic_text(&path, &text, None).is_err() {
+            return false;
+        }
+        if let Some(r) = svc.sched_runtime.as_ref() {
+            r.active_changed(Some(&id));
+        }
+        true
+    });
+    if !matches!(write_ok, Ok(true)) {
         return crate::response::internal_error();
-    }
-    if let Some(r) = svc.sched_runtime.as_ref() {
-        r.active_changed(Some(&id));
     }
     json(
         StatusCode::OK,
@@ -590,15 +599,22 @@ pub async fn deactivate(
     if !lc.deps.store.exists(&id) {
         return vm_not_found_make();
     }
-    if active_id(&lc).as_deref() == Some(id.as_str()) {
-        let _ = std::fs::remove_file(active_path(&lc));
-        if let Some(r) = svc.sched_runtime.as_ref() {
-            r.active_changed(None);
+    let path = active_path(&lc);
+    let cur = match vm2_slot::vm_file::with_active_pointer_lock(&path, |_| {
+        if active_id(&lc).as_deref() == Some(id.as_str()) {
+            let _ = std::fs::remove_file(&path);
+            if let Some(r) = svc.sched_runtime.as_ref() {
+                r.active_changed(None);
+            }
         }
-    }
+        active_id(&lc)
+    }) {
+        Ok(v) => v,
+        Err(_) => return crate::response::internal_error(),
+    };
     json(
         StatusCode::OK,
-        &json!({ "ok": true, "data": { "ok": true, "active_vm": active_id(&lc) } }),
+        &json!({ "ok": true, "data": { "ok": true, "active_vm": cur } }),
     )
 }
 

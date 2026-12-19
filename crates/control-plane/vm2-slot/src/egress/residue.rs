@@ -366,10 +366,16 @@ pub async fn scan_residue<D: EgressDocker, H: HostNet>(
             let mut ok = !names.iter().any(|n| n.trim().is_empty());
             for n in names.iter().filter(|n| network_owned(n)) {
                 match docker.network_inspect(n).await {
-                    Ok(Some(v)) if !v.name.trim().is_empty() => views.push(v),
-                    // P1-2 (P1-B): A listed network returning None, Err, or an empty-name object
-                    // leaves the network inventory incomplete; mark `ok = false` so dependent
-                    // bridges/iptables/rundirs are NEVER classified as orphaned!
+                    Ok(Some(v))
+                        if v.name == *n
+                            && (!v.name.starts_with("kin-eg-") || !v.bridge.trim().is_empty()) =>
+                    {
+                        views.push(v);
+                    }
+                    // P1-2 (P1-B): A listed owned network returning None, Err, a mismatched Name,
+                    // or an owned `kin-eg-*` view missing its bridge name leaves network inventory
+                    // incomplete; mark `ok = false` so dependent bridges/iptables/rundirs are
+                    // NEVER classified as orphaned!
                     Ok(Some(_)) | Ok(None) | Err(_) => ok = false,
                 }
             }
@@ -821,6 +827,125 @@ mod p1_b_tests {
         );
         assert!(residue_items(&scan2d, true).is_empty());
         assert!(cleanup_plan(&scan2d, true).is_empty());
+
+        // 2e. P1-2 (Round 7): Owned `kin-eg-px-live` returning `{Id, Name}` without bridge MUST
+        // populate `unavailable` and NEVER put `keglive123` or `KEGlive123` in the cleanup plan!
+        let d_missing_bridge = StubDocker {
+            inner: MemoryDocker::new(),
+            fail_names: false,
+            fail_inspect: false,
+            names: vec!["kin-eg-px-live".into()],
+            views: vec![NetworkView {
+                name: "kin-eg-px-live".into(),
+                bridge: String::new(), // missing bridge!
+                label_proxy: "px-live".into(),
+                ..Default::default()
+            }],
+        };
+        let scan2e = scan_residue(
+            tmp.to_str().unwrap(),
+            &d_missing_bridge,
+            &StubHostNet,
+            &live,
+        )
+        .await;
+        assert!(
+            scan2e.unavailable.contains(&"network"),
+            "owned kin-eg-* network missing bridge must mark network inventory unavailable"
+        );
+        assert!(residue_items(&scan2e, true).is_empty());
+        assert!(cleanup_plan(&scan2e, true).is_empty());
+
+        // 2f. P1-2 (Round 7): List-vs-inspect identity mismatch (inspect returns a different
+        // network Name than the listed `kin-eg-px-live`) MUST populate `unavailable` and NEVER
+        // put `keglive123` or `KEGlive123` in the cleanup plan!
+        struct MismatchViewDocker(MemoryDocker);
+        impl DockerApi for MismatchViewDocker {
+            async fn inspect(&self, name: &str) -> Result<ContainerDetails, DockerError> {
+                self.0.inspect(name).await
+            }
+            async fn start(&self, name: &str) -> Result<(), DockerError> {
+                self.0.start(name).await
+            }
+            async fn stop(&self, name: &str, timeout_secs: u32) -> Result<(), DockerError> {
+                self.0.stop(name, timeout_secs).await
+            }
+            async fn remove(&self, name: &str, force: bool) -> Result<(), DockerError> {
+                self.0.remove(name, force).await
+            }
+            async fn create(&self, spec: &ContainerSpec) -> Result<String, DockerError> {
+                self.0.create(spec).await
+            }
+            async fn update(&self, name: &str, req: &UpdateRequest) -> Result<(), DockerError> {
+                self.0.update(name, req).await
+            }
+            async fn image_id(&self, image: &str) -> Result<Option<String>, DockerError> {
+                self.0.image_id(image).await
+            }
+            async fn exec(&self, name: &str, req: &ExecRequest) -> Result<ExecOutput, DockerError> {
+                self.0.exec(name, req).await
+            }
+            async fn networks(&self) -> Result<Vec<NetworkInfo>, DockerError> {
+                self.0.networks().await
+            }
+        }
+        impl EgressDocker for MismatchViewDocker {
+            async fn network_inspect(
+                &self,
+                _name: &str,
+            ) -> Result<Option<NetworkView>, DockerError> {
+                Ok(Some(NetworkView {
+                    name: "kin-eg-different".into(),
+                    bridge: "kegdiff123".into(),
+                    ..Default::default()
+                }))
+            }
+            async fn network_subnets(&self) -> Result<Vec<String>, DockerError> {
+                Ok(Vec::new())
+            }
+            async fn network_names(&self) -> Result<Vec<String>, DockerError> {
+                Ok(vec!["kin-eg-px-live".into()])
+            }
+            async fn network_create(&self, _req: &NetworkCreate) -> Result<bool, DockerError> {
+                Ok(true)
+            }
+            async fn network_remove(&self, _name: &str) -> Result<(), DockerError> {
+                Ok(())
+            }
+            async fn network_connect(
+                &self,
+                _network: &str,
+                _container: &str,
+            ) -> Result<(), DockerError> {
+                Ok(())
+            }
+            async fn egress_container(
+                &self,
+                _name: &str,
+            ) -> Result<Option<EgressContainerState>, DockerError> {
+                Ok(None)
+            }
+            async fn run_egress_container(&self, _argv: &[String]) -> Result<(), DockerError> {
+                Ok(())
+            }
+            async fn kill(&self, _name: &str, _signal: &str) -> Result<(), DockerError> {
+                Ok(())
+            }
+            async fn container_image(&self, _name: &str) -> Result<Option<String>, DockerError> {
+                Ok(None)
+            }
+            async fn container_rows(&self) -> Result<Vec<ContainerRow>, DockerError> {
+                Ok(Vec::new())
+            }
+        }
+        let d_mismatch = MismatchViewDocker(MemoryDocker::new());
+        let scan2f = scan_residue(tmp.to_str().unwrap(), &d_mismatch, &StubHostNet, &live).await;
+        assert!(
+            scan2f.unavailable.contains(&"network"),
+            "list-vs-inspect identity mismatch must mark network inventory unavailable"
+        );
+        assert!(residue_items(&scan2f, true).is_empty());
+        assert!(cleanup_plan(&scan2f, true).is_empty());
 
         // 3. Complete Docker scan with an unreferenced rundir under canonical `data/run/egress` DOES report it.
         let orphan_rundir = tmp.join("data/run/egress/px-orphan");

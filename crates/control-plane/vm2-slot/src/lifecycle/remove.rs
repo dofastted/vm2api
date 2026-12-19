@@ -1774,4 +1774,115 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn p2_1_owning_lifecycle_restore_from_trash_races_real_maintain_atomically() {
+        use crate::util::Clock;
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-p21-lc-trash-race-{}-{}",
+            std::process::id(),
+            SystemClock.now_ms()
+        ));
+        let vms = tmp.join("vms");
+        std::fs::create_dir_all(&vms).unwrap();
+        let root = tmp.to_string_lossy().to_string();
+        let clock = Arc::new(SystemClock);
+        let store = Arc::new(VmStore::new(root.clone(), clock.clone()));
+        let trash = Arc::new(SlotTrash::new(root.clone(), clock.clone()));
+        let lc = SlotLifecycle::new(Deps {
+            project_root: root,
+            store: store.clone(),
+            trash: Arc::clone(&trash),
+            runtime: Arc::new(RecreateTestRuntime {
+                fail_seed: AtomicBool::new(false),
+            }),
+            exit: Arc::new(StubExit {
+                store: store.clone(),
+            }),
+            mirror: Arc::new(RecordingMirror {
+                upserts: Mutex::new(Vec::new()),
+            }),
+            events: Arc::new(NoopEvents),
+            scheduler: Arc::new(RecordingScheduler {
+                sticky_deleted: Mutex::new(Vec::new()),
+                inactive: Mutex::new(Vec::new()),
+            }),
+            watchdog: Arc::new(NoopWatchdog),
+            credentials: Arc::new(StubCreds),
+            panel: Arc::new(NoopPanel),
+            identity: Arc::new(ToggleIdentity {
+                fail_pack: AtomicBool::new(false),
+            }),
+            clock,
+            env: SlotEnv::empty(),
+            recover_settle_ms: 0,
+            cluster: None,
+        });
+
+        // Race owning `SlotLifecycle::restore_from_trash` against real `SlotTrash::maintain()`
+        // across 8 expired entries: per-entry coordination lock + shared `SlotExecutor` ensure
+        // either restore wins completely (dir + record both restored) or maintain wins completely
+        // (neither dir nor record restored, zero maintenance errors).
+        for i in 0..8 {
+            let sid = format!("vm-race-p21-{i}");
+            let ename = format!("{sid}.1000.aa{i:02x}");
+            let edir = std::path::PathBuf::from(trash.trash_dir()).join(&ename);
+            std::fs::create_dir_all(edir.join("slot")).unwrap();
+            std::fs::write(edir.join("slot").join("keep"), "ok").unwrap();
+            std::fs::write(
+                edir.join("record.json"),
+                format!(r#"{{"id":"{sid}","name":"r{i}"}}"#),
+            )
+            .unwrap();
+            let meta = crate::trash::TrashEntry {
+                entry: ename.clone(),
+                slot_id: sid.clone(),
+                reason: crate::trash::TrashReason::Delete.as_str().into(),
+                trashed_at_ms: 1_000,
+                expires_at_ms: 2_000,
+                bytes: 16,
+                had_record: true,
+                had_dir: true,
+                actor: "op".into(),
+            };
+            std::fs::write(
+                edir.join("meta.json"),
+                crate::jscompat_local::json::stringify_pretty(&JsValue::Object(meta.to_json())),
+            )
+            .unwrap();
+
+            let lc_c = Arc::clone(&lc);
+            let en_c = ename.clone();
+            let t_c = Arc::clone(&trash);
+            let (r_restore, r_maint) = tokio::join!(
+                async move { lc_c.restore_from_trash(&en_c).await },
+                tokio::task::spawn_blocking(move || t_c.maintain()),
+            );
+            let maint = r_maint.unwrap();
+            assert!(
+                maint.failed.is_empty(),
+                "P2-1: maintain must not fail on concurrent restore: {:?}",
+                maint.failed
+            );
+            let has_rec = vms.join(format!("{sid}.json")).is_file();
+            let has_dir = vms.join(&sid).join("keep").is_file();
+            match r_restore {
+                Ok(_) => {
+                    assert!(
+                        has_rec && has_dir,
+                        "P2-1: winning restore must leave BOTH dir and record intact for {sid}"
+                    );
+                }
+                Err(crate::trash::TrashError::NoSuchEntry(_)) => {
+                    assert!(
+                        !has_rec && !has_dir,
+                        "P2-1: winning maintain must leave NEITHER dir nor record for {sid}"
+                    );
+                }
+                Err(other) => panic!("unexpected restore error for {sid}: {other:?}"),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -375,6 +375,7 @@ struct JudgeInner {
     total_runs: u64,
     last_counts: Map<String, Value>,
     last_error: Option<String>,
+    last_error_count: u64,
 }
 
 pub struct SlotJudge {
@@ -432,6 +433,7 @@ impl SlotJudge {
             "total_runs": g.total_runs,
             "counts": Value::Object(g.last_counts.clone()),
             "last_error": g.last_error,
+            "last_error_count": g.last_error_count,
             "breaker": {
                 "tripped": g.breaker_tripped,
                 "tripped_at": g.breaker_tripped_at,
@@ -610,6 +612,112 @@ impl SlotJudge {
                 "reason": reason,
                 "detail": note,
                 "meta": { "manual": manual },
+            }))
+            .await;
+        json!({ "ok": true, "lifecycle": lc_val })
+    }
+
+    /// Automatic quarantine committed inside the shared slot executor (`P1-5 / N1`):
+    /// re-reads the slot inside `run_exclusive_op` and re-verifies (a) matching pre-check
+    /// generation (`lifecycle.since`), (b) current terminal evidence still holds, and (c) absence
+    /// of any existing quarantine, manual hold, review flag, or retirement before mutating!
+    async fn auto_quarantine_if_eligible(
+        &self,
+        id: &str,
+        expected_since: Option<&str>,
+        live_node: Option<&Value>,
+        reason: &str,
+        note: Option<&str>,
+    ) -> Value {
+        let now = self.now_ms();
+        let now_iso = crate::jscompat_local::iso_from_ms(now);
+        let due_iso = crate::jscompat_local::iso_from_ms(now + RECHECK_AFTER_MS);
+        let commit_res = self
+            .lifecycle
+            .run_exclusive_op(id, || async {
+                let Some(fresh) = self.read_vm(id) else {
+                    return Err(json!({
+                        "ok": false,
+                        "status": 404,
+                        "code": "auto_quarantine_slot_gone",
+                        "skipped": true,
+                        "error": "slot disappeared before auto quarantine",
+                    }));
+                };
+                if is_retiring(&fresh)
+                    || is_quarantined(&fresh)
+                    || is_manual_quarantine(&fresh)
+                    || has_review_flag(&fresh)
+                {
+                    return Err(json!({
+                        "ok": false,
+                        "status": 409,
+                        "code": "auto_quarantine_stale_state",
+                        "skipped": true,
+                        "error": "slot is already quarantined, manually held, under review, or retiring",
+                    }));
+                }
+                let fresh_since = fresh.pointer("/lifecycle/since").and_then(Value::as_str);
+                if fresh_since != expected_since {
+                    return Err(json!({
+                        "ok": false,
+                        "status": 409,
+                        "code": "auto_quarantine_generation_changed",
+                        "skipped": true,
+                        "error": "slot lifecycle generation changed before auto quarantine",
+                    }));
+                }
+                let fresh_verdict = classify_slot(&fresh, live_node);
+                if fresh_verdict.class != "terminal" {
+                    return Err(json!({
+                        "ok": false,
+                        "status": 409,
+                        "code": "auto_quarantine_no_longer_terminal",
+                        "skipped": true,
+                        "error": "slot no longer exhibits terminal evidence",
+                    }));
+                }
+                let eff_reason = fresh_verdict.reason.as_deref().unwrap_or(reason);
+                let eff_note = fresh_verdict.detail.as_deref().or(note);
+                let lc_val = json!({
+                    "state": "quarantined",
+                    "since": now_iso,
+                    "reason": eff_reason,
+                    "manual": false,
+                    "note": eff_note,
+                    "actor": "slot-judge",
+                    "recheck": { "due_at": due_iso },
+                    "evidence": fresh.pointer("/lifecycle/evidence").cloned().unwrap_or_else(|| json!([])),
+                });
+                let lc_js = from_serde(&lc_val);
+                self.patch_vm_checked(id, |rec| {
+                    rec.set("lifecycle", lc_js.clone());
+                    let _ = apply_unschedulable(rec, "quarantined", eff_note.map(JsValue::from), now);
+                    Patch::Mutated
+                })?;
+                Ok((lc_val, eff_reason.to_owned(), eff_note.map(str::to_owned)))
+            })
+            .await;
+        let (lc_val, eff_reason, eff_note) = match commit_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return e,
+            Err(e) => {
+                return json!({
+                    "ok": false,
+                    "status": 409,
+                    "code": "slot_busy",
+                    "error": e.to_string(),
+                });
+            }
+        };
+        self.runtime
+            .record_event(json!({
+                "slotId": id,
+                "eventType": "lifecycle_quarantined",
+                "actor": "slot-judge",
+                "reason": eff_reason,
+                "detail": eff_note,
+                "meta": { "manual": false },
             }))
             .await;
         json!({ "ok": true, "lifecycle": lc_val })
@@ -1112,6 +1220,7 @@ impl SlotJudge {
         let total = ids.len();
         let mut class_counts: Map<String, Value> = Map::new();
         let mut check_budget: usize = MAX_CHECKS_PER_TICK;
+        let mut tick_errors: u64 = 0;
 
         for id in &ids {
             let Some(vm) = self.read_vm(id) else {
@@ -1134,18 +1243,38 @@ impl SlotJudge {
                 }
             }
 
-            if verdict.class == "terminal" && !is_quarantined(&vm) && !is_retiring(&vm) {
+            if verdict.class == "terminal"
+                && !is_quarantined(&vm)
+                && !is_retiring(&vm)
+                && !is_manual_quarantine(&vm)
+                && !has_review_flag(&vm)
+            {
                 let tripped = self.record_incident_and_check_breaker(total, started);
                 if !tripped && auto_quarantine {
-                    let _ = self
-                        .quarantine_with_mode(
+                    let expected_since = vm
+                        .pointer("/lifecycle/since")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let q_res = self
+                        .auto_quarantine_if_eligible(
                             id,
-                            "slot-judge",
+                            expected_since.as_deref(),
+                            live_node,
                             verdict.reason.as_deref().unwrap_or("terminal"),
                             verdict.detail.as_deref(),
-                            false,
                         )
                         .await;
+                    if q_res.get("ok").and_then(Value::as_bool) != Some(true)
+                        && q_res.get("skipped").and_then(Value::as_bool) != Some(true)
+                    {
+                        let err_s = q_res
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("auto_quarantine_failed");
+                        tracing::warn!(slot = %id, error = %err_s, "[slot-judge] automatic quarantine failed");
+                        tick_errors += 1;
+                        tick_error = Some(format!("{id}: auto_quarantine: {err_s}"));
+                    }
                 }
                 continue;
             }
@@ -1200,12 +1329,24 @@ impl SlotJudge {
                             )
                             .await;
                         if rel.get("ok").and_then(Value::as_bool) != Some(true) {
-                            let err_s = rel
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("release_failed");
-                            tracing::warn!(slot = %id, error = %err_s, "[slot-judge] background release failed");
-                            tick_error = Some(format!("{id}: {err_s}"));
+                            let is_stale_skip = matches!(
+                                rel.get("code").and_then(Value::as_str),
+                                Some(
+                                    "not_quarantined"
+                                        | "slot_retiring"
+                                        | "lifecycle_changed"
+                                        | "vm_not_found"
+                                )
+                            );
+                            if !is_stale_skip {
+                                let err_s = rel
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("release_failed");
+                                tracing::warn!(slot = %id, error = %err_s, "[slot-judge] background release failed");
+                                tick_errors += 1;
+                                tick_error = Some(format!("{id}: {err_s}"));
+                            }
                         }
                         continue;
                     }
@@ -1245,13 +1386,22 @@ impl SlotJudge {
                             })
                         })
                         .await;
-                    if let Ok(Err(e)) = patch_out {
-                        let err_s = e
-                            .get("error")
-                            .and_then(Value::as_str)
-                            .unwrap_or("recheck_persist_failed");
-                        tracing::warn!(slot = %id, error = %err_s, "[slot-judge] background recheck persist failed");
-                        tick_error = Some(format!("{id}: {err_s}"));
+                    match patch_out {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            let err_s = e
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("recheck_persist_failed");
+                            tracing::warn!(slot = %id, error = %err_s, "[slot-judge] background recheck persist failed");
+                            tick_errors += 1;
+                            tick_error = Some(format!("{id}: {err_s}"));
+                        }
+                        Err(exec_err) => {
+                            tracing::warn!(slot = %id, error = %exec_err, "[slot-judge] background recheck executor error");
+                            tick_errors += 1;
+                            tick_error = Some(format!("{id}: recheck_executor: {exec_err}"));
+                        }
                     }
                     continue;
                 }
@@ -1325,6 +1475,28 @@ impl SlotJudge {
                         .await;
                     if out.ok {
                         self.inner.lock().auto_retired_ts.push_back(started);
+                    } else {
+                        let is_stale_skip = matches!(
+                            out.code.as_deref(),
+                            Some(
+                                "auto_retire_not_quarantined"
+                                    | "auto_retire_generation_changed"
+                                    | "auto_retire_manual_or_review"
+                                    | "auto_retire_not_account_level"
+                                    | "slot_retiring"
+                                    | "vm_not_found"
+                            )
+                        );
+                        if !is_stale_skip {
+                            let err_s = out
+                                .error
+                                .clone()
+                                .or_else(|| out.code.clone())
+                                .unwrap_or_else(|| "auto_retire_failed".to_owned());
+                            tracing::warn!(slot = %id, error = %err_s, "[slot-judge] automatic retirement failed");
+                            tick_errors += 1;
+                            tick_error = Some(format!("{id}: auto_retire: {err_s}"));
+                        }
                     }
                 } else {
                     self.runtime
@@ -1348,6 +1520,7 @@ impl SlotJudge {
             g.total_runs += 1;
             g.last_counts = class_counts;
             g.last_error = tick_error;
+            g.last_error_count = tick_errors;
         }
         // P2-3 (N6): Drop `running_guard` BEFORE capturing completion `stats()` so
         // `run_once().await["running"]` is `false`!
@@ -2486,6 +2659,115 @@ mod tests {
             );
             let _ = std::fs::remove_file(tmp.join(format!("vms/{sid}.json")));
         }
+
+        // 4. P1-5 (N1): Gate automatic quarantine right at shared executor lock acquisition,
+        // commit an operator manual hold first while holding the executor lock, then let
+        // automatic quarantine acquire the lock -> manual hold (`manual` object + `recheck: null`)
+        // MUST be preserved intact and skipped cleanly (NOT recorded as an error)!
+        settings
+            .set(
+                "slot_lifecycle",
+                &json!({ "judge": { "auto_quarantine": true, "auto_retire": "account_level" } }),
+                "2026-01-01T00:00:00Z",
+            )
+            .await
+            .unwrap();
+        let autoq_id = "vm-autoq-manual-race";
+        std::fs::write(
+            tmp.join(format!("vms/{autoq_id}.json")),
+            serde_json::to_string(&json!({
+                "id": autoq_id,
+                "status": "running",
+                "unschedulable": { "reason": "organization_disabled" },
+                "claude": { "last_error": "organization_disabled" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (hold_entered_tx, hold_entered_rx) = tokio::sync::oneshot::channel();
+        let (hold_release_tx, hold_release_rx) = tokio::sync::oneshot::channel();
+        let lc_hold = lc.clone();
+        let hold_task = tokio::spawn(async move {
+            let lc_inner = lc_hold.clone();
+            let _ = lc_hold
+                .run_exclusive_op(autoq_id, || async move {
+                    let _ = hold_entered_tx.send(());
+                    let _ = hold_release_rx.await;
+                    // Commit operator manual hold while holding the shared executor!
+                    let _ = lc_inner.deps.store.patch(autoq_id, |rec| {
+                        rec.set(
+                            "lifecycle",
+                            from_serde(&json!({
+                                "state": "quarantined",
+                                "since": "2026-01-04T00:00:00Z",
+                                "reason": "manual_quarantine",
+                                "manual": { "by": "admin", "at": "2026-01-04T00:00:00Z", "note": "keep hold" },
+                                "recheck": Value::Null,
+                            })),
+                        );
+                        Patch::Mutated
+                    });
+                })
+                .await;
+        });
+        hold_entered_rx.await.unwrap();
+        let j_autoq = Arc::clone(&judge);
+        let autoq_tick = tokio::spawn(async move { j_autoq.run_once().await });
+        // Yield so `run_once` reads the terminal non-quarantined VM and blocks at `run_exclusive_op`.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !autoq_tick.is_finished(),
+            "auto_quarantine must wait on shared SlotLifecycle executor"
+        );
+        let _ = hold_release_tx.send(());
+        hold_task.await.unwrap();
+        let autoq_stats = autoq_tick.await.unwrap();
+        assert_eq!(autoq_stats["running"], json!(false));
+        assert_eq!(
+            autoq_stats["last_error"],
+            Value::Null,
+            "P1-5/P2-3: expected stale-state skip must NOT pollute last_error: {autoq_stats}"
+        );
+        let after_autoq = judge.read_vm(autoq_id).unwrap();
+        assert!(
+            after_autoq
+                .pointer("/lifecycle/manual")
+                .unwrap()
+                .is_object(),
+            "P1-5/N1: operator manual hold object must be preserved intact: {after_autoq}"
+        );
+        assert_eq!(
+            after_autoq.pointer("/lifecycle/recheck"),
+            Some(&Value::Null),
+            "P1-5/N1: operator manual hold recheck=null must NOT be overwritten: {after_autoq}"
+        );
+        let _ = std::fs::remove_file(tmp.join(format!("vms/{autoq_id}.json")));
+
+        // 5. P2-3 (N7): Injected automatic quarantine write failure MUST be recorded in
+        // `stats.last_error` and `stats.last_error_count`!
+        let wf_id = "vm-autoq-write-fail";
+        std::fs::write(
+            tmp.join(format!("vms/{wf_id}.json")),
+            serde_json::to_string(&json!({
+                "id": wf_id,
+                "status": "running",
+                "unschedulable": { "reason": "organization_disabled" },
+                "claude": { "last_error": "organization_disabled" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        judge.fail_next_patch.store(true, Ordering::Release);
+        let wf_stats = judge.run_once().await;
+        assert_eq!(wf_stats["running"], json!(false));
+        assert!(
+            wf_stats["last_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("injected_lifecycle_patch_failure")),
+            "P2-3/N7: failed automatic quarantine write must surface in stats.last_error: {wf_stats}"
+        );
+        assert_eq!(wf_stats["last_error_count"], json!(1));
+        let _ = std::fs::remove_file(tmp.join(format!("vms/{wf_id}.json")));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

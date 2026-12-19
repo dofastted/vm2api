@@ -226,7 +226,13 @@ async fn pool_delete(
             } }),
         );
     }
-    let deleted = match repo.force_remove(&id, migrate.as_deref()).await {
+    // P1-7 (N3): Pass `force` intent directly into the locked PG transaction so a concurrent
+    // `bind` OR direct legacy `vm_pool_id` reference can NEVER be silently deleted by ordinary
+    // `DELETE` without `force=1` or `migrate_to_pool_id`!
+    let deleted = match repo
+        .remove_with_options(&id, force, migrate.as_deref())
+        .await
+    {
         Ok(c) => c.publish(deps.store.cache().as_ref()),
         Err(e) => return pool_failure(&e, "delete_pool_failed"),
     };

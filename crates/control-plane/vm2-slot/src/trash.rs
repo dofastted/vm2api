@@ -114,7 +114,7 @@ pub struct TrashEntry {
 }
 
 impl TrashEntry {
-    fn to_json(&self) -> JsObject {
+    pub(crate) fn to_json(&self) -> JsObject {
         let mut o = JsObject::new();
         o.set("schema", "vm2-slot-trash/1");
         o.set("entry", self.entry.clone());
@@ -247,6 +247,10 @@ pub struct SlotTrash {
     /// in this process: [`SlotTrash::maintain`] leaves them alone (they look meta-only while the
     /// teardown runs).
     in_flight: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Per-entry coordination locks (`P2-1 / H`) shared between [`Self::restore_with_executor`],
+    /// [`Self::maintain`], and [`Self::purge`] so maintenance sweep can NEVER purge an expired
+    /// entry mid-restore between directory and record restoration!
+    entry_locks: std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<()>>>>,
     /// The `/specs` store root whose `slots/<id>/` pinned copies travel with a deleted slot.
     pinned_specs: Option<std::path::PathBuf>,
 }
@@ -330,8 +334,18 @@ impl SlotTrash {
             project_root: project_root.into(),
             clock,
             in_flight: std::sync::Mutex::default(),
+            entry_locks: std::sync::Mutex::default(),
             pinned_specs: None,
         }
+    }
+
+    fn lock_entry(&self, entry: &str) -> Arc<std::sync::Mutex<()>> {
+        self.entry_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(entry.to_owned())
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new(())))
+            .clone()
     }
 
     fn set_in_flight(&self, entry: &str, on: bool) {
@@ -692,10 +706,14 @@ impl SlotTrash {
     }
 
     /// Put an entry back while holding the target slot's shared [`crate::executor::SlotExecutor`]
-    /// exclusively (`P1-4 / P2-1`), serializing trash restoration against concurrent retirement,
-    /// create, and pending post-trash sweep for the same slot ID, and re-validating entry identity
-    /// and generation after acquiring the exclusive lock.
-    pub async fn restore_with_executor(
+    /// exclusively AND this trash bin's per-entry coordination lock (`P2-1 / H`), serializing
+    /// trash restoration against concurrent retirement, create, post-trash sweep, AND real
+    /// [`Self::maintain`] / [`Self::purge`] on the exact same entry.
+    ///
+    /// Restricted to `pub(crate)`: external callers MUST go through
+    /// [`crate::lifecycle::SlotLifecycle::restore_from_trash`] so the owning lifecycle's executor
+    /// is always used.
+    pub(crate) async fn restore_with_executor(
         &self,
         entry: &str,
         exec: &crate::executor::SlotExecutor,
@@ -722,6 +740,10 @@ impl SlotTrash {
                     "slot executor unavailable for {expected_slot_id}: {e}"
                 )))
             })?;
+        // Coordinate per-entry with `maintain()` and `purge()` so an expired entry can never be
+        // purged mid-restore between directory rename and record rename!
+        let entry_lock = self.lock_entry(entry);
+        let _entry_guard = entry_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.restore_unlocked(
             entry,
             Some((&expected_slot_id, expected_trashed_at_ms, expected_area)),
@@ -952,7 +974,13 @@ impl SlotTrash {
         };
         let mut legacy_mount: Option<bool> = None;
         for l in listed {
+            let entry_lock = self.lock_entry(&l.name);
+            let _entry_guard = entry_lock.lock().unwrap_or_else(|e| e.into_inner());
             let path = jspath::join(&[&self.area_dir(l.area), &l.name]);
+            if !Path::new(&path).exists() {
+                // Restored or purged concurrently while waiting for `entry_lock`.
+                continue;
+            }
             if l.area == TrashArea::Current && self.is_in_flight(&l.name) {
                 // A delete / reset of this process is between prepare and commit.
                 continue;
@@ -1042,6 +1070,8 @@ impl SlotTrash {
 
     /// Delete one entry now (operator "empty this item"), in either area.
     pub fn purge(&self, entry: &str) -> Result<(), TrashError> {
+        let entry_lock = self.lock_entry(entry);
+        let _entry_guard = entry_lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = self
             .entry_path(entry)
             .ok_or_else(|| TrashError::NoSuchEntry(entry.into()))?;
@@ -1144,6 +1174,48 @@ mod p2_1_trash_executor_tests {
             !vms.join("vm-tr-1.json").exists(),
             "swapped trash entry must NOT be restored to vms/"
         );
+
+        // P2-1 (Round 7): Deterministic lock coordination — hold per-entry lock (simulating active
+        // restore), launch real `maintain()` on a blocking thread, assert `maintain()` blocks on
+        // the exact same per-entry lock until released, and finishes with 0 errors!
+        let exp_entry = "vm-tr-exp.1000.beef";
+        let exp_dir = PathBuf::from(trash.trash_dir()).join(exp_entry);
+        fs::create_dir_all(exp_dir.join(SLOT_SUBDIR)).unwrap();
+        fs::write(exp_dir.join(SLOT_SUBDIR).join("marker.txt"), "intact").unwrap();
+        fs::write(
+            exp_dir.join(RECORD_FILE),
+            r#"{"id":"vm-tr-exp","name":"expired-but-restorable"}"#,
+        )
+        .unwrap();
+        let exp_meta = TrashEntry {
+            entry: exp_entry.into(),
+            slot_id: "vm-tr-exp".into(),
+            reason: TrashReason::Delete.as_str().into(),
+            trashed_at_ms: 1_000,
+            expires_at_ms: 2_000, // already expired relative to SystemClock!
+            bytes: 32,
+            had_record: true,
+            had_dir: true,
+            actor: "op".into(),
+        };
+        fs::write(
+            exp_dir.join(META_FILE),
+            jsjson::stringify_pretty(&JsValue::Object(exp_meta.to_json())),
+        )
+        .unwrap();
+
+        let entry_lock = trash.lock_entry(exp_entry);
+        let guard = entry_lock.lock().unwrap();
+        let t_maint = Arc::clone(&trash);
+        let maint_handle = std::thread::spawn(move || t_maint.maintain());
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            !maint_handle.is_finished(),
+            "P2-1: maintain() must coordinate on the same per-entry lock as restore"
+        );
+        drop(guard);
+        let maint_res = maint_handle.join().unwrap();
+        assert!(maint_res.failed.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

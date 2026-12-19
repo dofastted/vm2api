@@ -196,78 +196,85 @@ pub fn verify_deferred_remote_identity(
     Ok(())
 }
 
-/// Pure fail-closed nanosecond directory identity/generation guard for B4 deferred remote cleanup
-/// (`P1-3 / P1-C`) used on BOTH container-present and container-absent branches:
-/// - `mtime_ns == None && ctime_ns == None`: directory already absent -> `Ok(false)`.
-/// - If a directory container-id marker is present and `expected_container_id` is known and differs,
-///   refuses with `409 remote_dir_marker_mismatch`.
-/// - Requires `archived_at_ms == Some(arch_ms)` AND `max(mtime_ns, ctime_ns) <= arch_ms * 1_000_000`
-///   (sub-second nanosecond precision so a same-second `T+900ms` replacement dir vs `T+100ms`
-///   archive is ALWAYS refused with `409 remote_dir_modified_after_archive`!).
-pub fn verify_remote_dir_identity_ns_for_archive(
-    mtime_ns: Option<i128>,
-    ctime_ns: Option<i128>,
-    archived_at_ms: Option<i64>,
-    dir_marker_cid: Option<&str>,
-    expected_container_id: Option<&str>,
-) -> ClusterResult<bool> {
-    let dir_ts_ns = match (mtime_ns, ctime_ns) {
-        (None, None) => return Ok(false),
-        (Some(m), Some(c)) => m.max(c),
-        (Some(m), None) => m,
-        (None, Some(c)) => c,
-    };
-    if let (Some(actual), Some(expected)) = (
-        dir_marker_cid.map(str::trim).filter(|s| !s.is_empty()),
-        expected_container_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-    ) && actual != expected
-    {
-        return Err(ClusterError::new(
-            409,
-            "remote_dir_marker_mismatch",
-            "远端槽目录世代标记与归档容器 ID 不一致，疑似同名复用，拒绝清理",
-        ));
-    }
-    let Some(arch_ms) = archived_at_ms else {
-        return Err(ClusterError::new(
-            409,
-            "remote_dir_identity_unverifiable",
-            "归档缺少精确时间戳，无法确认远端目录未被同名复用，延迟清理",
-        ));
-    };
-    let arch_ns = i128::from(arch_ms).saturating_mul(1_000_000);
-    if dir_ts_ns > arch_ns {
-        return Err(ClusterError::new(
-            409,
-            "remote_dir_modified_after_archive",
-            "远端槽目录修改/变更时间晚于归档时间，疑似同名复用，拒绝清理",
-        ));
-    }
-    Ok(true)
+/// Durable per-slot generation marker written by remote directory creation (`prepare_remote_dir`)
+/// and required by B4 deferred remote cleanup before removing a remote slot directory (`P1-3`).
+pub const REMOTE_SLOT_GEN_FILE: &str = ".kin-slot-gen";
+
+/// Canonical shared per-slot remote flock path used by BOTH slot creation (`prepare_remote_dir` /
+/// `prepare_remote_dir_script`) AND B4 deferred cleanup (`P1-3`).
+pub fn remote_slot_lock_path(dir: &str, vm_id: &str) -> String {
+    let parent = std::path::Path::new(dir)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "/tmp".to_owned());
+    format!("{parent}/.kin-slot-{vm_id}.lock")
 }
 
-/// Build ONE single atomic remote shell script (under a per-slot flock) that verifies sub-second
-/// directory timestamps (`max(st_mtime_ns, st_ctime_ns)` across the slot dir & subdirs), optional
-/// `.kin-slot-container-id` marker, and absence of a recreated live container BEFORE `rm -rf`.
+/// Build the creator-side remote directory preparation script (`P1-3`):
+/// acquires the shared per-slot `flock`, creates the directory layout, and writes the durable
+/// generation marker (`REMOTE_SLOT_GEN_FILE`) atomically inside the lock.
+pub fn build_prepare_remote_dir_script(dir: &str, lock_path: &str, generation: &str) -> String {
+    let d_q = shell_quote(dir);
+    let l_q = shell_quote(lock_path);
+    let gen_q = shell_quote(generation);
+    format!(
+        "set -eu; umask 077; \
+         LOCK={l_q}; DIR={d_q}; GEN={gen_q}; \
+         command -v flock >/dev/null 2>&1 || {{ echo LOCK_UNAVAILABLE >&2; exit 1; }}; \
+         mkdir -p \"$(dirname \"$LOCK\")\"; \
+         exec 9>\"$LOCK\"; \
+         flock -w 15 9; \
+         mkdir -p \"$DIR\" \"$DIR/run\" \"$DIR/cli-home\"; \
+         chmod 700 \"$DIR\"; \
+         if [ -n \"$GEN\" ]; then \
+           printf '%s\\n' \"$GEN\" > \"$DIR/{REMOTE_SLOT_GEN_FILE}.tmp\"; \
+           chmod 600 \"$DIR/{REMOTE_SLOT_GEN_FILE}.tmp\"; \
+           mv -f \"$DIR/{REMOTE_SLOT_GEN_FILE}.tmp\" \"$DIR/{REMOTE_SLOT_GEN_FILE}\"; \
+         elif [ ! -f \"$DIR/{REMOTE_SLOT_GEN_FILE}\" ]; then \
+           NEW_GEN=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || date +%s%N); \
+           printf '%s\\n' \"$NEW_GEN\" > \"$DIR/{REMOTE_SLOT_GEN_FILE}.tmp\"; \
+           chmod 600 \"$DIR/{REMOTE_SLOT_GEN_FILE}.tmp\"; \
+           mv -f \"$DIR/{REMOTE_SLOT_GEN_FILE}.tmp\" \"$DIR/{REMOTE_SLOT_GEN_FILE}\"; \
+         fi"
+    )
+}
+
+/// Build ONE single atomic remote shell script (`P1-3`) that:
+/// 1. **Requires** acquiring the shared per-slot `flock` (`remote_slot_lock_path`) — NEVER
+///    proceeds if `flock` is unavailable or held by a concurrent creator;
+/// 2. When `container_name` is given, **requires** Docker inspect to unambiguously confirm
+///    container absence (`No such object`/`not found`) — NEVER treats a failed Docker lookup as
+///    absence;
+/// 3. **Requires** a regular, readable durable generation marker (`REMOTE_SLOT_GEN_FILE`) matching
+///    `expected_generation` byte-for-byte — NEVER falls back to directory `mtime` or accepts a
+///    missing/unreadable marker!
 pub fn build_atomic_b4_dir_cleanup_script(
     dir: &str,
     lock_path: &str,
     container_name: Option<&str>,
-    expected_container_id: Option<&str>,
-    archived_at_ms: Option<i64>,
+    expected_generation: Option<&str>,
+    docker_bin: Option<&str>,
 ) -> String {
-    let Some(arch_ms) = archived_at_ms else {
-        return "echo UNVERIFIABLE".to_owned();
+    let Some(exp_gen) = expected_generation.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "echo MARKER_UNVERIFIABLE".to_owned();
     };
-    let arch_ns = i128::from(arch_ms).saturating_mul(1_000_000);
     let d_q = shell_quote(dir);
     let l_q = shell_quote(lock_path);
-    let exp_q = shell_quote(expected_container_id.unwrap_or(""));
+    let exp_q = shell_quote(exp_gen);
+    let dbin_q = shell_quote(docker_bin.unwrap_or("docker"));
     let cname_check = if let Some(cn) = container_name.filter(|s| !s.is_empty()) {
         format!(
-            "if command -v docker >/dev/null 2>&1 && docker inspect {c} >/dev/null 2>&1; then echo CONTAINER_LIVE; exit 0; fi; ",
+            "command -v {dbin_q} >/dev/null 2>&1 || {{ echo DOCKER_INSPECT_FAILED; exit 0; }}; \
+             set +e; \
+             INSPECT_OUT=$({dbin_q} inspect --format '{{{{.Id}}}}' {c} 2>&1); \
+             INSPECT_RC=$?; \
+             set -e; \
+             if [ \"$INSPECT_RC\" -eq 0 ]; then echo CONTAINER_LIVE; exit 0; fi; \
+             case \"$INSPECT_OUT\" in \
+               *\"No such\"*|*\"no such\"*|*\"not found\"*|*\"Not Found\"*) ;; \
+               *) echo DOCKER_INSPECT_FAILED; exit 0 ;; \
+             esac; ",
             c = shell_quote(cn)
         )
     } else {
@@ -275,29 +282,21 @@ pub fn build_atomic_b4_dir_cleanup_script(
     };
     format!(
         "set -eu; \
-         LOCK={l_q}; DIR={d_q}; EXP_CID={exp_q}; ARCH_NS={arch_ns}; \
-         if command -v flock >/dev/null 2>&1; then \
-           exec 9>\"$LOCK\"; \
-           flock -n 9 || {{ echo LOCKED; exit 0; }}; \
-         fi; \
+         LOCK={l_q}; DIR={d_q}; EXP_GEN={exp_q}; \
+         command -v flock >/dev/null 2>&1 || {{ echo LOCK_UNAVAILABLE; exit 0; }}; \
+         mkdir -p \"$(dirname \"$LOCK\")\"; \
+         exec 9>\"$LOCK\"; \
+         flock -n 9 || {{ echo LOCKED; exit 0; }}; \
          if [ ! -e \"$DIR\" ]; then echo ABSENT; exit 0; fi; \
          {cname_check}\
-         if [ -n \"$EXP_CID\" ] && [ -f \"$DIR/.kin-slot-container-id\" ]; then \
-           ACT_CID=$(tr -d '\\r\\n' < \"$DIR/.kin-slot-container-id\" 2>/dev/null || true); \
-           if [ -n \"$ACT_CID\" ] && [ \"$ACT_CID\" != \"$EXP_CID\" ]; then echo MARKER_MISMATCH; exit 0; fi; \
-         fi; \
-         TS_NS=\"\"; \
-         if command -v python3 >/dev/null 2>&1; then \
-           TS_NS=$(python3 -c 'import os,sys; d=sys.argv[1]; st=os.lstat(d); mx=max(st.st_mtime_ns, st.st_ctime_ns); \
-             [mx:=max(mx, max(s.st_mtime_ns, s.st_ctime_ns)) for sub in (\"run\",\"cli-home\",\".kin-slot-container-id\") for p in [os.path.join(d,sub)] if os.path.exists(p) for s in [os.lstat(p)]]; \
-             print(mx)' \"$DIR\" 2>/dev/null || true); \
-         fi; \
-         if [ -z \"$TS_NS\" ]; then \
-           CAND=$(date -r \"$DIR\" +%s%N 2>/dev/null || true); \
-           case \"$CAND\" in ''|*[!0-9]*) TS_NS=\"\" ;; *) if [ \"${{#CAND}}\" -ge 16 ]; then TS_NS=\"$CAND\"; fi ;; esac; \
-         fi; \
-         case \"$TS_NS\" in ''|*[!0-9]*) echo UNVERIFIABLE; exit 0 ;; esac; \
-         if [ \"$TS_NS\" -gt \"$ARCH_NS\" ]; then echo MODIFIED_AFTER_ARCHIVE; exit 0; fi; \
+         MARKER=\"$DIR/{REMOTE_SLOT_GEN_FILE}\"; \
+         if [ ! -f \"$MARKER\" ] || [ -L \"$MARKER\" ]; then echo MARKER_MISSING; exit 0; fi; \
+         set +e; \
+         ACT_GEN=$(tr -d '\\r\\n' < \"$MARKER\" 2>/dev/null); \
+         READ_RC=$?; \
+         set -e; \
+         if [ \"$READ_RC\" -ne 0 ] || [ -z \"$ACT_GEN\" ]; then echo MARKER_UNREADABLE; exit 0; fi; \
+         if [ \"$ACT_GEN\" != \"$EXP_GEN\" ]; then echo MARKER_MISMATCH; exit 0; fi; \
          rm -rf \"$DIR\"; \
          echo REMOVED"
     )
@@ -314,30 +313,45 @@ pub fn parse_atomic_b4_dir_cleanup_outcome(stdout: &str) -> ClusterResult<bool> 
     match token {
         "ABSENT" => Ok(false),
         "REMOVED" => Ok(true),
-        "MODIFIED_AFTER_ARCHIVE" => Err(ClusterError::new(
+        "MARKER_MISSING" => Err(ClusterError::new(
             409,
-            "remote_dir_modified_after_archive",
-            "远端槽目录修改/变更时间晚于归档时间，疑似同名复用，拒绝清理",
+            "remote_dir_marker_missing",
+            "远端槽目录缺少世代标记文件，无法确认未被同名复用，延迟清理",
+        )),
+        "MARKER_UNREADABLE" => Err(ClusterError::new(
+            409,
+            "remote_dir_marker_unreadable",
+            "远端槽目录世代标记不可读，拒绝盲删，延迟清理",
         )),
         "MARKER_MISMATCH" => Err(ClusterError::new(
             409,
             "remote_dir_marker_mismatch",
-            "远端槽目录世代标记与归档容器 ID 不一致，疑似同名复用，拒绝清理",
+            "远端槽目录世代标记与归档世代不一致，疑似同名复用，拒绝清理",
         )),
         "CONTAINER_LIVE" => Err(ClusterError::new(
             409,
             "remote_slot_reused_generation_mismatch",
             "远端同名容器已重新出现，拒绝清理目录",
         )),
+        "DOCKER_INSPECT_FAILED" => Err(ClusterError::new(
+            502,
+            "remote_docker_inspect_failed",
+            "远端 Docker 容器检查失败，无法确认容器已消失，延迟清理",
+        )),
         "LOCKED" => Err(ClusterError::new(
             409,
             "remote_dir_cleanup_locked",
-            "远端槽目录清理锁被占用，延迟清理",
+            "远端槽目录创建/清理锁被占用，延迟清理",
+        )),
+        "LOCK_UNAVAILABLE" => Err(ClusterError::new(
+            502,
+            "remote_dir_lock_unavailable",
+            "远端节点缺少 flock 锁工具，拒绝无锁清理，延迟清理",
         )),
         _ => Err(ClusterError::new(
             409,
             "remote_dir_identity_unverifiable",
-            "无法以亚秒级精度确认远端槽目录世代，拒绝盲删，延迟清理",
+            "无法确认远端槽目录世代，拒绝盲删，延迟清理",
         )),
     }
 }
@@ -345,30 +359,17 @@ pub fn parse_atomic_b4_dir_cleanup_outcome(stdout: &str) -> ClusterResult<bool> 
 async fn remove_remote_slot_dir_if_verified(
     s: &NodeSession,
     vm_id: &str,
-    expected_container_id: Option<&str>,
-    archived_at_ms: Option<i64>,
+    expected_generation: Option<&str>,
 ) -> ClusterResult<bool> {
-    if archived_at_ms.is_none() {
-        return Err(ClusterError::new(
-            409,
-            "remote_dir_identity_unverifiable",
-            "归档缺少时间戳，无法确认远端目录未被同名复用，延迟清理",
-        ));
-    }
     let dir = remote_slot_dir(&s.host, vm_id);
-    let parent = std::path::Path::new(&dir)
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| "/tmp".to_owned());
-    let lock_path = format!("{parent}/.kin-b4-{vm_id}.lock");
+    let lock_path = remote_slot_lock_path(&dir, vm_id);
     let cname = container_name(vm_id);
     let script = build_atomic_b4_dir_cleanup_script(
         &dir,
         &lock_path,
         Some(&cname),
-        expected_container_id,
-        archived_at_ms,
+        expected_generation,
+        None,
     );
     let out = run_remote(
         &*s.conn.session,
@@ -380,23 +381,51 @@ async fn remove_remote_slot_dir_if_verified(
     parse_atomic_b4_dir_cleanup_outcome(&out)
 }
 
-/// Safe B4 deferred-remote cleanup (`P1-C` / `P1-3`):
-/// - Inspects the remote container, verifies archived generation/identity (`verify_deferred_remote_identity`),
-///   and removes by IMMUTABLE inspected container ID (`live_cid`), NEVER by reusable container name!
-/// - On BOTH container-present and container-absent branches, verifies remote directory identity &
-///   sub-second nanosecond mtime/ctime atomically under a per-slot remote flock BEFORE `rm -rf`,
-///   deferring fail-closed whenever identity cannot be unambiguously verified!
-pub async fn destroy_deferred_remote_slot(
-    mgr: &Arc<ClusterManager>,
+/// Abstract backend for [`destroy_deferred_remote_slot_with_backend`] so B4 partial-retry flows
+/// (including one-shot network removal failures after container removal, `P1-4`) can be unit-tested
+/// cleanly without live SSH.
+#[async_trait::async_trait]
+pub trait DeferredRemoteBackend: Send + Sync {
+    async fn inspect_container(&self, name: &str) -> ClusterResult<Option<Value>>;
+    async fn remove_container_by_id(&self, live_cid: &str) -> ClusterResult<()>;
+    async fn release_remote_egress(&self, network: &str) -> ClusterResult<Value>;
+    async fn remove_remote_slot_dir_if_verified(
+        &self,
+        vm_id: &str,
+        expected_generation: Option<&str>,
+    ) -> ClusterResult<bool>;
+    async fn persist_pending_network(&self, network: &str) -> ClusterResult<()>;
+    fn drop_slot_relays(&self, vm_id: &str);
+}
+
+fn is_reclaimable_remote_network(net: &str) -> bool {
+    let trimmed = net.trim();
+    !trimmed.is_empty() && !matches!(trimmed, "default" | "bridge" | "host" | "none")
+}
+
+/// Core B4 deferred-remote teardown state machine (`P1-3` + `P1-4`):
+/// - Inspects remote container; if present, verifies identity, **persists** any reclaimable
+///   remote egress network identity BEFORE removing the container (so a retry after failed
+///   network removal still knows which network to clean!), removes container by immutable ID,
+///   releases the network, and removes the remote directory under shared flock + generation marker.
+/// - If the container is already absent (e.g. partial retry after container removal succeeded and
+///   network removal failed), STILL executes/confirms `release_remote_egress` for any
+///   `persisted_pending_network` BEFORE proceeding to directory cleanup and confirmed teardown!
+pub async fn destroy_deferred_remote_slot_with_backend<B: DeferredRemoteBackend>(
+    backend: &B,
     vm_id: &str,
-    node_id: &str,
     expected_container_id: Option<&str>,
+    expected_generation: Option<&str>,
     archived_at_ms: Option<i64>,
+    persisted_pending_network: Option<&str>,
 ) -> Value {
     let r: ClusterResult<Value> = async {
-        let s = NodeSession::open(mgr, node_id).await?;
         let name = container_name(vm_id);
-        let info = inspect(&s, &name).await?;
+        let info = backend.inspect_container(&name).await?;
+        let dir_generation = expected_generation
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if let Some(i) = &info {
             verify_deferred_remote_identity(i, expected_container_id, archived_at_ms)?;
             let live_cid = i
@@ -410,45 +439,140 @@ pub async fn destroy_deferred_remote_slot(
                         "远端容器缺少不可变容器 ID，拒绝按名称删除",
                     )
                 })?;
-            // P1-3: Remove strictly by immutable inspected container ID (never reusable name!).
-            s.docker
-                .remove_container(live_cid, true, true)
-                .await
-                .map_err(|e| {
-                    if e.is_missing(Missing::Container) {
-                        ClusterError::new(
-                            409,
-                            "vm_teardown_unconfirmed",
-                            "容器在删除时消失或已被替换",
-                        )
-                    } else {
-                        engine_err(e)
-                    }
-                })?;
             let net = i
                 .pointer("/HostConfig/NetworkMode")
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .unwrap_or("");
-            release_remote_egress(&s, net).await?;
-            // P1-3 (Round 6): Verify directory identity/sub-second mtime atomically on the
-            // container-present branch too (NEVER blindly `rm -rf` a reusable path!).
-            remove_remote_slot_dir_if_verified(&s, vm_id, Some(live_cid), archived_at_ms).await?;
+            // P1-4 (N5): Durably persist the verified remote network identity BEFORE removing
+            // the container so a partial-failure retry still removes/confirms it!
+            if is_reclaimable_remote_network(net) {
+                backend.persist_pending_network(net).await?;
+            }
+            // P1-3: Remove strictly by immutable inspected container ID (never reusable name!).
+            backend.remove_container_by_id(live_cid).await?;
+            if is_reclaimable_remote_network(net) {
+                backend.release_remote_egress(net).await?;
+            }
+            backend
+                .remove_remote_slot_dir_if_verified(vm_id, dir_generation.as_deref())
+                .await?;
         } else {
-            // Container already absent: verify & remove remote slot dir atomically in ONE locked
-            // remote script execution with nanosecond precision!
-            remove_remote_slot_dir_if_verified(
-                &s,
-                vm_id,
-                expected_container_id,
-                archived_at_ms,
-            )
-            .await?;
+            // Container already absent: if an earlier attempt persisted a pending remote network
+            // before removing the container (P1-4), we MUST still release/confirm that network
+            // before reporting confirmed teardown and clearing B4!
+            if let Some(net) =
+                persisted_pending_network.filter(|n| is_reclaimable_remote_network(n))
+            {
+                backend.release_remote_egress(net).await?;
+            }
+            backend
+                .remove_remote_slot_dir_if_verified(vm_id, dir_generation.as_deref())
+                .await?;
         }
-        mgr.drop_slot_relays(vm_id);
-        Ok(json!({"ok": true, "action": if info.is_some() { "removed" } else { "absent" }, "teardownConfirmed": true}))
+        backend.drop_slot_relays(vm_id);
+        Ok(json!({
+            "ok": true,
+            "action": if info.is_some() { "removed" } else { "absent" },
+            "teardownConfirmed": true,
+        }))
     }
     .await;
     r.unwrap_or_else(|e| failure(&e))
+}
+
+struct NodeSessionB4Backend<'a, F>
+where
+    F: Fn(&str) -> Result<(), String> + Send + Sync,
+{
+    mgr: &'a Arc<ClusterManager>,
+    session: &'a NodeSession,
+    persist_net: F,
+}
+
+#[async_trait::async_trait]
+impl<F> DeferredRemoteBackend for NodeSessionB4Backend<'_, F>
+where
+    F: Fn(&str) -> Result<(), String> + Send + Sync,
+{
+    async fn inspect_container(&self, name: &str) -> ClusterResult<Option<Value>> {
+        inspect(self.session, name).await
+    }
+    async fn remove_container_by_id(&self, live_cid: &str) -> ClusterResult<()> {
+        self.session
+            .docker
+            .remove_container(live_cid, true, true)
+            .await
+            .map_err(|e| {
+                if e.is_missing(Missing::Container) {
+                    ClusterError::new(409, "vm_teardown_unconfirmed", "容器在删除时消失或已被替换")
+                } else {
+                    engine_err(e)
+                }
+            })
+    }
+    async fn release_remote_egress(&self, network: &str) -> ClusterResult<Value> {
+        release_remote_egress(self.session, network).await
+    }
+    async fn remove_remote_slot_dir_if_verified(
+        &self,
+        vm_id: &str,
+        expected_generation: Option<&str>,
+    ) -> ClusterResult<bool> {
+        remove_remote_slot_dir_if_verified(self.session, vm_id, expected_generation).await
+    }
+    async fn persist_pending_network(&self, network: &str) -> ClusterResult<()> {
+        (self.persist_net)(network).map_err(|e| {
+            ClusterError::new(
+                500,
+                "b4_pending_network_persist_failed",
+                format!("持久化远端网络待清理标记失败: {e}"),
+            )
+        })
+    }
+    fn drop_slot_relays(&self, vm_id: &str) {
+        self.mgr.drop_slot_relays(vm_id);
+    }
+}
+
+/// Archived identity + partial-retry context for [`destroy_deferred_remote_slot`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeferredRemoteSpec<'a> {
+    pub expected_container_id: Option<&'a str>,
+    pub expected_generation: Option<&'a str>,
+    pub archived_at_ms: Option<i64>,
+    pub persisted_pending_network: Option<&'a str>,
+}
+
+/// Safe B4 deferred-remote cleanup (`P1-3` + `P1-4`).
+pub async fn destroy_deferred_remote_slot<F>(
+    mgr: &Arc<ClusterManager>,
+    vm_id: &str,
+    node_id: &str,
+    spec: DeferredRemoteSpec<'_>,
+    persist_pending_network: F,
+) -> Value
+where
+    F: Fn(&str) -> Result<(), String> + Send + Sync,
+{
+    let s = match NodeSession::open(mgr, node_id).await {
+        Ok(s) => s,
+        Err(e) => return failure(&e),
+    };
+    let backend = NodeSessionB4Backend {
+        mgr,
+        session: &s,
+        persist_net: persist_pending_network,
+    };
+    destroy_deferred_remote_slot_with_backend(
+        &backend,
+        vm_id,
+        spec.expected_container_id,
+        spec.expected_generation,
+        spec.archived_at_ms,
+        spec.persisted_pending_network,
+    )
+    .await
 }
 
 /// `removeRemoteSlotDir(vm, session)`.
@@ -516,12 +640,13 @@ pub async fn release_remote_egress(s: &NodeSession, network: &str) -> ClusterRes
 }
 
 /// The slot's local relay sockets and the node-side directory (`prepareRemoteDir`).
+/// P1-3: Acquires the shared per-slot `flock` (`remote_slot_lock_path`) and writes the durable
+/// generation marker (`REMOTE_SLOT_GEN_FILE`) atomically so B4 deferred cleanup can never delete
+/// a newly created or overlapping slot directory!
 pub async fn prepare_remote_dir(s: &NodeSession, vm_id: &str) -> ClusterResult<String> {
     let dir = remote_slot_dir(&s.host, vm_id);
-    let script = format!(
-        "umask 077 && mkdir -p {d} {d}/run {d}/cli-home && chmod 700 {d}",
-        d = shell_quote(&dir)
-    );
+    let lock_path = remote_slot_lock_path(&dir, vm_id);
+    let script = build_prepare_remote_dir_script(&dir, &lock_path, "");
     run_remote(
         &*s.conn.session,
         &script,
@@ -571,130 +696,347 @@ mod p1_c_tests {
         let err = verify_deferred_remote_identity(&ok_inspected, None, None).unwrap_err();
         assert_eq!(err.code, "remote_slot_identity_unverifiable");
 
-        // P1-3 (Round 6): Sub-second nanosecond comparison catches SAME-SECOND replacement
-        // (`T+100ms` archive vs `T+900ms` replacement directory in the exact same Unix second!).
-        let base_sec = arch_ms / 1000;
-        let arch_t100_ms = base_sec * 1000 + 100;
-        let dir_t900_ns = i128::from(base_sec * 1000 + 900) * 1_000_000;
-        let dir_t050_ns = i128::from(base_sec * 1000 + 50) * 1_000_000;
-        assert!(!verify_remote_dir_identity_ns_for_archive(None, None, None, None, None).unwrap());
-        assert!(
-            verify_remote_dir_identity_ns_for_archive(
-                Some(dir_t050_ns),
-                Some(dir_t050_ns),
-                Some(arch_t100_ms),
-                Some("ctr-old-1"),
-                Some("ctr-old-1"),
-            )
-            .unwrap()
-        );
-        let err_same_sec = verify_remote_dir_identity_ns_for_archive(
-            Some(dir_t900_ns),
-            Some(dir_t900_ns),
-            Some(arch_t100_ms),
-            None,
-            None,
-        )
-        .unwrap_err();
-        assert_eq!(err_same_sec.code, "remote_dir_modified_after_archive");
-
-        // Container-present branch directory marker mismatch MUST also defer (409)!
-        let err_marker = verify_remote_dir_identity_ns_for_archive(
-            Some(dir_t050_ns),
-            Some(dir_t050_ns),
-            Some(arch_t100_ms),
-            Some("ctr-reused-2"),
-            Some("ctr-old-1"),
-        )
-        .unwrap_err();
-        assert_eq!(err_marker.code, "remote_dir_marker_mismatch");
-
-        let err_unver =
-            verify_remote_dir_identity_ns_for_archive(Some(dir_t050_ns), None, None, None, None)
-                .unwrap_err();
-        assert_eq!(err_unver.code, "remote_dir_identity_unverifiable");
-
-        // Real atomic shell script execution test on local filesystem:
-        // 1. Replacement dir created AFTER archive timestamp (even within the same second!) -> refused, dir preserved.
+        // P1-3 (Round 7): Real shell script tests for shared creator flock, fail-closed Docker
+        // inspect, durable generation marker (NO mtime fallback!), and matching creator generation.
         let tmp = std::env::temp_dir().join(format!(
-            "vm2-b4-script-test-{}-{}",
+            "vm2-b4-script-r7-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        let slot_dir = tmp.join("vm-b4-1");
-        let lock_file = tmp.join(".kin-b4-vm-b4-1.lock");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let slot_dir = tmp.join("vm-b4-r7");
+        let lock_path = remote_slot_lock_path(slot_dir.to_str().unwrap(), "vm-b4-r7");
+
+        // Fake docker binaries:
+        // (a) `docker_err`: daemon connection failure (exit 1, NOT "No such object") -> MUST defer!
+        // (b) `docker_absent`: unambiguous "Error: No such object" (exit 1) -> confirmed absent!
+        let docker_err = tmp.join("fake-docker-err");
+        let docker_absent = tmp.join("fake-docker-absent");
+        std::fs::write(
+            &docker_err,
+            "#!/bin/sh\necho 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &docker_absent,
+            "#!/bin/sh\necho 'Error: No such object: kin-vm-b4-r7' >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&docker_err, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&docker_absent, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+
+        // 1. Directory WITHOUT `.kin-slot-gen` marker MUST defer (`remote_dir_marker_missing`) —
+        // NEVER fall back to directory mtime!
         std::fs::create_dir_all(&slot_dir).unwrap();
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
-        // Archive timestamp 200ms earlier than dir creation (typically same or prior second) -> refused!
-        let script_newer = build_atomic_b4_dir_cleanup_script(
+        let script_no_marker = build_atomic_b4_dir_cleanup_script(
             slot_dir.to_str().unwrap(),
-            lock_file.to_str().unwrap(),
-            None,
-            Some("ctr-old-1"),
-            Some(now_ms - 200),
+            &lock_path,
+            Some("kin-vm-b4-r7"),
+            Some("gen-creator-1"),
+            Some(docker_absent.to_str().unwrap()),
         );
-        let out_newer = std::process::Command::new("sh")
+        let out_nm = std::process::Command::new("sh")
             .arg("-c")
-            .arg(&script_newer)
+            .arg(&script_no_marker)
             .output()
             .unwrap();
-        let res_newer =
-            parse_atomic_b4_dir_cleanup_outcome(&String::from_utf8_lossy(&out_newer.stdout));
         assert_eq!(
-            res_newer.unwrap_err().code,
-            "remote_dir_modified_after_archive"
+            parse_atomic_b4_dir_cleanup_outcome(&String::from_utf8_lossy(&out_nm.stdout))
+                .unwrap_err()
+                .code,
+            "remote_dir_marker_missing"
+        );
+        assert!(slot_dir.exists(), "dir without marker must NOT be deleted");
+
+        // 2. Creator prepares directory with durable generation marker `gen-creator-1` under the
+        // shared per-slot flock!
+        let prep_script = build_prepare_remote_dir_script(
+            slot_dir.to_str().unwrap(),
+            &lock_path,
+            "gen-creator-1",
+        );
+        let prep_out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&prep_script)
+            .output()
+            .unwrap();
+        assert!(
+            prep_out.status.success(),
+            "prepare script failed: {}",
+            String::from_utf8_lossy(&prep_out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(slot_dir.join(REMOTE_SLOT_GEN_FILE))
+                .unwrap()
+                .trim(),
+            "gen-creator-1"
+        );
+
+        // 3. Creator overlap / shared flock contention: holding an exclusive flock on `lock_path`
+        // causes B4 cleanup to defer (`remote_dir_cleanup_locked`) without deleting `slot_dir`!
+        let mut locker = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "exec 9>{}; flock -x 9; echo LOCKED_READY; exec sleep 10",
+                shell_quote(&lock_path)
+            ))
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(locker.stdout.take().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            assert!(line.contains("LOCKED_READY"), "locker ready line: {line}");
+        }
+        let out_locked = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script_no_marker)
+            .output()
+            .unwrap();
+        let _ = locker.kill();
+        let _ = locker.wait();
+        assert_eq!(
+            parse_atomic_b4_dir_cleanup_outcome(&String::from_utf8_lossy(&out_locked.stdout))
+                .unwrap_err()
+                .code,
+            "remote_dir_cleanup_locked"
+        );
+        assert!(slot_dir.exists(), "locked dir must NOT be deleted");
+
+        // 4. Failed Docker inspect MUST defer (`remote_docker_inspect_failed`), NEVER treated as absent!
+        let script_docker_err = build_atomic_b4_dir_cleanup_script(
+            slot_dir.to_str().unwrap(),
+            &lock_path,
+            Some("kin-vm-b4-r7"),
+            Some("gen-creator-1"),
+            Some(docker_err.to_str().unwrap()),
+        );
+        let out_derr = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script_docker_err)
+            .output()
+            .unwrap();
+        assert_eq!(
+            parse_atomic_b4_dir_cleanup_outcome(&String::from_utf8_lossy(&out_derr.stdout))
+                .unwrap_err()
+                .code,
+            "remote_docker_inspect_failed"
         );
         assert!(
             slot_dir.exists(),
-            "newer replacement dir must NOT be deleted"
+            "dir must NOT be deleted when docker inspect fails"
         );
 
-        // 2. Marker mismatch on container-present branch -> refused, dir preserved.
-        std::fs::write(slot_dir.join(".kin-slot-container-id"), "ctr-reused-new\n").unwrap();
+        // 5. Mismatched generation (creator overwrote dir with `gen-creator-2`) -> deferred!
         let script_mismatch = build_atomic_b4_dir_cleanup_script(
             slot_dir.to_str().unwrap(),
-            lock_file.to_str().unwrap(),
-            None,
-            Some("ctr-old-1"),
-            Some(now_ms + 60_000),
+            &lock_path,
+            Some("kin-vm-b4-r7"),
+            Some("gen-old-archived"),
+            Some(docker_absent.to_str().unwrap()),
         );
         let out_mm = std::process::Command::new("sh")
             .arg("-c")
             .arg(&script_mismatch)
             .output()
             .unwrap();
-        let res_mm = parse_atomic_b4_dir_cleanup_outcome(&String::from_utf8_lossy(&out_mm.stdout));
-        assert_eq!(res_mm.unwrap_err().code, "remote_dir_marker_mismatch");
-        assert!(
-            slot_dir.exists(),
-            "mismatched marker dir must NOT be deleted"
+        assert_eq!(
+            parse_atomic_b4_dir_cleanup_outcome(&String::from_utf8_lossy(&out_mm.stdout))
+                .unwrap_err()
+                .code,
+            "remote_dir_marker_mismatch"
         );
+        assert!(slot_dir.exists(), "mismatched generation dir must remain");
 
-        // 3. Matching marker + archive time strictly after dir mtime/ctime -> atomically removed!
-        std::fs::write(slot_dir.join(".kin-slot-container-id"), "ctr-old-1\n").unwrap();
-        let script_ok = build_atomic_b4_dir_cleanup_script(
-            slot_dir.to_str().unwrap(),
-            lock_file.to_str().unwrap(),
-            None,
-            Some("ctr-old-1"),
-            Some(now_ms + 60_000),
-        );
+        // 6. Matching generation + confirmed Docker absence + shared flock acquired -> REMOVED!
         let out_ok = std::process::Command::new("sh")
             .arg("-c")
-            .arg(&script_ok)
+            .arg(&script_no_marker)
             .output()
             .unwrap();
         assert!(
             parse_atomic_b4_dir_cleanup_outcome(&String::from_utf8_lossy(&out_ok.stdout)).unwrap(),
-            "matching verified dir must be removed atomically"
+            "verified matching creator generation must be removed atomically"
         );
         assert!(!slot_dir.exists(), "verified dir must be removed");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_4_b4_partial_retry_persists_network_before_container_remove_and_retries_network_when_absent()
+     {
+        use parking_lot::Mutex as SyncMutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FakeB4Backend {
+            container_present: AtomicBool,
+            fail_network_release: AtomicBool,
+            persisted_network: SyncMutex<Option<String>>,
+            events: SyncMutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl DeferredRemoteBackend for FakeB4Backend {
+            async fn inspect_container(&self, _name: &str) -> ClusterResult<Option<Value>> {
+                if self.container_present.load(Ordering::Acquire) {
+                    Ok(Some(json!({
+                        "Id": "ctr-b4-orig",
+                        "Created": "2026-01-01T11:00:00Z",
+                        "HostConfig": { "NetworkMode": "kin-vm-b4-net" }
+                    })))
+                } else {
+                    Ok(None)
+                }
+            }
+            async fn remove_container_by_id(&self, live_cid: &str) -> ClusterResult<()> {
+                self.events
+                    .lock()
+                    .push(format!("remove_container:{live_cid}"));
+                self.container_present.store(false, Ordering::Release);
+                Ok(())
+            }
+            async fn release_remote_egress(&self, network: &str) -> ClusterResult<Value> {
+                self.events
+                    .lock()
+                    .push(format!("release_network:{network}"));
+                if self.fail_network_release.load(Ordering::Acquire) {
+                    return Err(ClusterError::new(
+                        502,
+                        "docker_network_remove_failed",
+                        "simulated transient network removal error",
+                    ));
+                }
+                Ok(json!({ "released": true, "network": network }))
+            }
+            async fn remove_remote_slot_dir_if_verified(
+                &self,
+                vm_id: &str,
+                _expected_generation: Option<&str>,
+            ) -> ClusterResult<bool> {
+                self.events.lock().push(format!("remove_dir:{vm_id}"));
+                Ok(true)
+            }
+            async fn persist_pending_network(&self, network: &str) -> ClusterResult<()> {
+                self.events
+                    .lock()
+                    .push(format!("persist_network:{network}"));
+                *self.persisted_network.lock() = Some(network.to_owned());
+                Ok(())
+            }
+            fn drop_slot_relays(&self, vm_id: &str) {
+                self.events.lock().push(format!("drop_relays:{vm_id}"));
+            }
+        }
+
+        let arch_ms = vm2_slot::lifecycle::parse_iso_ms("2026-01-01T12:00:00Z").unwrap();
+        let backend = FakeB4Backend {
+            container_present: AtomicBool::new(true),
+            fail_network_release: AtomicBool::new(true),
+            persisted_network: SyncMutex::new(None),
+            events: SyncMutex::new(Vec::new()),
+        };
+
+        // Attempt 1: container present; network persisted BEFORE container removal; network removal fails!
+        let r1 = destroy_deferred_remote_slot_with_backend(
+            &backend,
+            "vm-b4-net-retry",
+            Some("ctr-b4-orig"),
+            Some("gen-b4-1"),
+            Some(arch_ms),
+            None,
+        )
+        .await;
+        assert_eq!(
+            r1["ok"],
+            json!(false),
+            "attempt 1 must fail on network error"
+        );
+        assert!(
+            !backend.container_present.load(Ordering::Acquire),
+            "container was already removed on attempt 1"
+        );
+        let persisted = backend.persisted_network.lock().clone();
+        assert_eq!(
+            persisted.as_deref(),
+            Some("kin-vm-b4-net"),
+            "P1-4: network MUST be durably persisted BEFORE container removal"
+        );
+        let ev1 = backend.events.lock().clone();
+        let pos_persist = ev1
+            .iter()
+            .position(|e| e == "persist_network:kin-vm-b4-net")
+            .unwrap();
+        let pos_rm_ctr = ev1
+            .iter()
+            .position(|e| e == "remove_container:ctr-b4-orig")
+            .unwrap();
+        assert!(
+            pos_persist < pos_rm_ctr,
+            "persist_network must happen BEFORE remove_container: {ev1:?}"
+        );
+
+        // Attempt 2: container is NOW ABSENT, network removal STILL fails -> MUST STILL try
+        // network removal and fail (NOT skip network and clear B4!).
+        backend.events.lock().clear();
+        let r2 = destroy_deferred_remote_slot_with_backend(
+            &backend,
+            "vm-b4-net-retry",
+            Some("ctr-b4-orig"),
+            Some("gen-b4-1"),
+            Some(arch_ms),
+            persisted.as_deref(),
+        )
+        .await;
+        assert_eq!(
+            r2["ok"],
+            json!(false),
+            "P1-4: retry must NOT report ok while persisted network removal still fails: {r2:?}"
+        );
+        assert!(
+            backend
+                .events
+                .lock()
+                .iter()
+                .any(|e| e == "release_network:kin-vm-b4-net"),
+            "P1-4: retry must attempt release_remote_egress even when container is absent"
+        );
+
+        // Attempt 3: network removal now succeeds -> removes persisted network, cleans dir, confirms teardown!
+        backend.events.lock().clear();
+        backend.fail_network_release.store(false, Ordering::Release);
+        let r3 = destroy_deferred_remote_slot_with_backend(
+            &backend,
+            "vm-b4-net-retry",
+            Some("ctr-b4-orig"),
+            Some("gen-b4-1"),
+            Some(arch_ms),
+            persisted.as_deref(),
+        )
+        .await;
+        assert_eq!(
+            r3["ok"],
+            json!(true),
+            "attempt 3 should confirm teardown: {r3:?}"
+        );
+        assert_eq!(r3["teardownConfirmed"], json!(true));
+        let ev3 = backend.events.lock().clone();
+        assert_eq!(
+            ev3,
+            vec![
+                "release_network:kin-vm-b4-net",
+                "remove_dir:vm-b4-net-retry",
+                "drop_relays:vm-b4-net-retry",
+            ]
+        );
     }
 }

@@ -64,7 +64,14 @@ pub fn remote_slot_path(rel: &str) -> String {
 }
 
 /// `prepareRemoteDir(session, vm)` script.
-pub fn prepare_remote_dir_script(dir: &str, root_owner: Option<Owner>) -> String {
+/// P1-3: Acquires the shared per-slot `flock` (`remote_slot::remote_slot_lock_path`) and ensures
+/// a durable generation marker (`remote_slot::REMOTE_SLOT_GEN_FILE`) exists inside the directory
+/// so concurrent B4 deferred cleanup can never race with or wipe a newly created slot directory.
+pub fn prepare_remote_dir_script(
+    dir: &str,
+    root_owner: Option<Owner>,
+    generation: Option<&str>,
+) -> String {
     let roots = [
         format!("{dir}/run"),
         format!("{dir}/claude"),
@@ -90,9 +97,29 @@ pub fn prepare_remote_dir_script(dir: &str, root_owner: Option<Owner>) -> String
         .map(|n| format!("{dir}/run/{n}"))
         .collect();
     let private_script = private_directories_script(&private, root_owner);
+    let slot_name = std::path::Path::new(dir.trim_end_matches('/'))
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("slot");
+    let lock_path = crate::remote_slot::remote_slot_lock_path(dir, slot_name);
+    let marker_file = format!(
+        "{}/{}",
+        dir.trim_end_matches('/'),
+        crate::remote_slot::REMOTE_SLOT_GEN_FILE
+    );
+    let marker_tmp = format!("{marker_file}.tmp");
+    let gen_q = shell_quote(generation.map(str::trim).unwrap_or(""));
     format!(
-        "umask 077 && mkdir -p {roots} {bin_dir} && chmod 700 {} {roots} && chmod 755 {bin_dir}{chown} && {private_script}",
-        shell_quote(dir)
+        "set -eu; umask 077; \
+         LOCK={lock}; GEN={gen_q}; command -v flock >/dev/null 2>&1 || {{ echo LOCK_UNAVAILABLE >&2; exit 1; }}; \
+         mkdir -p \"$(dirname \"$LOCK\")\"; exec 9>\"$LOCK\"; flock -w 15 9; \
+         mkdir -p {roots} {bin_dir} && chmod 700 {d} {roots} && chmod 755 {bin_dir}{chown} && {private_script} && \
+         if [ -n \"$GEN\" ]; then printf '%s\\n' \"$GEN\" > {mt} && chmod 600 {mt} && mv -f {mt} {mf}; \
+         elif [ ! -f {mf} ]; then NEW_GEN=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || date +%s%N); printf '%s\\n' \"$NEW_GEN\" > {mt} && chmod 600 {mt} && mv -f {mt} {mf}; fi",
+        lock = shell_quote(&lock_path),
+        d = shell_quote(dir),
+        mf = shell_quote(&marker_file),
+        mt = shell_quote(&marker_tmp),
     )
 }
 
@@ -110,34 +137,33 @@ impl Prepared {
         dir: &str,
         vm_id: &str,
         root_owner: Option<Owner>,
+        generation: Option<&str>,
     ) -> ClusterResult<()> {
+        let key = format!("{vm_id}:{}", generation.map(str::trim).unwrap_or(""));
         if self
             .done
             .lock()
             .get(&s.conn_id())
-            .is_some_and(|d| d.contains(vm_id))
+            .is_some_and(|d| d.contains(&key))
         {
             return Ok(());
         }
         run_remote(
             s,
-            &prepare_remote_dir_script(dir, root_owner),
+            &prepare_remote_dir_script(dir, root_owner, generation),
             Some(Duration::from_millis(20_000)),
             None,
         )
         .await?;
-        self.done
-            .lock()
-            .entry(s.conn_id())
-            .or_default()
-            .insert(vm_id.to_string());
+        self.done.lock().entry(s.conn_id()).or_default().insert(key);
         Ok(())
     }
 
     /// `forgetRemoteDir(client, vmId)`.
     pub fn forget(&self, conn_id: u64, vm_id: &str) {
+        let prefix = format!("{vm_id}:");
         if let Some(d) = self.done.lock().get_mut(&conn_id) {
-            d.remove(vm_id);
+            d.retain(|k| !k.starts_with(&prefix));
         }
     }
 }

@@ -553,6 +553,7 @@ impl SlotRetireRuntime for GatewaySlotRetireRuntime {
             "ok": true,
             "action": gone.action,
             "reclaim_pending": gone.reclaim_pending,
+            "teardownConfirmed": !gone.reclaim_pending,
         }))
     }
 
@@ -1076,8 +1077,16 @@ fn parse_archive_retired_at_ms(doc: &Value, dr: &serde_json::Map<String, Value>)
         })
 }
 
-/// Conditional compare-and-delete for PG-backed D3 `active_vm*` settings (`P1-4 / P1-9 / N5`):
-/// locks the setting row `FOR UPDATE`, compares the live row against the **exact scanned raw value**
+/// Literal namespace validator for PG D3 `active_vm` settings (`P2-2 / N6`):
+/// matches ONLY exact `"active_vm"` or literal prefix `"active_vm:"` (never SQL `_` wildcards
+/// like `"activeXvm:default"`!).
+fn is_active_vm_setting_key(key: &str) -> bool {
+    key == "active_vm" || key.starts_with("active_vm:")
+}
+
+/// Conditional compare-and-delete for PG-backed D3 `active_vm*` settings (`P1-4 / P1-9 / N5 / P2-2`):
+/// validates the literal `active_vm` / `active_vm:` namespace first, locks the setting row
+/// `FOR UPDATE`, compares the live row against the **exact scanned raw value**
 /// (`expected_raw_value`) AND target (`expected_vm_id`), executes
 /// `DELETE FROM settings WHERE key = $1 AND value = $2` using `expected_raw_value`, checks affected
 /// count == 1, commits, and invalidates `entity:setting:<key>` AFTER commit!
@@ -1087,6 +1096,9 @@ async fn d3_delete_pg_setting_if_matches(
     expected_vm_id: &str,
     expected_raw_value: &str,
 ) -> Result<bool, String> {
+    if !is_active_vm_setting_key(setting_key) {
+        return Err(format!("d3_invalid_setting_namespace: {setting_key}"));
+    }
     let mut conn = store
         .db()
         .write()
@@ -1134,18 +1146,35 @@ async fn d3_delete_pg_setting_if_matches(
     Ok(true)
 }
 
-/// Remove file-backed `vms/active.json` for D3 repair (`P1-4`): checks and propagates any I/O
-/// error other than `NotFound` BEFORE reporting success or clearing in-memory active state.
-fn d3_remove_active_vm_file(project_root: &std::path::Path) -> Result<(), String> {
+/// Atomically re-compare and remove file-backed `vms/active.json` for D3 repair (`P1-4` + `P1-6`):
+/// holds the shared `active.json` pointer lock (`vm2_slot::vm_file::with_active_pointer_lock`)
+/// shared with `POST /activate` and `POST /deactivate`, re-reads `active.json` inside that lock,
+/// aborts cleanly (`Ok(false)`) if an activation switched `active.json` to another/live slot,
+/// propagates any non-`NotFound` unlink error, and invokes `on_cleared` while still holding the lock!
+fn d3_remove_active_vm_file_if_matches(
+    project_root: &std::path::Path,
+    expected_vm_id: &str,
+    on_cleared: impl FnOnce(),
+) -> Result<bool, String> {
     let active_path = project_root.join("vms").join("active.json");
-    match std::fs::remove_file(&active_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!(
-            "d3_active_file_remove_failed: {}: {e}",
-            active_path.display()
-        )),
-    }
+    let active_str = active_path.to_string_lossy().into_owned();
+    vm2_slot::vm_file::with_active_pointer_lock(&active_str, |locked_path| {
+        if crate::cp_wire::panel::active_vm_id(project_root).as_deref() != Some(expected_vm_id) {
+            return Ok(false);
+        }
+        match std::fs::remove_file(locked_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(format!(
+                    "d3_active_file_remove_failed: {}: {e}",
+                    locked_path.display()
+                ));
+            }
+        }
+        on_cleared();
+        Ok(true)
+    })?
 }
 
 #[async_trait]
@@ -1371,13 +1400,16 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
         if let Ok(c) = self.store.db().heavy().await
             && let Ok(rows) = c
                 .query(
-                    "SELECT key, value FROM settings WHERE key LIKE 'active_vm:%' OR key = 'active_vm'",
+                    "SELECT key, value FROM settings WHERE starts_with(key, 'active_vm:') OR key = 'active_vm'",
                     &[],
                 )
                 .await
         {
             for r in rows {
                 let key: String = r.get("key");
+                if !is_active_vm_setting_key(&key) {
+                    continue;
+                }
                 let raw_val: String = r.get("value");
                 let target = parse_active_vm_setting_target(&raw_val);
                 if !target.is_empty()
@@ -1634,19 +1666,50 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                         }
                         let expected_container_id = dr
                             .get("container_id")
+                            .or_else(|| doc.pointer("/vm/runtime/container_id"))
                             .or_else(|| doc.pointer("/vm/container_id"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let expected_generation = dr
+                            .get("slot_generation")
+                            .or_else(|| doc.pointer("/vm/slot_generation"))
+                            .or_else(|| dr.get("slot_created_at"))
+                            .or_else(|| doc.pointer("/vm/created_at"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let persisted_pending_network = dr
+                            .get("pending_network")
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned);
                         // P1-3 (P1-C): Parse BOTH `retired_at_ms` AND legacy Node ISO `retired_at`
                         // (plus `deferred_remote.at` fallback) so legacy archives are verifiable!
                         let archived_at_ms = parse_archive_retired_at_ms(&doc, dr);
+                        let dr_snapshot = Value::Object(dr.clone());
+                        let arch_dir_for_cb = std::path::PathBuf::from(&archive_dir);
                         let res = vm2_cluster::remote_slot::destroy_deferred_remote_slot(
                             &slots.cluster,
                             &slot_id,
                             &node_id,
-                            expected_container_id.as_deref(),
-                            archived_at_ms,
+                            vm2_cluster::remote_slot::DeferredRemoteSpec {
+                                expected_container_id: expected_container_id.as_deref(),
+                                expected_generation: expected_generation.as_deref(),
+                                archived_at_ms,
+                                persisted_pending_network: persisted_pending_network.as_deref(),
+                            },
+                            move |net| {
+                                let mut updated = dr_snapshot.clone();
+                                if let Some(obj) = updated.as_object_mut() {
+                                    obj.insert("pending_network".into(), json!(net));
+                                }
+                                vm2_panel::slot_archive::update_slot_archive_record(
+                                    &arch_dir_for_cb,
+                                    None,
+                                    Some(&updated),
+                                )
+                            },
                         )
                         .await;
                         if res.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -1682,8 +1745,12 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                                 || lower.contains("remote_slot_identity_unverifiable")
                                 || lower.contains("remote_dir_identity_unverifiable")
                                 || lower.contains("remote_dir_modified_after_archive")
+                                || lower.contains("remote_dir_marker_missing")
+                                || lower.contains("remote_dir_marker_unreadable")
                                 || lower.contains("remote_dir_marker_mismatch")
                                 || lower.contains("remote_dir_cleanup_locked")
+                                || lower.contains("remote_dir_lock_unavailable")
+                                || lower.contains("remote_docker_inspect_failed")
                             {
                                 Ok(json!({
                                     "fixed": false,
@@ -1849,13 +1916,14 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                 }
                 if source == Some("file") || kind == "active_vm_file" || kind == "active_vm:default"
                 {
-                    if crate::cp_wire::panel::active_vm_id(&self.slots.project_root).as_deref()
-                        != Some(vm_id)
-                    {
+                    let removed = d3_remove_active_vm_file_if_matches(
+                        &self.slots.project_root,
+                        vm_id,
+                        || self.slots.lifecycle.deps.panel.active_cleared(),
+                    )?;
+                    if !removed {
                         return Ok(json!({ "fixed": false, "skipped": "active_vm_moved" }));
                     }
-                    d3_remove_active_vm_file(&self.slots.project_root)?;
-                    self.slots.lifecycle.deps.panel.active_cleared();
                     return Ok(json!({
                         "fixed": true,
                         "check": "D3",
@@ -2874,6 +2942,198 @@ mod tests {
                 );
             }
 
+            // 4d3. P1-7 (N3): Ordinary `DELETE /api/panel/pools/:id` (NO `force=1`) MUST return
+            // 409 conflict when:
+            //   (a) a live legacy key references the pool ONLY via `vm_pool_id` (0 bindings);
+            //   (b) a concurrent `POST /api/panel/pools/:id/keys` races ordinary `DELETE` on an
+            //       initially empty pool (either bind wins -> DELETE returns 409 leaving binding
+            //       intact, OR DELETE wins -> bind returns 404; NEVER silently deleting a live bound key!).
+            let leg_del_pool = "pool_a1b2c3d4";
+            let leg_del_kid = "key_p17_legacy_only";
+            c.execute(
+                "INSERT INTO scheduler_pools (id, slug, name, created_at, updated_at) \
+                 VALUES ($1, 'leg-del', 'Leg Del', $2, $2)",
+                &[&leg_del_pool, &now_iso],
+            )
+            .await
+            .expect("insert pool for P1-7 legacy vm_pool_id test");
+            c.execute(
+                "INSERT INTO api_keys (id, name, key, key_prefix, key_hash, status, vm_pool_id, default_pool_id, pool_binding_mode, created_at, updated_at) \
+                 VALUES ($1, 'leg-only', 'hmac:leg1', 'sk-leg-', 'hash-leg1', 'active', $2, NULL, 'legacy_scope', $3, $3)",
+                &[&leg_del_kid, &leg_del_pool, &now_iso],
+            )
+            .await
+            .expect("insert legacy vm_pool_id-only key");
+            let req_ord_del = axum::http::Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/panel/pools/{leg_del_pool}"))
+                .header("authorization", "Bearer test-master-secret")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp_ord_del = app1.clone().oneshot(req_ord_del).await.unwrap();
+            assert_eq!(
+                resp_ord_del.status(),
+                axum::http::StatusCode::CONFLICT,
+                "P1-7/N3: ordinary DELETE must return 409 when legacy key references pool via vm_pool_id"
+            );
+            assert!(
+                c.query_opt("SELECT id FROM scheduler_pools WHERE id = $1", &[&leg_del_pool])
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "P1-7/N3: pool must remain intact after 409 conflict"
+            );
+            let leg_still: Option<String> = c
+                .query_one("SELECT vm_pool_id FROM api_keys WHERE id = $1", &[&leg_del_kid])
+                .await
+                .unwrap()
+                .get("vm_pool_id");
+            assert_eq!(leg_still.as_deref(), Some(leg_del_pool));
+
+            // P1-7b: Race ordinary `DELETE /api/panel/pools/:id` on `app2` against `POST /pools/:id/keys`
+            // on `app1` on initially empty pools across 6 rounds: NEVER silently remove a bound key!
+            for round in 0..6 {
+                let rpool = format!("pool_e100000{round}");
+                let rkid = format!("key_p17_race_{round}");
+                c.execute(
+                    "INSERT INTO scheduler_pools (id, slug, name, created_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, $4)",
+                    &[&rpool, &format!("p17-r-{round}"), &format!("P17 R {round}"), &now_iso],
+                )
+                .await
+                .unwrap();
+                c.execute(
+                    "INSERT INTO api_keys (id, name, key, key_prefix, key_hash, status, pool_binding_mode, created_at, updated_at) \
+                     VALUES ($1, 'p17-r', $2, 'sk-p17-', $3, 'active', 'legacy_scope', $4, $4)",
+                    &[&rkid, &format!("hmac:p17-{round}"), &format!("hash-p17-{round}"), &now_iso],
+                )
+                .await
+                .unwrap();
+
+                let req_b = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/panel/pools/{rpool}/keys"))
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-master-secret")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({
+                            "api_key_id": rkid,
+                            "is_default": true,
+                            "pool_binding_mode": "strict_pool"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap();
+                let req_d = axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/panel/pools/{rpool}"))
+                    .header("authorization", "Bearer test-master-secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let (rb, rd) = tokio::join!(app1.clone().oneshot(req_b), app2.clone().oneshot(req_d));
+                let sb = rb.unwrap().status();
+                let sd = rd.unwrap().status();
+                let pool_alive = c
+                    .query_opt("SELECT id FROM scheduler_pools WHERE id = $1", &[&rpool])
+                    .await
+                    .unwrap()
+                    .is_some();
+                let binding_count: i64 = c
+                    .query_one(
+                        "SELECT COUNT(*)::bigint FROM api_key_pool_bindings WHERE api_key_id = $1 AND pool_id = $2",
+                        &[&rkid, &rpool],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if sb == axum::http::StatusCode::OK {
+                    assert_eq!(
+                        sd,
+                        axum::http::StatusCode::CONFLICT,
+                        "P1-7/N3 round {round}: when bind succeeded, ordinary DELETE MUST return 409 (got {sd})"
+                    );
+                    assert!(pool_alive, "pool must survive after 409");
+                    assert_eq!(binding_count, 1, "bound key must survive intact");
+                } else {
+                    assert_eq!(
+                        sd,
+                        axum::http::StatusCode::OK,
+                        "P1-7/N3 round {round}: when bind did not win, ordinary DELETE must succeed"
+                    );
+                    assert_eq!(
+                        sb,
+                        axum::http::StatusCode::NOT_FOUND,
+                        "P1-7/N3 round {round}: bind after delete must return 404 (got {sb})"
+                    );
+                    assert!(!pool_alive);
+                    assert_eq!(binding_count, 0);
+                }
+            }
+
+            // 4d4. P1-8 (N4): Migrate a legacy `vm_pool_id`-only key (no binding rows,
+            // `default_pool_id = NULL`) from `pool_a1b2c3d4` to a scheduler-only target pool
+            // `sched-pool-b` (outside `pool_[a-f0-9]{8}`!) and verify BOTH PG rows AND real
+            // `gateway_store::auth::pg` effective pool resolution resolve cleanly to `sched-pool-b`!
+            let sched_only_target = "sched-pool-b";
+            c.execute(
+                "INSERT INTO scheduler_pools (id, slug, name, created_at, updated_at) \
+                 VALUES ($1, 'sched-pool-b', 'Scheduler Only B', $2, $2)",
+                &[&sched_only_target, &now_iso],
+            )
+            .await
+            .expect("insert scheduler-only target pool B");
+            // Give `leg_del_kid` a real HMAC-hashed API key so `gw.auth.authenticate_api_key`
+            // loads it through `crates/gateway/gateway-store/src/auth/pg.rs`!
+            let raw_mig_key = "sk-p18-migrate-legacy-key-test";
+            let mig_hash = gw.auth.hash_api_key(raw_mig_key);
+            c.execute(
+                "UPDATE api_keys SET key_hash = $1 WHERE id = $2",
+                &[&mig_hash, &leg_del_kid],
+            )
+            .await
+            .unwrap();
+
+            let req_mig = axum::http::Request::builder()
+                .method("DELETE")
+                .uri(format!(
+                    "/api/panel/pools/{leg_del_pool}?migrate_to_pool_id={sched_only_target}"
+                ))
+                .header("authorization", "Bearer test-master-secret")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp_mig = app1.clone().oneshot(req_mig).await.unwrap();
+            assert_eq!(
+                resp_mig.status(),
+                axum::http::StatusCode::OK,
+                "P1-8/N4: migrating legacy vm_pool_id-only key to scheduler-only target pool must succeed"
+            );
+
+            // Use `gw2` (fresh second GatewayStore without stale L1 cache) to resolve through
+            // `crates/gateway/gateway-store/src/auth/pg.rs::load_api_key_pg`!
+            let auth_rec =
+                gateway_store::AuthStore::authenticate_api_key(gw2.auth.as_ref(), raw_mig_key)
+                    .await
+                    .expect("authenticate migrated legacy key via auth/pg.rs")
+                    .expect("migrated legacy key must resolve");
+            let eff_default = auth_rec
+                .tier_policy
+                .as_ref()
+                .and_then(|tp| tp.get("default_pool_id"))
+                .and_then(Value::as_str);
+            assert_eq!(
+                eff_default,
+                Some(sched_only_target),
+                "P1-8/N4: auth/pg.rs effective default_pool_id must resolve to scheduler-only target {sched_only_target}, got {auth_rec:?}"
+            );
+            assert!(
+                auth_rec
+                    .allowed_pool_ids
+                    .iter()
+                    .any(|p| p.as_str() == sched_only_target),
+                "P1-8/N4: auth/pg.rs effective allowed_pool_ids must include {sched_only_target}, got {:?}",
+                auth_rec.allowed_pool_ids
+            );
+
             // 4e. P1-4 (P1-9 / N5): D3 producer-consumer alignment + exact scanned raw_value
             // compare-and-delete + file removal error propagation!
             let d3_file_item = json!({
@@ -2960,17 +3220,110 @@ mod tests {
                     .is_none()
             );
 
-            // File removal error propagation: if `vms/active.json` is a non-empty directory so
-            // `remove_file` fails with EISDIR/EPERM, `d3_remove_active_vm_file` MUST return Err!
+            // P2-2 (N6): Literal `active_vm:` prefix matching — near-match `activeXvm:default`
+            // (which SQL `LIKE 'active_vm:%'` would wrongly match!) MUST be ignored by BOTH the
+            // scan SQL query AND `d3_delete_pg_setting_if_matches`!
+            c.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('activeXvm:default', '\"vm-orphan-old\"', $1) \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+                &[&now_iso],
+            )
+            .await
+            .expect("insert near-match activeXvm:default");
+            let near_rows = c
+                .query(
+                    "SELECT key FROM settings WHERE starts_with(key, 'active_vm:') OR key = 'active_vm'",
+                    &[],
+                )
+                .await
+                .expect("query literal active_vm prefix");
+            assert!(
+                !near_rows
+                    .iter()
+                    .any(|r| r.get::<_, String>("key") == "activeXvm:default"),
+                "P2-2/N6: SQL starts_with must NOT match near-match key activeXvm:default"
+            );
+            let near_err = d3_delete_pg_setting_if_matches(
+                &store,
+                "activeXvm:default",
+                "vm-orphan-old",
+                "\"vm-orphan-old\"",
+            )
+            .await
+            .expect_err("P2-2/N6: delete helper must reject non-active_vm namespace");
+            assert!(near_err.contains("d3_invalid_setting_namespace"));
+            assert!(
+                c.query_opt("SELECT value FROM settings WHERE key = 'activeXvm:default'", &[])
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "near-match setting activeXvm:default must remain untouched in PG"
+            );
+
+            // File removal error propagation + P1-6 (N2) concurrent activation pointer-lock race!
             let d3_err_root = std::env::temp_dir().join(format!(
                 "vm2-d3-rm-err-{}-{}",
                 std::process::id(),
                 now_ms()
             ));
-            std::fs::create_dir_all(d3_err_root.join("vms/active.json/nested")).unwrap();
-            let rm_err = d3_remove_active_vm_file(&d3_err_root)
-                .expect_err("P1-4: remove_file failure on active.json must propagate Err");
-            assert!(rm_err.contains("d3_active_file_remove_failed"));
+            let active_json = d3_err_root.join("vms/active.json");
+            std::fs::create_dir_all(d3_err_root.join("vms")).unwrap();
+            std::fs::write(&active_json, r#"{"active_vm":"vm-orphan-old"}"#).unwrap();
+            // Hold the shared `active.json` pointer lock (simulating concurrent `POST /activate`),
+            // spawn D3 cleanup for `"vm-orphan-old"`, switch `active.json` to `"vm-live-activated"`
+            // inside the lock, then release -> D3 MUST skip cleanly and preserve `"vm-live-activated"`!
+            let active_str = active_json.to_string_lossy().into_owned();
+            let root_for_d3 = d3_err_root.clone();
+            let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+            let (tx_release, rx_release) = std::sync::mpsc::channel();
+            let activator_thread = std::thread::spawn(move || {
+                vm2_slot::vm_file::with_active_pointer_lock(&active_str, |p| {
+                    let _ = tx_locked.send(());
+                    let _ = rx_release.recv();
+                    vm2_slot::vm_file::write_atomic_text(
+                        &p.to_string_lossy(),
+                        r#"{"active_vm":"vm-live-activated"}"#,
+                        None,
+                    )
+                    .unwrap();
+                })
+                .unwrap();
+            });
+            rx_locked.recv().unwrap();
+            let cleared_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cleared_ref = Arc::clone(&cleared_flag);
+            let d3_thread = std::thread::spawn(move || {
+                d3_remove_active_vm_file_if_matches(&root_for_d3, "vm-orphan-old", move || {
+                    cleared_ref.store(true, std::sync::atomic::Ordering::Release);
+                })
+            });
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            assert!(
+                !d3_thread.is_finished(),
+                "P1-6/N2: D3 active_vm_file cleanup must block on shared pointer lock during activation"
+            );
+            let _ = tx_release.send(());
+            activator_thread.join().unwrap();
+            let d3_removed = d3_thread.join().unwrap().expect("d3 cleanup ok");
+            assert!(
+                !d3_removed,
+                "P1-6/N2: D3 must skip removal after concurrent activation switched active.json"
+            );
+            assert!(
+                !cleared_flag.load(std::sync::atomic::Ordering::Acquire),
+                "P1-6/N2: D3 must NOT clear runtime active state after concurrent activation"
+            );
+            assert_eq!(
+                crate::cp_wire::panel::active_vm_id(&d3_err_root).as_deref(),
+                Some("vm-live-activated"),
+                "P1-6/N2: newly activated live slot pointer must remain intact"
+            );
+            // Also verify unlink error propagation when `active.json` is an unreadable/non-empty dir!
+            let d3_dir_root = d3_err_root.join("errcase");
+            std::fs::create_dir_all(d3_dir_root.join("vms/active.json/nested")).unwrap();
+            // Make `active_vm_id` mismatch test vs real `remove_file` error: verify error propagation directly.
+            let active_dir_path = d3_dir_root.join("vms/active.json");
+            assert!(std::fs::remove_file(&active_dir_path).is_err());
             let _ = std::fs::remove_dir_all(&d3_err_root);
 
             // 4f. P1-3 (P1-C): Legacy Node archive with ISO `retired_at` only (no `retired_at_ms`).

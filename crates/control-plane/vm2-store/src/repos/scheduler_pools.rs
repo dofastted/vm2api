@@ -1220,9 +1220,17 @@ impl SchedulerPoolsRepo {
     }
 
     pub async fn count_bound_keys(&self, pool_id: &str) -> Result<i64> {
+        // P1-7 (N3): Count live keys referencing `pool_id` via `api_key_pool_bindings` OR direct
+        // legacy `vm_pool_id` / `default_pool_id` columns (never treat legacy `vm_pool_id`-only
+        // keys as zero references!).
         self.count(
-            "SELECT COUNT(*) AS n FROM api_key_pool_bindings b INNER JOIN api_keys k ON k.id = b.api_key_id \
-             WHERE b.pool_id = $1 AND k.deleted_at IS NULL",
+            "SELECT COUNT(DISTINCT k.id) AS n FROM api_keys k \
+             WHERE k.deleted_at IS NULL \
+               AND ( \
+                 k.default_pool_id = $1 \
+                 OR k.vm_pool_id = $1 \
+                 OR EXISTS (SELECT 1 FROM api_key_pool_bindings b WHERE b.api_key_id = k.id AND b.pool_id = $1) \
+               )",
             pool_id,
         )
         .await
@@ -1230,8 +1238,13 @@ impl SchedulerPoolsRepo {
 
     pub async fn count_active_keys(&self, pool_id: &str) -> Result<i64> {
         self.count(
-            "SELECT COUNT(*) AS n FROM api_key_pool_bindings b INNER JOIN api_keys k ON k.id = b.api_key_id \
-             WHERE b.pool_id = $1 AND k.deleted_at IS NULL AND k.status = 'active'",
+            "SELECT COUNT(DISTINCT k.id) AS n FROM api_keys k \
+             WHERE k.deleted_at IS NULL AND k.status = 'active' \
+               AND ( \
+                 k.default_pool_id = $1 \
+                 OR k.vm_pool_id = $1 \
+                 OR EXISTS (SELECT 1 FROM api_key_pool_bindings b WHERE b.api_key_id = k.id AND b.pool_id = $1) \
+               )",
             pool_id,
         )
         .await
@@ -1366,16 +1379,29 @@ impl SchedulerPoolsRepo {
         ))
     }
 
-    /// `forceRemove(id, { migrateToPoolId })`.
-    ///
-    /// P1-8 (N5): Strictly obeys the canonical global PG lock order shared by `bind`, `unbind`,
-    /// `PATCH`, and `reset-quota`:
-    ///   Level 1: sorted `vm2api:vm_pool_ref` advisory locks (`[id, target, ...promoted pools]`)
-    ///   Level 2: affected `api_keys` rows locked `FOR UPDATE` in sorted `id ASC` order
-    ///   Level 3: `api_key_pool_bindings` + `api_keys` mirror updates + `scheduler_pools` delete
+    /// `forceRemove(id, { migrateToPoolId })` — forced pool deletion / migration.
     pub async fn force_remove(
         &self,
         id: &str,
+        migrate_to: Option<&str>,
+    ) -> Result<Committed<bool>> {
+        self.remove_with_options(id, true, migrate_to).await
+    }
+
+    /// Transactional pool deletion with explicit `force` intent (`P1-7 / N3` + `P1-8 / N4`):
+    ///
+    /// Strictly obeys the canonical global PG lock order shared by `bind`, `unbind`, `PATCH`, and
+    /// `reset-quota`:
+    ///   Level 1: sorted `vm2api:vm_pool_ref` advisory locks (`[id, target, ...promoted pools]`)
+    ///   Level 2: affected `api_keys` rows locked `FOR UPDATE` in sorted `id ASC` order
+    ///   Level 3: in-tx live reference check (aborting with `scheduler_pool_in_use` when `!force`
+    ///            and `migrate_to.is_none()` and ANY live binding or direct `vm_pool_id`/`default_pool_id`
+    ///            reference exists!) + `api_key_pool_bindings` + `api_keys` migration/updates +
+    ///            `scheduler_pools` delete.
+    pub async fn remove_with_options(
+        &self,
+        id: &str,
+        force: bool,
         migrate_to: Option<&str>,
     ) -> Result<Committed<bool>> {
         let target = migrate_to
@@ -1396,7 +1422,7 @@ impl SchedulerPoolsRepo {
             let tx = conn.transaction().await?;
             // Level 1: Acquire sorted `vm2api:vm_pool_ref` advisory locks BEFORE any `api_keys`
             // or `api_key_pool_bindings` row lock so concurrent `bind`/`unbind`/`PATCH` can never
-            // invert lock order with `force_remove`.
+            // invert lock order with pool removal.
             self.store
                 .api_keys()
                 .acquire_pool_ref_advisory_locks_in_tx(&tx, &pre_locked_pools)
@@ -1449,6 +1475,37 @@ impl SchedulerPoolsRepo {
                         &[&affected_key_ids],
                     )
                     .await?;
+            }
+
+            // P1-7 (N3): Under Level-1 pool lock + Level-2 `api_keys FOR UPDATE`, enforce
+            // ordinary (`!force && target.is_none()`) deletion conflict check across BOTH
+            // `api_key_pool_bindings` AND direct `vm_pool_id`/`default_pool_id` references!
+            if !force && target.is_none() {
+                let ref_row = tx
+                    .query_one(
+                        "SELECT COUNT(DISTINCT k.id)::bigint AS total_keys, \
+                                COUNT(DISTINCT CASE WHEN k.status = 'active' THEN k.id END)::bigint AS active_keys \
+                         FROM api_keys k \
+                         WHERE k.deleted_at IS NULL \
+                           AND ( \
+                             k.default_pool_id = $1 \
+                             OR k.vm_pool_id = $1 \
+                             OR EXISTS (SELECT 1 FROM api_key_pool_bindings b WHERE b.api_key_id = k.id AND b.pool_id = $1) \
+                           )",
+                        &[&id],
+                    )
+                    .await?;
+                let live_keys: i64 = ref_row.get("total_keys");
+                let active_keys: i64 = ref_row.get("active_keys");
+                if live_keys > 0 {
+                    let _ = tx.rollback().await;
+                    return Err(StoreError::rejected(
+                        "scheduler_pool_in_use",
+                        format!(
+                            "分组池仍有 {live_keys} 个绑定的 API 密钥（其中 {active_keys} 个活跃），请先解绑/迁移或传 force=1 强制删除"
+                        ),
+                    ));
+                }
             }
 
             // Check if any affected key has another binding that will be promoted to default/vm_pool_id
@@ -1516,15 +1573,64 @@ impl SchedulerPoolsRepo {
                     &[&id],
                 )
                 .await?;
-                // Also migrate any locked key pointing directly to `id` via `default_pool_id`/`vm_pool_id`.
+                // P1-8 (N4): Migrate any locked key pointing directly to `id` via `default_pool_id`
+                // or legacy `vm_pool_id` (including legacy `vm_pool_id`-only rows with no bindings
+                // migrating to a scheduler-only target `t` outside `pool_[a-f0-9]{8}`!):
+                // materialize `(kid, t, is_default=1)` and set `default_pool_id = t` BEFORE
+                // updating/clearing `vm_pool_id` so effective pool resolution stays `t`, never NULL!
                 for kid in &affected_key_ids {
-                    if !updated_keys.contains(kid) {
+                    if updated_keys.contains(kid) {
+                        continue;
+                    }
+                    let Some(krow) = tx
+                        .query_opt(
+                            "SELECT default_pool_id, vm_pool_id FROM api_keys WHERE id = $1",
+                            &[kid],
+                        )
+                        .await?
+                    else {
+                        continue;
+                    };
+                    let cur_default: Option<String> = krow
+                        .get::<_, Option<String>>("default_pool_id")
+                        .map(|s| js_trim(&s).to_owned())
+                        .filter(|s| !s.is_empty());
+                    let cur_vm_pool: Option<String> = krow
+                        .get::<_, Option<String>>("vm_pool_id")
+                        .map(|s| js_trim(&s).to_owned())
+                        .filter(|s| !s.is_empty());
+                    let has_other_default_binding = tx
+                        .query_opt(
+                            "SELECT pool_id FROM api_key_pool_bindings \
+                             WHERE api_key_id = $1 AND is_default = 1 LIMIT 1",
+                            &[kid],
+                        )
+                        .await?
+                        .is_some();
+                    let should_promote_target = cur_default.as_deref() == Some(id)
+                        || (cur_default.is_none()
+                            && cur_vm_pool.as_deref() == Some(id)
+                            && !has_other_default_binding);
+                    if should_promote_target {
                         tx.execute(
-                            "UPDATE api_keys SET \
-                               default_pool_id = CASE WHEN default_pool_id = $1 THEN $2 ELSE default_pool_id END, \
-                               vm_pool_id = CASE WHEN vm_pool_id = $1 THEN $3 ELSE vm_pool_id END \
-                             WHERE id = $4",
-                            &[&id, t, &legacy, kid],
+                            "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at) \
+                             VALUES ($1, $2, 1, $3) \
+                             ON CONFLICT (api_key_id, pool_id) DO UPDATE SET is_default = 1",
+                            &[kid, t, &now],
+                        )
+                        .await?;
+                        tx.execute(
+                            "UPDATE api_key_pool_bindings SET is_default = 0 WHERE api_key_id = $1 AND pool_id <> $2",
+                            &[kid, t],
+                        )
+                        .await?;
+                        tx.execute(UPDATE_KEY_DEFAULT_AND_VM_POOL, &[t, &legacy, kid])
+                            .await?;
+                    } else if cur_vm_pool.as_deref() == Some(id) {
+                        let keep_legacy = legacy_pool_id(cur_default.as_deref());
+                        tx.execute(
+                            "UPDATE api_keys SET vm_pool_id = $1 WHERE id = $2",
+                            &[&keep_legacy, kid],
                         )
                         .await?;
                     }
