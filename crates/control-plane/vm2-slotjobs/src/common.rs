@@ -82,6 +82,16 @@ impl Holds {
             }
         }
     }
+    /// All slot IDs currently tracked in watchdog holds (`C2` reconciler check).
+    pub fn tracked_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.held.lock().keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+    /// Drop all watchdog holds for a removed slot (`C2` reconciler repair).
+    pub fn forget(&self, vm_id: &str) -> bool {
+        self.held.lock().remove(vm_id).is_some()
+    }
     /// Mark a check of `vm_id` in flight; [`Holds::hold`] waits until the guard is dropped.
     pub fn begin_check(&self, vm_id: &str) -> CheckGuard<'_> {
         let n = Arc::new(Notify::new());

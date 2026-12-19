@@ -545,13 +545,16 @@ impl AfoKeyMetaStore {
         }
     }
 
-    /// Invalidate settings/AFO caches and execute the synchronous local runtime refresh barrier
-    /// after a PG transaction commits (propagating refresh errors instead of swallowing them).
+    /// Publish canonical post-commit cache invalidations (`apikey:`, `apikey:auth:`,
+    /// `entity:api_key`, `api_key_pool_bindings`, `afo:`, and settings keys) BEFORE executing the
+    /// fallible runtime refresh barrier (`P1-12`), so even an HTTP 500 refresh failure cannot leave
+    /// deleted/modified keys usable in auth L1/L2 caches!
     pub async fn finish_pg_mutation(
         &self,
         store: &vm2_store::Store,
         notify: bool,
     ) -> Result<(), String> {
+        store.api_keys().mark_structural_change();
         store
             .cache()
             .invalidate(vm2_store::cache::Invalidation::keys([
@@ -564,7 +567,10 @@ impl AfoKeyMetaStore {
         store
             .cache()
             .invalidate(vm2_store::cache::Invalidation::prefixes([
+                vm2_store::cache::APIKEY_PREFIX,
+                vm2_store::cache::APIKEY_AUTH_PREFIX,
                 "entity:api_key",
+                "api_key_pool_bindings",
                 "afo:",
             ]));
         if notify {

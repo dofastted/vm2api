@@ -48,8 +48,26 @@ async fn pool_stream(
                     let now = state_ref.now();
                     if let Some((iat_ms, exp_ms)) = stateless_claims {
                         let nb = state_ref.pool_share.current_not_before_ms();
-                        if (nb > 0 && iat_ms < nb) || now >= exp_ms {
+                        // P1-6: Match stateless verification cutoff (`<=`, `pool_viewer.rs:94`).
+                        if (nb > 0 && iat_ms <= nb) || now >= exp_ms {
                             return None;
+                        }
+                    }
+                    // P1-6: Revalidate expired scope snapshots in background single-flight so SSE
+                    // never serves an expired snapshot indefinitely.
+                    if state_ref.pool_share.is_scope_expired(now)
+                        && state_ref.pool_share.try_begin_bg_refresh()
+                    {
+                        let st = state_ref.clone();
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn(async move {
+                                let _ = crate::pool_share::pool_viewer_scope(&st).await;
+                                st.pool_share.end_bg_refresh();
+                                st.pool_stream.enforce_viewer_policies();
+                                st.pool_stream.notify_seat_change();
+                            });
+                        } else {
+                            state_ref.pool_share.end_bg_refresh();
                         }
                     }
                     Some(state_ref.pool_share.current_live_viewer_vm_ids())
@@ -66,7 +84,8 @@ async fn pool_stream(
                     let now = state_ref.now();
                     if let Some((iat_ms, exp_ms)) = stateless_claims {
                         let nb = state_ref.pool_share.current_not_before_ms();
-                        if (nb > 0 && iat_ms < nb) || now >= exp_ms {
+                        // P1-6: Match stateless verification cutoff (`<=`, `pool_viewer.rs:94`).
+                        if (nb > 0 && iat_ms <= nb) || now >= exp_ms {
                             return None;
                         }
                     }

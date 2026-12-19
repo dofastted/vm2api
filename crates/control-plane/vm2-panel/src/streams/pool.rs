@@ -26,11 +26,11 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 pub const SEAT_STREAM_THROTTLE_MS: u64 = 250;
@@ -157,8 +157,81 @@ impl TenantView {
     }
 }
 
+#[derive(Default)]
+struct SubQueueInner {
+    frames: VecDeque<Bytes>,
+    closed: bool,
+}
+
+/// Bounded per-subscriber SSE frame queue that supports immediate discard of queued frames on
+/// policy narrowing or revocation (`P1-6`), preventing stale wider-scope frames from draining
+/// after a policy change or `revoke-all`.
+struct SubQueue {
+    inner: Mutex<SubQueueInner>,
+    notify: Notify,
+}
+
+impl SubQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(SubQueueInner::default()),
+            notify: Notify::new(),
+        })
+    }
+
+    fn try_send(&self, frame: Bytes) -> bool {
+        let mut g = self.inner.lock();
+        if g.closed || g.frames.len() >= SUBSCRIBER_QUEUE {
+            return false;
+        }
+        g.frames.push_back(frame);
+        drop(g);
+        self.notify.notify_one();
+        true
+    }
+
+    fn clear_pending(&self) {
+        let mut g = self.inner.lock();
+        g.frames.clear();
+    }
+
+    fn close_and_clear(&self) {
+        let mut g = self.inner.lock();
+        g.closed = true;
+        g.frames.clear();
+        drop(g);
+        self.notify.notify_waiters();
+    }
+
+    fn try_recv(&self) -> Option<Bytes> {
+        let mut g = self.inner.lock();
+        if g.closed {
+            return None;
+        }
+        g.frames.pop_front()
+    }
+
+    async fn recv(&self) -> Option<Bytes> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut g = self.inner.lock();
+                if g.closed {
+                    return None;
+                }
+                if let Some(frame) = g.frames.pop_front() {
+                    return Some(frame);
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
 struct Sub {
-    tx: mpsc::Sender<Bytes>,
+    queue: Arc<SubQueue>,
     tenant: Option<TenantView>,
 }
 
@@ -204,18 +277,18 @@ impl Default for PoolStreamHub {
 /// (`sub.close()` on `req`/`res` close).
 pub struct PoolSubscription {
     id: u64,
-    rx: mpsc::Receiver<Bytes>,
+    queue: Arc<SubQueue>,
     shared: Arc<Shared>,
 }
 
 impl PoolSubscription {
     /// Next chunk (`None` once the hub dropped this viewer).
     pub async fn recv(&mut self) -> Option<Bytes> {
-        self.rx.recv().await
+        self.queue.recv().await
     }
 
     pub fn try_recv(&mut self) -> Option<Bytes> {
-        self.rx.try_recv().ok()
+        self.queue.try_recv()
     }
 
     /// As a chunk stream (the subscription stays registered until the stream is dropped).
@@ -259,13 +332,19 @@ impl PoolStreamHub {
     /// `subscribe({ visibleVmIds, visibleVmIdsCacheKey, ... })`: `None` = admin/super (every slot).
     /// Must be called inside a tokio runtime (the first viewer starts the driver task).
     pub fn subscribe(&self, tenant: Option<TenantView>) -> PoolSubscription {
-        let (tx, rx) = mpsc::channel(SUBSCRIBER_QUEUE);
+        let queue = SubQueue::new();
         let sh = &self.shared;
         let id = {
             let mut g = sh.inner.lock();
             let id = g.next_id;
             g.next_id += 1;
-            g.subs.insert(id, Sub { tx, tenant });
+            g.subs.insert(
+                id,
+                Sub {
+                    queue: Arc::clone(&queue),
+                    tenant,
+                },
+            );
             sh.count.store(g.subs.len(), Ordering::Release);
             if g.driver.is_none() {
                 let task = tokio::spawn(drive(sh.clone()));
@@ -282,7 +361,7 @@ impl PoolStreamHub {
         sh.wake.notify_one();
         PoolSubscription {
             id,
-            rx,
+            queue,
             shared: sh.clone(),
         }
     }
@@ -345,20 +424,29 @@ impl PoolStreamHub {
         });
     }
 
-    /// Re-evaluate every active viewer's dynamic authorization policy and immediately drop
-    /// (disconnect) any subscriber whose policy now returns `None` (e.g. after `revoke-all`).
+    /// Re-evaluate every active viewer's dynamic authorization policy:
+    /// - Revoked subscribers (`policy() == None`) have their unread frame queue cleared and are
+    ///   immediately disconnected (`P1-6`).
+    /// - Surviving dynamic viewers ALSO have previously queued unread frames discarded so frames
+    ///   buffered under an earlier wider scope can never drain after scope narrowing (`P1-6`).
     pub fn enforce_viewer_policies(&self) -> usize {
         let sh = &self.shared;
-        let revoked: Vec<u64> = {
+        let mut revoked: Vec<u64> = Vec::new();
+        {
             let g = sh.inner.lock();
-            g.subs
-                .iter()
-                .filter_map(|(id, sub)| {
-                    let policy = sub.tenant.as_ref()?.viewer_policy.as_ref()?;
-                    policy().is_none().then_some(*id)
-                })
-                .collect()
-        };
+            for (id, sub) in &g.subs {
+                let Some(policy) = sub.tenant.as_ref().and_then(|t| t.viewer_policy.as_ref())
+                else {
+                    continue;
+                };
+                if policy().is_none() {
+                    sub.queue.close_and_clear();
+                    revoked.push(*id);
+                } else {
+                    sub.queue.clear_pending();
+                }
+            }
+        }
         let n = revoked.len();
         for id in revoked {
             sh.remove(id);
@@ -384,9 +472,10 @@ impl PoolStreamHub {
 impl Shared {
     fn remove(&self, id: u64) {
         let mut g = self.inner.lock();
-        if g.subs.remove(&id).is_none() {
+        let Some(sub) = g.subs.remove(&id) else {
             return;
-        }
+        };
+        sub.queue.close_and_clear();
         g.initial.retain(|x| *x != id);
         self.count.store(g.subs.len(), Ordering::Release);
         if g.subs.is_empty() {
@@ -432,7 +521,7 @@ impl Shared {
             let mut each = |id: u64, sub: &Sub| match render(sub) {
                 None => dead.push(id),
                 Some(frame) => {
-                    if sub.tx.try_send(frame).is_err() {
+                    if !sub.queue.try_send(frame) {
                         dead.push(id);
                     }
                 }
@@ -456,7 +545,7 @@ impl Shared {
         {
             let g = self.inner.lock();
             let mut each = |id: u64, sub: &Sub| {
-                if sub.tx.try_send(render(id, sub)).is_err() {
+                if !sub.queue.try_send(render(id, sub)) {
                     dead.push(id);
                 }
             };

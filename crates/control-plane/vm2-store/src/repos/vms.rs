@@ -679,6 +679,93 @@ SELECT
         Ok(committed_if(vms_n > 0, changed, &tables))
     }
 
+    /// Scan the exact 6 Node `D1_FIX_TABLES` (`vm_pool_members`, `account_runtime`,
+    /// `sticky_sessions`, `scheduler_node_penalties`, `scheduler_sticky_bindings`,
+    /// `scheduler_pool_members`) for distinct `(table, slot_id, node_type)` entries so `D1`
+    /// reconciliation can detect orphan child rows without ever touching `vms`, `accounts`, or
+    /// `slot_identities`.
+    pub async fn list_d1_child_refs(&self) -> Result<Vec<(String, String, Option<String>)>> {
+        let c = self.store.db().heavy().await?;
+        let rows = c
+            .query(
+                "SELECT 'vm_pool_members'::text AS tbl, vm_id AS slot_id, NULL::text AS node_type FROM vm_pool_members \
+                 UNION \
+                 SELECT 'account_runtime'::text, vm_id, NULL::text FROM account_runtime \
+                 UNION \
+                 SELECT 'sticky_sessions'::text, vm_id, NULL::text FROM sticky_sessions WHERE vm_id IS NOT NULL \
+                 UNION \
+                 SELECT 'scheduler_node_penalties'::text, node_id, node_type FROM scheduler_node_penalties WHERE node_type IN ('claude_vm', 'codex_vm') \
+                 UNION \
+                 SELECT 'scheduler_sticky_bindings'::text, node_id, node_type FROM scheduler_sticky_bindings WHERE node_type IN ('claude_vm', 'codex_vm') \
+                 UNION \
+                 SELECT 'scheduler_pool_members'::text, node_id, node_type FROM scheduler_pool_members WHERE node_type IN ('claude_vm', 'codex_vm')",
+                &[],
+            )
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let tbl: String = r.get("tbl");
+            let slot_id: String = r.get("slot_id");
+            let node_type: Option<String> = r.get("node_type");
+            if !slot_id.is_empty() {
+                out.push((tbl, slot_id, node_type));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete orphan child rows for `id` ONLY across the 6 Node `D1_FIX_TABLES`, atomically
+    /// guarded by `NOT EXISTS (SELECT 1 FROM vms WHERE id = $1)` so an `E1` row in `vms` (or any
+    /// row in `accounts`/`slot_identities`) is NEVER touched!
+    pub async fn remove_orphan_child_rows(&self, id: &str) -> Result<Committed<usize>> {
+        const SLOT_NODE_TYPES: &[&str] = &["claude_vm", "codex_vm"];
+        const SQL: &str = "WITH
+  guard AS (SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM vms WHERE id = $1)),
+  vm_pool_members_gone AS (DELETE FROM vm_pool_members WHERE vm_id = $1 AND EXISTS (SELECT 1 FROM guard) RETURNING 1),
+  account_runtime_gone AS (DELETE FROM account_runtime WHERE vm_id = $1 AND EXISTS (SELECT 1 FROM guard) RETURNING 1),
+  sticky_sessions_gone AS (DELETE FROM sticky_sessions WHERE vm_id = $1 AND EXISTS (SELECT 1 FROM guard) RETURNING 1),
+  scheduler_node_penalties_gone AS (
+    DELETE FROM scheduler_node_penalties WHERE node_type = ANY($2::text[]) AND node_id = $1 AND EXISTS (SELECT 1 FROM guard) RETURNING 1),
+  scheduler_sticky_bindings_gone AS (
+    DELETE FROM scheduler_sticky_bindings WHERE node_type = ANY($2::text[]) AND node_id = $1 AND EXISTS (SELECT 1 FROM guard) RETURNING 1),
+  scheduler_pool_members_gone AS (
+    DELETE FROM scheduler_pool_members WHERE node_type = ANY($2::text[]) AND node_id = $1 AND EXISTS (SELECT 1 FROM guard) RETURNING pool_id),
+  scheduler_pools_gone AS (
+    UPDATE scheduler_pools SET config_version = config_version + 1, updated_at = $3
+    WHERE id IN (SELECT pool_id FROM scheduler_pool_members_gone) RETURNING 1)
+SELECT
+  (SELECT count(*) FROM vm_pool_members_gone)::int AS vm_pool_members,
+  (SELECT count(*) FROM account_runtime_gone)::int AS account_runtime,
+  (SELECT count(*) FROM sticky_sessions_gone)::int AS sticky_sessions,
+  (SELECT count(*) FROM scheduler_node_penalties_gone)::int AS scheduler_node_penalties,
+  (SELECT count(*) FROM scheduler_sticky_bindings_gone)::int AS scheduler_sticky_bindings,
+  (SELECT count(*) FROM scheduler_pool_members_gone)::int AS scheduler_pool_members,
+  (SELECT count(*) FROM scheduler_pools_gone)::int AS scheduler_pools";
+        let now_iso = crate::jscompat_local::iso_from_ms(self.store.now_ms());
+        let c = self.store.db().write().await?;
+        let row = c.query_one(SQL, &[&id, &SLOT_NODE_TYPES, &now_iso]).await?;
+        let mut tables: Vec<&'static str> = Vec::new();
+        let mut total = 0usize;
+        for col in [
+            "vm_pool_members",
+            "account_runtime",
+            "sticky_sessions",
+            "scheduler_node_penalties",
+            "scheduler_sticky_bindings",
+            "scheduler_pool_members",
+            "scheduler_pools",
+        ] {
+            let n = row.get::<_, i32>(col);
+            if n > 0 {
+                tables.push(col);
+                if col != "scheduler_pools" {
+                    total += n as usize;
+                }
+            }
+        }
+        Ok(committed_if(total, !tables.is_empty(), &tables))
+    }
+
     pub async fn count(&self) -> Result<i64> {
         let c = self.store.db().hot().await?;
         Ok(c.query_one("SELECT COUNT(*)::int AS c FROM vms", &[])

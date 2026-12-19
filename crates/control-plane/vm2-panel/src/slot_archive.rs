@@ -181,12 +181,17 @@ pub fn slot_expects_credential(vm: &Value) -> bool {
         || has_str("/email")
 }
 
-/// Inspect actual credential files on disk for `vm` (`vms/<id>/cli-home/.claude/.credentials.json`,
-/// `.slot-credentials.json`, `home/.claude/.credentials.json`, `codex/auth.json`, `data/codex-auth/<id>/auth.json`).
+/// Inspect actual credential files on disk for `vm`, covering the canonical Claude and Codex paths:
+/// - `vms/<id>/cli-home/.claude/credentials.json` (and official `.credentials.json` symlink inside `.claude`)
+/// - `vms/<id>/cli-home/.claude/.slot-credentials.json`
+/// - `vms/<id>/home/.claude/credentials.json` (and `.credentials.json` symlink inside `.claude`)
+/// - `vms/<id>/codex-credentials.json` (canonical Codex accounts store read by `export_vm_package`)
+/// - `vms/<id>/codex/auth.json` and `data/codex-auth/<id>/auth.json`
 ///
-/// P1-D: Never swallows unreadable/corrupt credential files as `None` — returns `Err` when a
-/// credential file exists on disk but cannot be read or parsed as non-empty JSON/text, and returns
-/// `Ok(true)` when a readable credential file exists on disk even if VM metadata lacks an email.
+/// P1-4: Accepts the normal `.credentials.json -> credentials.json` relative symlink (while
+/// rejecting symlinks escaping the slot's `.claude` directory or dangling) and fails closed
+/// (`Err("credential_file_unreadable: ...")`) whenever any present credential file is unreadable
+/// or contains malformed JSON, even on sparse VM records lacking metadata emails/flags.
 pub fn slot_disk_credential_presence(project_root: &Path, vm: &Value) -> Result<bool, String> {
     let Some(id) = vm
         .get("id")
@@ -195,40 +200,66 @@ pub fn slot_disk_credential_presence(project_root: &Path, vm: &Value) -> Result<
     else {
         return Ok(false);
     };
-    let candidates = [
-        project_root
-            .join("vms")
-            .join(id)
-            .join("cli-home")
-            .join(".claude")
-            .join(".credentials.json"),
-        project_root
-            .join("vms")
-            .join(id)
-            .join("cli-home")
-            .join(".claude")
-            .join(".slot-credentials.json"),
-        project_root
-            .join("vms")
-            .join(id)
-            .join("home")
-            .join(".claude")
-            .join(".credentials.json"),
-        project_root
-            .join("vms")
-            .join(id)
-            .join("codex")
-            .join("auth.json"),
-        project_root
-            .join("data")
-            .join("codex-auth")
-            .join(id)
-            .join("auth.json"),
+    let slot_dir = project_root.join("vms").join(id);
+    let cli_home = slot_dir.join("cli-home");
+    if fs::symlink_metadata(&cli_home).is_ok() {
+        vm2_oauth::credfile::assert_safe_slot_credential_paths(&cli_home)
+            .map_err(|e| format!("credential_file_unreadable: {}", e.message))?;
+    }
+    let candidates: [(PathBuf, bool, bool); 8] = [
+        // (path, allow_in_dir_symlink, is_codex_accounts_file)
+        (
+            cli_home
+                .join(".claude")
+                .join(vm2_oauth::credfile::CREDENTIAL_FILE),
+            false,
+            false,
+        ),
+        (
+            cli_home
+                .join(".claude")
+                .join(vm2_oauth::credfile::OFFICIAL_ALIAS),
+            true,
+            false,
+        ),
+        (
+            cli_home.join(".claude").join(".slot-credentials.json"),
+            false,
+            false,
+        ),
+        (
+            slot_dir
+                .join("home")
+                .join(".claude")
+                .join(vm2_oauth::credfile::CREDENTIAL_FILE),
+            false,
+            false,
+        ),
+        (
+            slot_dir
+                .join("home")
+                .join(".claude")
+                .join(vm2_oauth::credfile::OFFICIAL_ALIAS),
+            true,
+            false,
+        ),
+        (slot_dir.join("codex-credentials.json"), false, true),
+        (slot_dir.join("codex").join("auth.json"), false, false),
+        (
+            project_root
+                .join("data")
+                .join("codex-auth")
+                .join(id)
+                .join("auth.json"),
+            false,
+            false,
+        ),
     ];
     let mut found = false;
-    for path in &candidates {
+    for (path, allow_in_dir_symlink, is_codex_accounts) in &candidates {
         match fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => continue,
             Err(e) => {
                 return Err(format!(
                     "credential_file_unreadable: stat {} failed: {e}",
@@ -236,30 +267,90 @@ pub fn slot_disk_credential_presence(project_root: &Path, vm: &Value) -> Result<
                 ));
             }
             Ok(meta) => {
-                if !meta.is_file() {
+                if meta.file_type().is_symlink() {
+                    if !*allow_in_dir_symlink {
+                        return Err(format!(
+                            "credential_file_unreadable: {} symlink not allowed",
+                            path.display()
+                        ));
+                    }
+                    let Some(parent) = path.parent() else {
+                        return Err(format!(
+                            "credential_file_unreadable: {} has no parent directory",
+                            path.display()
+                        ));
+                    };
+                    let canon_parent = fs::canonicalize(parent).map_err(|e| {
+                        format!(
+                            "credential_file_unreadable: canonicalize parent {} failed: {e}",
+                            parent.display()
+                        )
+                    })?;
+                    let canon_target = fs::canonicalize(path).map_err(|e| {
+                        format!(
+                            "credential_file_unreadable: symlink target {} invalid: {e}",
+                            path.display()
+                        )
+                    })?;
+                    if !canon_target.starts_with(&canon_parent) {
+                        return Err(format!(
+                            "credential_file_unreadable: symlink {} escapes slot directory",
+                            path.display()
+                        ));
+                    }
+                    let target_meta = fs::metadata(&canon_target).map_err(|e| {
+                        format!(
+                            "credential_file_unreadable: stat symlink target {} failed: {e}",
+                            canon_target.display()
+                        )
+                    })?;
+                    if !target_meta.is_file() {
+                        return Err(format!(
+                            "credential_file_unreadable: symlink target {} is not a regular file",
+                            canon_target.display()
+                        ));
+                    }
+                } else if !meta.is_file() {
                     return Err(format!(
                         "credential_file_unreadable: {} is not a regular file",
                         path.display()
                     ));
                 }
+
                 let raw = fs::read(path).map_err(|e| {
                     format!(
                         "credential_file_unreadable: read {} failed: {e}",
                         path.display()
                     )
                 })?;
-                if raw.iter().all(|b| b.is_ascii_whitespace()) {
-                    continue;
-                }
-                if path.extension().and_then(|s| s.to_str()) == Some("json")
-                    && serde_json::from_slice::<Value>(&raw).is_err()
-                {
+                let parsed = serde_json::from_slice::<Value>(&raw).map_err(|e| {
+                    format!(
+                        "credential_file_unreadable: invalid JSON in {}: {e}",
+                        path.display()
+                    )
+                })?;
+                let Some(obj) = parsed.as_object() else {
                     return Err(format!(
-                        "credential_file_unreadable: invalid JSON in {}",
+                        "credential_file_unreadable: {} must be a JSON object",
                         path.display()
                     ));
+                };
+                if *is_codex_accounts {
+                    let has_accounts = obj
+                        .get("accounts")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    let has_token = obj
+                        .get("access_token")
+                        .or_else(|| obj.get("refresh_token"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if has_accounts || has_token {
+                        found = true;
+                    }
+                } else if !obj.is_empty() {
+                    found = true;
                 }
-                found = true;
             }
         }
     }
@@ -407,27 +498,48 @@ pub fn archive_slot(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing vm id".to_owned())?;
+    let claude_worker_cred = project_root
+        .join("vms")
+        .join(id)
+        .join("cli-home")
+        .join(".claude")
+        .join(vm2_oauth::credfile::CREDENTIAL_FILE);
     let claude_cred = project_root
         .join("vms")
         .join(id)
         .join("cli-home")
         .join(".claude")
-        .join(".credentials.json");
+        .join(vm2_oauth::credfile::OFFICIAL_ALIAS);
+    let codex_accounts = project_root
+        .join("vms")
+        .join(id)
+        .join("codex-credentials.json");
     let codex_cred = project_root
         .join("vms")
         .join(id)
         .join("codex")
         .join("auth.json");
-    let cred_val = if claude_cred.is_file() {
+    let disk_has_cred = slot_disk_credential_presence(project_root, vm)?;
+    let cred_val = if claude_worker_cred.is_file() {
+        let raw = fs::read(&claude_worker_cred)
+            .map_err(|e| format!("read {}: {e}", claude_worker_cred.display()))?;
+        serde_json::from_slice::<Value>(&raw)
+            .map_err(|e| format!("parse {}: {e}", claude_worker_cred.display()))?
+    } else if claude_cred.is_file() {
         let raw =
             fs::read(&claude_cred).map_err(|e| format!("read {}: {e}", claude_cred.display()))?;
         serde_json::from_slice::<Value>(&raw)
-            .unwrap_or_else(|_| json!(String::from_utf8_lossy(&raw).to_string()))
+            .map_err(|e| format!("parse {}: {e}", claude_cred.display()))?
+    } else if codex_accounts.is_file() {
+        let raw = fs::read(&codex_accounts)
+            .map_err(|e| format!("read {}: {e}", codex_accounts.display()))?;
+        serde_json::from_slice::<Value>(&raw)
+            .map_err(|e| format!("parse {}: {e}", codex_accounts.display()))?
     } else if codex_cred.is_file() {
         let raw =
             fs::read(&codex_cred).map_err(|e| format!("read {}: {e}", codex_cred.display()))?;
         serde_json::from_slice::<Value>(&raw)
-            .unwrap_or_else(|_| json!(String::from_utf8_lossy(&raw).to_string()))
+            .map_err(|e| format!("parse {}: {e}", codex_cred.display()))?
     } else {
         Value::Null
     };
@@ -437,7 +549,6 @@ pub fn archive_slot(
         "vm": redact_value(vm),
         "credential": cred_val,
     });
-    let disk_has_cred = slot_disk_credential_presence(project_root, vm)?;
     let expect_cred = slot_expects_credential(vm) || disk_has_cred;
     archive_slot_from_package(data_dir, vm, &pkg, proxy, retire_meta, expect_cred, now_ms)
 }
@@ -562,6 +673,72 @@ pub fn prune_slot_archives(
     (removed, freed)
 }
 
+/// List archived slots that still have an uncleared `deferred_remote` marker (`B4` reconciler).
+pub fn list_deferred_remote_records(archive_root: &Path) -> Vec<Value> {
+    let mut out = Vec::new();
+    for entry in list_slot_archive_records(archive_root, true, 0) {
+        let dr = entry
+            .record
+            .pointer("/retire/deferred_remote")
+            .or_else(|| entry.record.get("deferred_remote"));
+        let Some(obj) = dr.and_then(Value::as_object) else {
+            continue;
+        };
+        if obj
+            .get("cleared_at")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            continue;
+        }
+        let Some(node_id) = obj
+            .get("node_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        out.push(json!({
+            "id": entry.slot_id,
+            "node_id": node_id,
+            "archive_dir": entry.dir.display().to_string(),
+            "since": obj.get("at").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    out
+}
+
+/// Mark an archive directory's `deferred_remote` entry cleared once B4 destroys the remote slot.
+pub fn mark_deferred_remote_cleared(archive_dir: &Path, now_ms: i64) -> Result<bool, String> {
+    let rec_path = archive_dir.join("record.json");
+    let raw = fs::read_to_string(&rec_path)
+        .map_err(|e| format!("read {} failed: {e}", rec_path.display()))?;
+    let mut doc: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse {} failed: {e}", rec_path.display()))?;
+    let iso = iso_utc(now_ms);
+    let mut updated = false;
+    if let Some(dr) = doc
+        .pointer_mut("/retire/deferred_remote")
+        .and_then(Value::as_object_mut)
+    {
+        dr.insert("cleared_at".into(), json!(iso));
+        updated = true;
+    }
+    if let Some(dr) = doc
+        .get_mut("deferred_remote")
+        .and_then(Value::as_object_mut)
+    {
+        dr.insert("cleared_at".into(), json!(iso));
+        updated = true;
+    }
+    if !updated {
+        return Ok(false);
+    }
+    let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+    let _ = write_verified(&rec_path, &bytes)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,10 +783,14 @@ mod tests {
             .join(".claude");
         let _ = fs::create_dir_all(&cred_dir);
         fs::write(
-            cred_dir.join(".credentials.json"),
+            cred_dir.join("credentials.json"),
             r#"{"claudeAiOauth":{"accessToken":"tok-1"}}"#,
         )
         .unwrap();
+        // P1-4: Normal `.credentials.json -> credentials.json` symlink MUST be accepted by preflight!
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("credentials.json", cred_dir.join(".credentials.json")).unwrap();
+        assert_eq!(slot_disk_credential_presence(&tmp, &vm), Ok(true));
         let res = archive_slot(
             &tmp,
             &tmp,
@@ -654,19 +835,50 @@ mod tests {
         assert!(free_res.missing.contains(&"credential".to_owned()));
         assert!(free_res.missing.contains(&"fingerprint".to_owned()));
 
-        // P1-D: Corrupt/unreadable credential file on disk MUST fail hard (never swallowed as None).
-        let bad_dir = tmp
+        // P1-4: Escaping `.credentials.json` symlink outside `.claude` MUST fail closed.
+        #[cfg(unix)]
+        {
+            let outside = tmp.join("outside-secret.json");
+            fs::write(&outside, r#"{"claudeAiOauth":{"accessToken":"leak"}}"#).unwrap();
+            let esc_dir = tmp
+                .join("vms")
+                .join("vm-esc-1")
+                .join("cli-home")
+                .join(".claude");
+            fs::create_dir_all(&esc_dir).unwrap();
+            std::os::unix::fs::symlink(&outside, esc_dir.join(".credentials.json")).unwrap();
+            let err =
+                slot_disk_credential_presence(&tmp, &json!({ "id": "vm-esc-1" })).unwrap_err();
+            assert!(
+                err.contains("escapes slot directory"),
+                "expected escaping symlink error, got: {err}"
+            );
+        }
+
+        // P1-4: Malformed `credentials.json` and `codex-credentials.json` on sparse records MUST
+        // fail closed (never silently treated as missing).
+        let bad_claude_dir = tmp
             .join("vms")
             .join("vm-badcred-1")
             .join("cli-home")
             .join(".claude");
-        fs::create_dir_all(&bad_dir).unwrap();
-        fs::write(bad_dir.join(".credentials.json"), b"{corrupt json").unwrap();
-        let bad_vm = json!({ "id": "vm-badcred-1" });
-        let err = slot_disk_credential_presence(&tmp, &bad_vm).unwrap_err();
+        fs::create_dir_all(&bad_claude_dir).unwrap();
+        fs::write(bad_claude_dir.join("credentials.json"), b"{corrupt json").unwrap();
+        let err =
+            slot_disk_credential_presence(&tmp, &json!({ "id": "vm-badcred-1" })).unwrap_err();
         assert!(
             err.contains("credential_file_unreadable"),
-            "expected credential_file_unreadable, got: {err}"
+            "expected credential_file_unreadable for credentials.json, got: {err}"
+        );
+
+        let bad_codex_dir = tmp.join("vms").join("vm-badcodex-1");
+        fs::create_dir_all(&bad_codex_dir).unwrap();
+        fs::write(bad_codex_dir.join("codex-credentials.json"), b"{bad codex").unwrap();
+        let err =
+            slot_disk_credential_presence(&tmp, &json!({ "id": "vm-badcodex-1" })).unwrap_err();
+        assert!(
+            err.contains("credential_file_unreadable"),
+            "expected credential_file_unreadable for codex-credentials.json, got: {err}"
         );
 
         let _ = fs::remove_dir_all(&tmp);

@@ -36,19 +36,19 @@ const HOUR_MS: i64 = 60 * 60 * 1000;
 /// Exact set of Node autofixable check classes (`E1` is NEVER in this set).
 pub const AUTOFIX_CLASSES: &[&str] = &["A1", "A2", "A2_full", "B4", "C2", "D1", "D3", "H1"];
 
-/// Subset of `AUTOFIX_CLASSES` with full Rust scanner + repair implementations.
-/// Requests for unimplemented classes (`A2_full`, `B4`, `C2`, `D1`) are explicitly rejected
-/// instead of silently dropped.
-pub const SUPPORTED_REPAIR_CLASSES: &[&str] = &["A1", "A2", "D3", "H1"];
+/// All 8 Node autofix classes have full Rust scanner + repair implementations (`P1-3`).
+/// `E1` remains strictly report-only and is refused on all repair paths.
+pub const SUPPORTED_REPAIR_CLASSES: &[&str] = AUTOFIX_CLASSES;
 
-const D1_FIX_TABLES: &[&str] = &[
-    "quota_snapshots",
-    "slot_identities",
-    "credential_lifecycles",
-    "credential_lifecycle_events",
-    "vm_health_events",
-    "vm_state",
-    "account_quotas",
+/// Exact 6 child tables `removeVmFromDb` deletes for a slot ID (`slot-reconciler.mjs:47-54`);
+/// `vms`, `accounts`, and `slot_identities` are NEVER deleted by `D1`.
+pub const D1_FIX_TABLES: &[&str] = &[
+    "vm_pool_members",
+    "account_runtime",
+    "sticky_sessions",
+    "scheduler_node_penalties",
+    "scheduler_sticky_bindings",
+    "scheduler_pool_members",
 ];
 
 /// Risk-tiered per-scan and per-hour limits (`slot-reconciler.mjs`).

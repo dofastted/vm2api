@@ -154,13 +154,35 @@ pub(crate) async fn persist_proxy_release_atomic(
     reserve_entry: Option<Value>,
     only_if_lost: bool,
 ) -> Result<Value, String> {
+    persist_proxy_release_atomic_with(
+        &slots.proxies.ctl,
+        slots.egress_runner.exec.get(),
+        store,
+        vm_id,
+        proxy_id,
+        reserve_entry,
+        only_if_lost,
+    )
+    .await
+}
+
+async fn persist_proxy_release_atomic_with<S: vm2_slot::exit_control::SlotRecords>(
+    ctl_mutex: &tokio::sync::Mutex<vm2_slot::exit_control::ExitController<S>>,
+    egress_exec: Option<&Arc<dyn vm2_hostports::egress::VmEgress>>,
+    store: &Vm2Store,
+    vm_id: &str,
+    proxy_id: Option<&str>,
+    reserve_entry: Option<Value>,
+    only_if_lost: bool,
+) -> Result<Value, String> {
     let pid_opt = proxy_id.map(str::trim).filter(|s| !s.is_empty());
     let is_local = pid_opt.is_some_and(vm2_slot::naming::is_local_egress_id);
     let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms());
 
-    // Serialize the entire PG read -> stage -> PG upsert -> in-memory commit under `ctl` lock so
-    // concurrent releases cannot lost-update multi-bound `bound_vm_id` arrays.
-    let mut ctl = slots.proxies.ctl.lock().await;
+    // Serialize the entire PG read -> stage -> PG upsert -> in-memory commit -> egress stop under
+    // `ctl` lock so concurrent releases/bindings cannot lost-update multi-bound `bound_vm_id`
+    // arrays or stop another slot's active egress helper (`P1-2`).
+    let mut ctl = ctl_mutex.lock().await;
     let pool_cfg = ctl.pool.config.clone();
 
     let repo = ProxiesRepo::new(store.clone());
@@ -215,158 +237,172 @@ pub(crate) async fn persist_proxy_release_atomic(
     let bound_anywhere = !mem_bound_pids.is_empty() || !pg_bound_pids.is_empty();
     let reserved_everywhere = mem_reserved && pg_reserved;
 
-    let (already_ok, remaining_bound_on_pid) =
-        if only_if_lost && !bound_anywhere && reserved_everywhere {
-            let rem = pid_opt
-                .and_then(|pid| pg_by_id.get(pid))
-                .map(pg_bound_vm_ids_of)
-                .map(|v| v.len())
-                .unwrap_or(0);
-            (true, rem)
-        } else {
-            // Stage full-fidelity rows on clones preserving ALL non-retiring multi-bindings from PG
-            // (including PG-only bindings absent from memory!) and encoding `bound_vm_id` via
-            // `vm2_store::repos::proxies::encode_bound_vm_ids`.
-            let mut affected_pids: HashSet<String> = mem_bound_pids;
-            affected_pids.extend(pg_bound_pids);
-            if let Some(pid) = pid_opt
-                && !is_local
-                && reserve_entry.is_some()
+    let combined_bound_count = |pid: &str,
+                                pg_map: &HashMap<String, Map<String, Value>>,
+                                committed: Option<&HashMap<String, Vec<String>>>,
+                                pool: &vm2_slot::exit::ProxyPool|
+     -> usize {
+        let mut union: HashSet<String> = HashSet::new();
+        if let Some(ids) = committed.and_then(|c| c.get(pid)) {
+            union.extend(ids.iter().cloned());
+        } else if let Some(pg_row) = pg_map.get(pid) {
+            union.extend(pg_bound_vm_ids_of(pg_row));
+        }
+        if let Some(mem_row) = pool.row(pid) {
+            union.extend(bound_vm_ids_of(mem_row));
+        }
+        union.len()
+    };
+
+    let (already_ok, remaining_bound_on_pid) = if only_if_lost
+        && !bound_anywhere
+        && reserved_everywhere
+    {
+        // P1-2: Check BOTH persisted PG occupancy AND current in-memory occupancy before
+        // concluding zero occupancy on the already-released branch!
+        let rem = pid_opt
+            .map(|pid| combined_bound_count(pid, &pg_by_id, None, &ctl.pool.pool))
+            .unwrap_or(0);
+        (true, rem)
+    } else {
+        // Stage full-fidelity rows on clones preserving ALL non-retiring multi-bindings from PG
+        // (including PG-only bindings absent from memory!) and encoding `bound_vm_id` via
+        // `vm2_store::repos::proxies::encode_bound_vm_ids`.
+        let mut affected_pids: HashSet<String> = mem_bound_pids;
+        affected_pids.extend(pg_bound_pids);
+        if let Some(pid) = pid_opt
+            && !is_local
+            && reserve_entry.is_some()
+        {
+            affected_pids.insert(pid.to_owned());
+        }
+
+        let mut rows_to_upsert: Vec<Map<String, Value>> = Vec::new();
+        let mut committed_ids_by_pid: HashMap<String, Vec<String>> = HashMap::new();
+        let mut committed_retired_by_pid: HashMap<String, Value> = HashMap::new();
+
+        for pid in &affected_pids {
+            // Start from authoritative PG row when present, else fall back to in-memory row.
+            let mut base: Map<String, Value> = if let Some(pg_row) = pg_by_id.get(pid) {
+                pg_row.clone()
+            } else if let Some(mem_row) = ctl.pool.pool.row(pid)
+                && let Value::Object(m) = to_serde(&JsValue::Object(mem_row.clone()))
             {
-                affected_pids.insert(pid.to_owned());
+                m
+            } else {
+                continue;
+            };
+
+            // Merge PG + memory bindings in stable order, then remove ONLY `vm_id`.
+            let mut merged = pg_bound_vm_ids_of(&base);
+            if let Some(mem_row) = ctl.pool.pool.row(pid) {
+                for id in bound_vm_ids_of(mem_row) {
+                    if !merged.contains(&id) {
+                        merged.push(id);
+                    }
+                }
             }
+            merged.retain(|x| x != vm_id);
 
-            let mut rows_to_upsert: Vec<Map<String, Value>> = Vec::new();
-            let mut committed_ids_by_pid: HashMap<String, Vec<String>> = HashMap::new();
-            let mut committed_retired_by_pid: HashMap<String, Value> = HashMap::new();
+            let ids_val = Value::Array(merged.iter().cloned().map(Value::String).collect());
+            let encoded = pg_encode_bound_vm_ids(&ids_val);
+            base.insert("bound_vm_ids".into(), ids_val);
+            base.insert(
+                "bound_vm_id".into(),
+                encoded.map(Value::String).unwrap_or(Value::Null),
+            );
+            base.insert("updated_at".into(), Value::String(now_iso.clone()));
 
-            for pid in &affected_pids {
-                // Start from authoritative PG row when present, else fall back to in-memory row.
-                let mut base: Map<String, Value> = if let Some(pg_row) = pg_by_id.get(pid) {
-                    pg_row.clone()
-                } else if let Some(mem_row) = ctl.pool.pool.row(pid)
-                    && let Value::Object(m) = to_serde(&JsValue::Object(mem_row.clone()))
-                {
-                    m
-                } else {
-                    continue;
+            // Apply `retired_for` reservation on the retiring slot's own non-local proxy using a
+            // single-row staged ProxyPool so formatting/dedupe/cap matches Node 1:1.
+            if Some(pid.as_str()) == pid_opt
+                && !is_local
+                && let Some(ref entry) = reserve_entry
+            {
+                let mut single_row_js = match from_serde(&Value::Object(base.clone())) {
+                    JsValue::Object(o) => o,
+                    _ => JsObject::new(),
                 };
-
-                // Merge PG + memory bindings in stable order, then remove ONLY `vm_id`.
-                let mut merged = pg_bound_vm_ids_of(&base);
-                if let Some(mem_row) = ctl.pool.pool.row(pid) {
-                    for id in bound_vm_ids_of(mem_row) {
-                        if !merged.contains(&id) {
-                            merged.push(id);
-                        }
-                    }
-                }
-                merged.retain(|x| x != vm_id);
-
-                let ids_val = Value::Array(merged.iter().cloned().map(Value::String).collect());
-                let encoded = pg_encode_bound_vm_ids(&ids_val);
-                base.insert("bound_vm_ids".into(), ids_val);
-                base.insert(
-                    "bound_vm_id".into(),
-                    encoded.map(Value::String).unwrap_or(Value::Null),
-                );
-                base.insert("updated_at".into(), Value::String(now_iso.clone()));
-
-                // Apply `retired_for` reservation on the retiring slot's own non-local proxy using a
-                // single-row staged ProxyPool so formatting/dedupe/cap matches Node 1:1.
-                if Some(pid.as_str()) == pid_opt
-                    && !is_local
-                    && let Some(ref entry) = reserve_entry
+                // Preserve existing `retired_for` from memory if PG row had none.
+                if single_row_js.get("retired_for").is_none_or(|v| v.is_null())
+                    && let Some(mem_row) = ctl.pool.pool.row(pid)
+                    && let Some(rf) = mem_row.get("retired_for").cloned()
                 {
-                    let mut single_row_js = match from_serde(&Value::Object(base.clone())) {
-                        JsValue::Object(o) => o,
-                        _ => JsObject::new(),
-                    };
-                    // Preserve existing `retired_for` from memory if PG row had none.
-                    if single_row_js.get("retired_for").is_none_or(|v| v.is_null())
-                        && let Some(mem_row) = ctl.pool.pool.row(pid)
-                        && let Some(rf) = mem_row.get("retired_for").cloned()
-                    {
-                        single_row_js.set("retired_for", rf);
-                    }
-                    let mut mini_pool = vm2_slot::exit::ProxyPool::new(
-                        vec![single_row_js],
-                        ctl.pool.pool.config.clone(),
-                    );
-                    let entry_js = match from_serde(entry) {
-                        JsValue::Object(o) => o,
-                        _ => JsObject::new(),
-                    };
-                    if let Err(code) = mini_pool.mark_retired(pid, &entry_js, &now_iso) {
-                        return Err(format!("proxy_mark_retired_failed: {code}"));
-                    }
-                    if let Some(updated_js) = mini_pool.row(pid) {
-                        let rf_val = updated_js
-                            .get("retired_for")
-                            .map(to_serde)
-                            .unwrap_or(Value::Null);
-                        base.insert("retired_for".into(), rf_val.clone());
-                        committed_retired_by_pid.insert(pid.clone(), rf_val);
-                    }
+                    single_row_js.set("retired_for", rf);
                 }
-
-                committed_ids_by_pid.insert(pid.clone(), merged);
-                rows_to_upsert.push(base);
-            }
-
-            // 1. Persist to PG FIRST (never mutate live in-memory pool before PG confirms!).
-            if !rows_to_upsert.is_empty() {
-                repo.upsert_many(&rows_to_upsert)
-                    .await
-                    .map_err(|e| format!("proxy_persist_failed: {e}"))?
-                    .publish(store.cache().as_ref());
-            }
-
-            // 2. PG succeeded -> now commit the exact persisted bindings & `retired_for` into memory.
-            let mut next_rows: Vec<JsObject> = ctl.pool.rows().to_vec();
-            for row in &mut next_rows {
-                let pid = row.get("id").map(JsValue::to_js_string).unwrap_or_default();
-                if let Some(ids) = committed_ids_by_pid.get(&pid) {
-                    let arr: Vec<JsValue> = ids.iter().map(|s| JsValue::from(s.as_str())).collect();
-                    row.set("bound_vm_ids", JsValue::Array(arr));
-                    row.set("bound_vm_id", JsValue::from(ids.first().cloned()));
-                    if let Some(rf) = committed_retired_by_pid.get(&pid) {
-                        row.set("retired_for", from_serde(rf));
-                    }
+                let mut mini_pool = vm2_slot::exit::ProxyPool::new(
+                    vec![single_row_js],
+                    ctl.pool.pool.config.clone(),
+                );
+                let entry_js = match from_serde(entry) {
+                    JsValue::Object(o) => o,
+                    _ => JsObject::new(),
+                };
+                if let Err(code) = mini_pool.mark_retired(pid, &entry_js, &now_iso) {
+                    return Err(format!("proxy_mark_retired_failed: {code}"));
+                }
+                if let Some(updated_js) = mini_pool.row(pid) {
+                    let rf_val = updated_js
+                        .get("retired_for")
+                        .map(to_serde)
+                        .unwrap_or(Value::Null);
+                    base.insert("retired_for".into(), rf_val.clone());
+                    committed_retired_by_pid.insert(pid.clone(), rf_val);
                 }
             }
-            let next_cfg = ctl.pool.pool.config.clone();
-            ctl.pool.pool = vm2_slot::exit::ProxyPool::new(next_rows, next_cfg);
-            ctl.pool.pool.unbind_vm(vm_id);
 
-            // Compute final occupancy from the committed PG state (never stale memory!).
-            let rem = pid_opt
-                .map(|pid| {
-                    if let Some(ids) = committed_ids_by_pid.get(pid) {
-                        ids.len()
-                    } else {
-                        pg_by_id
-                            .get(pid)
-                            .map(pg_bound_vm_ids_of)
-                            .map(|v| v.len())
-                            .unwrap_or(0)
-                    }
-                })
-                .unwrap_or(0);
-            (false, rem)
-        };
-    drop(ctl);
+            committed_ids_by_pid.insert(pid.clone(), merged);
+            rows_to_upsert.push(base);
+        }
 
-    // 3. If the slot's non-local proxy now has 0 committed PG bindings, stop its egress helper.
+        // 1. Persist to PG FIRST (never mutate live in-memory pool before PG confirms!).
+        if !rows_to_upsert.is_empty() {
+            repo.upsert_many(&rows_to_upsert)
+                .await
+                .map_err(|e| format!("proxy_persist_failed: {e}"))?
+                .publish(store.cache().as_ref());
+        }
+
+        // 2. PG succeeded -> now commit the exact persisted bindings & `retired_for` into memory.
+        let mut next_rows: Vec<JsObject> = ctl.pool.rows().to_vec();
+        for row in &mut next_rows {
+            let pid = row.get("id").map(JsValue::to_js_string).unwrap_or_default();
+            if let Some(ids) = committed_ids_by_pid.get(&pid) {
+                let arr: Vec<JsValue> = ids.iter().map(|s| JsValue::from(s.as_str())).collect();
+                row.set("bound_vm_ids", JsValue::Array(arr));
+                row.set("bound_vm_id", JsValue::from(ids.first().cloned()));
+                if let Some(rf) = committed_retired_by_pid.get(&pid) {
+                    row.set("retired_for", from_serde(rf));
+                }
+            }
+        }
+        let next_cfg = ctl.pool.pool.config.clone();
+        ctl.pool.pool = vm2_slot::exit::ProxyPool::new(next_rows, next_cfg);
+        ctl.pool.pool.unbind_vm(vm_id);
+
+        // Compute final occupancy as the union of committed PG bindings AND current in-memory
+        // bindings while still holding `ctl` (so a concurrent in-memory binding cannot slip
+        // through!).
+        let rem = pid_opt
+            .map(|pid| {
+                combined_bound_count(pid, &pg_by_id, Some(&committed_ids_by_pid), &ctl.pool.pool)
+            })
+            .unwrap_or(0);
+        (false, rem)
+    };
+
+    // 3. P1-2: Keep `ctl` held across both occupancy check and helper stop so no concurrent
+    // in-memory binding for another slot can race in and have its egress helper killed!
     let mut egress_stopped = false;
     if let Some(pid) = pid_opt
         && !is_local
         && remaining_bound_on_pid == 0
-        && let Some(exec) = slots.egress_runner.exec.get()
+        && let Some(exec) = egress_exec
     {
         if exec.helper_alive(pid) || !already_ok {
             exec.stop_proxy(pid, Some(&pool_cfg)).await;
             if exec.helper_alive(pid) {
+                drop(ctl);
                 return Err(format!(
                     "egress_stop_failed: proxy {pid} egress helper still alive after stop"
                 ));
@@ -374,6 +410,7 @@ pub(crate) async fn persist_proxy_release_atomic(
             egress_stopped = true;
         }
     }
+    drop(ctl);
 
     Ok(json!({
         "ok": true,
@@ -569,10 +606,18 @@ impl SlotRetireRuntime for GatewaySlotRetireRuntime {
             .trash
             .commit(prepared)
             .map_err(|e| format!("trash_commit_failed: {e}"))?;
-        if self.slots.vm_store.read(vm_id).ok().flatten().is_some() {
-            return Err(format!(
-                "slot_file_still_present: vms/{vm_id}.json still exists after trash commit"
-            ));
+        match self.slots.vm_store.read(vm_id) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return Err(format!(
+                    "slot_file_still_present: vms/{vm_id}.json still exists after trash commit"
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "slot_file_unreadable: vms/{vm_id}.json unreadable after trash commit: {e}"
+                ));
+            }
         }
         Ok(json!({
             "trash_entry": entry.entry,
@@ -1085,6 +1130,99 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
             }
         }
 
+        // A2_full: Deleted-proxy egress residue (`egress-residue.mjs scanResidue`).
+        let live_set = vm2_slot::egress::residue::LiveSet {
+            proxy_ids: proxy_rows
+                .iter()
+                .filter_map(|r| r.get("id").map(JsValue::to_js_string))
+                .filter(|s| !s.is_empty())
+                .collect(),
+            vm_ids: disk_ids.iter().cloned().collect(),
+            complete: true,
+            reason: String::new(),
+        };
+        if let Some(exec) = egress_exec.as_ref() {
+            let scan = exec.scan_egress_residue(&live_set).await;
+            for it in vm2_slot::egress::residue::residue_items(&scan, true) {
+                items.push(json!({
+                    "check": "A2_full",
+                    "id": it.name,
+                    "kind": it.kind,
+                    "reason": it.reason,
+                    "dir": it.dir,
+                }));
+            }
+        } else if let Some(rundirs) = vm2_slot::egress::residue::scan_run_dirs(
+            &self.slots.project_root.to_string_lossy(),
+            &[],
+            &live_set,
+        ) {
+            for it in rundirs.into_iter().filter(|i| i.orphan && !i.protected) {
+                items.push(json!({
+                    "check": "A2_full",
+                    "id": it.name,
+                    "kind": it.kind,
+                    "reason": it.reason,
+                    "dir": it.dir,
+                }));
+            }
+        }
+
+        // B4: Deferred remote slot teardowns recorded in slot archives (`deferred_remote`).
+        let archive_root = slot_archive_root(&self.data_dir);
+        for dr in vm2_panel::slot_archive::list_deferred_remote_records(&archive_root) {
+            items.push(json!({
+                "check": "B4",
+                "id": dr["id"],
+                "node_id": dr["node_id"],
+                "archive_dir": dr["archive_dir"],
+                "since": dr["since"],
+                "detail": "deferred remote slot teardown pending on cluster node",
+            }));
+        }
+
+        // C2: Watchdog tracking slots that no longer exist on disk.
+        for tracked_id in self.slots.lifecycle.deps.watchdog.tracked_ids() {
+            if !disk_ids.contains(&tracked_id)
+                && !tracked_id.starts_with("gemini-")
+                && !tracked_id.starts_with("gemini:")
+            {
+                items.push(json!({
+                    "check": "C2",
+                    "id": tracked_id,
+                    "detail": "watchdog tracking non-existent slot",
+                }));
+            }
+        }
+
+        // D1: Orphan child DB rows in the exact 6 Node `D1_FIX_TABLES` (`vm_pool_members`,
+        // `account_runtime`, `sticky_sessions`, `scheduler_node_penalties`,
+        // `scheduler_sticky_bindings`, `scheduler_pool_members`). `vms`, `accounts`, and
+        // `slot_identities` are NEVER touched (`fixable_item` also blocks any ID in `E1`).
+        let d1_refs = vms_repo
+            .list_d1_child_refs()
+            .await
+            .map_err(|e| format!("d1_scan_failed: {e}"))?;
+        for (table, slot_id, node_type) in d1_refs {
+            if !disk_ids.contains(&slot_id)
+                && !slot_id.starts_with("gemini-")
+                && !slot_id.starts_with("gemini:")
+            {
+                let mut item = json!({
+                    "check": "D1",
+                    "id": slot_id,
+                    "table": table,
+                    "detail": "orphan child DB row for missing slot",
+                });
+                if let Some(nt) = node_type
+                    && let Some(obj) = item.as_object_mut()
+                {
+                    obj.insert("node_type".into(), json!(nt));
+                }
+                items.push(item);
+            }
+        }
+
         // D3: Stale `active_vm` pointer in `vms/active.json`.
         if let Some(active) = crate::cp_wire::panel::active_vm_id(&self.slots.project_root)
             && !disk_ids.contains(&active)
@@ -1100,7 +1238,6 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
         }
 
         // H1: Slot archive exceeds byte cap or retention window.
-        let archive_root = slot_archive_root(&self.data_dir);
         let usage = slot_archive_usage(&archive_root);
         let total_bytes = usage.get("bytes").and_then(Value::as_u64).unwrap_or(0);
         let max_age_ms = (DEFAULT_ARCHIVE_MAX_AGE_DAYS as i64) * 86_400_000;
@@ -1205,6 +1342,208 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                     return Err(format!("egress_stop_failed: proxy {pid} still alive"));
                 }
                 Ok(json!({ "fixed": true, "check": "A2", "proxy_id": pid }))
+            }
+            "A2_full" => {
+                let name = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing residue id".to_owned())?;
+                let kind = item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing residue kind".to_owned())?;
+                // Rebuild complete live set from verified disk VMs + PG proxies before cleaning.
+                let vms_dir = self.slots.vm_store.vms_dir();
+                let (records, skipped) = vm2_slot::vm_file::scan_vm_records(&vms_dir);
+                if !skipped.is_empty() {
+                    return Err(format!(
+                        "live_set_incomplete: {} unreadable slot file(s)",
+                        skipped.len()
+                    ));
+                }
+                let repo = ProxiesRepo::new(self.store.clone());
+                let pg_proxies = repo
+                    .load_all()
+                    .await
+                    .map_err(|e| format!("live_set_incomplete: proxy PG read failed: {e}"))?;
+                let live = vm2_slot::egress::residue::LiveSet {
+                    proxy_ids: pg_proxies
+                        .into_iter()
+                        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
+                        .collect(),
+                    vm_ids: records.into_iter().map(|(id, _)| id).collect(),
+                    complete: true,
+                    reason: String::new(),
+                };
+                if let Some(exec) = self.slots.egress_runner.exec.get() {
+                    let cleaned = exec.clean_egress_residue_item(&live, kind, name).await?;
+                    return Ok(json!({
+                        "fixed": cleaned,
+                        "check": "A2_full",
+                        "kind": kind,
+                        "id": name,
+                    }));
+                }
+                if kind == "rundir" {
+                    let Some(rundirs) = vm2_slot::egress::residue::scan_run_dirs(
+                        &self.slots.project_root.to_string_lossy(),
+                        &[],
+                        &live,
+                    ) else {
+                        return Err("rundir_scan_failed".to_owned());
+                    };
+                    let Some(target) = rundirs
+                        .into_iter()
+                        .find(|r| r.name == name && r.orphan && !r.protected)
+                    else {
+                        return Ok(json!({ "fixed": false, "skipped": "not_orphan" }));
+                    };
+                    let allowed_root = std::path::Path::new(&self.slots.project_root)
+                        .join("vms")
+                        .join("run");
+                    let p = std::path::Path::new(&target.dir);
+                    if !p.starts_with(&allowed_root) {
+                        return Err(format!("refusing rundir outside vms/run: {}", target.dir));
+                    }
+                    if let Err(e) = std::fs::remove_dir_all(p)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(format!("remove rundir failed: {e}"));
+                    }
+                    return Ok(json!({
+                        "fixed": true,
+                        "check": "A2_full",
+                        "kind": kind,
+                        "id": name,
+                    }));
+                }
+                Err("egress_runner_unwired".to_owned())
+            }
+            "B4" => {
+                let slot_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing B4 slot id".to_owned())?;
+                let node_id = item
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing B4 node_id".to_owned())?;
+                let mut vm_js = JsObject::new();
+                vm_js.set("id", slot_id);
+                vm_js.set("node_id", node_id);
+                vm_js.set("runtime_type", "remote");
+                let res = self
+                    .slots
+                    .lifecycle
+                    .deps
+                    .runtime
+                    .destroy(&vm_js, false)
+                    .await;
+                if res.ok {
+                    if let Some(dir) = item.get("archive_dir").and_then(Value::as_str) {
+                        let _ = vm2_panel::slot_archive::mark_deferred_remote_cleared(
+                            std::path::Path::new(dir),
+                            now_ms(),
+                        );
+                    }
+                    Ok(json!({
+                        "fixed": true,
+                        "check": "B4",
+                        "id": slot_id,
+                        "node_id": node_id,
+                        "action": res.action,
+                    }))
+                } else {
+                    let code_or_err = res
+                        .code
+                        .as_deref()
+                        .or(res.error.as_deref())
+                        .unwrap_or("remote_destroy_failed");
+                    let lower = code_or_err.to_ascii_lowercase();
+                    if lower.contains("node_unreachable")
+                        || lower.contains("unreachable")
+                        || lower.contains("offline")
+                    {
+                        Ok(json!({ "fixed": false, "skipped": "node_unreachable" }))
+                    } else {
+                        Err(format!("b4_remote_destroy_failed: {code_or_err}"))
+                    }
+                }
+            }
+            "C2" => {
+                let vm_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing C2 vm_id".to_owned())?;
+                match self.slots.vm_store.read(vm_id) {
+                    Ok(Some(_)) => return Ok(json!({ "fixed": false, "skipped": "slot_present" })),
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "slot_record_unreadable: refusing C2 forget for {vm_id}: {e}"
+                        ));
+                    }
+                }
+                let forgotten = self.slots.lifecycle.deps.watchdog.forget(vm_id);
+                Ok(json!({ "fixed": forgotten, "check": "C2", "id": vm_id }))
+            }
+            "D1" => {
+                let vm_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing D1 vm_id".to_owned())?;
+                let table = item.get("table").and_then(Value::as_str).unwrap_or("");
+                if vm_id.starts_with("gemini-") || vm_id.starts_with("gemini:") {
+                    return Err("d1_refused_gemini".to_owned());
+                }
+                if !vm2_panel::slot_reconciler::D1_FIX_TABLES.contains(&table) {
+                    return Err(format!("d1_table_not_fixable: {table}"));
+                }
+                match self.slots.vm_store.read(vm_id) {
+                    Ok(Some(_)) => return Ok(json!({ "fixed": false, "skipped": "slot_present" })),
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "slot_record_unreadable: refusing D1 row delete for {vm_id}: {e}"
+                        ));
+                    }
+                }
+                let vms_repo = VmsRepo::new(self.store.clone());
+                // Strictly refuse if an E1 `vms` row exists!
+                if vms_repo
+                    .get(vm_id)
+                    .await
+                    .map_err(|e| format!("d1_e1_guard_read_failed: {e}"))?
+                    .is_some()
+                {
+                    return Ok(json!({ "fixed": false, "skipped": "e1_vm_row_present" }));
+                }
+                let committed = vms_repo
+                    .remove_orphan_child_rows(vm_id)
+                    .await
+                    .map_err(|e| format!("d1_row_delete_failed: {e}"))?;
+                let removed_count = *committed.value();
+                committed.publish(self.store.cache().as_ref());
+                if removed_count > 0 {
+                    self.slots
+                        .lifecycle
+                        .deps
+                        .scheduler
+                        .mark_slot_inactive(vm_id, "anthropic");
+                }
+                Ok(json!({
+                    "fixed": removed_count > 0,
+                    "check": "D1",
+                    "id": vm_id,
+                    "table": table,
+                    "removed_rows": removed_count,
+                }))
             }
             "D3" => {
                 let vm_id = item
@@ -1501,191 +1840,471 @@ mod tests {
 
     #[tokio::test]
     async fn p1_j_and_p1_b_real_pg18_slot_identities_and_multibind_proxies() {
-        let Ok(pg_url) = std::env::var("VM2API_TEST_PG_URL") else {
+        use futures_util::FutureExt as _;
+        use std::panic::AssertUnwindSafe;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tower::ServiceExt as _;
+
+        let Ok(base_pg_url) = std::env::var("VM2API_TEST_PG_URL") else {
             return;
         };
-        if pg_url.trim().is_empty() {
+        if base_pg_url.trim().is_empty() {
             return;
         }
-        let gw = gateway_store::GatewayStore::open(&gateway_store::StoreConfig {
-            database_url: Some(pg_url),
+
+        // P2-2: Create a disposable isolated PG18 schema and apply `migrations/*.sql` into it
+        // with guaranteed panic-safe `DROP SCHEMA ... CASCADE` teardown so we NEVER pollute the
+        // shared test DB (and work cleanly even against a brand-new empty database)!
+        let schema = format!("t_r3_{}", uuid::Uuid::new_v4().simple());
+        let admin_gw = gateway_store::GatewayStore::open(&gateway_store::StoreConfig {
+            database_url: Some(base_pg_url.clone()),
             ..Default::default()
         })
         .await
-        .expect("connect PG18");
-        let store = Vm2Store::from_gateway(&gw);
-        let c = store.db().heavy().await.expect("heavy conn");
+        .expect("connect admin PG18");
+        let admin_store = Vm2Store::from_gateway(&admin_gw);
+        {
+            let admin_c = admin_store.db().heavy().await.expect("admin heavy conn");
+            admin_c
+                .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+                .await
+                .expect("create isolated schema");
+        }
 
-        // P1-J: Insert an identity-only row into real PG18 `slot_identities` (which has NO
-        // `account_uuid` column!) and verify `query_account_of_slot` returns the email reservation.
-        let slot_id = format!("vm-p1j-{}", now_ms());
-        let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms());
-        let _ = c
-            .execute(
+        let sep = if base_pg_url.contains('?') { '&' } else { '?' };
+        let iso_url = format!("{base_pg_url}{sep}options=-csearch_path%3D{schema}");
+
+        let body_res = AssertUnwindSafe(async {
+            let gw = gateway_store::GatewayStore::open(&gateway_store::StoreConfig {
+                database_url: Some(iso_url),
+                ..Default::default()
+            })
+            .await
+            .expect("connect isolated PG18 schema");
+            let store = Vm2Store::from_gateway(&gw);
+            let c = store.db().heavy().await.expect("heavy conn");
+
+            let mig_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../migrations");
+            let mut mig_files: Vec<std::path::PathBuf> = std::fs::read_dir(&mig_dir)
+                .expect("read migrations dir")
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("sql"))
+                .collect();
+            mig_files.sort();
+            for mig in mig_files {
+                let sql = std::fs::read_to_string(&mig).expect("read migration sql");
+                if mig
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.contains("_notx"))
+                {
+                    for stmt in sql.split(';') {
+                        let s = stmt.trim();
+                        if !s.is_empty() {
+                            c.batch_execute(s).await.unwrap_or_else(|e| {
+                                panic!("apply notx migration {}: {e}", mig.display())
+                            });
+                        }
+                    }
+                } else {
+                    c.batch_execute(&sql)
+                        .await
+                        .unwrap_or_else(|e| panic!("apply migration {}: {e}", mig.display()));
+                }
+            }
+
+            // 1. P1-J: Real PG18 `slot_identities` lookup (no nonexistent `account_uuid` column).
+            let slot_id = format!("vm-p1j-{}", now_ms());
+            let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms());
+            c.execute(
                 "INSERT INTO slot_identities \
                  (slot_id, raw_id, provider, slot_seq, slot_code, email, active, created_at, updated_at) \
-                 VALUES ($1, $1, 'anthropic', 9999, 'vm-a-9999', 'P1J@Example.COM', 1, $2, $2) \
-                 ON CONFLICT (slot_id) DO UPDATE SET email = EXCLUDED.email, updated_at = EXCLUDED.updated_at",
+                 VALUES ($1, $1, 'anthropic', 9999, 'vm-a-9999', 'P1J@Example.COM', 1, $2, $2)",
                 &[&slot_id, &now_iso],
             )
             .await
             .expect("insert slot_identities");
-        let found = query_account_of_slot(&store, &slot_id)
-            .await
-            .expect("query_account_of_slot must succeed without nonexistent account_uuid column")
-            .expect("identity-only row must produce reservation entry");
-        assert_eq!(found["email"], json!("p1j@example.com"));
-        assert_eq!(found["provider"], json!("anthropic"));
-        assert_eq!(found["slot_id"], json!(slot_id));
-        let _ = c
-            .execute(
-                "DELETE FROM slot_identities WHERE slot_id = $1",
-                &[&slot_id],
-            )
-            .await;
+            let found = query_account_of_slot(&store, &slot_id)
+                .await
+                .expect("query_account_of_slot must succeed")
+                .expect("identity-only row must produce reservation entry");
+            assert_eq!(found["email"], json!("p1j@example.com"));
+            assert_eq!(found["provider"], json!("anthropic"));
+            assert_eq!(found["slot_id"], json!(slot_id));
 
-        // P1-B: Real PG18 multi-bound proxy row (`["vm-a","vm-b","vm-c"]`) round-trips cleanly via
-        // ProxiesRepo::upsert_many + load_all without truncating beyond the first ID.
-        let pid = format!("px-p1b-{}", now_ms());
-        let repo = ProxiesRepo::new(store.clone());
-        let mut p_row = Map::new();
-        p_row.insert("id".into(), json!(pid));
-        p_row.insert("name".into(), json!("p1b-multi"));
-        p_row.insert("protocol".into(), json!("socks5"));
-        p_row.insert("host".into(), json!("127.0.0.1"));
-        p_row.insert("port".into(), json!(1080));
-        p_row.insert("enabled".into(), json!(true));
-        p_row.insert(
-            "bound_vm_id".into(),
-            json!(pg_encode_bound_vm_ids(&json!(["vm-a", "vm-b", "vm-c"])).unwrap()),
-        );
-        repo.upsert_many(&[p_row])
-            .await
-            .expect("upsert proxy")
-            .publish(store.cache().as_ref());
-        let loaded = repo.load_all().await.expect("load proxies");
-        let got = loaded
-            .iter()
-            .find(|m| m.get("id").and_then(Value::as_str) == Some(pid.as_str()))
-            .expect("proxy present in PG");
-        let mut rem = pg_bound_vm_ids_of(got);
-        assert_eq!(rem, vec!["vm-a", "vm-b", "vm-c"]);
-        rem.retain(|x| x != "vm-a");
-        let mut updated = got.clone();
-        updated.insert(
-            "bound_vm_id".into(),
-            json!(pg_encode_bound_vm_ids(&json!(rem)).unwrap()),
-        );
-        repo.upsert_many(&[updated])
-            .await
-            .expect("upsert unbound proxy")
-            .publish(store.cache().as_ref());
-        let loaded2 = repo.load_all().await.expect("reload proxies");
-        let got2 = loaded2
-            .iter()
-            .find(|m| m.get("id").and_then(Value::as_str) == Some(pid.as_str()))
-            .expect("proxy still present");
-        assert_eq!(
-            pg_bound_vm_ids_of(got2),
-            vec!["vm-b", "vm-c"],
-            "retiring vm-a must preserve both vm-b and vm-c in PG"
-        );
-        let _ = c
-            .execute("DELETE FROM proxies WHERE id = $1", &[&pid])
-            .await;
+            // 2. P1-2: Exercise the ACTUAL `persist_proxy_release_atomic_with` function directly!
+            struct TrackingEgress {
+                alive: AtomicBool,
+                stops: AtomicUsize,
+            }
+            impl vm2_hostports::egress::VmEgress for TrackingEgress {
+                fn ensure_for_vm<'a>(
+                    &'a self,
+                    _vm: &'a Value,
+                    _cfg: Option<&'a JsObject>,
+                ) -> vm2_hostports::BoxFut<'a, Value> {
+                    Box::pin(async { json!({ "ok": true }) })
+                }
+                fn ensure_proxy<'a>(
+                    &'a self,
+                    _proxy: &'a JsValue,
+                    _cfg: Option<&'a JsObject>,
+                ) -> vm2_hostports::BoxFut<'a, Result<Value, String>> {
+                    Box::pin(async { Ok(json!({ "ok": true })) })
+                }
+                fn stop_proxy<'a>(
+                    &'a self,
+                    _pid: &'a str,
+                    _cfg: Option<&'a JsObject>,
+                ) -> vm2_hostports::BoxFut<'a, ()> {
+                    Box::pin(async move {
+                        self.stops.fetch_add(1, Ordering::AcqRel);
+                        self.alive.store(false, Ordering::Release);
+                    })
+                }
+                fn network<'a>(
+                    &'a self,
+                    _name: &'a str,
+                ) -> vm2_hostports::BoxFut<
+                    'a,
+                    Result<Option<vm2_slot::egress::NetworkView>, String>,
+                > {
+                    Box::pin(async { Ok(None) })
+                }
+                fn container_follows<'a>(
+                    &'a self,
+                    _vm_id: &'a str,
+                    _pid: &'a str,
+                ) -> vm2_hostports::BoxFut<'a, Value> {
+                    Box::pin(async { json!({ "ok": true }) })
+                }
+                fn set_proxy_egress_enabled<'a>(
+                    &'a self,
+                    _proxy: &'a JsValue,
+                    _enabled: bool,
+                    _cfg: Option<&'a JsObject>,
+                ) -> vm2_hostports::BoxFut<'a, Value> {
+                    Box::pin(async { json!({ "ok": true }) })
+                }
+                fn shared_routes(&self, _node_id: &str) -> usize {
+                    0
+                }
+                fn helper_alive(&self, _proxy_id: &str) -> bool {
+                    self.alive.load(Ordering::Acquire)
+                }
+                fn repair_proxy<'a>(
+                    &'a self,
+                    _proxy: &'a JsValue,
+                    _should_start: &'a (dyn Fn() -> bool + Send + Sync),
+                    _cfg: Option<&'a JsObject>,
+                ) -> vm2_hostports::BoxFut<'a, Result<Value, String>> {
+                    Box::pin(async { Ok(json!({ "ok": true })) })
+                }
+            }
 
-        // P1-G: Atomic key + afo_key_meta create in one PG tx, atomic delete+archive, and delayed
-        // update-after-delete rejection (never resurrects metadata or erases afo_key_meta_archive).
-        let kid = format!("key_p1g_{}", now_ms());
-        let meta_store = vm2_panel::afo_key_meta::AfoKeyMetaStore::new(
-            Arc::new(vm2_panel::store::MemorySettings::default()),
-            None,
-        );
-        {
-            let mut conn = store.db().write().await.expect("pg write conn");
-            let tx = conn.transaction().await.expect("begin tx");
-            tx.execute(
-                "INSERT INTO api_keys (id, name, key, key_prefix, key_hash, status, created_at, updated_at) \
-                 VALUES ($1, 'p1g-test', $2, 'sk-p1g-', $3, 'active', $4, $4)",
-                &[&kid, &format!("hmac:{kid}"), &format!("hash-{kid}"), &now_iso],
+            let pid = "px-p12-live";
+            let repo = ProxiesRepo::new(store.clone());
+            let mut p_row = Map::new();
+            p_row.insert("id".into(), json!(pid));
+            p_row.insert("name".into(), json!("p12-multi"));
+            p_row.insert("protocol".into(), json!("socks5"));
+            p_row.insert("host".into(), json!("127.0.0.1"));
+            p_row.insert("port".into(), json!(1080));
+            p_row.insert("enabled".into(), json!(true));
+            p_row.insert(
+                "bound_vm_id".into(),
+                json!(pg_encode_bound_vm_ids(&json!(["vm-a", "vm-b", "vm-c"])).unwrap()),
+            );
+            repo.upsert_many(&[p_row.clone()])
+                .await
+                .expect("upsert proxy")
+                .publish(store.cache().as_ref());
+
+            let mem_row_js = match from_serde(&Value::Object(p_row.clone())) {
+                JsValue::Object(o) => o,
+                _ => JsObject::new(),
+            };
+            let pool = vm2_slot::proxy_pool::Pool::load(&[mem_row_js], None, now_ms());
+            let ctl_mutex = tokio::sync::Mutex::new(vm2_slot::exit_control::ExitController::new(
+                pool,
+                vm2_slot::exit_control::MemSlots::default(),
+            ));
+            let egress_tracker = Arc::new(TrackingEgress {
+                alive: AtomicBool::new(true),
+                stops: AtomicUsize::new(0),
+            });
+            let egress_dyn: Arc<dyn vm2_hostports::egress::VmEgress> = egress_tracker.clone();
+
+            // 2a: Release `vm-a` from `(vm-a, vm-b, vm-c)` via real release function -> preserves
+            // both `vm-b` and `vm-c` in PG AND does NOT stop egress!
+            let res_a = persist_proxy_release_atomic_with(
+                &ctl_mutex,
+                Some(&egress_dyn),
+                &store,
+                "vm-a",
+                Some(pid),
+                Some(json!({ "provider": "anthropic", "email": "a@example.com", "slot_id": "vm-a", "at": now_iso })),
+                false,
             )
             .await
-            .expect("insert api_key");
-            let meta = json!({ "role": "buyer", "afo_user_id": "buyer-p1g", "format": "api" });
-            let saved = meta_store
-                .apply_meta_in_tx(
-                    &tx,
-                    &kid,
-                    vm2_panel::afo_key_meta::AfoMetaTxOp::Set(&meta),
-                    &now_iso,
+            .expect("release vm-a");
+            assert_eq!(res_a["remaining_bound"], json!(2));
+            assert_eq!(res_a["egress_stopped"], json!(false));
+            assert_eq!(egress_tracker.stops.load(Ordering::Acquire), 0);
+            let loaded_after_a = repo.load_all().await.unwrap();
+            let got_a = loaded_after_a
+                .iter()
+                .find(|m| m.get("id").and_then(Value::as_str) == Some(pid))
+                .unwrap();
+            assert_eq!(pg_bound_vm_ids_of(got_a), vec!["vm-b", "vm-c"]);
+
+            // 2b: Already-released branch (`only_if_lost = true`) where PG has 0 bindings for `pid`
+            // (and `vm-a` reserved), while `vm-b` has a concurrent in-memory-only binding in `ctl`:
+            // MUST report `remaining_bound == 1`, `egress_stopped == false`, and keep B's helper alive!
+            let mut cleared_pg = got_a.clone();
+            cleared_pg.insert("bound_vm_id".into(), Value::Null);
+            cleared_pg.insert("bound_vm_ids".into(), json!([]));
+            repo.upsert_many(&[cleared_pg])
+                .await
+                .expect("clear pg bindings")
+                .publish(store.cache().as_ref());
+            {
+                let mut g = ctl_mutex.lock().await;
+                let mut mem_only = match from_serde(&Value::Object(got_a.clone())) {
+                    JsValue::Object(o) => o,
+                    _ => JsObject::new(),
+                };
+                mem_only.set("bound_vm_ids", JsValue::Array(vec![JsValue::from("vm-b")]));
+                mem_only.set("bound_vm_id", JsValue::from("vm-b"));
+                let cfg = g.pool.pool.config.clone();
+                g.pool.pool = vm2_slot::exit::ProxyPool::new(vec![mem_only], cfg);
+            }
+            let res_mem = persist_proxy_release_atomic_with(
+                &ctl_mutex,
+                Some(&egress_dyn),
+                &store,
+                "vm-a",
+                Some(pid),
+                Some(json!({ "provider": "anthropic", "email": "a@example.com", "slot_id": "vm-a", "at": now_iso })),
+                true,
+            )
+            .await
+            .expect("only_if_lost recheck with live in-memory vm-b");
+            assert_eq!(res_mem["already_released"], json!(true));
+            assert_eq!(
+                res_mem["remaining_bound"],
+                json!(1),
+                "in-memory vm-b binding must count toward occupancy on already-released branch"
+            );
+            assert_eq!(res_mem["egress_stopped"], json!(false));
+            assert_eq!(
+                egress_tracker.stops.load(Ordering::Acquire),
+                0,
+                "B's egress helper must stay alive while B holds an in-memory binding"
+            );
+
+            // 3. P1-3: Real PG18 `D1` scan & repair protects `E1` rows while cleaning true orphans!
+            c.execute(
+                "INSERT INTO vm_pools (id, name, created_at, updated_at) VALUES ('pool-d1', 'd1', $1, $1)",
+                &[&now_iso],
+            )
+            .await
+            .expect("insert vm_pool");
+            c.execute(
+                "INSERT INTO vms (id, name, status, vm_json, created_at, updated_at) VALUES ('vm-e1-keep', 'e1', 'running', '{\"id\":\"vm-e1-keep\"}', $1, $1)",
+                &[&now_iso],
+            )
+            .await
+            .expect("insert e1 vm");
+            c.execute(
+                "INSERT INTO vm_pool_members (pool_id, vm_id, created_at) VALUES ('pool-d1', 'vm-e1-keep', $1), ('pool-d1', 'vm-d1-orphan', $1)",
+                &[&now_iso],
+            )
+            .await
+            .expect("insert vm_pool_members");
+            let vms_repo = VmsRepo::new(store.clone());
+            let d1_refs = vms_repo.list_d1_child_refs().await.expect("list d1 refs");
+            assert!(
+                d1_refs
+                    .iter()
+                    .any(|(t, id, _)| t == "vm_pool_members" && id == "vm-d1-orphan")
+            );
+            // `vm-e1-keep` has a `vms` row (E1) -> remove_orphan_child_rows MUST delete 0 rows!
+            let e1_res = vms_repo
+                .remove_orphan_child_rows("vm-e1-keep")
+                .await
+                .expect("d1 guard on e1");
+            assert_eq!(
+                *e1_res.value(),
+                0,
+                "D1 must NEVER delete child rows of an E1 slot"
+            );
+            // `vm-d1-orphan` has no `vms` row -> deleted cleanly!
+            let orphan_res = vms_repo
+                .remove_orphan_child_rows("vm-d1-orphan")
+                .await
+                .expect("d1 delete orphan");
+            assert_eq!(*orphan_res.value(), 1);
+
+            // 4. P1-7: Real concurrent HTTP `PATCH /api/panel/api-keys/:id` (rename + buyer
+            // reassignment) through the actual Axum panel router -> zero lost updates & consistent
+            // owner_id + afo_key_meta!
+            let kid = "key_p17_conc";
+            c.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('afo_backend_mode', '{\"mode\":\"afo\"}', $1) \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+                &[&now_iso],
+            )
+            .await
+            .expect("enable afo_backend_mode");
+            c.execute(
+                "INSERT INTO api_keys (id, name, key, key_prefix, key_hash, status, permission_tier, owner_id, created_at, updated_at) \
+                 VALUES ($1, 'orig-name', 'hmac:conc', 'sk-conc-', 'hash-conc', 'active', 'tenant', 'old-owner', $2, $2)",
+                &[&kid, &now_iso],
+            )
+            .await
+            .expect("insert api_key for concurrent PATCH");
+
+            let panel_cfg = vm2_panel::config::PanelConfig {
+                api_key: Some("test-master-secret".into()),
+                ..Default::default()
+            };
+            let settings_store: Arc<dyn vm2_panel::store::SettingsStore> =
+                Arc::new(SettingsRepoStore(SettingsRepo::new(store.clone())));
+            let panel_state = vm2_panel::state::PanelStateBuilder::new(
+                panel_cfg,
+                settings_store,
+                Arc::new(vm2_panel::store::MemoryUsers::default()),
+                Arc::new(vm2_panel::store::MemorySessions::default()),
+            )
+            .data(vm2_panel::services::PanelData::new(
+                store.clone(),
+                Arc::new(vm2_panel::services::NoSlots),
+            ))
+            .build();
+            let app = vm2_panel::app::panel_app(panel_state.clone());
+
+            let req_rename = axum::http::Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/panel/api-keys/{kid}"))
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer test-master-secret")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "name": "renamed-concurrent" })).unwrap(),
+                ))
+                .unwrap();
+            let req_buyer = axum::http::Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/panel/api-keys/{kid}"))
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer test-master-secret")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "afo_key_role": "buyer",
+                        "afo_user_id": "buyer-777",
+                        "format": "api"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap();
+
+            let (resp_rename, resp_buyer) =
+                tokio::join!(app.clone().oneshot(req_rename), app.oneshot(req_buyer));
+            assert_eq!(resp_rename.unwrap().status(), axum::http::StatusCode::OK);
+            assert_eq!(resp_buyer.unwrap().status(), axum::http::StatusCode::OK);
+
+            let row_after = c
+                .query_one(
+                    "SELECT name, owner_id FROM api_keys WHERE id = $1",
+                    &[&kid],
                 )
                 .await
-                .expect("apply_meta_in_tx");
-            assert!(saved.is_some());
-            tx.commit().await.expect("commit atomic create");
-        }
-        assert!(
-            meta_store
-                .delete_key_and_archive_pg(&store, &kid)
+                .expect("read api_keys after concurrent PATCH");
+            let final_name: String = row_after.get("name");
+            let final_owner: Option<String> = row_after.get("owner_id");
+            assert_eq!(
+                final_name, "renamed-concurrent",
+                "concurrent rename must NOT be lost by buyer reassignment"
+            );
+            assert_eq!(
+                final_owner.as_deref(),
+                Some("afo-buyer:buyer-777"),
+                "concurrent buyer owner_id must NOT be overwritten with old-owner by rename"
+            );
+            let final_meta = panel_state
+                .afo_key_meta
+                .get(kid)
                 .await
-                .expect("delete_key_and_archive_pg")
-        );
-        let late_meta = json!({ "role": "buyer", "afo_user_id": "buyer-late", "format": "api" });
-        let late_err = meta_store
-            .set_pg(&store, &kid, &late_meta)
-            .await
-            .expect_err("delayed set_pg after delete must fail");
-        assert_eq!(late_err, "api_key_not_found");
-        let active_val: Option<String> = c
-            .query_opt("SELECT value FROM settings WHERE key = 'afo_key_meta'", &[])
-            .await
-            .unwrap()
-            .and_then(|r| r.try_get(0).ok());
-        let active_json: Value = active_val
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_else(|| json!({}));
-        assert!(active_json.get(&kid).is_none());
-        let arch_val: Option<String> = c
-            .query_opt(
-                "SELECT value FROM settings WHERE key = 'afo_key_meta_archive'",
-                &[],
-            )
-            .await
-            .unwrap()
-            .and_then(|r| r.try_get(0).ok());
-        let arch_json: Value = arch_val
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_else(|| json!({}));
-        assert!(arch_json.get(&kid).is_some());
+                .expect("read afo_key_meta")
+                .expect("buyer meta present");
+            assert_eq!(final_meta["afo_user_id"], json!("buyer-777"));
 
-        // P2-4: Monotonic PG `GREATEST` revoke-all never regresses `pool_share.not_before` on
-        // out-of-order concurrent timestamps (write T2, then older T1 -> PG keeps T2!).
-        let base_ts = now_ms() + 100_000;
-        let t_high = base_ts + 50_000;
-        let t_low = base_ts + 10_000;
-        let panel_state = vm2_panel::state::PanelStateBuilder::new(
-            vm2_panel::config::PanelConfig::default(),
-            Arc::new(vm2_panel::store::MemorySettings::default()),
-            Arc::new(vm2_panel::store::MemoryUsers::default()),
-            Arc::new(vm2_panel::store::MemorySessions::default()),
-        )
-        .data(vm2_panel::services::PanelData::new(
-            store.clone(),
-            Arc::new(vm2_panel::services::NoSlots),
-        ))
-        .build();
-        let c_high = vm2_panel::pool_share::persist_monotonic_not_before(&panel_state, t_high)
-            .await
-            .expect("persist t_high");
-        assert!(c_high >= t_high);
-        let c_low = vm2_panel::pool_share::persist_monotonic_not_before(&panel_state, t_low)
-            .await
-            .expect("persist out-of-order t_low");
-        assert_eq!(
-            c_low, c_high,
-            "out-of-order older revoke-all must NOT regress committed not_before"
-        );
+            // 5. P1-12: Post-commit `apikey:auth:` invalidation fires immediately on key delete
+            // EVEN WHEN the runtime refresh hook returns an error (HTTP 500)!
+            let seen_prefixes = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+            {
+                let sink = Arc::clone(&seen_prefixes);
+                store.cache().register_listener(move |prefixes, _| {
+                    sink.lock().extend(prefixes.iter().cloned());
+                });
+            }
+            let failing_hook: vm2_panel::afo_key_meta::AfoMetaChangeHook =
+                Arc::new(|| Box::pin(async { Err("forced_refresh_failure".to_owned()) }));
+            let failing_meta_store = vm2_panel::afo_key_meta::AfoKeyMetaStore::new(
+                Arc::new(vm2_panel::store::MemorySettings::default()),
+                Some(failing_hook),
+            );
+            let del_err = failing_meta_store
+                .delete_key_and_archive_pg(&store, kid)
+                .await
+                .expect_err("forced refresh failure must surface as Err");
+            assert!(del_err.contains("forced_refresh_failure"));
+            {
+                let got = seen_prefixes.lock();
+                assert!(
+                    got.iter().any(|p| p == "apikey:auth:" || p == "apikey:"),
+                    "P1-12: apikey:auth: must be invalidated immediately on delete commit even if refresh fails; saw: {got:?}"
+                );
+            }
+
+            // 6. P2-4 + P1-12: Monotonic PG `GREATEST` revoke-all never regresses AND invalidates
+            // `entity:setting:pool_share.not_before` in cache!
+            seen_prefixes.lock().clear();
+            let base_ts = now_ms() + 100_000;
+            let t_high = base_ts + 50_000;
+            let t_low = base_ts + 10_000;
+            let c_high = vm2_panel::pool_share::persist_monotonic_not_before(&panel_state, t_high)
+                .await
+                .expect("persist t_high");
+            assert!(c_high >= t_high);
+            {
+                let got = seen_prefixes.lock();
+                assert!(
+                    got.iter()
+                        .any(|p| p.contains("entity:setting:") || p.contains("pool_share.not_before")),
+                    "P1-12: revoke-all raw SQL must invalidate settings cache; saw: {got:?}"
+                );
+            }
+            let c_low = vm2_panel::pool_share::persist_monotonic_not_before(&panel_state, t_low)
+                .await
+                .expect("persist out-of-order t_low");
+            assert_eq!(
+                c_low, c_high,
+                "out-of-order older revoke-all must NOT regress committed not_before"
+            );
+        })
+        .catch_unwind()
+        .await;
+
+        // Guaranteed teardown even on panic!
+        if let Ok(admin_c) = admin_store.db().heavy().await {
+            let _ = admin_c
+                .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+                .await;
+        }
+        if let Err(payload) = body_res {
+            std::panic::resume_unwind(payload);
+        }
     }
 }

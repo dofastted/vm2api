@@ -42,7 +42,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex as AsyncMutex;
@@ -665,10 +665,17 @@ type InvCacheEntry = (i64, Vec<Value>, Vec<Value>);
 pub struct PoolShareState {
     pool_cache: Mutex<Option<(i64, Value)>>,
     inv_cache: Mutex<Option<InvCacheEntry>>,
-    scope_cache: Mutex<Option<(i64, PoolViewerScope)>>,
+    scope_cache: Mutex<Option<(i64, u64, PoolViewerScope)>>,
     used_nonces: Mutex<HashMap<String, i64>>,
     trace_budget: Mutex<HashMap<String, (i64, u32)>>,
     not_before_ms: AtomicI64,
+    /// Monotonic epoch bumped on every config change/invalidation so a slow scope query started
+    /// before config narrowing can NEVER overwrite the newer scope/cache (`P1-6`).
+    scope_epoch: AtomicU64,
+    /// Timestamp of the last committed live viewer scope snapshot so SSE detects staleness.
+    scope_loaded_at_ms: AtomicI64,
+    /// Single-flight flag preventing concurrent background SSE scope refreshes.
+    scope_refreshing: AtomicBool,
     /// Live visible VM IDs for active `pool_viewer` SSE subscribers (updated on scope load &
     /// `PUT /api/panel/pool-share/config` so open SSE streams reflect narrowed scope immediately).
     live_viewer_vm_ids: RwLock<Arc<HashSet<String>>>,
@@ -683,6 +690,50 @@ impl PoolShareState {
 
     pub fn current_not_before_ms(&self) -> i64 {
         self.not_before_ms.load(Ordering::Acquire)
+    }
+
+    pub fn advance_not_before_ms(&self, ms: i64) {
+        self.not_before_ms.fetch_max(ms, Ordering::AcqRel);
+    }
+
+    pub fn current_scope_epoch(&self) -> u64 {
+        self.scope_epoch.load(Ordering::Acquire)
+    }
+
+    /// Bump scope epoch and clear cached pool/scope snapshots atomically so any in-flight slower
+    /// scope query started at an earlier epoch is rejected on completion (`P1-6`).
+    pub fn bump_scope_epoch(&self) -> u64 {
+        let next = self.scope_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.pool_cache.lock() = None;
+        *self.scope_cache.lock() = None;
+        self.scope_loaded_at_ms.store(0, Ordering::Release);
+        next
+    }
+
+    pub fn is_scope_expired(&self, now_ms: i64) -> bool {
+        let loaded = self.scope_loaded_at_ms.load(Ordering::Acquire);
+        loaded <= 0 || now_ms - loaded >= SCOPE_CACHE_MS
+    }
+
+    pub fn try_begin_bg_refresh(&self) -> bool {
+        !self.scope_refreshing.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn end_bg_refresh(&self) {
+        self.scope_refreshing.store(false, Ordering::Release);
+    }
+
+    /// Commit a loaded scope ONLY if `scope_epoch` still equals `start_epoch` (`P1-6`).
+    /// Returns `true` if committed, `false` if a newer config change invalidated `start_epoch`.
+    pub fn try_commit_scope(&self, start_epoch: u64, now_ms: i64, scope: PoolViewerScope) -> bool {
+        let mut cache = self.scope_cache.lock();
+        if self.scope_epoch.load(Ordering::Acquire) != start_epoch {
+            return false;
+        }
+        *self.live_viewer_vm_ids.write() = Arc::new(scope.vm_ids.clone());
+        self.scope_loaded_at_ms.store(now_ms, Ordering::Release);
+        *cache = Some((now_ms, start_epoch, scope));
+        true
     }
 
     pub fn current_live_viewer_vm_ids(&self) -> Arc<HashSet<String>> {
@@ -771,45 +822,113 @@ async fn get_public_base(state: &PanelState) -> String {
 }
 
 /// `poolViewerScope()`: cached 60s scope of keys + 7-day vm_ids that answered them.
+///
+/// P1-6: Versioned by `PoolShareState::scope_epoch` so a slow PG scope query started before
+/// `PUT /api/panel/pool-share/config` narrows the keys can NEVER overwrite the newer scope or
+/// cache when it finishes later.
 pub async fn pool_viewer_scope(state: &PanelState) -> PoolViewerScope {
-    let now = state.now();
-    if let Some((at, scope)) = state.pool_share.scope_cache.lock().clone() {
-        if now - at < SCOPE_CACHE_MS {
-            return scope;
+    for _attempt in 0..2 {
+        let now = state.now();
+        let start_epoch = state.pool_share.current_scope_epoch();
+        if let Some((at, ep, scope)) = state.pool_share.scope_cache.lock().clone() {
+            if ep == start_epoch && now - at < SCOPE_CACHE_MS {
+                return scope;
+            }
         }
-    }
-    let keys = get_pool_keys(state).await;
-    let mut vm_ids = HashSet::new();
-    if !keys.is_empty() {
-        if let Some(usage) = state.usage.as_ref() {
-            if let Ok(c) = usage.store.db().heavy().await {
-                let since = iso_from_ms(now - 7 * DAY_MS);
-                if let Ok(rows) = c
-                    .query(
-                        "SELECT DISTINCT vm_id FROM usage_logs \
-                         WHERE api_key_id = ANY($1::text[]) AND created_at >= $2 \
-                           AND vm_id IS NOT NULL AND vm_id <> ''",
-                        &[&keys, &since],
-                    )
-                    .await
-                {
-                    for r in rows {
-                        if let Ok(Some(id)) = r.try_get::<_, Option<String>>("vm_id") {
-                            if !id.is_empty() {
-                                vm_ids.insert(id);
+        let keys = get_pool_keys(state).await;
+        let mut vm_ids = HashSet::new();
+        if !keys.is_empty() {
+            if let Some(usage) = state.usage.as_ref() {
+                if let Ok(c) = usage.store.db().heavy().await {
+                    let since = iso_from_ms(now - 7 * DAY_MS);
+                    if let Ok(rows) = c
+                        .query(
+                            "SELECT DISTINCT vm_id FROM usage_logs \
+                             WHERE api_key_id = ANY($1::text[]) AND created_at >= $2 \
+                               AND vm_id IS NOT NULL AND vm_id <> ''",
+                            &[&keys, &since],
+                        )
+                        .await
+                    {
+                        for r in rows {
+                            if let Ok(Some(id)) = r.try_get::<_, Option<String>>("vm_id") {
+                                if !id.is_empty() {
+                                    vm_ids.insert(id);
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        let scope = PoolViewerScope { keys, vm_ids };
+        if state
+            .pool_share
+            .try_commit_scope(start_epoch, now, scope.clone())
+        {
+            return scope;
+        }
+        // Epoch advanced while our query ran (config narrowed concurrently): retry once with the
+        // newer epoch instead of returning or caching the stale snapshot.
     }
-    let scope = PoolViewerScope { keys, vm_ids };
-    state
-        .pool_share
-        .set_live_viewer_vm_ids(scope.vm_ids.clone());
-    *state.pool_share.scope_cache.lock() = Some((now, scope.clone()));
-    scope
+    let keys = get_pool_keys(state).await;
+    PoolViewerScope {
+        keys,
+        vm_ids: state
+            .pool_share
+            .current_live_viewer_vm_ids()
+            .as_ref()
+            .clone(),
+    }
+}
+
+/// Register a cache invalidation listener on `vm2_store::CacheHub` so cross-process `revoke-all`
+/// (`entity:setting:pool_share.not_before`) or `PUT /config` (`entity:setting:pool_share.keys`)
+/// updates immediately refresh local cutoff/scope and enforce active SSE viewer policies (`P1-12`).
+pub fn wire_pool_share_cache_listener(state: &PanelState) {
+    let Some(data) = state.data.as_ref() else {
+        return;
+    };
+    let st = state.clone();
+    let nb_key = format!(
+        "{}{POOL_SHARE_NOT_BEFORE_KEY}",
+        vm2_store::cache::SETTING_PREFIX
+    );
+    let keys_key = format!("{}{POOL_SHARE_KEYS_KEY}", vm2_store::cache::SETTING_PREFIX);
+    data.store.cache().register_listener(move |prefixes, _| {
+        let nb_hit = prefixes
+            .iter()
+            .any(|p| p == &nb_key || nb_key.starts_with(p.as_str()));
+        let keys_hit = prefixes
+            .iter()
+            .any(|p| p == &keys_key || keys_key.starts_with(p.as_str()));
+        if !nb_hit && !keys_hit {
+            return;
+        }
+        let st2 = st.clone();
+        if keys_hit {
+            st2.pool_share.bump_scope_epoch();
+            st2.pool_stream.invalidate_visible_cache();
+            st2.pool_stream.enforce_viewer_policies();
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if nb_hit {
+                    let nb = get_not_before_ms(&st2).await;
+                    if nb > 0 {
+                        st2.pool_share.advance_not_before_ms(nb);
+                        st2.sessions.advance_pool_share_not_before(nb);
+                    }
+                    st2.pool_stream.enforce_viewer_policies();
+                }
+                if keys_hit {
+                    let _ = pool_viewer_scope(&st2).await;
+                    st2.pool_stream.enforce_viewer_policies();
+                    st2.pool_stream.notify_seat_change();
+                }
+            });
+        }
+    });
 }
 
 /// Parse `(iat_ms, exp_ms)` from a stateless `kin-panel-pv.<b64u>.<sig>` token so open SSE
@@ -864,6 +983,19 @@ pub async fn persist_monotonic_not_before(
             .await
             .map_err(|e| format!("pg_revoke_monotonic_failed: {e}"))?;
         let committed: i64 = row.get("committed");
+        // P1-12: Raw monotonic SQL bypasses SettingsRepo::set, so explicitly invalidate the
+        // settings cache key AND emit its prefix so `register_listener` (including peer processes
+        // via `NOTIFY vm2api_cache_invalidate`) fires immediately!
+        let nb_key = format!(
+            "{}{POOL_SHARE_NOT_BEFORE_KEY}",
+            vm2_store::cache::SETTING_PREFIX
+        );
+        data.store
+            .cache()
+            .invalidate(vm2_store::cache::Invalidation {
+                keys: vec![nb_key.clone()],
+                prefixes: vec![nb_key],
+            });
         return Ok(committed);
     }
 
@@ -1705,11 +1837,23 @@ pub async fn handle_pool_share(
                 }),
             );
         }
-        *state.pool_share.pool_cache.lock() = None;
-        *state.pool_share.scope_cache.lock() = None;
-        // P1-F: Immediately refresh live viewer scope so open SSE streams pick up narrowed keys.
-        let _ = pool_viewer_scope(state).await;
+        // P1-6: Bump scope_epoch FIRST so any slow in-flight scope query from before this config
+        // narrowing cannot overwrite the new narrowed scope/cache on completion.
+        state.pool_share.bump_scope_epoch();
+        if let Some(data) = state.data.as_ref() {
+            let keys_key = format!("{}{POOL_SHARE_KEYS_KEY}", vm2_store::cache::SETTING_PREFIX);
+            data.store
+                .cache()
+                .invalidate(vm2_store::cache::Invalidation {
+                    keys: vec![keys_key.clone()],
+                    prefixes: vec![keys_key],
+                });
+        }
+        // Clear live viewer set immediately before refreshing so no wider-scope frame can slip out.
+        state.pool_share.set_live_viewer_vm_ids(HashSet::new());
         state.pool_stream.invalidate_visible_cache();
+        state.pool_stream.enforce_viewer_policies();
+        let _ = pool_viewer_scope(state).await;
         state.pool_stream.enforce_viewer_policies();
         state.pool_stream.notify_seat_change();
         return no_store_json(

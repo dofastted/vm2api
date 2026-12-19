@@ -1032,6 +1032,24 @@ pub trait VmEgress: Send + Sync {
         should_start: &'a (dyn Fn() -> bool + Send + Sync),
         pool_config: Option<&'a JsObject>,
     ) -> BoxFut<'a, Result<Value, String>>;
+    /// Scan deleted-proxy egress residue (`A2_full`, `egress-residue.mjs scanResidue`).
+    fn scan_egress_residue<'a>(
+        &'a self,
+        live: &'a vm2_slot::egress::residue::LiveSet,
+    ) -> BoxFut<'a, vm2_slot::egress::residue::Scan> {
+        let _ = live;
+        Box::pin(async { vm2_slot::egress::residue::Scan::default() })
+    }
+    /// Clean a confirmed deleted-proxy egress residue item (`A2_full`) against a fresh scan.
+    fn clean_egress_residue_item<'a>(
+        &'a self,
+        live: &'a vm2_slot::egress::residue::LiveSet,
+        kind: &'a str,
+        name: &'a str,
+    ) -> BoxFut<'a, Result<bool, String>> {
+        let _ = (live, kind, name);
+        Box::pin(async { Err("egress_residue_cleanup_unwired".to_owned()) })
+    }
 }
 
 impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P> {
@@ -1098,5 +1116,94 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P>
             should_start,
             pool_config,
         ))
+    }
+    fn scan_egress_residue<'a>(
+        &'a self,
+        live: &'a vm2_slot::egress::residue::LiveSet,
+    ) -> BoxFut<'a, vm2_slot::egress::residue::Scan> {
+        Box::pin(async move {
+            vm2_slot::egress::residue::scan_residue(
+                &self.project_root,
+                &self.docker,
+                &self.host,
+                live,
+            )
+            .await
+        })
+    }
+    fn clean_egress_residue_item<'a>(
+        &'a self,
+        live: &'a vm2_slot::egress::residue::LiveSet,
+        kind: &'a str,
+        name: &'a str,
+    ) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async move {
+            if let Some(refusal) = vm2_slot::egress::residue::sweep_refusal(live, false) {
+                return Err(refusal);
+            }
+            let scan = vm2_slot::egress::residue::scan_residue(
+                &self.project_root,
+                &self.docker,
+                &self.host,
+                live,
+            )
+            .await;
+            let plan = vm2_slot::egress::residue::cleanup_plan(&scan, true);
+            let Some(entry) = plan.into_iter().find(|e| e.kind == kind && e.name == name) else {
+                // Re-scan found it is no longer an orphan.
+                return Ok(false);
+            };
+            let mut errors = Vec::new();
+            for step in &entry.steps {
+                match entry.kind {
+                    "container" => {
+                        let cname = step.last().map(String::as_str).unwrap_or(name);
+                        if let Err(e) = self.docker.remove(cname, true).await {
+                            errors.push(format!("docker rm {cname}: {e}"));
+                        }
+                    }
+                    "network" => {
+                        let nname = step.last().map(String::as_str).unwrap_or(name);
+                        if let Err(e) = self.docker.network_remove(nname).await {
+                            errors.push(format!("docker network rm {nname}: {e}"));
+                        }
+                    }
+                    "iptables" => {
+                        let res = self.host.iptables(step).await;
+                        if !res.ok {
+                            errors.push(format!("iptables {}: {}", step.join(" "), res.stderr));
+                        }
+                    }
+                    "bridge" => {
+                        let res = self.host.ip(step).await;
+                        if !res.ok {
+                            errors.push(format!("ip {}: {}", step.join(" "), res.stderr));
+                        }
+                    }
+                    "rundir" => {
+                        if let Some(dir) = step.first() {
+                            let p = std::path::Path::new(dir);
+                            let allowed_root = std::path::Path::new(&self.project_root)
+                                .join("vms")
+                                .join("run");
+                            if p.starts_with(&allowed_root) {
+                                if let Err(e) = std::fs::remove_dir_all(p)
+                                    && e.kind() != std::io::ErrorKind::NotFound
+                                {
+                                    errors.push(format!("rm -rf {dir}: {e}"));
+                                }
+                            } else {
+                                errors.push(format!("refusing rundir outside vms/run: {dir}"));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !errors.is_empty() {
+                return Err(errors.join("; "));
+            }
+            Ok(true)
+        })
     }
 }

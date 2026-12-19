@@ -267,6 +267,14 @@ pub trait WatchdogPort: Send + Sync {
     fn reset(&self, vm_id: &str) -> bool;
     /// `releaseKernelInstallSafetyHold(projectRoot, id, watchdog)`.
     fn release_install_hold(&self, vm_id: &str);
+    /// `watchdog.trackedIds()` for `C2` reconciler check.
+    fn tracked_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// `watchdog.forget(id)` for `C2` reconciler repair.
+    fn forget(&self, vm_id: &str) -> bool {
+        self.reset(vm_id)
+    }
 }
 
 pub trait CredentialPort: Send + Sync {

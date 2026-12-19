@@ -276,21 +276,21 @@ fn p1_2_reconciler_exact_node_classes_and_unsafe_guards() {
     let d1_for_e1 = json!({
         "check": "D1",
         "id": "vm-pg-only",
-        "table": "quota_snapshots",
+        "table": "vm_pool_members",
     });
     assert!(!fixable_item(&d1_for_e1, &db_row_ids));
 
-    // D1 for a non-E1 non-Gemini slot IS fixable; Gemini slot is NOT.
+    // D1 for a non-E1 non-Gemini slot in the 6 Node D1 tables IS fixable; Gemini slot is NOT.
     let d1_ok = json!({
         "check": "D1",
         "id": "vm-gone-1",
-        "table": "quota_snapshots",
+        "table": "vm_pool_members",
     });
     assert!(fixable_item(&d1_ok, &db_row_ids));
     let d1_gem = json!({
         "check": "D1",
         "id": "gemini-env-1",
-        "table": "quota_snapshots",
+        "table": "vm_pool_members",
     });
     assert!(!fixable_item(&d1_gem, &db_row_ids));
 
@@ -708,14 +708,56 @@ async fn p1_c_partial_unreadable_vm_json_detected_and_unsupported_classes_classi
         skipped[0]
     );
 
-    // Verify SUPPORTED_REPAIR_CLASSES excludes E1 and unimplemented Node classes.
-    assert!(vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&"A1"));
-    assert!(vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&"A2"));
-    assert!(vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&"D3"));
-    assert!(vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&"H1"));
+    // P1-3: Full Node 8-class parity (`A1`, `A2`, `A2_full`, `B4`, `C2`, `D1`, `D3`, `H1`),
+    // while `E1` remains strictly report-only and `D1` uses exact 6 Node child tables (never
+    // touching `accounts`, `slot_identities`, or any slot in `E1`).
+    for cls in ["A1", "A2", "A2_full", "B4", "C2", "D1", "D3", "H1"] {
+        assert!(
+            vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&cls),
+            "expected Node reconciler class {cls} in SUPPORTED_REPAIR_CLASSES"
+        );
+    }
     assert!(!vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&"E1"));
-    assert!(!vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&"A2_full"));
-    assert!(!vm2_panel::slot_reconciler::SUPPORTED_REPAIR_CLASSES.contains(&"D1"));
+
+    let empty_e1 = std::collections::HashSet::new();
+    let with_e1: std::collections::HashSet<String> = ["vm-e1-row".to_owned()].into_iter().collect();
+    assert!(vm2_panel::slot_reconciler::fixable_item(
+        &json!({ "check": "A2_full", "id": "kin-eg-old", "kind": "network" }),
+        &empty_e1
+    ));
+    assert!(vm2_panel::slot_reconciler::fixable_item(
+        &json!({ "check": "B4", "id": "vm-rem-1", "node_id": "node-1" }),
+        &empty_e1
+    ));
+    assert!(vm2_panel::slot_reconciler::fixable_item(
+        &json!({ "check": "C2", "id": "vm-gone-1" }),
+        &empty_e1
+    ));
+    assert!(vm2_panel::slot_reconciler::fixable_item(
+        &json!({ "check": "D1", "id": "vm-gone-1", "table": "vm_pool_members" }),
+        &empty_e1
+    ));
+    assert!(
+        !vm2_panel::slot_reconciler::fixable_item(
+            &json!({ "check": "D1", "id": "vm-e1-row", "table": "vm_pool_members" }),
+            &with_e1
+        ),
+        "D1 must never touch a slot that has an E1 row in vms"
+    );
+    assert!(
+        !vm2_panel::slot_reconciler::fixable_item(
+            &json!({ "check": "D1", "id": "vm-gone-1", "table": "slot_identities" }),
+            &empty_e1
+        ),
+        "D1 must never touch slot_identities"
+    );
+    assert!(
+        !vm2_panel::slot_reconciler::fixable_item(
+            &json!({ "check": "D1", "id": "gemini-1", "table": "vm_pool_members" }),
+            &empty_e1
+        ),
+        "D1 must never touch Gemini IDs"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -774,7 +816,8 @@ async fn p1_f_viewer_sse_narrows_live_and_disconnects_on_revoke_all() {
         "pool_viewer",
         Arc::new(move || {
             let nb = nb_ref.load(Ordering::Acquire);
-            if nb > 0 && token_iat_ms < nb {
+            // P1-6: Exact `<=` cutoff parity with stateless `verify_pool_viewer_token`.
+            if nb > 0 && token_iat_ms <= nb {
                 return None;
             }
             Some(Arc::clone(&*live_ref.read()))
@@ -792,8 +835,19 @@ async fn p1_f_viewer_sse_narrows_live_and_disconnects_on_revoke_all() {
         "{f1_txt}"
     );
 
-    // 2. Narrow live scope to ONLY vm-1 -> subsequent quota & seat frames MUST drop vm-2!
+    // 2. P1-6: Buffer a wider-scope frame containing vm-2 WITHOUT reading it, then narrow scope
+    // and call `enforce_viewer_policies()` -> previously queued wider-scope frame MUST be discarded!
+    let mut wide_q = serde_json::Map::new();
+    wide_q.insert("vm-2".into(), json!({ "utilization_5h": 0.88 }));
+    hub.push_quota(&wide_q);
     *live_ids.write() = Arc::new(HashSet::from(["vm-1".to_owned()]));
+    assert_eq!(hub.enforce_viewer_policies(), 0);
+    assert!(
+        sub.try_recv().is_none(),
+        "queued wider-scope frame must be discarded on policy narrowing"
+    );
+
+    // 3. Subsequent quota frame under narrowed scope MUST drop vm-2 and deliver only vm-1.
     let mut q = serde_json::Map::new();
     q.insert("vm-1".into(), json!({ "utilization_5h": 0.25 }));
     q.insert("vm-2".into(), json!({ "utilization_5h": 0.99 }));
@@ -809,18 +863,75 @@ async fn p1_f_viewer_sse_narrows_live_and_disconnects_on_revoke_all() {
         "narrowed scope must NOT leak removed vm-2: {f2_txt}"
     );
 
-    // 3. Advance not_before past token_iat and enforce policies -> open SSE stream MUST close!
-    not_before_ms.store(token_iat_ms + 1_000, Ordering::Release);
+    // 4. P1-6: Buffer another unread frame, then set cutoff == token_iat_ms (exact equality!) and
+    // enforce -> queued frame MUST be discarded and open SSE stream MUST close immediately!
+    hub.push_quota(&q);
+    not_before_ms.store(token_iat_ms, Ordering::Release);
     let dropped = hub.enforce_viewer_policies();
     assert_eq!(
         dropped, 1,
-        "revoked viewer must be immediately disconnected"
+        "revoked viewer (iat == cutoff) must be immediately disconnected"
     );
     let closed = tokio::time::timeout(Duration::from_secs(2), sub.recv())
         .await
         .expect("recv after revoke");
     assert!(
         closed.is_none(),
-        "revoked viewer SSE stream must terminate (None)"
+        "revoked viewer SSE stream must terminate without draining previously queued frames"
+    );
+
+    // 5. P1-6: Verify `PoolShareState` epoch versioning rejects a slow stale scope load that
+    // started before config narrowing!
+    let ps = vm2_panel::pool_share::PoolShareState::new();
+    let slow_start_epoch = ps.current_scope_epoch();
+    let narrowed_epoch = ps.bump_scope_epoch();
+    assert!(narrowed_epoch > slow_start_epoch);
+    assert!(ps.try_commit_scope(
+        narrowed_epoch,
+        1_750_000_010_000,
+        vm2_panel::pool_share::PoolViewerScope {
+            keys: vec!["k-narrow".into()],
+            vm_ids: HashSet::from(["vm-narrow".to_owned()]),
+        },
+    ));
+    // Slow query from before narrowing finishes last -> MUST be rejected!
+    assert!(
+        !ps.try_commit_scope(
+            slow_start_epoch,
+            1_750_000_020_000,
+            vm2_panel::pool_share::PoolViewerScope {
+                keys: vec!["k-wide".into()],
+                vm_ids: HashSet::from(["vm-narrow".to_owned(), "vm-leaked".to_owned()]),
+            },
+        ),
+        "stale scope load from older epoch must NOT overwrite narrowed scope"
+    );
+    let cur_ids = ps.current_live_viewer_vm_ids();
+    assert!(cur_ids.contains("vm-narrow"));
+    assert!(!cur_ids.contains("vm-leaked"));
+    assert!(ps.is_scope_expired(1_750_000_010_000 + 60_001));
+    assert!(!ps.is_scope_expired(1_750_000_010_000 + 30_000));
+
+    // 6. P1-6: Confirm stateless `verify_pool_viewer_token` also rejects `iat == cutoff`.
+    let key = vm2_panel::pool_viewer::derive_pool_viewer_key("0123456789abcdef0123456789abcdef");
+    let iat_s = token_iat_ms / 1000;
+    let tok = vm2_panel::pool_viewer::sign_pool_viewer_token(
+        &json!({
+            "u": "pool-viewer",
+            "uid": "pv-1",
+            "iat": iat_s,
+            "exp": iat_s + 3600,
+        }),
+        &key,
+    );
+    assert!(
+        vm2_panel::pool_viewer::verify_pool_viewer_token(
+            &tok,
+            &key,
+            token_iat_ms + 1_000,
+            token_iat_ms,
+        )
+        .is_none(),
+        "stateless verification must reject token when iat == not_before"
     );
 }

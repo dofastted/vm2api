@@ -1789,7 +1789,9 @@ impl IntegrationReadCache {
     }
 
     /// Commit a foreground write (`refresh=1` or miss) ONLY if neither global `generation` nor
-    /// a newer foreground write superseded `epoch`. Returns `true` if committed.
+    /// a newer foreground write superseded `epoch`. Advances the per-key epoch on successful
+    /// publication (`P2-1`) so any background SWR refresh that started concurrently while this
+    /// foreground request owned the key can NEVER overwrite the published foreground snapshot!
     fn commit_fg_write(
         &mut self,
         key: String,
@@ -1803,6 +1805,7 @@ impl IntegrationReadCache {
             && self.generation == generation
             && self.current_key_epoch(&key) == epoch
         {
+            self.key_epochs.insert(key.clone(), epoch.wrapping_add(1));
             self.entries.insert(
                 key,
                 CachedListEntry {
@@ -3289,6 +3292,34 @@ mod tests {
             "older SWR refresh must not overwrite newer refresh=1 result"
         );
         assert_eq!(cache.entries.get(&key).unwrap().body, json!({ "v": 2 }));
+
+        // 4. P2-1 Round-3 ordering: Foreground `refresh=1` starts FIRST, concurrent background SWR
+        // starts SECOND (inheriting the foreground's starting epoch while stale entry is still
+        // readable), foreground commits v3 THIRD, and background finishes LAST with older v2.5 ->
+        // foreground publication advanced the key epoch, so background commit MUST be rejected!
+        let (fg2_gen, fg2_epoch) = cache.begin_fg_write(&key);
+        let (bg2_gen, bg2_epoch) = cache.begin_bg_refresh(&key).expect("bg2 starts during fg2");
+        assert_eq!(bg2_epoch, fg2_epoch);
+        assert!(cache.commit_fg_write(
+            key.clone(),
+            fg2_gen,
+            fg2_epoch,
+            3_000,
+            StatusCode::OK,
+            json!({ "v": 3 }),
+        ));
+        assert!(
+            !cache.commit_bg_refresh(
+                key.clone(),
+                bg2_gen,
+                bg2_epoch,
+                3_500,
+                StatusCode::OK,
+                json!({ "v": 25 }),
+            ),
+            "P2-1: background SWR started during foreground refresh=1 must NEVER overwrite foreground result"
+        );
+        assert_eq!(cache.entries.get(&key).unwrap().body, json!({ "v": 3 }));
     }
 
     #[tokio::test]

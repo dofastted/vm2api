@@ -1279,7 +1279,8 @@ async fn delete_key(
         return *r;
     }
     // Atomically delete api_keys row + archive afo_key_meta -> afo_key_meta_archive in one PG tx,
-    // and synchronously refresh the local gateway AFO runtime snapshot before returning.
+    // immediately publish canonical `apikey:` / `apikey:auth:` / bindings invalidations BEFORE the
+    // fallible runtime refresh barrier (`P1-12`), and clear key list cache even on refresh error.
     match state
         .afo_key_meta
         .delete_key_and_archive_pg(&data.store, &id)
@@ -1288,10 +1289,12 @@ async fn delete_key(
         Ok(true) => {}
         Ok(false) => return not_found(),
         Err(e) => {
+            data.key_list_cache.clear();
             tracing::error!(key_id = %id, error = %e, "atomic api_key delete + afo archive failed");
             return crate::response::internal_error();
         }
     }
+    data.key_list_cache.clear();
     invalidate_afo_cache(data);
     // `try { deleteBindingsForKey } catch {}`
     if let Ok(c) = data
@@ -2083,13 +2086,17 @@ async fn update_key(
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
+    let body = read_json_body(body, API_KEY_BODY_MAX)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    // P1-7: Acquire key/meta mutation lock BEFORE reading `current` and `existing_afo_meta` so
+    // concurrent PATCHes (e.g. rename + buyer reassignment) strictly serialize and can never
+    // merge against a stale row and commit an old owner alongside new buyer metadata!
+    let _patch_guard = state.afo_key_meta.lock_meta().await;
     let current = match owned(data, &auth, &id).await {
         Ok(r) => r,
         Err(r) => return *r,
     };
-    let body = read_json_body(body, API_KEY_BODY_MAX)
-        .await
-        .unwrap_or_else(|_| json!({}));
     let ident = auth.identity();
     let admin = ident.role.as_str() == "admin";
     if !admin
@@ -2442,18 +2449,38 @@ async fn update_inner(
         }
     }
     let (rec_t, reset_quota) = apply_update(data, current, &input).await?;
+    let expected_updated_at = get(current, "updated_at")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let now_iso = data.store.now_iso();
-    // P1-G: Commit key row update + pool bindings + `afo_key_meta` in a single serialized PG
-    // transaction so failed metadata rolls back key/binding edits AND a delayed PATCH after delete
-    // sees 0 updated rows (or `api_key_not_found`) and can NEVER resurrect metadata or erase archive.
+    // P1-7: Caller `update_key` already holds `state.afo_key_meta.lock_meta()` (in-process
+    // serialization). Inside PG, lock the row `FOR UPDATE` and verify `updated_at` matches the
+    // snapshot we merged from so cross-process concurrent PATCHes also fail closed with 409!
     let tx_out = {
-        let _meta_guard = if parsed_afo_meta.present {
-            Some(state.afo_key_meta.lock_meta().await)
-        } else {
-            None
-        };
         let mut conn = data.store.db().write().await.map_err(store_err)?;
         let tx = conn.transaction().await.map_err(|e| store_err(e.into()))?;
+        let locked_row = tx
+            .query_opt(
+                "SELECT updated_at FROM api_keys WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+                &[&id],
+            )
+            .await
+            .map_err(|e| store_err(e.into()))?;
+        let Some(locked_row) = locked_row else {
+            let _ = tx.rollback().await;
+            return Ok(not_found());
+        };
+        let db_updated_at: Option<String> = locked_row.get("updated_at");
+        if let Some(ref exp) = expected_updated_at
+            && db_updated_at.as_deref() != Some(exp.as_str())
+        {
+            let _ = tx.rollback().await;
+            return Err(KeyError::new(
+                "key_concurrent_modification",
+                "API key was concurrently modified; please retry",
+            )
+            .with_status(409));
+        }
         let Some(updated_rec) = data
             .store
             .api_keys()
@@ -2557,10 +2584,13 @@ async fn update_inner(
         (rec_json(&updated_rec), rec_id, saved_afo_meta)
     };
     let (rec, rec_id, saved_afo_meta) = tx_out;
+    data.key_list_cache.clear();
     data.store.api_keys().mark_structural_change();
     data.store
         .cache()
         .invalidate(vm2_store::cache::Invalidation::prefixes([
+            vm2_store::cache::APIKEY_PREFIX,
+            vm2_store::cache::APIKEY_AUTH_PREFIX,
             "api_key_pool_bindings",
             "entity:api_key",
         ]));

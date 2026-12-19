@@ -1387,6 +1387,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     .build();
     let _ = scope_slots.state.set(state.clone());
     let _ = i.panel_state_slot.set(state.clone());
+    vm2_panel::pool_share::wire_pool_share_cache_listener(&state);
 
     // Keep Gemini + outer `cp_routes/*` overrides intact (PR #4293 / #4294 / #4288 / Integration v1).
     let mut extra_routes = gemini_axum_routes::handlers();

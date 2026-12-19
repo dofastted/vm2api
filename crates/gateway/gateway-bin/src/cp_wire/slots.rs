@@ -314,6 +314,12 @@ impl WatchdogPort for HoldsWatchdog {
     fn release_install_hold(&self, vm_id: &str) {
         self.0.release(vm_id, "kernel_install");
     }
+    fn tracked_ids(&self) -> Vec<String> {
+        self.0.tracked_ids()
+    }
+    fn forget(&self, vm_id: &str) -> bool {
+        self.0.forget(vm_id)
+    }
 }
 
 /// `vmHasSchedulableCredential`: a `credentials.json` under the slot's CLI home.

@@ -1206,7 +1206,8 @@ impl CodexKernelSupervisor {
     // ------------------------------------------------------------------------
 
     /// True if a live per-slot `kin-codex-kernel` is still serving `<vm_id>/run/codex-kernel.sock`.
-    /// Stale sockets whose process is dead are cleaned up via CAS `(dev, ino)` unlink.
+    /// Only unambiguously stale sockets (`ECONNREFUSED`) are cleaned up via CAS `(dev, ino)` unlink;
+    /// live, saturated, or ambiguous listeners are treated as alive (`true`) fail-closed (`P1-11`).
     pub async fn has_residual_per_slot_kernel(&self, vm_id: &str) -> bool {
         let paths = self.per_slot_paths(vm_id);
         let Some(stat_key) = socket_stat_key(&paths.sock_path) else {
@@ -1219,9 +1220,19 @@ impl CodexKernelSupervisor {
         if health.ok || health.status > 0 {
             return true;
         }
-        // Socket exists but refuses connections: CAS unlink stale socket.
-        let _ = cas_unlink_socket(&paths.sock_path, stat_key);
-        false
+        match tokio::time::timeout(
+            Duration::from_millis(500),
+            tokio::net::UnixStream::connect(&paths.sock_path),
+        )
+        .await
+        {
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                let _ = cas_unlink_socket(&paths.sock_path, stat_key);
+                false
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => false,
+            _ => true,
+        }
     }
 
     /// Single-writer invariant: stop and wait for any residual per-slot ABI 1 daemon on `vm_id`
@@ -1278,16 +1289,22 @@ impl CodexKernelSupervisor {
         }
     }
 
-    /// Gracefully stop a managed child (SIGTERM -> wait -> SIGKILL) and clean up its owned socket.
+    /// Gracefully stop a verified locally-owned child (SIGTERM -> wait -> SIGKILL) and clean up
+    /// its owned socket.
     ///
-    /// Safety (P0 / P1-H):
-    /// - When `managed` is `Some(mc)`, only unlinks `sock_path` if `mc.socket_key` matches the
-    ///   current inode on disk (never unlinks a replacement socket created by another color).
-    /// - When `managed` is `None` and `allow_detached_stop` is `false` (normal shutdown / Standby),
-    ///   never signals detached processes or unlinks `sock_path`.
-    /// - When `managed` is `None` and `allow_detached_stop` is `true` (explicit exclusive-Leader
-    ///   stale recycle), only unlinks `sock_path` if `stop_detached_kernel` confirms termination
-    ///   AND the socket inode still matches the pre-stop snapshot.
+    /// Safety (`P0` / `P1-8` / `P1-10` / `P1-11`):
+    /// - Signals ONLY a verified locally-owned `Child` handle (`!mc.adopted && mc.child.is_some()`).
+    ///   NEVER sends signals to an adopted peer-reported numeric PID (`mc.adopted == true` or
+    ///   `mc.child.is_none()`), which in blue/green containers can collide with an unrelated local
+    ///   process in a different PID namespace!
+    /// - Only unlinks `sock_path` if `mc.socket_key` matches the current inode on disk after our
+    ///   owned child has exited.
+    /// - When no locally-owned `Child` handle exists and `allow_detached_stop` is `false` (normal
+    ///   shutdown / Standby), never signals detached processes or unlinks `sock_path`.
+    /// - When `allow_detached_stop` is `true` (explicit exclusive-Leader stale recycle or
+    ///   authorized per-slot cleanup), delegates to `stop_detached_kernel` (which verifies local
+    ///   socket/cfg ownership rather than a peer numeric PID) and only CAS-unlinks `sock_path` if
+    ///   termination succeeded AND the inode still matches `pre_key`.
     async fn finish_codex_recycle(
         &self,
         managed: Option<ManagedChild>,
@@ -1297,46 +1314,47 @@ impl CodexKernelSupervisor {
         kill_ms: u64,
         allow_detached_stop: bool,
     ) {
-        if let Some(mut mc) = managed {
-            let pid = mc.pid;
+        if let Some(mc) = managed
+            && !mc.adopted
+            && let Some(mut child) = mc.child
+        {
+            let pid = child.id();
             let owned_key = mc.socket_key;
-            if pid_alive(pid) {
+            let mut exited = matches!(child.try_wait(), Ok(Some(_)));
+            if !exited {
                 let _ = send_signal(pid, libc::SIGTERM);
                 let deadline = Instant::now() + Duration::from_millis(term_ms);
                 while Instant::now() < deadline {
-                    if let Some(ref mut child) = mc.child {
-                        if let Ok(Some(_)) = child.try_wait() {
-                            break;
-                        }
-                    } else if !pid_alive(pid) {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        exited = true;
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                if pid_alive(pid) {
-                    let _ = send_signal(pid, libc::SIGKILL);
-                    let kill_deadline = Instant::now() + Duration::from_millis(kill_ms);
-                    while Instant::now() < kill_deadline {
-                        if let Some(ref mut child) = mc.child {
-                            if let Ok(Some(_)) = child.try_wait() {
-                                break;
-                            }
-                        } else if !pid_alive(pid) {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if !exited {
+                let _ = send_signal(pid, libc::SIGKILL);
+                let kill_deadline = Instant::now() + Duration::from_millis(kill_ms);
+                while Instant::now() < kill_deadline {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        exited = true;
+                        break;
                     }
-                }
-                if let Some(ref mut child) = mc.child {
-                    let _ = child.try_wait();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
-            if !pid_alive(pid)
-                && let Some(key) = owned_key
-            {
+            if !exited {
+                exited = matches!(child.try_wait(), Ok(Some(_)));
+            }
+            if exited && let Some(key) = owned_key {
                 let _ = cas_unlink_socket(sock_path, key);
             }
-        } else if allow_detached_stop && sock_path.exists() {
+            return;
+        }
+        // Adopted peer daemon (`adopted == true`, no verified local Child) or untracked residual:
+        // NEVER signal a peer-reported numeric PID. Only use local ownership verification when
+        // `allow_detached_stop` is explicitly authorized!
+        if allow_detached_stop && sock_path.exists() {
             let pre_key = socket_stat_key(sock_path);
             let stopped = self
                 .stop_detached_kernel(sock_path, cfg_path, term_ms, kill_ms)
@@ -1374,7 +1392,9 @@ impl CodexKernelSupervisor {
             .map_err(|e| format!("create shared codex token failed: {e}"))?;
 
         // 1. Check if an existing daemon is already alive and healthy on the shared socket.
-        if paths.sock_path.exists() {
+        // P1-8: Capture socket identity `(dev, ino)` BEFORE probing so we never unlink a newly
+        // replaced socket after an ambiguous/stale probe!
+        if let Some(pre_stat_key) = socket_stat_key(&paths.sock_path) {
             let health = self
                 .health_socket(&paths.sock_path, Some(&token), HEALTH_TIMEOUT_MS)
                 .await;
@@ -1393,7 +1413,7 @@ impl CodexKernelSupervisor {
                         .ok()
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty());
-                    let sock_key = socket_stat_key(&paths.sock_path);
+                    let sock_key = socket_stat_key(&paths.sock_path).or(Some(pre_stat_key));
                     let mut st = self.shared.lock();
                     if st.child.is_none() {
                         self.stats.shared_adopts.fetch_add(1, Ordering::Relaxed);
@@ -1425,25 +1445,40 @@ impl CodexKernelSupervisor {
                     });
                 }
             } else {
-                // P1-H: Never unlink a live listening socket held by an active peer (e.g. old
-                // blue/green color still draining with its own token). Only remove confirmed dead
-                // socket files where a direct connect fails.
-                let live_listener = matches!(
-                    tokio::time::timeout(
-                        Duration::from_millis(500),
-                        tokio::net::UnixStream::connect(&paths.sock_path),
-                    )
-                    .await,
-                    Ok(Ok(_))
-                );
-                if live_listener {
-                    self.stats.shared_failures.fetch_add(1, Ordering::Relaxed);
-                    let msg = "shared codex socket is still held by an active peer".to_owned();
-                    self.shared.lock().last_error = Some(msg.clone());
-                    return Err(msg);
-                }
-                if let Some(stat_key) = socket_stat_key(&paths.sock_path) {
-                    let _ = cas_unlink_socket(&paths.sock_path, stat_key);
+                // P1-8: Fail closed on ANY live, saturated, timed-out, or ambiguous connect result!
+                // ONLY unlink when connect returns unambiguous `ECONNREFUSED` AND the socket inode
+                // STILL matches the `pre_stat_key` captured BEFORE probing.
+                match tokio::time::timeout(
+                    Duration::from_millis(500),
+                    tokio::net::UnixStream::connect(&paths.sock_path),
+                )
+                .await
+                {
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        let _ = cas_unlink_socket(&paths.sock_path, pre_stat_key);
+                    }
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(Ok(_)) => {
+                        self.stats.shared_failures.fetch_add(1, Ordering::Relaxed);
+                        let msg = "shared codex socket is still held by an active peer".to_owned();
+                        self.shared.lock().last_error = Some(msg.clone());
+                        return Err(msg);
+                    }
+                    Err(_) => {
+                        self.stats.shared_failures.fetch_add(1, Ordering::Relaxed);
+                        let msg =
+                            "shared codex socket connect timed out (saturated active peer); refusing unlink"
+                                .to_owned();
+                        self.shared.lock().last_error = Some(msg.clone());
+                        return Err(msg);
+                    }
+                    Ok(Err(e)) => {
+                        self.stats.shared_failures.fetch_add(1, Ordering::Relaxed);
+                        let msg =
+                            format!("shared codex socket probe ambiguous ({e}); refusing unlink");
+                        self.shared.lock().last_error = Some(msg.clone());
+                        return Err(msg);
+                    }
                 }
             }
         }
@@ -1900,6 +1935,10 @@ impl CodexKernelSupervisor {
         self.stats.reconcile_runs.fetch_add(1, Ordering::Relaxed);
         let mut specs = Vec::with_capacity(codex_vms.len());
         let mut expected_refs = Vec::with_capacity(codex_vms.len());
+        // P1-11: Track slots blocked by unstopped residual per-slot daemons so reconciliation
+        // counts them as failed/missing instead of silently omitting them and reporting ok: true!
+        let mut blocked_refs: Vec<String> = Vec::new();
+        let mut blocked_error: Option<String> = None;
         for vm in codex_vms {
             let Some(id) = vm.get("id").and_then(Value::as_str).map(str::trim) else {
                 continue;
@@ -1916,13 +1955,18 @@ impl CodexKernelSupervisor {
                 continue;
             }
             if let Err(e) = self.ensure_per_slot_stopped_before_shared(id).await {
-                warn!(vm_id = %id, error = %e, "skipping codex slot during shared reconcile due to residual per-slot kernel");
+                warn!(vm_id = %id, error = %e, "codex slot blocked during shared reconcile by residual per-slot kernel");
+                blocked_refs.push(id.to_owned());
+                if blocked_error.is_none() {
+                    blocked_error = Some(e);
+                }
                 continue;
             }
             expected_refs.push(id.to_owned());
             specs.push(self.build_shared_account_spec(vm, routing));
         }
 
+        let total_attempted = expected_refs.len() + blocked_refs.len();
         let handle = match self.ensure_shared_codex_kernel().await {
             Ok(h) => h,
             Err(e) => {
@@ -1933,12 +1977,14 @@ impl CodexKernelSupervisor {
                 st.last_reconcile_at_ms = Some(now_ms());
                 st.last_reconcile_ok = Some(false);
                 st.last_error = Some(e.clone());
+                let mut all_missing = expected_refs;
+                all_missing.extend(blocked_refs);
                 return ReconcileOutcome {
                     ok: false,
-                    attempted: expected_refs.len(),
+                    attempted: total_attempted,
                     registered: 0,
                     removed: 0,
-                    missing: expected_refs,
+                    missing: all_missing,
                     attempts: 1,
                     error: Some(e),
                 };
@@ -2043,8 +2089,9 @@ impl CodexKernelSupervisor {
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
 
-        let missing = self.missing_shared_account_refs(&expected_refs).await;
+        let mut missing = self.missing_shared_account_refs(&expected_refs).await;
         let registered = expected_refs.len().saturating_sub(missing.len());
+        missing.extend(blocked_refs);
         let ok = missing.is_empty();
         {
             let mut st = self.shared.lock();
@@ -2053,16 +2100,18 @@ impl CodexKernelSupervisor {
             st.last_reconcile_registered = registered;
             if ok {
                 st.last_error = None;
+            } else if let Some(ref berr) = blocked_error {
+                st.last_error = Some(berr.clone());
             }
         }
         ReconcileOutcome {
             ok,
-            attempted: expected_refs.len(),
+            attempted: total_attempted,
             registered,
             removed,
             missing,
             attempts: 1,
-            error: None,
+            error: if ok { None } else { blocked_error },
         }
     }
 
@@ -2380,7 +2429,11 @@ impl CodexKernelSupervisor {
         })
     }
 
-    pub async fn stop_per_slot_codex_kernel(&self, vm_id: &str) -> Result<(), String> {
+    async fn stop_per_slot_codex_kernel_inner(
+        &self,
+        vm_id: &str,
+        allow_detached_stop: bool,
+    ) -> Result<(), String> {
         let managed = self.per_slot.lock().remove(vm_id);
         let paths = self.per_slot_paths(vm_id);
         self.finish_codex_recycle(
@@ -2389,11 +2442,24 @@ impl CodexKernelSupervisor {
             &paths.cfg_path,
             PER_SLOT_STOP_TERM_MS,
             PER_SLOT_STOP_KILL_MS,
-            false,
+            allow_detached_stop,
         )
         .await;
         self.stats.per_slot_stops.fetch_add(1, Ordering::Relaxed);
+        // P1-11: Verify actual termination after authorized per-slot cleanup so an unstopped
+        // residual daemon is reported as Err instead of falsely succeeding!
+        if allow_detached_stop && self.has_residual_per_slot_kernel(vm_id).await {
+            return Err(format!(
+                "residual per-slot codex kernel still alive after stop for {vm_id}"
+            ));
+        }
         Ok(())
+    }
+
+    /// Explicit authorized per-slot Codex daemon stop (operator stop / shared migration /
+    /// reconciliation). Authorizes verified local detached cleanup and fails if still running.
+    pub async fn stop_per_slot_codex_kernel(&self, vm_id: &str) -> Result<(), String> {
+        self.stop_per_slot_codex_kernel_inner(vm_id, true).await
     }
 
     pub async fn stop_codex_kernel_and_wait(&self, vm_id: &str) -> Result<(), String> {
@@ -2409,15 +2475,21 @@ impl CodexKernelSupervisor {
         self.shutting_down.store(true, Ordering::Release);
     }
 
-    async fn stop_shared_codex_kernel_inner(&self, allow_detached_stop: bool) {
+    /// Stop the shared Codex daemon under the bounded cross-process flock.
+    ///
+    /// P1-8: Fails closed (`Err`) if the cross-process flock cannot be acquired (NEVER discards
+    /// lock failure and proceeds to stop or unlink!).
+    async fn stop_shared_codex_kernel_inner(
+        &self,
+        allow_detached_stop: bool,
+    ) -> Result<(), String> {
         let paths = self.shared_paths();
         let managed_present = self.shared.lock().child.is_some();
         if !managed_present && !allow_detached_stop {
             self.account_generations.lock().clear();
-            return;
+            return Ok(());
         }
-        // Bounded flock acquired BEFORE `shared_lock`, using a never-cancel flag so shutdown
-        // serializes cleanly with peer replacement without blocking indefinitely.
+        // Bounded flock acquired BEFORE `shared_lock`; fail closed if lock acquisition fails!
         let never_cancel = AtomicBool::new(false);
         let _cross_proc_flock = acquire_shared_socket_flock_bounded(
             &paths.sock_path,
@@ -2425,7 +2497,10 @@ impl CodexKernelSupervisor {
             &never_cancel,
         )
         .await
-        .ok();
+        .map_err(|e| {
+            warn!(error = %e, "refusing shared codex stop: failed to acquire cross-process socket flock");
+            format!("shared_codex_stop_lock_failed: {e}")
+        })?;
         let _guard = self.shared_lock.lock().await;
         let managed = self.shared.lock().child.take();
         self.finish_codex_recycle(
@@ -2438,17 +2513,19 @@ impl CodexKernelSupervisor {
         )
         .await;
         self.account_generations.lock().clear();
+        Ok(())
     }
 
     pub async fn stop_shared_codex_kernel(&self) {
-        self.stop_shared_codex_kernel_inner(false).await;
+        let _ = self.stop_shared_codex_kernel_inner(false).await;
     }
 
     pub async fn stop_all_codex_kernels(&self) {
         self.shutting_down.store(true, Ordering::Release);
         let vm_ids: Vec<String> = self.per_slot.lock().keys().cloned().collect();
         for id in vm_ids {
-            let _ = self.stop_per_slot_codex_kernel(&id).await;
+            // Shutdown guard: never stop detached per-slot processes we do not own.
+            let _ = self.stop_per_slot_codex_kernel_inner(&id, false).await;
         }
         self.stop_shared_codex_kernel().await;
     }
@@ -2700,28 +2777,34 @@ impl CodexKernelSupervisor {
                 to = %target_digest,
                 "recycling stale shared kin-codex-kernel"
             );
-            self.stop_shared_codex_kernel_inner(true).await;
-            self.stats.shared_restarts.fetch_add(1, Ordering::Relaxed);
-            self.stats.recycle_performed.fetch_add(1, Ordering::Relaxed);
-            if !codex_vms.is_empty() && self.mode == CodexKernelMode::Shared {
-                let res = self
-                    .reconcile_shared_codex_accounts_verified(codex_vms, routing, 3)
-                    .await;
-                if res.ok {
-                    self.startup_reconcile_incomplete
-                        .store(false, Ordering::Release);
-                    recycled_shared = true;
-                } else {
-                    self.startup_reconcile_incomplete
-                        .store(true, Ordering::Release);
-                    failed.push("shared".to_owned());
-                    warn!(
-                        missing = res.missing.len(),
-                        "shared Codex stale-binary re-registration failed"
-                    );
-                }
+            if let Err(err) = self.stop_shared_codex_kernel_inner(true).await {
+                self.startup_reconcile_incomplete
+                    .store(true, Ordering::Release);
+                failed.push("shared".to_owned());
+                warn!(error = %err, "stale shared Codex recycle failed to acquire stop lock");
             } else {
-                recycled_shared = true;
+                self.stats.shared_restarts.fetch_add(1, Ordering::Relaxed);
+                self.stats.recycle_performed.fetch_add(1, Ordering::Relaxed);
+                if !codex_vms.is_empty() && self.mode == CodexKernelMode::Shared {
+                    let res = self
+                        .reconcile_shared_codex_accounts_verified(codex_vms, routing, 3)
+                        .await;
+                    if res.ok {
+                        self.startup_reconcile_incomplete
+                            .store(false, Ordering::Release);
+                        recycled_shared = true;
+                    } else {
+                        self.startup_reconcile_incomplete
+                            .store(true, Ordering::Release);
+                        failed.push("shared".to_owned());
+                        warn!(
+                            missing = res.missing.len(),
+                            "shared Codex stale-binary re-registration failed"
+                        );
+                    }
+                } else {
+                    recycled_shared = true;
+                }
             }
         }
 
@@ -3811,6 +3894,173 @@ mod diagnose_kernel_tests {
         assert_eq!(socket_stat_key(&paths.sock_path), Some(active_key));
 
         drop(active_listener);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn p1_8_p1_10_p1_11_flock_fail_closed_adopted_pid_safe_and_per_slot_reconcile_blocks() {
+        let _exclusive_no_fork = TEST_FORK_LISTENER_GATE.write().await;
+        let root = std::env::temp_dir().join(format!("r3-codex-{}", Uuid::new_v4().simple()));
+        let mut sup = CodexKernelSupervisor::new(root.clone());
+        sup.mode = CodexKernelMode::Shared;
+        let paths = sup.shared_paths();
+        fs::create_dir_all(&paths.run_dir).unwrap();
+
+        // 1. P1-10: Spawn a benign local child (`sleep 30`) to simulate an unrelated local PID
+        // that happens to equal a peer-reported numeric PID stored as `adopted: true, child: None`.
+        // Shutdown AND stale recycle MUST NEVER signal that unrelated local PID!
+        let mut unrelated_proc = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let unrelated_pid = unrelated_proc.id();
+        let active_listener = std::os::unix::net::UnixListener::bind(&paths.sock_path).unwrap();
+        let active_key = socket_stat_key(&paths.sock_path).unwrap();
+        sup.shared.lock().child = Some(ManagedChild {
+            pid: unrelated_pid,
+            child: None,
+            bin_digest: Some("peer-digest".into()),
+            started_at_ms: now_ms(),
+            adopted: true,
+            socket_key: Some(active_key),
+        });
+
+        // Shutdown with adopted peer daemon: must NOT signal `unrelated_pid` and must NOT unlink socket!
+        sup.stop_shared_codex_kernel().await;
+        assert!(
+            unrelated_proc.try_wait().unwrap().is_none(),
+            "P1-10: shutdown of adopted peer daemon must NEVER signal unrelated local PID"
+        );
+        assert!(paths.sock_path.exists());
+        assert_eq!(socket_stat_key(&paths.sock_path), Some(active_key));
+
+        // Even explicit stale recycle (`allow_detached_stop = true`) with adopted peer daemon must
+        // NEVER signal `unrelated_pid` directly!
+        sup.finish_codex_recycle(
+            Some(ManagedChild {
+                pid: unrelated_pid,
+                child: None,
+                bin_digest: Some("peer-digest".into()),
+                started_at_ms: now_ms(),
+                adopted: true,
+                socket_key: Some(active_key),
+            }),
+            &paths.sock_path,
+            &paths.cfg_path,
+            300,
+            200,
+            true,
+        )
+        .await;
+        assert!(
+            unrelated_proc.try_wait().unwrap().is_none(),
+            "P1-10: stale recycle of adopted peer daemon must NEVER signal unrelated local PID"
+        );
+        let _ = unrelated_proc.kill();
+        let _ = unrelated_proc.wait();
+
+        // 2. P1-8: Flock failure in `stop_shared_codex_kernel_inner` MUST fail closed without
+        // taking child or unlinking socket!
+        // Create a directory at `<sock>.lock` so opening the lock file fails immediately (`EISDIR`).
+        let lock_path = PathBuf::from(format!("{}.lock", paths.sock_path.display()));
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir_all(&lock_path).unwrap();
+        sup.shared.lock().child = Some(ManagedChild {
+            pid: 999_999_999,
+            child: None,
+            bin_digest: None,
+            started_at_ms: now_ms(),
+            adopted: false,
+            socket_key: Some(active_key),
+        });
+        let lock_err = sup.stop_shared_codex_kernel_inner(true).await.unwrap_err();
+        assert!(
+            lock_err.contains("shared_codex_stop_lock_failed"),
+            "expected fail-closed lock error, got: {lock_err}"
+        );
+        assert!(
+            sup.shared.lock().child.is_some(),
+            "lock failure must not take managed child"
+        );
+        assert!(
+            paths.sock_path.exists(),
+            "lock failure must not unlink socket"
+        );
+        let _ = fs::remove_dir_all(&lock_path);
+
+        // 3. P1-8: Unresponsive/ambiguous non-ECONNREFUSED socket error (directory blocking or
+        // live listener that accepts without answering health) must fail closed and NOT unlink!
+        let err = sup.ensure_shared_codex_kernel().await.unwrap_err();
+        assert!(
+            err.contains("active peer") || err.contains("refusing unlink"),
+            "expected fail-closed peer error, got: {err}"
+        );
+        assert!(paths.sock_path.exists());
+        drop(active_listener);
+
+        // 4. P1-11: Live residual per-slot daemon cannot be silently bypassed during shared
+        // reconciliation — `stop_per_slot_codex_kernel` returns Err and
+        // `reconcile_shared_codex_accounts` marks the slot missing (`ok: false`)!
+        let ps_paths = sup.per_slot_paths("vm-res-1");
+        fs::create_dir_all(&ps_paths.run_dir).unwrap();
+        let ps_listener = std::os::unix::net::UnixListener::bind(&ps_paths.sock_path).unwrap();
+        let stop_res = sup.stop_per_slot_codex_kernel("vm-res-1").await;
+        assert!(
+            stop_res.is_err(),
+            "unstopped residual per-slot listener must return Err, got: {stop_res:?}"
+        );
+        assert!(ps_paths.sock_path.exists());
+
+        // Now test reconcile_shared_codex_accounts with a stub healthy shared listener + blocked
+        // residual per-slot daemon -> MUST report `ok: false` and include `vm-res-1` in `missing`!
+        let _ = fs::remove_file(&paths.sock_path);
+        let shared_stub = tokio::net::UnixListener::bind(&paths.sock_path).unwrap();
+        let stub_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = shared_stub.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/internal/health") {
+                    r#"{"ok":true,"pid":424242}"#
+                } else if req.contains("/internal/v1/describe") {
+                    r#"{"abi_version":2,"capabilities":["shared_host_v2"],"version":"test"}"#
+                } else if req.contains("/internal/v1/accounts/reconcile") {
+                    r#"{"ok":true,"removed":0}"#
+                } else {
+                    r#"{"accounts":[]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let outcome = sup
+            .reconcile_shared_codex_accounts(
+                &[json!({ "id": "vm-res-1", "platform": "openai", "codex_kernel": true })],
+                &json!({}),
+            )
+            .await;
+        assert!(
+            !outcome.ok,
+            "P1-11: reconcile must fail when a residual per-slot daemon could not be stopped"
+        );
+        assert!(
+            outcome.missing.contains(&"vm-res-1".to_owned()),
+            "blocked slot must appear in missing: {outcome:?}"
+        );
+        assert_eq!(outcome.attempted, 1);
+
+        stub_task.abort();
+        drop(ps_listener);
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -28,6 +28,25 @@ use vm2_slot::schedule_state::{
 use vm2_slot::vm_file::Patch;
 
 const BREAKER_WINDOW_MS: i64 = 60 * 60 * 1000;
+const RETIRE_MAX_PER_HOUR: usize = 6;
+const GRACE_DAYS_DEFAULT: i64 = 7;
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 86_400_000;
+
+const ACCOUNT_LEVEL_DEATH_REASONS: &[&str] = &[
+    "account_disabled",
+    "account_suspended",
+    "permanent_ban",
+    "org_disabled",
+    "organization_disabled",
+];
+
+fn is_account_level_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    ACCOUNT_LEVEL_DEATH_REASONS
+        .iter()
+        .any(|r| lower.contains(r))
+}
 
 /// Runtime hooks used by [`SlotJudge`].
 #[async_trait]
@@ -175,9 +194,9 @@ pub fn classify_slot(vm: &Value, live: Option<&Value>) -> SlotVerdict {
         if is_terminal_reason(&reason) {
             return SlotVerdict {
                 class: "terminal",
-                reason: Some(reason),
+                reason: Some(reason.clone()),
                 detail: None,
-                terminal_account_level: true,
+                terminal_account_level: is_account_level_reason(&reason),
             };
         }
         return SlotVerdict {
@@ -189,21 +208,12 @@ pub fn classify_slot(vm: &Value, live: Option<&Value>) -> SlotVerdict {
     }
     let unsched = str_at(vm, "/unschedulable/reason");
     let refresh_err = str_at(vm, "/claude/refresh_error");
-    let refresh_exclusive = vm
-        .pointer("/claude/refresh_error_detail/exclusive")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let combined = format!("{unsched} {refresh_err}");
 
     if is_terminal_reason(&combined) {
-        let lower = combined.to_ascii_lowercase();
-        let exclusive_or_ban = refresh_exclusive
-            || lower.contains("ban")
-            || lower.contains("suspended")
-            || lower.contains("account_disabled")
-            || lower.contains("org_disabled")
-            || lower.contains("organization_disabled")
-            || lower.contains("revoked");
+        // P1-5: Strictly match Node `ACCOUNT_LEVEL` — token-level `oauth_revoked` and
+        // `invalid_grant` (even with stored `exclusive: true`) are NEVER account-level deaths!
+        let account_level = is_account_level_reason(&combined);
         return SlotVerdict {
             class: "terminal",
             reason: Some(if !unsched.is_empty() {
@@ -215,7 +225,7 @@ pub fn classify_slot(vm: &Value, live: Option<&Value>) -> SlotVerdict {
                 .pointer("/unschedulable/detail")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            terminal_account_level: exclusive_or_ban,
+            terminal_account_level: account_level,
         };
     }
     if !refresh_err.is_empty() {
@@ -320,6 +330,7 @@ pub fn classify_slot(vm: &Value, live: Option<&Value>) -> SlotVerdict {
 struct JudgeInner {
     unavailable_since: HashMap<String, i64>,
     incident_times_ms: VecDeque<i64>,
+    auto_retired_ts: VecDeque<i64>,
     breaker_tripped: bool,
     breaker_tripped_at: Option<String>,
     breaker_reason: Option<String>,
@@ -501,6 +512,16 @@ impl SlotJudge {
 
     /// Recheck a quarantined slot using the method its death reason allows (`slot-judge.mjs:316-359`).
     pub async fn recheck(&self, vm: &Value) -> Value {
+        self.recheck_with_options(vm, false).await
+    }
+
+    /// Perform a strictly fresh upstream recheck (never short-circuiting from stored
+    /// `claude.refresh_error_detail`, required for pre-retire verification in P1-5).
+    pub async fn recheck_fresh(&self, vm: &Value) -> Value {
+        self.recheck_with_options(vm, true).await
+    }
+
+    async fn recheck_with_options(&self, vm: &Value, require_fresh: bool) -> Value {
         const REFRESH_CHECKED: &[&str] = &[
             "oauth_revoked",
             "oauth_refresh_failed",
@@ -508,14 +529,6 @@ impl SlotJudge {
             "refresh_failed",
             "invalid_grant",
             "token_revoked",
-        ];
-        const ACCOUNT_LEVEL: &[&str] = &[
-            "account_disabled",
-            "account_suspended",
-            "permanent_ban",
-            "org_disabled",
-            "organization_disabled",
-            "ban_suspected",
         ];
 
         let id = str_at(vm, "/id");
@@ -537,7 +550,8 @@ impl SlotJudge {
         };
         let done_at = crate::jscompat_local::iso_from_ms(self.now_ms());
 
-        if method == "refresh"
+        if !require_fresh
+            && method == "refresh"
             && vm
                 .pointer("/claude/refresh_error_detail/exclusive")
                 .and_then(Value::as_bool)
@@ -670,7 +684,7 @@ impl SlotJudge {
         if result == "dead"
             && let Some(m) = out.as_object_mut()
         {
-            let level = if ACCOUNT_LEVEL.contains(&reason) {
+            let level = if is_account_level_reason(reason) {
                 "account"
             } else {
                 "token"
@@ -866,9 +880,17 @@ impl SlotJudge {
             .unwrap_or(false);
         let auto_retire_mode = cfg
             .pointer("/judge/auto_retire")
+            .or_else(|| cfg.get("auto_retire"))
             .and_then(Value::as_str)
             .unwrap_or("off")
             .to_owned();
+        let grace_days = cfg
+            .pointer("/judge/quarantine_grace_days")
+            .or_else(|| cfg.get("quarantine_grace_days"))
+            .and_then(Value::as_i64)
+            .filter(|&d| d >= 1)
+            .unwrap_or(GRACE_DAYS_DEFAULT);
+        let grace_ms = grace_days.saturating_mul(DAY_MS);
 
         let live = self.runtime.live_nodes().await;
         let ids: Vec<String> =
@@ -915,43 +937,82 @@ impl SlotJudge {
                         )
                         .await;
                 }
-                if !tripped
-                    && auto_retire_mode == "account_level"
-                    && verdict.terminal_account_level
-                    && let Some(retirer) = self.retirer.as_ref()
-                {
-                    // P1-E: Perform Node's pre-retire fresh recheck (`slot-judge.mjs:421,426`)
-                    // before initiating automatic retirement; only retire when confirmed `"dead"`.
-                    let fresh_vm = self.read_vm(id).unwrap_or_else(|| vm.clone());
-                    let recheck = self.recheck(&fresh_vm).await;
-                    let recheck_res = recheck
-                        .get("result")
-                        .and_then(Value::as_str)
-                        .unwrap_or("inconclusive");
-                    if recheck_res == "dead" {
-                        let _ = retirer
-                            .begin(
-                                id,
-                                RetireOptions {
-                                    actor: "slot-judge".into(),
-                                    source: "auto_retire".into(),
-                                    force: false,
-                                    skip_drain: false,
-                                    drain_timeout_sec: 15,
-                                },
-                            )
-                            .await;
-                    } else {
-                        self.runtime
-                            .record_event(json!({
-                                "slotId": id,
-                                "eventType": "auto_retire_skipped",
-                                "actor": "slot-judge",
-                                "reason": format!("recheck_{recheck_res}"),
-                                "meta": { "recheck": recheck },
-                            }))
-                            .await;
+                continue;
+            }
+
+            // P1-5: Match mounted `2.0.214-slot-lifecycle/vm/slot-judge.mjs:417-433` 1:1.
+            // Automatic retirement ONLY considers ALREADY-quarantined slots whose:
+            //   1. `auto_retire == "account_level"` (default `"off"`) and breaker is NOT tripped;
+            //   2. `lifecycle.recheck.death_level == "account"` (token-level `oauth_revoked` /
+            //      `invalid_grant` NEVER qualify!);
+            //   3. quarantine age `started - parse_iso_ms(lifecycle.since) >= grace_ms` (default 7d);
+            //   4. hourly auto-retire cap (`RETIRE_MAX_PER_HOUR = 6`) has not been reached;
+            //   5. a strictly FRESH upstream recheck (`recheck_fresh`, bypassing stored evidence)
+            //      confirms `result == "dead"` AND `death_level == "account"`.
+            if is_quarantined(&vm)
+                && !is_retiring(&vm)
+                && auto_retire_mode == "account_level"
+                && !self.breaker_tripped()
+                && let Some(retirer) = self.retirer.as_ref()
+            {
+                let death_level = vm
+                    .pointer("/lifecycle/recheck/death_level")
+                    .and_then(Value::as_str);
+                let since_ms = vm
+                    .pointer("/lifecycle/since")
+                    .and_then(Value::as_str)
+                    .and_then(crate::jscompat_local::parse_iso_ms);
+                let past_grace = since_ms.is_some_and(|s| started - s >= grace_ms);
+                if death_level != Some("account") || !past_grace {
+                    continue;
+                }
+                let recent_count = {
+                    let mut g = self.inner.lock();
+                    let cutoff = started - HOUR_MS;
+                    while g.auto_retired_ts.front().is_some_and(|&t| t < cutoff) {
+                        g.auto_retired_ts.pop_front();
                     }
+                    g.auto_retired_ts.len()
+                };
+                if recent_count >= RETIRE_MAX_PER_HOUR {
+                    continue;
+                }
+                let fresh_vm = self.read_vm(id).unwrap_or_else(|| vm.clone());
+                let recheck = self.recheck_fresh(&fresh_vm).await;
+                let recheck_res = recheck
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .unwrap_or("inconclusive");
+                let recheck_level = recheck
+                    .get("death_level")
+                    .and_then(Value::as_str)
+                    .unwrap_or("token");
+                if recheck_res == "dead" && recheck_level == "account" {
+                    let out = retirer
+                        .begin(
+                            id,
+                            RetireOptions {
+                                actor: "slot-judge".into(),
+                                source: "auto_retire".into(),
+                                force: false,
+                                skip_drain: false,
+                                drain_timeout_sec: 15,
+                            },
+                        )
+                        .await;
+                    if out.ok {
+                        self.inner.lock().auto_retired_ts.push_back(started);
+                    }
+                } else {
+                    self.runtime
+                        .record_event(json!({
+                            "slotId": id,
+                            "eventType": "auto_retire_skipped",
+                            "actor": "slot-judge",
+                            "reason": format!("recheck_{recheck_res}_{recheck_level}"),
+                            "meta": { "recheck": recheck },
+                        }))
+                        .await;
                 }
             }
         }
@@ -1234,29 +1295,114 @@ mod tests {
             async fn cleanup_after_retire(&self, _id: &str, _vm: &Value) {}
             async fn record_event(&self, _ev: Value) {}
         }
+        // P1-5: Verify ALL Node account-level auto-retire gates:
+        //   (a) stored `oauth_revoked` + exclusive `invalid_grant` MUST NOT enter retirement;
+        //   (b) unconfirmed account-level quarantine (no `death_level: "account"`) MUST NOT retire;
+        //   (c) within grace period (`since` < 7 days ago) MUST NOT retire;
+        //   (d) past grace period + inconclusive fresh probe MUST NOT retire;
+        //   (e) past grace period + confirmed account-level fresh probe enters retirement;
+        //   (f) hourly cap (`RETIRE_MAX_PER_HOUR = 6`) blocks the 7th eligible slot!
+        let old_since =
+            crate::jscompat_local::iso_from_ms(crate::jscompat_local::now_ms() - 8 * DAY_MS);
+        let recent_since =
+            crate::jscompat_local::iso_from_ms(crate::jscompat_local::now_ms() - 2 * DAY_MS);
+
+        // (a) Token-level `oauth_revoked` + stored `exclusive: true` `invalid_grant` past grace:
+        std::fs::write(
+            tmp.join("vms/vm-token-revoked.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-token-revoked",
+                "status": "running",
+                "unschedulable": { "reason": "oauth_revoked" },
+                "claude": {
+                    "email": "tok@example.com",
+                    "authenticated": true,
+                    "refresh_error": "invalid_grant",
+                    "refresh_error_detail": { "exclusive": true, "code": "invalid_grant" }
+                },
+                "lifecycle": {
+                    "state": "quarantined",
+                    "since": old_since,
+                    "reason": "oauth_revoked",
+                    "recheck": { "result": "dead", "death_level": "token", "done_at": old_since }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let v_tok = classify_slot(&judge.read_vm("vm-token-revoked").unwrap(), None);
+        assert!(
+            !v_tok.terminal_account_level,
+            "oauth_revoked + exclusive invalid_grant must NOT qualify as terminal_account_level"
+        );
+
+        // (b) Account-level quarantine WITHOUT `recheck.death_level == "account"`:
+        std::fs::write(
+            tmp.join("vms/vm-unconfirmed.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-unconfirmed",
+                "status": "running",
+                "unschedulable": { "reason": "account_disabled" },
+                "claude": { "email": "u@example.com", "authenticated": true },
+                "lifecycle": { "state": "quarantined", "since": old_since, "reason": "account_disabled" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // (c) Account-level confirmed quarantine STILL WITHIN grace period (2d < 7d):
+        std::fs::write(
+            tmp.join("vms/vm-in-grace.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-in-grace",
+                "status": "running",
+                "unschedulable": { "reason": "account_disabled" },
+                "claude": { "email": "g@example.com", "authenticated": true },
+                "lifecycle": {
+                    "state": "quarantined",
+                    "since": recent_since,
+                    "reason": "account_disabled",
+                    "recheck": { "result": "dead", "death_level": "account", "done_at": recent_since }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // (d/e) Account-level confirmed quarantine PAST grace period (8d >= 7d):
         std::fs::write(
             tmp.join("vms/vm-p1e.json"),
             serde_json::to_string(&json!({
                 "id": "vm-p1e",
                 "status": "running",
                 "unschedulable": { "reason": "account_disabled" },
-                "claude": { "email": "p1e@example.com", "authenticated": true }
+                "claude": { "email": "p1e@example.com", "authenticated": true },
+                "lifecycle": {
+                    "state": "quarantined",
+                    "since": old_since,
+                    "reason": "account_disabled",
+                    "recheck": { "result": "dead", "death_level": "account", "done_at": old_since }
+                }
             }))
             .unwrap(),
         )
         .unwrap();
+
         let retirer = Arc::new(SlotRetirer::new(
             lc.clone(),
             Arc::new(NoopRetireRt(tmp.clone())),
         ));
         let judge_auto = SlotJudge::new(lc, settings, rt.clone(), Some(retirer));
-        // Still rate-limited/inconclusive -> MUST NOT begin retirement!
+        // Still rate-limited/inconclusive -> MUST NOT begin retirement on any slot!
         judge_auto.run_once().await;
-        assert!(
-            !is_retiring(&judge_auto.read_vm("vm-p1e").unwrap()),
-            "auto_retire must skip retirement when pre-retire recheck is inconclusive"
-        );
-        // Once probe confirms `account_disabled` (dead), auto_retire begins!
+        assert!(!is_retiring(&judge_auto.read_vm("vm-p1e").unwrap()));
+        assert!(!is_retiring(
+            &judge_auto.read_vm("vm-token-revoked").unwrap()
+        ));
+        assert!(!is_retiring(&judge_auto.read_vm("vm-unconfirmed").unwrap()));
+        assert!(!is_retiring(&judge_auto.read_vm("vm-in-grace").unwrap()));
+
+        // Once fresh probe confirms `account_disabled` (dead), ONLY past-grace confirmed account-level slot retires!
         *rt.probe_response.lock() = json!({
             "ok": true,
             "data": { "ok": false, "error": "401 account_disabled", "via": "oauth-api" }
@@ -1264,8 +1410,52 @@ mod tests {
         judge_auto.run_once().await;
         assert!(
             is_retiring(&judge_auto.read_vm("vm-p1e").unwrap()),
-            "auto_retire must begin retirement once pre-retire recheck confirms dead"
+            "confirmed account-level slot past grace must enter retirement after fresh dead probe"
         );
+        assert!(
+            !is_retiring(&judge_auto.read_vm("vm-token-revoked").unwrap()),
+            "token-level oauth_revoked + exclusive invalid_grant must NEVER auto-retire"
+        );
+        assert!(
+            !is_retiring(&judge_auto.read_vm("vm-unconfirmed").unwrap()),
+            "unconfirmed quarantined slot must NOT auto-retire"
+        );
+        assert!(
+            !is_retiring(&judge_auto.read_vm("vm-in-grace").unwrap()),
+            "slot within quarantine grace period must NOT auto-retire"
+        );
+
+        // (f) Hourly cap (`RETIRE_MAX_PER_HOUR = 6`): fill cap and confirm next eligible slot is held!
+        {
+            let mut g = judge_auto.inner.lock();
+            let now_ts = judge_auto.now_ms();
+            while g.auto_retired_ts.len() < RETIRE_MAX_PER_HOUR {
+                g.auto_retired_ts.push_back(now_ts);
+            }
+        }
+        std::fs::write(
+            tmp.join("vms/vm-over-cap.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-over-cap",
+                "status": "running",
+                "unschedulable": { "reason": "organization_disabled" },
+                "claude": { "email": "cap@example.com", "authenticated": true },
+                "lifecycle": {
+                    "state": "quarantined",
+                    "since": old_since,
+                    "reason": "organization_disabled",
+                    "recheck": { "result": "dead", "death_level": "account", "done_at": old_since }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        judge_auto.run_once().await;
+        assert!(
+            !is_retiring(&judge_auto.read_vm("vm-over-cap").unwrap()),
+            "hourly cap (6/hr) must block auto-retirement when already reached"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

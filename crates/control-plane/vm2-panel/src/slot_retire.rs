@@ -151,13 +151,33 @@ fn slot_account_uuid(vm: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn build_retired_event(id: &str, vm: &Value, actor: &str, source: &str) -> Value {
+fn retire_token_of(vm: &Value, fallback_ms: i64) -> String {
+    vm.pointer("/lifecycle/retire/run_id")
+        .or_else(|| vm.pointer("/lifecycle/retire/started_at"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("retire-{fallback_ms}"))
+}
+
+fn build_retired_event(
+    id: &str,
+    vm: &Value,
+    actor: &str,
+    source: &str,
+    retire_token: &str,
+) -> Value {
     let mut ev = json!({
         "slotId": id,
         "eventType": "slot_retired",
         "provider": slot_provider(vm),
         "actor": actor,
         "reason": source,
+        "idempotencyKey": format!("lifecycle:{id}:archived:{retire_token}"),
+        "meta": {
+            "run_id": retire_token,
+        },
     });
     if let Some(obj) = ev.as_object_mut() {
         if let Some(em) = slot_email(vm) {
@@ -252,6 +272,7 @@ fn save_pending_post_trash(
     vm_snapshot: &Value,
     actor: &str,
     source: &str,
+    retire_token: &str,
     now_ms: i64,
 ) -> Result<(), String> {
     let dir = pending_retire_dir(data_dir);
@@ -260,6 +281,7 @@ fn save_pending_post_trash(
     let tmp = dir.join(format!(".{id}.json.tmp.{}", std::process::id()));
     let doc = json!({
         "slot_id": id,
+        "retire_token": retire_token,
         "actor": actor,
         "source": source,
         "created_at_ms": now_ms,
@@ -302,14 +324,17 @@ impl SlotRetirer {
         self.lifecycle.deps.clock.now_ms()
     }
 
-    fn read_vm(&self, id: &str) -> Option<Value> {
+    fn read_vm_checked(&self, id: &str) -> Result<Option<Value>, String> {
         self.lifecycle
             .deps
             .store
             .read(id)
-            .ok()
-            .flatten()
-            .map(|o| to_serde(&JsValue::Object(o)))
+            .map(|opt| opt.map(|o| to_serde(&JsValue::Object(o))))
+            .map_err(|e| e.to_string())
+    }
+
+    fn read_vm(&self, id: &str) -> Option<Value> {
+        self.read_vm_checked(id).ok().flatten()
     }
 
     fn other_slot_exists(&self, id: &str) -> bool {
@@ -426,10 +451,9 @@ impl SlotRetirer {
         if opts.force && !is_remote_slot(&vm) {
             return RetireOutcome::err(400, "force_delete_local_slot", "本机槽位不能强制删除");
         }
-        if !opts.force
-            && self.runtime.active_vm_id().as_deref() == Some(id)
-            && self.other_slot_exists(id)
-        {
+        // P1-1: Enforce active_vm / multi-slot guard unconditionally (including forced remote
+        // retirement, matching `vm2-slot/src/lifecycle/remove.rs:803`).
+        if self.runtime.active_vm_id().as_deref() == Some(id) && self.other_slot_exists(id) {
             return RetireOutcome::err(
                 409,
                 "active_vm",
@@ -447,7 +471,12 @@ impl SlotRetirer {
                 .get("schedule_off_reason")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let run_id = format!(
+                "retire-{now}-{}",
+                hex::encode(crate::jscompat_local::random_bytes::<8>())
+            );
             let retire_meta = json!({
+                "run_id": run_id,
                 "started_at": now_iso,
                 "updated_at": now_iso,
                 "actor": opts.actor,
@@ -475,13 +504,23 @@ impl SlotRetirer {
             });
             let lc_js = from_serde(&lc_val);
             let reason = format!("retire:{}", opts.source);
-            let _ = self.lifecycle.deps.store.patch(id, |rec| {
+            match self.lifecycle.deps.store.patch(id, |rec| {
                 rec.set("lifecycle", lc_js.clone());
                 apply_schedule_off(rec, true, Some("retiring"), now, true);
                 let _ =
                     apply_unschedulable(rec, "retiring", Some(JsValue::from(reason.as_str())), now);
                 Patch::Mutated
-            });
+            }) {
+                Ok(Some(_)) => {}
+                Ok(None) => return RetireOutcome::err(404, "vm_not_found", "vm not found"),
+                Err(e) => {
+                    return RetireOutcome::err(
+                        500,
+                        "retire_begin_persist_failed",
+                        format!("failed to persist retiring state: {e}"),
+                    );
+                }
+            }
             self.runtime
                 .record_event(json!({
                     "slotId": id,
@@ -563,7 +602,7 @@ impl SlotRetirer {
             "reason": "retire_cancelled",
             "note": format!("cancelled by {actor}"),
         }));
-        let _ = self.lifecycle.deps.store.patch(id, |rec| {
+        match self.lifecycle.deps.store.patch(id, |rec| {
             rec.set("lifecycle", lc_js.clone());
             if rec
                 .get("unschedulable")
@@ -590,7 +629,17 @@ impl SlotRetirer {
                 }
             }
             Patch::Mutated
-        });
+        }) {
+            Ok(Some(_)) => {}
+            Ok(None) => return RetireOutcome::err(404, "vm_not_found", "vm not found"),
+            Err(e) => {
+                return RetireOutcome::err(
+                    500,
+                    "cancel_persist_failed",
+                    format!("failed to persist retire cancel: {e}"),
+                );
+            }
+        }
         RetireOutcome {
             ok: true,
             finished: true,
@@ -783,15 +832,12 @@ impl SlotRetirer {
         }
 
         // Step 4: destroy_and_release — recheck `active_vm` & local-force guard right before
-        // teardown (protects resumed/swept retirements as well as direct requests).
+        // teardown (protects resumed/swept retirements and forced remote retirements alike).
         if !step_is_done(&vm, "destroy_and_release") {
             if opts.force && !is_remote_slot(&vm) {
                 return RetireOutcome::err(400, "force_delete_local_slot", "本机槽位不能强制删除");
             }
-            if !opts.force
-                && self.runtime.active_vm_id().as_deref() == Some(id)
-                && self.other_slot_exists(id)
-            {
+            if self.runtime.active_vm_id().as_deref() == Some(id) && self.other_slot_exists(id) {
                 return RetireOutcome::err(
                     409,
                     "active_vm",
@@ -856,11 +902,18 @@ impl SlotRetirer {
 
         // Persist durable post-trash cleanup intent BEFORE removing `vms/<id>.json` so a crash or
         // PG outage after trash commit is always retried by `sweep_in_flight()` with the retained
-        // pre-trash VM snapshot (P1-I + P2-2).
+        // pre-trash VM snapshot and retirement identity token (P1-9 + P2-2).
         let data_dir = self.runtime.data_dir();
-        if let Err(err) =
-            save_pending_post_trash(&data_dir, id, &vm, &opts.actor, &opts.source, self.now_ms())
-        {
+        let retire_token = retire_token_of(&vm, self.now_ms());
+        if let Err(err) = save_pending_post_trash(
+            &data_dir,
+            id,
+            &vm,
+            &opts.actor,
+            &opts.source,
+            &retire_token,
+            self.now_ms(),
+        ) {
             self.set_step(
                 id,
                 "records",
@@ -879,16 +932,33 @@ impl SlotRetirer {
             return self.pending_outcome(id, archived, Some("slot_files_remove_failed"), err);
         }
 
-        // Confirm the slot record file is actually gone before erasing 7-table PG state.
-        if self.read_vm(id).is_some() {
-            remove_pending_post_trash(&data_dir, id);
-            let err = format!("slot record file for {id} still present after remove_slot_files");
-            self.set_step(
-                id,
-                "records",
-                json!({ "ok": false, "code": "slot_file_still_present", "error": err }),
-            );
-            return self.pending_outcome(id, archived, Some("slot_file_still_present"), err);
+        // Confirm the slot record file is actually gone (not merely unreadable!) before erasing
+        // 7-table PG state.
+        match self.read_vm_checked(id) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                remove_pending_post_trash(&data_dir, id);
+                let err =
+                    format!("slot record file for {id} still present after remove_slot_files");
+                self.set_step(
+                    id,
+                    "records",
+                    json!({ "ok": false, "code": "slot_file_still_present", "error": err }),
+                );
+                return self.pending_outcome(id, archived, Some("slot_file_still_present"), err);
+            }
+            Err(read_err) => {
+                remove_pending_post_trash(&data_dir, id);
+                let err = format!(
+                    "slot record file for {id} unreadable after remove_slot_files: {read_err}"
+                );
+                self.set_step(
+                    id,
+                    "records",
+                    json!({ "ok": false, "code": "slot_file_unreadable", "error": err }),
+                );
+                return self.pending_outcome(id, archived, Some("slot_file_unreadable"), err);
+            }
         }
 
         // Confirm atomic 7-table DB delete (coordinated with pg_mirror flush interlock).
@@ -905,9 +975,15 @@ impl SlotRetirer {
         }
 
         self.runtime.cleanup_after_retire(id, &vm).await;
-        // P2-2: Include retained pre-trash provider, email, slot_code, account_uuid directly.
+        // P2-2 + P1-9: Include retained pre-trash attribution + idempotencyKey.
         self.runtime
-            .record_event(build_retired_event(id, &vm, &opts.actor, &opts.source))
+            .record_event(build_retired_event(
+                id,
+                &vm,
+                &opts.actor,
+                &opts.source,
+                &retire_token,
+            ))
             .await;
         remove_pending_post_trash(&data_dir, id);
 
@@ -923,28 +999,113 @@ impl SlotRetirer {
     }
 
     /// Retry a durable post-trash pending cleanup entry after `vms/<id>.json` was already trashed
-    /// but the subsequent 7-table PG delete failed (P1-I).
+    /// but the subsequent 7-table PG delete failed (P1-I / P1-9).
+    ///
+    /// Acquires the per-slot lock FIRST, reloads the intent inside the lock (so an overlapping
+    /// retire that already completed and deleted the intent is skipped cleanly), verifies
+    /// `read_vm_checked(id)` is `Ok(None)` AND the on-disk JSON file is genuinely `NotFound` (so a
+    /// malformed/unreadable replacement record aborts fail-closed), and validates the retirement
+    /// identity token before touching PG or computer data.
     async fn finish_pending_post_trash(&self, path: &std::path::Path) -> bool {
-        let Ok(raw) = std::fs::read_to_string(path) else {
+        let Some(stem_id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && !s.starts_with('.'))
+            .map(str::to_owned)
+        else {
             return false;
         };
+        let lock = self.slot_lock(&stem_id);
+        let _guard = lock.lock().await;
+        // Reload durable intent INSIDE the per-slot lock: if an overlapping retire finished and
+        // removed the intent while we waited, skip cleanly instead of running cleanup twice.
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
         let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+            tracing::warn!(
+                path = %path.display(),
+                "[slot-retire] pending post-trash intent malformed; aborting cleanup fail-closed"
+            );
             return false;
         };
         let Some(id) = doc
             .get("slot_id")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| *s == stem_id)
         else {
             return false;
         };
-        let lock = self.slot_lock(id);
-        let _guard = lock.lock().await;
-        if self.read_vm(id).is_some() {
-            // Slot file still/again present on disk; normal `vms/` scan owns it.
+        let Some(retire_token) = doc
+            .get("retire_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                doc.get("vm_snapshot")
+                    .and_then(|v| v.pointer("/lifecycle/retire/run_id"))
+                    .or_else(|| {
+                        doc.get("vm_snapshot")
+                            .and_then(|v| v.pointer("/lifecycle/retire/started_at"))
+                    })
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        else {
+            tracing::warn!(
+                slot_id = id,
+                "[slot-retire] pending post-trash intent missing retire_token; aborting fail-closed"
+            );
             return false;
+        };
+        // Fail closed if the VM record file exists OR is malformed/unreadable on disk!
+        match self.read_vm_checked(id) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                // Replacement (or still-present) slot exists on disk: never delete its PG/computer
+                // state with a stale pending intent.
+                return false;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    slot_id = id,
+                    error = %err,
+                    "[slot-retire] replacement VM record unreadable/malformed; aborting stale post-trash cleanup fail-closed"
+                );
+                return false;
+            }
+        }
+        let vm_file =
+            std::path::Path::new(&self.lifecycle.deps.store.vms_dir()).join(format!("{id}.json"));
+        match std::fs::symlink_metadata(&vm_file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                tracing::warn!(
+                    slot_id = id,
+                    path = %vm_file.display(),
+                    "[slot-retire] VM record path still present on disk; aborting post-trash cleanup"
+                );
+                return false;
+            }
         }
         let vm = doc.get("vm_snapshot").cloned().unwrap_or_else(|| json!({}));
+        // Confirm the snapshot's retirement identity matches the intent token if present.
+        if let Some(snap_run_id) = vm
+            .pointer("/lifecycle/retire/run_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            && snap_run_id != retire_token
+        {
+            tracing::warn!(
+                slot_id = id,
+                "[slot-retire] pending post-trash retire_token mismatch; aborting fail-closed"
+            );
+            return false;
+        }
         let actor = doc
             .get("actor")
             .and_then(Value::as_str)
@@ -955,7 +1116,7 @@ impl SlotRetirer {
         }
         self.runtime.cleanup_after_retire(id, &vm).await;
         self.runtime
-            .record_event(build_retired_event(id, &vm, actor, source))
+            .record_event(build_retired_event(id, &vm, actor, source, &retire_token))
             .await;
         let _ = std::fs::remove_file(path);
         true
@@ -1448,6 +1609,184 @@ mod tests {
         assert_eq!(retired_ev["provider"], json!("openai"));
         assert_eq!(retired_ev["email"], json!("codex@example.com"));
         assert_eq!(retired_ev["slot_code"], json!("vm-c-42"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_1_and_p1_9_forced_remote_active_guard_fail_closed_cancel_and_post_trash_safety() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-retire-r3-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(tmp.join("vms"));
+        let _ = std::fs::create_dir_all(tmp.join("data"));
+
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let rt = Arc::new(StubRetireRuntime {
+            project_root: tmp.clone(),
+            data_dir: tmp.join("data"),
+            active_vm: Some("vm-remote-active".into()),
+            fail_teardown: AtomicBool::new(false),
+            fail_recheck_proxy: AtomicBool::new(false),
+            fail_remove_files: AtomicBool::new(false),
+            fail_delete_db: AtomicBool::new(false),
+            inflight: AtomicUsize::new(0),
+            teardown_force_seen: SyncMutex::new(Vec::new()),
+            remove_files_calls: AtomicUsize::new(0),
+            delete_db_calls: AtomicUsize::new(0),
+            cleanup_calls: AtomicUsize::new(0),
+            events: SyncMutex::new(Vec::new()),
+        });
+        let retirer = Arc::new(SlotRetirer::new(lc, rt.clone()));
+
+        // Another slot exists so active_vm guard applies.
+        std::fs::write(
+            tmp.join("vms/vm-other.json"),
+            serde_json::to_string(&json!({ "id": "vm-other" })).unwrap(),
+        )
+        .unwrap();
+
+        // 1. P1-1: Forced remote active slot MUST be blocked with 409 active_vm in BOTH begin and advance!
+        std::fs::write(
+            tmp.join("vms/vm-remote-active.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-remote-active",
+                "node_id": "node-remote-1",
+                "runtime_type": "remote"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let forced_begin = retirer
+            .begin(
+                "vm-remote-active",
+                RetireOptions {
+                    actor: "op".into(),
+                    source: "api".into(),
+                    force: true,
+                    skip_drain: true,
+                    drain_timeout_sec: 15,
+                },
+            )
+            .await;
+        assert!(!forced_begin.ok);
+        assert_eq!(forced_begin.status, 409);
+        assert_eq!(forced_begin.code.as_deref(), Some("active_vm"));
+
+        // Even if already marked `retiring` with `force: true`, `advance` MUST still reject 409 active_vm!
+        std::fs::write(
+            tmp.join("vms/vm-remote-active.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-remote-active",
+                "node_id": "node-remote-1",
+                "runtime_type": "remote",
+                "lifecycle": {
+                    "state": "retiring",
+                    "retire": {
+                        "run_id": "run-force-1",
+                        "force": true,
+                        "opts": { "force": true, "skip_drain": true, "drain_timeout_sec": 15 },
+                        "done": ["lock", "drain", "archive"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let forced_adv = retirer
+            .advance("vm-remote-active", &RetireOptions::default())
+            .await;
+        assert!(!forced_adv.ok);
+        assert_eq!(forced_adv.status, 409);
+        assert_eq!(forced_adv.code.as_deref(), Some("active_vm"));
+        assert_eq!(rt.teardown_force_seen.lock().len(), 0);
+
+        // 2. P1-1: Failed cancel persistence MUST NOT return 200 (must return 500 cancel_persist_failed).
+        std::fs::write(
+            tmp.join("vms/vm-cancel-fail.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-cancel-fail",
+                "lifecycle": {
+                    "state": "retiring",
+                    "retire": { "done": ["lock"] }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // Make `vms/` read-only (0o555): `read_vm` succeeds, while `store.patch`'s atomic write
+        // fails with EACCES so we prove `cancel` returns 500 `cancel_persist_failed` (never 200!).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let vms_dir = tmp.join("vms");
+            std::fs::set_permissions(&vms_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let cancel_err = retirer.cancel("vm-cancel-fail", "op").await;
+            std::fs::set_permissions(&vms_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                !cancel_err.ok,
+                "failed cancel persistence must not return ok=true: {cancel_err:?}"
+            );
+            assert_eq!(cancel_err.status, 500);
+            assert_eq!(cancel_err.code.as_deref(), Some("cancel_persist_failed"));
+        }
+
+        // 3. P1-9: Overlapping retire removes pending intent while sweep waits on slot lock -> sweep skips cleanly.
+        let overlap_id = "vm-overlap-1";
+        save_pending_post_trash(
+            &tmp.join("data"),
+            overlap_id,
+            &json!({ "id": overlap_id, "lifecycle": { "retire": { "run_id": "run-ov-1" } } }),
+            "op",
+            "api",
+            "run-ov-1",
+            crate::jscompat_local::now_ms(),
+        )
+        .unwrap();
+        let intent_path = pending_retire_path(&tmp.join("data"), overlap_id);
+        let guard = retirer.slot_lock(overlap_id).lock_owned().await;
+        let r_clone = Arc::clone(&retirer);
+        let p_clone = intent_path.clone();
+        let sweep_task =
+            tokio::spawn(async move { r_clone.finish_pending_post_trash(&p_clone).await });
+        tokio::task::yield_now().await;
+        // Overlapping retire finished and deleted the intent before releasing slot lock.
+        remove_pending_post_trash(&tmp.join("data"), overlap_id);
+        drop(guard);
+        assert!(
+            !sweep_task.await.unwrap(),
+            "sweep must skip cleanly when intent was already consumed before slot lock acquired"
+        );
+        assert_eq!(rt.delete_db_calls.load(Ordering::Acquire), 0);
+        assert_eq!(rt.cleanup_calls.load(Ordering::Acquire), 0);
+
+        // 4. P1-9: Malformed/unreadable replacement `vms/<id>.json` MUST block stale post-trash cleanup!
+        let repl_id = "vm-corrupt-repl";
+        save_pending_post_trash(
+            &tmp.join("data"),
+            repl_id,
+            &json!({ "id": repl_id, "platform": "openai", "lifecycle": { "retire": { "run_id": "run-old-1" } } }),
+            "op",
+            "api",
+            "run-old-1",
+            crate::jscompat_local::now_ms(),
+        )
+        .unwrap();
+        std::fs::write(tmp.join(format!("vms/{repl_id}.json")), b"{corrupt json").unwrap();
+        let ran = retirer
+            .finish_pending_post_trash(&pending_retire_path(&tmp.join("data"), repl_id))
+            .await;
+        assert!(
+            !ran,
+            "malformed replacement VM file must abort stale post-trash cleanup fail-closed"
+        );
+        assert_eq!(rt.delete_db_calls.load(Ordering::Acquire), 0);
+        assert_eq!(rt.cleanup_calls.load(Ordering::Acquire), 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
