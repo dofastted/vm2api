@@ -1395,7 +1395,7 @@ pub(super) fn try_build_raw_sse_processor(
         persona_hide: input.attempt_persona_hide.cloned(),
         persona_mask: input.attempt_persona_mask.cloned(),
         max_response_capture_bytes: if input.log_cfg.is_debug() {
-            input.log_cfg.max_debug_body_chars
+            DebugResponseCapture::byte_budget(input.log_cfg.max_debug_body_chars)
         } else {
             0
         },
