@@ -409,12 +409,20 @@ pub(super) fn claude_4_5_does_not_inject_adaptive_thinking_or_clear_thinking_whi
             !supports_adaptive_thinking(non_adaptive),
             "{non_adaptive} must not support adaptive thinking"
         );
+        assert!(
+            !crate::cc_native::supports_effort_by_default(non_adaptive),
+            "{non_adaptive} must not inject default effort (matches CC 2.1.348 & log_fields)"
+        );
         assert_eq!(
             resolve_cc_max_tokens(non_adaptive, None, &ThinkingMode::Unspecified),
             32_000,
             "{non_adaptive} max_tokens must stay 32_000"
         );
     }
+    assert!(
+        !crate::cc_native::supports_effort_by_default("claude-opus-4.5"),
+        "dotted claude-opus-4.5 must not inject default effort"
+    );
 
     for adaptive in [
         "claude-opus-4-6",

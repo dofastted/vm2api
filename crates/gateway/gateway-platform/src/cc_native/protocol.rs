@@ -550,8 +550,6 @@ pub(super) fn supports_adaptive_thinking(model_lower: &str) -> bool {
 
 pub(super) fn supports_effort_by_default(model_lower: &str) -> bool {
     supports_adaptive_thinking(model_lower)
-        || model_lower.contains("opus-4-5")
-        || model_lower.contains("opus-4.5")
 }
 
 pub(super) fn model_rejects_per_turn_control(model_lower: &str) -> bool {
