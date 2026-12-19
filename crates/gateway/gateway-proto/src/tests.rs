@@ -2498,6 +2498,11 @@ fn spec_embedded_2_1_337_schema_and_69_builtin_tools() {
             .custom_tool_keys
             .contains("input_examples")
     );
+    assert!(
+        spec.nested_schemas
+            .provider_history_block_types
+            .contains("advisor_redacted_result")
+    );
 
     assert_eq!(spec.tools.native_tools_mode_default, "caller");
     assert_eq!(
@@ -4223,7 +4228,7 @@ fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_mcp_ext_tool_wire_mapping() {
     let baseline: serde_json::Value =
         serde_json::from_str(raw_baseline).expect("valid baseline json");
     assert_eq!(baseline["claude_version"], "2.1.337");
-    assert_eq!(baseline["crag_version"], "6.0.36");
+    assert_eq!(baseline["crag_version"], "6.0.39");
     let tools = &baseline["outbound_messages"]["tools"];
     assert_eq!(tools["mcp_ext_bridge"], true);
     assert_eq!(tools["zero_tool_array"], true);
@@ -5032,4 +5037,47 @@ fn cc_2_1_337_standard_builtins_preserve_name_while_custom_tools_bridge_mcp_ext(
     assert_eq!(resp["content"][0]["name"], "Bash");
     assert_eq!(resp["content"][1]["name"], "my_custom_tool");
     assert_eq!(resp["content"][2]["name"], "FutureCcTool_2027");
+}
+
+#[test]
+fn normalize_claude_dotted_model_alias_maps_versions_and_preserves_non_claude() {
+    for (input, expected) in [
+        ("claude-opus-5.5", "claude-opus-5-5"),
+        ("claude-sonnet-5.5", "claude-sonnet-5-5"),
+        ("claude-haiku-5.5", "claude-haiku-5-5"),
+        ("claude-fable-5.1", "claude-fable-5-1"),
+        ("claude-fable-5.2", "claude-fable-5-2"),
+        ("claude-mythos-5.1", "claude-mythos-5-1"),
+        ("claude-mythos-5.2", "claude-mythos-5-2"),
+        ("claude-opus-4.5", "claude-opus-4-5"),
+        ("claude-opus-4.6", "claude-opus-4-6"),
+        ("claude-sonnet-4.5", "claude-sonnet-4-5"),
+        ("claude-sonnet-4.6", "claude-sonnet-4-6"),
+        ("claude-haiku-4.5", "claude-haiku-4-5"),
+        ("claude-haiku-4.5-20251001", "claude-haiku-4-5-20251001"),
+        ("claude-3.5-sonnet", "claude-3-5-sonnet"),
+        ("claude-3.5-haiku", "claude-3-5-haiku"),
+        ("claude-3.7-sonnet", "claude-3-7-sonnet"),
+        ("claude-opus-5.5[1m]", "claude-opus-5-5[1m]"),
+        ("anthropic/claude-opus-5.5", "anthropic/claude-opus-5-5"),
+        ("anthropic.claude-opus-5.5", "anthropic.claude-opus-5-5"),
+        // Already canonical / non-Claude / UTF-8 stay untouched
+        ("claude-opus-5-5", "claude-opus-5-5"),
+        ("gpt-5.4", "gpt-5.4"),
+        ("gpt-6.2-sol", "gpt-6.2-sol"),
+        ("gemini-2.5-pro", "gemini-2.5-pro"),
+        ("anti-claude-opus-4.6", "anti-claude-opus-4.6"),
+        ("claude-模型5.5", "claude-模型5-5"),
+        ("claude-模型ab", "claude-模型ab"),
+    ] {
+        assert_eq!(
+            normalize_claude_dotted_model_alias(input).as_ref(),
+            expected,
+            "input={input}"
+        );
+    }
+    assert!(matches!(
+        normalize_claude_dotted_model_alias("claude-opus-5-5"),
+        std::borrow::Cow::Borrowed(_)
+    ));
 }

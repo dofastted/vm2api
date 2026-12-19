@@ -127,6 +127,7 @@ pub fn panel_env(env: &vm2_core::EnvMap) -> PanelEnv {
 pub struct SlotRecordsDirectory {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
+    pub store: Option<vm2_store::Store>,
 }
 
 #[async_trait::async_trait]
@@ -134,12 +135,28 @@ impl SlotDirectory for SlotRecordsDirectory {
     async fn list_views(&self) -> Vec<Value> {
         let now = vm2_jscompat::time::now_millis();
         let routing = (self.routing)();
-        vm2_slot::vm_file::scan_vm_records(&self.vm_store.vms_dir())
-            .0
+        let scanned = vm2_slot::vm_file::scan_vm_records(&self.vm_store.vms_dir()).0;
+        let has_codex = scanned
             .iter()
-            .map(|(_, vm)| {
+            .any(|(_, vm)| vm2_slot::kind::is_codex_vm(&JsValue::Object(vm.clone())));
+        let rt_by_id = if has_codex {
+            load_codex_runtime_map(self.store.as_ref()).await
+        } else {
+            std::collections::HashMap::new()
+        };
+        scanned
+            .iter()
+            .map(|(id, vm)| {
+                let mut val = vm_value(vm);
+                if vm2_schedcfg::codex::is_codex_vm(&val) {
+                    val = vm2_schedcfg::codex::merge_codex_runtime_into_vm(
+                        &val,
+                        rt_by_id.get(id),
+                        now,
+                    );
+                }
                 vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
-                    &vm_value(vm),
+                    &val,
                     now,
                     Some(&routing),
                 )
@@ -190,6 +207,24 @@ pub struct FileLegacySlots {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
     pub project_root: PathBuf,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
+    pub store: Option<vm2_store::Store>,
+}
+
+async fn load_codex_runtime_map(
+    store: Option<&vm2_store::Store>,
+) -> std::collections::HashMap<String, Value> {
+    let Some(st) = store else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(rows) = st.codex_slot_runtime().list_all().await else {
+        return std::collections::HashMap::new();
+    };
+    rows.into_iter()
+        .filter_map(|rec| {
+            let id = rec.vm_id.clone();
+            serde_json::to_value(rec).ok().map(|v| (id, v))
+        })
+        .collect()
 }
 
 #[async_trait::async_trait]
@@ -197,26 +232,55 @@ impl vm2_panel::p10::LegacySlots for FileLegacySlots {
     async fn list(&self) -> Vec<Value> {
         let now = vm2_jscompat::time::now_millis();
         let routing = (self.routing)();
-        vm2_slot::vm_file::scan_vm_records(&self.vm_store.vms_dir())
-            .0
+        let scanned = vm2_slot::vm_file::scan_vm_records(&self.vm_store.vms_dir()).0;
+        let has_codex = scanned
             .iter()
-            .map(|(_, vm)| {
+            .any(|(_, vm)| vm2_slot::kind::is_codex_vm(&JsValue::Object(vm.clone())));
+        let rt_by_id = if has_codex {
+            load_codex_runtime_map(self.store.as_ref()).await
+        } else {
+            std::collections::HashMap::new()
+        };
+        let mut out = Vec::with_capacity(scanned.len());
+        for (id, vm) in scanned {
+            let mut val = vm_value(&vm);
+            if vm2_schedcfg::codex::is_codex_vm(&val) {
+                val =
+                    vm2_schedcfg::codex::merge_codex_runtime_into_vm(&val, rt_by_id.get(&id), now);
+            }
+            out.push(
                 vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
-                    &vm_value(vm),
+                    &val,
                     now,
                     Some(&routing),
-                )
-            })
-            .collect()
+                ),
+            );
+        }
+        out
     }
 
     async fn summary(&self, id: &str) -> Option<Value> {
         let vm = self.vm_store.read(id).ok().flatten()?;
+        let now = vm2_jscompat::time::now_millis();
         let routing = (self.routing)();
+        let mut val = vm_value(&vm);
+        if vm2_schedcfg::codex::is_codex_vm(&val) {
+            let rt = match &self.store {
+                Some(st) => st
+                    .codex_slot_runtime()
+                    .get(id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|rec| serde_json::to_value(rec).ok()),
+                None => None,
+            };
+            val = vm2_schedcfg::codex::merge_codex_runtime_into_vm(&val, rt.as_ref(), now);
+        }
         Some(
             vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
-                &vm_value(&vm),
-                vm2_jscompat::time::now_millis(),
+                &val,
+                now,
                 Some(&routing),
             ),
         )
@@ -1106,6 +1170,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     let dir = Arc::new(SlotRecordsDirectory {
         vm_store: i.slots.vm_store.clone(),
         routing: i.live_routing.clone(),
+        store: Some(i.store.clone()),
     });
     let usage = i.usage.clone();
 
@@ -1206,6 +1271,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         vm_store: i.slots.vm_store.clone(),
         project_root: i.project_root.clone(),
         routing: i.live_routing.clone(),
+        store: Some(i.store.clone()),
     });
     let panel_prices = PanelPrices::shared(
         i.price_catalog.clone(),
@@ -1401,10 +1467,11 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     .slot_console(consoles.slot)
     .desktop_console(consoles.desktop)
     .node_console(consoles.node)
-    .pool_source(Arc::new(ProcessPoolSeats {
-        engine: i.engine.clone(),
-        routing: i.live_routing.clone(),
-    }))
+    .pool_source(Arc::new(ProcessPoolSeats::new(
+        i.engine.clone(),
+        i.live_routing.clone(),
+        Some(i.slots.proxies.clone()),
+    )))
     .visible_slots(Arc::new(OwnedSlots {
         vm_store: i.slots.vm_store.clone(),
     }))

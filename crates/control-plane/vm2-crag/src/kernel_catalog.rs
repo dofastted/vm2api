@@ -27,9 +27,18 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.19-crag-6.0.39",
+        label: Some(
+            "6.0.39（推荐）绑定 CC 2.1.348、内置版本锚定 Repair-First 门禁与 vm2api 协议全对齐（crag#131），密钥零轮换",
+        ),
+        size: 169089093,
+        manifest_sha256: "85368a96ec373584706f92dd898e0ac6cd25592d74843a84f13f7448c5315197",
+        sha256: "b4f9573ce558b351375fcfe58f0d0af30f73b41c3a43f9625c9a4d318cfbb689",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.19-crag-6.0.36",
         label: Some(
-            "6.0.36（推荐）自举 AOT SHM 内存全接管、16MiB Bulk Arena 与 SHM count_tokens 辅助契约对齐（crag#127），密钥零轮换",
+            "6.0.36 自举 AOT SHM 内存全接管、16MiB Bulk Arena 与 SHM count_tokens 辅助契约对齐（crag#127），密钥零轮换",
         ),
         size: 205151325,
         manifest_sha256: "dbc935bc5860751c27f61535d26fca72ce9fd3ca1461bb3f6574787676b21931",

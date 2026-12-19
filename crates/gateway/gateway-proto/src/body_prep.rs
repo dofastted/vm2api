@@ -1548,6 +1548,41 @@ fn message_blocks(message: &Value) -> Option<&Vec<Value>> {
     message.get("content").and_then(Value::as_array)
 }
 
+/// Normalizes dotted Claude version aliases (e.g. `claude-opus-5.5` -> `claude-opus-5-5`,
+/// `claude-sonnet-4.6` -> `claude-sonnet-4-6`, `claude-fable-5.2` -> `claude-fable-5-2`,
+/// `claude-3.5-haiku` -> `claude-3-5-haiku`) to official hyphenated Anthropic model IDs.
+/// Preserves leading provider prefixes (`anthropic/`, `anthropic.`) and trailing suffixes
+/// (`[1m]`, dated suffixes), and leaves non-Claude models (`gpt-*`, `gemini-*`) untouched.
+pub fn normalize_claude_dotted_model_alias(raw: &str) -> std::borrow::Cow<'_, str> {
+    let bare_start = raw.rfind('/').map_or(0, |idx| idx + 1);
+    let bare = &raw[bare_start..];
+    let claude_offset = if bare.len() >= 7 && bare[..7].eq_ignore_ascii_case("claude-") {
+        bare_start
+    } else if bare.len() >= 17 && bare[..17].eq_ignore_ascii_case("anthropic.claude-") {
+        bare_start + 10
+    } else {
+        return std::borrow::Cow::Borrowed(raw);
+    };
+    let bytes = raw.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+    for i in (claude_offset + 7)..bytes.len().saturating_sub(1) {
+        if bytes[i] == b'.' && bytes[i - 1].is_ascii_digit() && bytes[i + 1].is_ascii_digit() {
+            let buf = out.get_or_insert_with(|| String::with_capacity(raw.len()));
+            buf.push_str(&raw[last_copied..i]);
+            buf.push('-');
+            last_copied = i + 1;
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&raw[last_copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(raw),
+    }
+}
+
 fn tool_definition_name(value: &Value) -> Option<&str> {
     value.get("name").and_then(Value::as_str)
 }
