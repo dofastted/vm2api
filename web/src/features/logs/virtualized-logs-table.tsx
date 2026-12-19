@@ -121,7 +121,9 @@ function startUsageLogsHeadInterval({
   queryClient,
   queryKeyRef,
   filtersRef,
+  filterKey,
   headStateRef,
+  inFlightFiltersRef,
   intervalMs,
   shouldContinue,
   onPage,
@@ -129,7 +131,9 @@ function startUsageLogsHeadInterval({
   queryClient: NonNullable<React.ContextType<typeof QueryClientContext>>
   queryKeyRef: { current: UsageLogsBatchQueryKey }
   filtersRef: { current: UsageLogFilters }
+  filterKey: string
   headStateRef: HeadStateRef
+  inFlightFiltersRef: { current: Set<string> }
   intervalMs: number
   shouldContinue: () => boolean
   onPage: (
@@ -140,9 +144,14 @@ function startUsageLogsHeadInterval({
   ) => void
 }) {
   let cancelled = false
-  let inFlight = false
   const timer = window.setInterval(() => {
-    if (cancelled || inFlight || !shouldContinue()) return
+    if (
+      cancelled ||
+      inFlightFiltersRef.current.has(filterKey) ||
+      !shouldContinue()
+    ) {
+      return
+    }
     if (
       typeof document !== 'undefined' &&
       document.visibilityState === 'hidden'
@@ -151,7 +160,7 @@ function startUsageLogsHeadInterval({
     }
     const state = queryClient.getQueryState(queryKeyRef.current)
     if (state && state.fetchStatus !== 'idle') return
-    inFlight = true
+    inFlightFiltersRef.current.add(filterKey)
     const targetKey = queryKeyRef.current
     const probeEpoch = headStateRef.current.epoch
     const probeFirstPage = headStateRef.current.firstPage
@@ -171,7 +180,7 @@ function startUsageLogsHeadInterval({
         // 静默失败不打断阅读，下个周期重试。
       })
       .finally(() => {
-        inFlight = false
+        inFlightFiltersRef.current.delete(filterKey)
       })
   }, intervalMs)
   return () => {
@@ -1163,6 +1172,7 @@ export function VirtualizedLogsTable({
     filtersKey,
     firstPage: currentFirstPage,
   })
+  const inFlightHeadFiltersRef = useRef<Set<string>>(new Set())
 
   const cancelInFlightHeadPoll = useCallback(() => {
     if (!queryClient) return
@@ -1368,18 +1378,30 @@ export function VirtualizedLogsTable({
     clearEnterAnimations,
   ])
 
+  const headIntervalMode = showScrollToTop
+    ? 'probe'
+    : pageCount > 1
+      ? 'merge'
+      : 'none'
+
   useEffect(() => {
-    if (!queryClient || !autoRefreshEnabled || !(autoRefreshIntervalMs > 0)) {
+    if (
+      !queryClient ||
+      !autoRefreshEnabled ||
+      !(autoRefreshIntervalMs > 0) ||
+      headIntervalMode === 'none'
+    ) {
       return
     }
-    if (!showScrollToTop && pageCount <= 1) return
-    const isProbe = showScrollToTop
+    const isProbe = headIntervalMode === 'probe'
     const probeFiltersKey = filtersKey
     return startUsageLogsHeadInterval({
       queryClient,
       queryKeyRef,
       filtersRef,
+      filterKey: probeFiltersKey,
       headStateRef,
+      inFlightFiltersRef: inFlightHeadFiltersRef,
       intervalMs: autoRefreshIntervalMs,
       shouldContinue: () =>
         autoRefreshRef.current &&
@@ -1411,10 +1433,10 @@ export function VirtualizedLogsTable({
   }, [
     queryClient,
     autoRefreshEnabled,
-    showScrollToTop,
-    pageCount,
+    headIntervalMode,
     autoRefreshIntervalMs,
     filtersKey,
+    commitFirstPage,
   ])
 
   const visiblePendingNewCount =
