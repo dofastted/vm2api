@@ -116,6 +116,19 @@ type VmOpsTabProps = {
 }
 
 export function VmOpsTab(props: VmOpsTabProps) {
+  return (
+    <TabsContent value='ops' className='space-y-3 pt-4'>
+      <VmOpsPanel {...props} />
+    </TabsContent>
+  )
+}
+
+export function VmOpsPanel(
+  props: VmOpsTabProps & {
+    showOwnerCard?: boolean
+    showShellCard?: boolean
+  }
+) {
   const [kernelOpen, setKernelOpen] = useState(false)
   const [kernelMode, setKernelMode] = useState<'keep' | 'traits'>('keep')
   const [confirmKernelTraits, setConfirmKernelTraits] = useState(false)
@@ -131,6 +144,8 @@ export function VmOpsTab(props: VmOpsTabProps) {
     onTimezoneFollowProxy,
     onReset,
     onDelete,
+    showOwnerCard = true,
+    showShellCard = true,
   } = props
 
   const gpt = isCodexVm(vm)
@@ -150,8 +165,8 @@ export function VmOpsTab(props: VmOpsTabProps) {
       setKernelOpen(false)
     })
   return (
-    <TabsContent value='ops' className='space-y-3 pt-4'>
-      <VmOwnerAdminCard vm={vm} />
+    <div className='space-y-3'>
+      {showOwnerCard ? <VmOwnerAdminCard vm={vm} /> : null}
       {!gpt ? (
         <VmEngineEditor id={vm.id} vm={vm} kernel={props.kernel} />
       ) : null}
@@ -326,7 +341,9 @@ export function VmOpsTab(props: VmOpsTabProps) {
           </div>
         </>
       )}
-      {gpt ? null : <VmShellCard vm={vm} onChanged={onRefresh} />}
+      {gpt || !showShellCard ? null : (
+        <VmShellCard vm={vm} onChanged={onRefresh} />
+      )}
       <Separator />
       <div className='flex flex-wrap gap-2'>
         <Button size='sm' variant='destructive-outline' onClick={onReset}>
@@ -379,6 +396,6 @@ export function VmOpsTab(props: VmOpsTabProps) {
           runThen(onAction('/migrate-host'), () => setMigrateOpen(false))
         }
       />
-    </TabsContent>
+    </div>
   )
 }

@@ -54,7 +54,7 @@ export function CredentialEditorButton({ vmId }: { vmId: string }) {
   )
 }
 
-function CredentialDialog({
+export function CredentialDialog({
   vmId,
   open,
   onOpenChange,

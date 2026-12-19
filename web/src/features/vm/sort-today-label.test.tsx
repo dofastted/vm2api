@@ -11,6 +11,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '@/lib/api'
 import { useCreateExit } from './create-exit-field'
+import { buildVmRecentEvents } from './detail-events'
 import { VmDetailBody, VmDetailPage } from './detail-page'
 import { VmListEmptyState, VmListPage } from './list-page'
 import {
@@ -20,6 +21,7 @@ import {
   vmSeedUploadLogQueryOptions,
 } from './queries'
 import { VmActionsProvider } from './vm-actions-provider'
+import { VmRowDetail } from './vm-row-detail'
 
 const recordedQueries = vi.hoisted(
   () =>
@@ -48,6 +50,11 @@ const detailHarness = vi.hoisted(() => ({
     onClick?: () => void
     disabled?: boolean
   }>,
+  menuItems: [] as Array<{
+    label: string
+    onSelect?: () => void
+    disabled?: boolean
+  }>,
   inputs: [] as Array<{
     ariaLabel?: string
     value?: unknown
@@ -62,6 +69,7 @@ const detailHarness = vi.hoisted(() => ({
     | ((
         options: UseMutationOptions<unknown, Error, unknown, unknown>
       ) => boolean),
+  navigateSpy: vi.fn(),
 }))
 
 vi.mock('react', async (importOriginal) => {
@@ -230,13 +238,50 @@ vi.mock('@/components/ui/input', async (importOriginal) => {
   }
 })
 
+vi.mock('@/components/ui/dropdown-menu', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/ui/dropdown-menu')>()
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number')
+      return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && 'props' in node) {
+      return textOf(
+        (node as { props?: { children?: unknown } }).props?.children
+      )
+    }
+    return ''
+  }
+  return {
+    ...actual,
+    DropdownMenu: ({ children }: { children?: ReactNode }) => <>{children}</>,
+    DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => (
+      <>{children}</>
+    ),
+    DropdownMenuContent: ({ children }: { children?: ReactNode }) => (
+      <div>{children}</div>
+    ),
+    DropdownMenuItem: (
+      props: React.ComponentProps<typeof actual.DropdownMenuItem>
+    ) => {
+      detailHarness.menuItems.push({
+        label: textOf(props.children).trim(),
+        onSelect: props.onSelect as unknown as (() => void) | undefined,
+        disabled: props.disabled,
+      })
+      return <div role='menuitem'>{props.children}</div>
+    },
+    DropdownMenuSeparator: () => <hr />,
+  }
+})
+
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>()
   return { ...actual, api: vi.fn() }
 })
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
-  useNavigate: () => vi.fn(),
+  useNavigate: () => detailHarness.navigateSpy,
   useParams: () => ({ id: 'vm-01' }),
 }))
 vi.mock('@/features/vm/create-vm-dialog', () => ({
@@ -398,12 +443,12 @@ describe('VM today sort wording and query convergence', () => {
     ])
   })
 
-  // #4052 (@dumplin233): the desktop tab follows the server's capability, so a
+  // #4052 (@dumplin233): the desktop entry follows the server's capability, so a
   // Docker-backed GPT slot can host a companion. A GPT slot on host runtime —
   // and an older server that sends no `desktop_supported` at all — must keep
-  // the tab hidden rather than offering an entry that 409s `no_container`.
-  it('shows the desktop tab for a GPT slot only when the server reports support', () => {
-    const renderTabs = (detail: Record<string, unknown>) => {
+  // the entry hidden rather than offering an entry that 409s `no_container`.
+  it('shows the desktop entry in more menu for a GPT slot only when the server reports support', () => {
+    const renderDetail = (detail: Record<string, unknown>) => {
       const client = new QueryClient({
         defaultOptions: { queries: { retry: false } },
       })
@@ -420,22 +465,24 @@ describe('VM today sort wording and query convergence', () => {
     }
     const gpt = { id: 'vm-01', name: 'slot-01', platform: 'openai' }
 
-    // Docker-backed GPT slot, server says supported -> tab is offered.
-    expect(renderTabs({ vm: gpt, desktop_supported: true })).toContain('桌面')
-    // Host-runtime GPT slot, server says unsupported -> no tab.
-    expect(renderTabs({ vm: gpt, desktop_supported: false })).not.toContain(
-      '桌面'
+    // Docker-backed GPT slot, server says supported -> entry is offered.
+    expect(renderDetail({ vm: gpt, desktop_supported: true })).toContain(
+      '浏览器桌面'
+    )
+    // Host-runtime GPT slot, server says unsupported -> no entry.
+    expect(renderDetail({ vm: gpt, desktop_supported: false })).not.toContain(
+      '浏览器桌面'
     )
     // Older server omits the field -> fall back to the pre-#4052 rule.
-    expect(renderTabs({ vm: gpt })).not.toContain('桌面')
+    expect(renderDetail({ vm: gpt })).not.toContain('浏览器桌面')
     expect(
-      renderTabs({
+      renderDetail({
         vm: { id: 'vm-01', name: 'slot-01', platform: 'anthropic' },
       })
-    ).toContain('桌面')
+    ).toContain('浏览器桌面')
   })
 
-  it('gates hidden account and desktop tab queries by active tab while keeping unified desktop queryKey', () => {
+  it('gates hidden account and desktop queries by active tab/dialog while keeping unified desktop queryKey', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
@@ -471,7 +518,9 @@ describe('VM today sort wording and query convergence', () => {
     expect(findQuery(['panel', 'model-policy', 'anthropic'])?.enabled).toBe(
       false
     )
-    expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(false)
+    expect(
+      findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled ?? false
+    ).toBe(false)
 
     recordedQueries.length = 0
     renderToStaticMarkup(
@@ -485,18 +534,19 @@ describe('VM today sort wording and query convergence', () => {
     expect(findQuery(['panel', 'model-policy', 'anthropic'])?.enabled).toBe(
       true
     )
-    expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(false)
+    expect(
+      findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled ?? false
+    ).toBe(false)
 
+    const { VmDesktopCard } = await import('./vm-desktop-card')
     recordedQueries.length = 0
     renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <VmDetailBody id='vm-01' tab='desktop' onTabChange={() => {}} />
+        <VmDesktopCard vm={{ id: 'vm-01' } as never} active />
       </QueryClientProvider>
     )
     expect(findQuery(['panel', 'vm', 'vm-01', 'desktop'])?.enabled).toBe(true)
-    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
-      false
-    )
+    expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])).toBeUndefined()
   })
 
   it('gates /api/panel/proxies in useCreateExit to admin users only', () => {
@@ -616,29 +666,30 @@ describe('VM today sort wording and query convergence', () => {
     })
     detailHarness.hooks = { values: [], cursor: 0 }
 
-    const renderOps = () => {
+    const renderDetail = () => {
       detailHarness.hooks!.cursor = 0
       detailHarness.confirmDialogs.length = 0
       detailHarness.buttonClicks.length = 0
+      detailHarness.menuItems.length = 0
       detailHarness.inputs.length = 0
       detailHarness.mutations.length = 0
       return renderToStaticMarkup(
         <QueryClientProvider client={client}>
-          <VmDetailBody id='vm-01' tab='ops' onTabChange={() => {}} />
+          <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
         </QueryClientProvider>
       )
     }
 
     try {
-      renderOps()
-      const deleteTrigger = detailHarness.buttonClicks.find(
-        (b) => b.label === '删除此实例'
+      renderDetail()
+      const deleteTrigger = detailHarness.menuItems.find(
+        (b) => b.label === '删除槽位'
       )
       expect(deleteTrigger).toBeDefined()
-      deleteTrigger?.onClick?.()
+      deleteTrigger?.onSelect?.()
       expect(apiMock).not.toHaveBeenCalled()
 
-      renderOps()
+      renderDetail()
       const dialogBeforeId = detailHarness.confirmDialogs.find(
         (d) => d.title === '删除 vm-01'
       )
@@ -653,7 +704,7 @@ describe('VM today sort wording and query convergence', () => {
       )
       expect(idInput).toBeDefined()
       idInput?.onChange?.({ target: { value: 'wrong-id' } })
-      renderOps()
+      renderDetail()
       expect(
         detailHarness.confirmDialogs.find((d) => d.title === '删除 vm-01')
           ?.disabled
@@ -663,7 +714,7 @@ describe('VM today sort wording and query convergence', () => {
       detailHarness.inputs
         .find((i) => i.ariaLabel === '确认 ID')
         ?.onChange?.({ target: { value: 'vm-01' } })
-      renderOps()
+      renderDetail()
       const dialogAfterId = detailHarness.confirmDialogs.find(
         (d) => d.title === '删除 vm-01'
       )
@@ -677,7 +728,7 @@ describe('VM today sort wording and query convergence', () => {
       detailHarness.pendingPredicate = (opts) =>
         String(opts.mutationFn).includes('vmDeletePath')
       apiMock.mockClear()
-      const pendingHtml = renderOps()
+      const pendingHtml = renderDetail()
       const pendingDialog = detailHarness.confirmDialogs.find(
         (d) => d.title === '删除 vm-01'
       )
@@ -1411,42 +1462,23 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
     }
   )
 
-  it('registers zero cache observers in VmActionsProvider when slots are provided and one when omitted', async () => {
+  it('registers zero cache observers in VmActionsProvider when slots are provided and navigates directly on openDetail', async () => {
     const mountWithSlots = async (
       slots?: Array<{ id: string; name?: string }>
     ) => {
+      detailHarness.navigateSpy.mockReset()
       const h = await setupStatefulQueryHarness()
       h.client.setQueryData(['panel', 'me'], { role: 'admin' })
       h.client.setQueryData(['panel', 'vms'], {
         items: [{ id: 'vm-cache', name: 'from-cache' }],
       })
       const { VmActionsProvider } = await import('./vm-actions-provider')
-      const { VmDetailCard } = await import('./vm-detail-card')
-      const findDetailCard = (
-        node: ReactNode
-      ): ReactElement<{ vm: { id: string; name?: string } | null }> | null => {
-        if (!node || typeof node !== 'object') return null
-        if (Array.isArray(node)) {
-          for (const c of node) {
-            const hit = findDetailCard(c)
-            if (hit) return hit
-          }
-          return null
-        }
-        const el = node as ReactElement<{
-          children?: ReactNode
-          vm?: { id: string; name?: string } | null
-        }>
-        if (el.type === VmDetailCard) return el as never
-        return findDetailCard(el.props?.children)
-      }
       try {
-        let tree = h.render(VmActionsProvider, { slots, children: null })
+        const tree = h.render(VmActionsProvider, { slots, children: null })
         const ctxEl = tree as ReactElement<{
           value: { openDetail: (vm: { id: string }) => void }
         }>
         ctxEl.props.value.openDetail({ id: 'vm-external' })
-        tree = h.render(VmActionsProvider, { slots, children: null })
         const observers =
           h.client
             .getQueryCache()
@@ -1454,7 +1486,7 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
             ?.getObserversCount() ?? 0
         return {
           observers,
-          detailVm: findDetailCard(tree)?.props.vm ?? null,
+          navCalls: detailHarness.navigateSpy.mock.calls.slice(),
         }
       } finally {
         h.unmount()
@@ -1465,10 +1497,9 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       { id: 'vm-external', name: 'from-prop' },
     ])
     expect(withExternal.observers).toBe(0)
-    expect(withExternal.detailVm).toEqual({
-      id: 'vm-external',
-      name: 'from-prop',
-    })
+    expect(withExternal.navCalls).toEqual([
+      [{ to: '/vm/$id', params: { id: 'vm-external' } }],
+    ])
 
     const withoutExternal = await mountWithSlots(undefined)
     expect(withoutExternal.observers).toBe(1)
@@ -2335,5 +2366,264 @@ describe('VM destructive action confirmations', () => {
       clearIntervalSpy.mockRestore()
       vi.useRealTimers()
     }
+  })
+})
+
+describe('unified VM detail skeleton and quick look', () => {
+  afterEach(() => {
+    detailHarness.hooks = null
+    detailHarness.buttonClicks.length = 0
+    detailHarness.menuItems.length = 0
+    vi.restoreAllMocks()
+  })
+
+  it('renders unified 3-tab detail skeleton, unprovided rings, 7d chart, and opens test dialog without auto-sending', () => {
+    const apiMock = vi.mocked(api)
+    apiMock.mockReset()
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'vms'], {
+      items: [
+        {
+          id: 'vm-01',
+          name: 'claude-prod-01',
+          state: 'running',
+          schedulable: true,
+          platform: 'anthropic',
+          credential_mode: 'oauth',
+          has_token: true,
+          has_refresh: true,
+          runtime_type: 'docker',
+          node_id: 'node-a',
+          node_name: 'Node A',
+        },
+      ],
+    })
+    client.setQueryData(['panel', 'vm', 'vm-01'], {
+      vm: {
+        id: 'vm-01',
+        name: 'claude-prod-01',
+        state: 'running',
+        schedulable: true,
+        platform: 'anthropic',
+        credential_mode: 'oauth',
+        has_token: true,
+        has_refresh: true,
+        runtime_type: 'docker',
+        node_id: 'node-a',
+        node_name: 'Node A',
+      },
+      account: {
+        tier: 'Max 20x',
+        email: 'ops@example.com',
+      },
+      billing: {
+        usage_stats: {
+          days: 7,
+          history: [
+            {
+              day: '2026-12-13',
+              requests: 12,
+              errors: 0,
+              total_cost: 1.5,
+              input_tokens: 100,
+              output_tokens: 50,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              duration_ms_sum: 2400,
+              duration_n: 12,
+            },
+            {
+              day: '2026-12-19',
+              requests: 8,
+              errors: 1,
+              total_cost: 0.9,
+              input_tokens: 80,
+              output_tokens: 40,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              duration_ms_sum: 1600,
+              duration_n: 8,
+            },
+          ],
+        },
+      },
+    })
+
+    detailHarness.hooks = { values: [], cursor: 0 }
+    const render = () => {
+      detailHarness.hooks!.cursor = 0
+      detailHarness.buttonClicks.length = 0
+      detailHarness.menuItems.length = 0
+      return renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
+        </QueryClientProvider>
+      )
+    }
+
+    const html = render()
+    expect(html).toContain('claude-prod-01')
+    expect(html).toContain('官方额度')
+    expect(html).toContain('未提供')
+    expect(html).toContain('近 7 天请求')
+    expect(html).toContain('20')
+    expect(html).toContain('运行概览')
+    expect(html).toContain('账号与授权')
+    expect(html).toContain('网络与调度')
+    expect(html).toContain('健康检查')
+    expect(html).toContain('近期事件')
+    expect(html).toContain('role="img"')
+
+    const testBtn = detailHarness.buttonClicks.find(
+      (b) => b.label === '测试连接'
+    )
+    expect(testBtn).toBeDefined()
+    testBtn?.onClick?.()
+    expect(apiMock).not.toHaveBeenCalled()
+  })
+
+  it('filters tabs and more-menu actions by user vs admin, GPT vs Claude, and platform runtime', () => {
+    const setupClient = (
+      role: 'admin' | 'user',
+      vmPatch: Record<string, unknown>
+    ) => {
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      })
+      client.setQueryData(['panel', 'me'], { role })
+      const vm = {
+        id: 'vm-01',
+        name: 'slot-01',
+        state: 'running',
+        schedulable: true,
+        has_token: true,
+        has_refresh: true,
+        ...vmPatch,
+      }
+      client.setQueryData(['panel', 'vms'], { items: [vm] })
+      client.setQueryData(['panel', 'vm', 'vm-01'], { vm, account: {} })
+
+      detailHarness.hooks = { values: [], cursor: 0 }
+      detailHarness.hooks.cursor = 0
+      detailHarness.menuItems.length = 0
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmDetailBody id='vm-01' tab='overview' onTabChange={() => {}} />
+        </QueryClientProvider>
+      )
+      return {
+        html,
+        labels: detailHarness.menuItems.map((m) => m.label),
+      }
+    }
+
+    const userView = setupClient('user', {
+      platform: 'anthropic',
+      credential_mode: 'oauth',
+      runtime_type: 'docker',
+    })
+    expect(userView.html).toContain('网络与调度')
+    expect(userView.html).not.toContain('网络出口')
+    expect(userView.labels).not.toContain('编辑名称')
+    expect(userView.labels).not.toContain('管理归属')
+    expect(userView.labels).not.toContain('运行维护')
+    expect(userView.labels).not.toContain('删除槽位')
+
+    const gptAdmin = setupClient('admin', {
+      platform: 'openai',
+      credential_mode: 'codex_oauth',
+      runtime_type: 'remote',
+      node_platform: 'linux',
+      desktop_supported: false,
+    })
+    expect(gptAdmin.html).toContain('网络与调度')
+    expect(gptAdmin.labels).toContain('使用重置券')
+    expect(gptAdmin.labels).not.toContain('编辑凭据')
+    expect(gptAdmin.labels).not.toContain('初始化配置')
+    expect(gptAdmin.labels).not.toContain('管理宿主订阅')
+    expect(gptAdmin.labels).not.toContain('浏览器桌面')
+    expect(gptAdmin.labels).not.toContain('槽位终端')
+
+    const macClaudeAdmin = setupClient('admin', {
+      platform: 'anthropic',
+      credential_mode: 'oauth',
+      runtime_type: 'host',
+      node_platform: 'darwin',
+      desktop_supported: true,
+    })
+    expect(macClaudeAdmin.labels).toContain('编辑凭据')
+    expect(macClaudeAdmin.labels).toContain('浏览器桌面')
+    expect(macClaudeAdmin.labels).not.toContain('管理宿主订阅')
+    expect(macClaudeAdmin.labels).not.toContain('使用重置券')
+  })
+
+  it('derives recent events strictly from existing timestamps without fabricating missing records', () => {
+    const emptyEvents = buildVmRecentEvents({
+      vm: { id: 'vm-empty' } as never,
+    })
+    expect(emptyEvents).toEqual([])
+
+    const events = buildVmRecentEvents({
+      vm: {
+        id: 'vm-01',
+        platform: 'anthropic',
+        credential_mode: 'oauth',
+        has_token: true,
+        last_probe_check: {
+          at: '2026-12-19T10:00:00Z',
+          ok: true,
+          summary: '200 OK',
+        },
+        refreshed_at: '2026-12-19T09:00:00Z',
+      } as never,
+      sessionTest: {
+        ok: true,
+        model: 'claude-sonnet-4-6',
+        durationMs: 420,
+        ttftMs: 180,
+        atMs: Date.parse('2026-12-19T11:00:00Z'),
+      },
+    })
+    expect(events.map((e) => e.kind)).toEqual(['test', 'quota', 'credential'])
+    expect(events[0]?.detail).toContain('首字耗时 180 ms')
+  })
+
+  it('renders compact quick-look summary strip in VmRowDetail for non-Gemini VMs', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'user' })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmRowDetail
+          id='vm-q1'
+          vm={
+            {
+              id: 'vm-q1',
+              name: 'quick-01',
+              state: 'running',
+              schedulable: true,
+              platform: 'anthropic',
+              credential_mode: 'oauth',
+              has_token: true,
+              runtime_type: 'docker',
+              proxy_label: 'us-west-1',
+              today_requests: 42,
+              today_cost_usd: 1.25,
+            } as never
+          }
+          now={Date.now()}
+          onOpenDetail={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('data-vm-quick-summary=""')
+    expect(html).toContain('未提供')
+    expect(html).toContain('今日请求')
+    expect(html).toContain('42')
+    expect(html).toContain('打开完整详情 →')
   })
 })
