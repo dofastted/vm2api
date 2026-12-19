@@ -57,7 +57,8 @@ def verify_default_agy_pin():
     )
     assert pin["binary_size"] == 366908392
     assert pin["unpatched_sha256"] == "46f8a7a8ecf450c1beab8af0efc0de1093f910f87eb057f650952a74ded674df"
-    assert pin["patched_sha256"] == "56a248679cd7cacf5afe304b7bdfb9749149298e35b44eeecf558b22def4faa5"
+    assert pin["patched_sha256"] == "46f8a7a8ecf450c1beab8af0efc0de1093f910f87eb057f650952a74ded674df"
+    assert patcher.pin_requires_patch(pin) is False
 
 
 def write_json(target, value):

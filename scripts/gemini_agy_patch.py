@@ -46,7 +46,8 @@ AGY_SUPPORTED = MappingProxyType({
         "archive_sha512": "213ec4765c6d34a570a65755ab67ffb3f64888be7481e2359873aaaa828a99bda23e8b982375a560d05026b52fa12a4750e791b129b78659a35a4fc0669ca843",
         "binary_size": 366908392,
         "unpatched_sha256": "46f8a7a8ecf450c1beab8af0efc0de1093f910f87eb057f650952a74ded674df",
-        "patched_sha256": "56a248679cd7cacf5afe304b7bdfb9749149298e35b44eeecf558b22def4faa5",
+        "patched_sha256": "46f8a7a8ecf450c1beab8af0efc0de1093f910f87eb057f650952a74ded674df",
+        "patch_required": False,
     }),
     "1.5.31": MappingProxyType({
         "version": "1.5.31",
@@ -56,6 +57,7 @@ AGY_SUPPORTED = MappingProxyType({
         "binary_size": 352691176,
         "unpatched_sha256": "e7d3e36a732ab4feca4021f6443ed154999314ae6674a250c7fee2c8acb05aec",
         "patched_sha256": "d2f2e13412552b4d3a14ae37cfdd7963e3bc1d3e890b23444d9cc065f23a4527",
+        "patch_required": True,
     }),
     "1.5.27": MappingProxyType({
         "version": "1.5.27",
@@ -65,6 +67,7 @@ AGY_SUPPORTED = MappingProxyType({
         "binary_size": 323187688,
         "unpatched_sha256": "fc82b2d1a2bd7e70eca6aca6e77094cc05026be44ded2de33019f5cb5749ae10",
         "patched_sha256": "72d5d7901ee3c93adc996f674c8bd73e106e9e058d0086386314ee760796583f",
+        "patch_required": True,
     }),
     "1.5.20": MappingProxyType({
         "version": "1.5.20",
@@ -74,8 +77,97 @@ AGY_SUPPORTED = MappingProxyType({
         "binary_size": 281662176,
         "unpatched_sha256": "f4fd2a6b777d25a19f08a48c6959908fd1fbb3bd63d918d4937ae8f925e59b48",
         "patched_sha256": "b3f82aa288fc50b956c2d629709e6467e97317aa462492620a6a9f84d1e57259",
+        "patch_required": True,
     }),
 })
+
+_AGY_SEMVER_RE = re.compile(r"\A(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9._-]+))?\Z")
+
+
+def pin_requires_patch(pin) -> bool:
+    if "patch_required" in pin:
+        return bool(pin["patch_required"])
+    return pin["patched_sha256"] != pin["unpatched_sha256"]
+
+
+def parse_agy_semver(raw: str | None):
+    if not isinstance(raw, str):
+        return None
+    match = _AGY_SEMVER_RE.fullmatch(raw.strip())
+    if not match:
+        return None
+    major, minor, patch, pre = match.groups()
+    return (int(major), int(minor), int(patch), pre is None, pre or "")
+
+
+def agy_version_ge(actual: str | None, minimum: str | None) -> bool | None:
+    cur = parse_agy_semver(actual)
+    req = parse_agy_semver(minimum)
+    if cur is None or req is None:
+        return None
+    return cur >= req
+
+
+def resolve_payload_agy_requirement(
+    manifest,
+    *,
+    supported=None,
+    default_version: str | None = None,
+) -> tuple[str | None, str]:
+    """Derive `(min_agy_version, target_agy_version)` from a CRAGGemini manifest dict."""
+    table = AGY_SUPPORTED if supported is None else supported
+    fallback = AGY_DEFAULT_VERSION if default_version is None else default_version
+    min_version = None
+    candidates: list[str] = []
+    if isinstance(manifest, dict):
+        proto_caps = manifest.get("protocol_capabilities")
+        if not isinstance(proto_caps, dict):
+            proto_caps = {}
+        for raw_min in (manifest.get("min_agy_version"), proto_caps.get("min_agy_version")):
+            if isinstance(raw_min, str) and parse_agy_semver(raw_min) is not None:
+                min_version = raw_min.strip()
+                break
+        for raw_pref in (
+            manifest.get("calibrated_agy_version"),
+            proto_caps.get("calibrated_agy_version"),
+        ):
+            if isinstance(raw_pref, str) and parse_agy_semver(raw_pref) is not None:
+                candidates.append(raw_pref.strip())
+        sha_map = manifest.get("sha256")
+        if isinstance(sha_map, dict):
+            agy_sha = sha_map.get("agy")
+            if isinstance(agy_sha, str) and re.fullmatch(r"[0-9a-f]{64}", agy_sha):
+                for ver, pin in table.items():
+                    if agy_sha in (pin["unpatched_sha256"], pin["patched_sha256"]):
+                        candidates.append(ver)
+                        break
+        raw_cli = manifest.get("cli_version")
+        if isinstance(raw_cli, str) and parse_agy_semver(raw_cli) is not None:
+            candidates.append(raw_cli.strip())
+        if min_version is not None:
+            candidates.append(min_version)
+
+    for cand in candidates:
+        if cand in table and (min_version is None or agy_version_ge(cand, min_version) is True):
+            return min_version, cand
+
+    if min_version is None:
+        if fallback in table:
+            return None, fallback
+        if table:
+            return None, max(table, key=lambda v: parse_agy_semver(v) or (0, 0, 0, False, ""))
+        raise ValueError("no supported agy pins configured")
+
+    compatible = [v for v in table if agy_version_ge(v, min_version) is True]
+    if not compatible:
+        supported_list = ", ".join(table) or "none"
+        raise ValueError(
+            f"no supported agy pin satisfies payload min_agy_version {min_version} "
+            f"(supported: {supported_list})"
+        )
+    if fallback in compatible:
+        return min_version, fallback
+    return min_version, max(compatible, key=lambda v: parse_agy_semver(v) or (0, 0, 0, False, ""))
 
 
 class SignatureNotFound(LookupError):
@@ -130,10 +222,14 @@ def classify_agy(path, sha256=None) -> dict:
     except (OSError, ValueError):
         digest = None
     result["sha256"] = digest
+    matched_pin = None
     for version, pin in AGY_SUPPORTED.items():
         if digest in (pin["unpatched_sha256"], pin["patched_sha256"]):
+            requires_patch = pin_requires_patch(pin)
+            matched_pin = pin
             result.update(
-                version=version, patched=digest == pin["patched_sha256"],
+                version=version,
+                patched=(digest == pin["patched_sha256"]) if requires_patch else False,
                 supported=True,
             )
             break
@@ -141,9 +237,44 @@ def classify_agy(path, sha256=None) -> dict:
         result["issue"] = "not_executable"
     elif not result["supported"]:
         result["issue"] = "unsupported"
+    elif matched_pin is not None and not pin_requires_patch(matched_pin):
+        result["issue"] = None
     else:
         result["issue"] = None if result["patched"] else "unpatched"
     return result
+
+
+def _match_stock_pin(path: Path | str):
+    """Return `(version, sha256)` when `path` is a verified unmodified stock-only pin."""
+    stock_pins = [
+        (version, pin)
+        for version, pin in AGY_SUPPORTED.items()
+        if not pin_requires_patch(pin)
+    ]
+    if not stock_pins:
+        return None
+    fd, info = _open_regular(path, os.O_RDONLY)
+    try:
+        candidates = [
+            (version, pin)
+            for version, pin in stock_pins
+            if info.st_size == pin["binary_size"]
+        ]
+        if not candidates:
+            return None
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            while chunk := stream.read(CHUNK_SIZE):
+                digest.update(chunk)
+        actual = digest.hexdigest()
+        for version, pin in candidates:
+            if actual == pin["unpatched_sha256"]:
+                return version, actual
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 # --------------------------------------------------------------------------
@@ -442,7 +573,7 @@ def resolve(path: Path | str):
 
 
 def inspect_agy_patch(path: Path | str) -> dict:
-    """Read-only inspection returning state in {'patched','unpatched','unknown','missing'}."""
+    """Read-only inspection returning state in {'stock','patched','unpatched','unknown','missing'}."""
     target = Path(path)
     if not os.path.lexists(target):
         return {
@@ -453,6 +584,22 @@ def inspect_agy_patch(path: Path | str) -> dict:
             "error": "file not found",
         }
     try:
+        stock = _match_stock_pin(target)
+        if stock is not None:
+            version, digest = stock
+            try:
+                _, arch = executable_info(target)
+            except (OSError, ValueError):
+                arch = None
+            return {
+                "state": "stock",
+                "arch": arch,
+                "offset": None,
+                "gate": None,
+                "version": version,
+                "sha256": digest,
+                "error": None,
+            }
         state, off, gate, arch = resolve(target)
         return {
             "state": state,
@@ -496,6 +643,11 @@ def patch_agy(
 ) -> dict:
     """Idempotently patch `path` with pre/post signature + digest verification and rollback."""
     target = Path(path)
+    stock = _match_stock_pin(target)
+    if stock is not None:
+        raise ValueError(
+            f"stock agy {stock[0]} must remain unmodified and must not be patched"
+        )
     state, off, gate, arch = resolve(target)
     if state == "patched":
         digest = file_sha256(target) if expected_patched_sha256 else None
@@ -619,8 +771,10 @@ def main(argv=None) -> int:
     parser.add_argument("--path", type=Path, default=None, help="Full path to agy / agy.exe")
     parser.add_argument(
         "--require-patched",
+        "--require-verified",
+        dest="require_patched",
         action="store_true",
-        help="For status: exit 0 only when patched (1 if unpatched, 2 if unknown/missing)",
+        help="For status: exit 0 when stock-verified or patched (1 if unpatched legacy binary, 2 if unknown/missing)",
     )
     parser.add_argument(
         "--no-backup",
@@ -636,13 +790,16 @@ def main(argv=None) -> int:
         if args.json:
             print(json.dumps(info, separators=(",", ":")))
         else:
-            if info["state"] in ("patched", "unpatched"):
+            if info["state"] == "stock":
+                ver = info.get("version") or ""
+                print(f"  [ok] stock  agy {ver}  unmodified official binary".replace("  ", " "))
+            elif info["state"] in ("patched", "unpatched"):
                 print(
                     f"  [ok] {info['state']}  {info['gate']}  arch={info['arch']}  file=0x{info['offset']:x}"
                 )
             else:
                 print(f"  [??] {info['state']}: {info['error']}")
-        if info["state"] == "patched":
+        if info["state"] in ("stock", "patched"):
             return 0
         if info["state"] == "unpatched":
             return 1 if args.require_patched else 0

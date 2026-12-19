@@ -34,10 +34,12 @@ if str(_SCRIPT_DIR) not in sys.path:
 from gemini_agy_patch import (
     AGY_PATCHED_SHA256,
     AGY_UNPATCHED_SHA256,
+    agy_version_ge,
     classify_agy,
     file_sha256,
     inspect_agy_patch,
     patch_agy,
+    parse_agy_semver,
 )
 from gemini_host_apparmor import (
     APPARMOR_MARKER,
@@ -1293,11 +1295,16 @@ class Maintenance:
             )
         check("agy_patch", agy_patch[0], agy_patch[1])
         agy = self.assess_agy_version()
+        min_agy = self.payload_min_agy_version() if exists(self.current) else None
         if not exists(self.current):
             check("agy_version", "warning", "gemini_payload_not_installed")
         elif agy["issue"] in {"missing", "not_executable"}:
             check("agy_version", "fail", "gemini_maintenance_agy_missing")
-        elif agy["issue"] == "unsupported":
+        elif agy["issue"] == "unsupported" or (
+            min_agy is not None
+            and agy["version"] is not None
+            and agy_version_ge(agy["version"], min_agy) is False
+        ):
             check("agy_version", "warning", "gemini_maintenance_agy_unsupported")
         else:
             check("agy_version", "pass", None)
@@ -2302,6 +2309,36 @@ class Maintenance:
             self.agy_version_cache = (stat_key, classification)
         return classification
 
+    def payload_min_agy_version(self, payload_dir=None):
+        directory = self.current if payload_dir is None else payload_dir
+        try:
+            manifest = parse_json(read_root(directory / "manifest.json", 65536))
+        except (OSError, ValueError, RecursionError):
+            return None
+        if not isinstance(manifest, dict) or manifest.get("family") != "crag":
+            return None
+        proto_caps = manifest.get("protocol_capabilities")
+        if not isinstance(proto_caps, dict):
+            proto_caps = {}
+        for raw in (manifest.get("min_agy_version"), proto_caps.get("min_agy_version")):
+            if isinstance(raw, str) and parse_agy_semver(raw) is not None:
+                return raw.strip()
+        return None
+
+    def agy_needs_payload_sync(self, payload_dir=None):
+        directory = self.current if payload_dir is None else payload_dir
+        min_agy = self.payload_min_agy_version(directory)
+        if min_agy is None:
+            return False
+        agy = (
+            self.assess_agy_version()
+            if payload_dir is None
+            else classify_agy(directory / "agy")
+        )
+        if not agy["supported"]:
+            return True
+        return agy_version_ge(agy["version"], min_agy) is False
+
     def assess_agy_patch(self):
         agy_path = self.current / "agy"
         if not exists(agy_path):
@@ -2326,7 +2363,7 @@ class Maintenance:
                     self.agy_patch_status = cached[1]
                 return cached[1]
             inspected = inspect_agy_patch(agy_path)
-            if inspected["state"] == "patched":
+            if inspected["state"] in ("patched", "stock"):
                 status = ("pass", None)
             elif inspected["state"] == "unpatched":
                 status = ("fail", "gemini_maintenance_agy_patch_missing")
@@ -2343,12 +2380,39 @@ class Maintenance:
                 self.agy_patch_cache = None
             return status
 
+    def ensure_staged_agy_synced(self, payload_dir):
+        if not self.agy_needs_payload_sync(payload_dir):
+            return False
+        fetcher = self.bundle / "scripts/fetch-default-gemini.py"
+        try:
+            require_root(fetcher, stat.S_ISREG)
+            manifest_path = payload_dir / "manifest.json"
+            require_root(manifest_path, stat.S_ISREG)
+            agy_path = payload_dir / "agy"
+            require_root(agy_path, stat.S_ISREG)
+        except (OSError, ValueError):
+            raise fail("fetch_failed") from None
+        argv = [
+            "/usr/bin/python3",
+            "-I",
+            str(fetcher),
+            "--agy-only",
+            "--payload-manifest",
+            str(manifest_path),
+            "--reuse-agy",
+            str(agy_path),
+            "--dest",
+            str(agy_path),
+        ]
+        command(argv, 600, "fetch_failed")
+        return True
+
     def ensure_staged_agy_patched(self, payload_dir):
         agy_path = payload_dir / "agy"
         try:
             require_root(agy_path, stat.S_ISREG)
             inspected = inspect_agy_patch(agy_path)
-            if inspected["state"] == "patched":
+            if inspected["state"] in ("patched", "stock"):
                 return False
             if inspected["state"] == "unpatched":
                 before_sha = file_sha256(agy_path)
@@ -2784,6 +2848,7 @@ class Maintenance:
             "fail",
             "gemini_maintenance_agy_patch_missing",
         )
+        agy_needs_sync = current is not None and self.agy_needs_payload_sync()
         rollback = action == "rollback"
         if rollback:
             record = self.backup_record()
@@ -2820,18 +2885,20 @@ class Maintenance:
                 target["pinned"]
                 and current["digest"] == self.pins["manifest.json"]["sha256"]
                 and not agy_needs_patch
+                and not agy_needs_sync
             ):
                 return None
             use_apparmor = self.prepare_apparmor(service_info, before)
             default, staged_digest, members = self.stage_release(target["id"])
-            if current["digest"] == staged_digest and not agy_needs_patch:
+            if current["digest"] == staged_digest and not agy_needs_patch and not agy_needs_sync:
                 return None
             if action == "update_cli" and any(
                 members[m] != current["members"][m]
                 for m in ("craggemini", "libagy_bridge.so")
             ):
                 raise fail("cli_incompatible", 409)
-            if self.ensure_staged_agy_patched(self.transaction / "payload"):
+            synced = self.ensure_staged_agy_synced(self.transaction / "payload")
+            if synced or self.ensure_staged_agy_patched(self.transaction / "payload"):
                 staged_key = (
                     default / "crag-license-public.pem"
                     if self.crag_bundle
@@ -2858,7 +2925,8 @@ class Maintenance:
                     candidate["verifier_root"],
                     dest=self.transaction / "payload",
                 )
-                if self.ensure_staged_agy_patched(self.transaction / "payload"):
+                synced = self.ensure_staged_agy_synced(self.transaction / "payload")
+                if synced or self.ensure_staged_agy_patched(self.transaction / "payload"):
                     self.verify(
                         self.transaction / "payload",
                         candidate["key"],
@@ -2910,7 +2978,8 @@ class Maintenance:
                         if configured["manifest_sha256"] != pinned_digest:
                             raise fail("repair_release_unknown", 409)
                 default, staged_digest, _ = self.stage_release(target["id"])
-                if self.ensure_staged_agy_patched(self.transaction / "payload"):
+                synced = self.ensure_staged_agy_synced(self.transaction / "payload")
+                if synced or self.ensure_staged_agy_patched(self.transaction / "payload"):
                     staged_key = (
                         default / "crag-license-public.pem"
                         if self.crag_bundle
@@ -2921,13 +2990,15 @@ class Maintenance:
                 if current_id is None or digest != staged_digest:
                     new_activation = None
                 verifier_root = self.bundle
-        elif agy_needs_patch and action in {"install", "repair", "recover"}:
+        elif (agy_needs_patch or agy_needs_sync) and action in {"install", "repair", "recover"}:
             self.verify(
                 self.current,
                 current["key"],
                 current["verifier_root"],
                 dest=self.transaction / "payload",
             )
+            if agy_needs_sync:
+                self.ensure_staged_agy_synced(self.transaction / "payload")
             self.ensure_staged_agy_patched(self.transaction / "payload")
             self.verify(
                 self.transaction / "payload",

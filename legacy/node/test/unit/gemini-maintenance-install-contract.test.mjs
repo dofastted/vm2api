@@ -32,19 +32,153 @@ test('prepare_gemini_maintenance atomically installs gemini_host_apparmor.py bes
   assert.match(block, /probe_cli_version\(\)/, 'prepare_gemini_maintenance must probe active agy cli_version')
 })
 
-test('prepare_gemini_host bundles gemini_agy_patch.py and verifies patched agy on install/upgrade', () => {
+test('prepare_gemini_host bundles agy helpers, syncs agy from payload manifest, and verifies without forcing patch on stock 1.6.0', () => {
   const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
   const start = script.indexOf('prepare_gemini_host() (')
   assert.ok(start >= 0)
   const end = script.indexOf('\n)', start)
   const block = script.slice(start, end)
   assert.match(block, /scripts\/gemini_agy_patch\.py/, 'prepare_gemini_host must bundle gemini_agy_patch.py')
+  assert.match(block, /scripts\/fetch-default-gemini\.py/, 'prepare_gemini_host must bundle fetch-default-gemini.py')
+  assert.match(block, /sync_gemini_agy_for_payload/, 'prepare_gemini_host must invoke payload-driven agy sync')
   assert.match(
     block,
-    /gemini_agy_patch\.py" status --require-patched --path "\$\{current\}\/agy"/,
-    'prepare_gemini_host must check and verify agy eligibility patch status',
+    /--agy-only --check-only \\\n\s+--payload-manifest "\$manifest_file" --dest "\$agy_file"/,
+    'prepare_gemini_host must check agy compatibility against payload manifest',
+  )
+  assert.match(
+    block,
+    /gemini_agy_patch\.py" status --require-verified --path "\$\{current\}\/agy"/,
+    'prepare_gemini_host must verify agy status (stock or legacy patched)',
   )
 })
+
+for (const needsUpgrade of [true, false]) {
+  test(`prepare_gemini_host upgrade auto-syncs agy from installed manifest (needsUpgrade=${needsUpgrade})`, (t) => {
+    const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
+    const defs = script.split('\nCOMMAND="install"\n')[0]
+    const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-agy-upgrade-'))
+    t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+    const hostDir = path.join(dest, 'host')
+    const unitFile = path.join(dest, 'vm2api-gemini.service')
+    const currentDir = path.join(dest, 'share/gemini/current')
+    fs.mkdirSync(hostDir, { mode: 0o755 })
+    fs.mkdirSync(currentDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(currentDir, 'manifest.json'),
+      JSON.stringify({ family: 'crag', encrypted: true, software_version: '0.6.49', min_agy_version: '1.6.0' }),
+    )
+    fs.writeFileSync(path.join(currentDir, 'agy'), needsUpgrade ? 'old-agy-1.5.27' : 'stock-agy-1.6.0')
+    fs.chmodSync(path.join(currentDir, 'agy'), 0o755)
+    const syncLog = path.join(dest, 'sync.log')
+    const systemctlLog = path.join(dest, 'systemctl.log')
+
+    const patchedDefs = defs
+      .replace('local host_dir=/usr/local/lib/vm2api-gemini', 'local host_dir="$TEST_HOST_DIR"')
+      .replace('local unit=/etc/systemd/system/vm2api-gemini.service', 'local unit="$TEST_UNIT_FILE"')
+    const harness = `
+${patchedDefs}
+INSTALL_DIR="$1"
+TEST_HOST_DIR="$2"
+TEST_UNIT_FILE="$3"
+SYNC_LOG="$4"
+SYSTEMCTL_LOG="$5"
+NEEDS_UPGRADE="$6"
+NO_START=0
+HOST_ARCH=amd64
+GEMINI_PAYLOAD_SOURCE=
+VM2API_GEMINI_PAYLOAD_SOURCE=
+env_get() { :; }
+prepare_gemini_maintenance() { :; }
+prepare_gemini_dependencies() { :; }
+gemini_node_supported() { return 0; }
+gemini_apparmor_userns_restricted() { return 1; }
+info() { :; }
+ok() { echo "OK: $*"; }
+err() { echo "ERR: $*" >&2; }
+getent() { return 0; }
+uname() { echo Linux; }
+systemctl() {
+  echo "$*" >> "$SYSTEMCTL_LOG"
+  if [ "$1" = show ]; then
+    echo 255
+    return 0
+  fi
+  if [ "$1" = is-active ]; then
+    return 1
+  fi
+  return 0
+}
+curl() {
+  printf '%s' '{"version":"0.6.49","activation_required":false}'
+}
+fetch_gemini_host_file() {
+  mkdir -p "$(dirname "$4")"
+  case "$3" in
+    deploy/payload.json)
+      printf '%s\\n' '{"geminiPublicKeyPin":{}}' > "$4"
+      ;;
+    deploy/gemini-host.service.example)
+      printf '%s\\n' 'ExecStart=/usr/bin/python3 -I /usr/local/lib/vm2api-gemini/scripts/gemini-host.py --payload @INSTALL_DIR@/share/gemini/current @PAYLOAD_SOURCE_ARG@ --public-key /etc/vm2api/gemini-ed25519.pub @DEFAULT_PAYLOAD_ARGS@ --crag-host-dir @INSTALL_DIR@/data/crag-gemini-subscription/public --egress @INSTALL_DIR@/bin/kin-egress' > "$4"
+      ;;
+    scripts/fetch-default-gemini.py)
+      printf '%s\\n' '# --payload-manifest --agy-only --check-only --reuse-agy' > "$4"
+      ;;
+    *)
+      : > "$4"
+      ;;
+  esac
+}
+python3() {
+  if [ "$1" = "-I" ] && [[ "$2" == */scripts/fetch-default-gemini.py ]]; then
+    echo "FETCH:$*" >> "$SYNC_LOG"
+    if [[ " $* " == *" --check-only "* ]]; then
+      if [ "$NEEDS_UPGRADE" = 1 ] && [ "$(cat "$INSTALL_DIR/share/gemini/current/agy")" = "old-agy-1.5.27" ]; then
+        return 10
+      fi
+      return 0
+    fi
+    local dest_arg="" i=1
+    while [ "$i" -le "$#" ]; do
+      if [ "\${!i}" = "--dest" ]; then
+        i=$((i + 1))
+        dest_arg="\${!i}"
+        break
+      fi
+      i=$((i + 1))
+    done
+    printf '%s' 'stock-agy-1.6.0' > "$dest_arg"
+    return 0
+  fi
+  if [ "$1" = "-I" ] && [[ "$2" == */scripts/gemini_agy_patch.py ]]; then
+    echo "VERIFY:$*" >> "$SYNC_LOG"
+    return 0
+  fi
+  command python3 "$@"
+}
+prepare_gemini_host v2.0.231 source
+`
+    const harnessPath = path.join(dest, 'upgrade-harness.sh')
+    fs.writeFileSync(harnessPath, harness, 'utf8')
+    const result = spawnSync(
+      'bash',
+      [harnessPath, dest, hostDir, unitFile, syncLog, systemctlLog, needsUpgrade ? '1' : '0'],
+      { encoding: 'utf8', timeout: 10_000 },
+    )
+    assert.equal(result.status, 0, result.stderr || result.stdout)
+    assert.equal(fs.readFileSync(path.join(currentDir, 'agy'), 'utf8'), 'stock-agy-1.6.0')
+    const logLines = fs.readFileSync(syncLog, 'utf8').trim().split('\n')
+    const syncCalls = logLines.filter((l) => l.startsWith('FETCH:') && !l.includes('--check-only'))
+    const verifyCalls = logLines.filter((l) => l.startsWith('VERIFY:') && l.includes('--require-verified'))
+    assert.equal(syncCalls.length, needsUpgrade ? 1 : 0, `unexpected sync calls: ${JSON.stringify(logLines)}`)
+    assert.ok(verifyCalls.length >= 1, `expected --require-verified check: ${JSON.stringify(logLines)}`)
+    if (needsUpgrade) {
+      assert.match(syncCalls[0], /--payload-manifest/)
+      assert.match(syncCalls[0], /--reuse-agy/)
+      assert.match(fs.readFileSync(systemctlLog, 'utf8'), /stop vm2api-gemini\.service/)
+    }
+  })
+}
 
 test('maintenance bootstrap writes an empty catalog for the shipped local-only descriptor', (t) => {
   const script = fs.readFileSync(path.join(root, 'deploy/install.sh'), 'utf8')
