@@ -2129,6 +2129,7 @@ pub fn build_slot_lifecycle_bundle(
     p6r: Arc<P6Runtime>,
     store: Vm2Store,
     engine: Arc<SchedulerEngine>,
+    role: Arc<vm2_core::role::RoleCell>,
     data_dir: PathBuf,
 ) -> Arc<SlotLifecycleBundle> {
     let settings_store: Arc<dyn vm2_panel::store::SettingsStore> =
@@ -2167,7 +2168,8 @@ pub fn build_slot_lifecycle_bundle(
             reconcile_rt,
             Arc::new(now_ms),
         )
-        .with_data_dir(data_dir.clone()),
+        .with_data_dir(data_dir.clone())
+        .with_leader_check(Arc::new(move || role.is_leader())),
     );
 
     Arc::new(SlotLifecycleBundle {

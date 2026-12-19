@@ -1209,7 +1209,7 @@ impl ControlPlaneRuntime {
         self.finish_handover_demote().await;
     }
 
-    pub async fn promote_to_leader(&self) {
+    pub async fn promote_to_leader(&self) -> Result<(), String> {
         self.role.set_overlap(true);
         self.role.set_role(Vm2Role::Leader);
         self.panel_state.lifecycle.set_role(HandoverRole::Leader);
@@ -1229,7 +1229,12 @@ impl ControlPlaneRuntime {
         self.monitors.schedule.reload();
         self.cluster.set_leader(true);
         if let Err(e) = self.cluster.promote_to_leader().await {
-            warn!(error = %e, "cluster relay promotion after SIGUSR2 reported error");
+            warn!(error = %e, "cluster relay promotion after SIGUSR2 failed; rolling back Standby leadership");
+            self.cluster.demote_relays(false);
+            self.role.set_overlap(false);
+            self.role.set_role(Vm2Role::Standby);
+            self.panel_state.lifecycle.set_role(HandoverRole::Standby);
+            return Err(format!("cluster promotion failed: {e}"));
         }
         let local_codex_vms = collect_local_codex_vms(&self.vm_store);
         spawn_startup_shared_reconcile(
@@ -1242,6 +1247,7 @@ impl ControlPlaneRuntime {
         info!(
             "Rust control plane promoted to Leader (relays, stores, monitors, Codex reconcile, activation hooks & Leader jobs active)"
         );
+        Ok(())
     }
 
     pub fn deferred_keys(&self) -> Vec<String> {

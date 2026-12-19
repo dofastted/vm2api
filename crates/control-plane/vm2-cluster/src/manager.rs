@@ -333,6 +333,13 @@ impl ManagerHooks for NoHooks {
     }
 }
 
+struct PrewarmedLink {
+    link: Arc<SshLink>,
+    /// SHA-256 fingerprint of endpoint, credentials, jump node, host key, and `updated_at`
+    /// captured when this Standby warm link was dialed (`P1-3`).
+    fingerprint: String,
+}
+
 pub struct ClusterManager {
     pub repo: Arc<dyn NodeRepo>,
     cfg: ManagerConfig,
@@ -347,8 +354,8 @@ pub struct ClusterManager {
     health: Mutex<BTreeMap<String, Health>>,
     direct: Mutex<BTreeMap<String, DirectState>>,
     installs: Mutex<BTreeMap<String, InstallJob>>,
-    /// Blue/green standby: SSH links dialled before activation, adopted by `attach`.
-    prewarmed: Mutex<BTreeMap<String, Arc<SshLink>>>,
+    /// Blue/green standby: SSH links dialled before activation, adopted by `attach` iff fingerprint matches.
+    prewarmed: Mutex<BTreeMap<String, PrewarmedLink>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     gate_bin: Mutex<Option<PathBuf>>,
     deferred_gates: Mutex<std::collections::BTreeSet<String>>,
@@ -438,20 +445,110 @@ impl ClusterManager {
         self.bridges.lock().insert(id.to_string(), bridge);
     }
 
+    /// Compute a SHA-256 connection/identity fingerprint for `node` (including its secrets and
+    /// any jump-node chain metadata/secrets) so promotion never adopts a stale prewarmed SSH link
+    /// after `blue` edited host/port/user/auth/credentials/jump node while `green` was warm (`P1-3`).
+    async fn warm_node_fingerprint(
+        &self,
+        node: &NodeRecord,
+        all_nodes: &[NodeRecord],
+    ) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        let mut feed_node = |n: &NodeRecord, secrets: &crate::repo::NodeSecrets| {
+            let s_field = |k: &str| n.0.get(k).and_then(Value::as_str).unwrap_or("");
+            h.update(n.id().as_bytes());
+            h.update(b"\0");
+            h.update(n.host().as_bytes());
+            h.update(b"\0");
+            h.update(n.port().to_le_bytes());
+            h.update(b"\0");
+            h.update(n.username().as_bytes());
+            h.update(b"\0");
+            h.update(n.auth_type().as_bytes());
+            h.update(b"\0");
+            h.update(s_field("host_key_alg").as_bytes());
+            h.update(b"\0");
+            h.update(n.host_key_sha256().unwrap_or_default().as_bytes());
+            h.update(b"\0");
+            h.update(n.jump_node_id().unwrap_or_default().as_bytes());
+            h.update(b"\0");
+            h.update(s_field("platform").as_bytes());
+            h.update(b"\0");
+            h.update(n.updated_at().as_bytes());
+            h.update(b"\0");
+            h.update(secrets.password.as_deref().unwrap_or("").as_bytes());
+            h.update(b"\0");
+            h.update(secrets.private_key.as_deref().unwrap_or("").as_bytes());
+            h.update(b"\0");
+            h.update(secrets.passphrase.as_deref().unwrap_or("").as_bytes());
+            h.update(b"\x1e");
+        };
+        let secrets = self.repo.secrets(&node.id()).await.ok()??;
+        feed_node(node, &secrets);
+        // Walk jump-node chain (bounded to avoid cycles) so bastion edits invalidate warm links too.
+        let mut cur_jump = node.jump_node_id();
+        let mut hops = 0usize;
+        while let Some(jid) = cur_jump
+            && hops < 8
+        {
+            hops += 1;
+            let Some(jn) = all_nodes.iter().find(|n| n.id() == jid) else {
+                h.update(b"missing-jump:");
+                h.update(jid.as_bytes());
+                break;
+            };
+            let jsec = self.repo.secrets(&jid).await.ok()??;
+            feed_node(jn, &jsec);
+            cur_jump = jn.jump_node_id();
+        }
+        Some(hex::encode(h.finalize()))
+    }
+
+    async fn list_nodes_with_retry(&self, backoffs_ms: &[u64]) -> ClusterResult<Vec<NodeRecord>> {
+        let mut attempt = 0usize;
+        loop {
+            match self.repo.list().await {
+                Ok(nodes) => return Ok(nodes),
+                Err(e) if attempt < backoffs_ms.len() => {
+                    let delay = backoffs_ms[attempt];
+                    attempt += 1;
+                    tracing::warn!(
+                        attempt,
+                        delay_ms = delay,
+                        error = %e.message,
+                        "[cluster] transient PG node list error during promotion; retrying"
+                    );
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Promote this manager to Leader: enable relay binding, load/adopt all stored & prewarmed
-    /// cluster nodes into `self.links` (starting their SSH connectors, state hooks, and Docker
-    /// bridge relays), and restore slot kernel/worker relays AFTER all nodes are attached.
+    /// cluster nodes into `self.links` from a SINGLE validated PG node list (retrying transient
+    /// PG errors within activation budget, invalidating stale/fatal warm links via fingerprint),
+    /// start Docker bridge relays, and restore slot kernel/worker relays AFTER all nodes attach.
     pub async fn promote_to_leader(self: &Arc<Self>) -> ClusterResult<()> {
         self.set_leader(true);
         self.require_leader("Leader 提升与中继绑定")?;
-        for node in self.repo.list().await? {
+        let nodes = match self.list_nodes_with_retry(&[150, 350, 750]).await {
+            Ok(n) => n,
+            Err(e) => {
+                self.set_leader(false);
+                return Err(e);
+            }
+        };
+        for node in &nodes {
             if !self.links.lock().contains_key(&node.id()) {
-                self.attach(&node);
+                let fp = self.warm_node_fingerprint(node, &nodes).await;
+                self.attach_with_fingerprint(node, fp.as_deref());
             }
         }
         // Drop any prewarmed links for nodes that were deleted from PG while Standby.
         for orphan in std::mem::take(&mut *self.prewarmed.lock()).into_values() {
-            orphan.stop();
+            orphan.link.stop();
         }
         let attached: Vec<(String, Arc<SshLink>)> = self
             .links
@@ -462,7 +559,7 @@ impl ClusterManager {
         for (id, link) in attached {
             self.start_bridge_relay(&id, &link);
         }
-        self.restore_slot_relays().await;
+        self.restore_slot_relays_for(&nodes).await;
         Ok(())
     }
 
@@ -487,13 +584,15 @@ impl ClusterManager {
     /// health / direct-probe loops are registered on vm2-jobs by the caller ([`Self::health_tick`],
     /// [`Self::direct_tick`]).
     pub async fn start(self: &Arc<Self>) -> ClusterResult<()> {
-        for node in self.repo.list().await? {
+        let nodes = self.repo.list().await?;
+        for node in &nodes {
             if !self.links.lock().contains_key(&node.id()) {
-                self.attach(&node);
+                let fp = self.warm_node_fingerprint(node, &nodes).await;
+                self.attach_with_fingerprint(node, fp.as_deref());
             }
         }
         for orphan in std::mem::take(&mut *self.prewarmed.lock()).into_values() {
-            orphan.stop();
+            orphan.link.stop();
         }
         Ok(())
     }
@@ -505,8 +604,8 @@ impl ClusterManager {
         for l in self.links.lock().values() {
             l.stop();
         }
-        for l in std::mem::take(&mut *self.prewarmed.lock()).into_values() {
-            l.stop();
+        for w in std::mem::take(&mut *self.prewarmed.lock()).into_values() {
+            w.link.stop();
         }
         for b in self.bridges.lock().values() {
             b.stop(unlink);
@@ -552,11 +651,33 @@ impl ClusterManager {
     }
 
     fn attach(self: &Arc<Self>, node: &NodeRecord) {
+        self.attach_with_fingerprint(node, None);
+    }
+
+    fn attach_with_fingerprint(self: &Arc<Self>, node: &NodeRecord, current_fp: Option<&str>) {
         let id = node.id();
         let warm = self.prewarmed.lock().remove(&id);
-        let was_warm = warm.is_some();
-        let link =
-            warm.unwrap_or_else(|| SshLink::new(&id, self.connector(&id), self.clock.clone()));
+        let adopted_link = match warm {
+            Some(w)
+                if w.link.state() != LinkState::Error
+                    && current_fp.is_some_and(|fp| !fp.is_empty() && fp == w.fingerprint) =>
+            {
+                Some(w.link)
+            }
+            Some(stale) => {
+                tracing::info!(
+                    node = %id,
+                    state = stale.link.state().as_str(),
+                    "[cluster] discarding stale or errored warm SSH link; redialing from current PG config"
+                );
+                stale.link.stop();
+                None
+            }
+            None => None,
+        };
+        let was_warm = adopted_link.is_some();
+        let link = adopted_link
+            .unwrap_or_else(|| SshLink::new(&id, self.connector(&id), self.clock.clone()));
         self.links.lock().insert(id.clone(), link.clone());
         // Strict Leader-only relay binding: standby instances never bind local relay sockets.
         if self.is_leader() {
@@ -576,7 +697,7 @@ impl ClusterManager {
                     let _ = m.remote_host(&nid).await;
                     m.check_health(&nid).await;
                     // A reconnect keeps a healthy direct link's gate as it is (`onState`).
-                    if !ssh_was_ready || !m.direct_healthy(&nid) {
+                    if m.is_leader() && (!ssh_was_ready || !m.direct_healthy(&nid)) {
                         let _ = m.ensure_gate(&nid, false).await;
                     }
                     ssh_was_ready = true;
@@ -600,7 +721,9 @@ impl ClusterManager {
                 if st == LinkState::Ready {
                     let _ = m.remote_host(&nid).await;
                     m.check_health(&nid).await;
-                    let _ = m.ensure_gate(&nid, false).await;
+                    if m.is_leader() {
+                        let _ = m.ensure_gate(&nid, false).await;
+                    }
                 }
                 m.hooks.link_state(&nid, st);
             });
@@ -609,17 +732,27 @@ impl ClusterManager {
     }
 
     /// `prewarmLinks()` (blue/green standby): dial every node's SSH link ahead of activation.
-    /// Only the links — no relays, gates, health checks, timers or state writes; `start()`
-    /// adopts them. Without this every node slot reads "node not connected" for the ~10 s the
-    /// links take after activation.
+    /// Only the links — no relays, gates, health checks, timers or state writes; `start()` /
+    /// `promote_to_leader()` adopts them iff their connection/credential fingerprint still matches.
     pub async fn prewarm_links(self: &Arc<Self>) -> ClusterResult<()> {
-        for node in self.repo.list().await? {
+        let nodes = self.repo.list().await?;
+        for node in &nodes {
             let id = node.id();
             if self.links.lock().contains_key(&id) || self.prewarmed.lock().contains_key(&id) {
                 continue;
             }
+            let fp = self
+                .warm_node_fingerprint(node, &nodes)
+                .await
+                .unwrap_or_default();
             let link = SshLink::new(&id, self.connector(&id), self.clock.clone());
-            self.prewarmed.lock().insert(id, link.clone());
+            self.prewarmed.lock().insert(
+                id,
+                PrewarmedLink {
+                    link: link.clone(),
+                    fingerprint: fp,
+                },
+            );
             link.start();
         }
         Ok(())
@@ -634,8 +767,8 @@ impl ClusterManager {
                 .prewarmed
                 .lock()
                 .values()
-                .chain(self.links.lock().values())
-                .cloned()
+                .map(|w| w.link.clone())
+                .chain(self.links.lock().values().cloned())
                 .collect();
             let ready = links
                 .iter()
@@ -943,8 +1076,24 @@ impl ClusterManager {
         )
     }
 
-    /// Periodic health over every link (job `cluster-health`, 30 s).
+    /// Periodic health over every link (job `cluster-health`, 30 s). When running as Leader,
+    /// also reconciles any unattached PG nodes so a transient startup/promotion miss self-heals.
     pub async fn health_tick(self: &Arc<Self>) {
+        if self.is_leader()
+            && let Ok(nodes) = self.repo.list().await
+        {
+            let mut newly_attached = Vec::new();
+            for node in &nodes {
+                if !self.links.lock().contains_key(&node.id()) {
+                    let fp = self.warm_node_fingerprint(node, &nodes).await;
+                    self.attach_with_fingerprint(node, fp.as_deref());
+                    newly_attached.push(node.clone());
+                }
+            }
+            if !newly_attached.is_empty() {
+                self.restore_slot_relays_for(&newly_attached).await;
+            }
+        }
         let ids: Vec<String> = self.links.lock().keys().cloned().collect();
         for id in ids {
             self.check_health(&id).await;
@@ -1084,6 +1233,10 @@ impl ClusterManager {
     /// ([`crate::gate::ensure_node_gate`]). During a blue/green overlap a changed gate is not
     /// recreated: the node is remembered and [`Self::run_deferred_gates`] retries it.
     pub async fn ensure_gate(&self, id: &str, strict: bool) -> ClusterResult<()> {
+        // P1-1: Never run remote gate mutations or cert writes after demotion / while Standby.
+        if !self.is_leader() {
+            return Ok(());
+        }
         if self.node_platform(id).await == "darwin" {
             return Ok(());
         }
@@ -1093,8 +1246,14 @@ impl ClusterManager {
         let Some(conn) = self.link(id).and_then(|l| l.conn()) else {
             return Ok(());
         };
+        if !self.is_leader() {
+            return Ok(());
+        }
         let run = async {
             let host = self.remote_host(id).await?;
+            if !self.is_leader() {
+                return Ok(None);
+            }
             let docker = crate::docker_ssh::node_engine(&conn, &self.cfg.public_ip);
             let bin_path = self.gate_bin();
             let binary = std::fs::read(&bin_path).ok();
@@ -1106,10 +1265,16 @@ impl ClusterManager {
                 rng: &crate::remote_fs::OsRng,
                 cert_wait: Duration::from_millis(crate::gate::CERT_WAIT_MS),
             };
-            crate::gate::ensure_node_gate(&*conn.session, &host, &docker, &cfg, &env).await
+            crate::gate::ensure_node_gate(&*conn.session, &host, &docker, &cfg, &env)
+                .await
+                .map(Some)
         };
         match run.await {
-            Ok(result) => {
+            Ok(None) => Ok(()),
+            Ok(Some(result)) => {
+                if !self.is_leader() {
+                    return Ok(());
+                }
                 let same_conn = self
                     .link(id)
                     .and_then(|l| l.conn())
@@ -1144,6 +1309,9 @@ impl ClusterManager {
     /// `refreshGates({ skip })`: re-check every connected node's gate (after a deploy
     /// refreshed `bin/kin-slot-gate`).
     pub async fn refresh_gates(&self, skip: &[String]) {
+        if !self.is_leader() {
+            return;
+        }
         let ids: Vec<String> = self.links.lock().keys().cloned().collect();
         for id in ids.iter().filter(|i| !skip.contains(i)) {
             let _ = self.ensure_gate(id, false).await;
@@ -1153,6 +1321,9 @@ impl ClusterManager {
     /// `deferUntilExclusive('gate:<id>', …)` → call this from vm2d's `markExclusive` (the
     /// blue/green peer has exited): every gate deferred during the overlap is retried once.
     pub async fn run_deferred_gates(&self) {
+        if !self.is_leader() {
+            return;
+        }
         let ids: Vec<String> = std::mem::take(&mut *self.deferred_gates.lock())
             .into_iter()
             .collect();
@@ -1404,6 +1575,13 @@ impl ClusterManager {
         let Ok(nodes) = self.repo.list().await else {
             return;
         };
+        self.restore_slot_relays_for(&nodes).await;
+    }
+
+    async fn restore_slot_relays_for(self: &Arc<Self>, nodes: &[NodeRecord]) {
+        if !self.is_leader() {
+            return;
+        }
         for n in nodes {
             for vm in self.hooks.vms_on_node(&n.id()) {
                 if let Err(e) = self.ensure_slot_relays(&n.id(), &vm).await {
@@ -1930,7 +2108,7 @@ impl ClusterManager {
             l.stop();
         }
         if let Some(l) = self.prewarmed.lock().remove(id) {
-            l.stop();
+            l.link.stop();
         }
         if let Some(b) = self.bridges.lock().remove(id) {
             b.stop(true);
@@ -2153,6 +2331,7 @@ mod standby_promotion_tests {
 
     struct ToggleHooks {
         leader: AtomicBool,
+        overlap: AtomicBool,
         slots_by_node: BTreeMap<String, Vec<String>>,
     }
 
@@ -2163,6 +2342,10 @@ mod standby_promotion_tests {
 
         fn is_leader(&self) -> bool {
             self.leader.load(Ordering::Acquire)
+        }
+
+        fn handover_overlap(&self) -> bool {
+            self.overlap.load(Ordering::Acquire)
         }
     }
 
@@ -2204,6 +2387,7 @@ mod standby_promotion_tests {
         );
         let hooks = Arc::new(ToggleHooks {
             leader: AtomicBool::new(false),
+            overlap: AtomicBool::new(false),
             slots_by_node,
         });
         let mgr = ClusterManager::new(
@@ -2260,6 +2444,425 @@ mod standby_promotion_tests {
             assert!(ksock.exists(), "slot {slot} kernel.sock must exist");
             assert!(wsock.exists(), "slot {slot} worker.sock must exist");
         }
+
+        mgr.stop(true).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct FlakyListRepo {
+        inner: Arc<MemoryRepo>,
+        fail_remaining: std::sync::atomic::AtomicUsize,
+        list_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl NodeRepo for FlakyListRepo {
+        fn list(&self) -> crate::ssh::session::BoxFut<'_, ClusterResult<Vec<NodeRecord>>> {
+            Box::pin(async move {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                let prev = self.fail_remaining.load(Ordering::SeqCst);
+                if prev > 0 {
+                    self.fail_remaining.fetch_sub(1, Ordering::SeqCst);
+                    return Err(ClusterError::new(
+                        503,
+                        "pg_transient",
+                        "simulated transient PG error",
+                    ));
+                }
+                self.inner.list().await
+            })
+        }
+        fn get<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> crate::ssh::session::BoxFut<'a, ClusterResult<Option<NodeRecord>>> {
+            self.inner.get(id)
+        }
+        fn secrets<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> crate::ssh::session::BoxFut<'a, ClusterResult<Option<crate::repo::NodeSecrets>>>
+        {
+            self.inner.secrets(id)
+        }
+        fn find_by_endpoint<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+            user: &'a str,
+        ) -> crate::ssh::session::BoxFut<'a, ClusterResult<Option<String>>> {
+            self.inner.find_by_endpoint(host, port, user)
+        }
+        fn dependents_of<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> crate::ssh::session::BoxFut<'a, ClusterResult<Vec<String>>> {
+            self.inner.dependents_of(id)
+        }
+        fn insert<'a>(
+            &'a self,
+            spec: &'a NodeSpec,
+        ) -> crate::ssh::session::BoxFut<'a, ClusterResult<NodeRecord>> {
+            self.inner.insert(spec)
+        }
+        fn remove<'a>(&'a self, id: &'a str) -> crate::ssh::session::BoxFut<'a, ClusterResult<()>> {
+            self.inner.remove(id)
+        }
+        fn platform<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> crate::ssh::session::BoxFut<'a, ClusterResult<Option<String>>> {
+            self.inner.platform(id)
+        }
+        fn set_platform<'a>(
+            &'a self,
+            id: &'a str,
+            platform: &'a str,
+        ) -> crate::ssh::session::BoxFut<'a, ClusterResult<()>> {
+            self.inner.set_platform(id, platform)
+        }
+        fn direct_link<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> crate::ssh::session::BoxFut<'a, ClusterResult<Option<GateLink>>> {
+            self.inner.direct_link(id)
+        }
+        fn set_direct_link<'a>(
+            &'a self,
+            id: &'a str,
+            address: &'a str,
+            port: u16,
+            token: &'a str,
+        ) -> crate::ssh::session::BoxFut<'a, ClusterResult<()>> {
+            self.inner.set_direct_link(id, address, port, token)
+        }
+        fn set_direct_link_cert<'a>(
+            &'a self,
+            id: &'a str,
+            cert: Option<&'a str>,
+        ) -> crate::ssh::session::BoxFut<'a, ClusterResult<()>> {
+            self.inner.set_direct_link_cert(id, cert)
+        }
+        fn clear_direct_link<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> crate::ssh::session::BoxFut<'a, ClusterResult<()>> {
+            self.inner.clear_direct_link(id)
+        }
+        fn update<'a>(
+            &'a self,
+            id: &'a str,
+            spec: &'a NodeSpec,
+            expected_updated_at: &'a str,
+        ) -> crate::ssh::session::BoxFut<'a, ClusterResult<Option<NodeRecord>>> {
+            self.inner.update(id, spec, expected_updated_at)
+        }
+        fn update_label<'a>(
+            &'a self,
+            id: &'a str,
+            label: &'a str,
+            expected_updated_at: &'a str,
+        ) -> crate::ssh::session::BoxFut<'a, ClusterResult<Option<NodeRecord>>> {
+            self.inner.update_label(id, label, expected_updated_at)
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_2_promote_retries_transient_pg_error_single_query_and_rolls_back_on_persistent_error()
+     {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-cluster-p12-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mem = Arc::new(MemoryRepo::default());
+        mem.insert(&node_spec("node-a", 1)).await.unwrap();
+        let flaky = Arc::new(FlakyListRepo {
+            inner: mem.clone(),
+            fail_remaining: std::sync::atomic::AtomicUsize::new(2),
+            list_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut slots_by_node = BTreeMap::new();
+        slots_by_node.insert("node-a".to_owned(), vec!["slot-a1".to_owned()]);
+        let hooks = Arc::new(ToggleHooks {
+            leader: AtomicBool::new(true),
+            overlap: AtomicBool::new(false),
+            slots_by_node,
+        });
+        let mgr = ClusterManager::new(
+            flaky.clone(),
+            ManagerConfig {
+                socket_dir: tmp.clone(),
+                public_ip: "127.0.0.1".to_owned(),
+            },
+            hooks.clone(),
+        );
+        mgr.set_leader(false);
+
+        // 2 transient failures -> 3rd attempt succeeds, attaches node + slot relay,
+        // and does NOT make a redundant 4th `repo.list()` call for `restore_slot_relays_for`.
+        mgr.promote_to_leader().await.unwrap();
+        assert_eq!(flaky.list_calls.load(Ordering::SeqCst), 3);
+        assert!(mgr.link("node-a").is_some());
+        assert!(mgr.slot_relays.lock().contains_key("slot-a1"));
+        mgr.stop(true).await;
+
+        // Persistent PG outage (> 4 attempts) MUST return Err and roll back `leader` to false!
+        let persistent = Arc::new(FlakyListRepo {
+            inner: mem.clone(),
+            fail_remaining: std::sync::atomic::AtomicUsize::new(10),
+            list_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mgr2 = ClusterManager::new(
+            persistent.clone(),
+            ManagerConfig {
+                socket_dir: tmp.join("p2"),
+                public_ip: "127.0.0.1".to_owned(),
+            },
+            hooks.clone(),
+        );
+        mgr2.set_leader(false);
+        let err = mgr2.promote_to_leader().await.unwrap_err();
+        assert_eq!(err.code, "pg_transient");
+        assert!(
+            !mgr2.is_leader(),
+            "failed promotion must roll back leader flag"
+        );
+        assert!(mgr2.links.lock().is_empty());
+
+        // Self-healing health_tick: once PG recovers and node is unattached on Leader,
+        // `health_tick()` re-attaches the missing node and its slot relays.
+        persistent.fail_remaining.store(0, Ordering::SeqCst);
+        mgr2.set_leader(true);
+        mgr2.health_tick().await;
+        assert!(mgr2.link("node-a").is_some());
+        assert!(mgr2.slot_relays.lock().contains_key("slot-a1"));
+
+        mgr2.stop(true).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_3_promote_discards_stale_or_fatal_warm_links_and_adopts_unchanged() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-cluster-p13-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let repo = Arc::new(MemoryRepo::default());
+        repo.insert(&node_spec("node-same", 1)).await.unwrap();
+        let edited_rec = repo.insert(&node_spec("node-edited", 2)).await.unwrap();
+        repo.insert(&node_spec("node-fatal", 3)).await.unwrap();
+
+        let hooks = Arc::new(ToggleHooks {
+            leader: AtomicBool::new(false),
+            overlap: AtomicBool::new(false),
+            slots_by_node: BTreeMap::new(),
+        });
+        let mgr = ClusterManager::new(
+            repo.clone(),
+            ManagerConfig {
+                socket_dir: tmp.clone(),
+                public_ip: "127.0.0.1".to_owned(),
+            },
+            hooks.clone(),
+        );
+        mgr.set_leader(false);
+
+        mgr.prewarm_links().await.unwrap();
+        let warm_same = mgr.prewarmed.lock().get("node-same").unwrap().link.clone();
+        let warm_edited = mgr
+            .prewarmed
+            .lock()
+            .get("node-edited")
+            .unwrap()
+            .link
+            .clone();
+
+        // Replace `node-fatal`'s warm link with a deterministic fatal-auth link (`LinkState::Error`).
+        let fatal_fp = mgr
+            .prewarmed
+            .lock()
+            .get("node-fatal")
+            .unwrap()
+            .fingerprint
+            .clone();
+        let fatal_link = SshLink::new(
+            "node-fatal",
+            Arc::new(|| -> ConnectFut {
+                Box::pin(async {
+                    Err(ClusterError::new(
+                        401,
+                        "auth_failed",
+                        "simulated fatal auth error",
+                    ))
+                })
+            }),
+            mgr.clock.clone(),
+        );
+        fatal_link.start();
+        for _ in 0..40 {
+            if fatal_link.state() == LinkState::Error {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fatal_link.state(), LinkState::Error);
+        if let Some(old) = mgr.prewarmed.lock().insert(
+            "node-fatal".to_owned(),
+            PrewarmedLink {
+                link: fatal_link.clone(),
+                fingerprint: fatal_fp,
+            },
+        ) {
+            old.link.stop();
+        }
+
+        // Edit `node-edited` password in PG while Standby is warm.
+        let mut updated_spec = node_spec("node-edited", 2);
+        updated_spec.password = Some("rotated-secret".to_owned());
+        repo.update("node-edited", &updated_spec, &edited_rec.updated_at())
+            .await
+            .unwrap()
+            .expect("node-edited update must succeed");
+
+        // Promote to Leader!
+        hooks.leader.store(true, Ordering::Release);
+        mgr.promote_to_leader().await.unwrap();
+
+        let live_same = mgr.link("node-same").unwrap();
+        let live_edited = mgr.link("node-edited").unwrap();
+        let live_fatal = mgr.link("node-fatal").unwrap();
+
+        assert!(
+            Arc::ptr_eq(&warm_same, &live_same),
+            "unchanged warm link must be adopted without redialing"
+        );
+        assert!(
+            !Arc::ptr_eq(&warm_edited, &live_edited),
+            "edited node credentials must invalidate warm link and redial fresh"
+        );
+        assert!(
+            !Arc::ptr_eq(&fatal_link, &live_fatal),
+            "warm link in fatal LinkState::Error must be discarded and redialed fresh on promotion"
+        );
+
+        mgr.stop(true).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_1_demoted_standby_skips_ensure_gate_and_run_deferred_gates() {
+        struct CountingSession {
+            execs: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl SshSession for CountingSession {
+            fn conn_id(&self) -> u64 {
+                42
+            }
+            fn exec(
+                &self,
+                _cmd: &str,
+            ) -> crate::ssh::session::BoxFut<
+                '_,
+                Result<crate::ssh::session::ExecChannel, crate::error::SshError>,
+            > {
+                self.execs.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err(crate::error::SshError::new("unexpected_exec")) })
+            }
+            fn streamlocal(
+                &self,
+                _socket_path: &str,
+            ) -> crate::ssh::session::BoxFut<'_, Result<BoxIo, crate::error::SshError>>
+            {
+                Box::pin(async { Err(crate::error::SshError::new("unexpected_streamlocal")) })
+            }
+            fn direct_tcpip(
+                &self,
+                _host: &str,
+                _port: u16,
+            ) -> crate::ssh::session::BoxFut<'_, Result<BoxIo, crate::error::SshError>>
+            {
+                Box::pin(async { Err(crate::error::SshError::new("unexpected_tcpip")) })
+            }
+            fn sftp(
+                &self,
+            ) -> crate::ssh::session::BoxFut<
+                '_,
+                Result<Arc<dyn crate::ssh::sftp::Sftp>, crate::error::SshError>,
+            > {
+                Box::pin(async { Err(crate::error::SshError::new("unexpected_sftp")) })
+            }
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn closed(&self) -> crate::ssh::session::BoxFut<'_, ()> {
+                Box::pin(std::future::pending())
+            }
+            fn close(&self) {}
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-cluster-p11-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let repo = Arc::new(MemoryRepo::default());
+        repo.insert(&node_spec("node-gate", 1)).await.unwrap();
+        repo.set_direct_link("node-gate", "127.0.0.1", 19443, "tok-gate")
+            .await
+            .unwrap();
+
+        let hooks = Arc::new(ToggleHooks {
+            leader: AtomicBool::new(false),
+            overlap: AtomicBool::new(true),
+            slots_by_node: BTreeMap::new(),
+        });
+        let mgr = ClusterManager::new(
+            repo,
+            ManagerConfig {
+                socket_dir: tmp.clone(),
+                public_ip: "127.0.0.1".to_owned(),
+            },
+            hooks.clone(),
+        );
+        mgr.set_leader(false);
+        let execs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        mgr.install_test_link(
+            "node-gate",
+            Arc::new(CountingSession {
+                execs: execs.clone(),
+            }),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        mgr.deferred_gates.lock().insert("node-gate".to_owned());
+
+        // While Standby / demoted, neither `ensure_gate` nor `run_deferred_gates` may touch SSH!
+        assert!(mgr.ensure_gate("node-gate", false).await.is_ok());
+        mgr.run_deferred_gates().await;
+        assert_eq!(
+            execs.load(Ordering::SeqCst),
+            0,
+            "demoted Standby must perform zero remote gate SSH operations"
+        );
+        assert!(
+            mgr.deferred_gate_ids().contains(&"node-gate".to_owned()),
+            "demoted run_deferred_gates must not discard deferred queue"
+        );
 
         mgr.stop(true).await;
         let _ = std::fs::remove_dir_all(&tmp);

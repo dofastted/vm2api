@@ -187,6 +187,32 @@ fn read_log_tail_since(log_path: &Path, start_offset: u64) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+/// Classify a premature `kin-codex-kernel` exit from its newly written log tail into a small
+/// fixed set of safe diagnostic codes. Raw kernel stdout/stderr lines are NEVER surfaced to
+/// callers, HTTP diagnostics, or `last_error` metrics so sensitive output cannot leak.
+fn classify_kernel_premature_exit(log_tail: Option<&str>) -> &'static str {
+    let Some(raw) = log_tail else {
+        return "exited_prematurely";
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("owned by another process") {
+        "socket_owned_by_another_process"
+    } else if lower.contains("socket is listening") || lower.contains("address already in use") {
+        "socket_already_listening"
+    } else if lower.contains("socket path") || lower.contains("sun_path") {
+        "invalid_socket_path"
+    } else if lower.contains("invalid config")
+        || lower.contains("config")
+        || lower.contains("parse")
+    {
+        "config_error"
+    } else if lower.contains("bind") || lower.contains("permission denied") {
+        "bind_failed"
+    } else {
+        "exited_prematurely"
+    }
+}
+
 /// Inspect `<sock_path>` stat `(dev, ino)` for CAS unlink protection.
 fn socket_stat_key(path: &Path) -> Option<(u64, u64)> {
     let meta = fs::symlink_metadata(path).ok()?;
@@ -1607,13 +1633,16 @@ impl CodexKernelSupervisor {
             if let Ok(Some(status)) = child.try_wait() {
                 self.stats.shared_failures.fetch_add(1, Ordering::Relaxed);
                 let detail = read_log_tail_since(&paths.log_path, log_offset);
-                let msg = match detail {
-                    Some(ref line) => {
-                        format!("shared kin-codex-kernel exited prematurely: {status} ({line})")
-                    }
-                    None => format!("shared kin-codex-kernel exited prematurely: {status}"),
-                };
-                warn!(pid, status = %status, detail = ?detail, "shared kin-codex-kernel exited prematurely");
+                let reason = classify_kernel_premature_exit(detail.as_deref());
+                let msg =
+                    format!("shared kin-codex-kernel exited prematurely: {reason} ({status})");
+                warn!(
+                    pid,
+                    status = %status,
+                    reason,
+                    log_path = %paths.log_path.display(),
+                    "shared kin-codex-kernel exited prematurely"
+                );
                 self.shared.lock().last_error = Some(msg.clone());
                 return Err(msg);
             }
@@ -2779,8 +2808,8 @@ impl CodexKernelSupervisor {
                 }
                 let transient_peer_exit = result.error.as_deref().is_some_and(|e| {
                     e.contains("still held by an active peer")
-                        || e.contains("owned by another process")
-                        || e.contains("socket is listening")
+                        || e.contains("socket_owned_by_another_process")
+                        || e.contains("socket_already_listening")
                 });
                 if !transient_peer_exit || self.shutting_down.load(Ordering::Relaxed) {
                     break;

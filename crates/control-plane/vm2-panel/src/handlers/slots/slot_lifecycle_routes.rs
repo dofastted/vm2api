@@ -489,7 +489,7 @@ pub async fn lifecycle_reconcile_get(
     if query_param(&meta.search, "run").as_deref() == Some("1") {
         let rec = b.reconciler.clone();
         tokio::spawn(async move {
-            let _ = rec.scan_once().await;
+            let _ = rec.scan_once_guarded().await;
         });
         return json(
             StatusCode::ACCEPTED,
@@ -1313,21 +1313,36 @@ mod p1_3_and_p2_2_archive_http_tests {
         .await;
         assert_eq!(st, StatusCode::ACCEPTED, "expected 202 for ?run=1: {doc}");
         assert_eq!(doc["data"]["running"], json!(true));
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        let fresh_rec = SlotReconciler::new(
-            settings.clone(),
-            judge,
-            Arc::new(H1HttpReconcileRt {
-                archive_root: slot_archive_root(&data_dir),
-                now_ms,
-            }),
-            Arc::new(move || now_ms),
-        )
-        .with_data_dir(data_dir.clone());
-        let (reloaded, _, _) = fresh_rec.read_last();
-        assert!(
-            reloaded.is_some(),
-            "fresh SlotReconciler after restart must read persisted last.json"
+        let mut reloaded = None;
+        for _ in 0..40 {
+            let fresh_rec = SlotReconciler::new(
+                settings.clone(),
+                judge.clone(),
+                Arc::new(H1HttpReconcileRt {
+                    archive_root: slot_archive_root(&data_dir),
+                    now_ms,
+                }),
+                Arc::new(move || now_ms),
+            )
+            .with_data_dir(data_dir.clone());
+            let (cand, _, _) = fresh_rec.read_last();
+            if cand
+                .as_ref()
+                .is_some_and(|v| v.pointer("/totals/vms") == Some(&json!(1)))
+            {
+                reloaded = cand;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let reloaded = reloaded.expect(
+            "fresh SlotReconciler after ?run=1 must read newly persisted last.json (updated totals.vms=1)",
+        );
+        assert_eq!(reloaded["totals"]["vms"], json!(1));
+        assert_eq!(
+            reloaded["generated_at"],
+            json!(crate::jscompat_local::iso_from_ms(now_ms)),
+            "persisted last.json generated_at must advance from seeded Node snapshot"
         );
 
         // 3-11. Exercise EVERY remaining `/api/panel/lifecycle/*` route for full route parity.

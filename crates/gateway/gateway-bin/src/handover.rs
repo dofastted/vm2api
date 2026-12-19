@@ -804,7 +804,7 @@ impl HandoverCoordinator {
         engine: Option<&Arc<SchedulerEngine>>,
         scheduler_store: Option<&Arc<SchedulerPersistenceStore>>,
     ) -> bool {
-        self.handle_sigusr2_bluegreen(node, engine, scheduler_store, &[], None, async {})
+        self.handle_sigusr2_bluegreen(node, engine, scheduler_store, &[], None, async { Ok(()) })
             .await
     }
 
@@ -822,7 +822,7 @@ impl HandoverCoordinator {
         promote_control_plane: PFut,
     ) -> bool
     where
-        PFut: Future<Output = ()>,
+        PFut: Future<Output = Result<(), String>>,
     {
         if self.role() != GatewayRole::Standby {
             return false;
@@ -917,11 +917,23 @@ impl HandoverCoordinator {
         }
         self.set_role(GatewayRole::Leader);
         if self.bluegreen_enabled && node.is_none() {
-            self.start_load_reader(on_peer_gone);
             self.events
                 .stdout(&events::standby_activate("SIGUSR2", activation_tasks));
         }
-        promote_control_plane.await;
+        if let Err(err) = promote_control_plane.await {
+            warn!(error = %err, "control-plane promotion failed on SIGUSR2; aborting standby activation");
+            self.set_role(GatewayRole::Standby);
+            if let Some(eng) = engine {
+                eng.set_role(Role::Standby);
+            }
+            #[cfg(unix)]
+            let _ = self.unlock_bootstrap_fd();
+            self.events.stderr(&events::standby_activate_failed(&err));
+            return false;
+        }
+        if self.bluegreen_enabled && node.is_none() {
+            self.start_load_reader(on_peer_gone);
+        }
         self.events.stdout(&events::standby_activated());
         true
     }
@@ -1841,6 +1853,56 @@ mod tests {
             )
             .await;
         assert_eq!(codex_calls.load(Ordering::Acquire), 3);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_2_sigusr2_control_plane_promotion_failure_aborts_and_unlocks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-handover-p12-fail-{}-{}",
+            std::process::id(),
+            vm2_jscompat::time::now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let engine = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        engine.set_role(Role::Standby);
+        let coord =
+            HandoverCoordinator::with_options(GatewayRole::Standby, None, tmp.clone(), true, 100);
+        let promoted = coord
+            .handle_sigusr2_bluegreen(
+                None,
+                Some(&engine),
+                None,
+                &["cluster".to_owned()],
+                None,
+                async { Err("cluster promotion failed: simulated pg error".to_owned()) },
+            )
+            .await;
+        assert!(
+            !promoted,
+            "SIGUSR2 must abort and never emit standby-activated when control-plane promotion fails"
+        );
+        assert_eq!(coord.role(), GatewayRole::Standby);
+        assert_eq!(engine.role(), Role::Standby);
+
+        // Lock fd must have been unlocked so another peer or retry can acquire it immediately.
+        #[cfg(unix)]
+        {
+            let other = HandoverCoordinator::with_options(
+                GatewayRole::Standby,
+                None,
+                tmp.clone(),
+                true,
+                100,
+            );
+            assert!(
+                other.try_acquire_leader_lock().unwrap(),
+                "failed control-plane promotion must release bootstrap flock"
+            );
+            let _ = other.unlock_bootstrap_fd();
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

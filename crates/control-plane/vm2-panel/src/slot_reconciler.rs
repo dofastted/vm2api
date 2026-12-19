@@ -26,13 +26,246 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const CONFIRM_AGE_MS: i64 = 10 * 60 * 1000;
 pub const DRAIN_MAX_ROUNDS: usize = 30;
 const HOUR_MS: i64 = 60 * 60 * 1000;
+const MAX_LAST_REPORT_BYTES: u64 = 4 * 1024 * 1024;
+
+static LAST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct RunningGuard<'a>(&'a AtomicBool);
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Validate that a JSON payload loaded from `<data_dir>/slot-inventory/last.json` matches the
+/// slot inventory report contract (both Node `slot-inventory-runner.mjs` and Rust `scan_once`).
+/// Rejects arbitrary non-report JSON objects so untrusted/unexpected files are never surfaced.
+fn is_valid_inventory_report(v: &Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    let version_ok = obj
+        .get("version")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n >= 1);
+    let generated_ok = obj
+        .get("generated_at")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let totals_ok = obj.get("totals").is_some_and(Value::is_object);
+    let items_ok = obj.get("items").is_some_and(Value::is_array);
+    version_ok && generated_ok && totals_ok && items_ok
+}
+
+#[cfg(unix)]
+mod safe_inventory_io {
+    use super::*;
+    use std::ffi::CString;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    fn cstr_path(p: &Path) -> std::io::Result<CString> {
+        CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul byte in path"))
+    }
+
+    fn cstr_name(name: &str) -> std::io::Result<CString> {
+        CString::new(name.as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul byte in name"))
+    }
+
+    /// Open `<data_dir>/slot-inventory` without following symlinks on either `data_dir` or
+    /// `slot-inventory`. When `create` is true, creates `slot-inventory` via `mkdirat` and sets
+    /// mode `0700` via `fchmod` on the verified directory FD (never path-based `chmod`).
+    fn open_inventory_dir(data_dir: &Path, create: bool) -> std::io::Result<OwnedFd> {
+        let data_c = cstr_path(data_dir)?;
+        let data_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `data_c` is a valid NUL-terminated path and flags do not require a mode arg.
+        let data_raw = unsafe { libc::open(data_c.as_ptr(), data_flags) };
+        if data_raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `data_raw` is a freshly opened valid FD owned exclusively here.
+        let data_fd = unsafe { OwnedFd::from_raw_fd(data_raw) };
+
+        let inv_name = cstr_name("slot-inventory")?;
+        if create {
+            // SAFETY: `data_fd` is a valid directory FD and `inv_name` is a single component.
+            let mk = unsafe {
+                libc::mkdirat(
+                    data_fd.as_raw_fd(),
+                    inv_name.as_ptr(),
+                    0o700 as libc::mode_t,
+                )
+            };
+            if mk < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EEXIST) {
+                    return Err(err);
+                }
+            }
+        }
+
+        // SAFETY: `data_fd` is a valid directory FD; `O_NOFOLLOW | O_DIRECTORY` refuses symlinks.
+        let dir_raw = unsafe { libc::openat(data_fd.as_raw_fd(), inv_name.as_ptr(), data_flags) };
+        if dir_raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `dir_raw` is a freshly opened valid FD owned exclusively here.
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir_fd` is a valid open FD.
+        if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut st) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "slot-inventory is not a directory",
+            ));
+        }
+        if create {
+            // SAFETY: `dir_fd` is verified as a real non-symlink directory FD.
+            let _ = unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700 as libc::mode_t) };
+        }
+        Ok(dir_fd)
+    }
+
+    pub(super) fn read_last_json(data_dir: &Path) -> Option<Value> {
+        let dir_fd = open_inventory_dir(data_dir, false).ok()?;
+        let name = cstr_name("last.json").ok()?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: `dir_fd` is a verified directory FD; `O_NOFOLLOW | O_NONBLOCK` prevents
+        // following symlinks or blocking on a FIFO.
+        let raw = unsafe { libc::openat(dir_fd.as_raw_fd(), name.as_ptr(), flags) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: `raw` is a freshly opened FD owned exclusively by `file`.
+        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+        let meta = file.metadata().ok()?;
+        if !meta.file_type().is_file() || meta.len() > MAX_LAST_REPORT_BYTES {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(meta.len().min(64 * 1024) as usize);
+        file.take(MAX_LAST_REPORT_BYTES + 1)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if (buf.len() as u64) > MAX_LAST_REPORT_BYTES {
+            return None;
+        }
+        let val = serde_json::from_slice::<Value>(&buf).ok()?;
+        is_valid_inventory_report(&val).then_some(val)
+    }
+
+    pub(super) fn write_last_json(
+        data_dir: &Path,
+        bytes: &[u8],
+        leader_check: &dyn Fn() -> bool,
+    ) -> std::io::Result<()> {
+        if !leader_check() {
+            return Ok(());
+        }
+        let dir_fd = open_inventory_dir(data_dir, true)?;
+        let target = cstr_name("last.json")?;
+
+        // Refuse to replace or touch an existing non-regular entry (symlink, FIFO, dir) at `last.json`.
+        let mut target_st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir_fd` is a verified directory FD and `AT_SYMLINK_NOFOLLOW` inspects the entry itself.
+        let stat_rc = unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                target.as_ptr(),
+                &mut target_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc == 0 && (target_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to overwrite non-regular last.json",
+            ));
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = LAST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".last.json.tmp.{}.{}.{}", std::process::id(), nanos, seq);
+        let tmp_c = cstr_name(&tmp_name)?;
+
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `dir_fd` is a verified directory FD; `O_CREAT | O_EXCL | O_NOFOLLOW` guarantees
+        // exclusive creation of a brand-new regular file without following any symlink.
+        let tmp_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                flags,
+                0o600 as libc::c_uint,
+            )
+        };
+        if tmp_raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `tmp_raw` is a freshly created FD owned exclusively by `tmp_file`.
+        let mut tmp_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(tmp_raw) });
+        let write_res = (|| -> std::io::Result<()> {
+            // SAFETY: `tmp_file` is our exclusively created regular file FD.
+            let _ = unsafe { libc::fchmod(tmp_file.as_raw_fd(), 0o600 as libc::mode_t) };
+            tmp_file.write_all(bytes)?;
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+        drop(tmp_file);
+        if let Err(e) = write_res {
+            // SAFETY: best-effort cleanup of our own unique temp file inside `dir_fd`.
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0);
+            }
+            return Err(e);
+        }
+
+        // Re-check leadership fence immediately before atomic publication so a color demoted
+        // mid-scan NEVER overwrites the new Leader's `last.json`.
+        if !leader_check() {
+            // SAFETY: discard temp file without publishing after demotion.
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0);
+            }
+            return Ok(());
+        }
+
+        // SAFETY: both entries are single filenames anchored in verified `dir_fd`.
+        if unsafe {
+            libc::renameat(
+                dir_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                dir_fd.as_raw_fd(),
+                target.as_ptr(),
+            )
+        } < 0
+        {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+}
 
 /// Exact set of Node autofixable check classes (`E1` is NEVER in this set).
 pub const AUTOFIX_CLASSES: &[&str] = &["A1", "A2", "A2_full", "B4", "C2", "D1", "D3", "H1"];
@@ -159,7 +392,9 @@ pub struct SlotReconciler {
     judge: Arc<SlotJudge>,
     runtime: Arc<dyn SlotReconcileRuntime>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    leader_check: Arc<dyn Fn() -> bool + Send + Sync>,
     data_dir: Option<PathBuf>,
+    publish_lock: Mutex<()>,
     running: AtomicBool,
     inner: Mutex<ReconcilerInner>,
 }
@@ -176,7 +411,9 @@ impl SlotReconciler {
             judge,
             runtime,
             clock,
+            leader_check: Arc::new(|| true),
             data_dir: None,
+            publish_lock: Mutex::new(()),
             running: AtomicBool::new(false),
             inner: Mutex::new(ReconcilerInner::default()),
         }
@@ -190,44 +427,75 @@ impl SlotReconciler {
         self
     }
 
-    fn last_report_path(&self) -> Option<PathBuf> {
-        self.data_dir
-            .as_ref()
-            .map(|d| d.join("slot-inventory").join("last.json"))
+    /// Attach a leadership fence checked immediately before persisting `slot-inventory/last.json`
+    /// so a demoted Standby color can never overwrite the active Leader's persisted inventory.
+    pub fn with_leader_check(mut self, check: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.leader_check = check;
+        self
     }
 
     fn persist_last_report(&self, report: &Value) {
-        let Some(path) = self.last_report_path() else {
+        let Some(data_dir) = self.data_dir.as_ref() else {
             return;
         };
-        let Some(parent) = path.parent() else {
+        if !(self.leader_check)() {
             return;
-        };
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            tracing::warn!(error = %e, "[slot-reconciler] failed to create slot-inventory dir");
-            return;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
         let Ok(bytes) = serde_json::to_vec(report) else {
             return;
         };
-        let tmp = parent.join(format!("last.json.tmp.{}", std::process::id()));
-        if let Err(e) = std::fs::write(&tmp, &bytes) {
-            tracing::warn!(error = %e, "[slot-reconciler] failed to write last.json.tmp");
+        let _pub_guard = self.publish_lock.lock();
+        if !(self.leader_check)() {
             return;
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            if let Err(e) =
+                safe_inventory_io::write_last_json(data_dir, &bytes, self.leader_check.as_ref())
+            {
+                tracing::warn!(error = %e, "[slot-reconciler] failed to persist last.json safely");
+            }
         }
-        if let Err(e) = std::fs::rename(&tmp, &path) {
-            let _ = std::fs::remove_file(&tmp);
-            tracing::warn!(error = %e, "[slot-reconciler] failed to rename last.json");
+        #[cfg(not(unix))]
+        {
+            let parent = data_dir.join("slot-inventory");
+            if let Err(e) = std::fs::create_dir_all(&parent) {
+                tracing::warn!(error = %e, "[slot-reconciler] failed to create slot-inventory dir");
+                return;
+            }
+            let seq = LAST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!(".last.json.tmp.{}.{seq}", std::process::id()));
+            if let Err(e) = std::fs::write(&tmp, &bytes) {
+                tracing::warn!(error = %e, "[slot-reconciler] failed to write last.json.tmp");
+                return;
+            }
+            if !(self.leader_check)() {
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
+            if let Err(e) = std::fs::rename(&tmp, parent.join("last.json")) {
+                let _ = std::fs::remove_file(&tmp);
+                tracing::warn!(error = %e, "[slot-reconciler] failed to rename last.json");
+            }
+        }
+    }
+
+    fn read_last_from_disk(&self) -> Option<Value> {
+        let data_dir = self.data_dir.as_ref()?;
+        #[cfg(unix)]
+        {
+            safe_inventory_io::read_last_json(data_dir)
+        }
+        #[cfg(not(unix))]
+        {
+            let path = data_dir.join("slot-inventory").join("last.json");
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if !meta.file_type().is_file() || meta.len() > MAX_LAST_REPORT_BYTES {
+                return None;
+            }
+            let bytes = std::fs::read(&path).ok()?;
+            let val = serde_json::from_slice::<Value>(&bytes).ok()?;
+            is_valid_inventory_report(&val).then_some(val)
         }
     }
 
@@ -240,11 +508,7 @@ impl SlotReconciler {
             let g = self.inner.lock();
             (g.last_report.clone(), g.last_error.clone())
         };
-        let report = in_mem.or_else(|| {
-            let path = self.last_report_path()?;
-            let bytes = std::fs::read(&path).ok()?;
-            serde_json::from_slice::<Value>(&bytes).ok()
-        });
+        let report = in_mem.or_else(|| self.read_last_from_disk());
         (report, self.is_running(), last_err)
     }
 
@@ -440,18 +704,26 @@ impl SlotReconciler {
         Ok(report)
     }
 
+    /// Run a read-only inventory scan guarded by the same single-flight `running` lock as
+    /// `run_now()` (used by `GET /api/panel/lifecycle/reconcile?run=1` so concurrent `?run=1`
+    /// requests and scheduled/fix runs never race on `last.json` publication).
+    pub async fn scan_once_guarded(&self) -> Result<Value, String> {
+        if self.running.swap(true, Ordering::AcqRel) {
+            return Err("reconciler_already_running".into());
+        }
+        let _guard = RunningGuard(&self.running);
+        let res = self.scan_once().await;
+        if let Err(ref e) = res {
+            tracing::warn!(error = %e, "[slot-reconciler] guarded scan failed");
+            self.inner.lock().last_error = Some(sanitize_error_for_http(e));
+        }
+        res
+    }
+
     /// Run a scan + bounded autofix (background leader tick) or explicit drain (`explicit_classes`).
     pub async fn run_now(&self, explicit_classes: Option<Vec<String>>) -> Result<Value, String> {
         if self.running.swap(true, Ordering::AcqRel) {
             return Err("reconciler_already_running".into());
-        }
-        // P1-2: RAII guard ensures `running` is ALWAYS cleared on normal return, error return,
-        // future cancellation, or panic unwind so the reconciler can never wedge.
-        struct RunningGuard<'a>(&'a AtomicBool);
-        impl Drop for RunningGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
         }
         let _guard = RunningGuard(&self.running);
         let res = self.run_inner(explicit_classes).await;
@@ -1326,6 +1598,223 @@ mod p1_4_d3_reconciler_tests {
             json!(["archive_remove_failed:vm-B-1000"])
         );
         assert_eq!(r_persist["reconcile"]["error_count"], json!(1));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn p1_4_and_p2_1_inventory_io_rejects_symlinks_non_reports_concurrent_runs_and_demoted_writes()
+     {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::AtomicUsize;
+
+        struct SlowCountRuntime {
+            scans: Arc<AtomicUsize>,
+            delay_ms: u64,
+            total_slots: usize,
+        }
+        #[async_trait]
+        impl SlotReconcileRuntime for SlowCountRuntime {
+            async fn scan_inventory(&self) -> Result<(usize, Vec<Value>), String> {
+                self.scans.fetch_add(1, Ordering::SeqCst);
+                if self.delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+                }
+                Ok((self.total_slots, Vec::new()))
+            }
+            async fn fix_item(&self, _item: &Value) -> Result<Value, String> {
+                Ok(json!({ "fixed": false }))
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-reconcile-p14-p21-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettings::default());
+        let judge = Arc::new(SlotJudge::new(
+            lc,
+            settings.clone(),
+            Arc::new(NoopJudgeRt),
+            None,
+        ));
+
+        // 1. Symlinked `slot-inventory` parent dir MUST NOT be followed for read or write!
+        let outside = tmp.join("outside-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        let valid_report = json!({
+            "version": 2,
+            "generated_at": "2026-04-17T08:00:00.000Z",
+            "totals": { "vms": 99 },
+            "items": []
+        });
+        std::fs::write(
+            outside.join("last.json"),
+            serde_json::to_vec(&valid_report).unwrap(),
+        )
+        .unwrap();
+        let sym_data = tmp.join("data-symdir");
+        std::fs::create_dir_all(&sym_data).unwrap();
+        symlink(&outside, sym_data.join("slot-inventory")).unwrap();
+
+        let rec_sym = SlotReconciler::new(
+            settings.clone(),
+            judge.clone(),
+            Arc::new(SlowCountRuntime {
+                scans: Arc::new(AtomicUsize::new(0)),
+                delay_ms: 0,
+                total_slots: 7,
+            }),
+            Arc::new(|| 1_800_000_000_000),
+        )
+        .with_data_dir(sym_data.clone());
+        assert!(
+            rec_sym.read_last().0.is_none(),
+            "P1-4: must refuse reading through symlinked slot-inventory dir"
+        );
+        let _ = rec_sym.scan_once().await.unwrap();
+        let outside_after: Value =
+            serde_json::from_slice(&std::fs::read(outside.join("last.json")).unwrap()).unwrap();
+        assert_eq!(
+            outside_after["totals"]["vms"],
+            json!(99),
+            "P1-4: must NOT write through symlinked slot-inventory dir"
+        );
+
+        // 2. Symlinked `last.json` MUST NOT be read or overwritten!
+        let sym_file_data = tmp.join("data-symfile");
+        std::fs::create_dir_all(sym_file_data.join("slot-inventory")).unwrap();
+        let secret_target = tmp.join("secret-target.json");
+        std::fs::write(&secret_target, serde_json::to_vec(&valid_report).unwrap()).unwrap();
+        symlink(
+            &secret_target,
+            sym_file_data.join("slot-inventory/last.json"),
+        )
+        .unwrap();
+        let rec_symfile = SlotReconciler::new(
+            settings.clone(),
+            judge.clone(),
+            Arc::new(SlowCountRuntime {
+                scans: Arc::new(AtomicUsize::new(0)),
+                delay_ms: 0,
+                total_slots: 12,
+            }),
+            Arc::new(|| 1_800_000_000_000),
+        )
+        .with_data_dir(sym_file_data.clone());
+        assert!(
+            rec_symfile.read_last().0.is_none(),
+            "P1-4: must refuse reading symlinked last.json"
+        );
+        let _ = rec_symfile.scan_once().await.unwrap();
+        let secret_after: Value =
+            serde_json::from_slice(&std::fs::read(&secret_target).unwrap()).unwrap();
+        assert_eq!(
+            secret_after["totals"]["vms"],
+            json!(99),
+            "P1-4: must NOT overwrite target of symlinked last.json"
+        );
+
+        // 3. Non-report JSON shape MUST be rejected by `read_last()`.
+        let bad_shape_data = tmp.join("data-badshape");
+        std::fs::create_dir_all(bad_shape_data.join("slot-inventory")).unwrap();
+        std::fs::write(
+            bad_shape_data.join("slot-inventory/last.json"),
+            br#"{"secret":"do-not-expose"}"#,
+        )
+        .unwrap();
+        let rec_bad = SlotReconciler::new(
+            settings.clone(),
+            judge.clone(),
+            Arc::new(SlowCountRuntime {
+                scans: Arc::new(AtomicUsize::new(0)),
+                delay_ms: 0,
+                total_slots: 1,
+            }),
+            Arc::new(|| 1_800_000_000_000),
+        )
+        .with_data_dir(bad_shape_data.clone());
+        assert!(
+            rec_bad.read_last().0.is_none(),
+            "P1-4: non-report JSON must be rejected"
+        );
+
+        // 4. P2-1: `scan_once_guarded` enforces single-flight `running` guard (no concurrent publish race).
+        let live_data = tmp.join("data-live");
+        std::fs::create_dir_all(&live_data).unwrap();
+        let leader = Arc::new(AtomicBool::new(true));
+        let leader_ref = Arc::clone(&leader);
+        let scans = Arc::new(AtomicUsize::new(0));
+        let rec_live = Arc::new(
+            SlotReconciler::new(
+                settings.clone(),
+                judge.clone(),
+                Arc::new(SlowCountRuntime {
+                    scans: Arc::clone(&scans),
+                    delay_ms: 80,
+                    total_slots: 42,
+                }),
+                Arc::new(|| 1_800_000_000_000),
+            )
+            .with_data_dir(live_data.clone())
+            .with_leader_check(Arc::new(move || leader_ref.load(Ordering::Acquire))),
+        );
+        let r_a = Arc::clone(&rec_live);
+        let r_b = Arc::clone(&rec_live);
+        let (res_a, res_b) = tokio::join!(r_a.scan_once_guarded(), r_b.scan_once_guarded());
+        let ok_count = usize::from(res_a.is_ok()) + usize::from(res_b.is_ok());
+        let busy_count = usize::from(
+            res_a.as_ref().err().map(String::as_str) == Some("reconciler_already_running"),
+        ) + usize::from(
+            res_b.as_ref().err().map(String::as_str) == Some("reconciler_already_running"),
+        );
+        assert_eq!(
+            ok_count, 1,
+            "exactly one concurrent scan_once_guarded may run"
+        );
+        assert_eq!(
+            busy_count, 1,
+            "second concurrent scan_once_guarded must fail fast with reconciler_already_running"
+        );
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+
+        let disk_after_leader: Value = serde_json::from_slice(
+            &std::fs::read(live_data.join("slot-inventory/last.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disk_after_leader["totals"]["vms"], json!(42));
+
+        // 5. P2-1: Demoted Standby (`leader == false`) MUST NOT overwrite `last.json` on disk!
+        leader.store(false, Ordering::Release);
+        let rec_demoted = SlotReconciler::new(
+            settings,
+            judge,
+            Arc::new(SlowCountRuntime {
+                scans: Arc::new(AtomicUsize::new(0)),
+                delay_ms: 0,
+                total_slots: 3,
+            }),
+            Arc::new(|| 1_800_000_999_000),
+        )
+        .with_data_dir(live_data.clone())
+        .with_leader_check(Arc::new(move || leader.load(Ordering::Acquire)));
+        let _ = rec_demoted.scan_once_guarded().await.unwrap();
+        let disk_after_demoted: Value = serde_json::from_slice(
+            &std::fs::read(live_data.join("slot-inventory/last.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            disk_after_demoted["totals"]["vms"],
+            json!(42),
+            "P2-1: demoted color must NEVER overwrite active leader's last.json"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

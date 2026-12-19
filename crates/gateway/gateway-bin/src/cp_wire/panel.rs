@@ -1382,6 +1382,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         i.p6r.clone(),
         i.store.clone(),
         i.engine.clone(),
+        i.role.clone(),
         i.data_dir.clone(),
     ))
     .build();
