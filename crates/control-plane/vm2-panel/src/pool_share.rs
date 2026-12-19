@@ -42,7 +42,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex as AsyncMutex;
@@ -676,13 +676,20 @@ pub struct PoolShareState {
     scope_loaded_at_ms: AtomicI64,
     /// Single-flight flag preventing concurrent background SSE scope refreshes.
     scope_refreshing: AtomicBool,
+    /// Consecutive scope refresh failure count for bounded exponential backoff (`P1-7 / N3`).
+    scope_fail_streak: AtomicU32,
+    /// Earliest timestamp (`ms`) when the next background scope refresh may run after failure (`P1-7 / N3`).
+    scope_next_retry_at_ms: AtomicI64,
     /// `true` while a peer/local scope invalidation has not yet committed a fresh reload (`P1-J`).
     /// While `true`, viewer SSE streams are suspended fail-closed (never serving old live IDs).
     scope_dirty: AtomicBool,
-    /// `true` while a peer `revoke-all` invalidation or failed cutoff DB read has not yet
-    /// completed a clean cutoff reload (`P1-J`). While `true`, stateless viewer SSE streams are
-    /// suspended fail-closed and bounded retries keep running until DB read succeeds.
-    cutoff_dirty: AtomicBool,
+    /// Monotonic cutoff invalidation generation (`P1-5 / P1-J`): bumped on every peer `revoke-all`
+    /// notification or failed cutoff DB read. A cutoff read started at `gen_before` may ONLY
+    /// clear suspension when `cutoff_clean_gen` catches up to `cutoff_gen`!
+    cutoff_gen: AtomicU64,
+    /// Highest `cutoff_gen` for which a cutoff DB read has succeeded (`cutoff_clean_gen < cutoff_gen`
+    /// means cutoff is dirty/suspended fail-closed).
+    cutoff_clean_gen: AtomicU64,
     /// Single-flight flag preventing overlapping cutoff retry loops (`P1-J`).
     cutoff_retrying: AtomicBool,
     /// Live visible VM IDs for active `pool_viewer` SSE subscribers (updated on scope load &
@@ -713,16 +720,31 @@ impl PoolShareState {
         self.scope_dirty.load(Ordering::Acquire)
     }
 
+    pub fn current_cutoff_gen(&self) -> u64 {
+        self.cutoff_gen.load(Ordering::Acquire)
+    }
+
     pub fn is_cutoff_dirty(&self) -> bool {
-        self.cutoff_dirty.load(Ordering::Acquire)
+        self.cutoff_clean_gen.load(Ordering::Acquire) < self.cutoff_gen.load(Ordering::Acquire)
     }
 
-    pub fn mark_cutoff_dirty(&self) {
-        self.cutoff_dirty.store(true, Ordering::Release);
+    /// Bump `cutoff_gen` so `is_cutoff_dirty()` immediately becomes `true` and any in-flight
+    /// earlier cutoff read (`gen_before < returned_gen`) CANNOT clear suspension (`P1-5 / P1-J`).
+    pub fn mark_cutoff_dirty(&self) -> u64 {
+        self.cutoff_gen.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    pub fn clear_cutoff_dirty(&self) {
-        self.cutoff_dirty.store(false, Ordering::Release);
+    /// Attempt to clear cutoff suspension using a DB read started at `gen_before` (`P1-5 / P1-J`).
+    /// Returns `true` ONLY if `gen_before` still matches the current `cutoff_gen` (meaning no
+    /// newer peer revoke/invalidation arrived while the read was in flight).
+    pub fn try_clear_cutoff_dirty(&self, gen_before: u64) -> bool {
+        let cur = self.cutoff_gen.load(Ordering::Acquire);
+        if gen_before < cur {
+            return false;
+        }
+        self.cutoff_clean_gen
+            .fetch_max(gen_before, Ordering::AcqRel);
+        self.cutoff_clean_gen.load(Ordering::Acquire) >= self.cutoff_gen.load(Ordering::Acquire)
     }
 
     pub fn try_begin_cutoff_retry(&self) -> bool {
@@ -740,6 +762,8 @@ impl PoolShareState {
     pub fn bump_scope_epoch(&self) -> u64 {
         let next = self.scope_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.scope_dirty.store(true, Ordering::Release);
+        self.scope_fail_streak.store(0, Ordering::Release);
+        self.scope_next_retry_at_ms.store(0, Ordering::Release);
         *self.live_viewer_vm_ids.write() = Arc::new(HashSet::new());
         *self.pool_cache.lock() = None;
         *self.scope_cache.lock() = None;
@@ -752,12 +776,31 @@ impl PoolShareState {
         loaded <= 0 || now_ms - loaded >= SCOPE_CACHE_MS
     }
 
-    pub fn try_begin_bg_refresh(&self) -> bool {
+    /// Single-flight + bounded backoff gate for background SSE scope refresh (`P1-7 / N3`).
+    pub fn try_begin_bg_refresh(&self, now_ms: i64) -> bool {
+        let next_at = self.scope_next_retry_at_ms.load(Ordering::Acquire);
+        if next_at > 0 && now_ms < next_at {
+            return false;
+        }
         !self.scope_refreshing.swap(true, Ordering::AcqRel)
     }
 
     pub fn end_bg_refresh(&self) {
         self.scope_refreshing.store(false, Ordering::Release);
+    }
+
+    /// Record a failed scope reload and compute bounded exponential backoff (`200ms..10_000ms`,
+    /// `P1-7 / N3`) so consecutive failures with a connected viewer never spin in a tight loop.
+    pub fn record_scope_refresh_failure(&self, now_ms: i64) -> i64 {
+        let streak = self.scope_fail_streak.fetch_add(1, Ordering::AcqRel);
+        let delay_ms = (200_i64 << streak.min(6)).min(10_000);
+        self.scope_next_retry_at_ms
+            .store(now_ms.saturating_add(delay_ms), Ordering::Release);
+        delay_ms
+    }
+
+    pub fn scope_next_retry_at_ms(&self) -> i64 {
+        self.scope_next_retry_at_ms.load(Ordering::Acquire)
     }
 
     /// Commit a loaded scope ONLY if `scope_epoch` still equals `start_epoch` (`P1-6`).
@@ -770,6 +813,8 @@ impl PoolShareState {
         *self.live_viewer_vm_ids.write() = Arc::new(scope.vm_ids.clone());
         self.scope_loaded_at_ms.store(now_ms, Ordering::Release);
         self.scope_dirty.store(false, Ordering::Release);
+        self.scope_fail_streak.store(0, Ordering::Release);
+        self.scope_next_retry_at_ms.store(0, Ordering::Release);
         *cache = Some((now_ms, start_epoch, scope));
         true
     }
@@ -830,10 +875,14 @@ pub async fn get_or_create_secret(state: &PanelState) -> Option<String> {
     }
 }
 
-/// Read `pool_share.not_before` from durable settings, propagating DB read errors (`P1-J`).
-/// On DB error, marks `cutoff_dirty = true`, suspends stateless SSE viewers fail-closed, and
-/// schedules bounded retries until a clean reload succeeds.
+/// Read `pool_share.not_before` from durable settings, propagating DB read errors (`P1-5 / P1-J`).
+///
+/// Captures `gen_before = current_cutoff_gen()` BEFORE issuing the DB read; a read started before
+/// a peer revoke invalidation (`gen_before < current_cutoff_gen()`) can NEVER clear suspension or
+/// stop retry! On DB error, bumps `cutoff_gen`, suspends stateless SSE viewers fail-closed, and
+/// schedules bounded retries until a post-invalidation read succeeds.
 pub async fn get_not_before_ms_checked(state: &PanelState) -> Result<i64, String> {
+    let gen_before = state.pool_share.current_cutoff_gen();
     match state.settings.get(POOL_SHARE_NOT_BEFORE_KEY).await {
         Ok(val) => {
             let db = match val {
@@ -845,7 +894,12 @@ pub async fn get_not_before_ms_checked(state: &PanelState) -> Result<i64, String
                 state.pool_share.advance_not_before_ms(db);
                 state.sessions.advance_pool_share_not_before(db);
             }
-            state.pool_share.clear_cutoff_dirty();
+            if !state.pool_share.try_clear_cutoff_dirty(gen_before) {
+                // P1-5: A peer revoke arrived while this read was in flight! Keep suspension
+                // active and ensure retry continues for the newer generation.
+                spawn_cutoff_retry(state.clone());
+                return Err("pool_share_cutoff_superseded_by_invalidation".to_owned());
+            }
             Ok(db.max(state.pool_share.not_before_ms.load(Ordering::Acquire)))
         }
         Err(e) => {
@@ -862,8 +916,8 @@ pub async fn get_not_before_ms_checked(state: &PanelState) -> Result<i64, String
 }
 
 /// Schedule a bounded single-flight retry loop to recover `pool_share.not_before` after a DB read
-/// failure (`P1-J`). Leaves `cutoff_dirty = true` if all attempts fail so viewers remain suspended
-/// fail-closed until a later retry succeeds.
+/// failure or superseded read (`P1-5 / P1-J`). Leaves cutoff dirty if all attempts fail so viewers
+/// remain suspended fail-closed until a later post-invalidation read succeeds.
 pub fn spawn_cutoff_retry(state: PanelState) {
     if !state.pool_share.try_begin_cutoff_retry() {
         return;
@@ -873,6 +927,13 @@ pub fn spawn_cutoff_retry(state: PanelState) {
         return;
     };
     handle.spawn(async move {
+        struct RetryGuard(PanelState);
+        impl Drop for RetryGuard {
+            fn drop(&mut self) {
+                self.0.pool_share.end_cutoff_retry();
+            }
+        }
+        let _guard = RetryGuard(state.clone());
         let delays_ms = [50u64, 150, 300, 750, 1500, 3000];
         for delay in delays_ms {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
@@ -882,11 +943,44 @@ pub fn spawn_cutoff_retry(state: PanelState) {
             if get_not_before_ms_checked(&state).await.is_ok() {
                 state.pool_stream.enforce_viewer_policies();
                 state.pool_stream.notify_seat_change();
-                break;
+                if !state.pool_share.is_cutoff_dirty() {
+                    break;
+                }
             }
         }
-        state.pool_share.end_cutoff_retry();
     });
+}
+
+/// Schedule a single-flight background SSE scope refresh with bounded exponential backoff on
+/// failures (`P1-7 / N3`). Enforces viewer policies BEFORE releasing the single-flight flag so
+/// consecutive DB failures can NEVER recursively spin with zero delay!
+pub fn schedule_viewer_scope_refresh(state: &PanelState) -> bool {
+    let now = state.now();
+    if !state.pool_share.try_begin_bg_refresh(now) {
+        return false;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        state.pool_share.end_bg_refresh();
+        return false;
+    };
+    let st = state.clone();
+    handle.spawn(async move {
+        struct BgGuard(PanelState);
+        impl Drop for BgGuard {
+            fn drop(&mut self) {
+                self.0.pool_share.end_bg_refresh();
+            }
+        }
+        let _guard = BgGuard(st.clone());
+        let _ = pool_viewer_scope(&st).await;
+        // P1-7 / N3: Enforce policies BEFORE dropping `_guard` (which clears `scope_refreshing`),
+        // so synchronous policy re-evaluation during enforcement cannot immediately respawn!
+        st.pool_stream.enforce_viewer_policies();
+        if !st.pool_share.is_scope_dirty() {
+            st.pool_stream.notify_seat_change();
+        }
+    });
+    true
 }
 
 pub async fn get_not_before_ms(state: &PanelState) -> i64 {
@@ -924,7 +1018,11 @@ pub async fn pool_viewer_scope(state: &PanelState) -> PoolViewerScope {
     for _attempt in 0..2 {
         let now = state.now();
         let start_epoch = state.pool_share.current_scope_epoch();
-        if let Some((at, ep, scope)) = state.pool_share.scope_cache.lock().clone() {
+        // P1-7 / N3: Never serve a cached snapshot while `scope_dirty` is true (prevents
+        // cache-only spin loop when a dirty write races a cached read!).
+        if !state.pool_share.is_scope_dirty()
+            && let Some((at, ep, scope)) = state.pool_share.scope_cache.lock().clone()
+        {
             if ep == start_epoch && now - at < SCOPE_CACHE_MS {
                 return scope;
             }
@@ -990,8 +1088,10 @@ pub async fn pool_viewer_scope(state: &PanelState) -> PoolViewerScope {
         }
         let scope = PoolViewerScope { keys, vm_ids };
         if !keys_ok || !usage_ok {
-            // P1-J: Do NOT commit a broken scope or clear `scope_dirty` on DB read failure!
+            // P1-J / P1-7: Do NOT commit a broken scope or clear `scope_dirty` on DB read failure,
+            // and record bounded exponential backoff so connected viewers never spin!
             state.pool_share.scope_dirty.store(true, Ordering::Release);
+            state.pool_share.record_scope_refresh_failure(now);
             return scope;
         }
         if state

@@ -2307,7 +2307,7 @@ async fn update_inner(
             let binding = if admin && touches_binding {
                 let rows = tx
                     .query(
-                        "SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id = $1 ORDER BY pool_id ASC",
+                        "SELECT pool_id FROM api_key_pool_bindings WHERE api_key_id = $1 ORDER BY is_default DESC, pool_id ASC",
                         &[&id],
                     )
                     .await

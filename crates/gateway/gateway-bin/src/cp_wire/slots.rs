@@ -404,7 +404,7 @@ impl PanelPort for HostPanelPort {
         self.schedule
             .read()
             .as_ref()
-            .map(|s| s.jobs().into_iter().map(|(id, _)| id).collect())
+            .map(|s| s.saved_vm_ids())
             .unwrap_or_default()
     }
     fn active_cleared(&self) {

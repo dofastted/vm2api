@@ -691,9 +691,38 @@ impl SlotTrash {
             .sum())
     }
 
+    /// Put an entry back while holding the target slot's shared [`crate::executor::SlotExecutor`]
+    /// exclusively (`P1-4 / P1-H`), serializing trash restoration against concurrent retirement,
+    /// create, and pending post-trash sweep for the same slot ID.
+    pub async fn restore_with_executor(
+        &self,
+        entry: &str,
+        exec: &crate::executor::SlotExecutor,
+    ) -> Result<TrashEntry, TrashError> {
+        let listed = self
+            .list_all()?
+            .into_iter()
+            .find(|l| l.name == entry)
+            .ok_or_else(|| TrashError::NoSuchEntry(entry.into()))?;
+        let meta = listed
+            .meta
+            .ok_or_else(|| TrashError::Damaged(listed.name.clone()))?;
+        if !is_valid_vm_id(&meta.slot_id) || listed.meta_only {
+            return Err(TrashError::Damaged(listed.name));
+        }
+        let _guard = exec.acquire_exclusive(&meta.slot_id).await.map_err(|e| {
+            TrashError::Io(std::io::Error::other(format!(
+                "slot executor unavailable for {}: {e}",
+                meta.slot_id
+            )))
+        })?;
+        self.restore(entry)
+    }
+
     /// Put an entry back. Refuses when the id is in use (record or directory), when the entry
     /// holds nothing, and when it is on another filesystem (an old `data/slot-trash` entry in
-    /// production): nothing is copied.
+    /// production): nothing is copied. Callers operating on a live `SlotLifecycle` should use
+    /// [`Self::restore_with_executor`] so restore serializes on the shared slot executor.
     pub fn restore(&self, entry: &str) -> Result<TrashEntry, TrashError> {
         let listed = self
             .list_all()?

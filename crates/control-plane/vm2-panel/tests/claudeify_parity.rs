@@ -1091,3 +1091,174 @@ async fn p1_j_peer_invalidation_suspends_sse_and_cutoff_read_failure_fails_close
     assert!(!state.pool_share.is_cutoff_dirty());
     assert_eq!(state.pool_share.current_not_before_ms(), now_ms);
 }
+
+#[tokio::test]
+async fn p1_5_and_p1_7_versioned_cutoff_interleaving_and_real_sse_scope_backoff() {
+    use async_trait::async_trait;
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use vm2_panel::config::PanelConfig;
+    use vm2_panel::handlers::streams::build_pool_viewer_sse_policy;
+    use vm2_panel::pool_share::{
+        POOL_SHARE_KEYS_KEY, POOL_SHARE_NOT_BEFORE_KEY, get_not_before_ms_checked,
+        handle_pool_share_invalidation,
+    };
+    use vm2_panel::state::PanelStateBuilder;
+    use vm2_panel::store::{
+        MemorySessions, MemorySettings, MemoryUsers, SettingsStore, StoreError,
+    };
+    use vm2_panel::streams::TenantView;
+
+    struct InterleaveSettings {
+        inner: MemorySettings,
+        fail_not_before: AtomicBool,
+        fail_keys: AtomicBool,
+        keys_reads: AtomicUsize,
+        gate_first_nb_entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        gate_first_nb_release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl SettingsStore for InterleaveSettings {
+        async fn get(&self, key: &str) -> Result<Option<Value>, StoreError> {
+            if key == POOL_SHARE_KEYS_KEY {
+                self.keys_reads.fetch_add(1, Ordering::AcqRel);
+                if self.fail_keys.load(Ordering::Acquire) {
+                    return Err(StoreError::Unavailable("keys_db_down".into()));
+                }
+                return self.inner.get(key).await;
+            }
+            if key == POOL_SHARE_NOT_BEFORE_KEY {
+                let first_tx = self.gate_first_nb_entered.lock().take();
+                if let Some(tx) = first_tx {
+                    let _ = tx.send(());
+                    // Snapshot OLD value BEFORE releasing gate!
+                    let old_val = self.inner.get(key).await;
+                    let rx_opt = self.gate_first_nb_release.lock().await.take();
+                    if let Some(rx) = rx_opt {
+                        let _ = rx.await;
+                    }
+                    return old_val;
+                }
+                if self.fail_not_before.load(Ordering::Acquire) {
+                    return Err(StoreError::Unavailable("nb_db_down".into()));
+                }
+            }
+            self.inner.get(key).await
+        }
+        async fn set(&self, key: &str, value: &Value, at_iso: &str) -> Result<(), StoreError> {
+            self.inner.set(key, value, at_iso).await
+        }
+        async fn remove(&self, key: &str) -> Result<(), StoreError> {
+            self.inner.remove(key).await
+        }
+    }
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let settings = Arc::new(InterleaveSettings {
+        inner: MemorySettings::new(),
+        fail_not_before: AtomicBool::new(false),
+        fail_keys: AtomicBool::new(false),
+        keys_reads: AtomicUsize::new(0),
+        gate_first_nb_entered: Mutex::new(Some(entered_tx)),
+        gate_first_nb_release: tokio::sync::Mutex::new(Some(release_rx)),
+    });
+    let now_ms = 1_750_000_000_000_i64;
+    let state = PanelStateBuilder::new(
+        PanelConfig::default(),
+        settings.clone(),
+        Arc::new(MemoryUsers::default()),
+        Arc::new(MemorySessions::default()),
+    )
+    .clock(Arc::new(move || now_ms))
+    .build();
+
+    // Seed old cutoff = 0.
+    settings
+        .inner
+        .set(POOL_SHARE_NOT_BEFORE_KEY, &json!(0), "2026-01-01T00:00:00Z")
+        .await
+        .unwrap();
+
+    // 1. P1-5 (P1-J): Start Read A BEFORE peer revoke invalidation arrives.
+    let st_a = state.clone();
+    let read_a = tokio::spawn(async move { get_not_before_ms_checked(&st_a).await });
+    entered_rx.await.unwrap();
+
+    // Peer revoke arrives while Read A is in flight; DB outage causes reload B to fail!
+    settings.fail_not_before.store(true, Ordering::Release);
+    handle_pool_share_invalidation(
+        &state,
+        &[format!("entity:setting:{POOL_SHARE_NOT_BEFORE_KEY}")],
+    );
+    assert!(state.pool_share.is_cutoff_dirty());
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Now Read A completes with the OLD cutoff (0) -> MUST NOT clear dirty suspension!
+    let _ = release_tx.send(());
+    let res_a = read_a.await.unwrap();
+    assert!(
+        res_a.is_err(),
+        "P1-5: stale pre-revoke read A must report superseded error: {res_a:?}"
+    );
+    assert!(
+        state.pool_share.is_cutoff_dirty(),
+        "P1-5: stale pre-revoke read A MUST NOT clear peer-revoke suspension!"
+    );
+
+    // Clear DB outage with the new post-revoke cutoff -> bounded retry recovers & clears dirty!
+    settings
+        .inner
+        .set(
+            POOL_SHARE_NOT_BEFORE_KEY,
+            &json!(now_ms),
+            "2026-01-01T00:00:01Z",
+        )
+        .await
+        .unwrap();
+    settings.fail_not_before.store(false, Ordering::Release);
+    let mut recovered = false;
+    for _ in 0..40 {
+        if !state.pool_share.is_cutoff_dirty() && state.pool_share.current_not_before_ms() == now_ms
+        {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        recovered,
+        "P1-5: bounded retry must recover post-revoke cutoff once DB outage clears"
+    );
+
+    // 2. P1-7 (N3): Exercise the ACTUAL production `build_pool_viewer_sse_policy` +
+    // `schedule_viewer_scope_refresh` under consecutive DB failures with a connected viewer ->
+    // bounded backoff MUST prevent zero-delay spin loops!
+    settings.fail_keys.store(true, Ordering::Release);
+    settings.keys_reads.store(0, Ordering::Release);
+    state.pool_share.bump_scope_epoch();
+    let _sub = state
+        .pool_stream
+        .subscribe(Some(TenantView::for_dynamic_viewer(
+            "pool_viewer",
+            build_pool_viewer_sse_policy(state.clone(), None),
+        )));
+    // Repeatedly trigger policy enforcement while DB fails; single-flight ordering + exponential
+    // backoff MUST prevent spinning!
+    for _ in 0..10 {
+        state.pool_stream.enforce_viewer_policies();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let reads = settings.keys_reads.load(Ordering::Acquire);
+    assert!(
+        reads <= 2,
+        "P1-7/N3: consecutive failures with connected viewer must obey bounded backoff (no tight spin), got {reads} reads"
+    );
+    assert!(
+        state.pool_share.scope_next_retry_at_ms() > now_ms,
+        "P1-7/N3: backoff deadline must advance past now_ms"
+    );
+}

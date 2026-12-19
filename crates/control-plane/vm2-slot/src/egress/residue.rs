@@ -367,8 +367,10 @@ pub async fn scan_residue<D: EgressDocker, H: HostNet>(
             for n in names.iter().filter(|n| network_owned(n)) {
                 match docker.network_inspect(n).await {
                     Ok(Some(v)) => views.push(v),
-                    Ok(None) => {}
-                    Err(_) => ok = false,
+                    // P1-2 (P1-B): A listed network returning None or Err leaves the network
+                    // inventory incomplete; mark `ok = false` so dependent bridges/iptables/rundirs
+                    // are NEVER classified as orphaned!
+                    Ok(None) | Err(_) => ok = false,
                 }
             }
             if !ok {
@@ -756,6 +758,24 @@ mod p1_b_tests {
             "incomplete Docker network inspect must NOT mark bridges/iptables/rundirs as orphan: {scan2:?}"
         );
         assert!(cleanup_plan(&scan2, true).is_empty());
+
+        // 2b. P1-2 (P1-B): Listed network whose `network_inspect` returns `Ok(None)` MUST ALSO
+        // mark inventory incomplete (`unavailable` contains `"network"`) and emit ZERO orphans!
+        let d_missing_insp = StubDocker {
+            inner: MemoryDocker::new(),
+            fail_names: false,
+            fail_inspect: false,
+            names: vec!["kin-eg-px-live".into()],
+            views: Vec::new(), // inspect returns Ok(None)!
+        };
+        let scan2b =
+            scan_residue(tmp.to_str().unwrap(), &d_missing_insp, &StubHostNet, &live).await;
+        assert!(
+            scan2b.unavailable.contains(&"network"),
+            "listed network returning Ok(None) must mark network inventory unavailable"
+        );
+        assert!(residue_items(&scan2b, true).is_empty());
+        assert!(cleanup_plan(&scan2b, true).is_empty());
 
         // 3. Complete Docker scan with an unreferenced rundir under canonical `data/run/egress` DOES report it.
         let orphan_rundir = tmp.join("data/run/egress/px-orphan");

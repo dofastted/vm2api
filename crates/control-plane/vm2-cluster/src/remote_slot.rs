@@ -196,9 +196,41 @@ pub fn verify_deferred_remote_identity(
     Ok(())
 }
 
-/// Safe B4 deferred-remote cleanup (`P1-C`): inspects the remote container and refuses to touch
-/// it if the remote container was recreated/reused after `archived_at_ms` OR its container ID
-/// does not match `expected_container_id`. Never blindly destroys a reused live remote slot!
+/// Pure fail-closed directory mtime guard for B4 deferred remote cleanup when the remote
+/// container is already absent (`P1-3 / P1-C`):
+/// - `mtime_sec == None`: directory already absent -> safe (`Ok(false)` = nothing to delete).
+/// - `mtime_sec == Some(sec)`: requires `archived_at_ms == Some(arch_ms)` AND `sec * 1000 <= arch_ms`;
+///   if `archived_at_ms` is missing or the directory was modified AFTER archiving, refuses with 409
+///   so a newly-reused remote slot directory is never blindly deleted!
+pub fn verify_remote_dir_mtime_for_archive(
+    mtime_sec: Option<i64>,
+    archived_at_ms: Option<i64>,
+) -> ClusterResult<bool> {
+    let Some(sec) = mtime_sec else {
+        return Ok(false);
+    };
+    let Some(arch_ms) = archived_at_ms else {
+        return Err(ClusterError::new(
+            409,
+            "remote_dir_identity_unverifiable",
+            "远端容器已不存在且归档缺少时间戳，无法确认远端目录未被同名复用，延迟清理",
+        ));
+    };
+    if sec.saturating_mul(1000) > arch_ms {
+        return Err(ClusterError::new(
+            409,
+            "remote_dir_modified_after_archive",
+            "远端槽目录修改时间晚于归档时间，疑似同名复用，拒绝清理",
+        ));
+    }
+    Ok(true)
+}
+
+/// Safe B4 deferred-remote cleanup (`P1-C` / `P1-3`):
+/// - Inspects the remote container, verifies archived generation/identity (`verify_deferred_remote_identity`),
+///   and removes by IMMUTABLE inspected container ID (`live_cid`), NEVER by reusable container name!
+/// - When no container exists, verifies remote directory mtime against `archived_at_ms` via
+///   [`verify_remote_dir_mtime_for_archive`] and defers unverifiable directory cleanup!
 pub async fn destroy_deferred_remote_slot(
     mgr: &Arc<ClusterManager>,
     vm_id: &str,
@@ -212,17 +244,71 @@ pub async fn destroy_deferred_remote_slot(
         let info = inspect(&s, &name).await?;
         if let Some(i) = &info {
             verify_deferred_remote_identity(i, expected_container_id, archived_at_ms)?;
-            s.docker.remove_container(&name, true, true).await.map_err(|e| {
-                if e.is_missing(Missing::Container) {
-                    ClusterError::new(409, "vm_teardown_unconfirmed", "容器在删除时消失")
-                } else {
-                    engine_err(e)
-                }
-            })?;
-            let net = i.pointer("/HostConfig/NetworkMode").and_then(Value::as_str).unwrap_or("");
+            let live_cid = i
+                .get("Id")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| {
+                    ClusterError::new(
+                        409,
+                        "remote_slot_id_missing",
+                        "远端容器缺少不可变容器 ID，拒绝按名称删除",
+                    )
+                })?;
+            // P1-3: Remove strictly by immutable inspected container ID (never reusable name!).
+            s.docker
+                .remove_container(live_cid, true, true)
+                .await
+                .map_err(|e| {
+                    if e.is_missing(Missing::Container) {
+                        ClusterError::new(
+                            409,
+                            "vm_teardown_unconfirmed",
+                            "容器在删除时消失或已被替换",
+                        )
+                    } else {
+                        engine_err(e)
+                    }
+                })?;
+            let net = i
+                .pointer("/HostConfig/NetworkMode")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             release_remote_egress(&s, net).await?;
+            remove_remote_slot_dir(&s, vm_id).await?;
+        } else {
+            // Container already absent: probe remote slot directory mtime before deleting so an
+            // unverifiable or post-archive reused directory is deferred rather than blindly wiped!
+            let dir = remote_slot_dir(&s.host, vm_id);
+            let probe_cmd = format!(
+                "if [ ! -e {d} ]; then echo ABSENT; else stat -c %Y {d} 2>/dev/null || echo UNKNOWN; fi",
+                d = shell_quote(&dir)
+            );
+            let out = run_remote(
+                &*s.conn.session,
+                &probe_cmd,
+                Some(Duration::from_millis(15_000)),
+                None,
+            )
+            .await?;
+            let trimmed = out.trim();
+            let mtime_sec = if trimmed == "ABSENT" {
+                None
+            } else {
+                let parsed = trimmed.parse::<i64>().ok();
+                if parsed.is_none() {
+                    return Err(ClusterError::new(
+                        409,
+                        "remote_dir_identity_unverifiable",
+                        "无法读取远端槽目录修改时间，拒绝盲删，延迟清理",
+                    ));
+                }
+                parsed
+            };
+            if verify_remote_dir_mtime_for_archive(mtime_sec, archived_at_ms)? {
+                remove_remote_slot_dir(&s, vm_id).await?;
+            }
         }
-        remove_remote_slot_dir(&s, vm_id).await?;
         mgr.drop_slot_relays(vm_id);
         Ok(json!({"ok": true, "action": if info.is_some() { "removed" } else { "absent" }, "teardownConfirmed": true}))
     }
@@ -349,5 +435,16 @@ mod p1_c_tests {
         // Neither container ID nor archive timestamp -> 409 remote_slot_identity_unverifiable
         let err = verify_deferred_remote_identity(&ok_inspected, None, None).unwrap_err();
         assert_eq!(err.code, "remote_slot_identity_unverifiable");
+
+        // P1-3: Missing container with unverifiable or post-archive remote dir mtime MUST defer
+        // (refuse 409) instead of blindly deleting a potentially reused directory!
+        let arch_sec = arch_ms / 1000;
+        assert!(!verify_remote_dir_mtime_for_archive(None, None).unwrap());
+        assert!(verify_remote_dir_mtime_for_archive(Some(arch_sec - 60), Some(arch_ms)).unwrap());
+        let err_unver = verify_remote_dir_mtime_for_archive(Some(arch_sec - 60), None).unwrap_err();
+        assert_eq!(err_unver.code, "remote_dir_identity_unverifiable");
+        let err_newer =
+            verify_remote_dir_mtime_for_archive(Some(arch_sec + 60), Some(arch_ms)).unwrap_err();
+        assert_eq!(err_newer.code, "remote_dir_modified_after_archive");
     }
 }

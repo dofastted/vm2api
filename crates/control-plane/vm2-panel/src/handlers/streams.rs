@@ -31,6 +31,36 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     ]
 }
 
+/// Build the dynamic authorization/scope policy resolver used by `GET /api/panel/pool/stream`
+/// for `pool_viewer` subscribers (exported so tests exercise the exact production scheduler).
+pub fn build_pool_viewer_sse_policy(
+    state_ref: PanelState,
+    stateless_claims: Option<(i64, i64)>,
+) -> crate::streams::pool::ViewerPolicyResolver {
+    std::sync::Arc::new(move || {
+        let now = state_ref.now();
+        if let Some((iat_ms, exp_ms)) = stateless_claims {
+            // P1-5 / P1-J: Fail closed (suspend) while cutoff generation is dirty/retrying.
+            if state_ref.pool_share.is_cutoff_dirty() {
+                crate::pool_share::spawn_cutoff_retry(state_ref.clone());
+                return ViewerPolicyDecision::Suspend;
+            }
+            let nb = state_ref.pool_share.current_not_before_ms();
+            // P1-6: Match stateless verification cutoff (`<=`, `pool_viewer.rs:94`).
+            if (nb > 0 && iat_ms <= nb) || now >= exp_ms {
+                return ViewerPolicyDecision::Revoked;
+            }
+        }
+        // P1-6 / P1-J / P1-7: NEVER serve stale old `live_viewer_vm_ids` while scope is dirty or
+        // expired! Suspend delivery and schedule bounded-backoff single-flight refresh.
+        if state_ref.pool_share.is_scope_dirty() || state_ref.pool_share.is_scope_expired(now) {
+            crate::pool_share::schedule_viewer_scope_refresh(&state_ref);
+            return ViewerPolicyDecision::Suspend;
+        }
+        ViewerPolicyDecision::Allow(state_ref.pool_share.current_live_viewer_vm_ids())
+    })
+}
+
 async fn pool_stream(
     State(state): State<PanelState>,
     Extension(auth): Extension<AuthContext>,
@@ -41,46 +71,10 @@ async fn pool_stream(
         PanelRole::PoolViewer => {
             // Refresh live scope before subscribing so `live_viewer_vm_ids` is populated.
             let _ = crate::pool_share::pool_viewer_scope(&state).await;
-            let state_ref = state.clone();
             let stateless_claims = crate::pool_share::parse_stateless_pv_claims_ms(&auth.token);
             Some(TenantView::for_dynamic_viewer(
                 "pool_viewer",
-                std::sync::Arc::new(move || {
-                    let now = state_ref.now();
-                    if let Some((iat_ms, exp_ms)) = stateless_claims {
-                        // P1-J: Fail closed (suspend) while cutoff is dirty/retrying.
-                        if state_ref.pool_share.is_cutoff_dirty() {
-                            crate::pool_share::spawn_cutoff_retry(state_ref.clone());
-                            return ViewerPolicyDecision::Suspend;
-                        }
-                        let nb = state_ref.pool_share.current_not_before_ms();
-                        // P1-6: Match stateless verification cutoff (`<=`, `pool_viewer.rs:94`).
-                        if (nb > 0 && iat_ms <= nb) || now >= exp_ms {
-                            return ViewerPolicyDecision::Revoked;
-                        }
-                    }
-                    // P1-6 / P1-J: NEVER serve stale old `live_viewer_vm_ids` while scope is
-                    // dirty or expired! Suspend delivery and trigger single-flight reload.
-                    if state_ref.pool_share.is_scope_dirty()
-                        || state_ref.pool_share.is_scope_expired(now)
-                    {
-                        if state_ref.pool_share.try_begin_bg_refresh() {
-                            let st = state_ref.clone();
-                            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                                handle.spawn(async move {
-                                    let _ = crate::pool_share::pool_viewer_scope(&st).await;
-                                    st.pool_share.end_bg_refresh();
-                                    st.pool_stream.enforce_viewer_policies();
-                                    st.pool_stream.notify_seat_change();
-                                });
-                            } else {
-                                state_ref.pool_share.end_bg_refresh();
-                            }
-                        }
-                        return ViewerPolicyDecision::Suspend;
-                    }
-                    ViewerPolicyDecision::Allow(state_ref.pool_share.current_live_viewer_vm_ids())
-                }),
+                build_pool_viewer_sse_policy(state.clone(), stateless_claims),
             ))
         }
         PanelRole::GeminiViewer => {

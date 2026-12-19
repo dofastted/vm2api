@@ -1494,6 +1494,9 @@ impl<C: DockerConnector> Engine<C> {
     // -- networks ----------------------------------------------------------
 
     /// `listNetworks`.
+    /// P1-2 (P1-B): Fail closed with `Err` if HTTP 200 returns malformed or non-array JSON
+    /// (NEVER silently turn malformed/non-array output into `[]`, which would make live egress
+    /// bridges/rundirs look orphaned!).
     pub async fn list_networks(&self) -> Result<Vec<JsValue>, EngineError> {
         let res = self
             .request("GET", "/networks", None, Duration::from_secs(20))
@@ -1501,13 +1504,20 @@ impl<C: DockerConnector> Engine<C> {
         if res.status != 200 {
             return Err(EngineError::answer("docker_api_error", &res));
         }
-        Ok(res
-            .json()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default())
+        match res.json() {
+            Some(JsValue::Array(arr)) => Ok(arr),
+            _ => Err(EngineError {
+                status: 502,
+                code: "docker_invalid_json",
+                message: "docker GET /networks returned non-array or malformed JSON".into(),
+                http_status: Some(res.status),
+            }),
+        }
     }
 
     /// `inspectNetworkOrNull`.
+    /// P1-2 (P1-B): Return `Ok(None)` ONLY on HTTP 404; fail closed with `Err` on HTTP 200 with
+    /// malformed/non-object JSON!
     pub async fn inspect_network(&self, name: &str) -> Result<Option<JsValue>, EngineError> {
         let path = format!("/networks/{}", encode_uri_component(name));
         let res = self
@@ -1519,7 +1529,15 @@ impl<C: DockerConnector> Engine<C> {
         if res.status != 200 {
             return Err(EngineError::answer("docker_api_error", &res));
         }
-        Ok(res.json())
+        match res.json() {
+            Some(v @ JsValue::Object(_)) => Ok(Some(v)),
+            _ => Err(EngineError {
+                status: 502,
+                code: "docker_invalid_json",
+                message: format!("docker GET {path} returned malformed or non-object JSON"),
+                http_status: Some(res.status),
+            }),
+        }
     }
 
     /// `createNetwork` (409 = a concurrent create won; the caller re-inspects).
@@ -1802,5 +1820,70 @@ impl<C: DockerConnector> DockerApi for Engine<C> {
                     .unwrap_or_default(),
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod p1_2_network_json_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn p1_2_rejects_malformed_and_non_array_200_network_responses() {
+        let sock = std::env::temp_dir().join(format!(
+            "vm2-docker-p12-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.starts_with("GET /networks/kin-eg-bad ") {
+                    ("200 OK", "{not-valid-json")
+                } else if req.starts_with("GET /networks/kin-eg-404 ") {
+                    ("404 Not Found", "{\"message\":\"no such network\"}")
+                } else {
+                    // HTTP 200 returning a JSON object instead of an array!
+                    ("200 OK", "{\"unexpected\":\"object\"}")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let eng = Engine::new(UnixConnector::new(sock.to_string_lossy().as_ref()), "");
+        let err_list = eng
+            .list_networks()
+            .await
+            .expect_err("200 non-array /networks must return Err, never []");
+        assert_eq!(err_list.code, "docker_invalid_json");
+
+        let err_insp = eng
+            .inspect_network("kin-eg-bad")
+            .await
+            .expect_err("200 malformed /networks/<name> must return Err, never Ok(None)");
+        assert_eq!(err_insp.code, "docker_invalid_json");
+
+        let ok_404 = eng
+            .inspect_network("kin-eg-404")
+            .await
+            .expect("404 inspect returns Ok(None)");
+        assert!(ok_404.is_none());
+
+        srv.abort();
+        let _ = std::fs::remove_file(&sock);
     }
 }

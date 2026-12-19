@@ -30,9 +30,44 @@ use vm2_slot::vm_file::Patch;
 const BREAKER_WINDOW_MS: i64 = 60 * 60 * 1000;
 const RECHECK_AFTER_MS: i64 = 7 * 60 * 1000;
 const RETIRE_MAX_PER_HOUR: usize = 6;
+const MAX_CHECKS_PER_TICK: usize = 10;
 const GRACE_DAYS_DEFAULT: i64 = 7;
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
+
+/// JS-truthy check for `lifecycle.manual` (`P0 / N1`): recognizes BOTH Rust boolean `manual: true`
+/// AND mounted Node object format `manual: { by, at, note }` (as well as non-empty strings).
+fn is_manual_quarantine(vm: &Value) -> bool {
+    match vm.pointer("/lifecycle/manual") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Object(_)) | Some(Value::Array(_)) => true,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        None | Some(Value::Null) => false,
+    }
+}
+
+/// JS-truthy check for `lifecycle.review` (`slot-judge.mjs:387`): slots flagged for human review
+/// (e.g. `"flapping"`) are skipped by automatic background judge transitions.
+fn has_review_flag(vm: &Value) -> bool {
+    match vm.pointer("/lifecycle/review") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Object(_)) | Some(Value::Array(_)) => true,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        None | Some(Value::Null) => false,
+    }
+}
+
+/// RAII guard for `SlotJudge::running` (`P1-6 / N2`): guarantees future cancellation, timeout,
+/// or panic ALWAYS clears `running = false` so subsequent judge ticks never stall indefinitely.
+struct RunningGuard<'a>(&'a AtomicBool);
+
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 const ACCOUNT_LEVEL_DEATH_REASONS: &[&str] = &[
     "account_disabled",
@@ -483,9 +518,10 @@ impl SlotJudge {
                 "state": "quarantined",
                 "since": now_iso,
                 "reason": reason,
-                "manual": true,
+                "manual": { "by": actor, "at": now_iso, "note": note },
                 "note": note,
                 "actor": actor,
+                "recheck": Value::Null,
                 "evidence": vm.pointer("/lifecycle/evidence").cloned().unwrap_or_else(|| json!([])),
             })
         } else {
@@ -504,11 +540,30 @@ impl SlotJudge {
             })
         };
         let lc_js = from_serde(&lc_val);
-        let _ = self.lifecycle.deps.store.patch(id, |rec| {
-            rec.set("lifecycle", lc_js.clone());
-            let _ = apply_unschedulable(rec, "quarantined", note.map(JsValue::from), now);
-            Patch::Mutated
-        });
+        let commit_res = self
+            .lifecycle
+            .run_exclusive_op(id, || async {
+                let Some(fresh) = self.read_vm(id) else {
+                    return Err(json!({ "ok": false, "status": 404, "code": "vm_not_found", "error": "vm not found" }));
+                };
+                if is_retiring(&fresh) {
+                    return Err(json!({ "ok": false, "status": 409, "code": "slot_retiring", "error": "slot is retiring" }));
+                }
+                let _ = self.lifecycle.deps.store.patch(id, |rec| {
+                    rec.set("lifecycle", lc_js.clone());
+                    let _ = apply_unschedulable(rec, "quarantined", note.map(JsValue::from), now);
+                    Patch::Mutated
+                });
+                Ok(())
+            })
+            .await;
+        match commit_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return e,
+            Err(e) => {
+                return json!({ "ok": false, "status": 409, "code": "slot_busy", "error": e.to_string() });
+            }
+        }
         self.runtime
             .record_event(json!({
                 "slotId": id,
@@ -555,10 +610,7 @@ impl SlotJudge {
             .or_else(|| vm.pointer("/unschedulable/reason"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let manual = vm
-            .pointer("/lifecycle/manual")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let manual = is_manual_quarantine(vm);
         let is_codex = vm.get("platform").and_then(Value::as_str) == Some("openai")
             || vm.get("codex_kernel").and_then(Value::as_bool) == Some(true);
         let method = if !manual && !is_codex && REFRESH_CHECKED.contains(&reason) {
@@ -717,9 +769,83 @@ impl SlotJudge {
         out
     }
 
+    /// Commit a `quarantined -> active` release INSIDE the shared `SlotLifecycle` executor
+    /// (`P1-4 / P1-H`), re-verifying that the slot is still `quarantined` (NOT `retiring`!) and
+    /// its lifecycle generation (`lifecycle.since`) has not changed since the probe started.
+    async fn release_quarantined_locked(
+        &self,
+        id: &str,
+        expected_since: Option<&str>,
+        reason: &str,
+        actor: &str,
+        recheck: &Value,
+    ) -> Value {
+        let now = self.now_ms();
+        let now_iso = crate::jscompat_local::iso_from_ms(now);
+        let commit = self
+            .lifecycle
+            .run_exclusive_op(id, || async {
+                let Some(fresh) = self.read_vm(id) else {
+                    return Err(json!({ "ok": false, "status": 404, "code": "vm_not_found", "error": "vm not found" }));
+                };
+                if is_retiring(&fresh) {
+                    return Err(json!({ "ok": false, "status": 409, "code": "slot_retiring", "error": "slot entered retirement during recheck" }));
+                }
+                if !is_quarantined(&fresh) {
+                    return Err(json!({ "ok": false, "status": 409, "code": "not_quarantined", "error": "slot is no longer quarantined" }));
+                }
+                let fresh_since = fresh.pointer("/lifecycle/since").and_then(Value::as_str);
+                if fresh_since != expected_since {
+                    return Err(json!({
+                        "ok": false,
+                        "status": 409,
+                        "code": "lifecycle_changed",
+                        "error": "slot lifecycle generation changed during recheck",
+                    }));
+                }
+                let lc_val = json!({
+                    "state": "active",
+                    "since": now_iso,
+                    "reason": reason,
+                    "actor": actor,
+                    "recheck": Value::Null,
+                    "evidence": fresh.pointer("/lifecycle/evidence").cloned().unwrap_or_else(|| json!([])),
+                });
+                let lc_js = from_serde(&lc_val);
+                let _ = self.lifecycle.deps.store.patch(id, |rec| {
+                    rec.set("lifecycle", lc_js.clone());
+                    let _ = apply_clear_unschedulable(rec, "lifecycle", now);
+                    apply_schedule_off(rec, false, None, now, true);
+                    Patch::Mutated
+                });
+                Ok(lc_val)
+            })
+            .await;
+        let lc_val = match commit {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return e,
+            Err(e) => {
+                return json!({ "ok": false, "status": 409, "code": "slot_busy", "error": e.to_string() });
+            }
+        };
+        self.runtime.unrest_node(id).await;
+        self.runtime
+            .record_event(json!({
+                "slotId": id,
+                "eventType": "lifecycle_active",
+                "actor": actor,
+                "reason": reason,
+                "meta": { "from": "quarantined", "to": "active", "recheck": recheck },
+            }))
+            .await;
+        json!({ "ok": true, "lifecycle": lc_val, "recheck": recheck })
+    }
+
     /// Restore a quarantined slot back to active (`slot-judge.mjs:667-677`).
     /// Requires a passing recheck (`result == "alive"`, or manual quarantine with `result != "dead"`);
     /// returns 409 `recheck_failed` without mutating scheduling state when recheck fails.
+    /// Commits the state transition inside the shared `SlotLifecycle` executor with state and
+    /// generation verification so a concurrent retirement can never be overwritten (`P1-4 / P1-H`).
     pub async fn restore(&self, id: &str, actor: &str, dry_run: bool) -> Value {
         let Some(vm) = self.read_vm(id) else {
             return json!({ "ok": false, "status": 404, "code": "vm_not_found", "error": "vm not found" });
@@ -730,15 +856,16 @@ impl SlotJudge {
         if !is_quarantined(&vm) {
             return json!({ "ok": false, "status": 409, "code": "not_quarantined", "error": "slot is not quarantined" });
         }
+        let expected_since = vm
+            .pointer("/lifecycle/since")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let manual = is_manual_quarantine(&vm);
         let recheck = self.recheck(&vm).await;
         let result = recheck
             .get("result")
             .and_then(Value::as_str)
             .unwrap_or("inconclusive");
-        let manual = vm
-            .pointer("/lifecycle/manual")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         if result != "alive" && !(manual && result != "dead") {
             return json!({
                 "ok": false,
@@ -751,33 +878,14 @@ impl SlotJudge {
         if dry_run {
             return json!({ "ok": true, "dry_run": true, "recheck": recheck });
         }
-        let now = self.now_ms();
-        let now_iso = crate::jscompat_local::iso_from_ms(now);
-        let lc_val = json!({
-            "state": "active",
-            "since": now_iso,
-            "reason": "operator_restore",
-            "actor": actor,
-            "evidence": vm.pointer("/lifecycle/evidence").cloned().unwrap_or_else(|| json!([])),
-        });
-        let lc_js = from_serde(&lc_val);
-        let _ = self.lifecycle.deps.store.patch(id, |rec| {
-            rec.set("lifecycle", lc_js.clone());
-            let _ = apply_clear_unschedulable(rec, "lifecycle", now);
-            apply_schedule_off(rec, false, None, now, true);
-            Patch::Mutated
-        });
-        self.runtime.unrest_node(id).await;
-        self.runtime
-            .record_event(json!({
-                "slotId": id,
-                "eventType": "lifecycle_active",
-                "actor": actor,
-                "reason": "operator_restore",
-                "meta": { "from": "quarantined", "to": "active", "recheck": recheck },
-            }))
-            .await;
-        json!({ "ok": true, "lifecycle": lc_val, "recheck": recheck })
+        self.release_quarantined_locked(
+            id,
+            expected_since.as_deref(),
+            "operator_restore",
+            actor,
+            &recheck,
+        )
+        .await
     }
 
     /// Build a row for `/api/panel/lifecycle/slots` and `/api/panel/lifecycle/slots/:id`.
@@ -891,12 +999,35 @@ impl SlotJudge {
     }
 
     /// Execute one judge scan tick (respects `settings['slot_lifecycle']` safety gates!).
+    ///
+    /// Safety (`P0 / N1` + `P1-6 / N2`):
+    /// - Guarded by [`RunningGuard`] so timeout/cancellation never leaves `running = true`.
+    /// - Respects `enabled: false` / `judge.enabled: false`, `lifecycle.review`, and BOTH manual
+    ///   quarantine formats (`manual: true` AND Node's `manual: { by, at, note }`).
+    /// - Requires a valid finite `recheck.due_at` (`recheck: null` is NEVER due).
+    /// - Caps upstream probes/refreshes to `MAX_CHECKS_PER_TICK` (10) and runs at most ONE probe
+    ///   per decision (reusing the recheck result when releasing an alive slot).
     pub async fn run_once(&self) -> Value {
-        if self.running.swap(true, Ordering::AcqRel) {
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return self.stats();
         }
+        let _running_guard = RunningGuard(&self.running);
         let started = self.now_ms();
         let cfg = self.lifecycle_config().await;
+        // Respect Node's `settings().enabled` (`slot-judge.mjs:262,612`): either top-level
+        // `enabled: false` or `judge.enabled: false` disables background judge ticks.
+        let top_enabled = cfg.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let judge_enabled = cfg
+            .pointer("/judge/enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !top_enabled || !judge_enabled {
+            return self.stats();
+        }
         let auto_quarantine = cfg
             .pointer("/judge/auto_quarantine")
             .and_then(Value::as_bool)
@@ -925,6 +1056,7 @@ impl SlotJudge {
                 .collect();
         let total = ids.len();
         let mut class_counts: Map<String, Value> = Map::new();
+        let mut check_budget: usize = MAX_CHECKS_PER_TICK;
 
         for id in &ids {
             let Some(vm) = self.read_vm(id) else {
@@ -963,15 +1095,19 @@ impl SlotJudge {
                 continue;
             }
 
-            // P1-D: Rust-created quarantine recheck producer (matches `slot-judge.mjs:391-405`).
-            // When a quarantined slot has no `recheck.done_at` and its `recheck.due_at` is due
-            // (or absent on a non-manual quarantine), perform a recheck and persist `lifecycle.recheck`
-            // (with fresh-signal `death_level`) so stored recheck metadata is produced natively in Rust.
+            // P0 (N1) + P1-D + P1-6 (N2): Quarantined slot evaluation matching
+            // `slot-judge.mjs:385-434` 1:1:
+            // - Skip slots flagged with `lifecycle.review` (`slot-judge.mjs:387`).
+            // - Recognize BOTH `manual: true` AND Node's `manual: { by, at, note }` so manual
+            //   quarantines are NEVER auto-released!
+            // - Require a valid finite `recheck.due_at` (`recheck: null` or missing `due_at` is
+            //   NEVER due!).
+            // - Enforce `MAX_CHECKS_PER_TICK` (10) and run at most ONE probe per decision.
             if is_quarantined(&vm) && !is_retiring(&vm) {
-                let manual = vm
-                    .pointer("/lifecycle/manual")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                if has_review_flag(&vm) {
+                    continue;
+                }
+                let manual = is_manual_quarantine(&vm);
                 let has_done = vm
                     .pointer("/lifecycle/recheck/done_at")
                     .and_then(Value::as_str)
@@ -980,15 +1116,34 @@ impl SlotJudge {
                     .pointer("/lifecycle/recheck/due_at")
                     .and_then(Value::as_str)
                     .and_then(crate::jscompat_local::parse_iso_ms);
-                let recheck_due = !manual && !has_done && due_ms.is_none_or(|d| started >= d);
+                // Strictly require finite `due_ms` (`Some(d)`) AND `started >= d`!
+                let recheck_due = !manual && !has_done && due_ms.is_some_and(|d| started >= d);
                 if recheck_due {
+                    if check_budget == 0 {
+                        continue;
+                    }
+                    check_budget -= 1;
+                    let expected_since = vm
+                        .pointer("/lifecycle/since")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
                     let res = self.recheck(&vm).await;
                     let res_str = res
                         .get("result")
                         .and_then(Value::as_str)
                         .unwrap_or("inconclusive");
                     if res_str == "alive" {
-                        let _ = self.restore(id, "slot-judge", false).await;
+                        // Single probe per decision: commit release directly with `res` inside the
+                        // shared slot executor (do NOT call `self.restore` which probes again!).
+                        let _ = self
+                            .release_quarantined_locked(
+                                id,
+                                expected_since.as_deref(),
+                                "recheck_alive",
+                                "slot-judge",
+                                &res,
+                            )
+                            .await;
                         continue;
                     }
                     let existing_due = vm.pointer("/lifecycle/recheck/due_at").cloned();
@@ -997,36 +1152,45 @@ impl SlotJudge {
                         merged_recheck.entry("due_at".to_owned()).or_insert(d);
                     }
                     let merged_val = Value::Object(merged_recheck);
-                    let _ = self.lifecycle.deps.store.patch(id, |rec| {
-                        let mut cur = to_serde(&JsValue::Object(rec.clone()));
-                        if let Some(lc_obj) =
-                            cur.get_mut("lifecycle").and_then(Value::as_object_mut)
-                        {
-                            lc_obj.insert("recheck".into(), merged_val.clone());
-                        }
-                        if let JsValue::Object(updated) = from_serde(&cur)
-                            && let Some(lc_js) = updated.get("lifecycle").cloned()
-                        {
-                            rec.set("lifecycle", lc_js);
-                        }
-                        Patch::Mutated
-                    });
+                    let _ = self
+                        .lifecycle
+                        .run_exclusive_op(id, || async {
+                            let Some(fresh) = self.read_vm(id) else {
+                                return;
+                            };
+                            if !is_quarantined(&fresh) || is_retiring(&fresh) {
+                                return;
+                            }
+                            if fresh.pointer("/lifecycle/since").and_then(Value::as_str)
+                                != expected_since.as_deref()
+                            {
+                                return;
+                            }
+                            let _ = self.lifecycle.deps.store.patch(id, |rec| {
+                                let mut cur = to_serde(&JsValue::Object(rec.clone()));
+                                if let Some(lc_obj) =
+                                    cur.get_mut("lifecycle").and_then(Value::as_object_mut)
+                                {
+                                    lc_obj.insert("recheck".into(), merged_val.clone());
+                                }
+                                if let JsValue::Object(updated) = from_serde(&cur)
+                                    && let Some(lc_js) = updated.get("lifecycle").cloned()
+                                {
+                                    rec.set("lifecycle", lc_js);
+                                }
+                                Patch::Mutated
+                            });
+                        })
+                        .await;
                     continue;
                 }
             }
 
             // P1-5 / P1-D: Match mounted `2.0.214-slot-lifecycle/vm/slot-judge.mjs:417-433` 1:1.
-            // Automatic retirement ONLY considers ALREADY-quarantined slots whose:
-            //   1. `auto_retire == "account_level"` (default `"off"`) and breaker is NOT tripped;
-            //   2. `lifecycle.recheck.death_level == "account"` (token-level `oauth_revoked` /
-            //      `invalid_grant` NEVER qualify!);
-            //   3. quarantine age `started - parse_iso_ms(lifecycle.since) >= grace_ms` (default 7d);
-            //   4. hourly auto-retire cap (`RETIRE_MAX_PER_HOUR = 6`) has not been reached;
-            //   5. a strictly FRESH upstream recheck (`recheck_fresh`, bypassing stored evidence)
-            //      confirms `result == "dead"` AND `death_level == "account"` derived from the
-            //      FRESH signal (never inheriting an older quarantine reason!).
             if is_quarantined(&vm)
                 && !is_retiring(&vm)
+                && !is_manual_quarantine(&vm)
+                && !has_review_flag(&vm)
                 && auto_retire_mode == "account_level"
                 && !self.breaker_tripped()
                 && let Some(retirer) = self.retirer.as_ref()
@@ -1050,9 +1214,10 @@ impl SlotJudge {
                     }
                     g.auto_retired_ts.len()
                 };
-                if recent_count >= RETIRE_MAX_PER_HOUR {
+                if recent_count >= RETIRE_MAX_PER_HOUR || check_budget == 0 {
                     continue;
                 }
+                check_budget -= 1;
                 let fresh_vm = self.read_vm(id).unwrap_or_else(|| vm.clone());
                 let recheck = self.recheck_fresh(&fresh_vm).await;
                 let recheck_res = recheck
@@ -1101,7 +1266,6 @@ impl SlotJudge {
             g.total_runs += 1;
             g.last_counts = class_counts;
         }
-        self.running.store(false, Ordering::Release);
         self.stats()
     }
 }
@@ -1613,6 +1777,275 @@ mod tests {
         assert!(
             !is_retiring(&judge_auto.read_vm("vm-over-cap").unwrap()),
             "hourly cap (6/hr) must block auto-retirement when already reached"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p0_n1_p1_4_p1_6_manual_quarantine_restore_race_drop_guard_and_budget() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct GateProbeRuntime {
+            probe_calls: AtomicUsize,
+            unrest_calls: AtomicUsize,
+            gate_entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            gate_release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        }
+
+        #[async_trait]
+        impl SlotJudgeRuntime for GateProbeRuntime {
+            async fn live_nodes(&self) -> HashMap<String, Value> {
+                HashMap::new()
+            }
+            async fn probe_slot(&self, _vm_id: &str) -> Value {
+                self.probe_calls.fetch_add(1, Ordering::AcqRel);
+                if let Some(tx) = self.gate_entered.lock().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.gate_release.lock().await.take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                json!({ "ok": true, "data": { "ok": true, "via": "oauth-api" } })
+            }
+            async fn refresh_slot(&self, _vm_id: &str) -> Value {
+                json!({ "ok": true })
+            }
+            async fn unrest_node(&self, _vm_id: &str) {
+                self.unrest_calls.fetch_add(1, Ordering::AcqRel);
+            }
+            async fn record_event(&self, _event: Value) {}
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-judge-r5-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        let _ = std::fs::create_dir_all(tmp.join("vms"));
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let settings = Arc::new(crate::store::MemorySettings::new());
+        // Exact claudeify production setting!
+        settings
+            .set(
+                "slot_lifecycle",
+                &json!({ "reconcile": { "autofix": { "A2_full": false } } }),
+                "2026-01-01T00:00:00Z",
+            )
+            .await
+            .unwrap();
+
+        let rt = Arc::new(GateProbeRuntime {
+            probe_calls: AtomicUsize::new(0),
+            unrest_calls: AtomicUsize::new(0),
+            gate_entered: Mutex::new(None),
+            gate_release: tokio::sync::Mutex::new(None),
+        });
+        let judge = Arc::new(SlotJudge::new(
+            lc.clone(),
+            settings.clone(),
+            rt.clone(),
+            None,
+        ));
+
+        // 1. P0 (N1): Mounted Node-format manual quarantine (`manual: {by,at,note}`, `recheck: null`)
+        // AND `review: "flapping"` slot must NEVER be probed, released, cleared, or unrested!
+        let old_iso = "2025-01-01T00:00:00Z";
+        std::fs::write(
+            tmp.join("vms/vm-node-manual.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-node-manual",
+                "status": "running",
+                "schedule_off": true,
+                "unschedulable": { "reason": "quarantined", "at": old_iso },
+                "lifecycle": {
+                    "state": "quarantined",
+                    "since": old_iso,
+                    "reason": "manual",
+                    "manual": { "by": "admin", "at": old_iso, "note": "hold for audit" },
+                    "recheck": null
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("vms/vm-review-hold.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-review-hold",
+                "status": "running",
+                "schedule_off": true,
+                "lifecycle": {
+                    "state": "quarantined",
+                    "since": old_iso,
+                    "reason": "account_disabled",
+                    "review": "flapping",
+                    "recheck": { "due_at": old_iso }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // Non-manual quarantined slot with `recheck: null` (missing deadline) must ALSO NEVER be due!
+        std::fs::write(
+            tmp.join("vms/vm-null-recheck.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-null-recheck",
+                "status": "running",
+                "schedule_off": true,
+                "lifecycle": {
+                    "state": "quarantined",
+                    "since": old_iso,
+                    "reason": "account_disabled",
+                    "manual": false,
+                    "recheck": null
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        judge.run_once().await;
+        assert_eq!(
+            rt.probe_calls.load(Ordering::Acquire),
+            0,
+            "P0/N1: Node manual quarantine, review-flagged, and recheck=null slots must NOT be probed"
+        );
+        assert_eq!(
+            rt.unrest_calls.load(Ordering::Acquire),
+            0,
+            "P0/N1: must NOT call unrest_node on Node manual quarantine"
+        );
+        let after_manual = judge.read_vm("vm-node-manual").unwrap();
+        assert_eq!(after_manual["lifecycle"]["state"], json!("quarantined"));
+        assert_eq!(after_manual["schedule_off"], json!(true));
+        assert!(after_manual["unschedulable"].is_object());
+
+        // 2. P1-4 (P1-H): Starting retirement DURING a restore probe MUST cause `restore` to refuse
+        // 409 `slot_retiring` inside the shared executor WITHOUT clobbering `run_id` or `schedule_off`!
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *rt.gate_entered.lock() = Some(entered_tx);
+        *rt.gate_release.lock().await = Some(release_rx);
+        let j_clone = Arc::clone(&judge);
+        let restore_task =
+            tokio::spawn(async move { j_clone.restore("vm-node-manual", "op", false).await });
+        entered_rx.await.unwrap();
+        // While restore's probe is in flight, slot enters retirement under the shared executor!
+        let _ = lc
+            .run_exclusive_op("vm-node-manual", || async {
+                let _ = lc.deps.store.patch("vm-node-manual", |rec| {
+                    rec.set(
+                        "lifecycle",
+                        from_serde(&json!({
+                            "state": "retiring",
+                            "since": "2026-01-02T00:00:00Z",
+                            "retire": { "run_id": "run-live-999" }
+                        })),
+                    );
+                    rec.set("schedule_off", JsValue::Bool(true));
+                    Patch::Mutated
+                });
+            })
+            .await;
+        let _ = release_tx.send(());
+        let restore_out = restore_task.await.unwrap();
+        assert_eq!(restore_out["ok"], json!(false));
+        assert_eq!(restore_out["status"], json!(409));
+        assert_eq!(restore_out["code"], json!("slot_retiring"));
+        let post_race = judge.read_vm("vm-node-manual").unwrap();
+        assert_eq!(post_race["lifecycle"]["state"], json!("retiring"));
+        assert_eq!(
+            post_race["lifecycle"]["retire"]["run_id"],
+            json!("run-live-999"),
+            "P1-4: restore must NEVER clobber concurrent retirement run_id"
+        );
+        assert_eq!(post_race["schedule_off"], json!(true));
+
+        // Clean up earlier fixtures before testing N2 drop guard & 10-check tick budget.
+        for f in ["vm-node-manual", "vm-review-hold", "vm-null-recheck"] {
+            let _ = std::fs::remove_file(tmp.join(format!("vms/{f}.json")));
+        }
+
+        // 3. P1-6 (N2): Mid-flight abort/drop of `run_once` MUST reset `running = false` via
+        // RunningGuard so the very next tick runs cleanly!
+        std::fs::write(
+            tmp.join("vms/vm-abort-1.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-abort-1",
+                "status": "running",
+                "lifecycle": {
+                    "state": "quarantined",
+                    "since": old_iso,
+                    "reason": "account_disabled",
+                    "manual": false,
+                    "recheck": { "due_at": old_iso }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (entered2_tx, entered2_rx) = tokio::sync::oneshot::channel();
+        let (_release2_tx, release2_rx) = tokio::sync::oneshot::channel();
+        *rt.gate_entered.lock() = Some(entered2_tx);
+        *rt.gate_release.lock().await = Some(release2_rx);
+        let j_abort = Arc::clone(&judge);
+        let tick_handle = tokio::spawn(async move { j_abort.run_once().await });
+        entered2_rx.await.unwrap();
+        tick_handle.abort();
+        let _ = tick_handle.await;
+        assert!(
+            !judge.running.load(Ordering::Acquire),
+            "P1-6/N2: aborting run_once mid-flight MUST release running flag via RAII Drop guard"
+        );
+
+        // 4. P1-6 (N2): 10-check per-tick budget & SINGLE probe per alive decision!
+        let _ = std::fs::remove_file(tmp.join("vms/vm-abort-1.json"));
+        rt.probe_calls.store(0, Ordering::Release);
+        for i in 0..15 {
+            std::fs::write(
+                tmp.join(format!("vms/vm-due-{i:02}.json")),
+                serde_json::to_string(&json!({
+                    "id": format!("vm-due-{i:02}"),
+                    "status": "running",
+                    "lifecycle": {
+                        "state": "quarantined",
+                        "since": old_iso,
+                        "reason": "account_disabled",
+                        "manual": false,
+                        "recheck": { "due_at": old_iso }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        judge.run_once().await;
+        assert_eq!(
+            rt.probe_calls.load(Ordering::Acquire),
+            MAX_CHECKS_PER_TICK,
+            "P1-6/N2: tick must cap checks at MAX_CHECKS_PER_TICK=10 AND run only 1 probe per alive decision"
+        );
+
+        // 5. P0 (N1): `enabled: false` disables background judge tick completely.
+        rt.probe_calls.store(0, Ordering::Release);
+        settings
+            .set(
+                "slot_lifecycle",
+                &json!({ "enabled": false }),
+                "2026-01-02T00:00:00Z",
+            )
+            .await
+            .unwrap();
+        judge.run_once().await;
+        assert_eq!(
+            rt.probe_calls.load(Ordering::Acquire),
+            0,
+            "P0/N1: enabled=false must skip background judge probes"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -1302,6 +1302,11 @@ impl SchedulerPoolsRepo {
     }
 
     /// `setKeyBindings(apiKeyId, poolIds, { defaultPoolId, bindingMode })`.
+    ///
+    /// P1-8 (N4): Obeys the canonical global PG lock order:
+    ///   Level 1: `vm2api:vm_pool_ref` advisory locks (sorted)
+    ///   Level 2: `api_keys` row (`FOR UPDATE`)
+    ///   Level 3: `api_key_pool_bindings` replace + `api_keys` mirror update
     pub async fn set_key_bindings(
         &self,
         api_key_id: &str,
@@ -1320,39 +1325,33 @@ impl SchedulerPoolsRepo {
             Some(d) if unique.iter().any(|u| u == d) => Some(d.to_string()),
             _ => unique.first().cloned(),
         };
-        let now = self.store.now_iso();
         {
             let mut conn = self.store.db().write().await?;
             let tx = conn.transaction().await?;
-            tx.execute(
-                "DELETE FROM api_key_pool_bindings WHERE api_key_id = $1",
-                &[&api_key_id],
-            )
-            .await?;
-            for pid in &unique {
-                let is_default = (Some(pid) == resolved.as_ref()) as i32;
-                tx.execute(
-                    "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at) VALUES ($1, $2, $3, $4)",
-                    &[&api_key_id, pid, &is_default, &now],
+            // Level 1: Acquire sorted pool advisory locks BEFORE locking `api_keys`.
+            if let Some(ref p) = resolved {
+                self.store
+                    .api_keys()
+                    .acquire_pool_ref_advisory_locks_in_tx(&tx, std::slice::from_ref(p))
+                    .await?;
+            }
+            // Level 2: Lock `api_keys` row BEFORE modifying `api_key_pool_bindings`.
+            let exists = tx
+                .query_opt(
+                    "SELECT id FROM api_keys WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+                    &[&api_key_id],
+                )
+                .await?;
+            if exists.is_some() {
+                self.set_key_bindings_in_tx(
+                    &tx,
+                    api_key_id,
+                    &unique,
+                    resolved.as_deref(),
+                    binding_mode,
                 )
                 .await?;
             }
-            match binding_mode {
-                Some(mode) => {
-                    tx.execute(
-                        "UPDATE api_keys SET default_pool_id = $1, pool_binding_mode = $2 WHERE id = $3",
-                        &[&resolved, &mode, &api_key_id],
-                    )
-                    .await?
-                }
-                None => {
-                    tx.execute(
-                        "UPDATE api_keys SET default_pool_id = $1 WHERE id = $2",
-                        &[&resolved, &api_key_id],
-                    )
-                    .await?
-                }
-            };
             tx.commit().await?;
         }
         Ok(committed(

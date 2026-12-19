@@ -1038,6 +1038,96 @@ pub(crate) fn decode_usage_probe_response(vm_id: &str, raw: &Value) -> Value {
     })
 }
 
+/// Parse the target slot ID from a PG `settings` value for `active_vm` / `active_vm:*` (`P1-9 / N5`).
+fn parse_active_vm_setting_target(raw_val: &str) -> String {
+    serde_json::from_str::<Value>(raw_val)
+        .ok()
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    v.get("active_vm")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .or_else(|| v.get("vm_id").and_then(Value::as_str).map(str::to_owned))
+        })
+        .unwrap_or_else(|| raw_val.trim_matches('"').trim().to_owned())
+}
+
+/// Parse archive retirement timestamp from BOTH Rust `retired_at_ms` AND legacy Node ISO
+/// `retired_at` (`Node/slot-archive.mjs:93`, `P1-3 / P1-C`), falling back to `deferred_remote.at`.
+fn parse_archive_retired_at_ms(doc: &Value, dr: &serde_json::Map<String, Value>) -> Option<i64> {
+    doc.get("retired_at_ms")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            doc.get("retired_at")
+                .and_then(Value::as_str)
+                .and_then(vm2_slot::lifecycle::parse_iso_ms)
+        })
+        .or_else(|| {
+            dr.get("at")
+                .and_then(Value::as_str)
+                .and_then(vm2_slot::lifecycle::parse_iso_ms)
+        })
+}
+
+/// Conditional compare-and-delete for PG-backed D3 `active_vm*` settings (`P1-9 / N5`):
+/// locks the setting row `FOR UPDATE`, verifies its live target still equals `expected_vm_id`,
+/// executes `DELETE FROM settings WHERE key = $1 AND value = $2`, checks affected count == 1,
+/// commits, and invalidates `entity:setting:<key>` AFTER commit!
+async fn d3_delete_pg_setting_if_matches(
+    store: &Vm2Store,
+    setting_key: &str,
+    expected_vm_id: &str,
+) -> Result<bool, String> {
+    let mut conn = store
+        .db()
+        .write()
+        .await
+        .map_err(|e| format!("d3_pg_connect_failed: {e}"))?;
+    let tx = conn
+        .transaction()
+        .await
+        .map_err(|e| format!("d3_pg_tx_failed: {e}"))?;
+    let row = tx
+        .query_opt(
+            "SELECT value FROM settings WHERE key = $1 FOR UPDATE",
+            &[&setting_key],
+        )
+        .await
+        .map_err(|e| format!("d3_setting_lock_failed: {e}"))?;
+    let Some(row) = row else {
+        let _ = tx.rollback().await;
+        return Ok(false);
+    };
+    let raw_val: String = row.get("value");
+    if parse_active_vm_setting_target(&raw_val) != expected_vm_id {
+        let _ = tx.rollback().await;
+        return Ok(false);
+    }
+    let affected = tx
+        .execute(
+            "DELETE FROM settings WHERE key = $1 AND value = $2",
+            &[&setting_key, &raw_val],
+        )
+        .await
+        .map_err(|e| format!("d3_setting_delete_failed: {e}"))?;
+    if affected != 1 {
+        let _ = tx.rollback().await;
+        return Ok(false);
+    }
+    tx.commit()
+        .await
+        .map_err(|e| format!("d3_setting_commit_failed: {e}"))?;
+    let cache_key = format!("{}{setting_key}", vm2_store::cache::SETTING_PREFIX);
+    store.cache().invalidate(vm2_store::cache::Invalidation {
+        keys: vec![cache_key.clone()],
+        prefixes: vec![cache_key],
+    });
+    Ok(true)
+}
+
 #[async_trait]
 impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
     async fn scan_inventory(&self) -> Result<(usize, Vec<Value>), String> {
@@ -1161,20 +1251,11 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                     "[slot-reconcile] skipping A2_full emission due to incomplete Docker/host inventory"
                 );
             }
-        } else if let Some(rundirs) = vm2_slot::egress::residue::scan_run_dirs(
-            &self.slots.project_root.to_string_lossy(),
-            &[],
-            &live_set,
-        ) {
-            for it in rundirs.into_iter().filter(|i| i.orphan && !i.protected) {
-                items.push(json!({
-                    "check": "A2_full",
-                    "id": it.name,
-                    "kind": it.kind,
-                    "reason": it.reason,
-                    "dir": it.dir,
-                }));
-            }
+        } else {
+            // P1-2 (P1-B): NEVER fall back to `scan_run_dirs(..., &[], &live_set)` when the
+            // egress runner is unwired; without Docker network inventory, live rundirs would look
+            // orphaned. Treat unwired egress inventory as unavailable (fail closed).
+            tracing::warn!("[slot-reconcile] skipping A2_full emission: egress_runner is unwired");
         }
 
         // B4: Deferred remote slot teardowns recorded in slot archives (`deferred_remote`).
@@ -1257,10 +1338,13 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
             && !active.starts_with("gemini-")
             && !active.starts_with("gemini:")
         {
+            // P1-9 (N5): Explicitly tag file-backed `vms/active.json` with `source: "file"` so
+            // PG `settings['active_vm:default']` never collides with file cleanup.
             items.push(json!({
                 "check": "D3",
                 "id": active,
-                "kind": "active_vm:default",
+                "source": "file",
+                "kind": "active_vm_file",
                 "detail": "active.json points to non-existent slot",
             }));
         }
@@ -1275,29 +1359,17 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
             for r in rows {
                 let key: String = r.get("key");
                 let raw_val: String = r.get("value");
-                let target = serde_json::from_str::<Value>(&raw_val)
-                    .ok()
-                    .and_then(|v| {
-                        v.as_str()
-                            .map(str::to_owned)
-                            .or_else(|| v.get("active_vm").and_then(Value::as_str).map(str::to_owned))
-                            .or_else(|| v.get("vm_id").and_then(Value::as_str).map(str::to_owned))
-                    })
-                    .unwrap_or_else(|| raw_val.trim_matches('"').trim().to_owned());
+                let target = parse_active_vm_setting_target(&raw_val);
                 if !target.is_empty()
                     && !disk_ids.contains(&target)
                     && !target.starts_with("gemini-")
                     && !target.starts_with("gemini:")
                 {
-                    let kind = if key == "active_vm" {
-                        "active_vm:setting".to_owned()
-                    } else {
-                        key.clone()
-                    };
                     items.push(json!({
                         "check": "D3",
                         "id": target,
-                        "kind": kind,
+                        "source": "pg_setting",
+                        "kind": "active_vm_setting",
                         "setting_key": key,
                         "detail": "scoped active_vm setting points to non-existent slot",
                     }));
@@ -1445,57 +1517,17 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                     complete: true,
                     reason: String::new(),
                 };
-                if let Some(exec) = self.slots.egress_runner.exec.get() {
-                    let cleaned = exec.clean_egress_residue_item(&live, kind, name).await?;
-                    return Ok(json!({
-                        "fixed": cleaned,
-                        "check": "A2_full",
-                        "kind": kind,
-                        "id": name,
-                    }));
-                }
-                if kind == "rundir" {
-                    let Some(rundirs) = vm2_slot::egress::residue::scan_run_dirs(
-                        &self.slots.project_root.to_string_lossy(),
-                        &[],
-                        &live,
-                    ) else {
-                        return Err("rundir_scan_failed".to_owned());
-                    };
-                    let Some(target) = rundirs
-                        .into_iter()
-                        .find(|r| r.name == name && r.orphan && !r.protected)
-                    else {
-                        return Ok(json!({ "fixed": false, "skipped": "not_orphan" }));
-                    };
-                    // P1-A: Align with scanner's canonical root (`data/run/egress`,
-                    // `vm2-slot/src/egress/residue.rs:170`)!
-                    let allowed_root = std::path::Path::new(&self.slots.project_root)
-                        .join("data")
-                        .join("run")
-                        .join("egress");
-                    let p = std::path::Path::new(&target.dir);
-                    let safe_child = p.parent() == Some(allowed_root.as_path())
-                        && p.file_name().is_some_and(|n| n != "." && n != "..");
-                    if !safe_child {
-                        return Err(format!(
-                            "refusing rundir outside data/run/egress: {}",
-                            target.dir
-                        ));
-                    }
-                    if let Err(e) = std::fs::remove_dir_all(p)
-                        && e.kind() != std::io::ErrorKind::NotFound
-                    {
-                        return Err(format!("remove rundir failed: {e}"));
-                    }
-                    return Ok(json!({
-                        "fixed": true,
-                        "check": "A2_full",
-                        "kind": kind,
-                        "id": name,
-                    }));
-                }
-                Err("egress_runner_unwired".to_owned())
+                // P1-2 (P1-B): NEVER fall back to `scan_run_dirs(..., &[], &live)` when unwired!
+                let Some(exec) = self.slots.egress_runner.exec.get() else {
+                    return Err("egress_runner_unwired".to_owned());
+                };
+                let cleaned = exec.clean_egress_residue_item(&live, kind, name).await?;
+                Ok(json!({
+                    "fixed": cleaned,
+                    "check": "A2_full",
+                    "kind": kind,
+                    "id": name,
+                }))
             }
             "B4" => {
                 let slot_id = item
@@ -1585,7 +1617,9 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned);
-                        let archived_at_ms = doc.get("retired_at_ms").and_then(Value::as_i64);
+                        // P1-3 (P1-C): Parse BOTH `retired_at_ms` AND legacy Node ISO `retired_at`
+                        // (plus `deferred_remote.at` fallback) so legacy archives are verifiable!
+                        let archived_at_ms = parse_archive_retired_at_ms(&doc, dr);
                         let res = vm2_cluster::remote_slot::destroy_deferred_remote_slot(
                             &slots.cluster,
                             &slot_id,
@@ -1595,12 +1629,19 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                         )
                         .await;
                         if res.get("ok").and_then(Value::as_bool) == Some(true) {
-                            // Require durable B4 marker completion (never ignore write failure!).
-                            vm2_panel::slot_archive::mark_deferred_remote_cleared(
+                            // P1-3 (P1-C): Strictly require `Ok(true)` from marker clear (never
+                            // treat `Ok(false)` as cleared!).
+                            let cleared = vm2_panel::slot_archive::mark_deferred_remote_cleared(
                                 std::path::Path::new(&archive_dir),
                                 now_ms(),
                             )
                             .map_err(|e| format!("b4_marker_clear_failed: {e}"))?;
+                            if !cleared {
+                                return Err(
+                                    "b4_marker_clear_noop: archive record had no deferred_remote marker"
+                                        .to_owned(),
+                                );
+                            }
                             Ok(json!({
                                 "fixed": true,
                                 "check": "B4",
@@ -1617,6 +1658,9 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                             let lower = code.to_ascii_lowercase();
                             if lower.contains("remote_slot_reused")
                                 || lower.contains("remote_slot_created_after_archive")
+                                || lower.contains("remote_slot_identity_unverifiable")
+                                || lower.contains("remote_dir_identity_unverifiable")
+                                || lower.contains("remote_dir_modified_after_archive")
                             {
                                 Ok(json!({
                                     "fixed": false,
@@ -1735,7 +1779,44 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                     self.slots.lifecycle.deps.panel.test_schedule_remove(vm_id);
                     return Ok(json!({ "fixed": true, "check": "D3", "kind": kind, "id": vm_id }));
                 }
-                if kind == "active_vm:default" {
+                let source = item.get("source").and_then(Value::as_str);
+                let setting_key_opt = item
+                    .get("setting_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let is_pg_setting = source == Some("pg_setting")
+                    || kind == "active_vm_setting"
+                    || setting_key_opt.is_some();
+                if is_pg_setting {
+                    let setting_key = setting_key_opt.unwrap_or(if kind == "active_vm:setting" {
+                        "active_vm"
+                    } else {
+                        kind
+                    });
+                    // P1-9 (N5): Conditional compare-and-delete inside PG tx (`FOR UPDATE` +
+                    // `DELETE ... WHERE key = $1 AND value = $2`, check affected rows, and
+                    // invalidate settings cache AFTER commit!).
+                    let deleted =
+                        d3_delete_pg_setting_if_matches(&self.store, setting_key, vm_id).await?;
+                    if !deleted {
+                        return Ok(json!({
+                            "fixed": false,
+                            "skipped": "active_vm_moved",
+                            "setting_key": setting_key,
+                            "id": vm_id,
+                        }));
+                    }
+                    return Ok(json!({
+                        "fixed": true,
+                        "check": "D3",
+                        "source": "pg_setting",
+                        "kind": kind,
+                        "setting_key": setting_key,
+                        "id": vm_id,
+                    }));
+                }
+                if source == Some("file") || kind == "active_vm_file" || kind == "active_vm:default"
+                {
                     if crate::cp_wire::panel::active_vm_id(&self.slots.project_root).as_deref()
                         != Some(vm_id)
                     {
@@ -1745,43 +1826,11 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                         self.slots.project_root.join("vms").join("active.json"),
                     );
                     self.slots.lifecycle.deps.panel.active_cleared();
-                    return Ok(json!({ "fixed": true, "check": "D3", "kind": kind, "id": vm_id }));
-                }
-                if kind.starts_with("active_vm:") {
-                    let setting_key = item.get("setting_key").and_then(Value::as_str).unwrap_or(
-                        if kind == "active_vm:setting" {
-                            "active_vm"
-                        } else {
-                            kind
-                        },
-                    );
-                    let srepo = SettingsRepo::new(self.store.clone());
-                    let cur = srepo
-                        .get(setting_key)
-                        .await
-                        .map_err(|e| format!("d3_setting_read_failed: {e}"))?;
-                    let cur_target = cur.as_ref().and_then(|v| {
-                        v.as_str()
-                            .map(str::to_owned)
-                            .or_else(|| {
-                                v.get("active_vm")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            })
-                            .or_else(|| v.get("vm_id").and_then(Value::as_str).map(str::to_owned))
-                    });
-                    if cur_target.as_deref() != Some(vm_id) {
-                        return Ok(json!({ "fixed": false, "skipped": "active_vm_moved" }));
-                    }
-                    srepo
-                        .remove(setting_key)
-                        .await
-                        .map_err(|e| format!("d3_setting_remove_failed: {e}"))?;
                     return Ok(json!({
                         "fixed": true,
                         "check": "D3",
+                        "source": "file",
                         "kind": kind,
-                        "setting_key": setting_key,
                         "id": vm_id,
                     }));
                 }
@@ -2402,6 +2451,18 @@ mod tests {
                     st.clone(),
                     Arc::new(vm2_panel::services::NoSlots),
                 ))
+                .p7(Arc::new(vm2_panel::p7::P7Deps {
+                    store: st.clone(),
+                    slots: Arc::new(vm2_panel::p7::NoSlotViews),
+                    gemini: Arc::new(vm2_panel::p7::NoGemini),
+                    scheduler: Arc::new(vm2_panel::p7::NoSchedulerHooks),
+                    routing: Arc::new(vm2_panel::p7::DefaultRouting),
+                    proxies: None,
+                    cluster: None,
+                    cluster_cache: Arc::new(
+                        vm2_panel::handlers::cluster::ClusterCache::default(),
+                    ),
+                }))
                 .build();
                 let router = vm2_panel::app::panel_app(ps.clone());
                 (ps, router)
@@ -2519,6 +2580,180 @@ mod tests {
             assert_eq!(pr.get::<_, Option<f64>>("quota_used"), Some(0.0));
             assert_eq!(pr.get::<_, Option<i64>>("quota_requests_used"), Some(0));
             assert_eq!(pr.get::<_, Option<String>>("vm_pool_id").as_deref(), Some("pool-d1"));
+
+            // 4c. P1-8 (N4): Race `POST /api/panel/pools/:id/keys` & `DELETE /api/panel/pools/:id/keys/:keyId`
+            // on `app2` against `PATCH /api/panel/api-keys/:id` on `app1` across TWO SEPARATE PG
+            // stores/connections -> ZERO deadlocks and consistent `vm_pool_id`/`default_pool_id` mirror!
+            c.execute(
+                "INSERT INTO scheduler_pools (id, slug, name, created_at, updated_at) \
+                 VALUES ('pool_aaaaaaaa', 'pool-a', 'Pool A', $1, $1), ('pool_ffffffff', 'pool-z', 'Pool Z', $1, $1)",
+                &[&now_iso],
+            )
+            .await
+            .expect("insert scheduler pools pool_aaaaaaaa and pool_ffffffff");
+            let bind_kid = "key_p18_bind_race";
+            c.execute(
+                "INSERT INTO api_keys (id, name, key, key_prefix, key_hash, status, pool_binding_mode, created_at, updated_at) \
+                 VALUES ($1, 'bind-orig', 'hmac:bind1', 'sk-bnd-', 'hash-bnd', 'active', 'legacy_scope', $2, $2)",
+                &[&bind_kid, &now_iso],
+            )
+            .await
+            .expect("insert key for P1-8 bind/unbind vs PATCH race");
+            for round in 0..4 {
+                let req_patch = axum::http::Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/panel/api-keys/{bind_kid}"))
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-master-secret")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({ "name": format!("bind-race-{round}") })).unwrap(),
+                    ))
+                    .unwrap();
+                let req_bind = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/panel/pools/pool_aaaaaaaa/keys")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-master-secret")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({
+                            "api_key_id": bind_kid,
+                            "is_default": true,
+                            "pool_binding_mode": "strict_pool"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap();
+                let (r_p, r_b) = tokio::join!(
+                    app1.clone().oneshot(req_patch),
+                    app2.clone().oneshot(req_bind)
+                );
+                assert_eq!(r_p.unwrap().status(), axum::http::StatusCode::OK);
+                assert_eq!(r_b.unwrap().status(), axum::http::StatusCode::OK);
+
+                let req_patch2 = axum::http::Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/panel/api-keys/{bind_kid}"))
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-master-secret")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({ "name": format!("unbind-race-{round}") }))
+                            .unwrap(),
+                    ))
+                    .unwrap();
+                let req_unbind = axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/panel/pools/pool_aaaaaaaa/keys/{bind_kid}"))
+                    .header("authorization", "Bearer test-master-secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let (r_p2, r_u) = tokio::join!(
+                    app1.clone().oneshot(req_patch2),
+                    app2.clone().oneshot(req_unbind)
+                );
+                assert_eq!(r_p2.unwrap().status(), axum::http::StatusCode::OK);
+                assert_eq!(r_u.unwrap().status(), axum::http::StatusCode::OK);
+            }
+            let br = c
+                .query_one(
+                    "SELECT name, default_pool_id, vm_pool_id FROM api_keys WHERE id = $1",
+                    &[&bind_kid],
+                )
+                .await
+                .expect("read key after P1-8 bind/unbind race");
+            assert_eq!(br.get::<_, String>("name"), "unbind-race-3");
+            assert_eq!(br.get::<_, Option<String>>("default_pool_id"), None);
+            assert_eq!(br.get::<_, Option<String>>("vm_pool_id"), None);
+
+            // 4d. P2-1 (N6): Transactional PATCH binding ordering (`ORDER BY is_default DESC, pool_id ASC`):
+            // With bindings `pool_aaaaaaaa` (`is_default=0`) and `pool_ffffffff` (`is_default=1`) and NULL
+            // legacy/default columns, a mode-only PATCH MUST select `pool_ffffffff` (NOT lexically-first `pool_aaaaaaaa`)!
+            let ord_kid = "key_p21_default_order";
+            c.execute(
+                "INSERT INTO api_keys (id, name, key, key_prefix, key_hash, status, vm_pool_id, default_pool_id, pool_binding_mode, created_at, updated_at) \
+                 VALUES ($1, 'ord-key', 'hmac:ord1', 'sk-ord-', 'hash-ord', 'active', NULL, NULL, 'legacy_scope', $2, $2)",
+                &[&ord_kid, &now_iso],
+            )
+            .await
+            .expect("insert legacy key for P2-1");
+            c.execute(
+                "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at) \
+                 VALUES ($1, 'pool_aaaaaaaa', 0, $2), ($1, 'pool_ffffffff', 1, $2)",
+                &[&ord_kid, &now_iso],
+            )
+            .await
+            .expect("insert pool_aaaaaaaa (non-default) and pool_ffffffff (default)");
+            let req_mode = axum::http::Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/panel/api-keys/{ord_kid}"))
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer test-master-secret")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "pool_binding_mode": "strict_pool" })).unwrap(),
+                ))
+                .unwrap();
+            assert_eq!(
+                app1.clone().oneshot(req_mode).await.unwrap().status(),
+                axum::http::StatusCode::OK
+            );
+            let ord_row = c
+                .query_one(
+                    "SELECT default_pool_id, vm_pool_id, pool_binding_mode FROM api_keys WHERE id = $1",
+                    &[&ord_kid],
+                )
+                .await
+                .expect("read key after P2-1 mode-only PATCH");
+            assert_eq!(
+                ord_row.get::<_, Option<String>>("default_pool_id").as_deref(),
+                Some("pool_ffffffff"),
+                "P2-1/N6: mode-only PATCH must preserve default-first ordering and select pool_ffffffff"
+            );
+            assert_eq!(
+                ord_row.get::<_, Option<String>>("vm_pool_id").as_deref(),
+                Some("pool_ffffffff")
+            );
+
+            // 4e. P1-9 (N5): D3 PG setting compare-and-delete MUST NOT delete a pointer that was
+            // switched to a live slot between scan and repair, and MUST delete & invalidate cache
+            // when the scanned orphan value still matches!
+            c.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('active_vm:default', '\"vm-live-new\"', $1) \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+                &[&now_iso],
+            )
+            .await
+            .expect("insert PG active_vm:default");
+            let skipped = d3_delete_pg_setting_if_matches(&store, "active_vm:default", "vm-orphan-old")
+                .await
+                .expect("d3 compare-and-delete when moved");
+            assert!(
+                !skipped,
+                "P1-9/N5: D3 must skip delete when active_vm:default switched concurrently to vm-live-new"
+            );
+            let still_live: String = c
+                .query_one("SELECT value FROM settings WHERE key = 'active_vm:default'", &[])
+                .await
+                .expect("live active_vm:default must still exist")
+                .get("value");
+            assert_eq!(parse_active_vm_setting_target(&still_live), "vm-live-new");
+
+            let deleted = d3_delete_pg_setting_if_matches(&store, "active_vm:default", "vm-live-new")
+                .await
+                .expect("d3 compare-and-delete when matching");
+            assert!(deleted, "P1-9/N5: matching scanned orphan value must be deleted");
+            assert!(
+                c.query_opt("SELECT value FROM settings WHERE key = 'active_vm:default'", &[])
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            // 4f. P1-3 (P1-C): Legacy Node archive with ISO `retired_at` only (no `retired_at_ms`).
+            let legacy_doc = json!({ "retired_at": "2026-01-01T12:00:00Z" });
+            let empty_dr = serde_json::Map::new();
+            assert_eq!(
+                parse_archive_retired_at_ms(&legacy_doc, &empty_dr),
+                vm2_slot::lifecycle::parse_iso_ms("2026-01-01T12:00:00Z")
+            );
 
             // 5. P1-12: Post-commit `apikey:auth:` invalidation fires immediately on key delete
             // EVEN WHEN the runtime refresh hook returns an error (HTTP 500)!

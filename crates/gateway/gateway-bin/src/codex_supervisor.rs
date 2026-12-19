@@ -491,6 +491,11 @@ pub struct CodexKernelSupervisor {
     /// `codex-shared-kernel.sock` with its old token -> `health_timeout`), ensuring the
     /// subsequent `SIGHUP` exclusive pass ALWAYS re-triggers shared startup + full-slot reconcile.
     startup_reconcile_incomplete: AtomicBool,
+    /// Track pending stale-binary replacement separately from `startup_reconcile_incomplete`
+    /// (`P2-2 / N7`): if a stale daemon stop fails or an exclusive pass re-adopts an old ABI2
+    /// daemon whose digest != current binary digest, replacement stays pending and
+    /// `recycled_shared` is NEVER reported `true` until a matching current binary digest is live!
+    shared_binary_recycle_pending: AtomicBool,
     stats: SupervisorStats,
     #[cfg(test)]
     bin_override: Option<PathBuf>,
@@ -512,6 +517,7 @@ impl CodexKernelSupervisor {
             generation_floors: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             startup_reconcile_incomplete: AtomicBool::new(false),
+            shared_binary_recycle_pending: AtomicBool::new(false),
             stats: SupervisorStats::default(),
             #[cfg(test)]
             bin_override: None,
@@ -2690,17 +2696,20 @@ impl CodexKernelSupervisor {
         };
 
         let shared_paths = self.shared_paths();
-        let running_shared_digest = fs::read_to_string(&shared_paths.bin_marker_path)
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                self.shared
-                    .lock()
-                    .child
-                    .as_ref()
-                    .and_then(|c| c.bin_digest.clone())
-            });
+        let read_running_shared_digest = || {
+            fs::read_to_string(&shared_paths.bin_marker_path)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    self.shared
+                        .lock()
+                        .child
+                        .as_ref()
+                        .and_then(|c| c.bin_digest.clone())
+                })
+        };
+        let mut running_shared_digest = read_running_shared_digest();
         // The old container may have owned the adopted daemon. A matching binary
         // marker can outlive its listener. Never signal the old namespace's PID.
         // Also recover when the earlier SIGUSR2 startup reconcile failed (e.g. old
@@ -2731,8 +2740,19 @@ impl CodexKernelSupervisor {
             if result.ok {
                 self.startup_reconcile_incomplete
                     .store(false, Ordering::Release);
-                recycled_shared = true;
-                self.stats.recycle_performed.fetch_add(1, Ordering::Relaxed);
+                // P2-2 (N7): Only report `recycled_shared = true` if the running daemon's
+                // binary digest ACTUALLY matches `target_digest` (re-adopting a stale ABI2 daemon
+                // must NOT claim recycle success and must keep replacement pending!).
+                running_shared_digest = read_running_shared_digest();
+                if running_shared_digest.as_deref() == Some(target_digest.as_str()) {
+                    self.shared_binary_recycle_pending
+                        .store(false, Ordering::Release);
+                    recycled_shared = true;
+                    self.stats.recycle_performed.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.shared_binary_recycle_pending
+                        .store(true, Ordering::Release);
+                }
             } else {
                 self.startup_reconcile_incomplete
                     .store(true, Ordering::Release);
@@ -2743,9 +2763,10 @@ impl CodexKernelSupervisor {
                 );
             }
         }
-        let shared_stale = !shared_gone
-            && shared_paths.sock_path.exists()
-            && running_shared_digest.as_deref() != Some(target_digest.as_str());
+        let binary_recycle_pending = self.shared_binary_recycle_pending.load(Ordering::Acquire);
+        let shared_stale = shared_paths.sock_path.exists()
+            && (binary_recycle_pending
+                || running_shared_digest.as_deref() != Some(target_digest.as_str()));
 
         let per_slot_ids: Vec<(String, Option<String>)> = self
             .per_slot
@@ -2799,10 +2820,14 @@ impl CodexKernelSupervisor {
                 "recycling stale shared kin-codex-kernel"
             );
             if let Err(err) = self.stop_shared_codex_kernel_inner(true).await {
-                self.startup_reconcile_incomplete
+                // P2-2 (N7): Track pending binary replacement separately from
+                // `startup_reconcile_incomplete` so re-adoption cannot falsely clear it!
+                self.shared_binary_recycle_pending
                     .store(true, Ordering::Release);
-                failed.push("shared".to_owned());
-                warn!(error = %err, "stale shared Codex recycle failed to acquire stop lock");
+                if !failed.iter().any(|f| f == "shared") {
+                    failed.push("shared".to_owned());
+                }
+                warn!(error = %err, "stale shared Codex recycle failed");
             } else {
                 self.stats.shared_restarts.fetch_add(1, Ordering::Relaxed);
                 self.stats.recycle_performed.fetch_add(1, Ordering::Relaxed);
@@ -2810,20 +2835,31 @@ impl CodexKernelSupervisor {
                     let res = self
                         .reconcile_shared_codex_accounts_verified(codex_vms, routing, 3)
                         .await;
-                    if res.ok {
+                    let post_digest = read_running_shared_digest();
+                    if res.ok && post_digest.as_deref() == Some(target_digest.as_str()) {
                         self.startup_reconcile_incomplete
+                            .store(false, Ordering::Release);
+                        self.shared_binary_recycle_pending
                             .store(false, Ordering::Release);
                         recycled_shared = true;
                     } else {
-                        self.startup_reconcile_incomplete
+                        if !res.ok {
+                            self.startup_reconcile_incomplete
+                                .store(true, Ordering::Release);
+                        }
+                        self.shared_binary_recycle_pending
                             .store(true, Ordering::Release);
-                        failed.push("shared".to_owned());
+                        if !failed.iter().any(|f| f == "shared") {
+                            failed.push("shared".to_owned());
+                        }
                         warn!(
                             missing = res.missing.len(),
-                            "shared Codex stale-binary re-registration failed"
+                            "shared Codex stale-binary re-registration failed or digest still stale"
                         );
                     }
                 } else {
+                    self.shared_binary_recycle_pending
+                        .store(false, Ordering::Release);
                     recycled_shared = true;
                 }
             }
@@ -4159,6 +4195,100 @@ mod diagnose_kernel_tests {
             "exit 0 with ok:true should CAS-unlink socket"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn p2_2_stale_binary_readoption_keeps_replacement_pending_and_reports_recycled_false() {
+        let root =
+            std::env::temp_dir().join(format!("vm2-codex-p22-{}-{}", std::process::id(), now_ms()));
+        let scripts_dir = root.join("scripts");
+        let vms_dir = root.join("vms");
+        let fake_bin = root.join("bin/kin-codex-kernel");
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::create_dir_all(&vms_dir).unwrap();
+        fs::create_dir_all(fake_bin.parent().unwrap()).unwrap();
+        fs::write(&fake_bin, b"#!/bin/sh\necho new-binary-v2\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Helper refuses detached stop so stale binary cannot be stopped!
+        fs::write(
+            scripts_dir.join("codex-kernel-owner.py"),
+            "import sys\nprint('{\"ok\":false,\"reason\":\"still_owned_by_peer\"}')\nsys.exit(0)\n",
+        )
+        .unwrap();
+
+        let mut sup = CodexKernelSupervisor::new(root.clone());
+        sup.mode = CodexKernelMode::Shared;
+        sup.bin_override = Some(fake_bin.clone());
+        sup.startup_reconcile_incomplete
+            .store(true, Ordering::Release);
+
+        let paths = sup.shared_paths();
+        fs::create_dir_all(&paths.run_dir).unwrap();
+        // Write a STALE binary marker digest different from `fake_bin`'s current digest.
+        fs::write(&paths.bin_marker_path, "stale-old-digest-0000\n").unwrap();
+
+        // Stub healthy old ABI2 daemon that answers health/describe/accounts OK!
+        let listener = tokio::net::UnixListener::bind(&paths.sock_path).unwrap();
+        let stub = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/internal/health") {
+                    r#"{"ok":true,"pid":777777}"#
+                } else if req.contains("/internal/v1/describe") {
+                    r#"{"abi_version":2,"capabilities":["shared_host_v2"],"version":"old"}"#
+                } else if req.contains("/internal/v1/accounts/reconcile") {
+                    r#"{"ok":true,"removed":0}"#
+                } else if req.contains("PUT /internal/v1/accounts/") {
+                    r#"{"ok":true}"#
+                } else {
+                    r#"{"accounts":[{"account_ref":"vm-stale-1"}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let out = sup
+            .recycle_stale_codex_kernels(
+                true,
+                0,
+                &[json!({
+                    "id": "vm-stale-1",
+                    "platform": "openai",
+                    "codex_kernel": true,
+                    "status": "running"
+                })],
+                &json!({}),
+            )
+            .await;
+        assert!(
+            !out.recycled_shared,
+            "P2-2/N7: re-adopting a stale ABI2 daemon must NEVER report recycled_shared=true: {out:?}"
+        );
+        assert!(
+            sup.shared_binary_recycle_pending.load(Ordering::Acquire),
+            "P2-2/N7: stale binary replacement must remain pending"
+        );
+        assert!(
+            out.failed.contains(&"shared".to_owned()),
+            "P2-2/N7: failed stale stop must appear in outcome.failed: {out:?}"
+        );
+
+        stub.abort();
         let _ = fs::remove_dir_all(&root);
     }
 }
