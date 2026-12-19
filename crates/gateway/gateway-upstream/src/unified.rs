@@ -216,7 +216,7 @@ use lifecycle::{
     CommittedCancelAttempt, SseCollectionDeadline, UnifiedInflightGuard,
     enqueue_client_cancelled_usage_log,
 };
-pub(crate) use lifecycle::{KeepaliveTarget, StreamKeepalive, stream_lease_heartbeat_interval};
+pub(crate) use lifecycle::{KeepaliveTarget, StreamKeepalive};
 pub use lifecycle::{
     PreCommitKeepalivePlan, effective_pre_commit_deadline_ms, encode_pre_commit_stream_error,
     gemini_first_byte_budget_ms, keepalive_pre_commit_deadline_ms, plan_pre_commit_keepalive,
@@ -1093,9 +1093,8 @@ impl FailoverRunner {
                     });
                 m.attempt_count = attempt_idx as u32;
             });
-            // Keep scheduler lease + Redis `live:req:{id}` alive across long pre-TTFB waits
-            // (up to 600s) and non-streaming upstream body reads; automatically aborts on drop
-            // or before handing off to a streaming pump.
+            // Transfer the heartbeat to the streaming task on commit. Its read loop can
+            // stall indefinitely behind a full downstream channel, including during drain.
             let mut lease_heartbeat_guard = active_lease.as_ref().map(|(guard, _)| {
                 ActiveLeaseHeartbeatGuard::spawn(
                     Arc::clone(self.engine()),
@@ -4129,9 +4128,6 @@ impl FailoverRunner {
                                 .unwrap()
                                 .confirm_for_channel(ch, &mut commit, self.engine().now_ms(), None);
                         }
-                        if let Some(hb) = lease_heartbeat_guard.as_mut() {
-                            hb.stop();
-                        }
                         let (lease_guard, _) = active_lease.take().expect("active lease present");
                         let _ = lease_guard.commit();
                         let raw_first_byte_ms = started_at.elapsed().as_millis() as i64;
@@ -4220,7 +4216,6 @@ impl FailoverRunner {
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or_default()
                             .to_owned();
-                        let hb_engine = Arc::clone(self.engine());
                         let stream_inflight = inflight_token.clone();
                         let raw_logged_vm_id = logged_vm_id.clone();
                         let raw_logged_usage_account_id = logged_usage_account_id.clone();
@@ -4258,7 +4253,7 @@ impl FailoverRunner {
                                 pre_commit_remainder,
                                 committed_first_byte,
                                 raw_keepalive_interval_ms,
-                                hb_engine,
+                                lease_heartbeat_guard,
                                 up_stream,
                                 tx_watch,
                                 lease_guard,
@@ -4545,9 +4540,6 @@ impl FailoverRunner {
                             .unwrap()
                             .confirm_for_channel(ch, &mut commit, self.engine().now_ms(), None);
                     }
-                    if let Some(hb) = lease_heartbeat_guard.as_mut() {
-                        hb.stop();
-                    }
                     let (lease_guard, _) = active_lease.take().expect("active lease present");
                     let _ = lease_guard.commit();
                     let generic_first_byte_ms = started_at.elapsed().as_millis() as i64;
@@ -4692,7 +4684,6 @@ impl FailoverRunner {
 
                     let conv_keepalive_interval_ms =
                         gateway_proto::stream_keepalive_ms(Some(&routing_snap.raw), Some(15_000));
-                    let hb_engine = Arc::clone(self.engine());
                     let stream_inflight = inflight_token.clone();
                     let conv_logged_vm_id = logged_vm_id.clone();
                     let conv_logged_usage_account_id = logged_usage_account_id.clone();
@@ -4765,7 +4756,7 @@ impl FailoverRunner {
                             stream_diagnostics,
                             stream_already_eof,
                             conv_keepalive_interval_ms,
-                            hb_engine,
+                            lease_heartbeat_guard,
                             upstream_is_sse,
                             framer,
                             utf8_rem,

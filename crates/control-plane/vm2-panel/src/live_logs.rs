@@ -4,7 +4,7 @@
 //! `getInflightCount`, `getActiveSessionCounts`, `clearLocal` — plus the readers in
 //! usage-logs-view.mjs that merge them into the page: `normalizeLiveRawEntry`,
 //! `matchAndNormalizeLiveEntry`, `entryBelongsToOwner`, `liveEntryToUsageLogRow`,
-//! `_mergeFirstPageWithLive` (:1075-1312, :1897-1957) and the live overlay of
+//! `_mergePageWithLive` and the live overlay of
 //! `activeSessionsAsync` / `overviewAsync` (:2694-2840, :2990-3038).
 //!
 //! The data plane publishes into [`LiveLogs`] (`start` / `update_phase` / `finish`); the panel only
@@ -15,17 +15,17 @@ use crate::usage::UsageDeps;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use vm2_core::errors::class as ec;
 use vm2_store::jscompat_local::{
     iso_from_ms, js_trim, parse_date_ms, to_js_string, to_number, truthy, utf16_prefix,
 };
+use vm2_store::usage_logs_view::{Cursor, Filters, INFLIGHT_CURSOR};
 
 const REQ_TTL_MS: i64 = 300_000;
 const RECENT_TTL_MS: i64 = 15_000;
 const RECENT_MAX: usize = 2_000;
 const MAX_INFLIGHT: usize = 15_000;
-const MAX_FINISHED_GUARD: usize = 32_768;
 const MAX_RECENT_JEV_STATE_CHARS: usize = 4_096;
 
 const RECENT_ENTRY_WHITELIST: &[&str] = &[
@@ -115,9 +115,8 @@ const RECENT_ENTRY_WHITELIST: &[&str] = &[
 #[derive(Default)]
 struct Inner {
     inflight: IndexMap<String, Map<String, Value>>,
-    recent: IndexMap<String, (Map<String, Value>, i64)>,
+    recent: VecDeque<(Map<String, Value>, i64)>,
     session_conc: HashMap<String, i64>,
-    finished: IndexMap<String, ()>,
 }
 
 /// Live in-flight and recently finished requests.
@@ -241,6 +240,10 @@ impl LiveLogs {
             stored.insert(k.into(), v);
         }
         stored.insert("started_at".into(), json!(started));
+        let updated = n_or(stored.get("updated_at"))
+            .unwrap_or(started)
+            .min(now as f64);
+        stored.insert("updated_at".into(), json!(updated));
         if !stored.get("created_at").is_some_and(truthy) {
             stored.insert("created_at".into(), json!(iso_from_ms(started as i64)));
         }
@@ -264,10 +267,12 @@ impl LiveLogs {
                 .unwrap_or(Value::Null),
         );
         let mut g = self.inner.lock();
-        g.finished.shift_remove(request_id);
-        let existed = g.inflight.shift_remove(request_id).is_some();
-        g.inflight.insert(request_id.to_owned(), stored);
-        if let (Some(k), false) = (session_key, existed) {
+        if let Some(previous) = g.inflight.insert(request_id.to_owned(), stored) {
+            if let Some(k) = previous.get("_sessionKey").and_then(Value::as_str) {
+                decr(&mut g.session_conc, k);
+            }
+        }
+        if let Some(k) = session_key {
             *g.session_conc.entry(k).or_default() += 1;
         }
         prune_inflight(&mut g, REQ_TTL_MS, now);
@@ -275,10 +280,13 @@ impl LiveLogs {
 
     /// `updatePhase(requestId, patch)`.
     pub fn update_phase(&self, request_id: &str, patch: &Map<String, Value>) {
+        self.update_phase_at(request_id, patch, vm2_store::time::system_now_ms());
+    }
+
+    pub(crate) fn update_phase_at(&self, request_id: &str, patch: &Map<String, Value>, now: i64) {
         let mut g = self.inner.lock();
-        if g.finished.contains_key(request_id) {
-            return;
-        }
+        // finish removes the entry under this same lock. A late update cannot
+        // recreate it, so no separate history of finished IDs is needed.
         let Some(existing) = g.inflight.get(request_id).cloned() else {
             return;
         };
@@ -324,6 +332,7 @@ impl LiveLogs {
             next.insert(k.clone(), v.clone());
         }
         next.insert("request_id".into(), json!(request_id));
+        next.insert("updated_at".into(), json!(now));
         next.insert(
             "started_at".into(),
             existing.get("started_at").cloned().unwrap_or(Value::Null),
@@ -350,12 +359,7 @@ impl LiveLogs {
     /// `finishRequest(requestId, completedSummary)`.
     pub fn finish(&self, request_id: &str, summary: Option<&Map<String, Value>>, now: i64) {
         let mut g = self.inner.lock();
-        g.finished.shift_remove(request_id);
-        g.finished.insert(request_id.to_owned(), ());
-        while g.finished.len() > MAX_FINISHED_GUARD {
-            g.finished.shift_remove_index(0);
-        }
-        let prev = g.inflight.shift_remove(request_id);
+        let prev = g.inflight.swap_remove(request_id);
         if let Some(k) = prev
             .as_ref()
             .and_then(|p| p.get("_sessionKey"))
@@ -399,9 +403,7 @@ impl LiveLogs {
             .unwrap_or_else(|| json!(iso_from_ms(completed as i64)));
         merged.insert("created_at".into(), created);
         let entry = format_recent(&merged);
-        g.recent.shift_remove(request_id);
-        g.recent
-            .insert(request_id.to_owned(), (entry, completed as i64));
+        g.recent.push_back((entry, completed as i64));
         prune_recent(&mut g, completed as i64);
     }
 
@@ -440,21 +442,19 @@ impl LiveLogs {
         let mut g = self.inner.lock();
         prune_inflight(&mut g, REQ_TTL_MS, now);
         for e in g.inflight.values() {
-            let started = e.get("started_at").map(to_number).unwrap_or(0.0);
-            if (now as f64) - started <= REQ_TTL_MS as f64 {
-                let f = format_inflight(e, now);
-                let id = f.get("request_id").map(to_js_string).unwrap_or_default();
-                by_id.insert(id, Value::Object(f));
-            }
+            let f = format_inflight(e, now);
+            let id = f.get("request_id").map(to_js_string).unwrap_or_default();
+            by_id.insert(id, Value::Object(f));
         }
         prune_recent(&mut g, now);
         if include_recent {
-            for (entry, at) in g.recent.values() {
+            for (entry, at) in &g.recent {
                 if now - at <= RECENT_TTL_MS {
-                    let f = format_recent(entry);
-                    let id = f.get("request_id").map(to_js_string).unwrap_or_default();
-                    by_id.shift_remove(&id);
-                    by_id.insert(id, Value::Object(f));
+                    let id = entry
+                        .get("request_id")
+                        .map(to_js_string)
+                        .unwrap_or_default();
+                    by_id.insert(id, Value::Object(entry.clone()));
                 }
             }
         }
@@ -520,11 +520,11 @@ fn prune_inflight(g: &mut Inner, max_age: i64, now: i64) {
     let expired: Vec<String> = g
         .inflight
         .iter()
-        .filter(|(_, e)| e.get("started_at").map(to_number).unwrap_or(0.0) < cutoff)
+        .filter(|(_, e)| e.get("updated_at").map(to_number).unwrap_or(0.0) < cutoff)
         .map(|(k, _)| k.clone())
         .collect();
     for id in expired {
-        if let Some(e) = g.inflight.shift_remove(&id) {
+        if let Some(e) = g.inflight.swap_remove(&id) {
             if let Some(k) = e.get("_sessionKey").and_then(Value::as_str) {
                 decr(&mut g.session_conc, k);
             }
@@ -541,9 +541,8 @@ fn prune_inflight(g: &mut Inner, max_age: i64, now: i64) {
 
 fn prune_recent(g: &mut Inner, now: i64) {
     let cutoff = now - RECENT_TTL_MS;
-    g.recent.retain(|_, (_, at)| *at >= cutoff);
-    while g.recent.len() > RECENT_MAX {
-        g.recent.shift_remove_index(0);
+    while g.recent.len() > RECENT_MAX || g.recent.front().is_some_and(|(_, at)| *at < cutoff) {
+        g.recent.pop_front();
     }
 }
 
@@ -1103,87 +1102,116 @@ pub fn live_entry_to_row(raw: &Value, names: &Names, now: i64, row: &Value) -> V
     view
 }
 
-/// `_mergeFirstPageWithLive({ pgLogs, filteredLive, names, limit, baseRes, now })`.
-pub fn merge_first_page(
-    pg_logs: Vec<Value>,
-    live: &[(Value, Value)],
-    names: &Names,
-    limit: usize,
-    next_cursor: Value,
-    has_more: bool,
-    now: i64,
-) -> Value {
-    let pg_ids: HashSet<String> = pg_logs
-        .iter()
-        .filter_map(|r| r.get("requestId").filter(|v| truthy(v)).map(to_js_string))
-        .collect();
-    let mut live_rows = Vec::new();
-    let mut seen = HashSet::new();
-    for (entry, row) in live {
-        let id = entry
-            .get("request_id")
-            .filter(|v| truthy(v))
-            .map(to_js_string)
-            .unwrap_or_default();
-        if id.is_empty() || pg_ids.contains(&id) || !seen.insert(id) {
-            continue;
-        }
-        live_rows.push(live_entry_to_row(entry, names, now, row));
-    }
-    if live_rows.is_empty() {
-        return json!({ "logs": pg_logs, "nextCursor": next_cursor, "hasMore": has_more });
-    }
-    let mut tagged: Vec<(Value, bool)> = live_rows.into_iter().map(|r| (r, false)).collect();
-    tagged.extend(pg_logs.iter().cloned().map(|r| (r, true)));
-    let ts = |r: &Value| {
-        r.get("createdAt")
-            .and_then(Value::as_str)
-            .and_then(parse_date_ms)
-            .unwrap_or(0)
+/// Keep only sort keys in the cursor snapshot. Recheck visibility and fetch current
+/// data on every page, including rows whose DB id and completion time have changed.
+pub(crate) type PageKeys = std::collections::BTreeMap<String, (String, bool, String)>;
+const SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(900);
+
+pub(crate) fn resume_page(
+    d: &UsageDeps,
+    filters: &mut Filters,
+) -> vm2_store::Result<Option<PageKeys>> {
+    let Some((token, id)) = filters
+        .get("cursor_id")
+        .and_then(Value::as_str)
+        .and_then(|id| id.strip_prefix("~page:"))
+        .and_then(|id| id.split_once(':'))
+    else {
+        return Ok(None);
     };
-    tagged.sort_by(|(a, _), (b, _)| {
-        ts(b)
-            .cmp(&ts(a))
-            .then_with(|| {
-                let f = |r: &Value| r.get("in_flight").is_some_and(truthy) as u8;
-                f(b).cmp(&f(a))
-            })
-            .then_with(|| {
-                let id = |r: &Value| r.get("id").map(to_js_string).unwrap_or_default();
-                crate::handlers::usage_logs::locale_compare(&id(b), &id(a))
-            })
-    });
-    tagged.truncate(limit);
-    let kept_db: Vec<&Value> = tagged
-        .iter()
-        .filter(|(_, db)| *db)
-        .map(|(r, _)| r)
-        .collect();
-    let dropped = pg_logs.len() - kept_db.len();
-    let mut cursor = next_cursor;
-    let mut more = has_more;
-    if dropped > 0 {
-        more = true;
-        if let Some(last) = kept_db.last() {
-            cursor = json!({ "createdAt": last.get("createdAt"), "id": last.get("id") });
-        } else if let Some(first) = pg_logs.first() {
-            let created = first.get("createdAt").cloned().unwrap_or(Value::Null);
-            let fid = first
-                .get("id")
-                .filter(|v| truthy(v))
-                .map(to_js_string)
-                .unwrap_or_else(|| "z".into());
-            cursor = match created.as_str().and_then(parse_date_ms) {
-                Some(ms) => json!({ "createdAt": iso_from_ms(ms + 1), "id": fid }),
-                None => json!({ "createdAt": created, "id": format!("{fid}\u{ffff}") }),
-            };
+    let keys = d
+        .store
+        .cache()
+        .gateway()
+        .get_l1(&format!("log-page:{token}"))
+        .ok_or_else(|| vm2_store::StoreError::Rejected {
+            code: "cursor_expired",
+            message: "日志游标已过期，请刷新列表".into(),
+        })?;
+    filters.insert("cursor_id".into(), json!(id));
+    Ok(Some(keys))
+}
+
+pub(crate) fn page_key<'a>(row: &'a Value, keys: &'a PageKeys) -> (&'a str, bool, &'a str) {
+    if let Some((at, live, id)) = row
+        .get("request_id")
+        .or_else(|| row.get("requestId"))
+        .and_then(Value::as_str)
+        .and_then(|req| keys.get(req))
+    {
+        return (at, *live, id);
+    }
+    let at = row
+        .get("created_at")
+        .or_else(|| row.get("createdAt"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+    (at, row.get("in_flight").is_some_and(truthy), id)
+}
+
+pub(crate) fn in_page(
+    key: (&str, bool, &str),
+    filters: &Filters,
+    scanned: Option<&Cursor>,
+) -> bool {
+    if let (Some(at), Some(id)) = (
+        filters.get("cursor_created_at").and_then(Value::as_str),
+        filters.get("cursor_id").and_then(Value::as_str),
+    ) {
+        let live = id.strip_prefix(INFLIGHT_CURSOR);
+        if !at.is_empty() && !id.is_empty() && key >= (at, live.is_some(), live.unwrap_or(id)) {
+            return false;
         }
     }
-    json!({
-        "logs": tagged.into_iter().map(|(r, _)| r).collect::<Vec<_>>(),
-        "nextCursor": cursor,
-        "hasMore": more,
+    // Never advance past unscanned history when read-time filtering hits SCAN_CAP.
+    scanned.is_none_or(|c| {
+        key >= (
+            c.created_at.as_str().unwrap_or_default(),
+            false,
+            c.id.as_str().unwrap_or_default(),
+        )
     })
+}
+
+pub(crate) fn merge_page(
+    d: &UsageDeps,
+    mut logs: Vec<Value>,
+    keys: &PageKeys,
+    limit: usize,
+    mut next_cursor: Value,
+    mut has_more: bool,
+) -> vm2_store::Result<Value> {
+    use sha2::{Digest, Sha256};
+    logs.sort_by(|a, b| page_key(b, keys).cmp(&page_key(a, keys)));
+    if logs.len() > limit {
+        logs.truncate(limit);
+        has_more = true;
+        if let Some(last) = logs.last() {
+            let (at, flight, id) = page_key(last, keys);
+            let id = if flight {
+                format!("{INFLIGHT_CURSOR}{id}")
+            } else {
+                id.to_owned()
+            };
+            next_cursor = json!({"createdAt": at, "id": id});
+        }
+    }
+    if let (Some(at), Some(id)) = (
+        next_cursor["createdAt"].as_str(),
+        next_cursor["id"].as_str(),
+    ) {
+        // Once history is strictly older than every pinned start, the normal keyset suffices.
+        if keys.values().any(|key| key.0.as_str() <= at) {
+            let token = hex::encode(Sha256::digest(serde_json::to_vec(keys)?));
+            d.store
+                .cache()
+                .gateway()
+                .set_l1(format!("log-page:{token}"), keys, SNAPSHOT_TTL);
+            next_cursor["id"] = json!(format!("~page:{token}:{id}"));
+        }
+    }
+    Ok(json!({ "logs": logs, "nextCursor": next_cursor, "hasMore": has_more }))
 }
 
 /// `conversationKeyOf(entry)`.

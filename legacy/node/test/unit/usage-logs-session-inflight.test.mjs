@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { LiveLogCache } from '../../src/lib/cache/live-log-cache.mjs'
+import { LiveLogCache, MultiTierCacheClient } from '../../src/lib/cache/index.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
@@ -32,4 +32,77 @@ test('session filter joins live and historical ids only within the request tenan
     view.listBatch({ session_id: 'S', _rawRows: true }).rows.map((r) => r.request_id),
     ['H'],
   )
+})
+
+test('heartbeats preserve long streams across live and historical cursor pages', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase()
+  t.after(close)
+  const url = process.env.VM2API_TEST_REDIS_URL
+  const client = new MultiTierCacheClient({ redisConfig: url ? { url, keyPrefix: `logs_${process.pid}:` } : null })
+  t.after(() => client.close())
+  if (url) {
+    await client.connect()
+    assert.equal(client.hasRedis, true)
+  }
+  const writer = new LiveLogCache(client)
+  const reader = url ? new LiveLogCache(client) : writer
+  const view = new UsageLogsView(db, { pgPool, cache: { liveLogs: reader } })
+  const start = Date.now() - 280_000
+  const now = start + 300_001
+  await pgPool.query(
+    `INSERT INTO usage_logs (id, request_id, created_at, session_id, outbound_session_id, status)
+    VALUES ('zz','H',$1,'C','S',200)`,
+    [new Date(start).toISOString()],
+  )
+  for (const id of ['L1', 'L2', 'stale']) await writer.startRequest(id, { started_at: start, session_id: 'C' })
+  await writer.flushPending()
+  for (const id of ['L1', 'L2']) writer.updatePhase(id, { phase: 'streaming' })
+  const clock = t.mock.method(Date, 'now', () => now)
+  await writer.flushPending()
+  if (url) {
+    assert.equal(await client.redis.zcard(client.redisKey('live:inflight')), 2)
+    assert.equal(await client.redis.get(client.redisKey('live:sess:conc:C')), '2')
+  }
+  clock.mock.restore()
+  const filters = { limit: 1, session_id: 'S' }
+  for (const id of ['L2', 'L1', 'H']) {
+    const page = await view.listBatchAsync(filters, { now })
+    assert.deepEqual(
+      page.logs.map((r) => r.requestId),
+      [id],
+    )
+    assert.equal(page.hasMore, id !== 'H')
+    if (id === 'L2') {
+      assert.equal(page.logs[0].durationMs, 300_001)
+      assert.equal((await reader.listLiveAndRecent({ now })).length, 2)
+      await pgPool.query(
+        `INSERT INTO usage_logs (id, request_id, created_at, session_id, status)
+        VALUES ('done1','L1',$1,'C',200), ('done2','L2',$1,'C',200)`,
+        [new Date(now).toISOString()],
+      )
+      await writer.finishRequest('L1')
+      await writer.flushPending()
+      if (url) assert.equal((await reader.getActiveSessionCounts(['C'])).get('C'), 1)
+    } else assert.equal(page.logs[0].inFlight, false)
+    filters.cursor_created_at = page.nextCursor?.createdAt
+    filters.cursor_id = page.nextCursor?.id
+  }
+  assert.equal(
+    (await reader.listLiveAndRecent({ now })).some((row) => row.request_id === 'L1'),
+    false,
+  )
+  // A fresh walk sees PG completion order, including L2 whose live key is still present.
+  const fresh = { limit: 1, session_id: 'S' }
+  for (const id of ['L2', 'L1', 'H']) {
+    const page = await view.listBatchAsync(fresh, { now })
+    assert.deepEqual(
+      page.logs.map((r) => [r.requestId, r.inFlight]),
+      [[id, false]],
+    )
+    assert.equal(page.hasMore, id !== 'H')
+    fresh.cursor_created_at = page.nextCursor?.createdAt
+    fresh.cursor_id = page.nextCursor?.id
+  }
+  assert.equal(await reader.getInflightCount({ now: now + 300_001 }), 0)
+  assert.equal((await reader.getActiveSessionCounts(['C'])).get('C'), 0)
 })
