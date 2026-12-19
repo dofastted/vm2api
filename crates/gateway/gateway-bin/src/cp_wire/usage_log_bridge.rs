@@ -4,7 +4,8 @@
 //! (`LiveLogs` + `UsageLogStreamHub`).
 
 use gateway_store::cache::{
-    GatewayCache, RedisUsageLogsEvent, UsageLogsJournalEntry, spawn_redis_usage_logs_subscriber,
+    GatewayCache, RedisUsageLogsEvent, UsageLogsJournalEntry, UsageLogsWatermark,
+    spawn_redis_usage_logs_subscriber,
 };
 use gateway_store::log_sink::{CommittedLogBatch, GatewayLogSink, LocalLogLifecycleEvent};
 use serde_json::Value;
@@ -124,7 +125,7 @@ pub fn attach_usage_log_bridge(
             Arc::new(move |ev| {
                 if ev_tx.try_send(ev).is_err() {
                     overflow_flag_cb.store(true, Ordering::Release);
-                    overflow_stream.reset_epoch("redis_event_channel_overflow");
+                    overflow_stream.reset_epoch_coalesced("redis_event_channel_overflow");
                 }
             }),
             shutdown_rx.clone(),
@@ -158,12 +159,15 @@ async fn apply_remote_batch(
         let now = now_ms();
         if let Some(mget) = cache.mget_live_recent_entries(&ids).await {
             for (id, payload) in mget {
-                if let Ok(mut val @ Value::Object(_)) = serde_json::from_str::<Value>(&payload) {
-                    if let Some(m) = val.as_object_mut() {
-                        usage.live.finish(&id, Some(m), now);
-                        m.insert("_live_recent_only".into(), Value::Bool(true));
+                if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(&payload) {
+                    // Never force-inject `_live_recent_only`: only allow recent-only fallback
+                    // when the Redis payload itself explicitly carries `_live_recent_only: true`.
+                    if val.get("_live_recent_only") == Some(&Value::Bool(true)) {
+                        if let Some(m) = val.as_object() {
+                            usage.live.finish(&id, Some(m), now);
+                        }
+                        fallbacks.insert(id, val);
                     }
-                    fallbacks.insert(id, val);
                 }
             }
         }
@@ -173,18 +177,29 @@ async fn apply_remote_batch(
         .notify_committed_locators(ids, row_ids, true, fallbacks);
 }
 
+fn is_cold_start_gen1(last: &UsageLogsWatermark, generation: Option<&str>) -> bool {
+    last.seq == 0 && last.generation.is_none() && generation.is_some_and(|g| g.starts_with("1:"))
+}
+
 fn verify_contiguous_journal(
     entries: &[UsageLogsJournalEntry],
+    expected_gen: Option<&str>,
     start_seq: u64,
     end_seq: u64,
     self_instance_id: &str,
 ) -> bool {
+    let Some(expected_gen) = expected_gen.filter(|g| !g.is_empty()) else {
+        return false;
+    };
     let expected_len = end_seq.saturating_sub(start_seq).saturating_add(1) as usize;
     if entries.len() != expected_len {
         return false;
     }
     for (idx, entry) in entries.iter().enumerate() {
         if entry.seq != start_seq + idx as u64 {
+            return false;
+        }
+        if entry.generation.as_deref() != Some(expected_gen) {
             return false;
         }
         if entry.gap && entry.source != self_instance_id {
@@ -198,12 +213,12 @@ async fn reconcile_watermark(
     cache: &GatewayCache,
     usage: &UsageDeps,
     self_instance_id: &str,
-    last_covered_seq: &mut Option<u64>,
+    last_covered: &mut Option<UsageLogsWatermark>,
     is_reconnect: bool,
 ) {
-    let Some(head_seq) = cache.read_usage_logs_watermark().await else {
+    let Some(head) = cache.read_usage_logs_watermark().await else {
         warn!("usage-logs Redis watermark read failed; resetting epoch");
-        *last_covered_seq = None;
+        *last_covered = None;
         if is_reconnect {
             usage.log_stream.on_redis_reconnect(true);
         } else {
@@ -212,25 +227,76 @@ async fn reconcile_watermark(
         return;
     };
 
-    let Some(last) = *last_covered_seq else {
-        *last_covered_seq = Some(head_seq);
+    let Some(last) = last_covered.clone() else {
+        *last_covered = Some(head.clone());
         if is_reconnect {
             // No prior watermark anchor: cannot prove continuity across disconnect.
             usage.log_stream.on_redis_reconnect(true);
-        } else if head_seq > 0 && usage.log_stream.subscriber_count() > 0 {
+        } else if head.seq > 0 && usage.log_stream.subscriber_count() > 0 {
             // Active subscribers existed before Redis first connected -> cannot prove no remote events were missed.
             usage.log_stream.reset_epoch("redis_initial_connect_gap");
         }
         return;
     };
 
-    if head_seq < last {
-        // Redis restarted / flushed: watermark regressed.
+    if head.generation != last.generation {
+        if is_cold_start_gen1(&last, head.generation.as_deref()) && head.seq > 0 {
+            // Cold start from empty Redis into initial generation 1: try provable backfill from seq 1.
+            match cache.read_usage_logs_journal_range(1, head.seq).await {
+                Some(entries)
+                    if verify_contiguous_journal(
+                        &entries,
+                        head.generation.as_deref(),
+                        1,
+                        head.seq,
+                        self_instance_id,
+                    ) =>
+                {
+                    for entry in entries {
+                        if entry.source != self_instance_id {
+                            apply_remote_batch(
+                                cache,
+                                usage,
+                                entry.ids,
+                                entry.row_ids,
+                                entry.live_recent_only,
+                            )
+                            .await;
+                        }
+                    }
+                    *last_covered = Some(head);
+                    if is_reconnect {
+                        usage.log_stream.on_redis_reconnect(false);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         warn!(
-            last_covered_seq = last,
-            head_seq, "usage-logs Redis watermark regressed; resetting epoch"
+            last_gen = ?last.generation,
+            last_seq = last.seq,
+            head_gen = ?head.generation,
+            head_seq = head.seq,
+            "usage-logs Redis publisher generation changed; resetting epoch"
         );
-        *last_covered_seq = Some(head_seq);
+        *last_covered = Some(head);
+        if is_reconnect {
+            usage.log_stream.on_redis_reconnect(true);
+        } else {
+            usage.log_stream.reset_epoch("redis_publisher_gen_changed");
+        }
+        return;
+    }
+
+    if head.seq < last.seq {
+        // Redis restarted / flushed / seq regressed within same generation.
+        warn!(
+            last_covered_seq = last.seq,
+            head_seq = head.seq,
+            "usage-logs Redis watermark regressed; resetting epoch"
+        );
+        *last_covered = Some(head);
         if is_reconnect {
             usage.log_stream.on_redis_reconnect(true);
         } else {
@@ -239,20 +305,26 @@ async fn reconcile_watermark(
         return;
     }
 
-    if head_seq == last {
+    if head.seq == last.seq {
         if is_reconnect {
             usage.log_stream.on_redis_reconnect(false);
         }
         return;
     }
 
-    let start_seq = last.saturating_add(1);
+    let start_seq = last.seq.saturating_add(1);
     match cache
-        .read_usage_logs_journal_range(start_seq, head_seq)
+        .read_usage_logs_journal_range(start_seq, head.seq)
         .await
     {
         Some(entries)
-            if verify_contiguous_journal(&entries, start_seq, head_seq, self_instance_id) =>
+            if verify_contiguous_journal(
+                &entries,
+                head.generation.as_deref(),
+                start_seq,
+                head.seq,
+                self_instance_id,
+            ) =>
         {
             for entry in entries {
                 if entry.source != self_instance_id {
@@ -266,7 +338,7 @@ async fn reconcile_watermark(
                     .await;
                 }
             }
-            *last_covered_seq = Some(head_seq);
+            *last_covered = Some(head);
             if is_reconnect {
                 usage.log_stream.on_redis_reconnect(false);
             }
@@ -274,9 +346,10 @@ async fn reconcile_watermark(
         _ => {
             warn!(
                 start_seq,
-                head_seq, "usage-logs Redis journal gap or remote publisher gap; resetting epoch"
+                head_seq = head.seq,
+                "usage-logs Redis journal gap or remote publisher gap; resetting epoch"
             );
-            *last_covered_seq = Some(head_seq);
+            *last_covered = Some(head);
             if is_reconnect {
                 usage.log_stream.on_redis_reconnect(true);
             } else {
@@ -295,14 +368,14 @@ async fn run_redis_coordinator(
 ) {
     let self_instance_id = cache.instance_id().to_owned();
     let mut connected = false;
-    let mut last_covered_seq: Option<u64> = None;
+    let mut last_covered: Option<UsageLogsWatermark> = None;
     let mut reconcile_tick = tokio::time::interval(WATERMARK_RECONCILE_INTERVAL);
     reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     reconcile_tick.tick().await;
 
     loop {
         if overflow_flag.swap(false, Ordering::AcqRel) {
-            last_covered_seq = None;
+            last_covered = None;
         }
         tokio::select! {
             res = shutdown.changed() => {
@@ -315,7 +388,7 @@ async fn run_redis_coordinator(
                     break;
                 };
                 if overflow_flag.swap(false, Ordering::AcqRel) {
-                    last_covered_seq = None;
+                    last_covered = None;
                 }
                 match ev {
                     RedisUsageLogsEvent::Connected { reconnected } => {
@@ -324,7 +397,7 @@ async fn run_redis_coordinator(
                             &cache,
                             &usage,
                             &self_instance_id,
-                            &mut last_covered_seq,
+                            &mut last_covered,
                             reconnected,
                         )
                         .await;
@@ -334,11 +407,12 @@ async fn run_redis_coordinator(
                     }
                     RedisUsageLogsEvent::Overflow => {
                         connected = false;
-                        last_covered_seq = None;
+                        last_covered = None;
                         usage.log_stream.reset_epoch("redis_push_queue_overflow");
                     }
                     RedisUsageLogsEvent::Hint {
                         source,
+                        generation,
                         seq,
                         ids,
                         row_ids,
@@ -349,31 +423,90 @@ async fn run_redis_coordinator(
                         if gap && source != self_instance_id {
                             usage.log_stream.reset_epoch("remote_publisher_hint_gap");
                             if let Some(s) = seq {
-                                last_covered_seq = Some(s);
+                                last_covered = Some(UsageLogsWatermark { generation, seq: s });
                             }
                             continue;
                         }
-                        match (seq, last_covered_seq) {
-                            (Some(s), Some(last)) if s <= last => {
-                                // Already covered by an earlier hint or journal backfill.
+                        let (Some(hint_gen), Some(s)) = (generation.filter(|g| !g.is_empty()), seq) else {
+                            // Unsequenced or generation-less hint cannot prove continuity.
+                            reconcile_watermark(
+                                &cache,
+                                &usage,
+                                &self_instance_id,
+                                &mut last_covered,
+                                false,
+                            )
+                            .await;
+                            continue;
+                        };
+                        match last_covered.as_ref() {
+                            Some(last) if last.generation.as_deref() != Some(hint_gen.as_str()) => {
+                                if is_cold_start_gen1(last, Some(hint_gen.as_str())) && s == 1 {
+                                    last_covered = Some(UsageLogsWatermark {
+                                        generation: Some(hint_gen),
+                                        seq: 1,
+                                    });
+                                } else if is_cold_start_gen1(last, Some(hint_gen.as_str())) {
+                                    reconcile_watermark(
+                                        &cache,
+                                        &usage,
+                                        &self_instance_id,
+                                        &mut last_covered,
+                                        false,
+                                    )
+                                    .await;
+                                    continue;
+                                } else {
+                                    warn!(
+                                        last_gen = ?last.generation,
+                                        last_seq = last.seq,
+                                        hint_gen = %hint_gen,
+                                        hint_seq = s,
+                                        "usage-logs Redis publisher generation changed on hint; resetting epoch"
+                                    );
+                                    last_covered = Some(UsageLogsWatermark {
+                                        generation: Some(hint_gen),
+                                        seq: s,
+                                    });
+                                    usage
+                                        .log_stream
+                                        .reset_epoch("redis_publisher_gen_changed");
+                                    continue;
+                                }
+                            }
+                            Some(last) if s <= last.seq => {
+                                // Already covered by an earlier hint or journal backfill in this generation.
                                 continue;
                             }
-                            (Some(s), Some(last)) if s > last.saturating_add(1) => {
-                                // Missing sequence(s) between `last` and `s`: reconcile journal!
+                            Some(last) if s > last.seq.saturating_add(1) => {
+                                // Missing sequence(s) between `last.seq` and `s`: reconcile journal!
                                 reconcile_watermark(
                                     &cache,
                                     &usage,
                                     &self_instance_id,
-                                    &mut last_covered_seq,
+                                    &mut last_covered,
                                     false,
                                 )
                                 .await;
                                 continue;
                             }
-                            (Some(s), _) => {
-                                last_covered_seq = Some(s);
+                            Some(_) => {
+                                last_covered = Some(UsageLogsWatermark {
+                                    generation: Some(hint_gen),
+                                    seq: s,
+                                });
                             }
-                            (None, _) => {}
+                            None => {
+                                if usage.log_stream.subscriber_count() > 0
+                                    && !(hint_gen.starts_with("1:") && s == 1)
+                                {
+                                    usage.log_stream.reset_epoch("redis_unanchored_hint");
+                                }
+                                last_covered = Some(UsageLogsWatermark {
+                                    generation: Some(hint_gen),
+                                    seq: s,
+                                });
+                            }
                         }
                         if source == self_instance_id {
                             continue;
@@ -390,7 +523,7 @@ async fn run_redis_coordinator(
                     &cache,
                     &usage,
                     &self_instance_id,
-                    &mut last_covered_seq,
+                    &mut last_covered,
                     false,
                 )
                 .await;
@@ -490,5 +623,394 @@ mod tests {
 
         let _ = shut_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), coord).await;
+    }
+
+    #[tokio::test]
+    async fn p1_2_record_live_recent_then_enqueue_usage_without_pg_commit_must_not_emit_fake_terminal()
+     {
+        let Some(pg_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let Some(redis_url) = ["VM2API_TEST_REDIS_URL", "TEST_REDIS_URL"]
+            .iter()
+            .find_map(|k| {
+                std::env::var(k)
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            })
+        else {
+            eprintln!("skip: VM2API_TEST_REDIS_URL not set");
+            return;
+        };
+
+        let schema = format!("bridge_p1_2_{}_{}", std::process::id(), now_ms());
+        let admin_pool = gateway_store::build_pg_pool(&pg_url, 1).expect("admin pg pool");
+        let admin_client = admin_pool.get().await.expect("admin pg client");
+        admin_client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if pg_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{pg_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(scoped_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run migrations");
+
+        let pool = gateway_store::build_pg_pool(&scoped_url, 2).expect("pg pool");
+        let prefix = format!("test-p1-2-{}-{}:", std::process::id(), now_ms());
+        let cache_a = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                key_prefix: prefix.clone(),
+                redis_url: Some(redis_url.clone()),
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+        let cache_b = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                key_prefix: prefix.clone(),
+                redis_url: Some(redis_url),
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+
+        let sink_a = gateway_store::GatewayLogSink::new_with_cache(
+            gateway_store::StoreDatabase::Postgres(pool.clone()),
+            Some(Arc::clone(&cache_a)),
+            gateway_store::LogSinkConfig {
+                auto_spawn_worker: false,
+                ..gateway_store::LogSinkConfig::default()
+            },
+        );
+
+        let store_b = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let usage_b = Arc::new(UsageDeps::with_stream_config(
+            store_b,
+            UsageLogStreamConfig {
+                batch_window: Duration::from_millis(15),
+                recheck_base_delay: Duration::from_millis(20),
+                recheck_max_attempts: 2,
+                ..UsageLogStreamConfig::default()
+            },
+        ));
+        let mut sub_b = usage_b
+            .log_stream
+            .subscribe(None, now_ms())
+            .expect("subscribe");
+
+        use gateway_store::LogSink as _;
+        let req_id = format!("req-p1-2-race-{}", now_ms());
+        let row_201 = gateway_store::UsageLogRow {
+            id: req_id.clone(),
+            request_id: req_id.clone(),
+            created_at: "2026-12-19T10:00:01.000Z".into(),
+            model: Some("claude-sonnet-4-6".into()),
+            status: Some(201),
+            ..gateway_store::UsageLogRow::default()
+        };
+        let row_202 = gateway_store::UsageLogRow {
+            id: req_id.clone(),
+            request_id: req_id.clone(),
+            created_at: "2026-12-19T10:00:02.000Z".into(),
+            model: Some("claude-sonnet-4-6".into()),
+            status: Some(202),
+            ..gateway_store::UsageLogRow::default()
+        };
+
+        // Reproduce exact round-2 finding: record_live_recent(201) then enqueue_usage(202) on same ID,
+        // without committing to PG (0 rows in PG, and Redis payload has no `_live_recent_only` marker).
+        sink_a.record_live_recent(&row_201, now_ms() as u64);
+        sink_a.enqueue_usage(row_202);
+        sink_a.flush_live_inflight().await;
+
+        // Verify PG has 0 rows and Redis payload does NOT carry `_live_recent_only: true`.
+        let pg_client = pool.get().await.expect("pg client");
+        let pg_count: i64 = pg_client
+            .query_one(
+                "SELECT COUNT(*) FROM usage_logs WHERE request_id = $1",
+                &[&req_id],
+            )
+            .await
+            .expect("count")
+            .get(0);
+        assert_eq!(pg_count, 0, "PG must have 0 rows for uncommitted request");
+        let redis_map = cache_b
+            .mget_live_recent_entries(std::slice::from_ref(&req_id))
+            .await
+            .expect("mget");
+        let redis_val: Value =
+            serde_json::from_str(redis_map.get(&req_id).expect("redis payload present")).unwrap();
+        assert_eq!(redis_val["status"], 202);
+        assert!(
+            redis_val.get("_live_recent_only") != Some(&Value::Bool(true)),
+            "enqueue_usage(202) payload in Redis must NOT have _live_recent_only: true"
+        );
+
+        // Remote node receives a `live_recent_only = true` batch hint while Redis holds unmarked 202
+        // and PG holds 0 rows. It MUST NOT force-inject `_live_recent_only: true` or emit fake 202!
+        apply_remote_batch(&cache_b, &usage_b, vec![req_id.clone()], Vec::new(), true).await;
+        usage_b.log_stream.flush_pending().await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        let mut emitted_202 = false;
+        while let Ok(item) = sub_b.rx.try_recv() {
+            if let BroadcastItem::Event(ev) = item {
+                if ev.event.request_id == req_id && !ev.event.in_flight {
+                    emitted_202 = true;
+                }
+            }
+        }
+        assert!(
+            !emitted_202,
+            "MUST NOT emit fake terminal 202 frame when PG has 0 rows and Redis lacks _live_recent_only marker"
+        );
+
+        let _ = admin_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn p1_3_redis_seq_reset_and_catchup_past_last_seq_triggers_snapshot_required() {
+        let Some(pg_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let Some(redis_url) = ["VM2API_TEST_REDIS_URL", "TEST_REDIS_URL"]
+            .iter()
+            .find_map(|k| {
+                std::env::var(k)
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            })
+        else {
+            eprintln!("skip: VM2API_TEST_REDIS_URL not set");
+            return;
+        };
+
+        let schema = format!("bridge_p1_3_{}_{}", std::process::id(), now_ms());
+        let admin_pool = gateway_store::build_pg_pool(&pg_url, 1).expect("admin pg pool");
+        let admin_client = admin_pool.get().await.expect("admin pg client");
+        admin_client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if pg_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{pg_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(scoped_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run migrations");
+
+        let pool = gateway_store::build_pg_pool(&scoped_url, 2).expect("pg pool");
+        let pg_c = pool.get().await.expect("pg client");
+        // Seed real PG rows for gen1 (1..=11) and gen2 (1..=12) so PG hydration succeeds cleanly.
+        for i in 1..=11u64 {
+            pg_c.execute(
+                "INSERT INTO usage_logs (id, request_id, created_at, path, model, status)
+                 VALUES ($1, $2, $3, '/v1/messages', 'claude-sonnet-4-6', 200)",
+                &[
+                    &format!("ul-g1-{i}"),
+                    &format!("req-gen1-{i}"),
+                    &format!("2026-12-19T10:10:{i:02}.000Z"),
+                ],
+            )
+            .await
+            .expect("seed gen1");
+        }
+        for i in 1..=12u64 {
+            pg_c.execute(
+                "INSERT INTO usage_logs (id, request_id, created_at, path, model, status)
+                 VALUES ($1, $2, $3, '/v1/messages', 'claude-sonnet-4-6', 200)",
+                &[
+                    &format!("ul-g2-{i}"),
+                    &format!("req-gen2-{i}"),
+                    &format!("2026-12-19T10:11:{i:02}.000Z"),
+                ],
+            )
+            .await
+            .expect("seed gen2");
+        }
+
+        let prefix = format!("test-p1-3-reset-{}-{}:", std::process::id(), now_ms());
+        let cache_pub = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                key_prefix: prefix.clone(),
+                redis_url: Some(redis_url.clone()),
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+        let cache_sub = Arc::new(
+            GatewayCache::connect(GatewayCacheConfig {
+                key_prefix: prefix.clone(),
+                redis_url: Some(redis_url.clone()),
+                ..GatewayCacheConfig::default()
+            })
+            .await,
+        );
+
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let usage = Arc::new(UsageDeps::with_stream_config(
+            store,
+            UsageLogStreamConfig {
+                batch_window: Duration::from_millis(15),
+                ..UsageLogStreamConfig::default()
+            },
+        ));
+        let mut sub = usage
+            .log_stream
+            .subscribe(None, now_ms())
+            .expect("subscribe");
+
+        let (ev_tx, ev_rx) = mpsc::channel(128);
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let overflow_flag = Arc::new(AtomicBool::new(false));
+        let sub_handle = spawn_redis_usage_logs_subscriber(
+            redis_url,
+            Arc::clone(&cache_sub),
+            Arc::new(move |ev| {
+                let _ = ev_tx.try_send(ev);
+            }),
+            shut_rx.clone(),
+        );
+        let coord = tokio::spawn(run_redis_coordinator(
+            Arc::clone(&cache_sub),
+            Arc::clone(&usage),
+            ev_rx,
+            overflow_flag,
+            shut_rx,
+        ));
+        // Wait for Redis subscriber to connect & subscribe.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // 1. Publish gen1 events 1..=11 via real Redis Lua script + Pub/Sub.
+        for i in 1..=11u64 {
+            let id = format!("req-gen1-{i}");
+            let res = cache_pub
+                .publish_usage_logs_event(std::slice::from_ref(&id), &[], now_ms(), false, false)
+                .await;
+            assert!(res.is_some(), "publish gen1 seq {i}");
+        }
+        // Wait until all 11 gen1 events are delivered without any SnapshotRequired.
+        let mut seen_gen1 = 0usize;
+        let dl1 = tokio::time::Instant::now() + Duration::from_secs(3);
+        while seen_gen1 < 11 && tokio::time::Instant::now() < dl1 {
+            if let Ok(Ok(item)) =
+                tokio::time::timeout(Duration::from_millis(200), sub.rx.recv()).await
+            {
+                match item {
+                    BroadcastItem::Event(ev) if ev.event.request_id.starts_with("req-gen1-") => {
+                        seen_gen1 += 1;
+                    }
+                    BroadcastItem::SnapshotRequired => {
+                        panic!("unexpected SnapshotRequired during normal gen1 1..=11 delivery");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(seen_gen1, 11, "expected all 11 gen1 events delivered");
+        let epoch_at_11 = usage.log_stream.current_epoch();
+
+        // 2. Reset Redis `usage_logs:seq` (11 -> 1) and publish 12 new events rapidly (1..=12)!
+        assert!(
+            cache_pub.delete_usage_logs_keys(false).await.is_some(),
+            "delete seq key"
+        );
+        for i in 1..=12u64 {
+            let id = format!("req-gen2-{i}");
+            let res = cache_pub
+                .publish_usage_logs_event(std::slice::from_ref(&id), &[], now_ms(), false, false)
+                .await;
+            assert!(res.is_some(), "publish gen2 seq {i}");
+        }
+
+        // 3. Subscriber MUST detect publisher generation change, rotate epoch, and emit SnapshotRequired!
+        let mut saw_snapshot = false;
+        let dl2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < dl2 {
+            match tokio::time::timeout(Duration::from_millis(150), sub.rx.recv()).await {
+                Ok(Ok(BroadcastItem::SnapshotRequired)) => {
+                    saw_snapshot = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            saw_snapshot,
+            "seq reset 11->1..=12 MUST trigger SnapshotRequired (cannot silently drop 1..=11 and accept 12)"
+        );
+        assert_ne!(
+            usage.log_stream.current_epoch(),
+            epoch_at_11,
+            "epoch must rotate after publisher seq reset"
+        );
+        let old_cursor = format!("{epoch_at_11}:11");
+        assert!(
+            usage
+                .log_stream
+                .subscribe(Some(&old_cursor), now_ms())
+                .is_err(),
+            "old cursor must return 409 SnapshotRequired after seq reset"
+        );
+
+        let _ = shut_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), sub_handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), coord).await;
+        let _ = admin_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
     }
 }

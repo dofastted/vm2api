@@ -48,6 +48,8 @@ const DEFAULT_RECHECK_MAX_ENTRIES: usize = 2_048;
 const DEFAULT_RECHECK_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_PENDING_MAX_ENTRIES: usize = 4_096;
 const DEFAULT_PENDING_MAX_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_INFLIGHT_TRACKER_MAX_ENTRIES: usize = 8_192;
+const DEFAULT_INFLIGHT_TRACKER_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Tuning parameters for [`UsageLogStreamHub`].
 #[derive(Clone, Debug)]
@@ -67,6 +69,8 @@ pub struct UsageLogStreamConfig {
     pub recheck_max_bytes: usize,
     pub pending_max_entries: usize,
     pub pending_max_bytes: usize,
+    pub inflight_tracker_max_entries: usize,
+    pub inflight_tracker_max_bytes: usize,
 }
 
 impl Default for UsageLogStreamConfig {
@@ -87,6 +91,8 @@ impl Default for UsageLogStreamConfig {
             recheck_max_bytes: DEFAULT_RECHECK_MAX_BYTES,
             pending_max_entries: DEFAULT_PENDING_MAX_ENTRIES,
             pending_max_bytes: DEFAULT_PENDING_MAX_BYTES,
+            inflight_tracker_max_entries: DEFAULT_INFLIGHT_TRACKER_MAX_ENTRIES,
+            inflight_tracker_max_bytes: DEFAULT_INFLIGHT_TRACKER_MAX_BYTES,
         }
     }
 }
@@ -161,6 +167,9 @@ pub struct UsageLogStreamEvent {
     pub raw_row: Arc<Value>,
     /// Authoritative `api_keys.user_id` owner at publish time (for tenant ownership checks).
     pub api_key_owner: Option<String>,
+    /// Display `keyName` embedded in `projected_json` at publish time (enables zero-parse replay
+    /// fast path when key display name is unchanged).
+    pub published_key_name: Option<String>,
     /// Pre-serialized single-row JSON matching `GET /api/panel/usage-logs` `logs[]` item.
     pub projected_json: Arc<String>,
     /// Approximate memory footprint in bytes for bounded ring accounting.
@@ -193,6 +202,41 @@ impl PublishedLogEvent {
             event: Some("log".to_owned()),
             data: (*self.event.projected_json).clone(),
         }
+    }
+
+    /// Emit an SSE `log` frame for replay, re-projecting `keyName` against current `api_keys`
+    /// state so renamed or deleted keys match `GET /api/panel/usage-logs` field-for-field.
+    /// Zero JSON parsing when `key_names` is absent or the key's display name is unchanged.
+    pub fn to_sse_frame_with_key_names(
+        &self,
+        key_names: Option<&HashMap<String, String>>,
+    ) -> SseFrame {
+        let Some(names) = key_names else {
+            return self.to_sse_frame();
+        };
+        let Some(kid) = self.event.api_key_id() else {
+            return self.to_sse_frame();
+        };
+        let current_name = names.get(&kid);
+        if current_name == self.event.published_key_name.as_ref() {
+            return self.to_sse_frame();
+        }
+        if let Ok(Value::Object(mut obj)) =
+            serde_json::from_str::<Value>(&self.event.projected_json)
+        {
+            obj.insert(
+                "keyName".into(),
+                current_name
+                    .map(|s| Value::String(s.clone()))
+                    .unwrap_or(Value::Null),
+            );
+            return SseFrame::Event {
+                id: Some(self.cursor.clone()),
+                event: Some("log".to_owned()),
+                data: Value::Object(obj).to_string(),
+            };
+        }
+        self.to_sse_frame()
     }
 }
 
@@ -387,11 +431,48 @@ impl DedupState {
     }
 }
 
+#[derive(Clone)]
+struct TrackedInflight {
+    first_seq: u64,
+    first_event: PublishedLogEvent,
+    latest_event: PublishedLogEvent,
+    approx_bytes: usize,
+}
+
+#[derive(Clone)]
+struct FinishedInflight {
+    finish_seq: u64,
+    start_seq: u64,
+    first_event: PublishedLogEvent,
+    latest_event: PublishedLogEvent,
+    approx_bytes: usize,
+}
+
 struct RingState {
     epoch: String,
     latest_seq: u64,
     total_bytes: usize,
     buffer: VecDeque<PublishedLogEvent>,
+    /// Separate from `buffer` so long-running in-flight requests whose start frames were evicted
+    /// from the bounded event ring can still trigger `log_remove` on cursor resume.
+    active_inflight: IndexMap<String, TrackedInflight>,
+    active_inflight_bytes: usize,
+    /// Transitions from in-flight -> terminal whose `finish_seq` is still inside the replayable
+    /// ring window (pruned once `finish_seq < oldest_ring_seq`).
+    finished_inflight: VecDeque<FinishedInflight>,
+    finished_inflight_bytes: usize,
+    /// Set if an unfinished in-flight entry had to be evicted from `active_inflight` due to cap;
+    /// causes cursor resume in this epoch to fail closed with HTTP 409 `snapshot_required`.
+    inflight_tracker_incomplete: bool,
+    /// Highest `finish_seq` evicted from `finished_inflight` due to cap while still replayable;
+    /// any cursor resume with `seq < inflight_incomplete_until_seq` fails closed with HTTP 409.
+    inflight_incomplete_until_seq: u64,
+    /// Per-epoch key mutation watermark; zeroed on every epoch reset so new-epoch events do not
+    /// trigger spurious `api_keys` owner SELECTs.
+    last_key_mutation_seq: u64,
+    /// True after an epoch reset until either a new subscriber connects or a new event publishes;
+    /// coalesces burst queue-overflow resets into a single epoch rotation.
+    reset_coalesce_active: bool,
     /// Set when the worker skipped PG hydration while idle (no subscribers past ring window);
     /// forces an epoch rotation before serving any subsequent cursor resume.
     idle_gap: bool,
@@ -404,7 +485,105 @@ impl RingState {
             latest_seq: 0,
             total_bytes: 0,
             buffer: VecDeque::with_capacity(cap.min(4096)),
+            active_inflight: IndexMap::new(),
+            active_inflight_bytes: 0,
+            finished_inflight: VecDeque::new(),
+            finished_inflight_bytes: 0,
+            inflight_tracker_incomplete: false,
+            inflight_incomplete_until_seq: 0,
+            last_key_mutation_seq: 0,
+            reset_coalesce_active: false,
             idle_gap: false,
+        }
+    }
+
+    fn reset_for_new_epoch(&mut self, next_epoch: String, coalesce_active: bool) {
+        self.epoch = next_epoch;
+        self.latest_seq = 0;
+        self.total_bytes = 0;
+        self.buffer.clear();
+        self.active_inflight.clear();
+        self.active_inflight_bytes = 0;
+        self.finished_inflight.clear();
+        self.finished_inflight_bytes = 0;
+        self.inflight_tracker_incomplete = false;
+        self.inflight_incomplete_until_seq = 0;
+        self.last_key_mutation_seq = 0;
+        self.reset_coalesce_active = coalesce_active;
+        self.idle_gap = false;
+    }
+
+    fn record_inflight_transition(&mut self, ev: &PublishedLogEvent, cfg: &UsageLogStreamConfig) {
+        let req_id = &ev.event.request_id;
+        if req_id.is_empty() {
+            return;
+        }
+        let max_entries = cfg.inflight_tracker_max_entries.max(1);
+        let max_bytes = cfg.inflight_tracker_max_bytes.max(1024);
+        if ev.event.in_flight {
+            let ev_bytes = ev.event.approx_bytes;
+            if let Some(existing) = self.active_inflight.get_mut(req_id) {
+                let old_bytes = existing.approx_bytes;
+                let new_bytes = existing
+                    .first_event
+                    .event
+                    .approx_bytes
+                    .saturating_add(ev_bytes);
+                existing.latest_event = ev.clone();
+                existing.approx_bytes = new_bytes;
+                self.active_inflight_bytes = self
+                    .active_inflight_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
+            } else {
+                let entry = TrackedInflight {
+                    first_seq: ev.seq,
+                    first_event: ev.clone(),
+                    latest_event: ev.clone(),
+                    approx_bytes: ev_bytes,
+                };
+                self.active_inflight_bytes = self.active_inflight_bytes.saturating_add(ev_bytes);
+                self.active_inflight.insert(req_id.clone(), entry);
+            }
+            while self.active_inflight.len() > max_entries || self.active_inflight_bytes > max_bytes
+            {
+                if let Some((_, dropped)) = self.active_inflight.shift_remove_index(0) {
+                    self.active_inflight_bytes = self
+                        .active_inflight_bytes
+                        .saturating_sub(dropped.approx_bytes);
+                    self.inflight_tracker_incomplete = true;
+                } else {
+                    break;
+                }
+            }
+        } else if let Some(tracked) = self.active_inflight.shift_remove(req_id) {
+            self.active_inflight_bytes = self
+                .active_inflight_bytes
+                .saturating_sub(tracked.approx_bytes);
+            let fin = FinishedInflight {
+                finish_seq: ev.seq,
+                start_seq: tracked.first_seq,
+                first_event: tracked.first_event,
+                latest_event: tracked.latest_event,
+                approx_bytes: tracked.approx_bytes,
+            };
+            self.finished_inflight_bytes = self
+                .finished_inflight_bytes
+                .saturating_add(fin.approx_bytes);
+            self.finished_inflight.push_back(fin);
+            while self.finished_inflight.len() > max_entries
+                || self.finished_inflight_bytes > max_bytes
+            {
+                if let Some(dropped) = self.finished_inflight.pop_front() {
+                    self.finished_inflight_bytes = self
+                        .finished_inflight_bytes
+                        .saturating_sub(dropped.approx_bytes);
+                    self.inflight_incomplete_until_seq =
+                        self.inflight_incomplete_until_seq.max(dropped.finish_seq);
+                } else {
+                    break;
+                }
+            }
         }
     }
 
@@ -432,6 +611,48 @@ impl RingState {
                 }
             }
         }
+        // Any finished in-flight transition whose `finish_seq` fell behind `oldest_ring_seq`
+        // can never be replayed by a valid cursor (cursors before `oldest - 1` return 409).
+        if let Some(oldest) = self.buffer.front().map(|e| e.seq) {
+            while let Some(front) = self.finished_inflight.front() {
+                if front.finish_seq < oldest {
+                    if let Some(ev) = self.finished_inflight.pop_front() {
+                        self.finished_inflight_bytes =
+                            self.finished_inflight_bytes.saturating_sub(ev.approx_bytes);
+                    }
+                } else {
+                    break;
+                }
+            }
+        } else {
+            self.finished_inflight.clear();
+            self.finished_inflight_bytes = 0;
+        }
+    }
+
+    fn prior_inflight_at(&self, seq: u64) -> Vec<PublishedLogEvent> {
+        let mut out: IndexMap<String, PublishedLogEvent> = IndexMap::new();
+        for (req_id, t) in &self.active_inflight {
+            if t.first_seq <= seq {
+                let ev = if t.latest_event.seq <= seq {
+                    t.latest_event.clone()
+                } else {
+                    t.first_event.clone()
+                };
+                out.insert(req_id.clone(), ev);
+            }
+        }
+        for f in &self.finished_inflight {
+            if f.start_seq <= seq && f.finish_seq > seq {
+                let ev = if f.latest_event.seq <= seq {
+                    f.latest_event.clone()
+                } else {
+                    f.first_event.clone()
+                };
+                out.insert(ev.event.request_id.clone(), ev);
+            }
+        }
+        out.into_values().collect()
     }
 }
 
@@ -542,7 +763,6 @@ pub struct UsageLogStreamHub {
     auth_rev_tx: watch::Sender<u64>,
     metrics: Arc<UsageLogStreamMetrics>,
     last_subscriber_seen_ms: Arc<AtomicI64>,
-    last_key_mutation_seq: AtomicU64,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     ingest_tx: mpsc::Sender<IngestMsg>,
     shutdown_tx: watch::Sender<bool>,
@@ -575,7 +795,6 @@ impl UsageLogStreamHub {
             auth_rev_tx,
             metrics: Arc::new(UsageLogStreamMetrics::default()),
             last_subscriber_seen_ms: Arc::new(AtomicI64::new(0)),
-            last_key_mutation_seq: AtomicU64::new(0),
             clock,
             ingest_tx,
             shutdown_tx,
@@ -657,37 +876,59 @@ impl UsageLogStreamHub {
         self.auth_rev_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    /// Record that an `api_keys` mutation occurred at the current ring sequence so any live
-    /// tenant subscriber delivering an event published at or before that seq re-verifies current
-    /// key ownership against PG (fail-closed on error).
+    /// Record that an `api_keys` mutation occurred at the current ring sequence (scoped to the
+    /// current epoch) so any live tenant subscriber delivering an event published at or before
+    /// that seq re-verifies current key ownership against PG (fail-closed on error).
     pub fn notify_key_ownership_changed(&self) {
-        let seq = self.ring.lock().latest_seq;
-        self.last_key_mutation_seq.fetch_max(seq, Ordering::AcqRel);
+        let mut g = self.ring.lock();
+        g.last_key_mutation_seq = g.last_key_mutation_seq.max(g.latest_seq);
     }
 
     pub fn last_key_mutation_seq(&self) -> u64 {
-        self.last_key_mutation_seq.load(Ordering::Acquire)
+        self.ring.lock().last_key_mutation_seq
     }
 
-    /// Rotate the hub epoch, clear the ring, and push `snapshot_required` to every currently
-    /// connected subscriber so clients re-fetch the first page snapshot.
-    pub fn reset_epoch(&self, reason: &str) -> String {
-        let next_epoch = generate_epoch();
-        {
+    /// Returns `true` when `(ev_epoch, ev_seq)` must re-verify `api_keys` ownership against PG.
+    /// Scoped per epoch so an epoch reset clears stale mutation watermarks from prior epochs.
+    pub fn needs_key_owner_recheck(&self, ev_epoch: &str, ev_seq: u64) -> bool {
+        let g = self.ring.lock();
+        if g.epoch != ev_epoch {
+            true
+        } else {
+            ev_seq <= g.last_key_mutation_seq
+        }
+    }
+
+    fn reset_epoch_inner(&self, reason: &str, coalesce: bool) -> String {
+        let rotated = {
             let mut g = self.ring.lock();
-            g.epoch = next_epoch.clone();
-            g.latest_seq = 0;
-            g.total_bytes = 0;
-            g.buffer.clear();
-            g.idle_gap = false;
+            if coalesce && g.reset_coalesce_active {
+                return g.epoch.clone();
+            }
+            let next_epoch = generate_epoch();
+            g.reset_for_new_epoch(next_epoch.clone(), true);
             self.metrics.ring_len.store(0, Ordering::Relaxed);
             self.metrics.ring_bytes.store(0, Ordering::Relaxed);
             self.metrics.epoch_resets.fetch_add(1, Ordering::Relaxed);
             let _ = self.tx.send(BroadcastItem::SnapshotRequired);
-        }
+            next_epoch
+        };
         self.dedup.lock().clear();
-        tracing::info!(reason, new_epoch = %next_epoch, "usage-logs SSE hub epoch reset");
-        next_epoch
+        tracing::info!(reason, new_epoch = %rotated, "usage-logs SSE hub epoch reset");
+        rotated
+    }
+
+    /// Rotate the hub epoch, clear the ring, zero per-epoch key mutation seq, and push
+    /// `snapshot_required` to every currently connected subscriber so clients re-fetch the
+    /// first page snapshot.
+    pub fn reset_epoch(&self, reason: &str) -> String {
+        self.reset_epoch_inner(reason, false)
+    }
+
+    /// Coalesced epoch reset for burst queue-overflow paths: executes at most once until a new
+    /// event is published or a new subscriber connects, avoiding reset storms under backpressure.
+    pub fn reset_epoch_coalesced(&self, reason: &str) -> String {
+        self.reset_epoch_inner(reason, true)
     }
 
     /// Notify that Redis Pub/Sub reconnected; if cross-process continuity could not be proven
@@ -709,11 +950,7 @@ impl UsageLogStreamHub {
     ) -> Result<UsageLogSubscription, SnapshotRequired> {
         let mut g = self.ring.lock();
         if g.idle_gap {
-            g.epoch = generate_epoch();
-            g.latest_seq = 0;
-            g.total_bytes = 0;
-            g.buffer.clear();
-            g.idle_gap = false;
+            g.reset_for_new_epoch(generate_epoch(), false);
             self.metrics.ring_len.store(0, Ordering::Relaxed);
             self.metrics.ring_bytes.store(0, Ordering::Relaxed);
             self.metrics.epoch_resets.fetch_add(1, Ordering::Relaxed);
@@ -766,19 +1003,18 @@ impl UsageLogStreamHub {
                         "cursor seq {seq} evicted from bounded ring (oldest={oldest}, latest={latest})"
                     )));
                 }
-                let mut open_inflight: IndexMap<String, PublishedLogEvent> = IndexMap::new();
-                for e in g.buffer.iter().filter(|e| e.seq <= seq) {
-                    if e.event.in_flight {
-                        open_inflight.insert(e.event.request_id.clone(), e.clone());
-                    } else {
-                        open_inflight.shift_remove(&e.event.request_id);
-                    }
+                if g.inflight_tracker_incomplete || seq < g.inflight_incomplete_until_seq {
+                    return Err(err(format!(
+                        "in-flight tracking state incomplete for cursor seq {seq}; snapshot required"
+                    )));
                 }
+                let prior = g.prior_inflight_at(seq);
                 let replay = g.buffer.iter().filter(|e| e.seq > seq).cloned().collect();
-                (replay, open_inflight.into_values().collect())
+                (replay, prior)
             }
         };
 
+        g.reset_coalesce_active = false;
         let rx = self.tx.subscribe();
         self.metrics
             .active_subscribers
@@ -838,6 +1074,10 @@ impl UsageLogStreamHub {
             self.reset_epoch("ring_oversized_frame");
             return None;
         }
+        let published_key_name = projected_row
+            .get("keyName")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let event = Arc::new(UsageLogStreamEvent {
             request_id,
             version,
@@ -846,12 +1086,14 @@ impl UsageLogStreamHub {
             row_id,
             raw_row: Arc::new(raw_row),
             api_key_owner,
+            published_key_name,
             projected_json: Arc::new(projected_json),
             approx_bytes,
         });
 
         let published = {
             let mut g = self.ring.lock();
+            g.reset_coalesce_active = false;
             g.latest_seq = g.latest_seq.saturating_add(1);
             let seq = g.latest_seq;
             let cursor = format!("{}:{seq}", g.epoch);
@@ -862,6 +1104,7 @@ impl UsageLogStreamHub {
                 published_at_ms: now_ms,
                 event,
             };
+            g.record_inflight_transition(&ev, &self.cfg);
             g.total_bytes = g.total_bytes.saturating_add(ev.event.approx_bytes);
             g.buffer.push_back(ev.clone());
             g.prune(now_ms, &self.cfg);
@@ -942,7 +1185,7 @@ impl UsageLogStreamHub {
             self.metrics
                 .missed_events
                 .fetch_add(n as u64, Ordering::Relaxed);
-            self.reset_epoch("ingest_queue_overflow");
+            self.reset_epoch_coalesced("ingest_queue_overflow");
         }
     }
 
@@ -961,7 +1204,7 @@ impl UsageLogStreamHub {
             .is_err()
         {
             self.metrics.missed_events.fetch_add(1, Ordering::Relaxed);
-            self.reset_epoch("ingest_inflight_queue_overflow");
+            self.reset_epoch_coalesced("ingest_inflight_queue_overflow");
         }
     }
 
@@ -980,7 +1223,7 @@ impl UsageLogStreamHub {
             .is_err()
         {
             self.metrics.missed_events.fetch_add(1, Ordering::Relaxed);
-            self.reset_epoch("ingest_live_recent_queue_overflow");
+            self.reset_epoch_coalesced("ingest_live_recent_queue_overflow");
         }
     }
 
@@ -1133,7 +1376,7 @@ impl UsageLogStreamHub {
                             this.metrics
                                 .missed_events
                                 .fetch_add(dropped as u64, Ordering::Relaxed);
-                            this.reset_epoch("pending_ids_queue_overflow");
+                            this.reset_epoch_coalesced("pending_ids_queue_overflow");
                             batch_deadline =
                                 has_pending(&pending_ids, &pending_inflight, &pending_recent)
                                     .then(|| tokio::time::Instant::now() + this.cfg.batch_window);
@@ -1200,7 +1443,7 @@ impl UsageLogStreamHub {
                             this.metrics
                                 .missed_events
                                 .fetch_add(dropped as u64, Ordering::Relaxed);
-                            this.reset_epoch("pending_inflight_queue_overflow");
+                            this.reset_epoch_coalesced("pending_inflight_queue_overflow");
                         } else {
                             pending_inflight_bytes =
                                 pending_inflight_bytes.saturating_add(entry_bytes);
@@ -1243,7 +1486,7 @@ impl UsageLogStreamHub {
                             this.metrics
                                 .missed_events
                                 .fetch_add(dropped as u64, Ordering::Relaxed);
-                            this.reset_epoch("pending_recent_queue_overflow");
+                            this.reset_epoch_coalesced("pending_recent_queue_overflow");
                         } else {
                             pending_recent_bytes = pending_recent_bytes.saturating_add(entry_bytes);
                             pending_recent.insert(request_id, (raw_entry, now_ms, entry_bytes));

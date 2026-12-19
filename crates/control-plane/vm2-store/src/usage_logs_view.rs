@@ -57,6 +57,16 @@ pub struct CommittedBatchRows {
     pub api_key_owners: std::collections::HashMap<String, String>,
 }
 
+/// Current authoritative `api_keys` state for a batch of key IDs, queried in a single SQL statement:
+/// - `owners`: `id -> user_id` where `deleted_at IS NULL AND user_id IS NOT NULL`.
+/// - `names`: `id -> COALESCE(NULLIF(name, ''), id)` for every existing row in `api_keys`
+///   (matching `logview::load_entity_names("api_keys")`; deleted keys are absent -> `keyName: null`).
+#[derive(Clone, Debug, Default)]
+pub struct ApiKeyStates {
+    pub owners: std::collections::HashMap<String, String>,
+    pub names: std::collections::HashMap<String, String>,
+}
+
 fn f<'a>(m: &'a Filters, k: &str) -> Option<&'a Value> {
     m.get(k).filter(|v| truthy(v))
 }
@@ -653,10 +663,24 @@ impl Built {
             else {
                 return false;
             };
-            if sp.start_time_iso.as_ref().is_some_and(|s| created_iso < *s)
-                || sp.end_time_iso.as_ref().is_some_and(|e| created_iso >= *e)
-            {
-                return false;
+            let created_ms = parse_date_ms(&created_iso);
+            if let Some(ref s) = sp.start_time_iso {
+                let too_early = match (created_ms, parse_date_ms(s)) {
+                    (Some(cm), Some(sm)) => cm < sm,
+                    _ => created_iso < *s,
+                };
+                if too_early {
+                    return false;
+                }
+            }
+            if let Some(ref e) = sp.end_time_iso {
+                let too_late = match (created_ms, parse_date_ms(e)) {
+                    (Some(cm), Some(em)) => cm >= em,
+                    _ => created_iso >= *e,
+                };
+                if too_late {
+                    return false;
+                }
             }
         }
         if let Some(ref like_pat) = sp.q_like_pattern {
@@ -1303,6 +1327,52 @@ impl UsageLogsView {
                     out.insert(id, uid);
                 }
             }
+        }
+        Ok(out)
+    }
+
+    /// Batch-lookup current `api_keys` ownership AND display names in ONE SQL query for SSE
+    /// replay (authoritative ownership where `deleted_at IS NULL`, display name matching
+    /// `logview::load_entity_names("api_keys")`).
+    pub async fn lookup_api_key_states(&self, key_ids: &[String]) -> Result<ApiKeyStates> {
+        let ids = uniq(
+            key_ids
+                .iter()
+                .map(|s| js_trim(s).to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
+        let mut out = ApiKeyStates::default();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let c = self.store.db().heavy().await?;
+        let rows = c
+            .query(
+                "SELECT id, user_id, name, deleted_at FROM api_keys WHERE id = ANY($1::text[])",
+                &[&ids],
+            )
+            .await?;
+        for r in rows {
+            let Ok(id) = r.try_get::<_, String>(0) else {
+                continue;
+            };
+            let user_id: Option<String> = r.try_get(1).ok().flatten();
+            let name: Option<String> = r.try_get(2).ok().flatten();
+            let deleted_at: Option<String> = r.try_get(3).ok().flatten();
+            let is_deleted = deleted_at
+                .as_deref()
+                .is_some_and(|s| !js_trim(s).is_empty());
+            if !is_deleted {
+                if let Some(uid) = user_id
+                    .map(|u| js_trim(&u).to_owned())
+                    .filter(|u| !u.is_empty())
+                {
+                    out.owners.insert(id.clone(), uid);
+                }
+            }
+            let display_name = name.filter(|s| !s.is_empty()).unwrap_or_else(|| id.clone());
+            out.names.insert(id, display_name);
         }
         Ok(out)
     }

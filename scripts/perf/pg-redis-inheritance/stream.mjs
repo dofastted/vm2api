@@ -33,7 +33,12 @@ function parseArgs(argv) {
     pgUrl: process.env.DATABASE_URL || '',
     pgContainer: process.env.VM2API_PG_CONTAINER || 'vm2api-wsl-stack-postgres-test-1',
     pgUser: process.env.VM2API_PG_USER || 'vm2api',
+    pgAppUser: process.env.VM2API_PG_APP_USER || '',
+    pgAppName: process.env.VM2API_PG_APP_NAME || '',
     pgDb: process.env.VM2API_PG_DB || 'vm2api',
+    idleCalibrateMs: process.env.VM2API_IDLE_CALIBRATE_MS
+      ? Number(process.env.VM2API_IDLE_CALIBRATE_MS)
+      : 5000,
     redisContainer: process.env.VM2API_REDIS_CONTAINER || 'vm2api-wsl-stack-redis-test-1',
     redisPrefix: process.env.VM2API_REDIS_KEY_PREFIX || 'wslstack:',
     pid: process.env.VM2API_PID ? Number(process.env.VM2API_PID) : null,
@@ -56,6 +61,11 @@ function parseArgs(argv) {
     else if (k === '--api-key') { args.apiKey = v; i++ }
     else if (k === '--pg-url') { args.pgUrl = v; i++ }
     else if (k === '--pg-container') { args.pgContainer = v; i++ }
+    else if (k === '--pg-user') { args.pgUser = v; i++ }
+    else if (k === '--pg-app-user') { args.pgAppUser = v; i++ }
+    else if (k === '--pg-app-name') { args.pgAppName = v; i++ }
+    else if (k === '--pg-db') { args.pgDb = v; i++ }
+    else if (k === '--idle-calibrate-ms') { args.idleCalibrateMs = Number(v); i++ }
     else if (k === '--redis-container') { args.redisContainer = v; i++ }
     else if (k === '--redis-prefix') { args.redisPrefix = v; i++ }
     else if (k === '--pid') { args.pid = Number(v); i++ }
@@ -141,6 +151,10 @@ function runRedisCli(args, cliArgs) {
   return execFileSync('docker', ['exec', args.redisContainer, 'redis-cli', ...cliArgs], execOpts).trim()
 }
 
+function sqlLiteral(value) {
+  return `'${String(value).replace(/'/g, "''")}'`
+}
+
 function ensurePgStatStatements(args) {
   runPsql(args, 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;')
   const check = runPsql(args, 'SELECT COUNT(*) FROM pg_stat_statements;').trim()
@@ -151,36 +165,167 @@ function resetPgStatStatements(args) {
   runPsql(args, 'SELECT pg_stat_statements_reset();')
 }
 
-function readPgStatStatementsSummary(args) {
+function auditPgActivity(args, effectiveAppUser, allowedAppNames, phaseLabel) {
+  const raw = runPsql(
+    args,
+    `SELECT pid, COALESCE(usename, ''), COALESCE(application_name, ''), COALESCE(state, ''),
+            LEFT(regexp_replace(COALESCE(query, ''), E'[\\n\\r\\t]+', ' ', 'g'), 140)
+     FROM pg_stat_activity
+     WHERE datname = current_database()
+       AND pid <> pg_backend_pid()
+       AND backend_type = 'client backend'
+     ORDER BY pid;`,
+  ).trim()
+  const sessions = []
+  const violations = []
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue
+    const [pid, usename, appName, state, ...qParts] = line.split('\t')
+    sessions.push({ pid: Number(pid), usename, application_name: appName, state, query: qParts.join('\t') })
+    if (usename === effectiveAppUser) {
+      if (allowedAppNames.length > 0 && !allowedAppNames.includes(appName)) {
+        violations.push(
+          `[${phaseLabel}] Unexpected application_name="${appName}" for app role "${effectiveAppUser}" (pid=${pid}, allowed=${allowedAppNames.join(',')})`,
+        )
+      }
+    } else if (usename !== args.pgUser) {
+      violations.push(
+        `[${phaseLabel}] Foreign DB role "${usename}" (app="${appName}", state="${state}", pid=${pid}) connected to db "${args.pgDb}"`,
+      )
+    }
+  }
+  return { sessions, violations }
+}
+
+function snapshotPgStatStatementsForRole(args, effectiveAppUser) {
   const sql = `
     SELECT
-      COALESCE(SUM(calls), 0)::bigint AS total_calls,
-      COALESCE(SUM(calls) FILTER (WHERE query ILIKE 'SELECT %FROM usage_logs%'), 0)::bigint AS usage_logs_selects,
-      COALESCE(SUM(calls) FILTER (WHERE query ILIKE 'SELECT %FROM request_attempts%'), 0)::bigint AS request_attempts_selects,
-      COALESCE(SUM(calls) FILTER (WHERE query ILIKE 'SELECT %FROM api_keys%'), 0)::bigint AS api_keys_selects,
-      COALESCE(SUM(calls) FILTER (WHERE query ILIKE 'SELECT %' AND (
-        query ILIKE '%FROM usage_logs%' OR
-        query ILIKE '%FROM request_attempts%' OR
-        query ILIKE '%FROM api_keys%' OR
-        query ILIKE '%FROM users%' OR
-        query ILIKE '%FROM vms%' OR
-        query ILIKE '%FROM accounts%' OR
-        query ILIKE '%FROM request_log_debug%'
-      )), 0)::bigint AS stream_read_selects,
-      COALESCE(SUM(calls) FILTER (WHERE query ILIKE 'INSERT INTO usage_logs%' OR query ILIKE 'INSERT INTO request_attempts%' OR query ILIKE 'INSERT INTO request_log_debug%'), 0)::bigint AS log_write_inserts
-    FROM pg_stat_statements
-    WHERE query NOT ILIKE '%pg_stat_statements%';
+      s.queryid::text,
+      s.calls::bigint,
+      round(s.total_exec_time::numeric, 3),
+      regexp_replace(s.query, E'[\\n\\r\\t]+', ' ', 'g')
+    FROM pg_stat_statements s
+    JOIN pg_database d ON d.oid = s.dbid
+    JOIN pg_roles r ON r.oid = s.userid
+    WHERE d.datname = current_database()
+      AND r.rolname = ${sqlLiteral(effectiveAppUser)}
+      AND s.query NOT ILIKE '%pg_stat_statements%'
+      AND s.query NOT LIKE 'SET %'
+      AND s.query NOT LIKE 'SHOW %'
+    ORDER BY s.calls DESC, s.total_exec_time DESC;
   `
-  const line = runPsql(args, sql).trim().split('\n')[0] || ''
-  const parts = line.split('\t').map((n) => Number(n || 0))
-  assert(parts.length === 6, `Unexpected pg_stat_statements output: ${line}`)
+  const raw = runPsql(args, sql).trim()
+  const rows = []
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue
+    const [queryid, callsStr, execMsStr, ...qParts] = line.split('\t')
+    rows.push({
+      queryid,
+      calls: Number(callsStr || 0),
+      totalExecMs: Number(execMsStr || 0),
+      query: qParts.join('\t'),
+    })
+  }
+  return rows
+}
+
+async function calibrateIdleBackground(args, effectiveAppUser) {
+  const idleBgMap = new Map()
+  if (!args.idleCalibrateMs || args.idleCalibrateMs <= 0) {
+    return { idleBgMap, calibrateMs: 0, queries: [] }
+  }
+  resetPgStatStatements(args)
+  await sleep(args.idleCalibrateMs)
+  const rows = snapshotPgStatStatementsForRole(args, effectiveAppUser)
+  const elapsedSec = Math.max(args.idleCalibrateMs / 1000, 1)
+  for (const r of rows) {
+    idleBgMap.set(r.queryid, {
+      queryid: r.queryid,
+      calls: r.calls,
+      ratePerSec: r.calls / elapsedSec,
+      query: r.query.slice(0, 260),
+    })
+  }
   return {
-    totalSqlCalls: parts[0],
-    usageLogsSelects: parts[1],
-    requestAttemptsSelects: parts[2],
-    apiKeysSelects: parts[3],
-    streamReadSelects: parts[4],
-    logWriteInserts: parts[5],
+    idleBgMap,
+    calibrateMs: args.idleCalibrateMs,
+    queries: Array.from(idleBgMap.values()),
+  }
+}
+
+function summarizeMeasuredPgStats(rows, idleBgMap, elapsedMs, requestCount, effectiveAppUser) {
+  const elapsedSec = Math.max(elapsedMs / 1000, 1)
+  const measuredRows = []
+  const excludedBgRows = []
+  let rawRoleTotalSqlCalls = 0
+  let measuredTotalSqlCalls = 0
+  let excludedBgSqlCalls = 0
+
+  let usageLogsSelects = 0
+  let requestAttemptsSelects = 0
+  let apiKeysSelects = 0
+  let streamReadSelects = 0
+  let logWriteInserts = 0
+
+  for (const r of rows) {
+    rawRoleTotalSqlCalls += r.calls
+    const q = r.query
+    const ql = q.toLowerCase()
+    const isMeasuredTargetStmt =
+      ql.includes('from usage_logs') ||
+      ql.includes('from request_attempts') ||
+      ql.includes('from api_keys') ||
+      ql.includes('from request_log_debug') ||
+      ql.includes('into usage_logs') ||
+      ql.includes('into request_attempts') ||
+      ql.includes('into request_log_debug')
+    const bgEntry = idleBgMap.get(r.queryid)
+    const maxExpectedBg = bgEntry ? Math.max(4, Math.ceil(bgEntry.ratePerSec * elapsedSec * 3) + 4) : 0
+    if (bgEntry && !isMeasuredTargetStmt && r.calls <= maxExpectedBg) {
+      excludedBgSqlCalls += r.calls
+      excludedBgRows.push({ ...r, query: q.slice(0, 220) })
+      continue
+    }
+    measuredRows.push({ ...r, query: q.slice(0, 220) })
+    measuredTotalSqlCalls += r.calls
+    if (ql.startsWith('select ') && ql.includes('from usage_logs')) usageLogsSelects += r.calls
+    if (ql.startsWith('select ') && ql.includes('from request_attempts')) requestAttemptsSelects += r.calls
+    if (ql.startsWith('select ') && ql.includes('from api_keys')) apiKeysSelects += r.calls
+    if (
+      ql.startsWith('select ') &&
+      (ql.includes('from usage_logs') ||
+        ql.includes('from request_attempts') ||
+        ql.includes('from api_keys') ||
+        ql.includes('from users') ||
+        ql.includes('from vms') ||
+        ql.includes('from accounts') ||
+        ql.includes('from request_log_debug'))
+    ) {
+      streamReadSelects += r.calls
+    }
+    if (
+      ql.startsWith('insert into usage_logs') ||
+      ql.startsWith('insert into request_attempts') ||
+      ql.startsWith('insert into request_log_debug')
+    ) {
+      logWriteInserts += r.calls
+    }
+  }
+
+  return {
+    role: effectiveAppUser,
+    totalSqlCalls: measuredTotalSqlCalls,
+    rawRoleTotalSqlCalls,
+    excludedBgSqlCalls,
+    usageLogsSelects,
+    requestAttemptsSelects,
+    apiKeysSelects,
+    streamReadSelects,
+    logWriteInserts,
+    measuredSqlPerRequest: requestCount > 0 ? Number((measuredTotalSqlCalls / requestCount).toFixed(3)) : null,
+    streamReadSqlPerRequest: requestCount > 0 ? Number((streamReadSelects / requestCount).toFixed(3)) : null,
+    topMeasuredQueries: measuredRows.slice(0, 12),
+    excludedBgQueries: excludedBgRows.slice(0, 8),
   }
 }
 
@@ -234,6 +379,15 @@ function parseSseChunk(buffer, chunk, onFrame) {
   return rest
 }
 
+function parseFrameJson(frame, context) {
+  try {
+    return JSON.parse(frame.data)
+  } catch (err) {
+    const snippet = String(frame.data || '').slice(0, 160)
+    throw new Error(`[${context}] SSE JSON parse error: ${err?.message || err} (data=${snippet})`)
+  }
+}
+
 async function openSseSubscriber(base, authHeaders, query, onFrame, extraHeaders = {}) {
   const ac = new AbortController()
   const qs = query ? `?${query}` : ''
@@ -251,8 +405,10 @@ async function openSseSubscriber(base, authHeaders, query, onFrame, extraHeaders
       status: res.status,
       headers: Object.fromEntries(res.headers.entries()),
       bodyText: text,
+      isEnded: () => true,
+      getErrors: () => [],
       closedPromise: Promise.resolve(),
-      close: () => ac.abort(),
+      close: async () => { ac.abort() },
     }
   }
   let resolveConnected
@@ -261,34 +417,67 @@ async function openSseSubscriber(base, authHeaders, query, onFrame, extraHeaders
   const decoder = new TextDecoder()
   let buffer = ''
   let ended = false
+  let closing = false
+  const streamErrors = []
   const pump = (async () => {
     try {
       for (;;) {
-        const { value, done } = await reader.read()
+        let readRes
+        try {
+          readRes = await reader.read()
+        } catch (readErr) {
+          if (closing && (readErr?.name === 'AbortError' || ac.signal.aborted)) {
+            break
+          }
+          streamErrors.push(readErr)
+          throw readErr
+        }
+        const { value, done } = readRes
         if (done) break
         const chunk = decoder.decode(value, { stream: true })
         buffer = parseSseChunk(buffer, chunk, (frame) => {
           if (frame.comment === 'connected') resolveConnected(true)
-          onFrame(frame)
+          try {
+            onFrame(frame)
+          } catch (cbErr) {
+            streamErrors.push(cbErr)
+            ac.abort()
+            throw cbErr
+          }
         })
       }
-    } catch {
-      // expected on abort
+      if (!closing && buffer.trim().length > 0) {
+        const trailingErr = new Error(
+          `SSE stream ended with unclosed trailing frame: ${buffer.trim().slice(0, 160)}`,
+        )
+        streamErrors.push(trailingErr)
+        throw trailingErr
+      }
     } finally {
       ended = true
       resolveConnected(false)
     }
   })()
+  // Prevent unhandled rejection before close() observes streamErrors.
+  pump.catch(() => {})
   const connected = await Promise.race([connectedPromise, sleep(5000).then(() => false)])
+  if (streamErrors.length > 0) {
+    throw streamErrors[0]
+  }
   assert(connected === true, `SSE subscriber to ${base}/api/panel/usage-logs/stream${qs} did not receive ': connected' within 5s`)
   return {
     status: res.status,
     headers: Object.fromEntries(res.headers.entries()),
     isEnded: () => ended,
+    getErrors: () => streamErrors.slice(),
     closedPromise: pump,
-    close: () => {
+    close: async () => {
+      closing = true
       ac.abort()
-      return pump.catch(() => {})
+      await pump.catch(() => {})
+      if (streamErrors.length > 0) {
+        throw streamErrors[0]
+      }
     },
   }
 }
@@ -347,7 +536,7 @@ async function verifyContractAndResume(args) {
   while (Date.now() < deadline && !completedFrame) {
     for (const f of frames) {
       if (f.event !== 'log' || !f.data) continue
-      const row = JSON.parse(f.data)
+      const row = parseFrameJson(f, 'contract-parity')
       if (row.requestId !== sent.reqId) continue
       if (row.inFlight === true) sawInflight = true
       if (row.inFlight === false) {
@@ -398,13 +587,17 @@ async function verifyContractAndResume(args) {
     `after=${encodeURIComponent(resumeAnchor)}`,
     (f) => {
       if (f.event !== 'log' || !f.data) return
-      const row = JSON.parse(f.data)
+      const row = parseFrameJson(f, 'contract-resume')
       if (row.inFlight === false) {
         if (seenCompleted.has(row.requestId)) dupCount++
         seenCompleted.add(row.requestId)
         if (offlineReqIds.includes(row.requestId)) replayed.add(row.requestId)
       }
     },
+  )
+  assert(
+    sub2.status === 200,
+    `Contract replay with after=${resumeAnchor} MUST return HTTP 200, got ${sub2.status}: ${sub2.bodyText || ''}`,
   )
   const replayDeadline = Date.now() + 4000
   while (Date.now() < replayDeadline && replayed.size < offlineReqIds.length) {
@@ -454,7 +647,10 @@ async function verifyContractAndResume(args) {
   }
 }
 
-async function runSubscriberScenario(args, { label, writeBase, readBase, subscriberCount, cpuPid }) {
+async function runSubscriberScenario(
+  args,
+  { label, writeBase, readBase, subscriberCount, cpuPid, effectiveAppUser, idleBgMap },
+) {
   const auth = { 'x-api-key': args.apiKey }
   const completionMap = new Map()
   const perSubRecvMs = Array.from({ length: subscriberCount }, () => new Map())
@@ -474,7 +670,7 @@ async function runSubscriberScenario(args, { label, writeBase, readBase, subscri
       }
       if (f.event !== 'log' || !f.data) return
       const now = Date.now()
-      const row = JSON.parse(f.data)
+      const row = parseFrameJson(f, `${label}#${idx}`)
       if (row.inFlight === false && row.requestId) {
         totalDelivered++
         if (perSubRecvMs[idx].has(row.requestId)) {
@@ -572,7 +768,8 @@ async function runSubscriberScenario(args, { label, writeBase, readBase, subscri
   const wallElapsedMs = Date.now() - wallStart
   const cpuEnd = readProcCpuTicks(cpuPid)
   const metricsEnd = await fetchDbMetrics(readBase, args.apiKey)
-  const pgStats = readPgStatStatementsSummary(args)
+  const rawPgRows = snapshotPgStatStatementsForRole(args, effectiveAppUser)
+  const pgStats = summarizeMeasuredPgStats(rawPgRows, idleBgMap, wallElapsedMs, seq, effectiveAppUser)
 
   for (const sub of subs) {
     await sub.close()
@@ -690,8 +887,7 @@ async function runSubscriberScenario(args, { label, writeBase, readBase, subscri
   return result
 }
 
-async function runFaultInjectionScenario(args) {
-  const targetBase = args.peerBase || args.base
+async function verifyFaultTriggersSnapshotRequired(args, targetBase, faultName, injectFault) {
   const auth = { 'x-api-key': args.apiKey }
   let lastCursor = null
   let sawSnapshotRequired = false
@@ -700,26 +896,24 @@ async function runFaultInjectionScenario(args) {
     if (f.id) lastCursor = f.id
     if (f.event === 'snapshot_required') {
       sawSnapshotRequired = true
+    } else if (f.event === 'log' && f.data) {
+      parseFrameJson(f, `fault-${faultName}`)
     }
   })
+  assert(sub.status === 200, `[fault:${faultName}] initial subscribe expected 200, got ${sub.status}`)
 
   // Fire 1 normal request so we have a valid cursor on targetBase.
-  const r0 = await sendInference(args.base, args.apiKey, args.model, 'fault-seed')
-  assert(r0.status === 200 && Boolean(r0.reqId), `Fault seed request failed: ${r0.status}`)
+  const r0 = await sendInference(args.base, args.apiKey, args.model, `fault-${faultName}-seed`)
+  assert(r0.status === 200 && Boolean(r0.reqId), `[fault:${faultName}] seed request failed: ${r0.status}`)
   const seedDeadline = Date.now() + 4000
   while (Date.now() < seedDeadline && !lastCursor) {
     await sleep(25)
   }
-  assert(Boolean(lastCursor), 'Fault injection scenario did not receive initial cursor')
+  assert(Boolean(lastCursor), `[fault:${faultName}] did not receive initial cursor`)
 
-  // Inject an unprovable Redis watermark gap: advance usage_logs:seq by +5 without journal entries,
-  // then fire 1 request on args.base (which publishes seq + 6) so targetBase detects the gap!
-  const seqKey = `${args.redisPrefix}usage_logs:seq`
-  runRedisCli(args, ['INCRBY', seqKey, '5'])
-  const r1 = await sendInference(args.base, args.apiKey, args.model, 'fault-trigger')
-  assert(r1.status === 200, `Fault trigger request failed: ${r1.status}`)
+  const extra = await injectFault()
 
-  // Wait up to 8s (immediate on remote hint seq jump, or within 5s periodic watermark reconcile).
+  // Wait up to 8s (immediate on remote hint gen/seq change, or within 5s periodic watermark reconcile).
   const faultDeadline = Date.now() + 8000
   while (Date.now() < faultDeadline && !sawSnapshotRequired) {
     await sleep(40)
@@ -727,26 +921,97 @@ async function runFaultInjectionScenario(args) {
   await sub.close()
   assert(
     sawSnapshotRequired,
-    `Fault injection (Redis watermark gap on ${seqKey}) did not emit event: snapshot_required on ${targetBase}`,
+    `[fault:${faultName}] did not emit event: snapshot_required on ${targetBase}`,
   )
 
-  // Reconnecting with the pre-gap cursor MUST now return HTTP 409 {"ok":false,"code":"snapshot_required"}.
+  // Reconnecting with the pre-fault cursor MUST now return HTTP 409 {"ok":false,"code":"snapshot_required"}.
   const r409 = await fetch(
     `${targetBase}/api/panel/usage-logs/stream?after=${encodeURIComponent(lastCursor)}`,
     { headers: { Accept: 'text/event-stream', ...auth } },
   )
   const body409 = await r409.json().catch(() => null)
-  assert(r409.status === 409, `Post-fault old cursor expected 409, got ${r409.status}`)
+  assert(r409.status === 409, `[fault:${faultName}] post-fault old cursor expected 409, got ${r409.status}`)
   assert(
     body409 && body409.ok === false && body409.code === 'snapshot_required' && Object.keys(body409).length === 2,
-    `Post-fault 409 body invalid: ${JSON.stringify(body409)}`,
+    `[fault:${faultName}] post-fault 409 body invalid: ${JSON.stringify(body409)}`,
+  )
+
+  return {
+    faultName,
+    targetBase,
+    sawSnapshotRequired,
+    oldCursorStatus: r409.status,
+    ...extra,
+  }
+}
+
+async function runFaultInjectionScenario(args) {
+  const targetBase = args.peerBase || args.base
+  const seqKey = `${args.redisPrefix}usage_logs:seq`
+  const genKey = `${args.redisPrefix}usage_logs:gen`
+  const journalKey = `${args.redisPrefix}usage_logs:journal`
+
+  // 1. Unprovable Redis watermark gap (`INCRBY seq 5` without journal).
+  const watermarkGap = await verifyFaultTriggersSnapshotRequired(
+    args,
+    targetBase,
+    'watermark-gap',
+    async () => {
+      runRedisCli(args, ['INCRBY', seqKey, '5'])
+      const r1 = await sendInference(args.base, args.apiKey, args.model, 'fault-gap-trigger')
+      assert(r1.status === 200, `Fault gap trigger request failed: ${r1.status}`)
+      return { seqKey }
+    },
+  )
+
+  // 2. Seq reset (`DEL usage_logs:seq`) + rapid catch-up -> publisher generation increments & triggers snapshot_required.
+  const seqReset = await verifyFaultTriggersSnapshotRequired(
+    args,
+    targetBase,
+    'seq-reset',
+    async () => {
+      const genBefore = runRedisCli(args, ['GET', genKey])
+      const seqBefore = Number(runRedisCli(args, ['GET', seqKey]) || 0)
+      runRedisCli(args, ['DEL', seqKey])
+      for (let i = 0; i < 4; i++) {
+        const r = await sendInference(args.base, args.apiKey, args.model, `fault-seq-reset-${i}`)
+        assert(r.status === 200, `Fault seq-reset trigger ${i} failed: ${r.status}`)
+      }
+      await sleep(250)
+      const genAfter = runRedisCli(args, ['GET', genKey])
+      assert(
+        Boolean(genAfter) && genAfter !== genBefore,
+        `Seq reset MUST rotate ${genKey} (before=${genBefore}, after=${genAfter})`,
+      )
+      return { seqKey, genKey, seqBefore, genBefore, genAfter }
+    },
+  )
+
+  // 3. Publisher generation switch / Redis key wipe (`DEL seq gen journal`) -> fresh nonce & snapshot_required.
+  const genSwitch = await verifyFaultTriggersSnapshotRequired(
+    args,
+    targetBase,
+    'gen-switch',
+    async () => {
+      const genBefore = runRedisCli(args, ['GET', genKey])
+      runRedisCli(args, ['DEL', seqKey, genKey, journalKey])
+      const r = await sendInference(args.base, args.apiKey, args.model, 'fault-gen-switch-trigger')
+      assert(r.status === 200, `Fault gen-switch trigger failed: ${r.status}`)
+      await sleep(250)
+      const genAfter = runRedisCli(args, ['GET', genKey])
+      assert(
+        Boolean(genAfter) && genAfter !== genBefore,
+        `Gen switch MUST assign a distinct ${genKey} (before=${genBefore}, after=${genAfter})`,
+      )
+      return { seqKey, genKey, genBefore, genAfter }
+    },
   )
 
   return {
     targetBase,
-    seqKey,
-    sawSnapshotRequired,
-    oldCursorStatus: r409.status,
+    watermarkGap,
+    seqReset,
+    genSwitch,
   }
 }
 
@@ -825,9 +1090,10 @@ async function runRevocationScenario(args) {
     '',
     (f) => {
       if (f.id) preTransferCursor = f.id
-      if (f.event === 'log' && f.data) aliceFrames.push(JSON.parse(f.data))
+      if (f.event === 'log' && f.data) aliceFrames.push(parseFrameJson(f, 'rev-alice'))
     },
   )
+  assert(subAlice.status === 200, `Alice subscribe expected 200, got ${subAlice.status}`)
 
   const preRes = await sendInference(args.base, keySecret, args.model, 'rev-pre-transfer')
   assert(preRes.status === 200 && Boolean(preRes.reqId), `Pre-transfer inference failed: ${preRes.status}`)
@@ -861,9 +1127,10 @@ async function runRevocationScenario(args) {
     { authorization: `Bearer ${bobToken}` },
     '',
     (f) => {
-      if (f.event === 'log' && f.data) bobFrames.push(JSON.parse(f.data))
+      if (f.event === 'log' && f.data) bobFrames.push(parseFrameJson(f, 'rev-bob'))
     },
   )
+  assert(subBob.status === 200, `Bob subscribe expected 200, got ${subBob.status}`)
   const preAliceCount = aliceFrames.length
 
   const postReqIds = []
@@ -893,7 +1160,7 @@ async function runRevocationScenario(args) {
   }
   await subBob.close()
 
-  // Replay check: Alice resumes from `preTransferCursor` -> MUST receive 0 of the post-transfer rows!
+  // Replay check: Alice resumes from `preTransferCursor` -> MUST return HTTP 200 and receive 0 of the post-transfer rows!
   const replayFrames = []
   const subAliceReplay = await openSseSubscriber(
     args.base,
@@ -901,12 +1168,16 @@ async function runRevocationScenario(args) {
     `after=${encodeURIComponent(preTransferCursor)}`,
     (f) => {
       if (f.event === 'log' && f.data) {
-        const row = JSON.parse(f.data)
+        const row = parseFrameJson(f, 'rev-alice-replay')
         if (postReqIds.includes(row.requestId) || row.keyId === keyId) {
           replayFrames.push(row)
         }
       }
     },
+  )
+  assert(
+    subAliceReplay.status === 200,
+    `Alice replay with after=${preTransferCursor} MUST return HTTP 200, got ${subAliceReplay.status}: ${subAliceReplay.bodyText || ''}`,
   )
   await sleep(300)
   await subAliceReplay.close()
@@ -963,11 +1234,26 @@ async function main() {
   const args = parseArgs(process.argv)
   assert(Boolean(args.apiKey), 'Missing --api-key or KIN_API_KEY')
 
+  const effectiveAppUser = args.pgAppUser || args.pgUser
+  const allowedAppNames = String(args.pgAppName || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+
   console.log(
-    `[stream-perf] base=${args.base} peer=${args.peerBase || 'none'} steady=${args.steadyRate}/s*${args.steadySec}s burst=${args.burstRate}/s*${args.burstSec}s subs=${args.subscriberCounts.join(',')}`,
+    `[stream-perf] base=${args.base} peer=${args.peerBase || 'none'} pgRole=${effectiveAppUser} idleCalibrateMs=${args.idleCalibrateMs} steady=${args.steadyRate}/s*${args.steadySec}s burst=${args.burstRate}/s*${args.burstSec}s subs=${args.subscriberCounts.join(',')}`,
   )
 
   ensurePgStatStatements(args)
+  const pgActivityBefore = auditPgActivity(args, effectiveAppUser, allowedAppNames, 'pre-run')
+  if (pgActivityBefore.violations.length > 0) {
+    console.warn('[stream-perf] pg_stat_activity warnings:', pgActivityBefore.violations)
+  }
+
+  const idleCalibration = await calibrateIdleBackground(args, effectiveAppUser)
+  console.log(
+    `[stream-perf] idle calibration (${idleCalibration.calibrateMs}ms, role=${effectiveAppUser}): ${idleCalibration.queries.length} background queryids`,
+  )
 
   const contract = await verifyContractAndResume(args)
   console.log('[stream-perf] contract & resume PASS:', JSON.stringify(contract))
@@ -981,6 +1267,8 @@ async function main() {
       readBase: args.base,
       subscriberCount: n,
       cpuPid: args.pid,
+      effectiveAppUser,
+      idleBgMap: idleCalibration.idleBgMap,
     })
     console.log(`[stream-perf] single-sub-${n} PASS:`, JSON.stringify(res))
     scenarios.push(res)
@@ -996,6 +1284,8 @@ async function main() {
       readBase: args.peerBase,
       subscriberCount: args.dualSubscribers,
       cpuPid: args.peerPid || args.pid,
+      effectiveAppUser,
+      idleBgMap: idleCalibration.idleBgMap,
     })
     console.log('[stream-perf] dual-instance PASS:', JSON.stringify(dualInstance))
     await sleep(400)
@@ -1012,6 +1302,8 @@ async function main() {
     config: {
       base: args.base,
       peerBase: args.peerBase || null,
+      pgRole: effectiveAppUser,
+      idleCalibrateMs: args.idleCalibrateMs,
       steadyRate: args.steadyRate,
       steadySec: args.steadySec,
       burstRate: args.burstRate,
@@ -1019,6 +1311,11 @@ async function main() {
       subscriberCounts: args.subscriberCounts,
       dualSubscribers: args.peerBase ? args.dualSubscribers : null,
     },
+    idleCalibration: {
+      calibrateMs: idleCalibration.calibrateMs,
+      backgroundQueries: idleCalibration.queries,
+    },
+    pgActivityBefore,
     contract,
     scenarios,
     dualInstance,

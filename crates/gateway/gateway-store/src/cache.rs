@@ -35,6 +35,8 @@ pub use turn_lease::TurnLeaseOp;
 /// continuity and gap detection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageLogsJournalEntry {
+    #[serde(default, rename = "gen")]
+    pub generation: Option<String>,
     pub seq: u64,
     #[serde(default)]
     pub source: String,
@@ -48,6 +50,13 @@ pub struct UsageLogsJournalEntry {
     pub live_recent_only: bool,
     #[serde(default)]
     pub gap: bool,
+}
+
+/// Atomic `(publisher_gen, seq)` watermark snapshot read from Redis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageLogsWatermark {
+    pub generation: Option<String>,
+    pub seq: u64,
 }
 
 pub const PG_NOTIFY_CHANNEL: &str = "vm2api_cache_invalidate";
@@ -428,6 +437,12 @@ impl GatewayCache {
         format!("{}usage_logs:seq", self.key_prefix)
     }
 
+    /// Publisher generation key rotated atomically whenever `usage_logs:seq` resets or regresses,
+    /// or when Redis is flushed/restarted, so subscribers never mistake a reset seq for continuity.
+    pub fn usage_logs_gen_key(&self) -> String {
+        format!("{}usage_logs:gen", self.key_prefix)
+    }
+
     /// Bounded ZSET journal keyed by monotonic `seq` enabling exact gap detection & backfill.
     pub fn usage_logs_journal_key(&self) -> String {
         format!("{}usage_logs:journal", self.key_prefix)
@@ -451,9 +466,11 @@ impl GatewayCache {
         res.is_some()
     }
 
-    /// Atomically assign the next monotonic sequence (`INCR usage_logs:seq`), record the event in
-    /// the bounded ZSET journal (`usage_logs:journal`, max 4,096 entries, 120 s TTL), and publish
-    /// the sequenced hint on `usage_logs:committed`.
+    /// Atomically assign the next monotonic sequence (`INCR usage_logs:seq`) under a publisher
+    /// generation (`usage_logs:gen`), rotating the generation and clearing stale journal entries
+    /// whenever `seq` resets/regresses or Redis was flushed. Records the event in the bounded ZSET
+    /// journal (`usage_logs:journal`, max 4,096 entries, 120 s TTL) and publishes the sequenced
+    /// hint on `usage_logs:committed`.
     ///
     /// Returns `Some(seq)` on success, or `None` when Redis is unavailable or errors.
     pub async fn publish_usage_logs_event(
@@ -467,8 +484,25 @@ impl GatewayCache {
         const JOURNAL_MAX_ENTRIES: i64 = 4_096;
         const JOURNAL_TTL_MS: i64 = 120_000;
         const PUBLISH_USAGE_LOG_EVENT_LUA: &str = r#"
+local seq_existed = redis.call('EXISTS', KEYS[1])
+local gen = redis.call('GET', KEYS[3])
+local top = redis.call('ZREVRANGE', KEYS[2], 0, 0, 'WITHSCORES')
 local seq = redis.call('INCR', KEYS[1])
-local payload = '{"seq":' .. seq .. ',' .. ARGV[2] .. '}'
+local regressed = (#top >= 2) and (seq <= tonumber(top[2]))
+if (not gen) or (seq_existed == 0) or (seq == 1) or regressed then
+  local next_num = 1
+  if gen then
+    local sep = string.find(gen, ':', 1, true)
+    if sep then
+      local n = tonumber(string.sub(gen, 1, sep - 1))
+      if n then next_num = n + 1 end
+    end
+  end
+  gen = tostring(next_num) .. ':' .. ARGV[5]
+  redis.call('SET', KEYS[3], gen)
+  redis.call('DEL', KEYS[2])
+end
+local payload = '{"gen":"' .. gen .. '","seq":' .. seq .. ',' .. ARGV[2] .. '}'
 redis.call('ZADD', KEYS[2], seq, payload)
 local count = redis.call('ZCARD', KEYS[2])
 local cap = tonumber(ARGV[3])
@@ -478,13 +512,16 @@ end
 local ttl = tonumber(ARGV[4])
 redis.call('PEXPIRE', KEYS[2], ttl)
 redis.call('PEXPIRE', KEYS[1], ttl * 10)
+redis.call('PEXPIRE', KEYS[3], ttl * 10)
 redis.call('PUBLISH', ARGV[1], payload)
 return seq
 "#;
         let mut conn = self.redis_connection()?;
         let seq_key = self.usage_logs_seq_key();
         let journal_key = self.usage_logs_journal_key();
+        let gen_key = self.usage_logs_gen_key();
         let channel = self.usage_logs_notify_channel();
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
         let tail_obj = serde_json::json!({
             "source": self.instance_id(),
             "ts": ts_ms,
@@ -502,13 +539,15 @@ return seq
             .redis_op(async {
                 redis::cmd("EVAL")
                     .arg(PUBLISH_USAGE_LOG_EVENT_LUA)
-                    .arg(2)
+                    .arg(3)
                     .arg(&seq_key)
                     .arg(&journal_key)
+                    .arg(&gen_key)
                     .arg(&channel)
                     .arg(inner)
                     .arg(JOURNAL_MAX_ENTRIES)
                     .arg(JOURNAL_TTL_MS)
+                    .arg(&nonce)
                     .query_async(&mut conn)
                     .await
             })
@@ -516,14 +555,32 @@ return seq
         u64::try_from(seq).ok()
     }
 
-    /// Read the current global usage-logs notification watermark (`0` when unset, `None` on Redis error).
-    pub async fn read_usage_logs_watermark(&self) -> Option<u64> {
+    /// Atomically read the current global usage-logs `(publisher_gen, seq)` watermark via `MGET`
+    /// (`seq == 0` when unset, `None` on Redis error).
+    pub async fn read_usage_logs_watermark(&self) -> Option<UsageLogsWatermark> {
         let mut conn = self.redis_connection()?;
+        let gen_key = self.usage_logs_gen_key();
         let seq_key = self.usage_logs_seq_key();
-        let val: Option<i64> = self
-            .redis_op(async { redis::cmd("GET").arg(&seq_key).query_async(&mut conn).await })
+        let vals: Vec<Option<String>> = self
+            .redis_op(async {
+                redis::cmd("MGET")
+                    .arg(&gen_key)
+                    .arg(&seq_key)
+                    .query_async(&mut conn)
+                    .await
+            })
             .await?;
-        Some(val.and_then(|v| u64::try_from(v).ok()).unwrap_or(0))
+        let generation = vals
+            .first()
+            .and_then(|v| v.as_ref())
+            .filter(|s| !s.is_empty())
+            .cloned();
+        let seq = vals
+            .get(1)
+            .and_then(|v| v.as_ref())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        Some(UsageLogsWatermark { generation, seq })
     }
 
     /// Read sequenced journal entries in `[min_seq, max_seq]` (inclusive, ordered by `seq ASC`).
@@ -574,6 +631,25 @@ return seq
             })
             .await?;
         u64::try_from(next).ok()
+    }
+
+    /// Test helper: delete `usage_logs:seq` (and optionally `usage_logs:journal` / `usage_logs:gen`)
+    /// to simulate seq reset or Redis flush in integration tests.
+    #[doc(hidden)]
+    pub async fn delete_usage_logs_keys(&self, delete_all: bool) -> Option<i64> {
+        let mut conn = self.redis_connection()?;
+        let seq_key = self.usage_logs_seq_key();
+        let journal_key = self.usage_logs_journal_key();
+        let gen_key = self.usage_logs_gen_key();
+        self.redis_op(async {
+            let mut cmd = redis::cmd("DEL");
+            cmd.arg(&seq_key);
+            if delete_all {
+                cmd.arg(&journal_key).arg(&gen_key);
+            }
+            cmd.query_async(&mut conn).await
+        })
+        .await
     }
 
     /// Read the active `{prefix}live:recent` ZSET window (`min_score_ms..=+inf`, up to `limit`

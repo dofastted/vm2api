@@ -778,18 +778,12 @@ pub fn normalize_live_raw_entry(e: &Value, now: i64) -> Value {
     }
 }
 
-fn s_of(row: &Value, k: &str) -> String {
-    row.get(k)
-        .filter(|v| truthy(v))
-        .map(to_js_string)
-        .unwrap_or_default()
-}
-
-fn fstr(fl: &Map<String, Value>, k: &str) -> Option<String> {
-    fl.get(k).filter(|v| truthy(v)).map(to_js_string)
-}
-
 /// `matchAndNormalizeLiveEntry(rawEntry, filters, defaultMuted, { now, getOwnerKeyIds })`.
+///
+/// Reuses `vm2_store::usage_logs_view::build_filter_with(...).matches_row(...)` so first-page
+/// live/in-flight merging shares one single source of truth with list SQL (including PostgreSQL
+/// `LIKE` wildcards/escapes for `q`, `risk_events`, `errors_only`, `failed_only`, and muted
+/// classes) and SSE filtering.
 pub fn match_and_normalize(
     raw: &Value,
     fl: &Map<String, Value>,
@@ -800,210 +794,13 @@ pub fn match_and_normalize(
     if !raw.get("request_id").is_some_and(truthy) {
         return None;
     }
-    let owner = fstr(fl, "owner_user_id");
-    if !entry_belongs_to_owner(raw, owner.as_deref(), owner_keys) {
-        return None;
-    }
     let in_flight = raw.get("in_flight") == Some(&Value::Bool(true));
     let row = normalize_live_raw_entry(raw, now);
-    let eq = |fk: &str, rk: &str| fstr(fl, fk).is_none_or(|v| s_of(&row, rk) == v);
-    if !eq("user_id", "user_id") {
-        return None;
-    }
-    let key = fl
-        .get("key_id")
-        .filter(|v| !v.is_null())
-        .or(fl.get("api_key_id"))
-        .filter(|v| truthy(v))
-        .map(to_js_string);
-    if key.is_some_and(|k| s_of(&row, "api_key_id") != k) {
-        return None;
-    }
-    if !eq("vm_id", "vm_id") {
-        return None;
-    }
-    if let Some(a) = fstr(fl, "account_id") {
-        if s_of(&row, "account_id") != a && s_of(&row, "final_account_id") != a {
-            return None;
-        }
-    }
-    let sess = fl
-        .get("session_id")
-        .filter(|v| !v.is_null())
-        .or(fl.get("session_key"))
-        .filter(|v| truthy(v));
-    if let Some(sv) = sess {
-        let raw_s = to_js_string(sv);
-        let mut ids = vec![raw_s.clone()];
-        ids.extend(raw_s.split(',').map(|x| js_trim(x).to_owned()));
-        let ids: Vec<String> = ids.into_iter().filter(|x| !x.is_empty()).collect();
-        let cands = [
-            row.get("outbound_session_id"),
-            row.get("session_id"),
-            raw.get("session_key"),
-        ];
-        if !cands.iter().any(|c| {
-            let s = c
-                .filter(|v| truthy(v))
-                .map(to_js_string)
-                .unwrap_or_default();
-            ids.contains(&s)
-        }) {
-            return None;
-        }
-    }
-    if !eq("endpoint", "path") || !eq("protocol", "protocol") || !eq("via", "via") {
-        return None;
-    }
-    if let Some(fs) = fstr(fl, "final_state") {
-        if in_flight || s_of(&row, "final_state") != fs {
-            return None;
-        }
-    }
-    if !eq("request_id", "request_id") {
-        return None;
-    }
-    if let Some(m) = fstr(fl, "model") {
-        if s_of(&row, "model") != m && s_of(&row, "requested_model") != m {
-            return None;
-        }
-    }
-    let status_n = |r: &Value| r.get("status").filter(|v| !v.is_null()).map(to_number);
-    let clamp = |k: &str, max: i64| -> Option<i64> {
-        let v = fl
-            .get(k)
-            .filter(|v| !v.is_null() && v.as_str() != Some(""))?;
-        let n = to_number(v).trunc();
-        n.is_finite().then(|| (n as i64).clamp(0, max))
-    };
-    if let Some(code) = clamp("status_code", 999) {
-        if in_flight || status_n(&row) != Some(code as f64) {
-            return None;
-        }
-    } else if fl.get("exclude_status_200").is_some_and(truthy) {
-        if in_flight {
-            return None;
-        }
-        if status_n(&row).is_some_and(|s| (200.0..300.0).contains(&s)) {
-            return None;
-        }
-    }
-    let up = row
-        .get("upstream_status")
-        .map(to_number)
-        .unwrap_or(f64::NAN);
-    if fl.get("upstream_risk_errors").is_some_and(truthy) {
-        // `UPSTREAM_RISK_STATUSES` (400 / 401 / 403 / 422): upstream statuses stored on the row.
-        if in_flight || !UPSTREAM_RISK_STATUSES.contains(&up) {
-            return None;
-        }
-    } else if fl.get("upstream_400").is_some_and(truthy) && (in_flight || up != 400.0) {
-        return None;
-    }
-    if fl.get("model_mismatch").is_some_and(truthy)
-        && (in_flight || logview::effective_model_mismatch(&row) != json!(1))
-    {
-        return None;
-    }
-    if let Some(min) = clamp("min_attempt_count", 1000) {
-        let a = row
-            .get("attempt_count")
-            .map(to_number)
-            .filter(|n| n.is_finite())
-            .unwrap_or(0.0);
-        if a < min as f64 {
-            return None;
-        }
-    }
-    if fl.get("debug_only").is_some_and(truthy)
-        && row.get("log_mode").and_then(Value::as_str) != Some("debug")
-    {
-        return None;
-    }
-    if fl.get("errors_only").is_some_and(truthy) && (in_flight || !ec::is_error_row(Some(&row))) {
-        return None;
-    }
-    if fl.get("failed_only").is_some_and(truthy) {
-        if in_flight {
-            return None;
-        }
-        let st = status_n(&row);
-        let non2xx = st.is_none_or(|s| !(200.0..300.0).contains(&s));
-        let fs = s_of(&row, "final_state");
-        let bad_final = !fs.is_empty() && !ec::is_ok_final_state(&fs);
-        if !non2xx && !bad_final && !ec::is_error_row(Some(&row)) {
-            return None;
-        }
-    }
-    let iso = |k: &str| {
-        fl.get(k)
-            .filter(|v| truthy(v))
-            .and_then(|v| parse_date_ms(&to_js_string(v)))
-    };
-    let (start, end) = (iso("start_time"), iso("end_time"));
-    if start.is_some() || end.is_some() {
-        let ms = row
-            .get("created_at")
-            .and_then(|v| parse_date_ms(&to_js_string(v)))?;
-        if start.is_some_and(|s| ms < s) || end.is_some_and(|e| ms >= e) {
-            return None;
-        }
-    }
-    if let Some(q) = fstr(fl, "q") {
-        let needle = utf16_prefix(&q, 100).to_lowercase();
-        let hay = [
-            "path",
-            "error_code",
-            "error_message",
-            "request_id",
-            "upstream_type",
-        ];
-        if !hay.iter().any(|k| {
-            row.get(*k)
-                .filter(|v| !v.is_null() && v.as_str() != Some(""))
-                .is_some_and(|v| to_js_string(v).to_lowercase().contains(&needle))
-        }) {
-            return None;
-        }
-    }
-    let class = row
-        .get("error_class")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    if let Some(ecf) = fstr(fl, "error_class") {
-        if in_flight || class != Some(ecf.as_str()) {
-            return None;
-        }
-    } else {
-        let muted = muted_for(fl, muted_default);
-        if !in_flight && class.is_some_and(|c| muted.iter().any(|m| m == c)) {
-            return None;
-        }
-    }
-    Some(row)
+    let built = vm2_store::usage_logs_view::build_filter_with(fl, muted_default, false);
+    built
+        .matches_row(&row, in_flight, |kid| owner_keys.contains(kid))
+        .then_some(row)
 }
-
-/// `mutedClasses(filters, defaults)`.
-fn muted_for(fl: &Map<String, Value>, defaults: &[String]) -> Vec<String> {
-    if fl.get("error_class").is_some_and(truthy) || fl.get("include_muted").is_some_and(truthy) {
-        return Vec::new();
-    }
-    let raw = fstr(fl, "exclude_error_class").unwrap_or_default();
-    let mut explicit: Vec<String> = Vec::new();
-    for p in raw.split(',').map(|s| js_trim(s).to_owned()) {
-        if !p.is_empty() && !explicit.contains(&p) {
-            explicit.push(p);
-        }
-    }
-    if explicit.is_empty() {
-        defaults.to_vec()
-    } else {
-        explicit
-    }
-}
-
-/// Upstream statuses of `upstream_risk_errors` (data values, never a panel response).
-const UPSTREAM_RISK_STATUSES: [f64; 4] = [400.0, 400.0 + 1.0, 403.0, 422.0];
 
 const GENERIC_LIVE_PROVIDERS: [&str; 5] = ["claude", "anthropic", "openai", "codex", "gemini"];
 
@@ -1527,5 +1324,56 @@ mod tests {
                 "200 row with final_state={fail_state} must match failed_only"
             );
         }
+    }
+
+    #[test]
+    fn p2_1_live_inflight_q_wildcard_matches_sql_like_semantics() {
+        let owner_keys = HashSet::new();
+        let now = 1_700_000_000_000i64;
+        let entry_a = json!({
+            "request_id": "req-live-like-1",
+            "in_flight": true,
+            "path": "/v1/messages",
+            "created_at": now,
+        });
+        let entry_b = json!({
+            "request_id": "req-live-like-2",
+            "in_flight": true,
+            "path": "/v1/axb/messages",
+            "created_at": now,
+        });
+
+        // q=% is a PostgreSQL LIKE wildcard (`%%%`) matching all non-empty paths/request_ids,
+        // matching both PG SQL and SSE Built::matches_row.
+        let mut fl_pct = Map::new();
+        fl_pct.insert("q".into(), json!("%"));
+        assert!(
+            match_and_normalize(&entry_a, &fl_pct, &[], now, &owner_keys).is_some(),
+            "in-flight entry_a must match q=% via PG LIKE semantics"
+        );
+        assert!(
+            match_and_normalize(&entry_b, &fl_pct, &[], now, &owner_keys).is_some(),
+            "in-flight entry_b must match q=% via PG LIKE semantics"
+        );
+
+        // q=a_b matches /v1/axb/messages via LIKE `_` single-char wildcard, not /v1/messages.
+        let mut fl_under = Map::new();
+        fl_under.insert("q".into(), json!("a_b"));
+        assert!(
+            match_and_normalize(&entry_a, &fl_under, &[], now, &owner_keys).is_none(),
+            "entry_a must not match q=a_b"
+        );
+        assert!(
+            match_and_normalize(&entry_b, &fl_under, &[], now, &owner_keys).is_some(),
+            "entry_b must match q=a_b via PG LIKE `_` wildcard"
+        );
+
+        // Escaped `\%` matches literal `%` only.
+        let mut fl_esc = Map::new();
+        fl_esc.insert("q".into(), json!(r"\%"));
+        assert!(
+            match_and_normalize(&entry_a, &fl_esc, &[], now, &owner_keys).is_none(),
+            "escaped \\% must NOT match path without literal %"
+        );
     }
 }

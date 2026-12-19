@@ -493,6 +493,7 @@ pub enum RedisUsageLogsEvent {
     /// Batch of committed / live-recent request IDs published by some gateway instance.
     Hint {
         source: String,
+        generation: Option<String>,
         seq: Option<u64>,
         ts_ms: i64,
         ids: Vec<String>,
@@ -506,6 +507,8 @@ pub enum RedisUsageLogsEvent {
 struct UsageLogsHintPayload {
     #[serde(default)]
     source: String,
+    #[serde(default, rename = "gen")]
+    generation: Option<String>,
     #[serde(default)]
     seq: Option<u64>,
     #[serde(default)]
@@ -706,6 +709,7 @@ pub fn spawn_redis_usage_logs_subscriber(
                                                 {
                                                     on_event(RedisUsageLogsEvent::Hint {
                                                         source: parsed.source,
+                                                        generation: parsed.generation,
                                                         seq: parsed.seq,
                                                         ts_ms: parsed.ts,
                                                         ids: parsed.ids,

@@ -2179,33 +2179,20 @@ impl GatewayLogSink {
         let should_wake_live = {
             let mut state = self.live_sync.lock();
             if let Some(LiveInflightOp::Finish { recent, .. }) = state.pending.get_mut(&req_id) {
-                let prev_hint = recent.as_ref().is_some_and(|(_, _, h)| *h);
-                *recent = Some((completed_at_ms, payload_json, prev_hint || notify_hint));
+                *recent = Some((completed_at_ms, payload_json, notify_hint));
                 notify_hint
             } else if self.inflight.contains_key(req_id.as_str()) {
-                let prev_hint = state
+                state
                     .pending_recent
-                    .get(&req_id)
-                    .is_some_and(|(_, _, h)| *h);
-                state.pending_recent.insert(
-                    req_id,
-                    (completed_at_ms, payload_json, prev_hint || notify_hint),
-                );
+                    .insert(req_id, (completed_at_ms, payload_json, notify_hint));
                 false
             } else {
-                let prev_hint = matches!(
-                    state.pending.get(&req_id),
-                    Some(LiveInflightOp::RecentOnly {
-                        notify_hint: true,
-                        ..
-                    })
-                );
                 state.pending.insert(
                     req_id,
                     LiveInflightOp::RecentOnly {
                         completed_at_ms,
                         payload_json,
-                        notify_hint: prev_hint || notify_hint,
+                        notify_hint,
                     },
                 );
                 notify_hint || state.pending.len() >= LIVE_BATCH_SIZE
@@ -2508,12 +2495,7 @@ impl LogSink for GatewayLogSink {
                         }) => {
                             let session_key =
                                 prev_sess.or_else(|| state.flushed_sessions.get(req_id).cloned());
-                            let merged_recent = match (recent, prev_recent) {
-                                (Some((ts, json, h1)), Some((_, _, h2))) => {
-                                    Some((ts, json, h1 || h2))
-                                }
-                                (r, p) => r.or(p),
-                            };
+                            let merged_recent = recent.or(prev_recent);
                             let wake_hint = merged_recent.as_ref().is_some_and(|(_, _, h)| *h);
                             state.pending.insert(
                                 req_id.to_string(),
@@ -2529,12 +2511,8 @@ impl LogSink for GatewayLogSink {
                             payload_json,
                             notify_hint,
                         }) => {
-                            let (ts, json, hint) = match recent {
-                                Some((r_ts, r_json, r_hint)) => {
-                                    (r_ts, r_json, r_hint || notify_hint)
-                                }
-                                None => (completed_at_ms, payload_json, notify_hint),
-                            };
+                            let (ts, json, hint) =
+                                recent.unwrap_or((completed_at_ms, payload_json, notify_hint));
                             state.pending.insert(
                                 req_id.to_string(),
                                 LiveInflightOp::RecentOnly {
@@ -2577,10 +2555,7 @@ impl LogSink for GatewayLogSink {
                         _ => (None, None),
                     };
                     let session_key = state.flushed_sessions.get(req_id).cloned().or(prev_sess);
-                    let merged_recent = match (recent, prev_recent) {
-                        (Some((ts, json, h1)), Some((_, _, h2))) => Some((ts, json, h1 || h2)),
-                        (r, p) => r.or(p),
-                    };
+                    let merged_recent = recent.or(prev_recent);
                     let wake_hint = merged_recent.as_ref().is_some_and(|(_, _, h)| *h);
                     state.pending.insert(
                         req_id.to_string(),
@@ -4501,6 +4476,7 @@ mod tests {
             hint_ev,
             crate::cache::RedisUsageLogsEvent::Hint {
                 source: "peer-instance".into(),
+                generation: None,
                 seq: None,
                 ts_ms: 1_796_612_400_123,
                 ids: vec!["req-peer-1".into(), "req-peer-2".into()],
