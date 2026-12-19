@@ -10,7 +10,6 @@ import { resolveHostSharedStoreDir } from '../node/src/lib/vm/custom-os-runtime.
 import { resolveManifestClaudePath } from '../node/src/lib/vm/slot-engine.mjs'
 import {
   cragV2Arch,
-  sharedStoreCragWouldChange,
   stageCragV2Tree,
   syncSharedStoreCrag,
   verifyCragV2Tree,
@@ -136,16 +135,12 @@ function updateReleaseIndex(base, arch, current, added) {
 function syncSharedStoreIfPresent(root, arch, srcDir) {
   const storeRoot = resolveHostSharedStoreDir(root, { storeArch: arch })
   if (!storeRoot || !fs.existsSync(resolveHostSharedStoreDir(root))) return { changed: false, skipped: true, claude_version: null }
-  const verifyOpts = { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot }
-  if (!sharedStoreCragWouldChange(srcDir, storeRoot, arch, verifyOpts)) {
-    return { changed: false, skipped: false, claude_version: null }
-  }
   const synced = syncSharedStoreCrag(root, { arch, srcDir, createIfMissing: arch === 'arm64' })
   if (!synced.ok) throw new Error(synced.code || 'crag_v2_store_sync_failed')
   return {
     changed: synced.changed === true,
     skipped: false,
-    claude_version: synced.claude_version || null,
+    claude_version: synced.changed ? synced.claude_version || null : null,
   }
 }
 

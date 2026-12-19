@@ -208,6 +208,32 @@ fn crag_tree_world_accessible(
     true
 }
 
+// Inspect the entire existing prefix before mkdir, chmod or publication. Only
+// current/previous are links, and those are replaced by rename, never followed.
+pub(crate) fn check_store_path(root: &Path, relative: &Path, file: bool) -> std::io::Result<()> {
+    let mut path = root.to_path_buf();
+    let mut parts = relative.components().peekable();
+    loop {
+        let expect_file = file && parts.peek().is_none();
+        match fs::symlink_metadata(&path) {
+            Ok(st) if expect_file && st.is_file() => {}
+            Ok(st) if !expect_file && st.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::other(
+                    "invalid shared store path or symlink",
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        match parts.next() {
+            Some(std::path::Component::Normal(name)) => path.push(name),
+            None => return Ok(()),
+            _ => return Err(std::io::Error::other("invalid shared store component")),
+        }
+    }
+}
+
 fn ensure_real_dir_0755(dir: &Path, err_code: &str) -> Result<(), StoreSyncError> {
     let check_existing = |st: fs::Metadata| -> Result<(), StoreSyncError> {
         if st.file_type().is_symlink() {
@@ -847,7 +873,7 @@ fn prune_shared_store_claude_versions(
             continue;
         }
         let bin_path = dir.join("claude");
-        if bin_path.exists() {
+        if fs::symlink_metadata(&bin_path).is_ok_and(|st| st.is_file()) {
             let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o600));
         }
         remove_staged(&dir);
@@ -1078,6 +1104,38 @@ pub fn sync_shared_store_crag(
     let verified = verify_crag_v2_tree(src_dir, &src_verify_opts, digests)
         .map_err(|e| StoreSyncError::new(e.code, e.error))?;
 
+    let fail_crag = |msg: &str| StoreSyncError::new("crag_v2_store_sync_failed", msg);
+    let src_manifest = src_dir.join("manifest.json");
+    let manifest_sha = cached_sha256_hex(&src_manifest, digests)
+        .ok_or_else(|| fail_crag("manifest.json unreadable"))?;
+    let base_version = verified
+        .manifest
+        .get("software_version")
+        .or_else(|| verified.manifest.get("version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| is_safe_store_crag_version(v))
+        .unwrap_or("v2");
+    let sha8 = &manifest_sha[..8];
+    let candidates = [base_version.to_string(), format!("{base_version}-{sha8}")];
+    if arch == "arm64"
+        && let Some(base) = store_host.parent()
+    {
+        check_store_path(base, Path::new("arm64"), false).map_err(|e| fail_crag(&e.to_string()))?;
+    }
+    let claude = Path::new("claude/versions")
+        .join(&verified.claude_version)
+        .join("claude");
+    check_store_path(store_host, &claude, true)
+        .map_err(|e| StoreSyncError::new("crag_v2_store_claude_sync_failed", e.to_string()))?;
+    for candidate in &candidates {
+        check_store_path(
+            store_host,
+            &Path::new("crag/versions").join(candidate),
+            false,
+        )
+        .map_err(|e| fail_crag(&e.to_string()))?;
+    }
     let mut store_root_healed = false;
     if !store_exists && opts.create_if_missing {
         fs::create_dir_all(store_host)
@@ -1096,10 +1154,6 @@ pub fn sync_shared_store_crag(
     let (claude_changed, claude_version) =
         sync_shared_store_claude(store_host, src_dir, &verified, digests, opts.retain_count)?;
 
-    let fail_crag = |msg: &str| StoreSyncError::new("crag_v2_store_sync_failed", msg);
-    let src_manifest = src_dir.join("manifest.json");
-    let manifest_sha = cached_sha256_hex(&src_manifest, digests)
-        .ok_or_else(|| fail_crag("manifest.json unreadable"))?;
     let crag_dir = store_host.join("crag");
     let versions_dir = crag_dir.join("versions");
     let current_link = crag_dir.join("current");
@@ -1126,21 +1180,6 @@ pub fn sync_shared_store_crag(
         });
     }
 
-    let raw_ver = verified
-        .manifest
-        .get("software_version")
-        .or_else(|| verified.manifest.get("version"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("v2");
-    let base_version = if is_safe_store_crag_version(raw_ver) {
-        raw_ver
-    } else {
-        "v2"
-    };
-    let sha8 = &manifest_sha[..manifest_sha.len().min(8)];
-
     ensure_real_dir_0755(&crag_dir, "crag_v2_store_sync_failed")?;
     ensure_real_dir_0755(&versions_dir, "crag_v2_store_sync_failed")?;
 
@@ -1155,7 +1194,6 @@ pub fn sync_shared_store_crag(
             && verify_crag_v2_tree(dir, &verify_opts, digests).is_ok()
     };
 
-    let candidates = [base_version.to_string(), format!("{base_version}-{sha8}")];
     let mut target_name = String::new();
     let mut reuse_existing = false;
     for candidate in &candidates {
@@ -1277,6 +1315,11 @@ pub fn sync_shared_store_guest_bins(
         return Ok(Vec::new());
     }
     let bin_dir = store_host.join("bin");
+    for &(name, _) in candidates {
+        if !name.is_empty() {
+            check_store_path(store_host, &Path::new("bin").join(name), true)?;
+        }
+    }
     let mut synced = Vec::new();
     for &(name, src_path) in candidates {
         if name.is_empty() || src_path.as_os_str().is_empty() {

@@ -307,6 +307,24 @@ export function resolveHostSharedStoreDir(projectRoot = '', options = null) {
   return path.join(base, 'arm64')
 }
 
+// Validate the existing prefix before any mkdir, chmod or copy. The current and
+// previous links are published by rename and must never be traversed for writes.
+export function checkSharedStorePath(root, directories, file = '') {
+  let current = root
+  const parts = ['', ...directories]
+  if (file) parts.push(file)
+  for (const [index, name] of parts.entries()) {
+    current = path.join(current, name)
+    const st = fs.lstatSync(current, { throwIfNoEntry: false })
+    if (!st) return
+    if (st.isSymbolicLink()) {
+      throw Object.assign(new Error('Unexpected shared store symlink'), { code: 'shared_store_symlink_rejected' })
+    }
+    const expectFile = file && index === parts.length - 1
+    if (expectFile ? !st.isFile() : !st.isDirectory()) throw new Error('Invalid shared store path')
+  }
+}
+
 export function resolveHostCragDebian13OsDir(projectRoot = '', options = null) {
   const hasExplicitEnv = options != null && Object.hasOwn(options, 'env')
   const explicit = String(

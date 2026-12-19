@@ -1095,28 +1095,7 @@ impl LocalSlots {
             Ok(e) => e,
             Err(r) => return r,
         };
-        if native_crag {
-            match self
-                .engine
-                .image_id_for_platform(&image, Some("arm64"))
-                .await
-            {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    if let Err(e) = self
-                        .engine
-                        .pull_image_for_platform(&image, Some("linux/arm64"))
-                        .await
-                    {
-                        return fail(
-                            "slot_image_missing",
-                            format!("无法拉取 Linux ARM64 镜像 {image}: {}", e.message),
-                        );
-                    }
-                }
-                Err(e) => return fail("slot_image_missing", e.message),
-            }
-        }
+        let guest_arch = if native_crag { "arm64" } else { "amd64" };
         // :2034 a runner's MAC / disk serial back into the record.
         if kvm {
             if let Some(ex) = &existing {
@@ -1159,9 +1138,12 @@ impl LocalSlots {
         };
         let paths = vm2_slot::naming::slot_paths(&self.root(), &id, &js, &self.env);
         let target_id = match &existing {
-            Some(ex) if !ex.inspected.info.running && pinned.is_none() => {
-                self.engine.image_id_or_null(&image).await.ok().flatten()
-            }
+            Some(ex) if !ex.inspected.info.running && pinned.is_none() => self
+                .engine
+                .image_id_for_platform(&image, Some(guest_arch))
+                .await
+                .ok()
+                .flatten(),
             _ => None,
         };
         let pre_caps = self.active_crag_caps(&js, &rjs, &home);
@@ -1238,7 +1220,11 @@ impl LocalSlots {
         {
             let kvm_dir = self.project_root.join("vms").join(&id).join("kvm");
             if kvm_dir.join("disk.qcow2").exists() {
-                let image_id = match self.engine.image_id_or_null(&image).await {
+                let image_id = match self
+                    .engine
+                    .image_id_for_platform(&image, Some(guest_arch))
+                    .await
+                {
                     Ok(Some(i)) => i,
                     Ok(None) => {
                         return fail(
@@ -1382,20 +1368,8 @@ impl LocalSlots {
         if let (Some(u), Some(g)) = (uid, gid) {
             let _ = std::os::unix::fs::chown(&home, Some(u), Some(g));
         }
-        // :2124 replace the container only (host bind mounts stay). The old runner's inspect
-        // data is kept: a rebuilt unpinned runner inherits its image ID (D11).
-        let mut old_info = None;
-        let mut existing = existing;
-        if replace {
-            if let Some(ex) = existing.take() {
-                if let Err(e) = self.engine.remove(&ex.id, true).await {
-                    return fail("slot_container_remove_failed", e.to_string());
-                }
-                old_info = Some(ex.inspected.info);
-            }
-        }
         // :2145 start the stopped container.
-        if existing.is_some() {
+        if existing.is_some() && !replace {
             if let Err(e) = self.start_container(&name, &id, kvm && !node).await {
                 return refuse(e);
             }
@@ -1435,7 +1409,7 @@ impl LocalSlots {
             self.engine.as_ref(),
             &js,
             &self.env,
-            old_info.as_ref(),
+            existing.as_ref().map(|ex| &ex.inspected.info),
             None,
         )
         .await
@@ -1447,25 +1421,50 @@ impl LocalSlots {
             Err(e) => return fail("kvm_runner_image_refused", e.to_string()),
         };
         if native_crag {
-            choice.image = image;
+            choice.image.clone_from(&image);
         }
-        if choice.source == vm2_slot::spec::ImageSource::Catalog {
-            match self.engine.image_id_or_null(&choice.image).await {
-                // The tag moved after the overlay guard read its base: check again next start.
-                Ok(Some(now)) if verified_base_image.as_ref().is_some_and(|v| *v != now) => {
-                    return fail(
-                        "kvm_disk_rebuild_refused",
-                        "refusing to start the KVM runner: the catalog image changed while its base.id was checked",
-                    );
-                }
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return fail(
-                        "slot_image_missing",
-                        format!("slot image {} is not present on this host", choice.image),
-                    );
-                }
-                Err(e) => return fail("docker_unavailable", e.message),
+        // Validate the actual replacement (including inherited and pinned KVM IDs)
+        // before removing the only running container. A pull must pass the same check.
+        let inspect_image = || {
+            self.engine
+                .image_id_for_platform(&choice.image, Some(guest_arch))
+        };
+        let mut local = inspect_image().await;
+        if native_crag && matches!(local, Ok(None)) {
+            if let Err(e) = self
+                .engine
+                .pull_image_for_platform(&choice.image, Some("linux/arm64"))
+                .await
+            {
+                return fail(
+                    "slot_image_missing",
+                    format!("无法拉取 Linux ARM64 镜像 {image}: {}", e.message),
+                );
+            }
+            local = inspect_image().await;
+        }
+        match local {
+            Ok(Some(now)) if verified_base_image.as_ref().is_some_and(|v| *v != now) => {
+                return fail(
+                    "kvm_disk_rebuild_refused",
+                    "refusing to start the KVM runner: the catalog image changed while its base.id was checked",
+                );
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return fail(
+                    "slot_image_missing",
+                    format!(
+                        "slot image {} is not available for linux/{guest_arch}",
+                        choice.image
+                    ),
+                );
+            }
+            Err(e) => return fail("docker_unavailable", e.message),
+        }
+        if let Some(ex) = existing {
+            if let Err(e) = self.engine.remove(&ex.id, true).await {
+                return fail("slot_container_remove_failed", e.to_string());
             }
         }
         let _ = std::fs::remove_file(&paths.worker_socket);
@@ -2151,6 +2150,8 @@ mod tests {
                             "200 OK",
                             &json!({
                                 "Id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                                "Os": "linux",
+                                "Architecture": if path_only.contains("wrong-arch") { "arm64" } else { "amd64" },
                                 "Config": {
                                     "Labels": {
                                         "org.vm2api.regular-etc-targets": "1"
@@ -2517,6 +2518,13 @@ mod tests {
             }),
         );
         let mock = start_mock_boot_docker(&sock, initial);
+        let wrong = SlotEnv::empty().with("KIN_OS_REGISTRY", "wrong-arch");
+        let (slots, _) = build_local_slots(&root, wrong, &sock);
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        let refused = slots.start(&mut vm, true).await;
+        assert_eq!(refused["code"], "slot_image_missing", "{refused}");
+        assert!(mock.removed_ids.lock().unwrap().is_empty());
+
         let (slots, _host) = build_local_slots(&root, SlotEnv::empty(), &sock);
 
         let mut vm = crag_debian13_docker_vm(vm_id);

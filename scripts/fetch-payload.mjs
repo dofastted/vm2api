@@ -182,6 +182,7 @@ function matches(buf, file) {
 // OS-only installs copy this script alone. Load the runtime's bounded tar reader
 // and signature/ELF verifier only for releases that actually contain CRAG.
 async function verifyCragArchives(manifest, files, source) {
+  const trees = new Map()
   for (const arch of ['amd64', 'arm64']) {
     const prefix = `share/crag/kernels/v2/${arch}/`
     const archive = `crag-v2-licensed-${arch}.tar.gz`
@@ -198,27 +199,34 @@ async function verifyCragArchives(manifest, files, source) {
       const auth = manifest.crag_authorization
       if (!SHA256_RE.test(auth?.issuer_public_key_id) || !SHA256_RE.test(auth?.payload_key_id))
         throw new Error('Missing CRAG issuer or payload key pin')
-      const result = verifyCragV2Tree(stage, {
+      const options = {
         arch, allowUnbundledStore: false,
         expectedIssuerPublicKeyId: auth.issuer_public_key_id, expectedPayloadKeyId: auth.payload_key_id,
-      })
+      }
+      const result = verifyCragV2Tree(stage, options)
       if (!result.ok) throw new Error(`${archive}: ${result.code}`)
       const pkg = result.manifest
       const version = manifest.crag_release?.match(/-crag-(\d+\.\d+\.\d+)(?:-legacy)?$/)?.[1]
       if (!version || pkg.software_version !== version || (version.startsWith('6.') && pkg.kernel_generation !== 6))
         throw new Error(`${archive}: CRAG release version mismatch`)
       const members = new Map(Object.entries(pkg.sha256))
-      members.set('manifest.json', sha256(fs.readFileSync(path.join(stage, 'manifest.json'))))
+      const manifestHash = sha256(fs.readFileSync(path.join(stage, 'manifest.json')))
+      members.set('manifest.json', manifestHash)
       for (const file of flat) {
         const member = file.path.slice(prefix.length)
         if (members.get(member) !== file.sha256 || !members.delete(member))
           throw new Error(`${archive}: manifest mismatch for ${member}`)
       }
       if (members.size) throw new Error(`${archive}: missing flat attachment for ${members.keys().next().value}`)
+      trees.set(prefix.slice(0, -1), (dir) => {
+        const checked = verifyCragV2Tree(dir, options)
+        return checked.ok && sha256(fs.readFileSync(path.join(dir, 'manifest.json'))) === manifestHash
+      })
     } finally {
       fs.rmSync(stage, { recursive: true, force: true })
     }
   }
+  return trees
 }
 
 async function pinArmCrag(manifest, dir) {
@@ -288,18 +296,24 @@ function siblingStage(target) {
 
 // The project checkout and installed /opt tree contain live data and bind mounts.
 // In those roots the replaceable units are individual factory trees and assets.
-function publishPayload(stage, dest, changed, onlyOs) {
-  if (!fs.existsSync(dest)) return publishTree(stage, dest)
+function publishPayload(stage, dest, changed, onlyOs, trees) {
+  const exists = fs.existsSync(dest)
   const inPlace = dest === root || fs.existsSync(path.join(dest, '.git')) || fs.existsSync(path.join(dest, 'deploy/payload.json'))
-  if (!onlyOs && !inPlace) {
+  if (exists && !onlyOs && !inPlace) {
     // Preserve other component payloads in a dedicated destination on a partial refresh.
     fs.cpSync(dest, stage, {
       recursive: true, force: false, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE,
       filter: (file) => {
         const rel = path.relative(dest, file)
+        if (trees.has(rel)) return false
         return !rel || !fs.existsSync(path.join(stage, rel)) || fs.lstatSync(file).isDirectory()
       },
     })
+  }
+  if (!exists || (!onlyOs && !inPlace)) {
+    for (const [tree, verify] of trees) {
+      if (!verify(path.join(stage, tree))) throw new Error(`Invalid staged CRAG tree: ${tree}`)
+    }
     return publishTree(stage, dest)
   }
   const paths = new Set()
@@ -319,6 +333,7 @@ function publishPayload(stage, dest, changed, onlyOs) {
       // The control plane may mount share/, bin/ and the project on different devices.
       if (fs.statSync(temp).dev === fs.statSync(src).dev) fs.renameSync(src, next)
       else fs.cpSync(src, next, { recursive: true })
+      if (trees.has(rel) && !trees.get(rel)(next)) throw new Error(`Invalid staged CRAG tree: ${rel}`)
     }
     for (const entry of pending) {
       publishTree(entry.next, entry.target)
@@ -547,8 +562,13 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
           throw new Error(`${url} does not match ${file.path} (size ${buf.length}, sha256 ${sha256(buf)})`)
         }
       }
-      await verifyCragArchives(manifest, targetFiles, (f) => path.join(stage, f.path))
-      if (changed.size) publishPayload(stage, dest, changed, onlyCragDebian13)
+      const trees = await verifyCragArchives(manifest, targetFiles, (f) => path.join(stage, f.path))
+      // A previous partial upgrade may have left unlisted files even when every pin matches.
+      for (const [tree, verify] of trees) {
+        const marker = `${tree}/manifest.json`
+        if (!changed.has(marker) && !verify(path.join(dest, tree))) changed.add(marker)
+      }
+      if (changed.size) publishPayload(stage, dest, changed, onlyCragDebian13, trees)
     } finally {
       fs.rmSync(stage, { recursive: true, force: true })
     }

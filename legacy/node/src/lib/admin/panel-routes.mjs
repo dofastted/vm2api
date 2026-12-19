@@ -337,6 +337,7 @@ import { downloadReleaseKernel, kernelReleaseHttpStatus, listKernelReleaseVersio
 import { createCodexKernelMaintenance } from './codex-kernel-maintenance.mjs'
 import { cragReleasePin, describeKernelCatalog, geminiReleasePin, pullKernelRelease } from './kernel-catalog.mjs'
 import {
+  cragCatalogOptions,
   hasKernelInstallSafetyHold,
   installKernelTargets,
   kernelInstallConcurrency,
@@ -1013,7 +1014,7 @@ async function forgetNodeSlot(vm, subscription, manager) {
 
 function refreshSyncedCragInstallation(project, vmId, vm) {
   const manifest = activeCragManifestForSlot(project, vm)
-  const catalog = describeKernelCatalog(project)?.find((entry) => entry?.id === 'crag') || null
+  const catalog = describeKernelCatalog(project, cragCatalogOptions(project, vm)).find((entry) => entry.id === 'crag')
   const version = manifest?.software_version || catalog?.version || vm?.kernel_installation?.version || null
   const catalogMatchesManifest =
     !manifest?.software_version || !catalog?.version || manifest.software_version === catalog.version

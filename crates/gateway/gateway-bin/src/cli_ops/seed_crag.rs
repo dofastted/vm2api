@@ -17,9 +17,7 @@ use vm2_crag::kernel_catalog::CRAG_PINNED_RELEASES;
 use vm2_crag::package::{
     DigestCache, PackageEnv, VerifyOpts, resolve_manifest_claude_path, verify_crag_v2_tree,
 };
-use vm2_crag::shared_store::{
-    StoreSyncOptions, StoreSyncOutcome, shared_store_crag_would_change, sync_shared_store_crag,
-};
+use vm2_crag::shared_store::{StoreSyncOptions, StoreSyncOutcome, sync_shared_store_crag};
 use vm2_panel::handlers::release::{compare_semver, normalize_version};
 
 const MAX_CACHED_RELEASES: usize = 6;
@@ -479,13 +477,8 @@ fn sync_shared_store_if_present(
     if !Path::new(&env.shared_store_dir()).is_dir() {
         return Ok(StoreSyncOutcome::skipped());
     }
-    let mut verify_opts = VerifyOpts::new(arch);
-    verify_opts.allow_unbundled_store = true;
-    verify_opts.shared_claude_store_root = store_root_str;
-    if !shared_store_crag_would_change(src_dir, &store_root, &verify_opts, digests) {
-        return Ok(StoreSyncOutcome::default());
-    }
-    sync_shared_store_crag(
+    // The sync checks every destination component before its no-change fast path.
+    let outcome = sync_shared_store_crag(
         &store_root,
         arch,
         src_dir,
@@ -495,7 +488,11 @@ fn sync_shared_store_if_present(
             ..Default::default()
         },
     )
-    .map_err(|e| e.code)
+    .map_err(|e| e.code)?;
+    if !outcome.changed && !outcome.skipped {
+        return Ok(StoreSyncOutcome::default());
+    }
+    Ok(outcome)
 }
 
 fn non_empty_opt(s: &str) -> Option<String> {

@@ -26,6 +26,7 @@ import {
   wrapCliTemplateDir,
 } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 import { seedEncryptedPackage } from '../../../../test/fixtures/crag-license.mjs'
+import { runFetchPayload } from '../../../../scripts/fetch-payload.mjs'
 import { updateCrag } from '../../../scripts/update-crag.mjs'
 
 const envNames = ['KIN_CRAG_V2_ROOT', 'KIN_WRAP_CLI_ROOT', 'KIN_KERNEL_BIN']
@@ -991,6 +992,38 @@ test('CRAG cache keeps several releases and switches between them without downlo
   assert.equal(fs.existsSync(second), false)
   assert.equal(fs.existsSync(first), true)
   assert.equal(listKernelReleases(root, 'crag').releases.length, 3)
+})
+
+test('dedicated payload upgrade replaces the entire selected tree and keeps the other architecture', async (t) => {
+  const dest = fixture(t)
+  const old = seedEncryptedPackage(dest, { arch: 'arm64', claudeVersion: '2.1.337' })
+  const other = seedEncryptedPackage(dest, { arch: 'amd64' })
+  const supplier = seedEncryptedPackage(fixture(t), { arch: 'arm64', softwareVersion: '6.0.39', claudeVersion: '2.1.348' })
+  const pkg = JSON.parse(fs.readFileSync(path.join(supplier, 'manifest.json')))
+  const assets = new Map()
+  function pin(rel, bytes) {
+    const asset = rel.replaceAll('/', '-')
+    assets.set(asset, bytes)
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    return { path: `share/crag/kernels/v2/arm64/${rel}`, asset, size: bytes.length, sha256 }
+  }
+  const files = ['manifest.json', ...Object.keys(pkg.sha256)].map((rel) =>
+    pin(rel, fs.readFileSync(path.join(supplier, rel))),
+  )
+  const tar = pin('crag-v2-licensed-arm64.tar.gz', archive(supplier))
+  files.push({ ...tar, path: `dist/${tar.asset}` })
+  const manifest = path.join(dest, 'payload.json')
+  fs.writeFileSync(manifest, JSON.stringify({
+    release: 'fixture', crag_release: 'payload-2026.12.19-crag-6.0.39', files,
+    crag_authorization: { issuer_public_key_id: pkg.authorization.public_key_id, payload_key_id: pkg.payload.key_id },
+  }))
+  await runFetchPayload(['--manifest', manifest, '--dest', dest, '--skip-os', '--crag-arch', 'arm64'], {
+    fetchImpl: async (url) => new Response(assets.get(path.basename(url))),
+  })
+  assert.equal(fs.existsSync(path.join(old, 'claude-code-2.1.337')), false)
+  assert.equal(fs.existsSync(path.join(old, 'claude-code-2.1.348/claude')), true)
+  assert.equal(fs.existsSync(path.join(other, 'manifest.json')), true)
+  assert.equal(describeKernelCatalog(dest, { platform: 'linux', arch: 'arm64' })[1].ready, true)
 })
 
 test('Linux ARM64 pulls and stages native CRAG despite an amd64 Docker default and stale wrap ELF', async (t) => {

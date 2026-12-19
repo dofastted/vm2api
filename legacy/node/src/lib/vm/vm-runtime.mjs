@@ -92,6 +92,7 @@ import {
 import { slotMemory, slotDockerCpus, memoryMiB } from './machine-spec.mjs'
 import { isHeadlessBridgeSlot, slotCreationLimits } from './slot-capacity.mjs'
 import {
+  checkSharedStorePath,
   CUSTOM_OS_ASSETS_GUEST_DIR,
   CUSTOM_OS_BRIDGE_TMPFS_DIR,
   CUSTOM_OS_BRIDGE_TMPFS_OPTS,
@@ -216,8 +217,7 @@ function imagePlatform(stdout) {
 }
 
 function guestPlatform(nativeCrag) {
-  if (nativeCrag) return ['--platform', 'linux/arm64']
-  return (process.platform === 'linux' && process.arch === 'arm64') || process.env.DOCKER_DEFAULT_PLATFORM ? ['--platform', 'linux/amd64'] : []
+  return ['--platform', nativeCrag ? 'linux/arm64' : 'linux/amd64']
 }
 
 /**
@@ -229,29 +229,31 @@ export async function ensureSlotImage(kernel, { run = shAsync, projectRoot, runt
   const kvm = runtime === 'kvm' || runtime === RUNTIME_KVM
   const platform = guestPlatform(nativeCrag)
   const image = kvm ? kvmImageForKernel(kernel) : dockerGuestImage(kernel, nativeCrag)
-  if ((await run(['docker', 'pull', ...platform, image], { timeout: 300_000 })).ok) return { ok: true, action: 'pulled', image }
-  const cached = await run(['docker', 'image', 'inspect', image], { timeout: 10_000 })
-  if (cached.ok && (!platform.length || imagePlatform(cached.stdout) === platform[1]))
-    return { ok: true, action: 'present', image }
+  const matchesPlatform = async () => {
+    const cached = await run(['docker', 'image', 'inspect', image], { timeout: 10_000 })
+    return cached.ok && imagePlatform(cached.stdout) === platform[1]
+  }
+  const pulled = await run(['docker', 'pull', ...platform, image], { timeout: 300_000 })
+  if (await matchesPlatform()) return { ok: true, action: pulled.ok ? 'pulled' : 'present', image }
+  const build = async (args) => {
+    const built = await run(['docker', 'build', ...platform, '-t', image, ...args], { timeout: 900_000 })
+    if (!built.ok) return { ok: false, error: built.stderr || `docker build ${image} failed` }
+    if (!(await matchesPlatform())) return { ok: false, error: `guest image ${image} unavailable for ${platform[1]}` }
+    return { ok: true, action: 'built', image }
+  }
   if (kvm) {
     const dir = path.join(projectRoot || MODULE_ROOT, KVM_BUILD_DIR)
     if (!fs.existsSync(path.join(dir, 'Dockerfile'))) {
       return { ok: false, error: `guest image ${image} not available and no build context at ${dir}` }
     }
     const cloud = (OS_CATALOG[kernel] || OS_CATALOG['ubuntu-24.04']).kvm?.cloud_image || ''
-    const built = await run(['docker', 'build', ...platform, '-t', image, '--build-arg', `CLOUD_IMAGE_URL=${cloud}`, dir], {
-      timeout: 900_000,
-    })
-    if (!built.ok) return { ok: false, error: built.stderr || `docker build ${image} failed` }
-    return { ok: true, action: 'built', image }
+    return build(['--build-arg', `CLOUD_IMAGE_URL=${cloud}`, dir])
   }
   const dir = path.join(projectRoot || MODULE_ROOT, 'docker', 'kin-os', buildDirForKernel(kernel))
   if (!fs.existsSync(path.join(dir, 'Dockerfile'))) {
     return { ok: false, error: `guest image ${image} not available and no build context at ${dir}` }
   }
-  const built = await run(['docker', 'build', ...platform, '-t', image, dir], { timeout: 900_000 })
-  if (!built.ok) return { ok: false, error: built.stderr || `docker build ${image} failed` }
-  return { ok: true, action: 'built', image }
+  return build([dir])
 }
 
 export function parseVmIndex(value) {
@@ -1401,6 +1403,7 @@ export function syncSharedStoreGuestBins(
     ['kin-worker', resolvedWorker],
   ]
   const binDir = path.join(storeHost, 'bin')
+  for (const [name] of candidates) checkSharedStorePath(storeHost, ['bin'], name)
   const synced = []
   const present = []
   for (const [name, srcPath] of candidates) {
@@ -1421,7 +1424,7 @@ export function syncSharedStoreGuestBins(
     if (!upToDate) {
       const tmp = path.join(binDir, `.${name}.tmp.${crypto.randomBytes(4).toString('hex')}`)
       try {
-        fs.copyFileSync(target, tmp)
+        fs.copyFileSync(target, tmp, fs.constants.COPYFILE_EXCL)
         if (process.platform !== 'win32') fs.chmodSync(tmp, 0o555)
         fs.renameSync(tmp, dest)
         if (process.platform !== 'win32') fs.chmodSync(dest, 0o555)
@@ -2148,7 +2151,8 @@ async function startVmRuntimeAdmitted(
   }
   if (replaceContainer || !existing) {
     if (pinnedKvmImage) {
-      if (!sh(['docker', 'image', 'inspect', pinnedKvmImage], { timeout: 15_000 }).ok)
+      const pinned = sh(['docker', 'image', 'inspect', pinnedKvmImage], { timeout: 15_000 })
+      if (!pinned.ok || imagePlatform(pinned.stdout) !== 'linux/amd64')
         return { ok: false, code: 'kvm_pinned_image_missing', error: '槽位锁定的基础镜像不存在' }
     } else {
       const img = await ensureSlotImage(kernel, { projectRoot, runtime: runtimeKind(vm), nativeCrag })

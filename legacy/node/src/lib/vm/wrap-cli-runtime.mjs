@@ -31,6 +31,7 @@ export { CRAG_CLAUDE_VERSION, resolveManifestClaudePath } from './slot-engine.mj
 import { checkCragLicense, decodeLicenseBytes } from './crag-license.mjs'
 import { isValidVmId, listVmRecordFiles } from './vm-file.mjs'
 import {
+  checkSharedStorePath,
   isCragDebian13Kernel,
   isCustomKvmMode,
   isCustomOsRuntimeMode,
@@ -1284,7 +1285,7 @@ function pruneSharedStoreClaudeVersions(claudeDir, protectedVersions, retainCoun
     }
     try {
       const binPath = path.join(row.dir, 'claude')
-      if (process.platform !== 'win32' && fs.existsSync(binPath)) {
+      if (process.platform !== 'win32' && fs.lstatSync(binPath, { throwIfNoEntry: false })?.isFile()) {
         fs.chmodSync(binPath, 0o600)
       }
       fs.rmSync(row.dir, { recursive: true, force: true })
@@ -1357,7 +1358,7 @@ function syncSharedStoreClaude(storeHost, srcDir, verified, { retainCount = DEFA
       fs.mkdirSync(targetDir, { recursive: true, mode: 0o755 })
       if (process.platform !== 'win32') fs.chmodSync(targetDir, 0o755)
       tmpBin = path.join(targetDir, `.claude.tmp-${crypto.randomBytes(6).toString('hex')}`)
-      fs.copyFileSync(srcClaude, tmpBin)
+      fs.copyFileSync(srcClaude, tmpBin, fs.constants.COPYFILE_EXCL)
       if (process.platform !== 'win32') fs.chmodSync(tmpBin, 0o555)
       fs.renameSync(tmpBin, targetBin)
       tmpBin = ''
@@ -1541,16 +1542,18 @@ export function syncSharedStoreCrag(
   } = {},
 ) {
   const storeHost = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir, storeArch: arch })
-  if (arch === 'arm64' && fs.lstatSync(storeHost, { throwIfNoEntry: false })?.isSymbolicLink()) {
-    return { ok: false, code: 'shared_store_arch_mismatch', error: 'Invalid ARM64 store root' }
-  }
   if (!storeHost) {
     if (requireStore) {
       return { ok: false, code: 'shared_store_missing', error: 'shared store root directory is missing' }
     }
     return { ok: true, skipped: true, changed: false, dir: '', version: '' }
   }
-  const storeExists = fs.existsSync(storeHost)
+  const storeStat = fs.lstatSync(storeHost, { throwIfNoEntry: false })
+  if (storeStat?.isSymbolicLink()) {
+    const code = arch === 'arm64' ? 'shared_store_arch_mismatch' : 'shared_store_symlink_rejected'
+    return { ok: false, code, error: 'Invalid shared store root' }
+  }
+  const storeExists = !!storeStat
   if (!storeExists && !createIfMissing) {
     if (requireStore) {
       return { ok: false, code: 'shared_store_missing', error: 'shared store root directory is missing' }
@@ -1575,20 +1578,31 @@ export function syncSharedStoreCrag(
   const verified = verifyCragV2Tree(src, { ...verifyOpts, allowPreviousClaude })
   if (!verified.ok) return verified
 
-  if (!storeExists && createIfMissing) {
-    try {
+  const srcManifestPath = path.join(src, 'manifest.json')
+  const manifestSha = crypto.createHash('sha256').update(fs.readFileSync(srcManifestPath)).digest('hex')
+  const rawVer = String(verified.manifest?.software_version || verified.manifest?.version || 'v2').trim()
+  const baseVersion = SAFE_STORE_CRAG_VERSION_RE.test(rawVer) ? rawVer : 'v2'
+  const sha8 = manifestSha.slice(0, 8)
+  const candidates = [baseVersion, `${baseVersion}-${sha8}`]
+  try {
+    if (arch === 'arm64') checkSharedStorePath(path.dirname(storeHost), ['arm64'])
+    checkSharedStorePath(storeHost, ['claude', 'versions', verified.claudeVersion], 'claude')
+  } catch (error) {
+    return { ok: false, code: error.code || 'crag_v2_store_claude_sync_failed', error: String(error.message) }
+  }
+  try {
+    for (const candidate of candidates) checkSharedStorePath(storeHost, ['crag', 'versions', candidate])
+    if (!storeExists && createIfMissing) {
       fs.mkdirSync(storeHost, { recursive: true, mode: 0o755 })
       if (process.platform !== 'win32') fs.chmodSync(storeHost, 0o755)
-    } catch (error) {
-      return { ok: false, code: 'crag_v2_store_sync_failed', error: String(error?.message || error) }
     }
+  } catch (error) {
+    return { ok: false, code: error.code || 'crag_v2_store_sync_failed', error: String(error?.message || error) }
   }
 
   const claudeSync = syncSharedStoreClaude(storeHost, src, verified, { retainCount })
   if (!claudeSync.ok) return claudeSync
 
-  const srcManifestPath = path.join(src, 'manifest.json')
-  const manifestSha = crypto.createHash('sha256').update(fs.readFileSync(srcManifestPath)).digest('hex')
   const cragDir = path.join(storeHost, 'crag')
   const versionsDir = path.join(cragDir, 'versions')
   const currentLink = path.join(cragDir, 'current')
@@ -1619,9 +1633,6 @@ export function syncSharedStoreCrag(
     }
   }
 
-  const rawVer = String(verified.manifest?.software_version || verified.manifest?.version || 'v2').trim()
-  const baseVersion = SAFE_STORE_CRAG_VERSION_RE.test(rawVer) ? rawVer : 'v2'
-  const sha8 = manifestSha.slice(0, 8)
   const matchesVerifiedDir = (dir) => {
     try {
       const st = fs.lstatSync(dir)
@@ -1635,7 +1646,6 @@ export function syncSharedStoreCrag(
   let targetName = ''
   let reuseExisting = false
   try {
-    const candidates = [baseVersion, `${baseVersion}-${sha8}`]
     for (const candidate of candidates) {
       if (matchesVerifiedDir(path.join(versionsDir, candidate))) {
         targetName = candidate
@@ -1798,7 +1808,7 @@ function writeCragV2Wrapper(destDir) {
   }
 }
 
-function missingCragPackageResult(projectRoot, slotArch) {
+export function missingCragPackageResult(projectRoot, slotArch) {
   if (slotArch && slotArch !== 'amd64') {
     try {
       if (cragV2PackageRoot(projectRoot, 'amd64')) {

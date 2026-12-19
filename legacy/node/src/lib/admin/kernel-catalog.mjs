@@ -13,6 +13,7 @@ import {
   describeKernelPayload,
   hasCustomKernelOverride,
   inspectLinuxAmd64Elf,
+  missingCragPackageResult,
   verifyCragV2Tree,
   wrapCliTemplateDir,
   WRAP_KERNEL_BIN,
@@ -718,7 +719,8 @@ function verifiedPackage(root, arch = cragV2Arch(), extraVerifyOpts = null) {
   try {
     const before = fingerprint(root)
     const cached = verificationCache.get(key)
-    if (cached?.fingerprint === before) return cached.result
+    // The external Claude store is outside the package fingerprint.
+    if (!allowUnbundled && cached?.fingerprint === before) return cached.result
     verificationCache.delete(key)
     const result = verifyCragV2Tree(root, {
       arch,
@@ -827,11 +829,12 @@ export function describeKernelCatalog(projectRoot, runtimeOptions) {
   }
   let crag
   try {
-    const cragArch = archFor(projectRoot, 'crag', runtimeOptions)
+    const cragArch = runtimeOptions?.slotArch ?? archFor(projectRoot, 'crag', runtimeOptions)
+    if (!['amd64', 'arm64'].includes(cragArch)) throw coded('crag_v2_arch_mismatch', '不支持此 CRAG 架构')
     const root = cragV2PackageRoot(projectRoot, cragArch)
     const verified = root
       ? verifiedPackage(root, cragArch, runtimeOptions)
-      : { ok: false, code: 'crag_v2_package_missing' }
+      : missingCragPackageResult(projectRoot, cragArch)
     const release = root ? selectedReleaseInfo(projectRoot, 'crag', root, cragArch) : {}
     if (verified.ok && !release.payload_tag) {
       const manifestSha256 = crypto
