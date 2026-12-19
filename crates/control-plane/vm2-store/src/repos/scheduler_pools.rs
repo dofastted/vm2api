@@ -1578,7 +1578,7 @@ impl SchedulerPoolsRepo {
             "INSERT INTO scheduler_sticky_bindings (scope_kind, pool_id, model_family, identity_id, node_type, node_id, \
              machine_id, stood_in, bound_at_ms, last_seen_ms, expires_at_ms, hits, generation) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
-             ON CONFLICT (scope_kind, pool_id, model_family, identity_id) DO UPDATE SET \
+             ON CONFLICT (scope_kind, pool_id, model_family, identity_id, api_key_id) DO UPDATE SET \
              node_type = excluded.node_type, node_id = excluded.node_id, \
              machine_id = COALESCE(excluded.machine_id, scheduler_sticky_bindings.machine_id), \
              stood_in = excluded.stood_in, bound_at_ms = excluded.bound_at_ms, last_seen_ms = excluded.last_seen_ms, \
@@ -1629,7 +1629,7 @@ impl SchedulerPoolsRepo {
         let c = self.store.db().write().await?;
         Ok(c
             .execute(
-                "DELETE FROM scheduler_sticky_bindings WHERE scope_kind = $1 AND pool_id = $2 AND model_family = $3 AND identity_id = $4",
+                "DELETE FROM scheduler_sticky_bindings WHERE scope_kind = $1 AND pool_id = $2 AND model_family = $3 AND identity_id = $4 AND api_key_id = ''",
                 &[&scope_kind, &pool_id, &model_family, &identity_id],
             )
             .await?

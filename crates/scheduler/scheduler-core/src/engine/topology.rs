@@ -696,7 +696,7 @@ impl SchedulerEngine {
                     );
                     self.record_node_recent_session(
                         &binding.node_key,
-                        &binding.identity_id,
+                        &key,
                         binding.machine_id.as_deref(),
                         stick.last_seen_ms,
                         stick.expires_at_ms,

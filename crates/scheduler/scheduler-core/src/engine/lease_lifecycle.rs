@@ -432,7 +432,7 @@ impl SchedulerEngine {
                 );
                 self.record_node_recent_session(
                     &pinned_node,
-                    &s_key.session_id,
+                    &s_key,
                     lease_snapshot.machine_id.as_deref(),
                     now,
                     expires_at_ms,
@@ -440,7 +440,7 @@ impl SchedulerEngine {
                 if let Some(sn) = stand_in_node.as_ref() {
                     self.record_node_recent_session(
                         sn,
-                        &s_key.session_id,
+                        &s_key,
                         lease_snapshot.machine_id.as_deref(),
                         now,
                         expires_at_ms,

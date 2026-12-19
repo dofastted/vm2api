@@ -97,6 +97,7 @@ impl DirtyDeltaRing {
 
     pub fn record_sticky_upsert(&self, dto: StickyBindingDto) {
         let key = StickyDeleteKeyDto {
+            api_key_id: dto.api_key_id.clone(),
             scope_kind: dto.scope_kind,
             pool_id: dto.pool_id.clone(),
             model_family: dto.model_family,

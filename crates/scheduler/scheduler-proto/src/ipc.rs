@@ -62,6 +62,8 @@ pub struct StickyBindingDto {
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct StickyDeleteKeyDto {
+    #[serde(default, skip_serializing_if = "CompactString::is_empty")]
+    pub api_key_id: CompactString,
     pub scope_kind: StickyScopeKind,
     pub pool_id: PoolId,
     pub model_family: ModelFamily,

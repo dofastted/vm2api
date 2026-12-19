@@ -50,18 +50,18 @@ impl SchedulerEngine {
     pub(super) fn record_node_recent_session(
         &self,
         node_key: &NodeKey,
-        session_id: &str,
+        key: &ScopedSessionKey,
         machine_id: Option<&str>,
         last_seen_ms: u64,
         expires_at_ms: u64,
     ) {
-        if session_id.is_empty() {
+        if key.session_id.is_empty() {
             return;
         }
         if let Some(rt) = self.nodes.get(node_key) {
             let mut st = rt.inner.lock();
             st.record_recent_session(
-                session_id,
+                key,
                 machine_id,
                 last_seen_ms,
                 expires_at_ms,
@@ -97,14 +97,14 @@ impl SchedulerEngine {
         }
     }
 
-    pub(super) fn remove_node_recent_session(&self, node_key: &NodeKey, session_id: &str) {
-        if session_id.is_empty() {
+    pub(super) fn remove_node_recent_session(&self, node_key: &NodeKey, key: &ScopedSessionKey) {
+        if key.session_id.is_empty() {
             return;
         }
         if let Some(rt) = self.nodes.get(node_key) {
             let mut st = rt.inner.lock();
-            st.remove_recent_session(session_id, &rt.fast);
-            if st.remove_held_seats_for_session_id(session_id) {
+            st.remove_recent_session(key, &rt.fast);
+            if st.remove_held_seat(key) {
                 st.sync_fast(&rt.fast);
             }
         }
@@ -223,7 +223,7 @@ impl SchedulerEngine {
                 }
             }
             if let Some(dto) = cleared_dto {
-                self.remove_node_recent_session(node_key, &k.session_id);
+                self.remove_node_recent_session(node_key, &k);
                 self.delta_ring.record_sticky_upsert(dto);
             }
         }
@@ -246,11 +246,12 @@ impl SchedulerEngine {
                 .remove_if(&k, |_, v| v.pinned_node == *node_key)
             {
                 self.remove_node_held_seat(&removed_v.pinned_node, &removed_k);
-                self.remove_node_recent_session(&removed_v.pinned_node, &removed_k.session_id);
+                self.remove_node_recent_session(&removed_v.pinned_node, &removed_k);
                 if let Some(sn) = removed_v.stand_in_node.as_ref() {
-                    self.remove_node_recent_session(sn, &removed_k.session_id);
+                    self.remove_node_recent_session(sn, &removed_k);
                 }
                 self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                    api_key_id: removed_k.api_key_id.clone(),
                     scope_kind: StickyScopeKind::Session,
                     pool_id: removed_k.pool_id.clone(),
                     model_family: removed_k.model_family,
@@ -293,6 +294,7 @@ impl SchedulerEngine {
                 .is_some()
             {
                 self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                    api_key_id: CompactString::default(),
                     scope_kind: StickyScopeKind::Machine,
                     pool_id: k.pool_id,
                     model_family: k.model_family,
@@ -340,11 +342,12 @@ impl SchedulerEngine {
             .session_sticks
             .remove_if(session_key, |_, v| v.pinned_node == *node_key)
         {
-            self.remove_node_recent_session(node_key, &session_key.session_id);
+            self.remove_node_recent_session(node_key, session_key);
             if let Some(sn) = removed_v.stand_in_node.as_ref() {
-                self.remove_node_recent_session(sn, &session_key.session_id);
+                self.remove_node_recent_session(sn, session_key);
             }
             self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                api_key_id: session_key.api_key_id.clone(),
                 scope_kind: StickyScopeKind::Session,
                 pool_id: session_key.pool_id.clone(),
                 model_family: session_key.model_family,
@@ -365,11 +368,12 @@ impl SchedulerEngine {
             // Preserve `session_latest_stick` (matching `unbind_sticks_matching`) so the replacement
             // attempt & subsequent turns still see `prior_node_key` and monotonic `sticky_generation`.
             self.remove_node_held_seat(node_key, session_key);
-            self.remove_node_recent_session(node_key, &session_key.session_id);
+            self.remove_node_recent_session(node_key, session_key);
             if let Some(sn) = removed_v.stand_in_node.as_ref() {
-                self.remove_node_recent_session(sn, &session_key.session_id);
+                self.remove_node_recent_session(sn, session_key);
             }
             self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                api_key_id: session_key.api_key_id.clone(),
                 scope_kind: StickyScopeKind::Session,
                 pool_id: session_key.pool_id.clone(),
                 model_family: session_key.model_family,
@@ -722,12 +726,13 @@ impl SchedulerEngine {
                     );
                     self.session_latest_stick
                         .remove_if(&idx_key, |_, v| v.pool_id == removed_k.pool_id);
-                    self.remove_node_recent_session(&removed_v.pinned_node, &removed_k.session_id);
+                    self.remove_node_recent_session(&removed_v.pinned_node, &removed_k);
                     if let Some(sn) = removed_v.stand_in_node.as_ref() {
-                        self.remove_node_recent_session(sn, &removed_k.session_id);
+                        self.remove_node_recent_session(sn, &removed_k);
                     }
                     self.session_escape_cooldowns.remove(&removed_k);
                     self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                        api_key_id: removed_k.api_key_id.clone(),
                         scope_kind: StickyScopeKind::Session,
                         pool_id: removed_k.pool_id,
                         model_family: removed_k.model_family,
@@ -807,6 +812,7 @@ impl SchedulerEngine {
                 if self.machine_sticks.remove(&k).is_some() {
                     deleted += 1;
                     self.delta_ring.record_sticky_delete(StickyDeleteKeyDto {
+                        api_key_id: CompactString::default(),
                         scope_kind: StickyScopeKind::Machine,
                         pool_id: k.pool_id,
                         model_family: k.model_family,

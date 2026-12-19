@@ -63,3 +63,48 @@ async fn grandchildren_charge_the_original_root() {
         assert_eq!((root.session_id.as_str(), root.subagents_running), ("P", 2));
     }
 }
+
+async fn turn(engine: &SchedulerEngine, req: AcquireRequest, outcome: ReleaseOutcome) -> NodeKey {
+    let lease = engine.acquire(req).await.unwrap();
+    assert!(engine.commit(scheduler_proto::CommitRequest { lease_id: lease.lease_id.clone() }).committed);
+    assert!(engine.release(ReleaseRequest { lease_id: lease.lease_id, outcome, ..Default::default() }).released);
+    lease.selected_node.node_key
+}
+
+fn restart(engine: &SchedulerEngine, mut boot: BootstrapRequest) -> SchedulerEngine {
+    boot.active_sticky_bindings = engine.drain_persistence(DrainRequest::default()).unwrap().sticky_upserts;
+    let next = SchedulerEngine::new(EngineOptions::default());
+    next.bootstrap(boot);
+    next
+}
+
+#[tokio::test]
+async fn same_name_callers_drain_and_restart_independently() {
+    for (outcome, held) in [(ReleaseOutcome::Ok, 2), (ReleaseOutcome::Aborted, 1)] {
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        engine.bootstrap(boot(3));
+        turn(&engine, request("A", "P", None), ReleaseOutcome::Ok).await;
+        turn(&engine, request("B", "P", None), outcome).await;
+        assert_eq!(engine.live_snapshot().nodes[0].held_sessions, held);
+        assert_eq!(restart(&engine, boot(3)).live_snapshot().nodes[0].held_sessions, held);
+    }
+}
+
+#[tokio::test]
+async fn overloaded_turn_unbinds_only_its_caller() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(boot(3));
+    for (caller, sid) in [("A", "Q"), ("A", "P"), ("B", "P")] {
+        turn(&engine, request(caller, sid, None), ReleaseOutcome::Ok).await;
+    }
+    assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 3);
+    let mut req = request("B", "P", None);
+    req.request_id = "overload".into();
+    let lease = engine.acquire(req).await.unwrap();
+    engine.release(ReleaseRequest {
+        lease_id: lease.lease_id, outcome: ReleaseOutcome::Error, http_status: Some(529),
+        error_class: Some(scheduler_proto::ErrorClass::Overloaded529), ..Default::default()
+    });
+    assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 2);
+    assert_eq!(restart(&engine, boot(3)).live_snapshot().nodes[0].held_sessions, 2);
+}

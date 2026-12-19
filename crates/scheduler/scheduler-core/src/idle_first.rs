@@ -45,12 +45,12 @@ fn is_cache_slot_node(nt: NodeType) -> bool {
 }
 
 fn same_conversation_id(
-    sid: &str,
+    key: &ScopedSessionKey,
     own: &ScopedSessionKey,
     parent: Option<&ScopedSessionKey>,
 ) -> bool {
-    (!own.session_id.is_empty() && sid == own.session_id.as_str())
-        || parent.is_some_and(|p| !p.session_id.is_empty() && sid == p.session_id.as_str())
+    (!own.session_id.is_empty() && key == own)
+        || parent.is_some_and(|p| !p.session_id.is_empty() && key == p)
 }
 
 /// Compute per-candidate foreign occupancy in O(N_candidates) with ZERO `session_sticks` scan.
@@ -110,7 +110,7 @@ pub fn compute(
                 .active_sessions
                 .iter()
                 .filter(|(k, _)| {
-                    same_conversation_id(k.session_id.as_str(), own, parent)
+                    same_conversation_id(k, own, parent)
                         || own_mid.is_some_and(|m| {
                             st.active_session_machines
                                 .get(*k)
@@ -126,7 +126,7 @@ pub fn compute(
         }
 
         let has_foreign_recent = st.recent_sessions.iter().any(|slot| {
-            !same_conversation_id(slot.session_id.as_str(), own, parent)
+            !same_conversation_id(&slot.key, own, parent)
                 && own_mid.is_none_or(|m| slot.machine_id.as_deref() != Some(m))
                 && now_ms <= slot.expires_at_ms
                 && now_ms.saturating_sub(slot.last_seen_ms) <= window_ms

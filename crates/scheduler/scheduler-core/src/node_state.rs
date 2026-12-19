@@ -85,7 +85,7 @@ pub struct ModelCooldownEntry {
 
 #[derive(Clone, Debug)]
 pub struct RecentStickSlot {
-    pub session_id: CompactString,
+    pub key: ScopedSessionKey,
     pub machine_id: Option<CompactString>,
     pub last_seen_ms: u64,
     pub expires_at_ms: u64,
@@ -841,13 +841,13 @@ impl NodeMutable {
     /// Record a live sticky session sighting in O(1) bounded top-4 recent slots.
     pub fn record_recent_session(
         &mut self,
-        session_id: &str,
+        key: &ScopedSessionKey,
         machine_id: Option<&str>,
         last_seen_ms: u64,
         expires_at_ms: u64,
         fast: &AtomicNodeFast,
     ) {
-        if session_id.is_empty() {
+        if key.session_id.is_empty() {
             return;
         }
         let mid = machine_id
@@ -856,7 +856,7 @@ impl NodeMutable {
         if let Some(slot) = self
             .recent_sessions
             .iter_mut()
-            .find(|s| s.session_id.as_str() == session_id)
+            .find(|s| s.key == *key)
         {
             if mid.is_some() {
                 slot.machine_id = mid;
@@ -865,7 +865,7 @@ impl NodeMutable {
             slot.expires_at_ms = expires_at_ms;
         } else if self.recent_sessions.len() < 4 {
             self.recent_sessions.push(RecentStickSlot {
-                session_id: CompactString::from(session_id),
+                key: key.clone(),
                 machine_id: mid,
                 last_seen_ms,
                 expires_at_ms,
@@ -878,7 +878,7 @@ impl NodeMutable {
         {
             if last_seen_ms >= min_slot.last_seen_ms {
                 self.recent_sessions[min_idx] = RecentStickSlot {
-                    session_id: CompactString::from(session_id),
+                    key: key.clone(),
                     machine_id: mid,
                     last_seen_ms,
                     expires_at_ms,
@@ -898,11 +898,11 @@ impl NodeMutable {
             .store(soonest.unwrap_or(0), Ordering::Release);
     }
 
-    pub fn remove_recent_session(&mut self, session_id: &str, fast: &AtomicNodeFast) {
+    pub fn remove_recent_session(&mut self, key: &ScopedSessionKey, fast: &AtomicNodeFast) {
         if let Some(pos) = self
             .recent_sessions
             .iter()
-            .position(|s| s.session_id.as_str() == session_id)
+            .position(|s| s.key == *key)
         {
             self.recent_sessions.swap_remove(pos);
             let max_recent = self
@@ -914,7 +914,7 @@ impl NodeMutable {
             fast.last_recent_session_ms
                 .store(max_recent, Ordering::Release);
         }
-        self.remove_codex_recent_session(session_id);
+        self.codex_recent_sessions.remove(key);
     }
 
     pub fn record_codex_recent_session(
@@ -1437,16 +1437,6 @@ impl NodeMutable {
 
     pub fn remove_held_seat(&mut self, session_key: &ScopedSessionKey) -> bool {
         self.held_seats.remove(session_key).is_some()
-    }
-
-    pub fn remove_held_seats_for_session_id(&mut self, session_id: &str) -> bool {
-        if session_id.is_empty() || self.held_seats.is_empty() {
-            return false;
-        }
-        let before = self.held_seats.len();
-        self.held_seats
-            .retain(|k, _| k.session_id.as_str() != session_id);
-        self.held_seats.len() != before
     }
 
     pub fn has_online_root(&self, key: &ScopedSessionKey) -> bool {

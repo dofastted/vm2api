@@ -371,7 +371,7 @@ impl SchedulerPersistenceStore {
 
         // Deduplicate by primary key (last-write-wins) to prevent PG SQLSTATE 21000 on UNNEST.
         let mut sticky_map: HashMap<
-            (StickyScopeKind, String, ModelFamily, String),
+            (StickyScopeKind, String, ModelFamily, String, String),
             StickyBindingDto,
         > = HashMap::with_capacity(batch.sticky_upserts.len());
         for s in &batch.sticky_upserts {
@@ -381,6 +381,7 @@ impl SchedulerPersistenceStore {
                     s.pool_id.to_string(),
                     s.model_family,
                     s.identity_id.to_string(),
+                    s.api_key_id.to_string(),
                 ),
                 s.clone(),
             );
@@ -550,13 +551,12 @@ impl SchedulerPersistenceStore {
                             $8::integer[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[],
                             $14::boolean[], $15::bigint[], $16::text[]
                          )
-                         ON CONFLICT (scope_kind, pool_id, model_family, identity_id) DO UPDATE SET
+                         ON CONFLICT (scope_kind, pool_id, model_family, identity_id, api_key_id) DO UPDATE SET
                             node_type = EXCLUDED.node_type,
                             node_id = EXCLUDED.node_id,
                             machine_id = COALESCE(EXCLUDED.machine_id, scheduler_sticky_bindings.machine_id),
                             is_primary = EXCLUDED.is_primary,
                             idle_since_ms = EXCLUDED.idle_since_ms,
-                            api_key_id = EXCLUDED.api_key_id,
                             stood_in = EXCLUDED.stood_in,
                             bound_at_ms = EXCLUDED.bound_at_ms,
                             last_seen_ms = EXCLUDED.last_seen_ms,
@@ -601,15 +601,16 @@ impl SchedulerPersistenceStore {
                         .iter()
                         .map(|d| d.identity_id.to_string())
                         .collect();
+                    let key_ids: Vec<_> = sticky_deletes.iter().map(|d| d.api_key_id.as_str()).collect();
                     tx.execute(
                         "DELETE FROM scheduler_sticky_bindings AS t
-                         USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[])
-                           AS d(scope_kind, pool_id, model_family, identity_id)
+                         USING UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
+                           AS d(scope_kind, pool_id, model_family, identity_id, api_key_id)
                          WHERE t.scope_kind = d.scope_kind
                            AND t.pool_id = d.pool_id
                            AND t.model_family = d.model_family
-                           AND t.identity_id = d.identity_id",
-                        &[&scope_kinds, &pool_ids, &model_families, &identity_ids],
+                           AND t.identity_id = d.identity_id AND t.api_key_id = d.api_key_id",
+                        &[&scope_kinds, &pool_ids, &model_families, &identity_ids, &key_ids],
                     )
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
