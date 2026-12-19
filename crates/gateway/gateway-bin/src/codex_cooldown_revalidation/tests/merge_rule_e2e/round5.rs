@@ -149,7 +149,7 @@ pub(super) async fn merge_row(
     if let Some(store) = pg {
         let _ = store
             .codex_slot_runtime()
-            .merge_with("vm-test", merge)
+            .merge_with("vm-test", &scheduler_proto::CodexGrant::default(), merge)
             .await
             .unwrap()
             .into_parts();
@@ -294,6 +294,7 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
                 let old = matches!(event, OldFrame);
                 let owner = if old { &previous } else { &vm };
                 let mut frame = extract_codex_runtime_persist_event(
+                    &scheduler_proto::CodexGrant::default(),
                     "vm-test",
                     status,
                     &headers,
@@ -301,14 +302,14 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
                     if old { now - 2000 } else { now },
                 )
                 .unwrap();
-                frame.account_key =
+                frame.grant.account_key =
                     vm2_schedcfg::codex::resolve_codex_account_session_key(owner).into();
                 let mut frames = Vec::new();
                 if matches!(event, TiedPassive) {
                     let opening = codex_rate_limit_headers("31", "41");
                     push_traffic_headers(&engine, &opening);
                     let mut first = passive_event(&opening, now);
-                    first.account_key = frame.account_key.clone();
+                    first.grant.account_key = frame.grant.account_key.clone();
                     frames.push(first);
                 }
                 if !old && status.is_success() {
@@ -914,7 +915,7 @@ async fn literal_single_passive_tie() {
     let headers = codex_rate_limit_headers("100", "42");
     push_traffic_headers(&engine, &headers);
     let mut frame = passive_event(&headers, CLOCK_T0);
-    frame.account_key = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm).into();
+    frame.grant.account_key = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm).into();
     let read_row = |row: &Option<CodexSlotRuntimeRecord>| {
         row.as_ref().map(|r| serde_json::to_value(r).unwrap())
     };
@@ -1071,6 +1072,7 @@ fn late_credits_preserve_limit_error_and_watermark() {
         CLOCK_T0 - 2000,
     );
     let limit = extract_codex_runtime_persist_event(
+        &scheduler_proto::CodexGrant::default(),
         "vm-test",
         http::StatusCode::TOO_MANY_REQUESTS,
         &http::HeaderMap::new(),

@@ -1405,10 +1405,9 @@ impl GatewaySlotCredRuntime {
         }
 
         let store = Vm2Store::from_gateway(&self.gateway_store);
-        let owner = scheduler_proto::codex_quota::quota_account(&grant.account_key);
         match store
             .codex_slot_runtime()
-            .set_refresh_error(vm_id, "oauth_revoked", &now_iso, owner)
+            .set_refresh_error(vm_id, "oauth_revoked", &now_iso, &grant)
             .await
         {
             Ok(c) => {
@@ -1571,7 +1570,7 @@ impl GatewaySlotCredRuntime {
                 CodexCredError::new(500, "vm_patch_failed", format!("更新槽位记录失败: {e}"))
             })?
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
-        self.sync_codex_slot_runtime_after_commit(vm_id, false, &now_iso)
+        self.sync_codex_slot_runtime_after_commit(vm_id, false, &now_iso, &account)
             .await;
         let _ = self.engine.unrest(UnrestRequest {
             node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
@@ -1604,13 +1603,14 @@ impl GatewaySlotCredRuntime {
         vm_id: &str,
         replace_credentials: bool,
         at_iso: &str,
+        grant: &scheduler_proto::CodexGrant,
     ) {
         let store = Vm2Store::from_gateway(&self.gateway_store);
         let repo = store.codex_slot_runtime();
         let res = if replace_credentials {
-            repo.delete(vm_id).await
+            repo.replace_grant(vm_id, grant).await
         } else {
-            repo.clear_refresh_error(vm_id, at_iso).await
+            repo.clear_refresh_error(vm_id, at_iso, grant).await
         };
         match res {
             Ok(committed) => {
@@ -2014,8 +2014,13 @@ impl GatewaySlotCredRuntime {
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
 
         let updated_val = to_serde(&JsValue::Object(updated));
-        self.sync_codex_slot_runtime_after_commit(vm_id, replace_credentials, &commit_iso)
-            .await;
+        self.sync_codex_slot_runtime_after_commit(
+            vm_id,
+            replace_credentials,
+            &commit_iso,
+            &refresh_grant(&updated_val),
+        )
+        .await;
 
         // Unrest `codex_vm:<id>` and reset credential-health state in SchedulerEngine.
         let node_key = NodeKey::from(format!("codex_vm:{vm_id}"));
@@ -3669,7 +3674,9 @@ pub(crate) mod tests {
                         id,
                         "oauth_revoked",
                         "2026-01-01T00:00:00.000Z",
-                        vm2_schedcfg::codex::chatgpt_id_key(owner).as_deref(),
+                        &refresh_grant(
+                            &json!({"codex":{"_token_version":2,"chatgpt_account_id":owner}}),
+                        ),
                     )
                     .await
                     .unwrap()

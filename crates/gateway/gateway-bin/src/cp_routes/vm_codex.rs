@@ -688,8 +688,14 @@ pub async fn refresh_codex_slot_tokens(
             })?;
         let outcome = shared_refresh_outcome(&cp.project_root, vm_id, ack.expires_at)?;
         verify_grant(&cp.vm_store, vm_id, &grant)?;
-        mirror_refreshed_codex_metadata_to(&cp.vm_store, Some(&cp.vm2_store), vm_id, &outcome)
-            .await?;
+        mirror_refreshed_codex_metadata_to(
+            &cp.vm_store,
+            Some(&cp.vm2_store),
+            vm_id,
+            &outcome,
+            &grant,
+        )
+        .await?;
         return Ok(outcome);
     }
     // Share the data plane's per-slot refresh mutex so concurrent panel probes/catalog syncs
@@ -775,7 +781,8 @@ async fn refresh_codex_slot_tokens_per_slot(
     )
     .await?;
     verify_grant(vm_store, vm_id, &grant)?;
-    persist_refreshed_codex_tokens_to(project_root, vm_store, vm2_store, vm_id, &outcome).await?;
+    persist_refreshed_codex_tokens_to(project_root, vm_store, vm2_store, vm_id, &outcome, &grant)
+        .await?;
     refresher.record_rotation(vm_id, &outcome.access_token);
     Ok(outcome)
 }
@@ -845,6 +852,7 @@ async fn persist_refreshed_codex_tokens_to(
     vm2_store: Option<&vm2_store::Store>,
     vm_id: &str,
     outcome: &RefreshOutcome,
+    grant: &scheduler_proto::CodexGrant,
 ) -> Result<(), (String, u16)> {
     let mut accounts = read_codex_accounts(project_root, vm_id);
     let (jwt_acct, jwt_email, jwt_plan, jwt_until) =
@@ -894,7 +902,7 @@ async fn persist_refreshed_codex_tokens_to(
         tracing::error!(vm_id = %vm_id, error = %e, "persisting refreshed codex tokens failed");
         return Err(("credential_write_failed".into(), 500));
     }
-    mirror_refreshed_codex_metadata_to(vm_store, vm2_store, vm_id, outcome).await
+    mirror_refreshed_codex_metadata_to(vm_store, vm2_store, vm_id, outcome, grant).await
 }
 
 /// `vm.codex` mirror of a refreshed credential (expiry, email, account, plan) — the credential
@@ -904,6 +912,7 @@ async fn mirror_refreshed_codex_metadata_to(
     vm2_store: Option<&vm2_store::Store>,
     vm_id: &str,
     outcome: &RefreshOutcome,
+    grant: &scheduler_proto::CodexGrant,
 ) -> Result<(), (String, u16)> {
     let (jwt_acct, jwt_email, jwt_plan, jwt_until) =
         decode_openai_jwt_claims(&outcome.access_token);
@@ -967,7 +976,7 @@ async fn mirror_refreshed_codex_metadata_to(
     if let Some(store) = vm2_store {
         match store
             .codex_slot_runtime()
-            .clear_refresh_error(vm_id, &now_iso)
+            .clear_refresh_error(vm_id, &now_iso, grant)
             .await
         {
             Ok(c) => {
@@ -1666,7 +1675,7 @@ async fn persist_quota_snapshot_and_runtime(
     let merged = cp
         .vm2_store
         .codex_slot_runtime()
-        .merge_with(vm_id, |existing| {
+        .merge_with(vm_id, &grant, |existing| {
             Some(probe_runtime_record(
                 vm_id,
                 Some(updated_vm_opt.as_ref().unwrap_or(&slot.vm)),
@@ -1789,12 +1798,7 @@ async fn mark_refresh_error(
     match cp
         .vm2_store
         .codex_slot_runtime()
-        .set_refresh_error(
-            vm_id,
-            code,
-            &now_iso,
-            scheduler_proto::codex_quota::quota_account(&grant.account_key),
-        )
+        .set_refresh_error(vm_id, code, &now_iso, grant)
         .await
     {
         Ok(committed) => {
@@ -3751,7 +3755,7 @@ mod tests {
             id_token: String::new(),
             expires_at: 0,
         };
-        mirror_refreshed_codex_metadata_to(&store, None, "vm-test", &outcome)
+        mirror_refreshed_codex_metadata_to(&store, None, "vm-test", &outcome, &Default::default())
             .await
             .unwrap();
         let vm = to_serde(&JsValue::Object(store.read("vm-test").unwrap().unwrap()));

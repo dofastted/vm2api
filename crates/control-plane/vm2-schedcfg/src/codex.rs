@@ -755,10 +755,17 @@ pub fn backfill_codex_runtime_extra(
     merged_extra
 }
 
+pub(crate) fn runtime_grant_matches(vm: &Value, row: &Value) -> bool {
+    row.pointer("/extra/codex_grant_version")
+        .and_then(Value::as_u64)
+        == grant_version(vm)
+}
+
 /// `mergeCodexRuntimeIntoVm(vm, rt)` (pool/codex-runtime-store.mjs:129): the pure overlay of the
 /// live `codex_slot_runtime` record (see [`build_codex_node`] for its shape) onto a raw record or a
 /// `summarizeVm()` summary. `now` is the clock `buildCodexUsageView` reads (`Date.now()` in Node).
 pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> Value {
+    let rt = rt.filter(|r| runtime_grant_matches(vm, r));
     if !truthy(Some(vm)) || !is_codex_vm(vm) {
         return vm.clone();
     }

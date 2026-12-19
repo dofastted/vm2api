@@ -520,11 +520,15 @@ impl FailoverRunner {
             return None;
         }
         if let Some(hook) = hook
-            && let Some(mut ev) =
-                extract_codex_runtime_persist_event(vm_id, status, headers, body_snippet, now_ms)
+            && let Some(mut ev) = extract_codex_runtime_persist_event(
+                grant,
+                vm_id,
+                status,
+                headers,
+                body_snippet,
+                now_ms,
+            )
         {
-            ev.account_key = grant.account_key.clone();
-            ev.grant_version = grant.version;
             ev.passive_gens = frame_gens(engine, node_key.as_str(), before);
             hook(ev);
         }
@@ -587,6 +591,7 @@ impl FailoverRunner {
                 }
                 if let Some(hook) = hook.as_ref()
                     && let Some(mut ev) = extract_codex_runtime_persist_event(
+                        &grant,
                         &vm_id,
                         StatusCode::OK,
                         merged,
@@ -630,8 +635,6 @@ impl FailoverRunner {
                     if let (Some(c), Some(at)) = (&mut ev.credits, sampled[2]) {
                         c.fetched_at_ms = at;
                     }
-                    ev.account_key = grant.account_key.clone();
-                    ev.grant_version = grant.version;
                     hook(ev);
                 }
                 let quota = to_scheduler_quota_headers_with_context(merged, None, now_ms);

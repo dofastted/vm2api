@@ -71,7 +71,8 @@ pub(crate) async fn isolated_store() -> vm2_store::Store {
         .unwrap()
         .batch_execute(concat!(
             include_str!("../../../../../migrations/013_codex_slot_runtime.sql"),
-            include_str!("../../../../../migrations/043_codex_slot_revision.sql")
+            include_str!("../../../../../migrations/043_codex_slot_revision.sql"),
+            include_str!("../../../../../migrations/044_codex_grant.sql")
         ))
         .await
         .unwrap();
@@ -110,7 +111,7 @@ async fn refresh_result_preserves_concurrent_quota() {
             ..Default::default()
         };
         let _ = repo
-            .merge_with(id, |_| Some(old))
+            .merge_with(id, &scheduler_proto::CodexGrant::default(), |_| Some(old))
             .await
             .unwrap()
             .into_parts();
@@ -202,7 +203,7 @@ async fn refresh_error_records_its_account() {
         ..Default::default()
     };
     let _ = repo
-        .merge_with(id, |_| Some(row))
+        .merge_with(id, &scheduler_proto::CodexGrant::default(), |_| Some(row))
         .await
         .unwrap()
         .into_parts();
@@ -282,7 +283,7 @@ async fn seed_decoder_keeps_owner_and_future_marks() {
         ..Default::default()
     };
     let _ = repo
-        .merge_with(id, |_| Some(row))
+        .merge_with(id, &scheduler_proto::CodexGrant::default(), |_| Some(row))
         .await
         .unwrap()
         .into_parts();

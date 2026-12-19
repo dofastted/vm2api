@@ -440,7 +440,7 @@ async fn missing_row_schedule(pg: &vm2_store::Store, t: u64, context: &str) {
     let vm = codex_vm_with_account("fake-a");
     let owner = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm);
     let mut frame = passive_event(&codex_rate_limit_headers("30", "40"), t);
-    frame.account_key = owner.clone().into();
+    frame.grant.account_key = owner.clone().into();
     let (entered, waiting) = tokio::sync::oneshot::channel();
     let (release, paused) = std::sync::mpsc::channel();
     let db = pg.clone();
@@ -448,7 +448,7 @@ async fn missing_row_schedule(pg: &vm2_store::Store, t: u64, context: &str) {
         tokio::runtime::Handle::current().block_on(async {
             let _ = db
                 .codex_slot_runtime()
-                .merge_with("vm-test", |held| {
+                .merge_with("vm-test", &scheduler_proto::CodexGrant::default(), |held| {
                     assert!(held.is_none());
                     entered.send(()).unwrap();
                     paused.recv_timeout(Duration::from_secs(10)).unwrap();

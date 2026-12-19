@@ -53,10 +53,7 @@ impl CodexCreditsHeaders {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CodexRuntimePersistEvent {
     pub vm_id: CompactString,
-    /// The scheduler node's `account_session_key` at emit time (the key the quota merge rule
-    /// orders readings by); empty when the emitter does not know it.
-    pub account_key: CompactString,
-    pub grant_version: Option<u64>,
+    pub grant: scheduler_proto::CodexGrant,
     pub observed_at_ms: u64,
     /// Indexed by [`scheduler_proto::codex_quota::QuotaField`]: a field the stream repeated from
     /// an earlier frame instead of sampling it in this one. It fills a gap but never wins a tie.
@@ -729,6 +726,7 @@ fn unix_ms_to_iso(ms: u64) -> String {
 /// Extract a canonical `codex_slot_runtime` persistence event from a Codex upstream response,
 /// mirroring `extraFromCodexHeaders` + `ingestCodexHop` (`handle-codex.mjs:308-334`).
 pub fn extract_codex_runtime_persist_event(
+    grant: &scheduler_proto::CodexGrant,
     vm_id: &str,
     status: StatusCode,
     headers: &HeaderMap,
@@ -880,8 +878,7 @@ pub fn extract_codex_runtime_persist_event(
 
     Some(CodexRuntimePersistEvent {
         vm_id: CompactString::from(vm_id_clean),
-        account_key: CompactString::default(),
-        grant_version: None,
+        grant: grant.clone(),
         observed_at_ms: now_ms,
         carried: [false; 5],
         passive_gens: [0; 5],
@@ -3757,9 +3754,15 @@ mod tests {
         );
         assert!(parse_codex_credits_headers(&incomplete, now_ms).is_none());
 
-        let ev =
-            extract_codex_runtime_persist_event("vm-codex-1", StatusCode::OK, &hdrs, None, now_ms)
-                .expect("runtime persist event");
+        let ev = extract_codex_runtime_persist_event(
+            &scheduler_proto::CodexGrant::default(),
+            "vm-codex-1",
+            StatusCode::OK,
+            &hdrs,
+            None,
+            now_ms,
+        )
+        .expect("runtime persist event");
         assert_eq!(ev.vm_id.as_str(), "vm-codex-1");
         assert_eq!(ev.used_5h_pct, Some(100.0));
         assert_eq!(ev.used_7d_pct, Some(88.0));

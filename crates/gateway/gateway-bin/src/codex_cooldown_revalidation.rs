@@ -1322,6 +1322,7 @@ mod tests {
     fn passive_runtime_row(now_ms: u64, used_5h: &str, used_7d: &str) -> Value {
         let headers = codex_rate_limit_headers(used_5h, used_7d);
         let ev = gateway_upstream::quota_headers::extract_codex_runtime_persist_event(
+            &scheduler_proto::CodexGrant::default(),
             "vm-test",
             http::StatusCode::OK,
             &headers,
@@ -1989,6 +1990,7 @@ mod tests {
         let now = engine.now_ms();
         let vm = persisted_codex_vm("vm-test", now - 600_000, 100.0, 40.0);
         let ev = gateway_upstream::quota_headers::extract_codex_runtime_persist_event(
+            &scheduler_proto::CodexGrant::default(),
             "vm-test",
             http::StatusCode::TOO_MANY_REQUESTS,
             &http::HeaderMap::new(),
@@ -2354,6 +2356,7 @@ mod tests {
         observed_at_ms: u64,
     ) -> vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
         let ev = gateway_upstream::quota_headers::extract_codex_runtime_persist_event(
+            &scheduler_proto::CodexGrant::default(),
             "vm-test",
             http::StatusCode::OK,
             headers,
@@ -3011,6 +3014,7 @@ mod tests {
             observed_at_ms: u64,
         ) -> gateway_upstream::quota_headers::CodexRuntimePersistEvent {
             gateway_upstream::quota_headers::extract_codex_runtime_persist_event(
+                &scheduler_proto::CodexGrant::default(),
                 "vm-test",
                 http::StatusCode::OK,
                 headers,

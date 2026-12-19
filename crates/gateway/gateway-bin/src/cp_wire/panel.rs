@@ -1659,6 +1659,10 @@ mod quota_tests {
                         updated_at: "2026-12-18T10:00:00.000Z".into(),
                         ..Default::default()
                     },
+                    &scheduler_proto::CodexGrant {
+                        account_key: format!("codex_vm:codex-{i}").into(),
+                        version: None,
+                    },
                 )
                 .await
                 .expect("upsert")

@@ -477,6 +477,7 @@ pub fn newest_codex_reading_sourced(
             .and_then(|c| c.get("credits"))
             .or_else(|| vm.get("codex_credits")),
     );
+    let runtime = runtime.filter(|r| crate::codex::runtime_grant_matches(vm, r));
     let runtime_extra =
         runtime.map(|r| Value::Object(crate::codex::backfill_codex_runtime_extra(r, None)));
     let mut row = codex_reading_fields(

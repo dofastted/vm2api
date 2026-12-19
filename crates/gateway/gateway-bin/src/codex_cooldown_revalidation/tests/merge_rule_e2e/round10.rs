@@ -227,10 +227,20 @@ fn versioned(account: &str, version: u64) -> Value {
     vm
 }
 
-async fn replace(pg: &vm2_store::Store, _vm: &Value) {
+async fn reset_fixture(pg: &vm2_store::Store) {
+    pg.db()
+        .write()
+        .await
+        .unwrap()
+        .execute("DELETE FROM codex_slot_revision WHERE vm_id='vm-test'", &[])
+        .await
+        .unwrap();
+}
+
+async fn replace(pg: &vm2_store::Store, vm: &Value) {
     let _ = pg
         .codex_slot_runtime()
-        .delete("vm-test")
+        .replace_grant("vm-test", &vm2_schedcfg::codex::quota_grant(vm))
         .await
         .unwrap()
         .into_parts();
@@ -255,11 +265,13 @@ async fn obs_grant_confirmed() {
     let _guard = PG_SLOT.lock().await;
     for account in ["fake-b", ""] {
         let pg = fresh_database(CLOCK_T0 + 1).await.unwrap();
+        reset_fixture(&pg).await;
         let (engine, clock) = boot_standby(&versioned(account, 2), None, CLOCK_T0);
         write_five(&engine, Some(&pg), &mut None, 100).await;
         assert!(gate_reached(&engine));
         let vm = versioned(account, 3);
         replace(&pg, &vm).await;
+        reset_fixture(&pg).await;
         clock.set(CLOCK_T0 + 1);
         rotate(&engine, &vm, None, CLOCK_T0 + 1);
         assert!(!gate_reached(&engine));
@@ -268,4 +280,64 @@ async fn obs_grant_confirmed() {
             None
         );
     }
+}
+
+async fn lagged(pg: &vm2_store::Store, t: u64, old: &str, new: &str, second_writer: bool) {
+    reset_fixture(pg).await;
+    let first = versioned(old, 1);
+    let next = versioned(new, 2);
+    let (root, _store) = temp_vm_store("fake-grant");
+    write_vm(&root, &first);
+    let (engine, clock) = boot_standby(&first, None, t);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let pct = if second_writer { 30 } else { 100 };
+    stream_frame(
+        &mut stream_tap(&engine, &tx),
+        json!({"primary":{"window_minutes":300,"used_percent":pct}}),
+    );
+    write_vm(&root, &next);
+    replace(pg, &next).await;
+    let mut row = None;
+    if second_writer {
+        let other = boot_standby(&next, None, t + 1).0;
+        write_five(&other, Some(pg), &mut row, 100).await;
+    }
+    flush_test_frames(&engine, Some(pg), &mut row, drain(&mut rx)).await;
+    let saved = pg
+        .codex_slot_runtime()
+        .get("vm-test")
+        .await
+        .unwrap()
+        .map(|r| serde_json::to_value(r).unwrap());
+    let disk = read_vm(&root, "vm-test");
+    std::fs::remove_dir_all(root).unwrap();
+    reset_fixture(pg).await;
+    assert_eq!(disk, next);
+    assert_eq!(
+        saved.as_ref().map(|r| r["used_5h_pct"].as_f64().unwrap()),
+        second_writer.then_some(100.0)
+    );
+    let cold = boot_standby(&disk, saved.as_ref(), t + 1).0;
+    assert_eq!(gate_reached(&cold), second_writer);
+    clock.set(t + 1);
+    rotate(&engine, &disk, saved, t + 1);
+    assert_eq!(gate_reached(&engine), second_writer);
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn obs_grant() {
+    let _guard = PG_SLOT.lock().await;
+    for account in ["fake-b", ""] {
+        let pg = fresh_database(CLOCK_T0 + 1).await.unwrap();
+        lagged(&pg, CLOCK_T0, account, account, false).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn obs_lagged_engine() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 1).await.unwrap();
+    lagged(&pg, CLOCK_T0, "fake-a", "fake-b", true).await;
 }

@@ -723,8 +723,15 @@ mod tests {
             "only the rejected 7d window's reset becomes resets_at_ms"
         );
 
-        let ev = extract_codex_runtime_persist_event("vm-1", StatusCode::OK, &headers, None, 5_000)
-            .expect("persist event");
+        let ev = extract_codex_runtime_persist_event(
+            &scheduler_proto::CodexGrant::default(),
+            "vm-1",
+            StatusCode::OK,
+            &headers,
+            None,
+            5_000,
+        )
+        .expect("persist event");
         assert_eq!(ev.used_5h_pct, Some(30.0));
         assert_eq!(ev.used_7d_pct, Some(100.0));
         assert!(ev.critical, "a full window is a critical transition");
@@ -737,8 +744,15 @@ mod tests {
         let credits = parse_codex_rate_limit_frame(None, CODEX_RS_FRAME)
             .unwrap()
             .to_headers();
-        let ev = extract_codex_runtime_persist_event("vm-1", StatusCode::OK, &credits, None, 5_000)
-            .unwrap();
+        let ev = extract_codex_runtime_persist_event(
+            &scheduler_proto::CodexGrant::default(),
+            "vm-1",
+            StatusCode::OK,
+            &credits,
+            None,
+            5_000,
+        )
+        .unwrap();
         let c = ev.credits.unwrap();
         assert!(c.has_credits && !c.unlimited);
         assert_eq!(c.balance.as_deref(), Some("123"));
