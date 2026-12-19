@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.233 — 2026-12-19
+
+- **CRAG 升级至 6.0.39（绑定 Claude Code 2.1.348 纯内存 SHM）并同步协议基线**（#4676）：默认载荷钉选 `payload-2026.12.19-crag-6.0.39`（零密钥轮换，内置规范修复门禁），并同步 `advisor_redacted_result` 能力至 `config/claude-code-spec.json`。
+- **全版本/全家族 Claude Code 系统提示词防双重注入加固**（#4677）：修复 `# Memory` 代码围栏绕过、90% 词重叠改写 4-gram 漏判、VSCode / 1.x / 2.1.x / Cowork / Desktop (`local-agent`) 框架提示词泄漏，以及 `messages[1]` 外科手术式剥离 `# Environment`（完整保留 `# Language` / `# MCP Server Instructions` / `# Advisor Tool` / Skills），并移除 `opus-4-5` 默认 effort 误判。
+- **修复 Claude Code 原生协议清洗 400 问题**（#4670）：修复空 system 轮次、点号 Claude 模型别名及 `between_tools` thinking 清洗引发的上游 400 错误。
+- **补齐 VM 页面 Rust 业务流与 OpenAI/Google 会话占用及自动权重**（#4655）：补齐控制面 Rust VM 业务接口、会话占用统计与自动权重计算，前后端同步收敛。
+- **修复 API Key 绑定环境/账号全链路与前端列表分包优化**（#4674、#4664）：修复 API Key 创建/编辑选择环境与账号及模型/路由解析问题，进一步精简 Gemini 与 VM 列表前端模块依赖与分包。
+- **升级说明**：本次无新增数据库迁移，支持平滑升级与蓝绿无中断切换；CRAG 默认载荷升级至 `payload-2026.12.19-crag-6.0.39`（内嵌 Claude Code `2.1.348` 纯 SHM），升级控制面后可通过免冷重启 `restart_crag` 滚动更新 CRAG 槽位内核。
+
 ## 2.0.232 — 2026-12-19
 
 - **修复风控重复请求对多步工具循环的误拦**（#4659）：重复请求检测改为对完整规范化会话状态（含工具调用/结果、`previous_response_id` 与附件）计算指纹，正常 Agent 多步工具循环和多轮对话不再被误拦，同时保留对真实高频刷请求与死循环重试的拦截并豁免主密钥与白名单密钥。
