@@ -3402,7 +3402,7 @@ mod stream_tests {
         };
 
         let schema = format!(
-            "usage_logs_p1_5_{}_{}",
+            "usage_logs_p1_5_evicted_{}_{}",
             std::process::id(),
             crate::jscompat_local::now_ms()
         );
