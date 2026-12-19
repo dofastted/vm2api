@@ -102,7 +102,8 @@ function createFakeDomNode(nodeType: number, tagName = ''): FakeDomNode {
       )
     },
     dispatchEvent(ev) {
-      for (const fn of this.listeners[ev.type] ?? []) fn(ev)
+      for (const fn of this.listeners[ev.type] ?? [])
+        fn({ ...ev, target: this, currentTarget: this })
       return true
     },
   }
@@ -353,7 +354,7 @@ describe('vendor icon files', () => {
     expect(mistralSvg).not.toBeNull()
     expect(mistralSvg?.attributes.class).toContain('size-5')
 
-    // 失败后回退，切换模型后 ErrorBoundary 重置并正常渲染新图标
+    // 失败后回退到 StaticVendorIcon，静态图片也失败时转为固定尺寸 monogram
     await act(async () => {
       root.render(
         createElement(ModelVendorIcon, {
@@ -366,6 +367,28 @@ describe('vendor icon files', () => {
     const cohereImg = findNode(container, (n) => n.tagName === 'IMG')
     expect(cohereImg).not.toBeNull()
     expect(cohereImg?.attributes.src).toContain('cohere-color.svg')
+    expect(cohereImg?.attributes.class).toContain('size-5')
+
+    await act(async () => {
+      cohereImg?.dispatchEvent({ type: 'error' })
+    })
+    const cohereMonogram = findNode(container, (n) => n.tagName === 'SPAN')
+    expect(cohereMonogram).not.toBeNull()
+    expect(cohereMonogram?.textContent).toBe('C')
+    expect(cohereMonogram?.attributes.class).toContain('size-5')
+
+    // 切换到另一个静态图标厂商时按 file 重置失败状态
+    await act(async () => {
+      root.render(
+        createElement(ModelVendorIcon, {
+          modelId: 'mimo-v2-flash',
+          className: 'size-5',
+        })
+      )
+    })
+    const xiaomiImg = findNode(container, (n) => n.tagName === 'IMG')
+    expect(xiaomiImg).not.toBeNull()
+    expect(xiaomiImg?.attributes.src).toContain('xiaomi')
 
     await act(async () => {
       root.render(

@@ -45,29 +45,6 @@ function MonogramIcon({
   )
 }
 
-function VendorIconImage({
-  file,
-  mono,
-  className,
-  onError,
-}: {
-  file: string
-  mono: boolean
-  className: string
-  onError?: () => void
-}) {
-  return (
-    <img
-      src={modelIconUrl(file)}
-      alt=''
-      aria-hidden='true'
-      loading='lazy'
-      onError={onError}
-      className={cn('select-none', mono && 'dark:invert', className)}
-    />
-  )
-}
-
 function StaticVendorIcon({
   file,
   mono,
@@ -85,11 +62,13 @@ function StaticVendorIcon({
     return <MonogramIcon seed={fallbackSeed} className={className} />
   }
   return (
-    <VendorIconImage
-      file={file}
-      mono={mono}
+    <img
+      src={modelIconUrl(file)}
+      alt=''
+      aria-hidden='true'
+      loading='lazy'
       onError={() => setFailedFile(file)}
-      className={className}
+      className={cn('select-none', mono && 'dark:invert', className)}
     />
   )
 }
@@ -150,18 +129,32 @@ export function ModelVendorIcon({
     return <MonogramIcon seed={modelId} className={cls} />
   }
   if (entry.lazyIcon && entry.iconLoader) {
-    const fallback = entry.iconFile ? (
-      <VendorIconImage
+    const errorFallback = entry.iconFile ? (
+      <StaticVendorIcon
         file={entry.iconFile.file}
         mono={entry.iconFile.mono === true}
+        fallbackSeed={vendor}
+        className={cls}
+      />
+    ) : (
+      <MonogramIcon seed={vendor} className={cls} />
+    )
+    const pendingFallback = entry.iconFile ? (
+      <StaticVendorIcon
+        file={entry.iconFile.file}
+        mono={entry.iconFile.mono === true}
+        fallbackSeed={vendor}
         className={cls}
       />
     ) : (
       <MonogramIcon seed={vendor} className={cls} />
     )
     return (
-      <VendorIconErrorBoundary resetKey={entry.iconLoader} fallback={fallback}>
-        <Suspense fallback={fallback}>
+      <VendorIconErrorBoundary
+        resetKey={entry.iconLoader}
+        fallback={errorFallback}
+      >
+        <Suspense fallback={pendingFallback}>
           {createElement(entry.lazyIcon, { className: cls })}
         </Suspense>
       </VendorIconErrorBoundary>
