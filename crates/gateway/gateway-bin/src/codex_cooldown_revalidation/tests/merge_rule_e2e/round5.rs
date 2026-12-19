@@ -810,6 +810,99 @@ fn seed_tie_keeps_unflushed_local_passive() {
     assert!(gate_reached(&engine));
 }
 
+/// The panel's 5h / 7d percentages for `vm` (vm.json merged with `persisted`) with the node's
+/// live passive samples overlaid, as the slot list shows them.
+fn panel_windows(
+    engine: &SchedulerEngine,
+    vm: &Value,
+    persisted: Option<&Value>,
+    now: u64,
+) -> (Option<f64>, Option<f64>) {
+    let mut view = vm2_schedcfg::codex::merge_codex_runtime_into_vm(vm, persisted, now as f64);
+    let account = vm2_schedcfg::codex::resolve_codex_account_session_key(&view);
+    let samples = engine.node_quota_samples(NODE_KEY, &account);
+    crate::cp_wire::panel::apply_codex_samples(&mut view, samples, now as f64);
+    let pct = |id: &str| {
+        view["codex"]["usage"]["windows"]
+            .as_array()
+            .and_then(|w| w.iter().find(|w| w["id"] == id))
+            .and_then(|w| w["used_percent"].as_f64())
+    };
+    (pct("5h"), pct("7d"))
+}
+
+/// #4663 review P2-4: at T a probe wrote (30, 40); a single passive frame of the same T reads
+/// (100, 42). Before the batch commits, the panel shows the node's same-ms passive sample like
+/// the node gate does; after the commit it shows the committed (100, 42).
+#[tokio::test]
+async fn literal_single_passive_tie() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = database().await;
+    let pg = pg.as_ref();
+    if let Some(store) = pg {
+        let _ = store
+            .codex_slot_runtime()
+            .delete("vm-test")
+            .await
+            .unwrap()
+            .into_parts();
+    }
+    let (root, store) = temp_vm_store("round5-panel-tie");
+    let vm = codex_vm_with_account("fake-a");
+    write_vm(&root, &vm);
+    let (engine, _) = boot_codex_engine_from_records(&vm, None);
+    let mut row: Option<CodexSlotRuntimeRecord> = None;
+    let payload = wham_payload(CLOCK_T0, Some(30.0), Some(40.0), None);
+    let mut usage = None;
+    merge_row(pg, &mut row, |held| {
+        let (_, saved, answer) = persist_probe_answer_for_test(
+            &store,
+            "vm-test",
+            &payload,
+            CLOCK_T0 as i64,
+            CLOCK_T0 as i64,
+            held.as_ref(),
+        );
+        usage = Some(answer);
+        Some(saved)
+    })
+    .await;
+    push_persisted_quota_reading(&engine, "vm-test", &usage.unwrap(), None, CLOCK_T0 as i64);
+    let headers = codex_rate_limit_headers("100", "42");
+    push_traffic_headers(&engine, &headers);
+    let mut frame = passive_event(&headers, CLOCK_T0);
+    frame.account_key = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm).into();
+    let read_row = |row: &Option<CodexSlotRuntimeRecord>| {
+        row.as_ref().map(|r| serde_json::to_value(r).unwrap())
+    };
+    if let Some(store) = pg {
+        row = store.codex_slot_runtime().get("vm-test").await.unwrap();
+    }
+    let vm = read_vm(&root, "vm-test");
+    assert_eq!(windows(&engine), (100.0, 42.0), "pending live");
+    assert_eq!(
+        panel_windows(&engine, &vm, read_row(&row).as_ref(), CLOCK_T0),
+        (Some(100.0), Some(42.0)),
+        "pending panel"
+    );
+    flush_test_frames(&engine, pg, &mut row, vec![frame]).await;
+    if let Some(store) = pg {
+        row = store.codex_slot_runtime().get("vm-test").await.unwrap();
+    }
+    let saved = row.as_ref().unwrap();
+    assert_eq!(
+        (saved.used_5h_pct, saved.used_7d_pct),
+        (Some(100.0), Some(42.0)),
+        "committed row"
+    );
+    assert_eq!(
+        panel_windows(&engine, &vm, read_row(&row).as_ref(), CLOCK_T0),
+        (Some(100.0), Some(42.0)),
+        "committed panel"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn delayed_probe_can_supply_only_the_missing_reset() {
     let (engine, clock) = boot_codex_engine_with_clock();
