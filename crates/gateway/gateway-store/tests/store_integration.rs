@@ -4583,11 +4583,7 @@ async fn vm_prompt_mask_override_pg_overlay_and_pre032_fallback() {
     pg.cleanup().await;
 }
 
-#[tokio::test]
-async fn sticky_batch_preserves_callers_and_scopes_deletes() {
-    let Some(pg) = TestPg::open("seat_scope").await else {
-        return;
-    };
+async fn seat_schema(pg: &TestPg, legacy: Option<&str>) {
     let client = pg.pool.get().await.unwrap();
     let schema = include_str!("../../../../migrations/008_scheduler_center.sql");
     let start = schema
@@ -4597,11 +4593,9 @@ async fn sticky_batch_preserves_callers_and_scopes_deletes() {
         .find("CREATE TABLE IF NOT EXISTS scheduler_node_penalties")
         .unwrap();
     client.batch_execute(&schema[start..end]).await.unwrap();
-    let legacy = "INSERT INTO scheduler_sticky_bindings
-        (scope_kind,pool_id,model_family,identity_id,node_type,node_id,bound_at_ms,last_seen_ms,expires_at_ms)
-        VALUES ('session','pool','claude','P','claude_vm','A',1,2,60003)
-        ON CONFLICT(scope_kind,pool_id,model_family,identity_id) DO UPDATE SET last_seen_ms=excluded.last_seen_ms";
-    client.execute(legacy, &[]).await.unwrap();
+    if let Some(sql) = legacy {
+        client.execute(sql, &[]).await.unwrap();
+    }
     client
         .batch_execute(include_str!(
             "../../../../migrations/043_scheduler_session_seats.sql"
@@ -4620,6 +4614,65 @@ async fn sticky_batch_preserves_callers_and_scopes_deletes() {
         ))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn sticky_reverse_batches_do_not_resurrect_holds() {
+    let Some(pg) = TestPg::open("reverse").await else {
+        return;
+    };
+    seat_schema(&pg, None).await;
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let batch = |id, idle| {
+        serde_json::from_value::<scheduler_proto::DrainResponse>(serde_json::json!({
+            "batch_id":id,"ok":true,"remaining":0,"sticky_upserts":[{
+            "scope_kind":"session","pool_id":"p","model_family":"claude","identity_id":"P",
+            "node_key":"claude_vm:A","node_type":"claude_vm","node_id":"A","api_key_id":"A",
+            "bound_at_ms":1,"last_seen_ms":2,"idle_since_ms":idle,"expires_at_ms":60003}]
+        }))
+        .unwrap()
+    };
+    store.persist_drain_batch(&batch(2, 0)).await.unwrap();
+    store.persist_drain_batch(&batch(1, 3)).await.unwrap();
+    assert_eq!(
+        store.load_active_sticky_bindings(10).await.unwrap()[0].idle_since_ms,
+        Some(0)
+    );
+    let mut delete = batch(4, 0);
+    delete.sticky_deletes.push(
+        serde_json::from_value(serde_json::to_value(delete.sticky_upserts.remove(0)).unwrap())
+            .unwrap(),
+    );
+    store.persist_drain_batch(&delete).await.unwrap();
+    store.persist_drain_batch(&batch(3, 3)).await.unwrap();
+    assert!(
+        store
+            .load_active_sticky_bindings(10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let next = SchedulerPersistenceStore::new(pg.db());
+    next.persist_drain_batch(&batch(1, 5)).await.unwrap();
+    store.persist_drain_batch(&delete).await.unwrap();
+    assert_eq!(
+        next.load_active_sticky_bindings(10).await.unwrap()[0].idle_since_ms,
+        Some(5)
+    );
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn sticky_batch_preserves_callers_and_scopes_deletes() {
+    let Some(pg) = TestPg::open("seat_scope").await else {
+        return;
+    };
+    let client = pg.pool.get().await.unwrap();
+    let legacy = "INSERT INTO scheduler_sticky_bindings
+        (scope_kind,pool_id,model_family,identity_id,node_type,node_id,bound_at_ms,last_seen_ms,expires_at_ms)
+        VALUES ('session','pool','claude','P','claude_vm','A',1,2,60003)
+        ON CONFLICT(scope_kind,pool_id,model_family,identity_id) DO UPDATE SET last_seen_ms=excluded.last_seen_ms";
+    seat_schema(&pg, Some(legacy)).await;
     let store = SchedulerPersistenceStore::new(pg.db());
     let row = |caller: &str| {
         serde_json::json!({

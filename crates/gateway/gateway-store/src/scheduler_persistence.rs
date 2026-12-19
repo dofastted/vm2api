@@ -60,11 +60,15 @@ pub enum ProxyIdLookup {
 /// reset watermarks, pricing settings, and cluster direct-link targets.
 pub struct SchedulerPersistenceStore {
     db: StoreDatabase,
+    writer_epoch: tokio::sync::OnceCell<i64>,
 }
 
 impl SchedulerPersistenceStore {
     pub fn new(db: StoreDatabase) -> Self {
-        Self { db }
+        Self {
+            db,
+            writer_epoch: tokio::sync::OnceCell::new(),
+        }
     }
 
     pub fn db(&self) -> &StoreDatabase {
@@ -387,8 +391,8 @@ impl SchedulerPersistenceStore {
                 s.clone(),
             );
         }
-        let sticky_upserts: Vec<StickyBindingDto> = sticky_map.into_values().collect();
-        let sticky_deletes = batch.sticky_deletes.clone();
+        let mut sticky_upserts: Vec<StickyBindingDto> = sticky_map.into_values().collect();
+        let mut sticky_deletes = batch.sticky_deletes.clone();
 
         let mut penalty_map: HashMap<(NodeType, String, String), NodePenaltyDto> =
             HashMap::with_capacity(batch.penalty_upserts.len());
@@ -481,6 +485,66 @@ impl SchedulerPersistenceStore {
                     .transaction()
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
+
+                // A ring assigns batch IDs under its drain lock, before any concurrent SQL.
+                // A fresh gateway's ring starts at one again. Allocate its epoch once, on
+                // first write (standby reads must not advance the writer's order).
+                if let Some(id) = batch
+                    .batch_id
+                    .filter(|_| !sticky_upserts.is_empty() || !sticky_deletes.is_empty())
+                {
+                    let epoch = self
+                        .writer_epoch
+                        .get_or_try_init(|| async {
+                            tx.query_one("SELECT nextval('scheduler_seat_writer_epoch')", &[])
+                                .await
+                                .map(|row| row.get(0))
+                        })
+                        .await
+                        .map_err(|e| StoreError::Database(e.to_string()))?;
+                    let keys: Vec<_> = sticky_upserts
+                        .iter()
+                        .map(|s| {
+                            serde_json::json!([
+                                s.scope_kind,
+                                s.pool_id,
+                                s.model_family,
+                                s.identity_id,
+                                s.api_key_id
+                            ])
+                        })
+                        .chain(sticky_deletes.iter().map(|d| {
+                            serde_json::json!([
+                                d.scope_kind,
+                                d.pool_id,
+                                d.model_family,
+                                d.identity_id,
+                                d.api_key_id
+                            ])
+                        }))
+                        .collect();
+                    // Lock keys in a consistent order. The fence and the actual writes share
+                    // one transaction, including deletes whose rows no longer exist.
+                    let accepted = tx.query(
+                        "WITH input AS (SELECT * FROM jsonb_array_elements($1::text::jsonb) WITH ORDINALITY),
+                         accepted AS (
+                         INSERT INTO scheduler_seat_revisions AS r (binding_key,writer_epoch,batch_id)
+                         SELECT DISTINCT value,$2::bigint,$3::bigint FROM input ORDER BY value
+                         ON CONFLICT (binding_key) DO UPDATE SET writer_epoch=$2,batch_id=$3
+                         WHERE (r.writer_epoch,r.batch_id) < ($2,$3)
+                         RETURNING binding_key)
+                         SELECT ordinality FROM input JOIN accepted ON binding_key=value",
+                        &[&Value::Array(keys).to_string(),epoch,&(id as i64)]
+                    ).await.map_err(|e| StoreError::Database(e.to_string()))?;
+                    let accepted: HashSet<i64> = accepted.iter().map(|row| row.get(0)).collect();
+                    let mut index = 0;
+                    let mut keep = || {
+                        index += 1;
+                        accepted.contains(&index)
+                    };
+                    sticky_upserts.retain(|_| keep());
+                    sticky_deletes.retain(|_| keep());
+                }
 
                 if !sticky_upserts.is_empty() {
                     let scope_kinds: Vec<String> = sticky_upserts
