@@ -2696,9 +2696,7 @@ pub(crate) fn apply_response_at(
     };
     Some(match sample {
         ResponseSample::Other => engine.update_telemetry_from(source, req),
-        ResponseSample::Codex(at, grant) => {
-            engine.update_telemetry_from_at(source, req, at, Some(grant))
-        }
+        ResponseSample::Codex(at, grant) => engine.update_telemetry_from_at(source, req, at, grant),
     })
 }
 

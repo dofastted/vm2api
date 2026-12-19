@@ -1708,12 +1708,7 @@ async fn persist_quota_snapshot_and_runtime(
         version: grant.version,
     };
     crate::codex_cooldown_revalidation::push_grant_quota_reading(
-        &cp.engine,
-        vm_id,
-        usage,
-        credits,
-        now_ms,
-        Some(&selected),
+        &cp.engine, vm_id, usage, credits, now_ms, &selected,
     );
     cp.notify_topology_resync("openai_quota_updated", &["codex_slot_runtime", "vms"]);
 }

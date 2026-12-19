@@ -341,3 +341,44 @@ async fn obs_lagged_engine() {
     let pg = fresh_database(CLOCK_T0 + 1).await.unwrap();
     lagged(&pg, CLOCK_T0, "fake-a", "fake-b", true).await;
 }
+
+async fn foreign_promotion(pg: Option<&vm2_store::Store>, t: u64) {
+    let b = codex_vm_with_account("fake-b");
+    let leader = boot_standby(&b, None, t).0;
+    let saved = write_five(&leader, pg, &mut None, 100).await;
+    let (root, store) = temp_vm_store("fake-promotion");
+    write_vm(&root, &codex_vm_with_account("fake-a"));
+    probe(
+        None,
+        &mut None,
+        &store,
+        &wham_payload(t + 1, Some(30.0), Some(40.0), None),
+        t + 1,
+        t + 1,
+    )
+    .await;
+    let disk = read_vm(&root, "vm-test");
+    std::fs::remove_dir_all(root).unwrap();
+    let engine = boot_standby(&b, None, t + 1).0;
+    promote(&engine, &disk, None).await;
+    let after = windows(&engine);
+    control_plane_tick(&engine, &b, Some(&saved));
+    let snapshot = engine.config_snapshot();
+    crate::wiring::seed_newly_configured_codex_slots(
+        &engine,
+        &snapshot,
+        &snapshot,
+        &HashMap::from([("vm-test".into(), b.clone())]),
+        &HashMap::from([("vm-test".into(), saved.clone())]),
+        RuntimeRows::Loaded,
+        (t + 1) as i64,
+    );
+    assert_eq!((after, windows(&engine)), ((0.0, 0.0), (100.0, 0.0)));
+    assert!(gate_reached(&boot_standby(&b, Some(&saved), t + 1).0));
+}
+
+#[tokio::test]
+async fn obs_seed() {
+    let _guard = PG_SLOT.lock().await;
+    foreign_promotion(fresh_database(U + 1).await.as_ref(), U).await;
+}

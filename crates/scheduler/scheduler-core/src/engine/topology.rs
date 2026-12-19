@@ -218,6 +218,11 @@ fn compute_snapshot_evictions(
     (evict_nodes, evict_pool_nodes)
 }
 
+enum TelemetryIngress<'a> {
+    Batch,
+    Codex(&'a scheduler_proto::CodexGrant),
+}
+
 impl SchedulerEngine {
     /// Populate `SchedulerEngine` topology directly from PG18 (`scheduler_pools`,
     /// `scheduler_pool_members`, `proxies`, `RuntimeViewStore`) before hosted Node pushes
@@ -1025,7 +1030,7 @@ impl SchedulerEngine {
         source: TelemetrySource,
         req: TelemetryBatchRequest,
     ) -> TelemetryBatchResponse {
-        self.update_telemetry_from_at(source, req, self.now_ms(), None)
+        self.apply_telemetry_batch(source, req, self.now_ms(), TelemetryIngress::Batch)
     }
 
     /// Passive Codex readings use the ingress clock for parsing, admission and persistence.
@@ -1034,7 +1039,17 @@ impl SchedulerEngine {
         source: TelemetrySource,
         req: TelemetryBatchRequest,
         now: u64,
-        grant: Option<&scheduler_proto::CodexGrant>,
+        grant: &scheduler_proto::CodexGrant,
+    ) -> TelemetryBatchResponse {
+        self.apply_telemetry_batch(source, req, now, TelemetryIngress::Codex(grant))
+    }
+
+    fn apply_telemetry_batch(
+        &self,
+        source: TelemetrySource,
+        req: TelemetryBatchRequest,
+        now: u64,
+        ingress: TelemetryIngress<'_>,
     ) -> TelemetryBatchResponse {
         let snap = self.config.load();
         let daily_tz = snap
@@ -1106,13 +1121,18 @@ impl SchedulerEngine {
                 source,
                 now,
                 node_cfg.and_then(|node| node.account_session_key.as_ref()),
-                |state| {
-                    grant.is_none_or(|expected| {
+                |state| match ingress {
+                    TelemetryIngress::Codex(expected) => {
                         state.codex_grant.as_ref() == Some(expected)
                             && snap.codex_grant(&upd.node_key).as_ref() == Some(expected)
                             && self.config.load().codex_grant(&upd.node_key).as_ref()
                                 == Some(expected)
-                    })
+                    }
+                    TelemetryIngress::Batch => {
+                        source != TelemetrySource::DataPlane
+                            || node_type != Some(NodeType::CodexVm)
+                            || !owned
+                    }
                 },
             ) else {
                 continue;

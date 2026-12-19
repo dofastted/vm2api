@@ -352,7 +352,10 @@ fn push_fresh_quota_sample(
     node_key: NodeKey,
     sample: &QuotaSample,
 ) -> bool {
-    push_quota_sample(engine, node_key, sample, Default::default(), None, None)
+    let Some(grant) = engine.config_snapshot().codex_grant(&node_key) else {
+        return false;
+    };
+    push_quota_sample(engine, node_key, sample, Default::default(), None, &grant)
 }
 
 fn push_quota_sample(
@@ -361,7 +364,7 @@ fn push_quota_sample(
     sample: &QuotaSample,
     future: [Option<scheduler_proto::codex_quota::FutureClamp>; 5],
     seed_origin: Option<scheduler_proto::codex_quota::QuotaOrigin>,
-    grant: Option<&scheduler_proto::CodexGrant>,
+    grant: &scheduler_proto::CodexGrant,
 ) -> bool {
     // Not owned by the Rust dataplane: the control-plane telemetry carries the dynamic Codex
     // quota itself, a second writer would only race it.
@@ -399,7 +402,7 @@ pub(crate) fn push_grant_quota_reading(
     usage: &Value,
     credits: Option<&Value>,
     fetched_at_ms: i64,
-    grant: Option<&scheduler_proto::CodexGrant>,
+    grant: &scheduler_proto::CodexGrant,
 ) -> bool {
     let sample = QuotaSample {
         snapshot: usage.get("snapshot").filter(|v| v.is_object()).cloned(),
@@ -425,7 +428,13 @@ fn push_persisted_quota_reading(
     credits: Option<&Value>,
     fetched_at_ms: i64,
 ) -> bool {
-    push_grant_quota_reading(engine, vm_id, usage, credits, fetched_at_ms, None)
+    let Some(grant) = engine
+        .config_snapshot()
+        .codex_grant(&format!("{CODEX_NODE_TYPE}:{vm_id}"))
+    else {
+        return false;
+    };
+    push_grant_quota_reading(engine, vm_id, usage, credits, fetched_at_ms, &grant)
 }
 
 /// A probe sample carrying only the given standard windows, filed under their canonical roles
@@ -574,6 +583,7 @@ pub(crate) fn seed_scheduler_from_codex_slots_read(
         if rows == RuntimeRows::Failed {
             engine.set_codex_seed_pending(&node_key, true);
         }
+        let grant = vm2_schedcfg::codex::quota_grant(&vm);
         let mut accepted = false;
         for (sample, origin) in &samples {
             accepted |= push_quota_sample(
@@ -582,7 +592,7 @@ pub(crate) fn seed_scheduler_from_codex_slots_read(
                 sample,
                 picked.future.clone(),
                 Some(*origin),
-                None,
+                &grant,
             );
         }
         if accepted {
