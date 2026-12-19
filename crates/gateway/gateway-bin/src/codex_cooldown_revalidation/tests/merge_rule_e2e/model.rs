@@ -46,7 +46,7 @@ impl Model {
 #[test]
 fn generated_model_segments_are_free_to_interleave() {
     let mut m = Model::new();
-    let mut seed = AtomicU64::new(4703);
+    let seed = AtomicU64::new(4703);
     for _ in 0..128 {
         let n = (seed.fetch_add(1, Ordering::Relaxed) % 7) as usize;
         for i in 0..n {
