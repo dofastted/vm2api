@@ -1622,7 +1622,7 @@ pub fn craggemini_inbound(compat: &Value) -> Vec<String> {
     let Some(c) = plain_object(Some(compat)) else {
         return Vec::new();
     };
-    let mut problems = Vec::new();
+    let mut problems = craggemini_usage_passthrough(c);
     if let Some(raw) = present(c.get("craggemini_inbound_system_mode")) {
         if !["default", "strict_pure", "keyword_replace"].contains(&raw.as_str()) {
             problems.push(format!(
@@ -1759,6 +1759,33 @@ pub fn craggemini_inbound(compat: &Value) -> Vec<String> {
         }
     }
     problems
+}
+
+/// Google 两档 `compatibility.craggemini_usage_passthrough_presets`（独立于 Anthropic
+/// `usage_passthrough_presets`）：只允许 `official_full` / `zero` 键，值为布尔或缺省。
+pub const CRAGGEMINI_USAGE_PASSTHROUGH_PRESETS: [&str; 2] = ["official_full", "zero"];
+
+fn craggemini_usage_passthrough(c: &Obj) -> Vec<String> {
+    const FIELD: &str = "craggemini_usage_passthrough_presets";
+    let m = c.get(FIELD);
+    if m.is_none() {
+        return Vec::new();
+    }
+    let Some(map) = plain_object(m) else {
+        return vec![format!("{FIELD} 必须是对象")];
+    };
+    let mut p = Vec::new();
+    for k in keys(map) {
+        if !CRAGGEMINI_USAGE_PASSTHROUGH_PRESETS.contains(&k.as_str()) {
+            p.push(format!(
+                "{FIELD}.{k} 不是已知方案（{}）",
+                CRAGGEMINI_USAGE_PASSTHROUGH_PRESETS.join(" / ")
+            ));
+        } else if !is_bool(map.get(&k)) {
+            p.push(format!("{FIELD}.{k} 必须是布尔"));
+        }
+    }
+    p
 }
 
 /// panel-api.mjs:568 `validatePersonaRoutingPatch(body)`.

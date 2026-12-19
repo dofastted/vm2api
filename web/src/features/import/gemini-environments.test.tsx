@@ -10,6 +10,7 @@ import { expect, test, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { ApiError } from '@/lib/api'
 import { setSession } from '@/lib/session'
+import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { patchGeminiConfig } from '@/features/settings/queries'
 import {
   GeminiEnvironments,
@@ -32,8 +33,13 @@ import {
   defaultGeminiEnvName,
   ensureGeminiOAuthImport,
   fetchGeminiCredentialJson,
+  GEMINI_AUTH_POLL_MS,
+  GEMINI_LARGE_POOL_POLL_MS,
+  GEMINI_NORMAL_POLL_MS,
+  geminiInventoryRefetchInterval,
   geminiProxyAddress,
   geminiProxyOptionLabel,
+  geminiProxyOptions,
   geminiSeats,
   importGeminiProxyText,
   isGeminiProxy,
@@ -74,6 +80,7 @@ const geminiHarness = vi.hoisted(() => ({
     }) => void
   }>,
   deletePending: null as string | null,
+  queries: [] as Array<{ queryKey?: readonly unknown[]; enabled?: boolean }>,
 }))
 
 vi.mock('react', async (importOriginal) => {
@@ -132,14 +139,35 @@ vi.mock('@/components/ui/input', async (importOriginal) => {
   }
 })
 
+const routerSearch = vi.hoisted(() => ({
+  tab: undefined as string | undefined,
+}))
+
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: string }) => <a>{children}</a>,
+  useSearch: ({
+    select,
+  }: {
+    select?: (s: { tab?: string }) => unknown
+  } = {}) => (select ? select({ tab: routerSearch.tab }) : routerSearch),
 }))
 
 vi.mock('@tanstack/react-query', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@tanstack/react-query')>()
   return {
     ...actual,
+    useQuery: ((
+      options: { queryKey?: readonly unknown[]; enabled?: boolean },
+      qc?: QueryClient
+    ) => {
+      geminiHarness.queries.push({
+        queryKey: options?.queryKey,
+        enabled: options?.enabled,
+      })
+      return (
+        actual.useQuery as (opts: unknown, client?: QueryClient) => unknown
+      )(options, qc)
+    }) as typeof actual.useQuery,
     useMutation: ((
       options: UseMutationOptions<unknown, Error, unknown, unknown>,
       qc?: QueryClient
@@ -291,7 +319,7 @@ function showGemini(
       },
     ],
   })
-  client.setQueryData(['panel', 'gemini-egress-options'], {
+  client.setQueryData(['panel', 'proxies'], {
     proxies: [
       {
         id: 'px-one',
@@ -797,7 +825,7 @@ test('Gemini import selector and proxy panel render proxy IP and exit IP for unl
       },
     ],
   })
-  client.setQueryData(['panel', 'gemini-egress-options'], {
+  client.setQueryData(['panel', 'proxies'], {
     proxies: [
       {
         id: 'px-4a07ab03',
@@ -970,7 +998,7 @@ test('isGeminiProxy accepts HTTP and domain proxies while rejecting local and IP
 
 test('GeminiProxyPanel displays SOCKS5 / HTTP copy and allows tenant-owned proxies for tenant environments', () => {
   const client = new QueryClient()
-  client.setQueryData(['panel', 'gemini-egress-options'], {
+  client.setQueryData(['panel', 'proxies'], {
     proxies: [
       {
         id: 'px-tenant-bound',
@@ -1251,7 +1279,7 @@ test('Gemini detail omits identity/telemetry/reset/diagnostic walls while keepin
       },
     ],
   })
-  client.setQueryData(['panel', 'gemini-egress-options'], {
+  client.setQueryData(['panel', 'proxies'], {
     proxies: [
       {
         id: 'px-one',
@@ -1954,6 +1982,211 @@ test('GeminiEnvironments delete action uses ConfirmDialog with ID gate, cancel, 
   } finally {
     geminiHarness.hooks = null
     geminiHarness.deletePending = null
+    apiSpy.mockRestore()
+    client.clear()
+  }
+})
+
+test('unifies geminiProxyOptions onto panel/proxies cache key and avoids 1.5s polling for running inference on >50 accounts', () => {
+  expect(geminiProxyOptions.queryKey).toEqual(proxiesQueryOptions().queryKey)
+
+  const makeEnvs = (
+    count: number,
+    overrides?: Partial<GeminiEnvironment>
+  ): GeminiEnvironment[] =>
+    Array.from({ length: count }, (_, idx) => ({
+      id: `gem-${idx + 1}`,
+      name: `Gem ${idx + 1}`,
+      proxy_id: `px-${idx + 1}`,
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      runtime_ready: true,
+      billing_ready: true,
+      kernel_version: '0.6.14',
+      created_at: null,
+      updated_at: null,
+      models: ['gemini-3.1-pro'],
+      account: null,
+      ...(idx === 0 ? overrides : {}),
+    }))
+
+  // 60 accounts with 1 running inference must NOT bombard /api/panel/gemini at 1.5s
+  expect(
+    geminiInventoryRefetchInterval('success', {
+      available: true,
+      environments: makeEnvs(60, {
+        last_inference: {
+          state: 'running',
+          model: 'gemini-3.1-pro',
+          started_at: '2026-12-19T00:00:00Z',
+          finished_at: null,
+          error_code: null,
+        },
+      }),
+    })
+  ).toBe(GEMINI_LARGE_POOL_POLL_MS)
+
+  // <=50 accounts with running inference stays at normal 5s polling (not 1.5s)
+  expect(
+    geminiInventoryRefetchInterval('success', {
+      available: true,
+      environments: makeEnvs(10, {
+        last_inference: {
+          state: 'running',
+          model: 'gemini-3.1-pro',
+          started_at: '2026-12-19T00:00:00Z',
+          finished_at: null,
+          error_code: null,
+        },
+      }),
+    })
+  ).toBe(GEMINI_NORMAL_POLL_MS)
+
+  // Short-lived interactive auth_state === 'authorizing' keeps 1.5s fast polling
+  expect(
+    geminiInventoryRefetchInterval('success', {
+      available: true,
+      environments: makeEnvs(60, { auth_state: 'authorizing' }),
+    })
+  ).toBe(GEMINI_AUTH_POLL_MS)
+
+  // Unavailable host stops polling unless error is transient
+  expect(
+    geminiInventoryRefetchInterval('success', {
+      available: false,
+      environments: [],
+    })
+  ).toBe(false)
+  expect(
+    geminiInventoryRefetchInterval('success', {
+      available: false,
+      host_error: 'gemini_host_timeout',
+      environments: [],
+    })
+  ).toBe(GEMINI_NORMAL_POLL_MS)
+})
+
+test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mount OnboardFlow', async () => {
+  const { ImportPage } = await import('./index')
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const dashboardQueries = () =>
+    geminiHarness.queries.filter(
+      (q) =>
+        Array.isArray(q.queryKey) &&
+        q.queryKey[0] === 'panel' &&
+        q.queryKey[1] === 'dashboard'
+    )
+  try {
+    // 1) Admin entering /import?tab=gemini: dashboard query is disabled and OnboardFlow is not mounted
+    geminiHarness.queries = []
+    routerSearch.tab = 'gemini'
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'gemini-environments'], {
+      available: true,
+      payload_state: 'installed',
+      environments: [],
+    })
+    client.setQueryData(['panel', 'proxies'], { proxies: [] })
+    const geminiHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <ImportPage />
+      </QueryClientProvider>
+    )
+    expect(geminiHtml).toContain('Gemini 宿主环境')
+    expect(geminiHtml).not.toContain('将要创建')
+    expect(dashboardQueries()).toHaveLength(1)
+    expect(dashboardQueries()[0]?.enabled).toBe(false)
+
+    // 2) Cold entry to /import?tab=gemini before me resolves also keeps dashboard disabled
+    geminiHarness.queries = []
+    const coldClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    renderToStaticMarkup(
+      <QueryClientProvider client={coldClient}>
+        <ImportPage />
+      </QueryClientProvider>
+    )
+    expect(dashboardQueries()).toHaveLength(1)
+    expect(dashboardQueries()[0]?.enabled).toBe(false)
+
+    // 3) Default onboard tab enables dashboard query and latches sticky forceMount
+    geminiHarness.queries = []
+    routerSearch.tab = undefined
+    const onboardHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <ImportPage />
+      </QueryClientProvider>
+    )
+    expect(dashboardQueries().length).toBeGreaterThanOrEqual(1)
+    expect(dashboardQueries()[0]?.enabled).toBe(true)
+    expect(onboardHtml).toContain('上线一台')
+
+    // 4) Switching away from onboard -> gemini preserves mounted OnboardFlow (PR #3416)
+    geminiHarness.hooks = { values: [], cursor: 0 }
+    geminiHarness.queries = []
+    routerSearch.tab = undefined
+    client.setQueryData(['panel', 'dashboard'], { vms: [] })
+    const renderSticky = () => {
+      geminiHarness.hooks!.cursor = 0
+      return renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ImportPage />
+        </QueryClientProvider>
+      )
+    }
+    const firstOnboardHtml = renderSticky()
+    expect(firstOnboardHtml).toContain('将要创建')
+    // Simulate user switching tab from onboard -> gemini (selected state is hook slot 0, onboardVisited is hook slot 1)
+    geminiHarness.hooks.values[0] = { requested: undefined, tab: 'gemini' }
+    geminiHarness.queries = []
+    const switchedToGeminiHtml = renderSticky()
+    // OnboardFlow remains forceMounted inside the hidden inactive tab panel while Gemini tab renders
+    expect(switchedToGeminiHtml).toContain('Gemini 宿主环境')
+    expect(switchedToGeminiHtml).toContain('将要创建')
+    expect(switchedToGeminiHtml).toContain('data-[state=inactive]:hidden')
+    expect(dashboardQueries()[0]?.enabled).toBe(true)
+  } finally {
+    geminiHarness.hooks = null
+    routerSearch.tab = undefined
+    geminiHarness.queries = []
+    client.clear()
+  }
+})
+
+test('importGeminiProxyText handles cached panel/proxies payload with undefined proxies field', async () => {
+  const client = new QueryClient()
+  client.setQueryData(proxiesQueryOptions().queryKey, { error: 'stale' })
+  const newProxy = {
+    id: 'px-new-safe',
+    label: 'New',
+    host: '203.0.113.10',
+    port: 1080,
+    enabled: true,
+    kind: 'socks5',
+    address_family: 4,
+    status: 'ok',
+  }
+  const apiSpy = vi.spyOn(apiModule, 'api').mockImplementation((path) => {
+    if (path === '/api/panel/proxies/import') {
+      return Promise.resolve({ added: 1, items: [newProxy] }) as never
+    }
+    return Promise.reject(new Error('pool refresh unavailable')) as never
+  })
+  try {
+    const result = await importGeminiProxyText({
+      client,
+      text: 'socks5://203.0.113.10:1080',
+    })
+    expect(result.proxy.id).toBe('px-new-safe')
+    expect(
+      client.getQueryData<{ proxies?: Array<{ id: string }> }>(
+        geminiProxyOptions.queryKey
+      )?.proxies
+    ).toEqual([newProxy])
+  } finally {
     apiSpy.mockRestore()
     client.clear()
   }

@@ -1071,7 +1071,17 @@ pub async fn live_credentials(
             .await
             .ok()
             .flatten();
-            let health = host.supervisor.health(&vm, 1200).await;
+            // A stopped slot has no kernel UDS to probe, but still keeps the local credential
+            // file fallback so the panel shows its latest expiry.
+            let stopped = vm
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("stopped"));
+            let health = if stopped {
+                json!({ "ok": false, "code": "worker_unavailable", "error": "slot stopped" })
+            } else {
+                host.supervisor.health(&vm, 1200).await
+            };
             (health, file)
         })
     });
@@ -1097,12 +1107,14 @@ impl LiveListInputs {
         live_cache_ms: f64,
     ) {
         let routing = i.routing.clone();
-        let mut t = std::time::Instant::now();
-        let mut lap = |i: &mut vm2_panel::handlers::slots::ListInputs, k: &'static str| {
-            i.phase_ms.push((k, t.elapsed().as_millis() as u64));
-            t = std::time::Instant::now();
-        };
-        if i.account_snapshot.is_none() {
+        // Every read below is independent of the others: run them at once instead of one after
+        // another (the list used to pay the sum of seven round trips on every miss).
+        let timed = |t: std::time::Instant| t.elapsed().as_millis() as u64;
+        let accounts = async {
+            let t = std::time::Instant::now();
+            if i.account_snapshot.is_some() {
+                return (None, timed(t));
+            }
             let mut snap = self.accounts.snapshot().await;
             // The first inference may precede the asynchronous account insert.
             if let Some(rows) = snap["accounts"].as_array_mut() {
@@ -1138,19 +1150,107 @@ impl LiveListInputs {
                     }
                 }
             }
+            (Some(snap), timed(t))
+        };
+        let want_runtime = i.runtime_by_id.is_none();
+        let runtime = async {
+            let t = std::time::Instant::now();
+            if !want_runtime {
+                return (None, timed(t));
+            }
+            let m = self.store.account_runtime().list().await.ok().map(|rows| {
+                let mut m = HashMap::new();
+                for r in rows {
+                    if let (Some(id), Ok(v)) = (r.account_id.clone(), serde_json::to_value(&r)) {
+                        m.insert(id, v);
+                    }
+                }
+                m
+            });
+            (m, timed(t))
+        };
+        let want_identities = i.slot_identities.is_none();
+        let identities = async {
+            if !want_identities {
+                return None;
+            }
+            let ids: Vec<String> = records
+                .iter()
+                .filter_map(|r| r.get("id").map(to_js_string))
+                .collect();
+            self.store
+                .slot_identities()
+                .list_by_ids(&ids)
+                .await
+                .ok()
+                .map(|map| {
+                    map.into_iter()
+                        .filter_map(|(k, v)| serde_json::to_value(v).ok().map(|v| (k, v)))
+                        .collect()
+                })
+        };
+        let want_pool = i.proxy_pool.is_none();
+        let pool = async {
+            let t = std::time::Instant::now();
+            let p = match self.facts.get().and_then(std::sync::Weak::upgrade) {
+                Some(f) if want_pool => f.pool_snapshot_async().await,
+                _ => None,
+            };
+            (p, timed(t))
+        };
+        let want_creds = i.live_health.is_empty() && i.credential_files.is_empty();
+        let creds = async {
+            let t = std::time::Instant::now();
+            let rows = match &self.host {
+                Some(host) if want_creds => {
+                    live_credentials(host, &self.project_root, records, live_cache_ms).await
+                }
+                _ => Vec::new(),
+            };
+            (rows, timed(t))
+        };
+        let want_penalties = i.node_penalties.is_empty();
+        let penalties = async {
+            let t = std::time::Instant::now();
+            let m = if want_penalties {
+                Some(
+                    crate::cp_wire::panel_facts::node_penalty_map(
+                        &self.store,
+                        &self.engine,
+                        now_ms(),
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            (m, timed(t))
+        };
+        let t_sched = std::time::Instant::now();
+        let live = live_snapshot(&self.engine);
+        let sched_ms = timed(t_sched);
+        let (
+            (snap, accounts_ms),
+            (runtime, runtime_ms),
+            identities,
+            (pool, pool_ms),
+            (creds, creds_ms),
+            (penalties, penalties_ms),
+        ) = tokio::join!(accounts, runtime, identities, pool, creds, penalties);
+
+        if let Some(snap) = snap {
             if i.tiers.is_none() {
                 i.tiers = snap.get("tiers").cloned();
             }
             i.account_snapshot = Some(snap);
         }
-        lap(i, "accounts");
+        i.phase_ms.push(("accounts", accounts_ms));
         if i.quota_config.is_null() {
             i.quota_config = routing.get("quota").cloned().unwrap_or_else(|| json!({}));
         }
         if i.concurrency.is_none() {
             i.concurrency = routing.get("concurrency").cloned();
         }
-        let live = live_snapshot(&self.engine);
         if i.pool.is_null() || i.pool.as_object().is_some_and(|o| o.is_empty()) {
             i.pool = pool_scheduler_snapshot(live.as_ref(), &routing);
         }
@@ -1169,62 +1269,34 @@ impl LiveListInputs {
                 i.live_main_pools = l.get("main_pools").filter(|v| truthy(v)).cloned();
             }
         }
-        lap(i, "sched");
-        if i.runtime_by_id.is_none() {
-            if let Ok(rows) = self.store.account_runtime().list().await {
-                let mut m = HashMap::new();
-                for r in rows {
-                    if let (Some(id), Ok(v)) = (r.account_id.clone(), serde_json::to_value(&r)) {
-                        m.insert(id, v);
-                    }
-                }
-                i.runtime_by_id = Some(m);
-            }
+        i.phase_ms.push(("sched", sched_ms));
+        if runtime.is_some() {
+            i.runtime_by_id = runtime;
         }
-        lap(i, "runtime");
-        if i.slot_identities.is_none() {
-            let ids: Vec<String> = records
-                .iter()
-                .filter_map(|r| r.get("id").map(to_js_string))
-                .collect();
-            if let Ok(map) = self.store.slot_identities().list_by_ids(&ids).await {
-                i.slot_identities = Some(
-                    map.into_iter()
-                        .filter_map(|(k, v)| serde_json::to_value(v).ok().map(|v| (k, v)))
-                        .collect(),
-                );
-            }
+        i.phase_ms.push(("runtime", runtime_ms));
+        if identities.is_some() {
+            i.slot_identities = identities;
         }
-        if i.proxy_pool.is_none() {
-            if let Some(f) = self.facts.get().and_then(std::sync::Weak::upgrade) {
-                i.proxy_pool = f.pool_snapshot_async().await;
-            }
+        if pool.is_some() {
+            i.proxy_pool = pool;
         }
-        lap(i, "pool");
-        if i.live_health.is_empty() && i.credential_files.is_empty() {
-            if let Some(host) = &self.host {
-                for (id, health, file) in
-                    live_credentials(host, &self.project_root, records, live_cache_ms).await
-                {
-                    if let Some(f) = file {
-                        i.credential_files.insert(id.clone(), f);
-                    }
-                    i.live_health.insert(id, health);
-                }
+        i.phase_ms.push(("pool", pool_ms));
+        for (id, health, file) in creds {
+            if let Some(f) = file {
+                i.credential_files.insert(id.clone(), f);
             }
+            i.live_health.insert(id, health);
         }
-        lap(i, "live_creds");
-        if i.node_penalties.is_empty() {
-            i.node_penalties =
-                crate::cp_wire::panel_facts::node_penalty_map(&self.store, &self.engine, now_ms())
-                    .await;
+        i.phase_ms.push(("live_creds", creds_ms));
+        if let Some(p) = penalties {
+            i.node_penalties = p;
         }
         if i.kernel_faults.is_empty() {
             if let Some(w) = self.slots.as_ref().and_then(|s| s.kernel_watch.get()) {
                 i.kernel_faults = crate::cp_wire::panel_facts::kernel_fault_map(&w.faults, records);
             }
         }
-        lap(i, "penalties");
+        i.phase_ms.push(("penalties", penalties_ms));
     }
 }
 

@@ -275,7 +275,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
                     type='button'
                     size='sm'
                     variant='ghost'
-                    className='h-5 px-1.5 text-[11px] text-primary'
+                    className='h-6 px-1.5 text-[11px] text-primary'
                     onClick={() => actions.openSubscriptionExpiry?.(vm)}
                   >
                     {subExpiry ? '修改' : '设置'}
@@ -382,8 +382,9 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         ) : null}
         <Button
           size='sm'
-          variant='outline'
+          variant='destructive-outline'
           disabled={!restricted || actions.recoveringId === vm.id}
+          loading={actions.recoveringId === vm.id}
           title={restricted ?? '当前没有冷却或熔断'}
           onClick={() => actions.recover(vm)}
         >

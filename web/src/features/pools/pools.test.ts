@@ -1019,6 +1019,8 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
       expect(apiSpy).not.toHaveBeenCalled()
 
       const singleHtml = renderKeysTab()
+      expect(singleHtml).toContain('aria-label="解绑 Strict Client"')
+      expect(singleHtml).toContain('border-destructive/45')
       const singleDialog =
         poolsHarness.confirmDialogs[poolsHarness.confirmDialogs.length - 1]
       expect(singleDialog?.open).toBe(true)
@@ -1138,6 +1140,8 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
       expect(deleteStickySpy).not.toHaveBeenCalled()
 
       const openHtml = renderStickyTab()
+      expect(openHtml).toContain('aria-label="解绑 会话粘性 sess-xyz"')
+      expect(openHtml).toContain('border-destructive/45')
       const dialog = poolsHarness.confirmDialogs.find(
         (d) => d.title === '解绑会话粘性'
       )

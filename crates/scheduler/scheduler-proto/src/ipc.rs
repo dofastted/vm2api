@@ -166,6 +166,12 @@ pub struct NodeTelemetryUpdate {
     /// Without it the probe applies unconditionally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_sampled_at_ms: Option<u64>,
+    /// Per-window clocks for control-plane snapshots assembled from several Codex samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_window_sampled_at_ms: Option<[Option<u64>; 2]>,
+    /// Older producers date resets with the corresponding window utilization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_reset_sampled_at_ms: Option<[Option<u64>; 2]>,
     /// Epoch ms at which the credits reading in this update was fetched upstream (an official
     /// probe's credits, or the vm.json / runtime-row credits a control-plane tick re-reads). With
     /// it the credits fields are ordered against the node's current credits reading by this time,
@@ -174,6 +180,9 @@ pub struct NodeTelemetryUpdate {
     /// `quota_sampled_at_ms`; a control-plane tick without it keeps the expiry comparison.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_credits_sampled_at_ms: Option<u64>,
+    /// Local restart/promotion seed only. The producer clock never determines the credits TTL.
+    #[serde(skip)]
+    pub codex_credits_future: Option<crate::codex_quota::FutureClamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_pressure: Option<bool>,
     /// 238 exhaustion_guard `continuing` band: only sessions already pinned to

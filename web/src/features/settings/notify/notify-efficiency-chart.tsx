@@ -29,8 +29,17 @@ export default function NotifyEfficiencyChart({ series }: Props) {
     )
   }
 
+  const totalSent = series.reduce((sum, item) => sum + item.sent, 0)
+  const totalSuppressed = series.reduce((sum, item) => sum + item.suppressed, 0)
+  const totalMerged = series.reduce((sum, item) => sum + item.merged, 0)
+  const totalFailed = series.reduce((sum, item) => sum + item.failed, 0)
+
   return (
-    <div className='space-y-3'>
+    <figure className='space-y-3'>
+      <figcaption className='sr-only'>
+        通知推送趋势图，共 {series.length} 个时段：已发送 {totalSent}，降噪拦截{' '}
+        {totalSuppressed}，聚合合并 {totalMerged}，发送失败 {totalFailed}
+      </figcaption>
       <div className='flex flex-wrap items-center gap-4 text-xs text-muted-foreground'>
         {LEGEND_ITEMS.map((item) => (
           <span key={item.key} className='inline-flex items-center gap-1.5'>
@@ -43,7 +52,7 @@ export default function NotifyEfficiencyChart({ series }: Props) {
           </span>
         ))}
       </div>
-      <div className='h-[220px] w-full'>
+      <div className='h-[220px] w-full' aria-hidden='true'>
         <ResponsiveContainer width='100%' height='100%'>
           <BarChart
             data={series}
@@ -107,6 +116,62 @@ export default function NotifyEfficiencyChart({ series }: Props) {
           </BarChart>
         </ResponsiveContainer>
       </div>
-    </div>
+      <details className='text-xs text-muted-foreground'>
+        <summary className='cursor-pointer select-none hover:text-foreground'>
+          查看趋势数据明细表（{series.length} 个时段）
+        </summary>
+        <div className='mt-2 overflow-x-auto rounded-md border'>
+          <table className='w-full text-xs'>
+            <caption className='sr-only'>通知推送趋势各时段数据明细</caption>
+            <thead>
+              <tr className='border-b bg-muted/35 text-muted-foreground'>
+                <th scope='col' className='px-2.5 py-1.5 text-left font-medium'>
+                  时段
+                </th>
+                <th
+                  scope='col'
+                  className='px-2.5 py-1.5 text-right font-medium'
+                >
+                  已发送
+                </th>
+                <th
+                  scope='col'
+                  className='px-2.5 py-1.5 text-right font-medium'
+                >
+                  降噪拦截
+                </th>
+                <th
+                  scope='col'
+                  className='px-2.5 py-1.5 text-right font-medium'
+                >
+                  聚合合并
+                </th>
+                <th
+                  scope='col'
+                  className='px-2.5 py-1.5 text-right font-medium'
+                >
+                  发送失败
+                </th>
+              </tr>
+            </thead>
+            <tbody className='divide-y tabular-nums'>
+              {series.map((item) => (
+                <tr key={item.label}>
+                  <td className='px-2.5 py-1.5 font-medium text-foreground'>
+                    {item.label}
+                  </td>
+                  <td className='px-2.5 py-1.5 text-right'>{item.sent}</td>
+                  <td className='px-2.5 py-1.5 text-right'>
+                    {item.suppressed}
+                  </td>
+                  <td className='px-2.5 py-1.5 text-right'>{item.merged}</td>
+                  <td className='px-2.5 py-1.5 text-right'>{item.failed}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </figure>
   )
 }

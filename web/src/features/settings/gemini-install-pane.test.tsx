@@ -459,4 +459,26 @@ describe('CRAGGemini one-click download and system install UI', () => {
     expect(html).not.toContain('<textarea')
     expect(html).not.toContain('<button')
   })
+
+  test('renders accessible live status regions for bootstrap and host bundle drift notices', () => {
+    const driftClient = new QueryClient()
+    driftClient.setQueryData(
+      maintenanceQueryOptions.queryKey,
+      baseSnapshot({
+        host_bundle_version: '0.1.0',
+        control_plane_version: '0.2.0',
+      })
+    )
+    try {
+      const driftHtml = renderToStaticMarkup(
+        <QueryClientProvider client={driftClient}>
+          <GeminiInstallPane />
+        </QueryClientProvider>
+      )
+      expect(driftHtml).toContain('复制宿主单升命令')
+      expect(driftHtml).toContain('role="status"')
+    } finally {
+      driftClient.clear()
+    }
+  })
 })

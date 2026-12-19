@@ -149,8 +149,9 @@ export function NotifyEfficiencyPanel({
                 <button
                   key={r}
                   type='button'
+                  aria-pressed={range === r}
                   onClick={() => onRangeChange(r)}
-                  className={`rounded-xs px-2.5 py-1 text-xs font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring ${
+                  className={`min-h-7 rounded-xs px-2.5 py-1 text-xs font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring pointer-coarse:min-h-11 ${
                     range === r
                       ? 'bg-background text-foreground shadow-xs'
                       : 'text-muted-foreground hover:text-foreground'
@@ -258,13 +259,37 @@ export function NotifyEfficiencyPanel({
             </div>
             <div className='overflow-x-auto rounded-md border'>
               <table className='w-full text-xs'>
+                <caption className='sr-only'>三主池账号现状汇总</caption>
                 <thead>
                   <tr className='border-b bg-muted/35 text-muted-foreground'>
-                    <th className='px-2.5 py-2 text-left font-medium'>主池</th>
-                    <th className='px-2 py-2 text-right font-medium'>可用</th>
-                    <th className='px-2 py-2 text-right font-medium'>不可用</th>
-                    <th className='px-2 py-2 text-right font-medium'>今封</th>
-                    <th className='px-2.5 py-2 text-right font-medium'>
+                    <th
+                      scope='col'
+                      className='px-2.5 py-2 text-left font-medium'
+                    >
+                      主池
+                    </th>
+                    <th
+                      scope='col'
+                      className='px-2 py-2 text-right font-medium'
+                    >
+                      可用
+                    </th>
+                    <th
+                      scope='col'
+                      className='px-2 py-2 text-right font-medium'
+                    >
+                      不可用
+                    </th>
+                    <th
+                      scope='col'
+                      className='px-2 py-2 text-right font-medium'
+                    >
+                      今封
+                    </th>
+                    <th
+                      scope='col'
+                      className='px-2.5 py-2 text-right font-medium'
+                    >
                       可恢复
                     </th>
                   </tr>

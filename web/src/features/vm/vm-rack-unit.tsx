@@ -1,4 +1,4 @@
-import { memo, type KeyboardEvent, type MouseEvent } from 'react'
+import { memo } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { resetCountdown } from '@/lib/fable-status'
@@ -15,13 +15,14 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { GeminiFamilyMiniStrip } from '@/features/vm/gemini-account-quota'
 import { RISK_SOLID, riskFg, riskLevel } from '@/features/vm/usage-meter'
 import { VmAccountIdentity } from '@/features/vm/vm-account-identity'
+import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import {
   BLADE_STATE_CLASS,
   BladeControls,
+  CardOverlayTrigger,
   GeminiSlotStatus,
   tierStyle,
-  useOpenOnKey,
   VmSeats,
 } from '@/features/vm/vm-rack-blade'
 import {
@@ -90,9 +91,9 @@ export const VmUnit = memo(function VmUnit({
   showSlotCode?: boolean
   theme?: VmPageTheme
   selected?: boolean
-  onToggleSelect?: (shiftKey: boolean) => void
+  onToggleSelect?: (id: string, shiftKey: boolean) => void
 }) {
-  const open = useOpenOnKey(vm)
+  const actions = useVmActions()
   const state = bladeState(vm)
   const isOps = theme === 'ops'
   const windows = vmWindows(vm, now)
@@ -110,33 +111,11 @@ export const VmUnit = memo(function VmUnit({
     : NOTE[state]
   const restricted = isRestrictedSchedule(vm)
   const restrictedLabel = restrictionBadgeText(vm)
-  const cardInteract = onToggleSelect
-    ? {
-        onClick: (e: MouseEvent<HTMLElement>) => {
-          e.preventDefault()
-          onToggleSelect(e.shiftKey)
-        },
-        onKeyDown: (e: KeyboardEvent<HTMLElement>) => {
-          if (e.target !== e.currentTarget) return
-          if (e.key !== 'Enter' && e.key !== ' ') return
-          e.preventDefault()
-          onToggleSelect(e.shiftKey)
-        },
-      }
-    : open
   return (
     <article
-      role='button'
-      tabIndex={0}
-      aria-label={
-        onToggleSelect
-          ? `${selected ? '取消勾选' : '勾选'} ${vm.id}`
-          : `查看 ${vm.id} 详情`
-      }
-      aria-pressed={onToggleSelect ? selected : undefined}
       style={tierStyle(vm)}
       className={cn(
-        'relative grid min-h-[136px] min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_auto_1fr_auto] gap-x-2 gap-y-1 px-2.5 ps-3 pt-2 pb-1.5 transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring',
+        'relative grid min-h-[136px] min-w-0 grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_auto_1fr_auto] gap-x-2 gap-y-1 px-2.5 ps-3 pt-2 pb-1.5 transition-colors duration-150 ease-out',
         "before:absolute before:top-2.5 before:left-0 before:h-3.5 before:w-0.5 before:rounded-r-[2px] before:bg-[color:var(--tc,transparent)] before:content-['']",
         isOps
           ? 'rounded-[8px] border border-border bg-card hover:bg-[color:var(--ops-row-hover)]'
@@ -148,8 +127,17 @@ export const VmUnit = memo(function VmUnit({
         vmManuallyOff(vm) && 'opacity-80',
         selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
-      {...cardInteract}
     >
+      <CardOverlayTrigger
+        vmId={vm.id}
+        selected={selected}
+        selectable={Boolean(onToggleSelect)}
+        onClick={(shiftKey) =>
+          onToggleSelect
+            ? onToggleSelect(vm.id, shiftKey)
+            : actions.openDetail(vm)
+        }
+      />
       <div
         className={cn('min-w-0', onToggleSelect ? 'col-span-1' : 'col-span-2')}
       >
@@ -161,18 +149,13 @@ export const VmUnit = memo(function VmUnit({
         />
       </div>
       {onToggleSelect ? (
-        <span
-          className='shrink-0 self-start pt-0.5'
-          onClick={(e) => e.stopPropagation()}
-          onKeyDown={(e) => e.stopPropagation()}
-        >
+        <span className='relative z-[1] shrink-0 self-start pt-0.5'>
           <Checkbox
             checked={selected}
-            tabIndex={-1}
             aria-label={`选择 ${vm.name || vm.id}`}
             onClick={(e) => {
               e.stopPropagation()
-              onToggleSelect(e.shiftKey)
+              onToggleSelect(vm.id, e.shiftKey)
             }}
           />
         </span>

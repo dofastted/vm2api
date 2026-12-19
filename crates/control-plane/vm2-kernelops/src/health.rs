@@ -136,9 +136,14 @@ fn failure(code: &str, error: &str) -> Value {
     json!({ "ok": false, "status": 0, "error": error, "code": code })
 }
 
-/// `readInternalToken(exec)`: the trimmed token file, `''` when unreadable.
-fn read_token(path: Option<&Path>) -> String {
-    path.and_then(|p| std::fs::read_to_string(p).ok())
+/// `readInternalToken(exec)`: the trimmed token file, `''` when unreadable. Read through
+/// `tokio::fs` (the blocking pool): a panel poll probes every slot at once from async workers.
+async fn read_token(path: Option<&Path>) -> String {
+    let Some(p) = path else {
+        return String::new();
+    };
+    tokio::fs::read_to_string(p)
+        .await
         .map(|t| t.trim().to_string())
         .unwrap_or_default()
 }
@@ -227,7 +232,7 @@ pub async fn worker_health(exec: &KernelExec, opts: HealthOpts) -> Value {
             "slot worker socket is not configured",
         );
     };
-    let token = read_token(paths.token_path.as_deref());
+    let token = read_token(paths.token_path.as_deref()).await;
     if opts.require_internal_token && token.is_empty() {
         return failure(
             "worker_token_missing",
@@ -300,7 +305,12 @@ pub async fn rust_kernel_health(exec: &KernelExec, opts: HealthOpts, now_ms: f64
         let s = js_string(src).replace("go-worker", "rust-kernel");
         health["source"] = Value::String(s);
     }
-    with_crag_credential(exec, health, now_ms)
+    // The credential summary reads the slot's cli-home file: off the async workers.
+    let exec = exec.clone();
+    let fallback = health.clone();
+    tokio::task::spawn_blocking(move || with_crag_credential(&exec, health, now_ms))
+        .await
+        .unwrap_or(fallback)
 }
 
 fn num(v: Option<&Value>) -> f64 {
@@ -354,4 +364,61 @@ pub fn reachable(h: &Value) -> bool {
         && h.get("healthy") != Some(&Value::Bool(false))
         && h.get("recovering") != Some(&Value::Bool(true))
         && cli_ready(h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn kernel_health_reads_the_token_file_and_merges_the_worker_body() {
+        let run = std::env::temp_dir().join(format!("kh-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&run).unwrap();
+        let (sock, token) = (run.join("kernel.sock"), run.join("internal.token"));
+        let _ = std::fs::remove_file(&sock);
+        std::fs::write(&token, "  tok-test-1  \n").unwrap();
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            let body = r#"{"ok":true,"source":"go-worker","dataplane":"crag"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+        let vm = json!({ "id": "vm-kh", "runtime": {
+            "kernel_socket": sock.to_string_lossy(),
+            "worker_token_file": token.to_string_lossy(),
+        }});
+        let exec = KernelExec::new(&run, &vm);
+        let opts = HealthOpts {
+            require_internal_token: true,
+            ..HealthOpts::default()
+        };
+        let h = rust_kernel_health(&exec, opts, 0.0).await;
+        assert_eq!(h["ok"], true, "{h}");
+        let req = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the worker was asked")
+            .unwrap();
+        assert!(
+            req.contains("x-kin-internal-token: tok-test-1\r\n"),
+            "{req}"
+        );
+        assert_eq!(h["ok"], true, "{h}");
+        assert_eq!(h["source"], "rust-kernel", "{h}");
+        // Not a crag-v2 kernel: no credential summary is attached.
+        assert!(h.get("credential").is_none(), "{h}");
+        // A missing token file fails closed when the token is required.
+        std::fs::remove_file(&token).unwrap();
+        let h = rust_kernel_health(&exec, opts, 0.0).await;
+        assert_eq!(h["code"], "worker_token_missing", "{h}");
+        let _ = std::fs::remove_dir_all(&run);
+    }
 }

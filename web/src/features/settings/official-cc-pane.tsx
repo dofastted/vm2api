@@ -1,3 +1,4 @@
+import { ChevronDown } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
   Collapsible,
@@ -137,8 +138,12 @@ export function OfficialCcSettingsPane({
         </div>
 
         <Collapsible>
-          <CollapsibleTrigger className='text-sm text-muted-foreground hover:text-foreground'>
+          <CollapsibleTrigger className='inline-flex min-h-11 cursor-pointer items-center gap-1.5 rounded-md px-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none [&[data-state=open]>svg]:rotate-180'>
             高级设置
+            <ChevronDown
+              className='size-4 transition-transform duration-150'
+              aria-hidden
+            />
           </CollapsibleTrigger>
           <CollapsibleContent className='space-y-3 pt-3'>
             <div className='divide-y'>
@@ -160,12 +165,16 @@ export function OfficialCcSettingsPane({
                 id='occ-hello'
                 maxLength={200}
                 placeholder='hello'
+                aria-describedby='occ-hello-hint'
                 value={String(config.hello_prompt ?? 'hello')}
                 onChange={(e) => set({ hello_prompt: e.target.value })}
                 onBlur={(e) => {
                   if (!e.target.value.trim()) set({ hello_prompt: 'hello' })
                 }}
               />
+              <p id='occ-hello-hint' className='text-xs text-muted-foreground'>
+                留空失焦后自动恢复为 hello
+              </p>
             </div>
 
             <div className='grid gap-3 sm:grid-cols-2'>

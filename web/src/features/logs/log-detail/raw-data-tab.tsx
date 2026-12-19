@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { RequestLogItem } from '@/types/panel-logs'
-import { Check, Copy, Search, WrapText, X } from 'lucide-react'
+import { Check, Copy, RefreshCw, Search, WrapText, X } from 'lucide-react'
+import { toast } from 'sonner'
 import { maskPresentedKey } from '@/lib/log-mute'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
@@ -112,20 +113,30 @@ function sections(item: RequestLogItem): Section[] {
 
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false)
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch {
+      toast.error('复制失败，请检查剪贴板权限')
+    }
+  }
+
   return (
     <Button
       type='button'
       variant='ghost'
       size='sm'
       className='h-7 gap-1 px-2 text-xs'
-      onClick={() => {
-        void navigator.clipboard.writeText(text).then(() => {
-          setCopied(true)
-          setTimeout(() => setCopied(false), 1500)
-        })
-      }}
+      onClick={() => void handleCopy()}
     >
-      {copied ? <Check className='h-3 w-3' /> : <Copy className='h-3 w-3' />}
+      {copied ? (
+        <Check className='h-3 w-3' aria-hidden='true' />
+      ) : (
+        <Copy className='h-3 w-3' aria-hidden='true' />
+      )}
       {copied ? '已复制' : '复制'}
     </Button>
   )
@@ -159,13 +170,24 @@ export function RawDataTab({
   }
   if (detail.isError && !list.length) {
     return (
-      <div className='space-y-2 rounded-lg border border-destructive/40 bg-destructive/5 p-6 text-sm text-destructive'>
+      <div className='space-y-3 rounded-lg border border-destructive/40 bg-destructive/5 p-6 text-sm text-destructive'>
         <p>
           原始数据加载失败
           {detail.error instanceof Error && detail.error.message
             ? `：${detail.error.message}`
             : ''}
         </p>
+        {typeof detail.refetch === 'function' ? (
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            onClick={() => void detail.refetch()}
+          >
+            <RefreshCw className='size-3.5' aria-hidden='true' />
+            重试
+          </Button>
+        ) : null}
       </div>
     )
   }
@@ -241,15 +263,20 @@ export function RawDataTab({
           </Badge>
         ) : null}
       </div>
-      <div className='flex flex-wrap gap-1'>
+      <div
+        role='group'
+        aria-label='原始数据分段'
+        className='flex flex-wrap gap-1'
+      >
         {list.map((s) => (
           <button
             key={s.id}
             type='button'
+            aria-pressed={s.id === current.id}
             data-active={s.id === current.id}
             onClick={() => setActive(s.id)}
             className={cn(
-              'cursor-pointer rounded-md border px-2.5 py-1 text-xs transition-colors',
+              'min-h-6 cursor-pointer rounded-md border px-2.5 py-1 text-xs transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
               'hover:bg-muted/60 data-[active=true]:border-primary/50 data-[active=true]:bg-primary/10 data-[active=true]:text-primary'
             )}
           >
@@ -275,16 +302,16 @@ export function RawDataTab({
                 onChange={(event) => setNeedle(event.target.value)}
                 placeholder='筛选关键字…'
                 aria-label='筛选原始数据关键字'
-                className='h-8 pr-6 pl-6 text-xs sm:h-7'
+                className='h-8 pr-8 pl-6 text-xs sm:h-7'
               />
               {needle ? (
                 <button
                   type='button'
                   aria-label='清空筛选'
                   onClick={() => setNeedle('')}
-                  className='absolute top-1/2 right-1.5 -translate-y-1/2 cursor-pointer text-muted-foreground hover:text-foreground'
+                  className='absolute top-1/2 right-1 inline-flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:-inset-2.5'
                 >
-                  <X className='h-3 w-3' />
+                  <X className='h-3 w-3' aria-hidden='true' />
                 </button>
               ) : null}
             </div>

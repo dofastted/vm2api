@@ -2440,11 +2440,25 @@ fn crag_604_tool_search_tool_result_handles_top_level_and_nested_content_tool_re
 fn spec_embedded_2_1_337_schema_and_69_builtin_tools() {
     let spec = ClaudeCodeSpec::embedded();
     assert_eq!(spec.schema_version, 1);
-    assert_eq!(spec.spec_revision, "2026-12-06.1");
+    assert_eq!(spec.spec_revision, "2026-12-19.1");
     assert_eq!(spec.claude_version, "2.1.337");
     assert_eq!(spec.version_policy.min_supported_version, "2.1.296");
-    assert_eq!(spec.version_policy.max_supported_version, "2.1.337");
+    assert_eq!(spec.version_policy.max_supported_version, "2.1.348");
     assert!(spec.version_policy.clamp_above_ceiling);
+    for beta_348 in [
+        "cyber-verification-status-2026-10-26",
+        "dangerous-tool-use-2026-10-15",
+        "dangerous-tool-use-classifier-tool-calls-2026-11-23",
+        "evaluate-safeguards-2026-11-21",
+        "message-threads-2026-12-01",
+        "token-counting-2024-11-01",
+        "tool-call-token-2026-12-09",
+    ] {
+        assert!(
+            spec.wire_defaults.known_betas.contains(beta_348),
+            "expected CC 2.1.348 beta {beta_348} in known_betas"
+        );
+    }
 
     assert_eq!(
         spec.wire_defaults
@@ -4209,7 +4223,7 @@ fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_mcp_ext_tool_wire_mapping() {
     let baseline: serde_json::Value =
         serde_json::from_str(raw_baseline).expect("valid baseline json");
     assert_eq!(baseline["claude_version"], "2.1.337");
-    assert_eq!(baseline["crag_version"], "6.0.35");
+    assert_eq!(baseline["crag_version"], "6.0.36");
     let tools = &baseline["outbound_messages"]["tools"];
     assert_eq!(tools["mcp_ext_bridge"], true);
     assert_eq!(tools["zero_tool_array"], true);

@@ -212,7 +212,7 @@ export function FleetPulse({
                   aria-pressed={filter === z.key}
                   onClick={() => onFilter(filter === z.key ? 'all' : z.key)}
                   className={cn(
-                    "flex h-8 max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-[7px] px-2 text-xs font-semibold whitespace-nowrap before:h-3.5 before:w-[3px] before:shrink-0 before:rounded-[2px] before:bg-[color:var(--zc)] before:content-[''] motion-safe:transition-[flex-grow,opacity] motion-safe:duration-500 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)] sm:min-w-max sm:px-2.5",
+                    "flex h-8 max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-[7px] px-2 text-xs font-semibold whitespace-nowrap transition-opacity duration-200 before:h-3.5 before:w-[3px] before:shrink-0 before:rounded-[2px] before:bg-[color:var(--zc)] before:content-[''] motion-reduce:transition-none sm:min-w-max sm:px-2.5",
                     'bg-[color:color-mix(in_oklch,var(--zc)_20%,var(--card))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--zc)_40%,transparent)]',
                     focused && filter !== z.key && 'opacity-35'
                   )}
@@ -255,36 +255,33 @@ export function FleetPulse({
           </span>
         }
       >
-        <div className='flex h-[46px] items-end gap-1.5'>
+        <div
+          role='group'
+          aria-label='7 天窗口余量分布'
+          className='flex h-[46px] items-end gap-1.5'
+        >
           {HEADROOM_BUCKETS.map((bucket, i) => (
-            <Tooltip key={bucket.label}>
-              <TooltipTrigger asChild>
-                <button
-                  type='button'
-                  aria-label={`余量 ${bucket.label}–${Number(bucket.label) + 20}% ${pulse.headroom[i]} 台`}
-                  className='flex h-full flex-1 cursor-default flex-col justify-end gap-1'
-                >
-                  <span className='text-center text-[10px] leading-none text-muted-foreground tabular-nums'>
-                    {pulse.headroom[i] || ''}
-                  </span>
-                  <span
-                    className='w-full rounded-[3px] motion-safe:transition-[height] motion-safe:duration-500 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)]'
-                    style={{
-                      height: pulse.headroom[i]
-                        ? `${Math.max(8, (pulse.headroom[i] / headroomMax) * 100)}%`
-                        : '2px',
-                      backgroundColor: pulse.headroom[i]
-                        ? bucket.color
-                        : 'var(--track)',
-                    }}
-                  />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent>
-                余量 {bucket.label}–{Number(bucket.label) + 20}% ·{' '}
-                {pulse.headroom[i]} 台
-              </TooltipContent>
-            </Tooltip>
+            <div
+              key={bucket.label}
+              aria-label={`余量 ${bucket.label}–${Number(bucket.label) + 20}% ${pulse.headroom[i]} 台`}
+              title={`余量 ${bucket.label}–${Number(bucket.label) + 20}% · ${pulse.headroom[i]} 台`}
+              className='flex h-full flex-1 flex-col justify-end gap-1'
+            >
+              <span className='text-center text-[10px] leading-none text-muted-foreground tabular-nums'>
+                {pulse.headroom[i] || ''}
+              </span>
+              <span
+                className='w-full rounded-[3px]'
+                style={{
+                  height: pulse.headroom[i]
+                    ? `${Math.max(8, (pulse.headroom[i] / headroomMax) * 100)}%`
+                    : '2px',
+                  backgroundColor: pulse.headroom[i]
+                    ? bucket.color
+                    : 'var(--track)',
+                }}
+              />
+            </div>
           ))}
         </div>
         <div className='flex justify-between font-mono text-[10px] leading-none text-muted-foreground tabular-nums'>
@@ -352,7 +349,7 @@ export function FleetPulse({
             {weekTotal > 0 ? (
               <>
                 <span
-                  className='h-full motion-safe:transition-[flex-grow] motion-safe:duration-500'
+                  className='h-full'
                   style={{
                     flexGrow: pulse.weekSuccess,
                     flexBasis: 0,

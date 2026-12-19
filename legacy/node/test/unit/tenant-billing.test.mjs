@@ -138,6 +138,12 @@ test('billingStats and billingStatsAsync push aligned windows and healthBuckets 
     executedSql.push(String(sql))
     return origReadRowsAsync(sql, params)
   }
+  // The rollup and health reads run with `jit = off` on their own client.
+  const origReadHeavyRowsAsync = logs._readHeavyRowsAsync.bind(logs)
+  logs._readHeavyRowsAsync = async (pool, sql, params = [], opts) => {
+    executedSql.push(String(sql))
+    return origReadHeavyRowsAsync(pool, sql, params, opts)
+  }
 
   const syncStats = logs.billingStats({ now, accountWindows })
   const asyncStats = await logs.billingStatsAsync({ now, accountWindows })
