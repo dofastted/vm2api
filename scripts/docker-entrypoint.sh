@@ -110,7 +110,7 @@ else:
 }
 sync_crag_protocol_spec
 
-# ARM64 主机上 slot 是 amd64，依赖宿主 qemu-x86_64 binfmt handler（重启后可能丢失）。
+# ARM64 主机的 amd64 兼容组件依赖宿主 qemu-x86_64 binfmt handler。
 # 静态 amd64 kin-worker 无参数时以 2 退出；shell 返回 126/127 表示无法执行 x86 程序。
 # 只提示不阻塞：面板仍要能打开。
 X86_PROBE="${KIN_X86_PROBE_BIN:-/opt/vm2api/cluster-bin-amd64/kin-worker}"

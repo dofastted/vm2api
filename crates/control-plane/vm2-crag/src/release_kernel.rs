@@ -17,7 +17,18 @@ pub const KERNEL_RELEASE_ASSET: &str = "kin-kernel";
 pub const CLI_NODE_RELEASE_ASSET: &str = "cli-node";
 pub const CC_NODE_RELEASE_ASSET: &str = "cc-node";
 pub const KERNEL_CRAG_RELEASE_ASSET: &str = "kin-kernel-crag";
-pub const CRAG_V2_RELEASE_ASSET: &str = "crag-v2-licensed-amd64.tar.gz";
+pub const NATIVE_ARM64: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+pub const CRAG_AMD64_ASSET: &str = "crag-v2-licensed-amd64.tar.gz";
+pub const CRAG_ARM64_ASSET: &str = "crag-v2-licensed-arm64.tar.gz";
+pub const CRAG_V2_RELEASE_ASSET: &str = if NATIVE_ARM64 {
+    CRAG_ARM64_ASSET
+} else {
+    CRAG_AMD64_ASSET
+};
+
+pub fn is_crag_archive(name: &str) -> bool {
+    matches!(name, CRAG_AMD64_ASSET | CRAG_ARM64_ASSET)
+}
 pub const MAX_CRAG_V2_DOWNLOAD_BYTES: f64 = 512.0 * 1024.0 * 1024.0;
 pub const MAX_KERNEL_DOWNLOAD_BYTES: f64 = 32.0 * 1024.0 * 1024.0;
 pub const MAX_CLI_NODE_DOWNLOAD_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
@@ -146,8 +157,7 @@ pub fn is_allowed_kernel_url(raw: &str, redirect: bool, crag: bool) -> bool {
         let Some((tag, name)) = rest.split_once('/') else {
             return false;
         };
-        if crag && crate::kernel_catalog::is_crag_payload_tag(tag) && name == CRAG_V2_RELEASE_ASSET
-        {
+        if crag && crate::kernel_catalog::is_crag_payload_tag(tag) && is_crag_archive(name) {
             return true;
         }
         return release_version_segment(tag)
@@ -156,7 +166,8 @@ pub fn is_allowed_kernel_url(raw: &str, redirect: bool, crag: bool) -> bool {
                 CLI_NODE_RELEASE_ASSET,
                 CC_NODE_RELEASE_ASSET,
                 KERNEL_CRAG_RELEASE_ASSET,
-                CRAG_V2_RELEASE_ASSET,
+                CRAG_AMD64_ASSET,
+                CRAG_ARM64_ASSET,
             ]
             .contains(&name);
     }
@@ -215,6 +226,12 @@ pub fn select_release_asset(
         .iter()
         .find(|a| a.get("name").and_then(Value::as_str) == Some(name))
     else {
+        if name == CRAG_ARM64_ASSET {
+            return Err((
+                missing.into(),
+                format!("所选版本缺少 {name}，请选择提供 Linux ARM64 原生包的 CRAG 版本"),
+            ));
+        }
         return Err((missing.into(), format!("GitHub Release 里没有 {name}")));
     };
     let size = num(asset.get("size"));
@@ -229,7 +246,7 @@ pub fn select_release_asset(
         .get("browser_download_url")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let crag = name == CRAG_V2_RELEASE_ASSET;
+    let crag = is_crag_archive(name);
     let payload_tag = payload
         .get("payload_tag")
         .and_then(Value::as_str)

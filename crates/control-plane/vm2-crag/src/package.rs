@@ -581,6 +581,17 @@ pub fn verify_crag_v2_tree(
         ));
     }
     let manifest_arch = arch.unwrap_or("").to_string();
+    if manifest_arch == "arm64"
+        && manifest["kernel_generation"] == 6
+        && (s("target") != Some("aarch64-unknown-linux-gnu")
+            || manifest["elf"]["machine"] != 183
+            || manifest["officialClaude"]["elf"]["machine"] != 183)
+    {
+        return Err(te(
+            "crag_v2_arch_mismatch",
+            "CRAG 6 requires Linux ARM64 binaries",
+        ));
+    }
     if m.get("encrypted") != Some(&Value::Bool(true))
         || s("runtime") != Some("native")
         || s("entrypoint") != Some(CRAG_V2_ENTRY)
@@ -1080,6 +1091,10 @@ impl PackageEnv {
 
     /// `cragTargetArch(projectRoot)`.
     pub fn target_arch(&self) -> String {
+        // A legacy Docker default or staged wrap binary cannot run CRAG's user namespaces.
+        if self.host_arch == "arm64" {
+            return self.host_arch.clone();
+        }
         let pa = docker_platform_arch(&self.docker_default_platform);
         if !pa.is_empty() {
             return pa;
@@ -1150,6 +1165,16 @@ impl PackageEnv {
             return "darwin".into();
         }
         let explicit = explicit_arch(vm);
+        if self.host_arch == "arm64" {
+            if crate::js::truthy(vm.get("node_id")) || crate::subscription::is_kvm_runtime(vm) {
+                return if explicit.is_empty() {
+                    "amd64".into()
+                } else {
+                    explicit
+                };
+            }
+            return self.host_arch.clone();
+        }
         if !explicit.is_empty() {
             return explicit;
         }
@@ -1416,17 +1441,19 @@ pub fn matches_crag_issuer(env: &PackageEnv, issuer_id: &str, pem: &[u8], arch: 
     else {
         return false;
     };
+    issuer_pin(&release, arch) == Some(hex::encode(Sha256::digest(pem)).as_str())
+}
+
+/// Before dual-arch publication the shared issuer was pinned only under amd64.
+pub fn issuer_pin<'a>(release: &'a Value, arch: &str) -> Option<&'a str> {
+    let files = release.get("files")?.as_array()?;
     let rel = format!("share/crag/kernels/v2/{arch}/crag-license-public.pem");
-    let Some(files) = release.get("files").and_then(Value::as_array) else {
-        return false;
-    };
-    let pins: Vec<&Value> = files
-        .iter()
-        .filter(|f| f.get("path").and_then(Value::as_str) == Some(rel.as_str()))
-        .collect();
-    pins.len() == 1
-        && pins[0].get("sha256").and_then(Value::as_str)
-            == Some(hex::encode(Sha256::digest(pem)).as_str())
+    let mut pins = files.iter().filter(|f| f["path"] == rel);
+    match pins.next() {
+        None if arch == "arm64" => issuer_pin(release, "amd64"),
+        Some(pin) if pins.next().is_none() => pin["sha256"].as_str(),
+        _ => None,
+    }
 }
 
 /// `packageFingerprint(root)`: every member's identity, sorted walk.
@@ -1648,6 +1675,28 @@ impl PackageTrust for FsPackageTrust {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn crag_arm64_local_docker_ignores_legacy_x86_defaults() {
+        let env = PackageEnv {
+            host_arch: normalize_crag_arch("aarch64"),
+            docker_default_platform: "linux/amd64".into(),
+            ..PackageEnv::from_process(PathBuf::new())
+        };
+        assert_eq!(env.target_arch(), "arm64");
+        assert_eq!(
+            env.slot_arch(&serde_json::json!({"runtime":{"type":"docker", "arch":"amd64"}})),
+            "arm64"
+        );
+        assert_eq!(
+            env.slot_arch(&serde_json::json!({"runtime":{"type":"kvm"}})),
+            "amd64"
+        );
+        assert_eq!(
+            env.slot_arch(&serde_json::json!({"node_id":"remote"})),
+            "amd64"
+        );
+    }
 
     #[test]
     fn validate_read_only_no_follow_handles_symlink_ancestor_and_rejects_escape_or_inner_symlink() {

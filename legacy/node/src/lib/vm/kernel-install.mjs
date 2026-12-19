@@ -642,7 +642,7 @@ export async function installKernelTargets({
               return failure(
                 target,
                 hasAmd64 ? 'crag_v2_arch_mismatch' : 'crag_v2_package_missing',
-                hasAmd64 ? '当前发行包仅支持 amd64' : '请先拉取所选内核',
+                `请先拉取含 crag-v2-licensed-${slotArch}.tar.gz 的 CRAG 版本`,
               )
             }
             const verifiedSlot = verifyCragV2Tree(slotRoot, cragVerifyOptsForVm(projectRoot, desired, slotArch))
@@ -650,7 +650,7 @@ export async function installKernelTargets({
               return failure(
                 target,
                 verifiedSlot.code,
-                verifiedSlot.code === 'crag_v2_arch_mismatch' ? '当前发行包仅支持 amd64' : verifiedSlot.error,
+                verifiedSlot.error,
               )
             }
           }

@@ -3,6 +3,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { cragArchive } from '../node/src/lib/admin/artifact-grant.mjs'
 import { CRAG_PINNED_RELEASES } from '../node/src/lib/admin/kernel-catalog.mjs'
 import { compareSemver, normalizeVersion } from '../node/src/lib/admin/release.mjs'
 import { resolveHostSharedStoreDir } from '../node/src/lib/vm/custom-os-runtime.mjs'
@@ -16,7 +17,6 @@ import {
 } from '../node/src/lib/vm/wrap-cli-runtime.mjs'
 
 const MAX_CACHED_RELEASES = 6
-const CRAG_V2_RELEASE_ASSET = 'crag-v2-linux-amd64.tar.gz'
 
 function packageRelRe(arch) {
   return new RegExp(`^packages/${arch}-[a-f0-9-]{36}$`)
@@ -90,7 +90,7 @@ function inferImageRelease(root, imageRoot, imagePkg, arch, manifest) {
   } catch {}
   return {
     ...(version ? { tag: `v${version}`, version } : {}),
-    asset: CRAG_V2_RELEASE_ASSET,
+    asset: cragArchive(arch),
     ...(payloadTag ? { payload_tag: payloadTag } : {}),
     source: 'image',
   }
@@ -163,7 +163,7 @@ function sameIssuer(dirA, manifestA, dirB, manifestB) {
 }
 
 export function seedCragFactory(root, imageRoot, { arch = cragV2Arch() } = {}) {
-  if (arch !== 'amd64') {
+  if (!['amd64', 'arm64'].includes(arch)) {
     return {
       ok: true,
       seeded: false,
@@ -180,6 +180,9 @@ export function seedCragFactory(root, imageRoot, { arch = cragV2Arch() } = {}) {
   const destination = path.join(base, arch)
   const imagePkg = path.join(imageRoot, 'kernels/v2', arch)
   const pointer = readPointer(base, arch)
+  if (arch === 'arm64' && !fs.existsSync(imagePkg)) {
+    return { ok: true, seeded: false, changed: false, reason: 'image_package_missing', asset: cragArchive(arch) }
+  }
 
   if (!fs.existsSync(destination) && !pointer.exists) {
     fs.mkdirSync(path.dirname(destination), { recursive: true })

@@ -860,7 +860,15 @@ impl<C: DockerConnector> Engine<C> {
         name: &str,
         body: &JsValue,
     ) -> Result<String, EngineError> {
-        let path = format!("/containers/create?name={}", encode_uri_component(name));
+        let mut path = format!("/containers/create?name={}", encode_uri_component(name));
+        if body
+            .get("Labels")
+            .and_then(|l| l.get("kin.vm.platform"))
+            .and_then(JsValue::as_str)
+            == Some("linux/arm64")
+        {
+            path.push_str("&platform=linux%2Farm64");
+        }
         let res = self
             .request("POST", &path, Some(body), Duration::from_secs(60))
             .await?;
@@ -1449,7 +1457,18 @@ impl<C: DockerConnector> Engine<C> {
 
     /// `pullImage`: `POST /images/create?fromImage=`, NDJSON progress, an `error` line fails.
     pub async fn pull_image(&self, image: &str) -> Result<(), EngineError> {
-        let path = format!("/images/create?fromImage={}", encode_uri_component(image));
+        self.pull_image_for_platform(image, None).await
+    }
+
+    pub async fn pull_image_for_platform(
+        &self,
+        image: &str,
+        platform: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let mut path = format!("/images/create?fromImage={}", encode_uri_component(image));
+        if let Some(platform) = platform {
+            path.push_str(&format!("&platform={}", encode_uri_component(platform)));
+        }
         let mut tail = String::new();
         let mut stream_error: Option<String> = None;
         let res = self

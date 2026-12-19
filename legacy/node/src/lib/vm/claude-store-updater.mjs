@@ -22,6 +22,7 @@ import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { nativeCragArch } from '../admin/artifact-grant.mjs'
 import { decodeLicenseBytes } from './crag-license.mjs'
 import { CRAG_CLAUDE_SEMVER_RE, CRAG_CLAUDE_VERSION } from './slot-engine.mjs'
 import { validateReadOnlyNoFollowPath } from './custom-os-runtime.mjs'
@@ -84,7 +85,7 @@ function parseGlibcStrings(text) {
 
 export function inspectElfAndGlibc(
   binaryPath,
-  { arch = 'amd64', maxGlibc = MAX_SUPPORTED_GLIBC, inspectGlibc = null } = {},
+  { arch = nativeCragArch, maxGlibc = MAX_SUPPORTED_GLIBC, inspectGlibc = null } = {},
 ) {
   let bytes
   try {
@@ -175,7 +176,7 @@ export function inspectElfAndGlibc(
 
 export function verifyOfficialClaudeLightManifest(
   manifest,
-  { issuerPublicKeyPem, expectedIssuerPublicKeyId = null, expectedArch = 'amd64' } = {},
+  { issuerPublicKeyPem, expectedIssuerPublicKeyId = null, expectedArch = nativeCragArch } = {},
 ) {
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
     return { ok: false, code: 'manifest_invalid', error: 'official Claude light manifest must be an object' }
@@ -572,7 +573,7 @@ export function seedInitialClaudeVersion({
   manifest,
   issuerPublicKeyPem,
   expectedIssuerPublicKeyId = null,
-  arch = 'amd64',
+  arch = nativeCragArch,
   wireProfile = null,
   inspectGlibc = null,
 } = {}) {
@@ -635,7 +636,7 @@ export async function upgradeClaudeStore({
   manifest,
   issuerPublicKeyPem,
   expectedIssuerPublicKeyId = null,
-  arch = 'amd64',
+  arch = nativeCragArch,
   runShadowProbe,
   maxIdlePssMib = DEFAULT_MAX_IDLE_PSS_MIB,
   workerReadyTimeoutMs = DEFAULT_WORKER_READY_TIMEOUT_MS,

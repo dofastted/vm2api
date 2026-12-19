@@ -72,7 +72,7 @@ test('tampered image package cannot publish a factory', { skip: cragV2Arch() !==
 
 test('unsupported architecture and explicit package override leave the installation untouched', (t) => {
   const f = fixture(t)
-  assert.equal(seedCragFactory(f.root, f.imageRoot, { arch: 'arm64' }).reason, 'unsupported_arch')
+  assert.equal(seedCragFactory(f.root, f.imageRoot, { arch: 'riscv64' }).reason, 'unsupported_arch')
   assert.equal(fs.existsSync(f.root), false)
   process.env.KIN_CRAG_V2_ROOT = f.source
   try {
@@ -83,18 +83,18 @@ test('unsupported architecture and explicit package override leave the installat
   }
 })
 
-test('ARM64 control plane with DOCKER_DEFAULT_PLATFORM=linux/amd64 seeds the amd64 factory package', (t) => {
+test('ARM64 control plane with DOCKER_DEFAULT_PLATFORM=linux/amd64 seeds only the native factory package', (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-seed-arm64-amd64-slot-'))
   t.after(() => fs.rmSync(base, { recursive: true, force: true }))
   const image = path.join(base, 'image')
-  const source = seedEncryptedPackage(image, { arch: 'amd64' })
+  const source = seedEncryptedPackage(image, { arch: 'arm64' })
   const root = path.join(base, 'installation')
   const imageRoot = path.join(image, 'share/crag')
   const arch = cragV2Arch({ arch: 'arm64', platform: 'linux', dockerDefaultPlatform: 'linux/amd64' })
-  assert.equal(arch, 'amd64')
+  assert.equal(arch, 'arm64')
   assert.equal(seedCragFactory(root, imageRoot, { arch }).seeded, true)
-  const destination = path.join(root, 'share/crag/kernels/v2/amd64')
-  assert.equal(verifyCragV2Tree(destination, { arch: 'amd64' }).ok, true)
+  const destination = path.join(root, 'share/crag/kernels/v2/arm64')
+  assert.equal(verifyCragV2Tree(destination, { arch: 'arm64' }).ok, true)
   assert.deepEqual(tree(destination), tree(source))
 })
 

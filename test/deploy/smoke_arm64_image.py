@@ -27,6 +27,7 @@ root = Path('/opt/vm2api')
 expected = json.loads(sys.argv[1])
 assert (root / 'VERSION').read_text().strip() == expected['version']
 assert subprocess.check_output(['node', '-p', 'process.arch'], text=True).strip() == 'arm64'
+assert os.environ.get('DOCKER_DEFAULT_PLATFORM') != 'linux/amd64'
 
 def elf(path, machine, static=False):
     data = path.read_bytes()
@@ -36,6 +37,15 @@ def elf(path, machine, static=False):
         offset = struct.unpack_from('<Q', data, 32)[0]
         size, count = struct.unpack_from('<HH', data, 54)
         assert all(struct.unpack_from('<I', data, offset + i * size)[0] != 3 for i in range(count)), path
+
+crag = root / 'image-crag/kernels/v2/arm64'
+assert not (crag.parent / 'amd64').exists()
+if crag.exists():
+    manifest = json.loads((crag / 'manifest.json').read_text())
+    assert manifest['arch'] == 'arm64' and manifest['target'] == 'aarch64-unknown-linux-gnu'
+    for member in ('crag-v2', manifest['officialClaude']['path']):
+        elf(crag / member, 183)
+        subprocess.run([str(crag / member), '--version'], check=True, timeout=30)
 
 for name in ('kin-worker', 'kin-egress'):
     elf(root / 'image-bin' / name, 183, static=True)

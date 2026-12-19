@@ -781,39 +781,33 @@ pub fn active_crag_manifest_for_slot(
         ])
         .map(|v| js_trim(&v.to_js_string()).to_lowercase())
         .unwrap_or_default();
+        let remote = vm.get("node_id").is_some_and(JsValue::truthy)
+            || get(vm.get("runtime"), "type").and_then(JsValue::as_str) == Some("kvm");
         let arch = match arch_raw.as_str() {
+            _ if !remote && process_arch == "arm64" => "arm64",
             "arm64" | "aarch64" => "arm64",
-            "x64" | "x86_64" | "amd64" => "amd64",
-            _ if process_arch == "arm64" => "arm64",
             _ => "amd64",
         };
         let base = jspath::join(&[project_root, "share", "crag", "kernels", "v2"]);
-        let candidates: &[&str] = if arch == "amd64" {
-            &["amd64"]
-        } else {
-            &["arm64", "amd64"]
-        };
-        for cand in candidates {
-            let ptr = jspath::join(&[&base, &format!("current-{cand}.json")]);
-            if let Ok(st) = fs::symlink_metadata(&ptr) {
-                if st.is_file() && st.len() <= 4096 {
-                    if let Some(pkg) = fs::read_to_string(&ptr)
-                        .ok()
-                        .and_then(|t| jsjson::parse(&t).ok())
-                        .and_then(|v| {
-                            v.get("package")
-                                .and_then(JsValue::as_str)
-                                .map(str::to_string)
-                        })
-                    {
-                        if is_package_pointer(&pkg, cand) {
-                            dirs.push(jspath::join(&[&base, &pkg]));
-                        }
+        let ptr = jspath::join(&[&base, &format!("current-{arch}.json")]);
+        if let Ok(st) = fs::symlink_metadata(&ptr) {
+            if st.is_file() && st.len() <= 4096 {
+                if let Some(pkg) = fs::read_to_string(&ptr)
+                    .ok()
+                    .and_then(|t| jsjson::parse(&t).ok())
+                    .and_then(|v| {
+                        v.get("package")
+                            .and_then(JsValue::as_str)
+                            .map(str::to_string)
+                    })
+                {
+                    if is_package_pointer(&pkg, arch) {
+                        dirs.push(jspath::join(&[&base, &pkg]));
                     }
                 }
             }
-            dirs.push(jspath::join(&[&base, cand]));
         }
+        dirs.push(jspath::join(&[&base, arch]));
     }
     for dir in dirs {
         if let Some(m) = read_manifest_json_from_dir(&dir) {

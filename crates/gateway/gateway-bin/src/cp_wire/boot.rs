@@ -1054,7 +1054,18 @@ impl LocalSlots {
         } else {
             None
         };
-        let image = vm2_slot::spec::start_image(&js, &self.env).image;
+        let native_crag = vm2_slot::naming::native_arm_crag(&js, &rjs);
+        let image = if kvm {
+            vm2_slot::spec::start_image(&js, &self.env).image
+        } else {
+            vm2_slot::naming::docker_slot_image(&js, &rjs, &self.env)
+        };
+        if native_crag && s(vm, "kernel") == "archlinux" {
+            return fail(
+                "slot_image_missing",
+                "Arch Linux 缺少 ARM64 镜像，请选择 Debian 或 Ubuntu",
+            );
+        }
         // :2012 the slot home and its .claude ownership.
         let home = self.project_root.join("vms").join(&id).join("cli-home");
         let _ = std::fs::create_dir_all(&home);
@@ -1080,6 +1091,24 @@ impl LocalSlots {
             Ok(e) => e,
             Err(r) => return r,
         };
+        if native_crag
+            && self
+                .engine
+                .image_id_or_null(&image)
+                .await
+                .is_ok_and(|id| id.is_none())
+        {
+            if let Err(e) = self
+                .engine
+                .pull_image_for_platform(&image, Some("linux/arm64"))
+                .await
+            {
+                return fail(
+                    "slot_image_missing",
+                    format!("无法拉取 Linux ARM64 镜像 {image}: {}", e.message),
+                );
+            }
+        }
         // :2034 a runner's MAC / disk serial back into the record.
         if kvm {
             if let Some(ex) = &existing {
@@ -1142,7 +1171,8 @@ impl LocalSlots {
             active_crag_caps: pre_caps.as_ref(),
             cid_claim: vm2_slot::recreate::CidClaim::default(),
         };
-        let desired = vm2_slot::recreate::Desired::for_vm(&js, &self.env);
+        let mut desired = vm2_slot::recreate::Desired::for_vm(&js, &self.env);
+        desired.image.image.clone_from(&image);
         let report = match vm2_slot::recreate::evaluate(
             existing.as_ref().map(|e| &e.inspected),
             &desired,
@@ -1156,7 +1186,11 @@ impl LocalSlots {
                 );
             }
         };
-        let replace = report.recreate();
+        let replace = report.recreate()
+            || (native_crag
+                && existing
+                    .as_ref()
+                    .is_some_and(|ex| ex.inspected.info.image.as_deref() != Some(image.as_str())));
         let accel_extra = if kvm {
             json!({ "accel": accel })
         } else {
@@ -1388,8 +1422,8 @@ impl LocalSlots {
             return refuse("computer MAC missing");
         }
         // :2188 the image: a pin must be present; a replaced runner keeps its own image (D11);
-        // a missing catalog image is refused, never pulled (I1b-03).
-        let choice = match vm2_slot::runner_image::resolve_runner_image(
+        // Native ARM64 CRAG guests use a separate tag prepared before replacement.
+        let mut choice = match vm2_slot::runner_image::resolve_runner_image(
             self.engine.as_ref(),
             &js,
             &self.env,
@@ -1404,6 +1438,9 @@ impl LocalSlots {
             }
             Err(e) => return fail("kvm_runner_image_refused", e.to_string()),
         };
+        if native_crag {
+            choice.image = image;
+        }
         if choice.source == vm2_slot::spec::ImageSource::Catalog {
             match self.engine.image_id_or_null(&choice.image).await {
                 // The tag moved after the overlay guard read its base: check again next start.

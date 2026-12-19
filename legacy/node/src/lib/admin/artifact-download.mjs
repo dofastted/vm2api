@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
-import { resolveArtifactBrokerOrigin, validateArtifactGrantResponse } from './artifact-grant.mjs'
+import { artifactArch, cragIssuerPin, nativeCragArch, cragArchive, resolveArtifactBrokerOrigin, validateArtifactGrantResponse } from './artifact-grant.mjs'
 
 export const CRAGGEMINI_REQUIRED_ASSETS = Object.freeze([
   'craggemini',
@@ -12,7 +12,7 @@ export const CRAGGEMINI_REQUIRED_ASSETS = Object.freeze([
   'manifest.json',
 ])
 
-export const CRAG_REQUIRED_ASSETS = Object.freeze(['crag-v2-licensed-amd64.tar.gz'])
+export const CRAG_REQUIRED_ASSETS = Object.freeze([cragArchive()])
 export const CRAG_OPTIONAL_ASSETS = Object.freeze(['manifest.json'])
 
 const CRAG_TAG_RE = /^payload-\d{4}\.\d{2}\.\d{2}-crag-(\d+\.\d+\.\d+(?:-legacy)?)$/
@@ -64,13 +64,9 @@ export function readArtifactIssuer(projectRoot, product) {
     const key = crypto.createPublicKey(pem)
     if (key.asymmetricKeyType !== 'ed25519') throw failure('artifact_authority_unconfigured', 503)
     const raw = Buffer.from(key.export({ format: 'jwk' }).x, 'base64url')
-    const cragPinnedFileSha =
-      product === 'crag' && Array.isArray(descriptor.files)
-        ? descriptor.files.find((f) => f?.path === 'share/crag/kernels/v2/amd64/crag-license-public.pem')?.sha256
-        : null
     const pemSha =
       product === 'crag'
-        ? descriptor.cragDefaultLinuxAmd64?.issuer_public_key_sha256 || cragPinnedFileSha
+        ? (nativeCragArch === 'arm64' ? descriptor.cragDefaultLinuxArm64 : descriptor.cragDefaultLinuxAmd64)?.issuer_public_key_sha256 || cragIssuerPin(descriptor)
         : descriptor.geminiPublicKeyPin?.['crag-license-public.pem']?.sha256 ||
           descriptor.geminiDefaultLinuxAmd64?.assets?.['crag-license-public.pem']?.sha256
     if (
@@ -98,7 +94,7 @@ export async function getPurchasedArtifactBroker(
     subscription = module[spec.factory]({ projectRoot, fetchImpl })
   }
   if (typeof subscription?.requestArtifactGrant !== 'function') throw failure(`${spec.prefix}_purchase_required`, 403)
-  const issued = await subscription.requestArtifactGrant({ arch: 'linux-amd64', forceRefresh: true })
+  const issued = await subscription.requestArtifactGrant({ arch: artifactArch(product), forceRefresh: true })
   const raw = String(issued?.grant || '').split('.')[1]
   let hostId
   try {
@@ -198,7 +194,7 @@ export async function listPurchasedArtifactReleases(
   const activeBroker =
     broker || (await getPurchasedArtifactBroker(projectRoot, product, { subscription, fetchImpl, brokerUrl }))
   const response = await fetchImpl(
-    `${activeBroker.brokerUrl}/v1/catalog?product=${encodeURIComponent(product)}&arch=linux-amd64`,
+    `${activeBroker.brokerUrl}/v1/catalog?product=${encodeURIComponent(product)}&arch=${artifactArch(product)}`,
     {
       method: 'GET',
       redirect: 'error',
@@ -226,7 +222,7 @@ export async function listPurchasedArtifactReleases(
     .sort((a, b) => compareSemverDesc(a.version, b.version) || b.tag.localeCompare(a.tag))
   return {
     product,
-    arch: 'linux-amd64',
+    arch: artifactArch(product),
     broker_url: activeBroker.brokerUrl,
     releases,
   }
@@ -245,7 +241,7 @@ async function presignWithBroker(broker, { product, tag, asset, ttlSeconds = 300
       'Content-Type': 'application/json',
       'User-Agent': 'vm2api-artifact-client/1.0',
     },
-    body: JSON.stringify({ product, arch: 'linux-amd64', tag, asset, ttl_seconds: ttl, mode: 'worker_signed' }),
+    body: JSON.stringify({ product, arch: artifactArch(product), tag, asset, ttl_seconds: ttl, mode: 'worker_signed' }),
   })
   if (!response.ok) {
     throw failure(
@@ -317,7 +313,7 @@ export async function createPurchasedArtifactBundleLinks(
   )
   return {
     product,
-    arch: 'linux-amd64',
+    arch: artifactArch(product),
     tag,
     expires_at: files[0]?.expires_at,
     files,
@@ -332,7 +328,7 @@ export async function openPurchasedArtifactStream(
   const activeBroker =
     broker || (await getPurchasedArtifactBroker(projectRoot, product, { subscription, fetchImpl, brokerUrl }))
   const response = await fetchImpl(
-    `${activeBroker.brokerUrl}/v1/download/${encodeURIComponent(product)}/linux-amd64/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`,
+    `${activeBroker.brokerUrl}/v1/download/${encodeURIComponent(product)}/${artifactArch(product)}/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`,
     {
       method: 'GET',
       redirect: 'error',

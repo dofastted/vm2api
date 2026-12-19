@@ -115,7 +115,7 @@ pub struct CreateSpec {
 pub trait CreateEnv: Send + Sync {
     /// `probeLocalKvm({ routing })` → `Err(message)` when KVM is unusable.
     fn probe_kvm<'a>(&'a self) -> BoxFut<'a, Result<(), String>>;
-    /// `process.platform === 'linux' && cragTargetArch(project) === 'amd64'`.
+    /// Native Linux CRAG support on the control-plane host.
     fn local_crag_supported(&self) -> bool;
     /// `preflightFreshClaudeKernels(project, vm)` → `Err(code)`.
     fn preflight_kernels(&self, vm: &JsObject) -> Result<(), String>;
@@ -447,7 +447,7 @@ impl BodyFactory<'_> {
                 .map(JsValue::to_js_string)
                 .unwrap_or_default(),
         );
-        let want_kernel: Option<String> = if host_codex_create {
+        let mut want_kernel: Option<String> = if host_codex_create {
             None
         } else if !explicit_kernel.is_empty() {
             Some(explicit_kernel.clone())
@@ -629,7 +629,24 @@ impl BodyFactory<'_> {
                 "此机器不支持 CRAG，只安装标准内核",
             ));
         }
-        let preinstall_both = !codex_create && crag_supported;
+        let local_arm =
+            cfg!(all(target_os = "linux", target_arch = "aarch64")) && node_id.is_none();
+        if local_arm
+            && crag_selected
+            && runtime == "docker"
+            && want_kernel.as_deref() == Some("archlinux")
+        {
+            if !explicit_kernel.is_empty() {
+                return Err(bad(
+                    409,
+                    "crag_v2_unsupported_placement",
+                    "Arch Linux 缺少 ARM64 镜像，请选择 Debian 或 Ubuntu",
+                ));
+            }
+            want_kernel = Some("debian-12".into());
+        }
+        // Pre-dual-arch images may only have wrap. Keep those slots usable.
+        let preinstall_both = !codex_create && crag_supported && (!local_arm || crag_selected);
         let mut picked = body
             .get("proxy_id")
             .and_then(JsValue::as_str)
@@ -802,7 +819,11 @@ impl BodyFactory<'_> {
                     } else {
                         &c
                     },
-                    "请在「内核」页拉取可信内核包后重试。",
+                    if local_arm && runtime == "docker" && c == "crag_v2_package_missing" {
+                        "请在「内核」页选择包含 crag-v2-licensed-arm64.tar.gz 的 CRAG 版本。"
+                    } else {
+                        "请在「内核」页拉取可信内核包后重试。"
+                    },
                 )
             })?;
         }
