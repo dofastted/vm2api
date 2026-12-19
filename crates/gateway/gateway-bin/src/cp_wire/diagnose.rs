@@ -127,14 +127,14 @@ static RE_COOKIE_KEY: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(?i)\\?["']?(?:set-)?cookie\\?["']?\s*[:=]\s*"#).expect("re")
 });
 // A cookie value without an enclosing quote: plain octets and quoted pair values (`="…"`, or
-// `=\"…\"` inside an escaped JSON string), up to a quote, a backslash or the end of the line.
+// `=\"…\"` inside an escaped JSON string). An apostrophe is a valid cookie octet.
 static RE_COOKIE_BARE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r#"^(?:=\\*"[^"\\\r\n]*\\*"|[^"'\r\n\\])+"#).expect("re"));
+    LazyLock::new(|| regex::Regex::new(r#"^(?:=\\*"[^"\\\r\n]*\\*"|[^"\r\n\\])+"#).expect("re"));
 // `\\?` before each quote: kernel and upstream errors often embed a body as an escaped JSON
 // string (`\"refresh_token\":\"…\"`); the value stops at the escaping backslash.
 static RE_SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r#"(?i)(\\?["']?(?:[a-z_]*token|api[_-]?key|secret|password|passwd|authorization|cookie|session[_-]?key)\\?["']?\s*[:=]\s*\\?["']?)[^"'\s,;&}\\]+"#,
+        r#"(?i)(\\?["']?(?:[a-z_]*token|\brt|api[_-]?key|secret|password|passwd|authorization|cookie|session[_-]?key)\\?["']?\s*[:=]\s*\\?["']?)[^"'\s,;&}\\]+"#,
     )
     .expect("re")
 });
@@ -1239,6 +1239,21 @@ pub async fn diagnose_slot(
 
 #[cfg(test)]
 mod tests {
+
+    /// P2-3 (#4649 review): a single quote is a legal cookie octet (RFC 6265 `cookie-octet`);
+    /// the mask must not stop at it and leave the rest of the value in the clear.
+    #[test]
+    fn redact_secrets_masks_a_cookie_value_past_a_single_quote() {
+        for text in [
+            "Cookie: session=fake-cookie'value-0301; next=fake-cookie-value-0302",
+            "cookie=fake-cookie'value-0301",
+        ] {
+            let shown = redact_secrets(text);
+            for secret in ["value-0301", "fake-cookie-value-0302"] {
+                assert!(!shown.contains(secret), "{text} -> {shown}");
+            }
+        }
+    }
     use super::*;
 
     fn find_check<'a>(doc: &'a Value, id: &str) -> &'a Value {

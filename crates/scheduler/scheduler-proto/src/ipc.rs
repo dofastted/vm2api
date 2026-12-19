@@ -166,6 +166,9 @@ pub struct NodeTelemetryUpdate {
     /// Without it the probe applies unconditionally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_sampled_at_ms: Option<u64>,
+    /// Per-window clocks for control-plane snapshots assembled from several Codex samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_window_sampled_at_ms: Option<[Option<u64>; 2]>,
     /// Epoch ms at which the credits reading in this update was fetched upstream (an official
     /// probe's credits, or the vm.json / runtime-row credits a control-plane tick re-reads). With
     /// it the credits fields are ordered against the node's current credits reading by this time,
