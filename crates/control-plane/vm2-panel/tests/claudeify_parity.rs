@@ -770,6 +770,7 @@ async fn p1_f_viewer_sse_narrows_live_and_disconnects_on_revoke_all() {
     use std::time::Duration;
     use vm2_panel::streams::{
         PoolHubTiming, PoolSeatSource, PoolStreamHub, SeatSnapshot, TenantView,
+        ViewerPolicyDecision,
     };
 
     struct TwoSlotSource;
@@ -818,9 +819,9 @@ async fn p1_f_viewer_sse_narrows_live_and_disconnects_on_revoke_all() {
             let nb = nb_ref.load(Ordering::Acquire);
             // P1-6: Exact `<=` cutoff parity with stateless `verify_pool_viewer_token`.
             if nb > 0 && token_iat_ms <= nb {
-                return None;
+                return ViewerPolicyDecision::Revoked;
             }
-            Some(Arc::clone(&*live_ref.read()))
+            ViewerPolicyDecision::Allow(Arc::clone(&*live_ref.read()))
         }),
     )));
 
@@ -934,4 +935,159 @@ async fn p1_f_viewer_sse_narrows_live_and_disconnects_on_revoke_all() {
         .is_none(),
         "stateless verification must reject token when iat == not_before"
     );
+}
+
+#[tokio::test]
+async fn p1_j_peer_invalidation_suspends_sse_and_cutoff_read_failure_fails_closed_with_retry() {
+    use async_trait::async_trait;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use vm2_panel::config::PanelConfig;
+    use vm2_panel::pool_share::{
+        POOL_SHARE_KEYS_KEY, POOL_SHARE_NOT_BEFORE_KEY, PoolViewerScope, get_not_before_ms_checked,
+        handle_pool_share_invalidation,
+    };
+    use vm2_panel::state::PanelStateBuilder;
+    use vm2_panel::store::{
+        MemorySessions, MemorySettings, MemoryUsers, SettingsStore, StoreError,
+    };
+    use vm2_panel::streams::{TenantView, ViewerPolicyDecision};
+
+    struct FlakySettings {
+        inner: MemorySettings,
+        fail_get: AtomicBool,
+    }
+
+    #[async_trait]
+    impl SettingsStore for FlakySettings {
+        async fn get(&self, key: &str) -> Result<Option<Value>, StoreError> {
+            if self.fail_get.load(Ordering::Acquire) {
+                return Err(StoreError::Unavailable("simulated_pg_outage".into()));
+            }
+            self.inner.get(key).await
+        }
+        async fn set(&self, key: &str, value: &Value, at_iso: &str) -> Result<(), StoreError> {
+            self.inner.set(key, value, at_iso).await
+        }
+        async fn remove(&self, key: &str) -> Result<(), StoreError> {
+            self.inner.remove(key).await
+        }
+    }
+
+    let flaky = Arc::new(FlakySettings {
+        inner: MemorySettings::new(),
+        fail_get: AtomicBool::new(false),
+    });
+    let now_ms = 1_750_000_000_000_i64;
+    let state = PanelStateBuilder::new(
+        PanelConfig::default(),
+        flaky.clone(),
+        Arc::new(MemoryUsers::default()),
+        Arc::new(MemorySessions::default()),
+    )
+    .clock(Arc::new(move || now_ms))
+    .build();
+
+    // Seed an initial live viewer scope with `vm-old`.
+    let ep0 = state.pool_share.current_scope_epoch();
+    assert!(state.pool_share.try_commit_scope(
+        ep0,
+        now_ms,
+        PoolViewerScope {
+            keys: vec!["k-1".into()],
+            vm_ids: HashSet::from(["vm-old".to_owned()]),
+        },
+    ));
+    assert!(!state.pool_share.is_scope_dirty());
+
+    let token_iat_ms = now_ms - 5_000;
+    let st_ref = state.clone();
+    let mut sub = state
+        .pool_stream
+        .subscribe(Some(TenantView::for_dynamic_viewer(
+            "pool_viewer",
+            Arc::new(move || {
+                if st_ref.pool_share.is_cutoff_dirty() {
+                    return ViewerPolicyDecision::Suspend;
+                }
+                let nb = st_ref.pool_share.current_not_before_ms();
+                if nb > 0 && token_iat_ms <= nb {
+                    return ViewerPolicyDecision::Revoked;
+                }
+                if st_ref.pool_share.is_scope_dirty() || st_ref.pool_share.is_scope_expired(now_ms)
+                {
+                    return ViewerPolicyDecision::Suspend;
+                }
+                ViewerPolicyDecision::Allow(st_ref.pool_share.current_live_viewer_vm_ids())
+            }),
+        )));
+
+    // 1. Buffer a quota frame for `vm-old`, then simulate a peer `pool_share.keys` invalidation
+    // while DB is failing so async reload cannot finish yet.
+    let mut q = serde_json::Map::new();
+    q.insert("vm-old".into(), json!({ "utilization_5h": 0.42 }));
+    state.pool_stream.push_quota(&q);
+    flaky.fail_get.store(true, Ordering::Release);
+    handle_pool_share_invalidation(&state, &[format!("entity:setting:{POOL_SHARE_KEYS_KEY}")]);
+    // IMMEDIATELY (synchronously before async reload): scope is dirty, old live IDs cleared,
+    // buffered frame flushed, and further pushes emit ZERO frames!
+    assert!(state.pool_share.is_scope_dirty());
+    assert!(state.pool_share.current_live_viewer_vm_ids().is_empty());
+    assert!(
+        sub.try_recv().is_none(),
+        "peer keys invalidation must flush queued frames immediately"
+    );
+    state.pool_stream.push_quota(&q);
+    assert!(
+        sub.try_recv().is_none(),
+        "peer keys invalidation must suspend delivery before reload completes"
+    );
+
+    // 2. Now simulate a peer `pool_share.not_before` invalidation while DB read fails!
+    // Pre-write the new cutoff into inner store so when outage clears, retry will observe it.
+    flaky
+        .inner
+        .set(
+            POOL_SHARE_NOT_BEFORE_KEY,
+            &json!(now_ms),
+            "2026-01-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+    let err = get_not_before_ms_checked(&state).await;
+    assert!(
+        err.is_err(),
+        "failed cutoff read must propagate error and NOT silently retain stale watermark"
+    );
+    assert!(state.pool_share.is_cutoff_dirty());
+
+    // Restore scope cleanly to verify cutoff_dirty ALONE suspends SSE delivery!
+    let ep1 = state.pool_share.current_scope_epoch();
+    assert!(state.pool_share.try_commit_scope(
+        ep1,
+        now_ms,
+        PoolViewerScope {
+            keys: vec!["k-1".into()],
+            vm_ids: HashSet::from(["vm-old".to_owned()]),
+        },
+    ));
+    state.pool_stream.push_quota(&q);
+    assert!(
+        sub.try_recv().is_none(),
+        "failed cutoff read must suspend stateless SSE delivery fail-closed"
+    );
+
+    // 3. Clear DB outage -> bounded retry recovers cutoff, clears `cutoff_dirty`, advances
+    // `not_before_ms`, and immediately disconnects the revoked viewer stream!
+    flaky.fail_get.store(false, Ordering::Release);
+    let closed = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+        .await
+        .expect("bounded cutoff retry must recover and enforce revocation");
+    assert!(
+        closed.is_none(),
+        "recovered cutoff >= token_iat_ms must immediately disconnect viewer SSE stream"
+    );
+    assert!(!state.pool_share.is_cutoff_dirty());
+    assert_eq!(state.pool_share.current_not_before_ms(), now_ms);
 }

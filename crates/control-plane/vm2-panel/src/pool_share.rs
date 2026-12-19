@@ -676,6 +676,15 @@ pub struct PoolShareState {
     scope_loaded_at_ms: AtomicI64,
     /// Single-flight flag preventing concurrent background SSE scope refreshes.
     scope_refreshing: AtomicBool,
+    /// `true` while a peer/local scope invalidation has not yet committed a fresh reload (`P1-J`).
+    /// While `true`, viewer SSE streams are suspended fail-closed (never serving old live IDs).
+    scope_dirty: AtomicBool,
+    /// `true` while a peer `revoke-all` invalidation or failed cutoff DB read has not yet
+    /// completed a clean cutoff reload (`P1-J`). While `true`, stateless viewer SSE streams are
+    /// suspended fail-closed and bounded retries keep running until DB read succeeds.
+    cutoff_dirty: AtomicBool,
+    /// Single-flight flag preventing overlapping cutoff retry loops (`P1-J`).
+    cutoff_retrying: AtomicBool,
     /// Live visible VM IDs for active `pool_viewer` SSE subscribers (updated on scope load &
     /// `PUT /api/panel/pool-share/config` so open SSE streams reflect narrowed scope immediately).
     live_viewer_vm_ids: RwLock<Arc<HashSet<String>>>,
@@ -700,10 +709,38 @@ impl PoolShareState {
         self.scope_epoch.load(Ordering::Acquire)
     }
 
-    /// Bump scope epoch and clear cached pool/scope snapshots atomically so any in-flight slower
-    /// scope query started at an earlier epoch is rejected on completion (`P1-6`).
+    pub fn is_scope_dirty(&self) -> bool {
+        self.scope_dirty.load(Ordering::Acquire)
+    }
+
+    pub fn is_cutoff_dirty(&self) -> bool {
+        self.cutoff_dirty.load(Ordering::Acquire)
+    }
+
+    pub fn mark_cutoff_dirty(&self) {
+        self.cutoff_dirty.store(true, Ordering::Release);
+    }
+
+    pub fn clear_cutoff_dirty(&self) {
+        self.cutoff_dirty.store(false, Ordering::Release);
+    }
+
+    pub fn try_begin_cutoff_retry(&self) -> bool {
+        !self.cutoff_retrying.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn end_cutoff_retry(&self) {
+        self.cutoff_retrying.store(false, Ordering::Release);
+    }
+
+    /// Bump scope epoch, mark live scope dirty, clear `live_viewer_vm_ids`, and clear cached
+    /// pool/scope snapshots atomically so any in-flight slower scope query started at an earlier
+    /// epoch is rejected on completion AND open SSE streams immediately stop serving old IDs
+    /// (`P1-6` / `P1-J`).
     pub fn bump_scope_epoch(&self) -> u64 {
         let next = self.scope_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.scope_dirty.store(true, Ordering::Release);
+        *self.live_viewer_vm_ids.write() = Arc::new(HashSet::new());
         *self.pool_cache.lock() = None;
         *self.scope_cache.lock() = None;
         self.scope_loaded_at_ms.store(0, Ordering::Release);
@@ -732,6 +769,7 @@ impl PoolShareState {
         }
         *self.live_viewer_vm_ids.write() = Arc::new(scope.vm_ids.clone());
         self.scope_loaded_at_ms.store(now_ms, Ordering::Release);
+        self.scope_dirty.store(false, Ordering::Release);
         *cache = Some((now_ms, start_epoch, scope));
         true
     }
@@ -792,13 +830,69 @@ pub async fn get_or_create_secret(state: &PanelState) -> Option<String> {
     }
 }
 
-pub async fn get_not_before_ms(state: &PanelState) -> i64 {
-    let db = match state.settings.get(POOL_SHARE_NOT_BEFORE_KEY).await {
-        Ok(Some(Value::Number(n))) => n.as_i64().unwrap_or(0),
-        Ok(Some(Value::String(s))) => s.trim().parse::<i64>().unwrap_or(0),
-        _ => 0,
+/// Read `pool_share.not_before` from durable settings, propagating DB read errors (`P1-J`).
+/// On DB error, marks `cutoff_dirty = true`, suspends stateless SSE viewers fail-closed, and
+/// schedules bounded retries until a clean reload succeeds.
+pub async fn get_not_before_ms_checked(state: &PanelState) -> Result<i64, String> {
+    match state.settings.get(POOL_SHARE_NOT_BEFORE_KEY).await {
+        Ok(val) => {
+            let db = match val {
+                Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+                Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+                _ => 0,
+            };
+            if db > 0 {
+                state.pool_share.advance_not_before_ms(db);
+                state.sessions.advance_pool_share_not_before(db);
+            }
+            state.pool_share.clear_cutoff_dirty();
+            Ok(db.max(state.pool_share.not_before_ms.load(Ordering::Acquire)))
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "[pool-share] failed to read pool_share.not_before; marking cutoff dirty and failing closed"
+            );
+            state.pool_share.mark_cutoff_dirty();
+            state.pool_stream.enforce_viewer_policies();
+            spawn_cutoff_retry(state.clone());
+            Err(format!("pool_share_cutoff_read_failed: {e}"))
+        }
+    }
+}
+
+/// Schedule a bounded single-flight retry loop to recover `pool_share.not_before` after a DB read
+/// failure (`P1-J`). Leaves `cutoff_dirty = true` if all attempts fail so viewers remain suspended
+/// fail-closed until a later retry succeeds.
+pub fn spawn_cutoff_retry(state: PanelState) {
+    if !state.pool_share.try_begin_cutoff_retry() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        state.pool_share.end_cutoff_retry();
+        return;
     };
-    db.max(state.pool_share.not_before_ms.load(Ordering::Acquire))
+    handle.spawn(async move {
+        let delays_ms = [50u64, 150, 300, 750, 1500, 3000];
+        for delay in delays_ms {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            if !state.pool_share.is_cutoff_dirty() {
+                break;
+            }
+            if get_not_before_ms_checked(&state).await.is_ok() {
+                state.pool_stream.enforce_viewer_policies();
+                state.pool_stream.notify_seat_change();
+                break;
+            }
+        }
+        state.pool_share.end_cutoff_retry();
+    });
+}
+
+pub async fn get_not_before_ms(state: &PanelState) -> i64 {
+    get_not_before_ms_checked(state)
+        .await
+        .unwrap_or_else(|_| state.pool_share.not_before_ms.load(Ordering::Acquire))
 }
 
 pub async fn get_pool_keys(state: &PanelState) -> Vec<String> {
@@ -835,33 +929,71 @@ pub async fn pool_viewer_scope(state: &PanelState) -> PoolViewerScope {
                 return scope;
             }
         }
-        let keys = get_pool_keys(state).await;
+        let (keys, keys_ok) = match state.settings.get(POOL_SHARE_KEYS_KEY).await {
+            Ok(Some(raw)) => {
+                let k = normalize_key_ids(Some(&raw));
+                if k.is_empty() {
+                    (
+                        DEFAULT_POOL_KEYS.iter().map(|s| (*s).to_owned()).collect(),
+                        true,
+                    )
+                } else {
+                    (k, true)
+                }
+            }
+            Ok(None) => (
+                DEFAULT_POOL_KEYS.iter().map(|s| (*s).to_owned()).collect(),
+                true,
+            ),
+            Err(e) => {
+                tracing::warn!(error = %e, "[pool-share] pool_share.keys read failed; keeping scope dirty");
+                (Vec::new(), false)
+            }
+        };
         let mut vm_ids = HashSet::new();
-        if !keys.is_empty() {
+        let mut usage_ok = true;
+        if keys_ok && !keys.is_empty() {
             if let Some(usage) = state.usage.as_ref() {
-                if let Ok(c) = usage.store.db().heavy().await {
-                    let since = iso_from_ms(now - 7 * DAY_MS);
-                    if let Ok(rows) = c
-                        .query(
-                            "SELECT DISTINCT vm_id FROM usage_logs \
-                             WHERE api_key_id = ANY($1::text[]) AND created_at >= $2 \
-                               AND vm_id IS NOT NULL AND vm_id <> ''",
-                            &[&keys, &since],
-                        )
-                        .await
-                    {
-                        for r in rows {
-                            if let Ok(Some(id)) = r.try_get::<_, Option<String>>("vm_id") {
-                                if !id.is_empty() {
-                                    vm_ids.insert(id);
+                match usage.store.db().heavy().await {
+                    Ok(c) => {
+                        let since = iso_from_ms(now - 7 * DAY_MS);
+                        match c
+                            .query(
+                                "SELECT DISTINCT vm_id FROM usage_logs \
+                                 WHERE api_key_id = ANY($1::text[]) AND created_at >= $2 \
+                                   AND vm_id IS NOT NULL AND vm_id <> ''",
+                                &[&keys, &since],
+                            )
+                            .await
+                        {
+                            Ok(rows) => {
+                                for r in rows {
+                                    if let Ok(Some(id)) = r.try_get::<_, Option<String>>("vm_id") {
+                                        if !id.is_empty() {
+                                            vm_ids.insert(id);
+                                        }
+                                    }
                                 }
                             }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "[pool-share] usage_logs scope query failed; keeping scope dirty");
+                                usage_ok = false;
+                            }
                         }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "[pool-share] pg connect failed for viewer scope; keeping scope dirty");
+                        usage_ok = false;
                     }
                 }
             }
         }
         let scope = PoolViewerScope { keys, vm_ids };
+        if !keys_ok || !usage_ok {
+            // P1-J: Do NOT commit a broken scope or clear `scope_dirty` on DB read failure!
+            state.pool_share.scope_dirty.store(true, Ordering::Release);
+            return scope;
+        }
         if state
             .pool_share
             .try_commit_scope(start_epoch, now, scope.clone())
@@ -882,52 +1014,66 @@ pub async fn pool_viewer_scope(state: &PanelState) -> PoolViewerScope {
     }
 }
 
-/// Register a cache invalidation listener on `vm2_store::CacheHub` so cross-process `revoke-all`
-/// (`entity:setting:pool_share.not_before`) or `PUT /config` (`entity:setting:pool_share.keys`)
-/// updates immediately refresh local cutoff/scope and enforce active SSE viewer policies (`P1-12`).
-pub fn wire_pool_share_cache_listener(state: &PanelState) {
-    let Some(data) = state.data.as_ref() else {
-        return;
-    };
-    let st = state.clone();
+/// Handle a local or cross-process `pool_share` setting invalidation (`P1-12` / `P1-J`):
+/// 1. SYNCHRONOUSLY marks policy/cutoff dirty, clears `live_viewer_vm_ids` on scope invalidation,
+///    bumps `policy_gen`, and flushes/suspends affected SSE streams BEFORE any async DB reload.
+/// 2. Spawns async reload (with bounded retry on cutoff read failure) and re-enforces policies.
+pub fn handle_pool_share_invalidation(state: &PanelState, prefixes: &[String]) {
     let nb_key = format!(
         "{}{POOL_SHARE_NOT_BEFORE_KEY}",
         vm2_store::cache::SETTING_PREFIX
     );
     let keys_key = format!("{}{POOL_SHARE_KEYS_KEY}", vm2_store::cache::SETTING_PREFIX);
-    data.store.cache().register_listener(move |prefixes, _| {
-        let nb_hit = prefixes
-            .iter()
-            .any(|p| p == &nb_key || nb_key.starts_with(p.as_str()));
-        let keys_hit = prefixes
-            .iter()
-            .any(|p| p == &keys_key || keys_key.starts_with(p.as_str()));
-        if !nb_hit && !keys_hit {
-            return;
-        }
-        let st2 = st.clone();
-        if keys_hit {
-            st2.pool_share.bump_scope_epoch();
-            st2.pool_stream.invalidate_visible_cache();
-            st2.pool_stream.enforce_viewer_policies();
-        }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                if nb_hit {
-                    let nb = get_not_before_ms(&st2).await;
-                    if nb > 0 {
-                        st2.pool_share.advance_not_before_ms(nb);
-                        st2.sessions.advance_pool_share_not_before(nb);
-                    }
-                    st2.pool_stream.enforce_viewer_policies();
-                }
-                if keys_hit {
-                    let _ = pool_viewer_scope(&st2).await;
+    let nb_hit = prefixes
+        .iter()
+        .any(|p| p == &nb_key || nb_key.starts_with(p.as_str()));
+    let keys_hit = prefixes
+        .iter()
+        .any(|p| p == &keys_key || keys_key.starts_with(p.as_str()));
+    if !nb_hit && !keys_hit {
+        return;
+    }
+    if nb_hit {
+        // P1-J: Immediately mark cutoff dirty and suspend/flush stateless SSE streams BEFORE
+        // the async DB query completes so revoked peers cannot leak frames in the interim.
+        state.pool_share.mark_cutoff_dirty();
+        state.pool_stream.enforce_viewer_policies();
+    }
+    if keys_hit {
+        // P1-J: `bump_scope_epoch()` immediately clears `live_viewer_vm_ids` and sets
+        // `scope_dirty = true`; `enforce_viewer_policies()` bumps `policy_gen` and flushes queues.
+        state.pool_share.bump_scope_epoch();
+        state.pool_stream.invalidate_visible_cache();
+        state.pool_stream.enforce_viewer_policies();
+    }
+    let st2 = state.clone();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            if nb_hit {
+                if get_not_before_ms_checked(&st2).await.is_ok() {
                     st2.pool_stream.enforce_viewer_policies();
                     st2.pool_stream.notify_seat_change();
                 }
-            });
-        }
+            }
+            if keys_hit {
+                let _ = pool_viewer_scope(&st2).await;
+                st2.pool_stream.enforce_viewer_policies();
+                st2.pool_stream.notify_seat_change();
+            }
+        });
+    }
+}
+
+/// Register a cache invalidation listener on `vm2_store::CacheHub` so cross-process `revoke-all`
+/// (`entity:setting:pool_share.not_before`) or `PUT /config` (`entity:setting:pool_share.keys`)
+/// updates immediately invalidate/suspend local SSE streams and reload cutoff/scope (`P1-12` / `P1-J`).
+pub fn wire_pool_share_cache_listener(state: &PanelState) {
+    let Some(data) = state.data.as_ref() else {
+        return;
+    };
+    let st = state.clone();
+    data.store.cache().register_listener(move |prefixes, _| {
+        handle_pool_share_invalidation(&st, prefixes);
     });
 }
 
@@ -1263,7 +1409,21 @@ async fn verify_header_share_token(
         ));
     }
     let secret = get_or_create_secret(state).await.unwrap_or_default();
-    let not_before = get_not_before_ms(state).await;
+    let not_before = match get_not_before_ms_checked(state).await {
+        Ok(nb) => nb,
+        Err(_) => {
+            return Err(no_store_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "ok": false,
+                    "error": {
+                        "code": "cutoff_unavailable",
+                        "message": "分享撤销状态校验失败，请稍后重试",
+                    }
+                }),
+            ));
+        }
+    };
     match verify_share_token(token, &secret, state.now(), not_before) {
         ShareVerifyResult::Ok(payload) => Ok(payload),
         ShareVerifyResult::Err(code) => {

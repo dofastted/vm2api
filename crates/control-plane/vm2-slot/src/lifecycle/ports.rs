@@ -321,6 +321,10 @@ pub trait ClusterPort: Send + Sync {
 pub trait PanelPort: Send + Sync {
     fn supplier_tag_remove(&self, vm_id: &str);
     fn test_schedule_remove(&self, vm_id: &str);
+    /// List all slot IDs currently having saved test schedules (`D3` reconciler scan).
+    fn test_schedule_vm_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// `clearActiveVmFromDb()` + `reloadActiveVm(cfg)`.
     fn active_cleared(&self);
     /// `activateVmSlot(id)` after `vms/active.json` was written: `reloadActiveVm`

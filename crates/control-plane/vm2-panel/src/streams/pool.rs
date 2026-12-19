@@ -28,7 +28,7 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -92,10 +92,20 @@ impl Default for PoolHubTiming {
     }
 }
 
+/// Dynamic authorization + scope decision for read-only viewers (`pool_viewer` / `gemini_viewer`).
+/// - `Allow(set)`: project events to `set`.
+/// - `Suspend`: policy/scope/cutoff is dirty, expired, or degraded; fail-closed by emitting NO
+///   data frames until reload succeeds (without leaking stale live IDs, `P1-J`).
+/// - `Revoked`: session/share link has been revoked; disconnect the SSE stream immediately.
+#[derive(Clone, Debug)]
+pub enum ViewerPolicyDecision {
+    Allow(Arc<HashSet<String>>),
+    Suspend,
+    Revoked,
+}
+
 /// Dynamic authorization + scope resolver for read-only viewers (`pool_viewer` / `gemini_viewer`).
-/// Returning `None` indicates the viewer's session/share link has been revoked and the hub MUST
-/// disconnect the SSE stream immediately; returning `Some(set)` projects events to that live set.
-pub type ViewerPolicyResolver = Arc<dyn Fn() -> Option<Arc<HashSet<String>>> + Send + Sync>;
+pub type ViewerPolicyResolver = Arc<dyn Fn() -> ViewerPolicyDecision + Send + Sync>;
 
 /// A scoped SSE subscriber (`user`, `pool_viewer`, or `gemini_viewer`):
 /// - `role == user`: cache key `user:<id>` and `owner` passed to [`VisibleSlots::visible_vm_ids`].
@@ -159,13 +169,15 @@ impl TenantView {
 
 #[derive(Default)]
 struct SubQueueInner {
-    frames: VecDeque<Bytes>,
+    frames: VecDeque<(u64, Bytes)>,
+    min_gen: u64,
     closed: bool,
 }
 
 /// Bounded per-subscriber SSE frame queue that supports immediate discard of queued frames on
-/// policy narrowing or revocation (`P1-6`), preventing stale wider-scope frames from draining
-/// after a policy change or `revoke-all`.
+/// policy narrowing or revocation (`P1-6`) AND generation-stamped enqueue/dequeue rejection
+/// (`P1-E`), preventing stale wider-scope frames from draining or being enqueued after a policy
+/// change or `revoke-all`.
 struct SubQueue {
     inner: Mutex<SubQueueInner>,
     notify: Notify,
@@ -179,25 +191,34 @@ impl SubQueue {
         })
     }
 
-    fn try_send(&self, frame: Bytes) -> bool {
+    fn try_send(&self, frame_gen: u64, frame: Bytes) -> bool {
         let mut g = self.inner.lock();
-        if g.closed || g.frames.len() >= SUBSCRIBER_QUEUE {
+        if g.closed {
             return false;
         }
-        g.frames.push_back(frame);
+        // P1-E: Reject stale frames stamped with a generation older than the last policy flush.
+        if frame_gen < g.min_gen {
+            return true;
+        }
+        if g.frames.len() >= SUBSCRIBER_QUEUE {
+            return false;
+        }
+        g.frames.push_back((frame_gen, frame));
         drop(g);
         self.notify.notify_one();
         true
     }
 
-    fn clear_pending(&self) {
+    fn clear_pending(&self, new_min_gen: u64) {
         let mut g = self.inner.lock();
+        g.min_gen = g.min_gen.max(new_min_gen);
         g.frames.clear();
     }
 
     fn close_and_clear(&self) {
         let mut g = self.inner.lock();
         g.closed = true;
+        g.min_gen = u64::MAX;
         g.frames.clear();
         drop(g);
         self.notify.notify_waiters();
@@ -208,7 +229,12 @@ impl SubQueue {
         if g.closed {
             return None;
         }
-        g.frames.pop_front()
+        while let Some((frame_gen, frame)) = g.frames.pop_front() {
+            if frame_gen >= g.min_gen {
+                return Some(frame);
+            }
+        }
+        None
     }
 
     async fn recv(&self) -> Option<Bytes> {
@@ -221,8 +247,10 @@ impl SubQueue {
                 if g.closed {
                     return None;
                 }
-                if let Some(frame) = g.frames.pop_front() {
-                    return Some(frame);
+                while let Some((frame_gen, frame)) = g.frames.pop_front() {
+                    if frame_gen >= g.min_gen {
+                        return Some(frame);
+                    }
                 }
             }
             notified.await;
@@ -252,6 +280,10 @@ struct Shared {
     visible: VisibleSetCache,
     inner: Mutex<Inner>,
     count: AtomicUsize,
+    /// Monotonic viewer-policy generation (`P1-E`), bumped under `inner.lock()` on every
+    /// `enforce_viewer_policies()`. Frames stamped with an older generation are dropped at both
+    /// enqueue and dequeue.
+    policy_gen: AtomicU64,
     seat_change: AtomicBool,
     proxy_change: AtomicBool,
     wake: Notify,
@@ -322,6 +354,7 @@ impl PoolStreamHub {
                 visible: VisibleSetCache::new(),
                 inner: Mutex::new(Inner::default()),
                 count: AtomicUsize::new(0),
+                policy_gen: AtomicU64::new(1),
                 seat_change: AtomicBool::new(false),
                 proxy_change: AtomicBool::new(false),
                 wake: Notify::new(),
@@ -386,64 +419,83 @@ impl PoolStreamHub {
 
     /// `quotaFeed` listener (`pool-seat-stream.mjs:281`): write one coalesced `event: quota`
     /// frame (`{ <vm_id>: { utilization_5h, reset_5h, ... } }`) to every viewer, scoped to the
-    /// slots each tenant can see. Revoked viewers are disconnected immediately; viewers that see
-    /// none of the changed slots get nothing.
+    /// slots each tenant can see.
+    ///
+    /// P1-E: Holds `sh.inner.lock()` atomically across policy evaluation, frame projection, AND
+    /// generation-stamped queue enqueue (`try_send` is non-blocking), eliminating the lock-release
+    /// race window against `enforce_viewer_policies()` narrowing/flush!
     pub fn push_quota(&self, changes: &Map<String, Value>) {
         let sh = &self.shared;
         if changes.is_empty() || !sh.has_subs() {
             return;
         }
         let now = (sh.clock)();
-        let mut frames: Vec<(u64, Bytes)> = Vec::new();
-        let mut revoked: Vec<u64> = Vec::new();
+        let mut dead: Vec<u64> = Vec::new();
         {
             let g = sh.inner.lock();
+            let pgen = sh.policy_gen.load(Ordering::Acquire);
             let admin = sse_event("quota", &Value::Object(changes.clone()));
             for (id, sub) in &g.subs {
                 match &sub.tenant {
-                    None => frames.push((*id, admin.clone())),
+                    None => {
+                        if !sub.queue.try_send(pgen, admin.clone()) {
+                            dead.push(*id);
+                        }
+                    }
                     Some(t) => match sh.visible_for(t, now) {
-                        None => revoked.push(*id),
-                        Some(visible) => {
+                        ViewerPolicyDecision::Revoked => {
+                            sub.queue.close_and_clear();
+                            dead.push(*id);
+                        }
+                        ViewerPolicyDecision::Suspend => {
+                            // Fail-closed: do not emit quota frames while policy is dirty/reloading.
+                        }
+                        ViewerPolicyDecision::Allow(visible) => {
                             let scoped = scope_by_visible(changes, Some(&visible));
-                            if !scoped.is_empty() {
-                                frames.push((*id, sse_event("quota", &Value::Object(scoped))));
+                            if !scoped.is_empty()
+                                && !sub
+                                    .queue
+                                    .try_send(pgen, sse_event("quota", &Value::Object(scoped)))
+                            {
+                                dead.push(*id);
                             }
                         }
                     },
                 }
             }
         }
-        for id in revoked {
+        for id in dead {
             sh.remove(id);
         }
-        let targets: Vec<u64> = frames.iter().map(|(id, _)| *id).collect();
-        let mut by_id: BTreeMap<u64, Bytes> = frames.into_iter().collect();
-        sh.write_each_id(Some(&targets), |id, _| {
-            by_id.remove(&id).unwrap_or_default()
-        });
     }
 
     /// Re-evaluate every active viewer's dynamic authorization policy:
-    /// - Revoked subscribers (`policy() == None`) have their unread frame queue cleared and are
+    /// - Bumps `policy_gen` under `sh.inner.lock()` so no frame projected at an older generation
+    ///   can ever be enqueued or dequeued after this flush (`P1-E`).
+    /// - Revoked subscribers (`Revoked`) have their unread frame queue cleared and are
     ///   immediately disconnected (`P1-6`).
-    /// - Surviving dynamic viewers ALSO have previously queued unread frames discarded so frames
-    ///   buffered under an earlier wider scope can never drain after scope narrowing (`P1-6`).
+    /// - Surviving or suspended dynamic viewers (`Allow` / `Suspend`) ALSO have previously queued
+    ///   unread frames discarded so frames buffered under an earlier wider scope can never drain
+    ///   after scope narrowing or invalidation (`P1-6` / `P1-J`).
     pub fn enforce_viewer_policies(&self) -> usize {
         let sh = &self.shared;
         let mut revoked: Vec<u64> = Vec::new();
         {
             let g = sh.inner.lock();
+            let new_gen = sh.policy_gen.fetch_add(1, Ordering::AcqRel) + 1;
             for (id, sub) in &g.subs {
                 let Some(policy) = sub.tenant.as_ref().and_then(|t| t.viewer_policy.as_ref())
                 else {
                     continue;
                 };
-                if policy().is_none() {
-                    sub.queue.close_and_clear();
-                    revoked.push(*id);
-                } else {
-                    sub.queue.clear_pending();
+                match policy() {
+                    ViewerPolicyDecision::Revoked => {
+                        sub.queue.close_and_clear();
+                        revoked.push(*id);
+                    }
+                    ViewerPolicyDecision::Suspend | ViewerPolicyDecision::Allow(_) => {
+                        sub.queue.clear_pending(new_gen);
+                    }
                 }
             }
         }
@@ -490,17 +542,16 @@ impl Shared {
         }
     }
 
-    /// `resolveSubscriberVisible(sub, now)`. Returns `None` if a dynamic viewer policy reports
-    /// that the viewer has been revoked (caller must disconnect the subscriber).
-    fn visible_for(&self, tenant: &TenantView, now: i64) -> Option<Arc<HashSet<String>>> {
+    /// `resolveSubscriberVisible(sub, now)`.
+    fn visible_for(&self, tenant: &TenantView, now: i64) -> ViewerPolicyDecision {
         if let Some(ref policy) = tenant.viewer_policy {
             return policy();
         }
         if let Some(ref set) = tenant.allowlist {
-            return Some(Arc::clone(set));
+            return ViewerPolicyDecision::Allow(Arc::clone(set));
         }
         let slots = &self.visible_slots;
-        Some(self.visible.get_or_load(
+        ViewerPolicyDecision::Allow(self.visible.get_or_load(
             &tenant.cache_key,
             now,
             TENANT_VISIBLE_VM_CACHE_TTL_MS,
@@ -508,45 +559,27 @@ impl Shared {
         ))
     }
 
-    /// Write to the given viewers (`None` = all); viewers whose renderer returns `None` (revoked)
-    /// or whose queue is full/gone are dropped and disconnected.
-    fn write_each_opt(
+    /// Write to the given viewers (`None` = all) while holding `self.inner.lock()` across
+    /// policy evaluation, projection, and generation-stamped enqueue (`P1-E`).
+    fn write_each_action(
         &self,
         targets: Option<&[u64]>,
-        mut render: impl FnMut(&Sub) -> Option<Bytes>,
+        mut render: impl FnMut(&Sub) -> FrameAction,
     ) {
         let mut dead = Vec::new();
         {
             let g = self.inner.lock();
+            let pgen = self.policy_gen.load(Ordering::Acquire);
             let mut each = |id: u64, sub: &Sub| match render(sub) {
-                None => dead.push(id),
-                Some(frame) => {
-                    if !sub.queue.try_send(frame) {
+                FrameAction::Disconnect => {
+                    sub.queue.close_and_clear();
+                    dead.push(id);
+                }
+                FrameAction::Skip => {}
+                FrameAction::Send(frame) => {
+                    if !sub.queue.try_send(pgen, frame) {
                         dead.push(id);
                     }
-                }
-            };
-            match targets {
-                None => g.subs.iter().for_each(|(id, s)| each(*id, s)),
-                Some(ids) => ids
-                    .iter()
-                    .filter_map(|id| g.subs.get(id).map(|s| (*id, s)))
-                    .for_each(|(id, s)| each(id, s)),
-            }
-        }
-        for id in dead {
-            self.remove(id);
-        }
-    }
-
-    /// [`Self::write_each`] whose renderer also receives the viewer id.
-    fn write_each_id(&self, targets: Option<&[u64]>, mut render: impl FnMut(u64, &Sub) -> Bytes) {
-        let mut dead = Vec::new();
-        {
-            let g = self.inner.lock();
-            let mut each = |id: u64, sub: &Sub| {
-                if !sub.queue.try_send(render(id, sub)) {
-                    dead.push(id);
                 }
             };
             match targets {
@@ -566,19 +599,20 @@ impl Shared {
     fn deliver_seats(&self, snap: &SeatSnapshot, targets: Option<&[u64]>) {
         let now = (self.clock)();
         let mut admin: Option<Bytes> = None;
-        self.write_each_opt(targets, |sub| match &sub.tenant {
-            None => Some(
+        self.write_each_action(targets, |sub| match &sub.tenant {
+            None => FrameAction::Send(
                 admin
                     .get_or_insert_with(|| sse_event("seats", &build_seat_frame(snap, None, now)))
                     .clone(),
             ),
-            Some(t) => {
-                let visible = self.visible_for(t, now)?;
-                Some(sse_event(
+            Some(t) => match self.visible_for(t, now) {
+                ViewerPolicyDecision::Revoked => FrameAction::Disconnect,
+                ViewerPolicyDecision::Suspend => FrameAction::Skip,
+                ViewerPolicyDecision::Allow(visible) => FrameAction::Send(sse_event(
                     "seats",
                     &build_seat_frame(snap, Some(&visible), now),
-                ))
-            }
+                )),
+            },
         });
     }
 
@@ -587,41 +621,54 @@ impl Shared {
         let now = (self.clock)();
         let raw = self.source.proxy_status();
         let mut admin: Option<Bytes> = None;
-        self.write_each_opt(targets, |sub| match &sub.tenant {
-            None => Some(
+        self.write_each_action(targets, |sub| match &sub.tenant {
+            None => FrameAction::Send(
                 admin
                     .get_or_insert_with(|| {
                         sse_event("proxy", &json!({ "proxies": raw, "ts": now }))
                     })
                     .clone(),
             ),
-            Some(t) if t.hide_proxies => {
-                let _ = self.visible_for(t, now)?;
-                Some(sse_event("proxy", &json!({ "proxies": {}, "ts": now })))
-            }
-            Some(t) => {
-                let visible = self.visible_for(t, now)?;
-                let scoped = scope_by_visible(&raw, Some(&visible));
-                Some(sse_event("proxy", &json!({ "proxies": scoped, "ts": now })))
-            }
+            Some(t) if t.hide_proxies => match self.visible_for(t, now) {
+                ViewerPolicyDecision::Revoked => FrameAction::Disconnect,
+                ViewerPolicyDecision::Suspend => FrameAction::Skip,
+                ViewerPolicyDecision::Allow(_) => {
+                    FrameAction::Send(sse_event("proxy", &json!({ "proxies": {}, "ts": now })))
+                }
+            },
+            Some(t) => match self.visible_for(t, now) {
+                ViewerPolicyDecision::Revoked => FrameAction::Disconnect,
+                ViewerPolicyDecision::Suspend => FrameAction::Skip,
+                ViewerPolicyDecision::Allow(visible) => {
+                    let scoped = scope_by_visible(&raw, Some(&visible));
+                    FrameAction::Send(sse_event("proxy", &json!({ "proxies": scoped, "ts": now })))
+                }
+            },
         });
     }
 
     fn ping_all(&self) {
         let now = (self.clock)();
-        self.write_each_opt(None, |sub| {
+        self.write_each_action(None, |sub| {
             if let Some(ref t) = sub.tenant
                 && t.viewer_policy.is_some()
+                && matches!(self.visible_for(t, now), ViewerPolicyDecision::Revoked)
             {
-                let _ = self.visible_for(t, now)?;
+                return FrameAction::Disconnect;
             }
-            Some(Bytes::from_static(PING))
+            FrameAction::Send(Bytes::from_static(PING))
         });
     }
 
     fn has_subs(&self) -> bool {
         self.count.load(Ordering::Acquire) > 0
     }
+}
+
+enum FrameAction {
+    Send(Bytes),
+    Skip,
+    Disconnect,
 }
 
 fn sse_event(name: &str, data: &Value) -> Bytes {
@@ -881,5 +928,86 @@ mod quota_frame_tests {
         let mut admin = hub.subscribe(None);
         hub.push_quota(&Map::new());
         assert!(quota_frames(&mut admin).is_empty());
+    }
+
+    /// P1-E: Projecting under generation N while policy narrows & flushes to generation N+1
+    /// MUST reject/drop any stale generation-N frame at BOTH enqueue and dequeue, and atomic
+    /// `push_quota` racing with `enforce_viewer_policies` MUST NEVER leak removed slots!
+    #[tokio::test]
+    async fn p1_e_push_quota_atomic_projection_and_stale_generation_drop() {
+        let hub = hub();
+        let scope = Arc::new(Mutex::new(HashSet::from([
+            "vm-a".to_string(),
+            "vm-b".to_string(),
+        ])));
+        let scope_ref = Arc::clone(&scope);
+        let mut sub = hub.subscribe(Some(TenantView::for_dynamic_viewer(
+            "pool_viewer",
+            Arc::new(move || ViewerPolicyDecision::Allow(Arc::new(scope_ref.lock().clone()))),
+        )));
+
+        // Capture generation N before narrowing, project a wide frame containing `vm-b`.
+        let gen_n = hub.shared.policy_gen.load(Ordering::Acquire);
+        let stale_wide_frame = sse_event(
+            "quota",
+            &json!({ "vm-a": { "utilization_5h": 0.1 }, "vm-b": { "utilization_5h": 0.9 } }),
+        );
+
+        // Policy narrows to only `vm-a` and flushes to generation N+1!
+        scope.lock().remove("vm-b");
+        hub.enforce_viewer_policies();
+        let gen_n1 = hub.shared.policy_gen.load(Ordering::Acquire);
+        assert!(gen_n1 > gen_n);
+
+        // Attempt to enqueue the stale gen-N frame into the subscriber queue -> MUST be dropped!
+        assert!(sub.queue.try_send(gen_n, stale_wide_frame.clone()));
+        assert!(
+            quota_frames(&mut sub).is_empty(),
+            "stale gen-N frame must be rejected at enqueue after policy flush to gen N+1"
+        );
+
+        // Even if a gen-N frame were somehow present in the deque, dequeue MUST also drop it!
+        {
+            let mut g = sub.queue.inner.lock();
+            g.frames.push_back((gen_n, stale_wide_frame));
+        }
+        assert!(
+            quota_frames(&mut sub).is_empty(),
+            "stale gen-N frame must also be dropped at dequeue"
+        );
+
+        // Fresh `push_quota` at generation N+1 delivers ONLY `vm-a` (never `vm-b`)!
+        let changes = json!({
+            "vm-a": { "utilization_5h": 0.2 },
+            "vm-b": { "utilization_5h": 0.8 },
+        });
+        hub.push_quota(changes.as_object().unwrap());
+        let got = quota_frames(&mut sub);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].get("vm-a").is_some());
+        assert!(got[0].get("vm-b").is_none());
+
+        // Suspended viewer receives ZERO quota frames while suspended (P1-J)!
+        let suspended = Arc::new(AtomicBool::new(true));
+        let susp_ref = Arc::clone(&suspended);
+        let mut susp_sub = hub.subscribe(Some(TenantView::for_dynamic_viewer(
+            "pool_viewer_susp",
+            Arc::new(move || {
+                if susp_ref.load(Ordering::Acquire) {
+                    ViewerPolicyDecision::Suspend
+                } else {
+                    ViewerPolicyDecision::Allow(Arc::new(HashSet::from(["vm-a".to_string()])))
+                }
+            }),
+        )));
+        hub.push_quota(changes.as_object().unwrap());
+        assert!(
+            quota_frames(&mut susp_sub).is_empty(),
+            "suspended viewer must receive zero quota frames while policy is dirty/reloading"
+        );
+        // Once reload completes (unsuspended), fresh frames flow normally!
+        suspended.store(false, Ordering::Release);
+        hub.push_quota(changes.as_object().unwrap());
+        assert_eq!(quota_frames(&mut susp_sub).len(), 1);
     }
 }

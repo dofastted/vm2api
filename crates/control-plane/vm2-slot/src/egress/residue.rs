@@ -359,6 +359,7 @@ pub async fn scan_residue<D: EgressDocker, H: HostNet>(
     live: &LiveSet,
 ) -> Scan {
     let mut scan = Scan::default();
+    let mut network_ok = false;
     match docker.network_names().await {
         Ok(names) => {
             let mut views = Vec::new();
@@ -372,17 +373,38 @@ pub async fn scan_residue<D: EgressDocker, H: HostNet>(
             }
             if !ok {
                 scan.unavailable.push("network");
+            } else {
+                network_ok = true;
             }
             scan.networks = judge_networks(&views, live);
         }
         Err(_) => scan.unavailable.push("network"),
     }
+    // P1-B: `rundir`, `container`, `iptables`, and `bridge` orphan classification all depend on
+    // a COMPLETE Docker network inventory! When Docker network listing/inspection failed
+    // (`!network_ok`), NEVER classify live bridges, firewall chains, containers, or rundirs as
+    // orphaned against an empty/partial network set.
     match scan_run_dirs(project_root, &scan.networks, live) {
-        Some(items) => scan.rundirs = items,
+        Some(mut items) => {
+            if !network_ok {
+                for it in &mut items {
+                    it.orphan = false;
+                }
+            }
+            scan.rundirs = items;
+        }
         None => scan.unavailable.push("rundir"),
     }
     match docker.container_rows().await {
-        Ok(rows) => scan.containers = judge_containers(&rows, &scan.networks, live),
+        Ok(rows) => {
+            let mut items = judge_containers(&rows, &scan.networks, live);
+            if !network_ok {
+                for it in &mut items {
+                    it.orphan = false;
+                }
+            }
+            scan.containers = items;
+        }
         Err(_) => scan.unavailable.push("container"),
     }
     let mut tables = Vec::new();
@@ -397,12 +419,22 @@ pub async fn scan_residue<D: EgressDocker, H: HostNet>(
     }
     let refs: Vec<(&str, &str)> = tables.iter().map(|(t, s)| (*t, s.as_str())).collect();
     scan.iptables = judge_iptables(&refs, &scan.networks);
+    if !network_ok {
+        for it in &mut scan.iptables {
+            it.orphan = false;
+        }
+    }
     if !ipt_ok {
         scan.unavailable.push("iptables");
     }
     let r = host.ip(&super::args(&["-o", "link", "show"])).await;
     if r.ok {
         scan.bridges = judge_bridges(&r.stdout, &scan.networks);
+        if !network_ok {
+            for it in &mut scan.bridges {
+                it.orphan = false;
+            }
+        }
     } else {
         scan.unavailable.push("bridge");
     }
@@ -484,6 +516,10 @@ fn iptables_steps(item: &ResidueItem) -> Vec<Vec<String>> {
 
 /// `cleanupPlan(scan, { orphansOnly })`, in dependency order.
 pub fn cleanup_plan(scan: &Scan, orphans_only: bool) -> Vec<CleanupEntry> {
+    // P1-B: Never emit orphan deletions when ANY dependent inventory source failed to load.
+    if orphans_only && !scan.unavailable.is_empty() {
+        return Vec::new();
+    }
     let items = residue_items(scan, orphans_only);
     let mut plan = Vec::new();
     for kind in CLEANUP_ORDER {
@@ -559,5 +595,189 @@ pub fn live_set_from(
             .collect(),
         complete,
         reason: reason.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod p1_b_tests {
+    use super::*;
+    use crate::docker_api::{
+        ContainerDetails, DockerApi, DockerError, ExecOutput, ExecRequest, MemoryDocker,
+        NetworkInfo, UpdateRequest,
+    };
+    use crate::egress::{CmdOut, EgressContainerState, NetworkCreate};
+    use crate::spec::ContainerSpec;
+
+    struct StubDocker {
+        inner: MemoryDocker,
+        fail_names: bool,
+        fail_inspect: bool,
+        names: Vec<String>,
+        views: Vec<NetworkView>,
+    }
+
+    impl DockerApi for StubDocker {
+        async fn inspect(&self, name: &str) -> Result<ContainerDetails, DockerError> {
+            self.inner.inspect(name).await
+        }
+        async fn start(&self, name: &str) -> Result<(), DockerError> {
+            self.inner.start(name).await
+        }
+        async fn stop(&self, name: &str, timeout_secs: u32) -> Result<(), DockerError> {
+            self.inner.stop(name, timeout_secs).await
+        }
+        async fn remove(&self, name: &str, force: bool) -> Result<(), DockerError> {
+            self.inner.remove(name, force).await
+        }
+        async fn create(&self, spec: &ContainerSpec) -> Result<String, DockerError> {
+            self.inner.create(spec).await
+        }
+        async fn update(&self, name: &str, req: &UpdateRequest) -> Result<(), DockerError> {
+            self.inner.update(name, req).await
+        }
+        async fn image_id(&self, image: &str) -> Result<Option<String>, DockerError> {
+            self.inner.image_id(image).await
+        }
+        async fn exec(&self, name: &str, req: &ExecRequest) -> Result<ExecOutput, DockerError> {
+            self.inner.exec(name, req).await
+        }
+        async fn networks(&self) -> Result<Vec<NetworkInfo>, DockerError> {
+            self.inner.networks().await
+        }
+    }
+
+    impl EgressDocker for StubDocker {
+        async fn network_inspect(&self, name: &str) -> Result<Option<NetworkView>, DockerError> {
+            if self.fail_inspect {
+                return Err(DockerError::Unreachable("simulated inspect failure".into()));
+            }
+            Ok(self.views.iter().find(|v| v.name == name).cloned())
+        }
+        async fn network_subnets(&self) -> Result<Vec<String>, DockerError> {
+            Ok(Vec::new())
+        }
+        async fn network_names(&self) -> Result<Vec<String>, DockerError> {
+            if self.fail_names {
+                return Err(DockerError::Unreachable("simulated list failure".into()));
+            }
+            Ok(self.names.clone())
+        }
+        async fn network_create(&self, _req: &NetworkCreate) -> Result<bool, DockerError> {
+            Ok(true)
+        }
+        async fn network_remove(&self, _name: &str) -> Result<(), DockerError> {
+            Ok(())
+        }
+        async fn network_connect(
+            &self,
+            _network: &str,
+            _container: &str,
+        ) -> Result<(), DockerError> {
+            Ok(())
+        }
+        async fn egress_container(
+            &self,
+            _name: &str,
+        ) -> Result<Option<EgressContainerState>, DockerError> {
+            Ok(None)
+        }
+        async fn run_egress_container(&self, _argv: &[String]) -> Result<(), DockerError> {
+            Ok(())
+        }
+        async fn kill(&self, _name: &str, _signal: &str) -> Result<(), DockerError> {
+            Ok(())
+        }
+        async fn container_image(&self, _name: &str) -> Result<Option<String>, DockerError> {
+            Ok(None)
+        }
+        async fn container_rows(&self) -> Result<Vec<ContainerRow>, DockerError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct StubHostNet;
+    impl HostNet for StubHostNet {
+        async fn iptables(&self, args: &[String]) -> CmdOut {
+            if args.iter().any(|a| a == "nat") {
+                CmdOut::ok("-N KEGlive123\n-A POSTROUTING -j KEGlive123\n")
+            } else {
+                CmdOut::ok("")
+            }
+        }
+        async fn ip(&self, _args: &[String]) -> CmdOut {
+            CmdOut::ok("42: keglive123: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500\n")
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_b_incomplete_docker_inventory_never_marks_bridges_or_chains_orphan() {
+        let tmp = std::env::temp_dir().join(format!("vm2-p1b-residue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let rundir = tmp.join("data/run/egress/px-live");
+        std::fs::create_dir_all(&rundir).unwrap();
+
+        let live = LiveSet {
+            proxy_ids: vec!["px-live".to_string()],
+            vm_ids: Vec::new(),
+            complete: true,
+            reason: String::new(),
+        };
+
+        // 1. Docker network_names() fails -> unavailable contains "network", ZERO orphans, empty plan.
+        let d_list_fail = StubDocker {
+            inner: MemoryDocker::new(),
+            fail_names: true,
+            fail_inspect: false,
+            names: Vec::new(),
+            views: Vec::new(),
+        };
+        let scan1 = scan_residue(tmp.to_str().unwrap(), &d_list_fail, &StubHostNet, &live).await;
+        assert!(scan1.unavailable.contains(&"network"));
+        assert!(
+            residue_items(&scan1, true).is_empty(),
+            "incomplete Docker network list must NOT mark bridges/iptables/rundirs as orphan: {scan1:?}"
+        );
+        assert!(cleanup_plan(&scan1, true).is_empty());
+
+        // 2. Docker network_inspect() fails -> unavailable contains "network", ZERO orphans, empty plan.
+        let d_insp_fail = StubDocker {
+            inner: MemoryDocker::new(),
+            fail_names: false,
+            fail_inspect: true,
+            names: vec!["kin-eg-px-live".into()],
+            views: Vec::new(),
+        };
+        let scan2 = scan_residue(tmp.to_str().unwrap(), &d_insp_fail, &StubHostNet, &live).await;
+        assert!(scan2.unavailable.contains(&"network"));
+        assert!(!scan2.iptables.is_empty());
+        assert!(!scan2.bridges.is_empty());
+        assert!(
+            residue_items(&scan2, true).is_empty(),
+            "incomplete Docker network inspect must NOT mark bridges/iptables/rundirs as orphan: {scan2:?}"
+        );
+        assert!(cleanup_plan(&scan2, true).is_empty());
+
+        // 3. Complete Docker scan with an unreferenced rundir under canonical `data/run/egress` DOES report it.
+        let orphan_rundir = tmp.join("data/run/egress/px-orphan");
+        std::fs::create_dir_all(&orphan_rundir).unwrap();
+        let d_ok = StubDocker {
+            inner: MemoryDocker::new(),
+            fail_names: false,
+            fail_inspect: false,
+            names: vec!["kin-eg-px-live".into()],
+            views: vec![NetworkView {
+                name: "kin-eg-px-live".into(),
+                bridge: "keglive123".into(),
+                label_proxy: "px-live".into(),
+                ..Default::default()
+            }],
+        };
+        let scan3 = scan_residue(tmp.to_str().unwrap(), &d_ok, &StubHostNet, &live).await;
+        assert!(scan3.unavailable.is_empty());
+        assert!(scan3.rundirs.iter().any(|r| r.name == "px-orphan"
+            && r.orphan
+            && r.dir == orphan_rundir.to_string_lossy()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

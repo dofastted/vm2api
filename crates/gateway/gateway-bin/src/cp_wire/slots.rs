@@ -86,6 +86,8 @@ pub struct SlotPlane {
     pub probe: std::sync::OnceLock<Arc<vm2_proxyprobe::probe::ProbeLoop>>,
     /// MISC2 (A16): the kernel watchdog's fault table and restart budget for slot diagnosis.
     pub kernel_watch: std::sync::OnceLock<KernelWatchView>,
+    /// Shared watchdog port (`Holds` + attached `KernelWatchView`) for C2 reconciler parity.
+    pub watchdog_port: Arc<HoldsWatchdog>,
     /// `syncNodeLocalEgress` (activation task + `onNodesChanged`).
     pub local_egress: Arc<LocalEgressSync>,
     /// RFPUB: late-attached `HostCredentialsService::refresh_publisher()` (`ClusterRefreshPublisher`,
@@ -95,6 +97,7 @@ pub struct SlotPlane {
 }
 
 /// What `diagnoseSlotServices`' `watchdogCheck` reads (`kernelFaults`, `watchdog.restartsInWindow`).
+#[derive(Clone)]
 pub struct KernelWatchView {
     pub faults: Arc<vm2_slotjobs::common::KernelFaults>,
     pub watchdog: std::sync::Weak<vm2_slotjobs::watchdog::KernelWatchdog>,
@@ -298,27 +301,65 @@ impl SchedulerPort for EngineSchedulerPort {
     fn reset_session_state(&self, _vm_id: &str, _account_id: Option<&str>, _epoch: Option<f64>) {}
 }
 
-/// The lifecycle's watchdog hooks on the S9 [`Holds`] the watchdog itself reads.
-pub struct HoldsWatchdog(pub Arc<Holds>);
+/// The lifecycle's watchdog hooks on the S9 [`Holds`] + live [`KernelWatchView`] (faults &
+/// watchdog restart/retry/probe state) so C2 scans and clears complete watchdog state (`P1-A`).
+pub struct HoldsWatchdog {
+    pub holds: Arc<Holds>,
+    pub watch: Arc<std::sync::OnceLock<KernelWatchView>>,
+}
+
+impl HoldsWatchdog {
+    pub fn new(holds: Arc<Holds>) -> Self {
+        Self {
+            holds,
+            watch: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+}
 
 impl WatchdogPort for HoldsWatchdog {
     fn hold(&self, vm_id: &str, tag: &str) {
-        self.0.hold_now(vm_id, tag);
+        self.holds.hold_now(vm_id, tag);
     }
     fn release(&self, vm_id: &str, tag: &str) {
-        self.0.release(vm_id, tag);
+        self.holds.release(vm_id, tag);
     }
-    fn reset(&self, _vm_id: &str) -> bool {
+    fn reset(&self, vm_id: &str) -> bool {
+        if let Some(w) = self.watch.get() {
+            if let Some(wd) = w.watchdog.upgrade() {
+                return wd.reset(vm_id);
+            }
+            return w.faults.delete(vm_id);
+        }
         false
     }
     fn release_install_hold(&self, vm_id: &str) {
-        self.0.release(vm_id, "kernel_install");
+        self.holds.release(vm_id, "kernel_install");
     }
     fn tracked_ids(&self) -> Vec<String> {
-        self.0.tracked_ids()
+        let mut ids: std::collections::BTreeSet<String> =
+            self.holds.tracked_ids().into_iter().collect();
+        if let Some(w) = self.watch.get() {
+            ids.extend(w.faults.tracked_ids());
+            if let Some(wd) = w.watchdog.upgrade() {
+                ids.extend(wd.tracked_ids());
+            }
+        }
+        ids.into_iter().collect()
     }
     fn forget(&self, vm_id: &str) -> bool {
-        self.0.forget(vm_id)
+        let mut changed = self.holds.forget(vm_id);
+        if let Some(w) = self.watch.get() {
+            if w.faults.delete(vm_id) {
+                changed = true;
+            }
+            if let Some(wd) = w.watchdog.upgrade()
+                && wd.forget(vm_id)
+            {
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -358,6 +399,13 @@ impl PanelPort for HostPanelPort {
         if let Some(s) = self.schedule.read().as_ref() {
             s.remove(vm_id);
         }
+    }
+    fn test_schedule_vm_ids(&self) -> Vec<String> {
+        self.schedule
+            .read()
+            .as_ref()
+            .map(|s| s.jobs().into_iter().map(|(id, _)| id).collect())
+            .unwrap_or_default()
     }
     fn active_cleared(&self) {
         if let Some(cb) = self.on_active_cleared.get() {
@@ -1138,6 +1186,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
     });
     let panel_port = Arc::new(HostPanelPort::default());
     let _ = panel_port.on_active_cleared.set(i.on_resync.clone());
+    let watchdog_port = Arc::new(HoldsWatchdog::new(holds.clone()));
     let lifecycle = SlotLifecycle::new(Deps {
         project_root: root.clone(),
         store: vm_store.clone(),
@@ -1153,7 +1202,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
             engine: i.sched,
             on_resync: i.on_resync,
         }),
-        watchdog: Arc::new(HoldsWatchdog(holds.clone())),
+        watchdog: watchdog_port.clone(),
         credentials: Arc::new(FileCredentials {
             project_root: project_root.clone(),
         }),
@@ -1217,6 +1266,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         probe_net,
         probe: std::sync::OnceLock::new(),
         kernel_watch: std::sync::OnceLock::new(),
+        watchdog_port,
         local_egress,
         refresh_publisher,
     })

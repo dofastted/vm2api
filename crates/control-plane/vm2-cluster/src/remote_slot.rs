@@ -145,6 +145,91 @@ pub async fn destroy_remote_slot(mgr: &Arc<ClusterManager>, vm: &JsObject) -> Va
     r.unwrap_or_else(|e| failure(&e))
 }
 
+/// Pure fail-closed identity check for B4 deferred remote cleanup (`P1-C`):
+/// refuses to destroy a remote container unless archived generation/identity matches.
+pub fn verify_deferred_remote_identity(
+    inspected: &Value,
+    expected_container_id: Option<&str>,
+    archived_at_ms: Option<i64>,
+) -> ClusterResult<()> {
+    let exp_cid = expected_container_id.filter(|c| !c.is_empty());
+    if exp_cid.is_none() && archived_at_ms.is_none() {
+        return Err(ClusterError::new(
+            409,
+            "remote_slot_identity_unverifiable",
+            "归档记录缺少远端容器世代/归档时间，拒绝盲删可能复用的远端容器",
+        ));
+    }
+    let live_cid = inspected.get("Id").and_then(Value::as_str).unwrap_or("");
+    if let Some(exp) = exp_cid {
+        if live_cid.is_empty() || live_cid != exp {
+            return Err(ClusterError::new(
+                409,
+                "remote_slot_reused_generation_mismatch",
+                "远端容器 ID 与归档记录不一致，疑似同名复用，拒绝清理",
+            ));
+        }
+    }
+    if let Some(arch_ms) = archived_at_ms {
+        let Some(created_iso) = inspected.get("Created").and_then(Value::as_str) else {
+            return Err(ClusterError::new(
+                409,
+                "remote_slot_created_time_missing",
+                "远端容器缺少创建时间，无法确认早于归档时间，拒绝清理",
+            ));
+        };
+        let Some(created_ms) = vm2_slot::lifecycle::parse_iso_ms(created_iso) else {
+            return Err(ClusterError::new(
+                409,
+                "remote_slot_created_time_invalid",
+                "远端容器创建时间格式无效，无法确认早于归档时间，拒绝清理",
+            ));
+        };
+        if created_ms > arch_ms {
+            return Err(ClusterError::new(
+                409,
+                "remote_slot_created_after_archive",
+                "远端容器创建时间晚于归档时间，疑似同名复用，拒绝清理",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Safe B4 deferred-remote cleanup (`P1-C`): inspects the remote container and refuses to touch
+/// it if the remote container was recreated/reused after `archived_at_ms` OR its container ID
+/// does not match `expected_container_id`. Never blindly destroys a reused live remote slot!
+pub async fn destroy_deferred_remote_slot(
+    mgr: &Arc<ClusterManager>,
+    vm_id: &str,
+    node_id: &str,
+    expected_container_id: Option<&str>,
+    archived_at_ms: Option<i64>,
+) -> Value {
+    let r: ClusterResult<Value> = async {
+        let s = NodeSession::open(mgr, node_id).await?;
+        let name = container_name(vm_id);
+        let info = inspect(&s, &name).await?;
+        if let Some(i) = &info {
+            verify_deferred_remote_identity(i, expected_container_id, archived_at_ms)?;
+            s.docker.remove_container(&name, true, true).await.map_err(|e| {
+                if e.is_missing(Missing::Container) {
+                    ClusterError::new(409, "vm_teardown_unconfirmed", "容器在删除时消失")
+                } else {
+                    engine_err(e)
+                }
+            })?;
+            let net = i.pointer("/HostConfig/NetworkMode").and_then(Value::as_str).unwrap_or("");
+            release_remote_egress(&s, net).await?;
+        }
+        remove_remote_slot_dir(&s, vm_id).await?;
+        mgr.drop_slot_relays(vm_id);
+        Ok(json!({"ok": true, "action": if info.is_some() { "removed" } else { "absent" }, "teardownConfirmed": true}))
+    }
+    .await;
+    r.unwrap_or_else(|e| failure(&e))
+}
+
 /// `removeRemoteSlotDir(vm, session)`.
 pub async fn remove_remote_slot_dir(s: &NodeSession, vm_id: &str) -> ClusterResult<()> {
     let dir = remote_slot_dir(&s.host, vm_id);
@@ -224,4 +309,45 @@ pub async fn prepare_remote_dir(s: &NodeSession, vm_id: &str) -> ClusterResult<S
     )
     .await?;
     Ok(dir)
+}
+
+#[cfg(test)]
+mod p1_c_tests {
+    use super::*;
+
+    #[test]
+    fn p1_c_verify_deferred_remote_identity_refuses_reused_or_unverifiable_containers() {
+        let arch_ms = vm2_slot::lifecycle::parse_iso_ms("2026-01-01T12:00:00Z").unwrap();
+
+        // Matching container ID + Created before archive -> OK
+        let ok_inspected = json!({
+            "Id": "ctr-old-1",
+            "Created": "2026-01-01T11:00:00Z",
+        });
+        assert!(
+            verify_deferred_remote_identity(&ok_inspected, Some("ctr-old-1"), Some(arch_ms))
+                .is_ok()
+        );
+
+        // Mismatched container ID -> 409 remote_slot_reused_generation_mismatch
+        let reused_cid = json!({
+            "Id": "ctr-new-reused",
+            "Created": "2026-01-01T11:00:00Z",
+        });
+        let err = verify_deferred_remote_identity(&reused_cid, Some("ctr-old-1"), Some(arch_ms))
+            .unwrap_err();
+        assert_eq!(err.code, "remote_slot_reused_generation_mismatch");
+
+        // Created AFTER archive -> 409 remote_slot_created_after_archive
+        let newer = json!({
+            "Id": "ctr-old-1",
+            "Created": "2026-01-01T12:05:00Z",
+        });
+        let err = verify_deferred_remote_identity(&newer, None, Some(arch_ms)).unwrap_err();
+        assert_eq!(err.code, "remote_slot_created_after_archive");
+
+        // Neither container ID nor archive timestamp -> 409 remote_slot_identity_unverifiable
+        let err = verify_deferred_remote_identity(&ok_inspected, None, None).unwrap_err();
+        assert_eq!(err.code, "remote_slot_identity_unverifiable");
+    }
 }

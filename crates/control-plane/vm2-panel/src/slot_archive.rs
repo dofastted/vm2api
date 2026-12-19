@@ -739,6 +739,38 @@ pub fn mark_deferred_remote_cleared(archive_dir: &Path, now_ms: i64) -> Result<b
     Ok(true)
 }
 
+/// Update an existing archive directory's `record.json` with final retirement metadata and any
+/// `deferred_remote` B4 pending-remote-cleanup marker (`slot-retire.mjs:394-397`, `P1-A`).
+pub fn update_slot_archive_record(
+    archive_dir: &Path,
+    final_meta: Option<&Value>,
+    deferred_remote: Option<&Value>,
+) -> Result<(), String> {
+    let rec_path = archive_dir.join("record.json");
+    let raw = fs::read_to_string(&rec_path)
+        .map_err(|e| format!("read {} failed: {e}", rec_path.display()))?;
+    let mut doc: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse {} failed: {e}", rec_path.display()))?;
+    let Some(obj) = doc.as_object_mut() else {
+        return Err(format!(
+            "archive record {} is not a JSON object",
+            rec_path.display()
+        ));
+    };
+    if let Some(f) = final_meta {
+        obj.insert("final".into(), f.clone());
+    }
+    if let Some(dr) = deferred_remote {
+        obj.insert("deferred_remote".into(), dr.clone());
+        if let Some(retire_obj) = obj.get_mut("retire").and_then(Value::as_object_mut) {
+            retire_obj.insert("deferred_remote".into(), dr.clone());
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+    let _ = write_verified(&rec_path, &bytes)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

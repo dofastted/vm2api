@@ -1131,6 +1131,8 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
         }
 
         // A2_full: Deleted-proxy egress residue (`egress-residue.mjs scanResidue`).
+        // P1-B: If Docker network/container inventory is incomplete (`scan.unavailable`), NEVER
+        // emit dependent A2_full orphan items (fail closed against partial inventory!).
         let live_set = vm2_slot::egress::residue::LiveSet {
             proxy_ids: proxy_rows
                 .iter()
@@ -1143,14 +1145,21 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
         };
         if let Some(exec) = egress_exec.as_ref() {
             let scan = exec.scan_egress_residue(&live_set).await;
-            for it in vm2_slot::egress::residue::residue_items(&scan, true) {
-                items.push(json!({
-                    "check": "A2_full",
-                    "id": it.name,
-                    "kind": it.kind,
-                    "reason": it.reason,
-                    "dir": it.dir,
-                }));
+            if scan.unavailable.is_empty() {
+                for it in vm2_slot::egress::residue::residue_items(&scan, true) {
+                    items.push(json!({
+                        "check": "A2_full",
+                        "id": it.name,
+                        "kind": it.kind,
+                        "reason": it.reason,
+                        "dir": it.dir,
+                    }));
+                }
+            } else {
+                tracing::warn!(
+                    unavailable = ?scan.unavailable,
+                    "[slot-reconcile] skipping A2_full emission due to incomplete Docker/host inventory"
+                );
             }
         } else if let Some(rundirs) = vm2_slot::egress::residue::scan_run_dirs(
             &self.slots.project_root.to_string_lossy(),
@@ -1169,8 +1178,13 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
         }
 
         // B4: Deferred remote slot teardowns recorded in slot archives (`deferred_remote`).
+        // P1-C: Never emit B4 for a slot ID that currently exists on disk or in PG (reused ID).
         let archive_root = slot_archive_root(&self.data_dir);
         for dr in vm2_panel::slot_archive::list_deferred_remote_records(&archive_root) {
+            let dr_id = dr.get("id").and_then(Value::as_str).unwrap_or("");
+            if dr_id.is_empty() || disk_ids.contains(dr_id) || pg_ids.contains(dr_id) {
+                continue;
+            }
             items.push(json!({
                 "check": "B4",
                 "id": dr["id"],
@@ -1181,7 +1195,7 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
             }));
         }
 
-        // C2: Watchdog tracking slots that no longer exist on disk.
+        // C2: Watchdog tracking slots that no longer exist on disk (holds + faults + retry/probe state).
         for tracked_id in self.slots.lifecycle.deps.watchdog.tracked_ids() {
             if !disk_ids.contains(&tracked_id)
                 && !tracked_id.starts_with("gemini-")
@@ -1223,7 +1237,21 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
             }
         }
 
-        // D3: Stale `active_vm` pointer in `vms/active.json`.
+        // D3: Stale `test_schedule` entries + stale `active_vm` pointers (`vms/active.json` AND
+        // scoped `active_vm:*` settings in PG, matching Node D3 semantics, `P1-A`).
+        for ts_id in self.slots.lifecycle.deps.panel.test_schedule_vm_ids() {
+            if !disk_ids.contains(&ts_id)
+                && !ts_id.starts_with("gemini-")
+                && !ts_id.starts_with("gemini:")
+            {
+                items.push(json!({
+                    "check": "D3",
+                    "id": ts_id,
+                    "kind": "test_schedule",
+                    "detail": "test_schedule entry points to non-existent slot",
+                }));
+            }
+        }
         if let Some(active) = crate::cp_wire::panel::active_vm_id(&self.slots.project_root)
             && !disk_ids.contains(&active)
             && !active.starts_with("gemini-")
@@ -1235,6 +1263,46 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                 "kind": "active_vm:default",
                 "detail": "active.json points to non-existent slot",
             }));
+        }
+        if let Ok(c) = self.store.db().heavy().await
+            && let Ok(rows) = c
+                .query(
+                    "SELECT key, value FROM settings WHERE key LIKE 'active_vm:%' OR key = 'active_vm'",
+                    &[],
+                )
+                .await
+        {
+            for r in rows {
+                let key: String = r.get("key");
+                let raw_val: String = r.get("value");
+                let target = serde_json::from_str::<Value>(&raw_val)
+                    .ok()
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| v.get("active_vm").and_then(Value::as_str).map(str::to_owned))
+                            .or_else(|| v.get("vm_id").and_then(Value::as_str).map(str::to_owned))
+                    })
+                    .unwrap_or_else(|| raw_val.trim_matches('"').trim().to_owned());
+                if !target.is_empty()
+                    && !disk_ids.contains(&target)
+                    && !target.starts_with("gemini-")
+                    && !target.starts_with("gemini:")
+                {
+                    let kind = if key == "active_vm" {
+                        "active_vm:setting".to_owned()
+                    } else {
+                        key.clone()
+                    };
+                    items.push(json!({
+                        "check": "D3",
+                        "id": target,
+                        "kind": kind,
+                        "setting_key": key,
+                        "detail": "scoped active_vm setting points to non-existent slot",
+                    }));
+                }
+            }
         }
 
         // H1: Slot archive exceeds byte cap or retention window.
@@ -1400,12 +1468,20 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                     else {
                         return Ok(json!({ "fixed": false, "skipped": "not_orphan" }));
                     };
+                    // P1-A: Align with scanner's canonical root (`data/run/egress`,
+                    // `vm2-slot/src/egress/residue.rs:170`)!
                     let allowed_root = std::path::Path::new(&self.slots.project_root)
-                        .join("vms")
-                        .join("run");
+                        .join("data")
+                        .join("run")
+                        .join("egress");
                     let p = std::path::Path::new(&target.dir);
-                    if !p.starts_with(&allowed_root) {
-                        return Err(format!("refusing rundir outside vms/run: {}", target.dir));
+                    let safe_child = p.parent() == Some(allowed_root.as_path())
+                        && p.file_name().is_some_and(|n| n != "." && n != "..");
+                    if !safe_child {
+                        return Err(format!(
+                            "refusing rundir outside data/run/egress: {}",
+                            target.dir
+                        ));
                     }
                     if let Err(e) = std::fs::remove_dir_all(p)
                         && e.kind() != std::io::ErrorKind::NotFound
@@ -1426,53 +1502,148 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                     .get("id")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "missing B4 slot id".to_owned())?;
+                    .ok_or_else(|| "missing B4 slot id".to_owned())?
+                    .to_owned();
                 let node_id = item
                     .get("node_id")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "missing B4 node_id".to_owned())?;
-                let mut vm_js = JsObject::new();
-                vm_js.set("id", slot_id);
-                vm_js.set("node_id", node_id);
-                vm_js.set("runtime_type", "remote");
-                let res = self
-                    .slots
+                    .ok_or_else(|| "missing B4 node_id".to_owned())?
+                    .to_owned();
+                let archive_dir = item
+                    .get("archive_dir")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing B4 archive_dir".to_owned())?
+                    .to_owned();
+                // P1-C: Execute B4 revalidation + remote destroy + marker clear INSIDE the shared
+                // slot executor so a live/reused slot ID can NEVER be destroyed!
+                let slots = Arc::clone(&self.slots);
+                let store = self.store.clone();
+                let slot_id_clone = slot_id.clone();
+                self.slots
                     .lifecycle
-                    .deps
-                    .runtime
-                    .destroy(&vm_js, false)
-                    .await;
-                if res.ok {
-                    if let Some(dir) = item.get("archive_dir").and_then(Value::as_str) {
-                        let _ = vm2_panel::slot_archive::mark_deferred_remote_cleared(
-                            std::path::Path::new(dir),
-                            now_ms(),
-                        );
-                    }
-                    Ok(json!({
-                        "fixed": true,
-                        "check": "B4",
-                        "id": slot_id,
-                        "node_id": node_id,
-                        "action": res.action,
-                    }))
-                } else {
-                    let code_or_err = res
-                        .code
-                        .as_deref()
-                        .or(res.error.as_deref())
-                        .unwrap_or("remote_destroy_failed");
-                    let lower = code_or_err.to_ascii_lowercase();
-                    if lower.contains("node_unreachable")
-                        || lower.contains("unreachable")
-                        || lower.contains("offline")
-                    {
-                        Ok(json!({ "fixed": false, "skipped": "node_unreachable" }))
-                    } else {
-                        Err(format!("b4_remote_destroy_failed: {code_or_err}"))
-                    }
-                }
+                    .run_exclusive_op(&slot_id, move || async move {
+                        let slot_id = slot_id_clone;
+                        match slots.vm_store.read(&slot_id) {
+                            Ok(Some(_)) => {
+                                return Ok(json!({
+                                    "fixed": false,
+                                    "skipped": "slot_id_reused_live",
+                                    "id": slot_id,
+                                }));
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                return Err(format!(
+                                    "slot_record_unreadable: refusing B4 destroy for {slot_id}: {e}"
+                                ));
+                            }
+                        }
+                        let vms_repo = VmsRepo::new(store.clone());
+                        if vms_repo
+                            .get(&slot_id)
+                            .await
+                            .map_err(|e| format!("b4_pg_guard_read_failed: {e}"))?
+                            .is_some()
+                        {
+                            return Ok(json!({
+                                "fixed": false,
+                                "skipped": "slot_id_reused_in_pg",
+                                "id": slot_id,
+                            }));
+                        }
+                        let rec_path = std::path::Path::new(&archive_dir).join("record.json");
+                        let raw = std::fs::read_to_string(&rec_path).map_err(|e| {
+                            format!("b4_archive_unreadable: {}: {e}", rec_path.display())
+                        })?;
+                        let doc: Value = serde_json::from_str(&raw).map_err(|e| {
+                            format!("b4_archive_malformed: {}: {e}", rec_path.display())
+                        })?;
+                        let dr = doc
+                            .pointer("/retire/deferred_remote")
+                            .or_else(|| doc.get("deferred_remote"))
+                            .and_then(Value::as_object)
+                            .ok_or_else(|| "b4_archive_missing_deferred_remote".to_owned())?;
+                        if dr
+                            .get("cleared_at")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            return Ok(json!({
+                                "fixed": false,
+                                "skipped": "already_cleared",
+                                "id": slot_id,
+                            }));
+                        }
+                        if dr.get("node_id").and_then(Value::as_str) != Some(node_id.as_str()) {
+                            return Err("b4_archive_node_mismatch".to_owned());
+                        }
+                        let expected_container_id = dr
+                            .get("container_id")
+                            .or_else(|| doc.pointer("/vm/container_id"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let archived_at_ms = doc.get("retired_at_ms").and_then(Value::as_i64);
+                        let res = vm2_cluster::remote_slot::destroy_deferred_remote_slot(
+                            &slots.cluster,
+                            &slot_id,
+                            &node_id,
+                            expected_container_id.as_deref(),
+                            archived_at_ms,
+                        )
+                        .await;
+                        if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                            // Require durable B4 marker completion (never ignore write failure!).
+                            vm2_panel::slot_archive::mark_deferred_remote_cleared(
+                                std::path::Path::new(&archive_dir),
+                                now_ms(),
+                            )
+                            .map_err(|e| format!("b4_marker_clear_failed: {e}"))?;
+                            Ok(json!({
+                                "fixed": true,
+                                "check": "B4",
+                                "id": slot_id,
+                                "node_id": node_id,
+                                "action": res.get("action").cloned().unwrap_or(Value::Null),
+                            }))
+                        } else {
+                            let code = res
+                                .pointer("/error/code")
+                                .or_else(|| res.get("code"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("remote_destroy_failed");
+                            let lower = code.to_ascii_lowercase();
+                            if lower.contains("remote_slot_reused")
+                                || lower.contains("remote_slot_created_after_archive")
+                            {
+                                Ok(json!({
+                                    "fixed": false,
+                                    "skipped": code,
+                                    "id": slot_id,
+                                }))
+                            } else if lower.contains("node_unreachable")
+                                || lower.contains("unreachable")
+                                || lower.contains("offline")
+                            {
+                                Ok(json!({
+                                    "fixed": false,
+                                    "skipped": "node_unreachable",
+                                    "id": slot_id,
+                                }))
+                            } else {
+                                let msg = res
+                                    .pointer("/error/message")
+                                    .or_else(|| res.get("error"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(code);
+                                Err(format!("b4_remote_destroy_failed: {code}: {msg}"))
+                            }
+                        }
+                    })
+                    .await
+                    .map_err(|e| format!("b4_slot_executor_failed: {e}"))?
             }
             "C2" => {
                 let vm_id = item
@@ -1564,7 +1735,7 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                     self.slots.lifecycle.deps.panel.test_schedule_remove(vm_id);
                     return Ok(json!({ "fixed": true, "check": "D3", "kind": kind, "id": vm_id }));
                 }
-                if kind.starts_with("active_vm:") {
+                if kind == "active_vm:default" {
                     if crate::cp_wire::panel::active_vm_id(&self.slots.project_root).as_deref()
                         != Some(vm_id)
                     {
@@ -1575,6 +1746,44 @@ impl SlotReconcileRuntime for GatewaySlotReconcileRuntime {
                     );
                     self.slots.lifecycle.deps.panel.active_cleared();
                     return Ok(json!({ "fixed": true, "check": "D3", "kind": kind, "id": vm_id }));
+                }
+                if kind.starts_with("active_vm:") {
+                    let setting_key = item.get("setting_key").and_then(Value::as_str).unwrap_or(
+                        if kind == "active_vm:setting" {
+                            "active_vm"
+                        } else {
+                            kind
+                        },
+                    );
+                    let srepo = SettingsRepo::new(self.store.clone());
+                    let cur = srepo
+                        .get(setting_key)
+                        .await
+                        .map_err(|e| format!("d3_setting_read_failed: {e}"))?;
+                    let cur_target = cur.as_ref().and_then(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                v.get("active_vm")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .or_else(|| v.get("vm_id").and_then(Value::as_str).map(str::to_owned))
+                    });
+                    if cur_target.as_deref() != Some(vm_id) {
+                        return Ok(json!({ "fixed": false, "skipped": "active_vm_moved" }));
+                    }
+                    srepo
+                        .remove(setting_key)
+                        .await
+                        .map_err(|e| format!("d3_setting_remove_failed: {e}"))?;
+                    return Ok(json!({
+                        "fixed": true,
+                        "check": "D3",
+                        "kind": kind,
+                        "setting_key": setting_key,
+                        "id": vm_id,
+                    }));
                 }
                 Err(format!("unsupported_d3_kind: {kind}"))
             }
@@ -1876,12 +2085,21 @@ mod tests {
 
         let body_res = AssertUnwindSafe(async {
             let gw = gateway_store::GatewayStore::open(&gateway_store::StoreConfig {
-                database_url: Some(iso_url),
+                database_url: Some(iso_url.clone()),
                 ..Default::default()
             })
             .await
             .expect("connect isolated PG18 schema");
             let store = Vm2Store::from_gateway(&gw);
+            // Second completely independent PG store/pool simulating a separate process (no shared
+            // in-process mutex or L1 cache) for P1-F & P1-G cross-process concurrency tests!
+            let gw2 = gateway_store::GatewayStore::open(&gateway_store::StoreConfig {
+                database_url: Some(iso_url),
+                ..Default::default()
+            })
+            .await
+            .expect("connect second isolated PG18 store");
+            let store2 = Vm2Store::from_gateway(&gw2);
             let c = store.db().heavy().await.expect("heavy conn");
 
             let mig_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2147,9 +2365,10 @@ mod tests {
                 .expect("d1 delete orphan");
             assert_eq!(*orphan_res.value(), 1);
 
-            // 4. P1-7: Real concurrent HTTP `PATCH /api/panel/api-keys/:id` (rename + buyer
-            // reassignment) through the actual Axum panel router -> zero lost updates & consistent
-            // owner_id + afo_key_meta!
+            // 4. P1-F: Real cross-process concurrent HTTP `PATCH /api/panel/api-keys/:id` (rename +
+            // buyer reassignment) across TWO INDEPENDENT PanelState/Store instances (sharing ZERO
+            // in-process mutex or cache, executing within the same millisecond) -> zero lost
+            // updates & consistent owner_id + afo_key_meta!
             let kid = "key_p17_conc";
             c.execute(
                 "INSERT INTO settings (key, value, updated_at) VALUES ('afo_backend_mode', '{\"mode\":\"afo\"}', $1) \
@@ -2166,24 +2385,29 @@ mod tests {
             .await
             .expect("insert api_key for concurrent PATCH");
 
-            let panel_cfg = vm2_panel::config::PanelConfig {
-                api_key: Some("test-master-secret".into()),
-                ..Default::default()
+            let make_panel = |st: &Vm2Store| {
+                let panel_cfg = vm2_panel::config::PanelConfig {
+                    api_key: Some("test-master-secret".into()),
+                    ..Default::default()
+                };
+                let settings_store: Arc<dyn vm2_panel::store::SettingsStore> =
+                    Arc::new(SettingsRepoStore(SettingsRepo::new(st.clone())));
+                let ps = vm2_panel::state::PanelStateBuilder::new(
+                    panel_cfg,
+                    settings_store,
+                    Arc::new(vm2_panel::store::MemoryUsers::default()),
+                    Arc::new(vm2_panel::store::MemorySessions::default()),
+                )
+                .data(vm2_panel::services::PanelData::new(
+                    st.clone(),
+                    Arc::new(vm2_panel::services::NoSlots),
+                ))
+                .build();
+                let router = vm2_panel::app::panel_app(ps.clone());
+                (ps, router)
             };
-            let settings_store: Arc<dyn vm2_panel::store::SettingsStore> =
-                Arc::new(SettingsRepoStore(SettingsRepo::new(store.clone())));
-            let panel_state = vm2_panel::state::PanelStateBuilder::new(
-                panel_cfg,
-                settings_store,
-                Arc::new(vm2_panel::store::MemoryUsers::default()),
-                Arc::new(vm2_panel::store::MemorySessions::default()),
-            )
-            .data(vm2_panel::services::PanelData::new(
-                store.clone(),
-                Arc::new(vm2_panel::services::NoSlots),
-            ))
-            .build();
-            let app = vm2_panel::app::panel_app(panel_state.clone());
+            let (panel_state, app1) = make_panel(&store);
+            let (_panel_state_2, app2) = make_panel(&store2);
 
             let req_rename = axum::http::Request::builder()
                 .method("PATCH")
@@ -2210,7 +2434,7 @@ mod tests {
                 .unwrap();
 
             let (resp_rename, resp_buyer) =
-                tokio::join!(app.clone().oneshot(req_rename), app.oneshot(req_buyer));
+                tokio::join!(app1.clone().oneshot(req_rename), app2.clone().oneshot(req_buyer));
             assert_eq!(resp_rename.unwrap().status(), axum::http::StatusCode::OK);
             assert_eq!(resp_buyer.unwrap().status(), axum::http::StatusCode::OK);
 
@@ -2225,12 +2449,12 @@ mod tests {
             let final_owner: Option<String> = row_after.get("owner_id");
             assert_eq!(
                 final_name, "renamed-concurrent",
-                "concurrent rename must NOT be lost by buyer reassignment"
+                "P1-F: cross-process concurrent rename must NOT be lost by buyer reassignment"
             );
             assert_eq!(
                 final_owner.as_deref(),
                 Some("afo-buyer:buyer-777"),
-                "concurrent buyer owner_id must NOT be overwritten with old-owner by rename"
+                "P1-F: cross-process buyer owner_id must NOT be overwritten with old-owner by rename"
             );
             let final_meta = panel_state
                 .afo_key_meta
@@ -2239,6 +2463,62 @@ mod tests {
                 .expect("read afo_key_meta")
                 .expect("buyer meta present");
             assert_eq!(final_meta["afo_user_id"], json!("buyer-777"));
+
+            // 4b. P1-G: Concurrent pool-bound key PATCH + `POST /reset-quota` across TWO SEPARATE
+            // PG connections/stores -> zero deadlocks, quota reset, status restored, AND renamed
+            // name preserved (never clobbered by quota reset)!
+            let pool_kid = "key_p1g_pool_reset";
+            c.execute(
+                "INSERT INTO api_keys (id, name, key, key_prefix, key_hash, status, vm_pool_id, quota, quota_used, quota_requests, quota_requests_used, created_at, updated_at) \
+                 VALUES ($1, 'pool-orig', 'hmac:pool1', 'sk-p1g-', 'hash-p1g', 'quota_exhausted', 'pool-d1', 100.0, 12.5, 50, 7, $2, $2)",
+                &[&pool_kid, &now_iso],
+            )
+            .await
+            .expect("insert pool-bound key for P1-G");
+            for round in 0..5 {
+                let target_name = format!("pool-renamed-{round}");
+                let req_patch = axum::http::Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/panel/api-keys/{pool_kid}"))
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-master-secret")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({ "name": target_name })).unwrap(),
+                    ))
+                    .unwrap();
+                let req_reset = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/panel/api-keys/{pool_kid}/reset-quota"))
+                    .header("authorization", "Bearer test-master-secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let (r_patch, r_reset) = tokio::join!(
+                    app1.clone().oneshot(req_patch),
+                    app2.clone().oneshot(req_reset)
+                );
+                assert_eq!(
+                    r_patch.unwrap().status(),
+                    axum::http::StatusCode::OK,
+                    "P1-G round {round} PATCH failed"
+                );
+                assert_eq!(
+                    r_reset.unwrap().status(),
+                    axum::http::StatusCode::OK,
+                    "P1-G round {round} reset-quota failed"
+                );
+            }
+            let pr = c
+                .query_one(
+                    "SELECT name, status, quota_used, quota_requests_used, vm_pool_id FROM api_keys WHERE id = $1",
+                    &[&pool_kid],
+                )
+                .await
+                .expect("read pool key after P1-G");
+            assert_eq!(pr.get::<_, String>("name"), "pool-renamed-4");
+            assert_eq!(pr.get::<_, Option<String>>("status").as_deref(), Some("active"));
+            assert_eq!(pr.get::<_, Option<f64>>("quota_used"), Some(0.0));
+            assert_eq!(pr.get::<_, Option<i64>>("quota_requests_used"), Some(0));
+            assert_eq!(pr.get::<_, Option<String>>("vm_pool_id").as_deref(), Some("pool-d1"));
 
             // 5. P1-12: Post-commit `apikey:auth:` invalidation fires immediately on key delete
             // EVEN WHEN the runtime refresh hook returns an error (HTTP 500)!
@@ -2297,14 +2577,38 @@ mod tests {
         .catch_unwind()
         .await;
 
-        // Guaranteed teardown even on panic!
-        if let Ok(admin_c) = admin_store.db().heavy().await {
-            let _ = admin_c
+        // P2-1: Guaranteed teardown that surfaces connect / DROP SCHEMA / leftover-schema errors
+        // loudly (while preserving any original test-body panic).
+        let teardown_res: Result<(), String> = async {
+            let admin_c = admin_store
+                .db()
+                .heavy()
+                .await
+                .map_err(|e| format!("teardown connect failed for schema {schema}: {e}"))?;
+            admin_c
                 .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
-                .await;
+                .await
+                .map_err(|e| format!("teardown DROP SCHEMA failed for {schema}: {e}"))?;
+            let remaining: i64 = admin_c
+                .query_one(
+                    "SELECT COUNT(*)::bigint FROM information_schema.schemata WHERE schema_name = $1",
+                    &[&schema],
+                )
+                .await
+                .map_err(|e| format!("teardown verify query failed for {schema}: {e}"))?
+                .get(0);
+            if remaining != 0 {
+                return Err(format!("teardown left schema {schema} behind (count={remaining})"));
+            }
+            Ok(())
         }
+        .await;
         if let Err(payload) = body_res {
+            if let Err(te) = teardown_res {
+                eprintln!("[p2-1 teardown error after test panic] {te}");
+            }
             std::panic::resume_unwind(payload);
         }
+        teardown_res.expect("P2-1: isolated PG18 schema teardown must succeed cleanly");
     }
 }

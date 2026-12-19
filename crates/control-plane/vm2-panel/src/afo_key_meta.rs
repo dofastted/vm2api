@@ -484,6 +484,22 @@ impl AfoKeyMetaStore {
         self.lock.lock().await
     }
 
+    /// Lock `afo_key_meta` directly in PG (`PG_AFO_KEY_META_LOCK_ID` + `settings FOR UPDATE`)
+    /// inside an open write transaction and return the authoritative entry for `key_id` (`P1-F`).
+    /// Never reads stale cached settings!
+    pub async fn load_locked_entry_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        key_id: &str,
+    ) -> Result<Option<Value>, String> {
+        let id = key_id.trim();
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let (active, _arch) = pg_load_locked_maps(tx).await?;
+        Ok(sanitize_stored_meta(active.get(id)))
+    }
+
     async fn notify_changed(&self) -> Result<(), String> {
         if let Some(cb) = &self.on_change {
             cb().await?;

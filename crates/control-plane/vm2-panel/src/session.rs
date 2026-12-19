@@ -278,7 +278,12 @@ impl SessionService {
             {
                 Ok(Some(Value::Number(n))) => n.as_i64().unwrap_or(0),
                 Ok(Some(Value::String(s))) => s.trim().parse::<i64>().unwrap_or(0),
-                _ => 0,
+                Ok(_) => 0,
+                // P1-J: Fail closed if revocation cutoff cannot be read from DB.
+                Err(e) => {
+                    tracing::warn!(error = %e, "[session] pool_share.not_before read failed; failing closed");
+                    return None;
+                }
             };
             let not_before = db_not_before.max(self.pool_share_not_before.load(Ordering::Acquire));
             let key = crate::pool_viewer::derive_pool_viewer_key(&secret);

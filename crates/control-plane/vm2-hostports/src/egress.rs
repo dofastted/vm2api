@@ -1148,6 +1148,14 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P>
                 live,
             )
             .await;
+            // P1-B: Abort repair fail-closed whenever ANY dependent inventory source (especially
+            // Docker networks/containers) was unavailable so we NEVER delete live bridges/chains!
+            if !scan.unavailable.is_empty() {
+                return Err(format!(
+                    "egress_residue_scan_incomplete: unavailable={}",
+                    scan.unavailable.join(",")
+                ));
+            }
             let plan = vm2_slot::egress::residue::cleanup_plan(&scan, true);
             let Some(entry) = plan.into_iter().find(|e| e.kind == kind && e.name == name) else {
                 // Re-scan found it is no longer an orphan.
@@ -1183,17 +1191,24 @@ impl<D: EgressDocker, H: HostNet, P: HostProcs> VmEgress for EgressExec<D, H, P>
                     "rundir" => {
                         if let Some(dir) = step.first() {
                             let p = std::path::Path::new(dir);
+                            // P1-A: Align with scanner's canonical root (`data/run/egress`,
+                            // `vm2-slot/src/egress/residue.rs:170`)!
                             let allowed_root = std::path::Path::new(&self.project_root)
-                                .join("vms")
-                                .join("run");
-                            if p.starts_with(&allowed_root) {
+                                .join("data")
+                                .join("run")
+                                .join("egress");
+                            let safe_child = p.parent() == Some(allowed_root.as_path())
+                                && p.file_name().is_some_and(|n| n != "." && n != "..");
+                            if safe_child {
                                 if let Err(e) = std::fs::remove_dir_all(p)
                                     && e.kind() != std::io::ErrorKind::NotFound
                                 {
                                     errors.push(format!("rm -rf {dir}: {e}"));
                                 }
                             } else {
-                                errors.push(format!("refusing rundir outside vms/run: {dir}"));
+                                errors.push(format!(
+                                    "refusing rundir outside data/run/egress: {dir}"
+                                ));
                             }
                         }
                     }

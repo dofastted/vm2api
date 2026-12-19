@@ -9,15 +9,14 @@
 
 use crate::slot_archive::{
     archive_slot_from_package, is_retiring, lifecycle_view, slot_disk_credential_presence,
-    slot_expects_credential,
+    slot_expects_credential, update_slot_archive_record,
 };
 use async_trait::async_trait;
-use parking_lot::Mutex as SyncMutex;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::Mutex as AsyncMutex;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
 use vm2_slot::lifecycle::SlotLifecycle;
@@ -300,7 +299,8 @@ fn remove_pending_post_trash(data_dir: &std::path::Path, id: &str) {
 pub struct SlotRetirer {
     lifecycle: Arc<SlotLifecycle>,
     runtime: Arc<dyn SlotRetireRuntime>,
-    slot_locks: SyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    #[cfg(test)]
+    fail_next_patch: AtomicBool,
 }
 
 impl SlotRetirer {
@@ -308,16 +308,24 @@ impl SlotRetirer {
         Self {
             lifecycle,
             runtime,
-            slot_locks: SyncMutex::new(HashMap::new()),
+            #[cfg(test)]
+            fail_next_patch: AtomicBool::new(false),
         }
     }
 
-    fn slot_lock(&self, id: &str) -> Arc<AsyncMutex<()>> {
-        let mut g = self.slot_locks.lock();
-        Arc::clone(
-            g.entry(id.to_owned())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
+    fn patch_vm_record<F>(&self, id: &str, f: F) -> Result<Option<JsObject>, String>
+    where
+        F: FnOnce(&mut JsObject) -> Patch,
+    {
+        #[cfg(test)]
+        if self.fail_next_patch.swap(false, Ordering::AcqRel) {
+            return Err("injected_storage_write_failure".to_owned());
+        }
+        self.lifecycle
+            .deps
+            .store
+            .patch(id, f)
+            .map_err(|e| e.to_string())
     }
 
     fn now_ms(&self) -> i64 {
@@ -504,7 +512,7 @@ impl SlotRetirer {
             });
             let lc_js = from_serde(&lc_val);
             let reason = format!("retire:{}", opts.source);
-            match self.lifecycle.deps.store.patch(id, |rec| {
+            match self.patch_vm_record(id, |rec| {
                 rec.set("lifecycle", lc_js.clone());
                 apply_schedule_off(rec, true, Some("retiring"), now, true);
                 let _ =
@@ -551,18 +559,32 @@ impl SlotRetirer {
         }
     }
 
-    /// Step 1: mark the slot `retiring` and lock scheduling.
+    /// Step 1: mark the slot `retiring` and lock scheduling (serialized via shared slot executor).
     pub async fn begin(&self, id: &str, opts: RetireOptions) -> RetireOutcome {
-        let lock = self.slot_lock(id);
-        let _guard = lock.lock().await;
-        self.begin_locked(id, opts).await
+        match self
+            .lifecycle
+            .run_exclusive_op(id, || self.begin_locked(id, opts))
+            .await
+        {
+            Ok(out) => out,
+            Err(e) => RetireOutcome::err(409, "slot_busy", format!("slot executor busy: {e}")),
+        }
     }
 
     /// Cancel an in-flight retirement if neither `archive` nor `destroy` has completed and no
     /// active external lease holds the retirement. Restores the slot's prior `schedule_off` state.
     pub async fn cancel(&self, id: &str, actor: &str) -> RetireOutcome {
-        let lock = self.slot_lock(id);
-        let _guard = lock.lock().await;
+        match self
+            .lifecycle
+            .run_exclusive_op(id, || self.cancel_locked(id, actor))
+            .await
+        {
+            Ok(out) => out,
+            Err(e) => RetireOutcome::err(409, "slot_busy", format!("slot executor busy: {e}")),
+        }
+    }
+
+    async fn cancel_locked(&self, id: &str, actor: &str) -> RetireOutcome {
         let Some(vm) = self.read_vm(id) else {
             return RetireOutcome::err(404, "vm_not_found", "vm not found");
         };
@@ -602,7 +624,7 @@ impl SlotRetirer {
             "reason": "retire_cancelled",
             "note": format!("cancelled by {actor}"),
         }));
-        match self.lifecycle.deps.store.patch(id, |rec| {
+        match self.patch_vm_record(id, |rec| {
             rec.set("lifecycle", lc_js.clone());
             if rec
                 .get("unschedulable")
@@ -651,23 +673,35 @@ impl SlotRetirer {
         }
     }
 
-    /// Execute the full 6-step idempotent retirement pipeline for `id`.
+    /// Execute the full 6-step idempotent retirement pipeline for `id` on the shared slot executor.
     pub async fn retire_now(&self, id: &str, opts: RetireOptions) -> RetireOutcome {
-        let lock = self.slot_lock(id);
-        let _guard = lock.lock().await;
-        let begin = self.begin_locked(id, opts.clone()).await;
-        if !begin.ok {
-            return begin;
+        match self
+            .lifecycle
+            .run_exclusive_op(id, || async {
+                let begin = self.begin_locked(id, opts.clone()).await;
+                if !begin.ok {
+                    return begin;
+                }
+                self.advance_locked(id, Some(&opts)).await
+            })
+            .await
+        {
+            Ok(out) => out,
+            Err(e) => RetireOutcome::err(409, "slot_busy", format!("slot executor busy: {e}")),
         }
-        self.advance_locked(id, Some(&opts)).await
     }
 
     /// Advance a slot already in `retiring` state through remaining steps, using persisted
     /// `lifecycle.retire.opts` (with optional fallback when a legacy record lacks `opts`).
     pub async fn advance(&self, id: &str, fallback_opts: &RetireOptions) -> RetireOutcome {
-        let lock = self.slot_lock(id);
-        let _guard = lock.lock().await;
-        self.advance_locked(id, Some(fallback_opts)).await
+        match self
+            .lifecycle
+            .run_exclusive_op(id, || self.advance_locked(id, Some(fallback_opts)))
+            .await
+        {
+            Ok(out) => out,
+            Err(e) => RetireOutcome::err(409, "slot_busy", format!("slot executor busy: {e}")),
+        }
     }
 
     async fn advance_locked(&self, id: &str, fallback: Option<&RetireOptions>) -> RetireOutcome {
@@ -847,6 +881,43 @@ impl SlotRetirer {
             let effective_force = opts.force && is_remote_slot(&vm);
             match self.runtime.teardown_slot(id, &vm, effective_force).await {
                 Ok(info) => {
+                    // P1-A: When forced remote teardown skipped an unreachable node (`info.node`),
+                    // persist `lifecycle.retire.deferred_remote` with remote identity metadata
+                    // (matching `2.0.214-retire-recheck/vm/slot-retire.mjs:341`) so Step 6 writes
+                    // the B4 pending-remote-cleanup marker into `<archive_dir>/record.json`!
+                    if let Some(node_obj) = info.get("node").and_then(Value::as_object) {
+                        let nid = node_obj
+                            .get("id")
+                            .or_else(|| node_obj.get("node_id"))
+                            .and_then(Value::as_str)
+                            .or_else(|| vm.get("node_id").and_then(Value::as_str));
+                        if let Some(node_id) = nid.filter(|s| !s.is_empty()) {
+                            let now_iso = crate::jscompat_local::iso_from_ms(self.now_ms());
+                            let dr = json!({
+                                "node_id": node_id,
+                                "state": node_obj.get("state").cloned().unwrap_or(Value::Null),
+                                "at": now_iso,
+                                "container_id": vm.get("container_id").cloned().unwrap_or(Value::Null),
+                                "slot_created_at": vm.get("created_at").cloned().unwrap_or(Value::Null),
+                                "run_id": retire_token_of(&vm, self.now_ms()),
+                            });
+                            let _ = self.patch_vm_record(id, |rec| {
+                                let mut cur = to_serde(&JsValue::Object(rec.clone()));
+                                if let Some(r_obj) = cur
+                                    .pointer_mut("/lifecycle/retire")
+                                    .and_then(Value::as_object_mut)
+                                {
+                                    r_obj.insert("deferred_remote".into(), dr.clone());
+                                }
+                                if let JsValue::Object(updated) = from_serde(&cur)
+                                    && let Some(lc_js) = updated.get("lifecycle").cloned()
+                                {
+                                    rec.set("lifecycle", lc_js);
+                                }
+                                Patch::Mutated
+                            });
+                        }
+                    }
                     self.set_step(
                         id,
                         "destroy_and_release",
@@ -900,9 +971,42 @@ impl SlotRetirer {
             return self.pending_outcome(id, archived, Some("proxy_recheck_failed"), err);
         }
 
+        // P1-A: Mirror `2.0.214-retire-recheck/vm/slot-retire.mjs:392-401`: update the archive
+        // `record.json` with `final` metadata and any `deferred_remote` B4 marker BEFORE removing
+        // slot files. If `deferred_remote` is present and the archive update fails, fail pending so
+        // the B4 remote-cleanup marker is never lost!
+        let archive_dir_opt = vm
+            .pointer("/lifecycle/retire/steps/archive/dir")
+            .or_else(|| vm.pointer("/lifecycle/retire/archive/dir"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let deferred_remote = vm
+            .pointer("/lifecycle/retire/deferred_remote")
+            .filter(|v| v.is_object())
+            .cloned();
+        if let Some(dir) = archive_dir_opt {
+            let final_meta = json!({
+                "state": "archived",
+                "finished_at": crate::jscompat_local::iso_from_ms(self.now_ms()),
+            });
+            if let Err(err) = update_slot_archive_record(
+                std::path::Path::new(dir),
+                Some(&final_meta),
+                deferred_remote.as_ref(),
+            ) && deferred_remote.is_some()
+            {
+                self.set_step(
+                    id,
+                    "records",
+                    json!({ "ok": false, "code": "archive_b4_marker_failed", "error": err }),
+                );
+                return self.pending_outcome(id, archived, Some("archive_b4_marker_failed"), err);
+            }
+        }
+
         // Persist durable post-trash cleanup intent BEFORE removing `vms/<id>.json` so a crash or
         // PG outage after trash commit is always retried by `sweep_in_flight()` with the retained
-        // pre-trash VM snapshot and retirement identity token (P1-9 + P2-2).
+        // pre-trash VM snapshot and retirement identity token (P1-9 / P1-H + P2-2).
         let data_dir = self.runtime.data_dir();
         let retire_token = retire_token_of(&vm, self.now_ms());
         if let Err(err) = save_pending_post_trash(
@@ -923,7 +1027,15 @@ impl SlotRetirer {
         }
 
         if let Err(err) = self.runtime.remove_slot_files(id, &opts.actor).await {
-            remove_pending_post_trash(&data_dir, id);
+            // P1-H: Only remove the durable pending intent on a PROVEN pre-commit failure where
+            // `vms/<id>.json` is still intact on disk! On ambiguous post-commit failures (e.g.
+            // trash commit succeeded then read failed), PRESERVE the durable intent so sweep can
+            // recover full 7-table PG cleanup!
+            let definitely_not_trashed = err.starts_with("trash_prepare_failed:")
+                && matches!(self.read_vm_checked(id), Ok(Some(_)));
+            if definitely_not_trashed {
+                remove_pending_post_trash(&data_dir, id);
+            }
             self.set_step(
                 id,
                 "records",
@@ -948,7 +1060,8 @@ impl SlotRetirer {
                 return self.pending_outcome(id, archived, Some("slot_file_still_present"), err);
             }
             Err(read_err) => {
-                remove_pending_post_trash(&data_dir, id);
+                // P1-H: Ambiguous unreadable state after `remove_slot_files` — preserve durable
+                // intent rather than discarding it!
                 let err = format!(
                     "slot record file for {id} unreadable after remove_slot_files: {read_err}"
                 );
@@ -1015,10 +1128,24 @@ impl SlotRetirer {
         else {
             return false;
         };
-        let lock = self.slot_lock(&stem_id);
-        let _guard = lock.lock().await;
-        // Reload durable intent INSIDE the per-slot lock: if an overlapping retire finished and
-        // removed the intent while we waited, skip cleanly instead of running cleanup twice.
+        // P1-H: Serialize pending post-trash cleanup on the SHARED `SlotLifecycle` executor so
+        // create/restore can NEVER race in between `read_vm_checked(id) == Ok(None)` and PG/OpenAI
+        // deletion!
+        self.lifecycle
+            .run_exclusive_op(&stem_id, || {
+                self.finish_pending_post_trash_locked(&stem_id, path)
+            })
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn finish_pending_post_trash_locked(
+        &self,
+        stem_id: &str,
+        path: &std::path::Path,
+    ) -> bool {
+        // Reload durable intent INSIDE the shared slot executor: if an overlapping retire finished
+        // and removed the intent while we waited, skip cleanly instead of running cleanup twice.
         let raw = match std::fs::read_to_string(path) {
             Ok(s) => s,
             Err(_) => return false,
@@ -1137,9 +1264,10 @@ impl SlotRetirer {
                 .collect();
         let mut advanced = 0;
         for id in ids {
-            let lock = self.slot_lock(&id);
-            let _guard = lock.lock().await;
-            let _ = self.advance_locked(&id, None).await;
+            let _ = self
+                .lifecycle
+                .run_exclusive_op(&id, || self.advance_locked(&id, None))
+                .await;
             advanced += 1;
         }
         let pending_dir = pending_retire_dir(&self.runtime.data_dir());
@@ -1177,6 +1305,7 @@ pub fn js_obj_to_value(o: &JsObject) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parking_lot::Mutex as SyncMutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct StubRetireRuntime {
@@ -1186,13 +1315,37 @@ mod tests {
         fail_teardown: AtomicBool,
         fail_recheck_proxy: AtomicBool,
         fail_remove_files: AtomicBool,
+        ambiguous_trash_err: AtomicBool,
         fail_delete_db: AtomicBool,
+        deferred_remote_node: SyncMutex<Option<String>>,
         inflight: AtomicUsize,
         teardown_force_seen: SyncMutex<Vec<bool>>,
         remove_files_calls: AtomicUsize,
         delete_db_calls: AtomicUsize,
         cleanup_calls: AtomicUsize,
         events: SyncMutex<Vec<Value>>,
+    }
+
+    impl StubRetireRuntime {
+        fn new(project_root: PathBuf, data_dir: PathBuf, active_vm: Option<String>) -> Self {
+            Self {
+                project_root,
+                data_dir,
+                active_vm,
+                fail_teardown: AtomicBool::new(false),
+                fail_recheck_proxy: AtomicBool::new(false),
+                fail_remove_files: AtomicBool::new(false),
+                ambiguous_trash_err: AtomicBool::new(false),
+                fail_delete_db: AtomicBool::new(false),
+                deferred_remote_node: SyncMutex::new(None),
+                inflight: AtomicUsize::new(0),
+                teardown_force_seen: SyncMutex::new(Vec::new()),
+                remove_files_calls: AtomicUsize::new(0),
+                delete_db_calls: AtomicUsize::new(0),
+                cleanup_calls: AtomicUsize::new(0),
+                events: SyncMutex::new(Vec::new()),
+            }
+        }
     }
 
     #[async_trait]
@@ -1231,6 +1384,12 @@ mod tests {
             if self.fail_teardown.load(Ordering::Acquire) {
                 return Err("docker stop failed".into());
             }
+            if let Some(node_id) = self.deferred_remote_node.lock().clone() {
+                return Ok(json!({
+                    "ok": true,
+                    "node": { "id": node_id, "state": "unreachable_deferred" },
+                }));
+            }
             Ok(json!({ "ok": true }))
         }
         async fn release_proxy(
@@ -1246,6 +1405,13 @@ mod tests {
         }
         async fn remove_slot_files(&self, vm_id: &str, _actor: &str) -> Result<Value, String> {
             self.remove_files_calls.fetch_add(1, Ordering::AcqRel);
+            if self.ambiguous_trash_err.load(Ordering::Acquire) {
+                // Simulate trash committing on disk, then a post-commit read/sync error.
+                let _ = std::fs::remove_file(
+                    self.project_root.join("vms").join(format!("{vm_id}.json")),
+                );
+                return Err("post_trash_read_error: simulated EIO after trash commit".into());
+            }
             if self.fail_remove_files.load(Ordering::Acquire) {
                 return Err("trash_commit_failed".into());
             }
@@ -1300,21 +1466,12 @@ mod tests {
         write_vm_file(&tmp, "vm-local-2", json!({ "id": "vm-local-2" }));
 
         let lc = make_test_lifecycle(&tmp);
-        let rt = Arc::new(StubRetireRuntime {
-            project_root: tmp.clone(),
-            data_dir: data_dir.clone(),
-            active_vm: Some("vm-local-1".into()),
-            fail_teardown: AtomicBool::new(true),
-            fail_recheck_proxy: AtomicBool::new(false),
-            fail_remove_files: AtomicBool::new(false),
-            fail_delete_db: AtomicBool::new(false),
-            inflight: AtomicUsize::new(0),
-            teardown_force_seen: SyncMutex::new(Vec::new()),
-            remove_files_calls: AtomicUsize::new(0),
-            delete_db_calls: AtomicUsize::new(0),
-            cleanup_calls: AtomicUsize::new(0),
-            events: SyncMutex::new(Vec::new()),
-        });
+        let rt = Arc::new(StubRetireRuntime::new(
+            tmp.clone(),
+            data_dir.clone(),
+            Some("vm-local-1".into()),
+        ));
+        rt.fail_teardown.store(true, Ordering::Release);
         let retirer = SlotRetirer::new(lc.clone(), rt.clone());
 
         // 1. Active slot refused when another slot exists (active_vm check).
@@ -1340,21 +1497,8 @@ mod tests {
         assert_eq!(force_err.code.as_deref(), Some("force_delete_local_slot"));
 
         // 3. Teardown failure halts before remove_slot_files & delete_vm_db!
-        let rt2 = Arc::new(StubRetireRuntime {
-            project_root: tmp.clone(),
-            data_dir: data_dir.clone(),
-            active_vm: None,
-            fail_teardown: AtomicBool::new(true),
-            fail_recheck_proxy: AtomicBool::new(false),
-            fail_remove_files: AtomicBool::new(false),
-            fail_delete_db: AtomicBool::new(false),
-            inflight: AtomicUsize::new(0),
-            teardown_force_seen: SyncMutex::new(Vec::new()),
-            remove_files_calls: AtomicUsize::new(0),
-            delete_db_calls: AtomicUsize::new(0),
-            cleanup_calls: AtomicUsize::new(0),
-            events: SyncMutex::new(Vec::new()),
-        });
+        let rt2 = Arc::new(StubRetireRuntime::new(tmp.clone(), data_dir.clone(), None));
+        rt2.fail_teardown.store(true, Ordering::Release);
         let retirer2 = SlotRetirer::new(lc.clone(), rt2.clone());
         let out = retirer2
             .retire_now(
@@ -1416,21 +1560,11 @@ mod tests {
             crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
                 &tmp,
             );
-        let rt = Arc::new(StubRetireRuntime {
-            project_root: tmp.clone(),
-            data_dir: tmp.join("data"),
-            active_vm: Some("vm-active-recheck".into()),
-            fail_teardown: AtomicBool::new(false),
-            fail_recheck_proxy: AtomicBool::new(false),
-            fail_remove_files: AtomicBool::new(false),
-            fail_delete_db: AtomicBool::new(false),
-            inflight: AtomicUsize::new(0),
-            teardown_force_seen: SyncMutex::new(Vec::new()),
-            remove_files_calls: AtomicUsize::new(0),
-            delete_db_calls: AtomicUsize::new(0),
-            cleanup_calls: AtomicUsize::new(0),
-            events: SyncMutex::new(Vec::new()),
-        });
+        let rt = Arc::new(StubRetireRuntime::new(
+            tmp.clone(),
+            tmp.join("data"),
+            Some("vm-active-recheck".into()),
+        ));
         let retirer = SlotRetirer::new(lc, rt.clone());
 
         // 1. P1-A: Node-format `done[]` + active lease prevents replay and blocks cancel (409 retire_leased).
@@ -1627,22 +1761,12 @@ mod tests {
             crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
                 &tmp,
             );
-        let rt = Arc::new(StubRetireRuntime {
-            project_root: tmp.clone(),
-            data_dir: tmp.join("data"),
-            active_vm: Some("vm-remote-active".into()),
-            fail_teardown: AtomicBool::new(false),
-            fail_recheck_proxy: AtomicBool::new(false),
-            fail_remove_files: AtomicBool::new(false),
-            fail_delete_db: AtomicBool::new(false),
-            inflight: AtomicUsize::new(0),
-            teardown_force_seen: SyncMutex::new(Vec::new()),
-            remove_files_calls: AtomicUsize::new(0),
-            delete_db_calls: AtomicUsize::new(0),
-            cleanup_calls: AtomicUsize::new(0),
-            events: SyncMutex::new(Vec::new()),
-        });
-        let retirer = Arc::new(SlotRetirer::new(lc, rt.clone()));
+        let rt = Arc::new(StubRetireRuntime::new(
+            tmp.clone(),
+            tmp.join("data"),
+            Some("vm-remote-active".into()),
+        ));
+        let retirer = Arc::new(SlotRetirer::new(lc.clone(), rt.clone()));
 
         // Another slot exists so active_vm guard applies.
         std::fs::write(
@@ -1719,24 +1843,21 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        // Make `vms/` read-only (0o555): `read_vm` succeeds, while `store.patch`'s atomic write
-        // fails with EACCES so we prove `cancel` returns 500 `cancel_persist_failed` (never 200!).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let vms_dir = tmp.join("vms");
-            std::fs::set_permissions(&vms_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-            let cancel_err = retirer.cancel("vm-cancel-fail", "op").await;
-            std::fs::set_permissions(&vms_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(
-                !cancel_err.ok,
-                "failed cancel persistence must not return ok=true: {cancel_err:?}"
-            );
-            assert_eq!(cancel_err.status, 500);
-            assert_eq!(cancel_err.code.as_deref(), Some("cancel_persist_failed"));
-        }
+        // P2-2: Inject patch persistence failure directly (works identically under root & non-root!)
+        // so we prove `cancel` returns 500 `cancel_persist_failed` (never 200!).
+        retirer.fail_next_patch.store(true, Ordering::Release);
+        let cancel_err = retirer.cancel("vm-cancel-fail", "op").await;
+        assert!(
+            !cancel_err.ok,
+            "failed cancel persistence must not return ok=true: {cancel_err:?}"
+        );
+        assert_eq!(cancel_err.status, 500);
+        assert_eq!(cancel_err.code.as_deref(), Some("cancel_persist_failed"));
+        let _ = std::fs::remove_file(tmp.join("vms/vm-cancel-fail.json"));
 
-        // 3. P1-9: Overlapping retire removes pending intent while sweep waits on slot lock -> sweep skips cleanly.
+        // 3. P1-9 / P1-H: Overlapping operation on the SHARED SlotLifecycle executor holds the
+        // per-slot executor while sweep waits -> sweep re-reads intent inside the shared executor
+        // and skips cleanly once intent was already consumed.
         let overlap_id = "vm-overlap-1";
         save_pending_post_trash(
             &tmp.join("data"),
@@ -1749,15 +1870,31 @@ mod tests {
         )
         .unwrap();
         let intent_path = pending_retire_path(&tmp.join("data"), overlap_id);
-        let guard = retirer.slot_lock(overlap_id).lock_owned().await;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let lc_hold = lc.clone();
+        let hold_task = tokio::spawn(async move {
+            let _ = lc_hold
+                .run_exclusive_op(overlap_id, || async move {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.await;
+                })
+                .await;
+        });
+        entered_rx.await.unwrap();
         let r_clone = Arc::clone(&retirer);
         let p_clone = intent_path.clone();
         let sweep_task =
             tokio::spawn(async move { r_clone.finish_pending_post_trash(&p_clone).await });
         tokio::task::yield_now().await;
-        // Overlapping retire finished and deleted the intent before releasing slot lock.
+        assert!(
+            !sweep_task.is_finished(),
+            "post-trash sweep MUST block on shared SlotLifecycle executor"
+        );
+        // Overlapping retire finished and deleted the intent before releasing shared executor.
         remove_pending_post_trash(&tmp.join("data"), overlap_id);
-        drop(guard);
+        let _ = release_tx.send(());
+        hold_task.await.unwrap();
         assert!(
             !sweep_task.await.unwrap(),
             "sweep must skip cleanly when intent was already consumed before slot lock acquired"
@@ -1787,6 +1924,113 @@ mod tests {
         );
         assert_eq!(rt.delete_db_calls.load(Ordering::Acquire), 0);
         assert_eq!(rt.cleanup_calls.load(Ordering::Acquire), 0);
+
+        // 5. P1-H: Ambiguous post-trash error (trash committed on disk, then read/sync error)
+        // MUST preserve durable pending intent so `sweep_in_flight` completes 7-table DB delete!
+        let amb_id = "vm-ambiguous-trash";
+        std::fs::write(
+            tmp.join(format!("vms/{amb_id}.json")),
+            serde_json::to_string(&json!({
+                "id": amb_id,
+                "platform": "openai",
+                "claude": { "email": "amb@example.com", "authenticated": true }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        rt.ambiguous_trash_err.store(true, Ordering::Release);
+        let amb_res = retirer
+            .retire_now(
+                amb_id,
+                RetireOptions {
+                    actor: "op".into(),
+                    source: "api".into(),
+                    force: false,
+                    skip_drain: true,
+                    drain_timeout_sec: 10,
+                },
+            )
+            .await;
+        rt.ambiguous_trash_err.store(false, Ordering::Release);
+        assert!(!amb_res.finished);
+        assert_eq!(amb_res.code.as_deref(), Some("slot_files_remove_failed"));
+        assert!(
+            !tmp.join(format!("vms/{amb_id}.json")).exists(),
+            "trash committed and removed VM file"
+        );
+        assert!(
+            pending_retire_path(&tmp.join("data"), amb_id).is_file(),
+            "P1-H: ambiguous post-trash error MUST preserve durable pending cleanup intent"
+        );
+        assert_eq!(rt.delete_db_calls.load(Ordering::Acquire), 0);
+        // Now sweep runs and finishes full PG delete + cleanup + clears pending intent!
+        let swept = retirer.sweep_in_flight().await;
+        assert!(swept >= 1);
+        assert_eq!(rt.delete_db_calls.load(Ordering::Acquire), 1);
+        assert_eq!(rt.cleanup_calls.load(Ordering::Acquire), 1);
+        assert!(
+            !pending_retire_path(&tmp.join("data"), amb_id).is_file(),
+            "pending intent removed after sweep finishes DB delete"
+        );
+
+        // 6. P1-A: Forced remote teardown writes `deferred_remote` B4 marker into `<archive_dir>/record.json`!
+        let b4_id = "vm-remote-deferred-1";
+        std::fs::write(
+            tmp.join(format!("vms/{b4_id}.json")),
+            serde_json::to_string(&json!({
+                "id": b4_id,
+                "node_id": "node-offline-1",
+                "runtime_type": "remote",
+                "container_id": "ctr-orig-123",
+                "created_at": 1700000000000i64,
+                "claude": { "email": "b4@example.com", "authenticated": true }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        *rt.deferred_remote_node.lock() = Some("node-offline-1".into());
+        let b4_res = retirer
+            .retire_now(
+                b4_id,
+                RetireOptions {
+                    actor: "op".into(),
+                    source: "api".into(),
+                    force: true,
+                    skip_drain: true,
+                    drain_timeout_sec: 10,
+                },
+            )
+            .await;
+        *rt.deferred_remote_node.lock() = None;
+        assert!(
+            b4_res.ok && b4_res.finished,
+            "b4 retire should finish: {b4_res:?}"
+        );
+        let arch_root = crate::slot_archive::slot_archive_root(&tmp.join("data"));
+        let deferred = crate::slot_archive::list_deferred_remote_records(&arch_root);
+        let found = deferred
+            .iter()
+            .find(|r| r.get("id").and_then(Value::as_str) == Some(b4_id))
+            .expect(
+                "P1-A: forced remote teardown must persist B4 deferred_remote marker in archive",
+            );
+        assert_eq!(found["node_id"], json!("node-offline-1"));
+        let arch_dir = PathBuf::from(found["archive_dir"].as_str().unwrap());
+        let rec_doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(arch_dir.join("record.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            rec_doc["deferred_remote"]["container_id"],
+            json!("ctr-orig-123")
+        );
+        // P1-C: mark_deferred_remote_cleared propagates persistence failure on missing/corrupt dir.
+        assert!(
+            crate::slot_archive::mark_deferred_remote_cleared(
+                &tmp.join("data/nonexistent-archive"),
+                crate::jscompat_local::now_ms(),
+            )
+            .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

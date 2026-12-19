@@ -9,7 +9,8 @@ use crate::routes::spec::Method;
 use crate::sse::{SseOptions, sse_raw_response, sse_response};
 use crate::state::PanelState;
 use crate::streams::{
-    TenantView, render_scheduler_event, scheduler_events_params, scheduler_lag_frame,
+    TenantView, ViewerPolicyDecision, render_scheduler_event, scheduler_events_params,
+    scheduler_lag_frame,
 };
 use axum::Extension;
 use axum::extract::State;
@@ -47,30 +48,38 @@ async fn pool_stream(
                 std::sync::Arc::new(move || {
                     let now = state_ref.now();
                     if let Some((iat_ms, exp_ms)) = stateless_claims {
+                        // P1-J: Fail closed (suspend) while cutoff is dirty/retrying.
+                        if state_ref.pool_share.is_cutoff_dirty() {
+                            crate::pool_share::spawn_cutoff_retry(state_ref.clone());
+                            return ViewerPolicyDecision::Suspend;
+                        }
                         let nb = state_ref.pool_share.current_not_before_ms();
                         // P1-6: Match stateless verification cutoff (`<=`, `pool_viewer.rs:94`).
                         if (nb > 0 && iat_ms <= nb) || now >= exp_ms {
-                            return None;
+                            return ViewerPolicyDecision::Revoked;
                         }
                     }
-                    // P1-6: Revalidate expired scope snapshots in background single-flight so SSE
-                    // never serves an expired snapshot indefinitely.
-                    if state_ref.pool_share.is_scope_expired(now)
-                        && state_ref.pool_share.try_begin_bg_refresh()
+                    // P1-6 / P1-J: NEVER serve stale old `live_viewer_vm_ids` while scope is
+                    // dirty or expired! Suspend delivery and trigger single-flight reload.
+                    if state_ref.pool_share.is_scope_dirty()
+                        || state_ref.pool_share.is_scope_expired(now)
                     {
-                        let st = state_ref.clone();
-                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                            handle.spawn(async move {
-                                let _ = crate::pool_share::pool_viewer_scope(&st).await;
-                                st.pool_share.end_bg_refresh();
-                                st.pool_stream.enforce_viewer_policies();
-                                st.pool_stream.notify_seat_change();
-                            });
-                        } else {
-                            state_ref.pool_share.end_bg_refresh();
+                        if state_ref.pool_share.try_begin_bg_refresh() {
+                            let st = state_ref.clone();
+                            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                handle.spawn(async move {
+                                    let _ = crate::pool_share::pool_viewer_scope(&st).await;
+                                    st.pool_share.end_bg_refresh();
+                                    st.pool_stream.enforce_viewer_policies();
+                                    st.pool_stream.notify_seat_change();
+                                });
+                            } else {
+                                state_ref.pool_share.end_bg_refresh();
+                            }
                         }
+                        return ViewerPolicyDecision::Suspend;
                     }
-                    Some(state_ref.pool_share.current_live_viewer_vm_ids())
+                    ViewerPolicyDecision::Allow(state_ref.pool_share.current_live_viewer_vm_ids())
                 }),
             ))
         }
@@ -83,13 +92,18 @@ async fn pool_stream(
                 std::sync::Arc::new(move || {
                     let now = state_ref.now();
                     if let Some((iat_ms, exp_ms)) = stateless_claims {
+                        // P1-J: Fail closed (suspend) while cutoff is dirty/retrying.
+                        if state_ref.pool_share.is_cutoff_dirty() {
+                            crate::pool_share::spawn_cutoff_retry(state_ref.clone());
+                            return ViewerPolicyDecision::Suspend;
+                        }
                         let nb = state_ref.pool_share.current_not_before_ms();
                         // P1-6: Match stateless verification cutoff (`<=`, `pool_viewer.rs:94`).
                         if (nb > 0 && iat_ms <= nb) || now >= exp_ms {
-                            return None;
+                            return ViewerPolicyDecision::Revoked;
                         }
                     }
-                    Some(std::sync::Arc::clone(&empty))
+                    ViewerPolicyDecision::Allow(std::sync::Arc::clone(&empty))
                 }),
             ))
         }

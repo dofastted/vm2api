@@ -178,6 +178,19 @@ fn cas_unlink_socket(path: &Path, expected: (u64, u64)) -> bool {
     fs::remove_file(path).is_ok()
 }
 
+/// Parse `scripts/codex-kernel-owner.py` output (`P1-I`): the helper exits with status 0 even on
+/// `{"ok": false, "reason": "..."}`, so BOTH exit status 0 AND JSON `{"ok": true}` are strictly
+/// required. Malformed JSON, missing `ok`, or `ok: false` all return `false` (fail closed).
+fn parse_codex_owner_helper_output(out: &std::process::Output) -> bool {
+    if !out.status.success() {
+        return false;
+    }
+    serde_json::from_slice::<Value>(&out.stdout)
+        .ok()
+        .and_then(|v| v.get("ok").and_then(Value::as_bool))
+        == Some(true)
+}
+
 // ============================================================================
 // Supervisor State & Handle Types
 // ============================================================================
@@ -1284,15 +1297,16 @@ impl CodexKernelSupervisor {
                 .output()
         });
         match tokio::time::timeout(timeout_dur, fut).await {
-            Ok(Ok(Ok(out))) => out.status.success(),
+            Ok(Ok(Ok(out))) => parse_codex_owner_helper_output(&out),
             _ => false,
         }
     }
 
     /// Gracefully stop a verified locally-owned child (SIGTERM -> wait -> SIGKILL) and clean up
-    /// its owned socket.
+    /// its owned socket. Returns `true` if teardown succeeded (or nothing remained to stop),
+    /// `false` if termination failed or `codex-kernel-owner.py` rejected/failed to verify owner.
     ///
-    /// Safety (`P0` / `P1-8` / `P1-10` / `P1-11`):
+    /// Safety (`P0` / `P1-8` / `P1-10` / `P1-11` / `P1-I`):
     /// - Signals ONLY a verified locally-owned `Child` handle (`!mc.adopted && mc.child.is_some()`).
     ///   NEVER sends signals to an adopted peer-reported numeric PID (`mc.adopted == true` or
     ///   `mc.child.is_none()`), which in blue/green containers can collide with an unrelated local
@@ -1302,9 +1316,9 @@ impl CodexKernelSupervisor {
     /// - When no locally-owned `Child` handle exists and `allow_detached_stop` is `false` (normal
     ///   shutdown / Standby), never signals detached processes or unlinks `sock_path`.
     /// - When `allow_detached_stop` is `true` (explicit exclusive-Leader stale recycle or
-    ///   authorized per-slot cleanup), delegates to `stop_detached_kernel` (which verifies local
-    ///   socket/cfg ownership rather than a peer numeric PID) and only CAS-unlinks `sock_path` if
-    ///   termination succeeded AND the inode still matches `pre_key`.
+    ///   authorized per-slot cleanup), delegates to `stop_detached_kernel` (which requires BOTH
+    ///   exit code 0 AND JSON `{"ok": true}` from `codex-kernel-owner.py`) and only CAS-unlinks
+    ///   `sock_path` if termination succeeded AND the inode still matches `pre_key`.
     async fn finish_codex_recycle(
         &self,
         managed: Option<ManagedChild>,
@@ -1313,7 +1327,7 @@ impl CodexKernelSupervisor {
         term_ms: u64,
         kill_ms: u64,
         allow_detached_stop: bool,
-    ) {
+    ) -> bool {
         if let Some(mc) = managed
             && !mc.adopted
             && let Some(mut child) = mc.child
@@ -1349,7 +1363,7 @@ impl CodexKernelSupervisor {
             if exited && let Some(key) = owned_key {
                 let _ = cas_unlink_socket(sock_path, key);
             }
-            return;
+            return exited;
         }
         // Adopted peer daemon (`adopted == true`, no verified local Child) or untracked residual:
         // NEVER signal a peer-reported numeric PID. Only use local ownership verification when
@@ -1362,7 +1376,9 @@ impl CodexKernelSupervisor {
             if stopped && let Some(key) = pre_key {
                 let _ = cas_unlink_socket(sock_path, key);
             }
+            return stopped;
         }
+        true
     }
 
     // ------------------------------------------------------------------------
@@ -2436,21 +2452,22 @@ impl CodexKernelSupervisor {
     ) -> Result<(), String> {
         let managed = self.per_slot.lock().remove(vm_id);
         let paths = self.per_slot_paths(vm_id);
-        self.finish_codex_recycle(
-            managed,
-            &paths.sock_path,
-            &paths.cfg_path,
-            PER_SLOT_STOP_TERM_MS,
-            PER_SLOT_STOP_KILL_MS,
-            allow_detached_stop,
-        )
-        .await;
+        let recycled_ok = self
+            .finish_codex_recycle(
+                managed,
+                &paths.sock_path,
+                &paths.cfg_path,
+                PER_SLOT_STOP_TERM_MS,
+                PER_SLOT_STOP_KILL_MS,
+                allow_detached_stop,
+            )
+            .await;
         self.stats.per_slot_stops.fetch_add(1, Ordering::Relaxed);
-        // P1-11: Verify actual termination after authorized per-slot cleanup so an unstopped
-        // residual daemon is reported as Err instead of falsely succeeding!
-        if allow_detached_stop && self.has_residual_per_slot_kernel(vm_id).await {
+        // P1-11 / P1-I: Verify helper JSON `ok: true` AND actual termination after authorized
+        // per-slot cleanup so a rejected/unstopped residual daemon reports Err instead of succeeding!
+        if allow_detached_stop && (!recycled_ok || self.has_residual_per_slot_kernel(vm_id).await) {
             return Err(format!(
-                "residual per-slot codex kernel still alive after stop for {vm_id}"
+                "residual per-slot codex kernel still alive or unverified after stop for {vm_id}"
             ));
         }
         Ok(())
@@ -2503,16 +2520,20 @@ impl CodexKernelSupervisor {
         })?;
         let _guard = self.shared_lock.lock().await;
         let managed = self.shared.lock().child.take();
-        self.finish_codex_recycle(
-            managed,
-            &paths.sock_path,
-            &paths.cfg_path,
-            SHARED_STOP_TERM_MS,
-            SHARED_STOP_KILL_MS,
-            allow_detached_stop,
-        )
-        .await;
+        let recycled_ok = self
+            .finish_codex_recycle(
+                managed,
+                &paths.sock_path,
+                &paths.cfg_path,
+                SHARED_STOP_TERM_MS,
+                SHARED_STOP_KILL_MS,
+                allow_detached_stop,
+            )
+            .await;
         self.account_generations.lock().clear();
+        if allow_detached_stop && !recycled_ok {
+            return Err("shared_codex_detached_stop_failed".to_owned());
+        }
         Ok(())
     }
 
@@ -4061,6 +4082,83 @@ mod diagnose_kernel_tests {
 
         stub_task.abort();
         drop(ps_listener);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn p1_i_codex_owner_helper_requires_json_ok_true_not_just_exit_0() {
+        let root =
+            std::env::temp_dir().join(format!("vm2-codex-p1i-{}-{}", std::process::id(), now_ms()));
+        let scripts_dir = root.join("scripts");
+        let vms_dir = root.join("vms");
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::create_dir_all(&vms_dir).unwrap();
+        let helper = scripts_dir.join("codex-kernel-owner.py");
+
+        let sup = CodexKernelSupervisor::new(root.clone());
+        let ps_paths = sup.per_slot_paths("vm-helper-1");
+        fs::create_dir_all(&ps_paths.run_dir).unwrap();
+        // Even a stale socket file (without an active listener) MUST NOT be unlinked if helper
+        // exits 0 with `{"ok": false}` or malformed JSON!
+        let _listener = std::os::unix::net::UnixListener::bind(&ps_paths.sock_path).unwrap();
+
+        // 1. Helper exits 0 with `{"ok": false, "reason": "unverified_kernel_owner"}` -> MUST fail
+        // closed, NOT unlink socket, and return Err from `stop_per_slot_codex_kernel`!
+        fs::write(
+            &helper,
+            "import sys\nprint('{\"ok\":false,\"reason\":\"unverified_kernel_owner\"}')\nsys.exit(0)\n",
+        )
+        .unwrap();
+        assert!(
+            !sup.stop_detached_kernel(&ps_paths.sock_path, &ps_paths.cfg_path, 200, 100)
+                .await
+        );
+        let err = sup.stop_per_slot_codex_kernel("vm-helper-1").await;
+        assert!(
+            err.is_err(),
+            "exit 0 with ok:false must fail stop_per_slot_codex_kernel: {err:?}"
+        );
+        assert!(
+            ps_paths.sock_path.exists(),
+            "exit 0 with ok:false must NEVER unlink socket"
+        );
+
+        // 2. Helper exits 0 with malformed non-JSON stdout -> MUST fail closed & NOT unlink socket!
+        fs::write(
+            &helper,
+            "import sys\nprint('not-json-output')\nsys.exit(0)\n",
+        )
+        .unwrap();
+        assert!(
+            !sup.stop_detached_kernel(&ps_paths.sock_path, &ps_paths.cfg_path, 200, 100)
+                .await
+        );
+        let err2 = sup.stop_per_slot_codex_kernel("vm-helper-1").await;
+        assert!(
+            err2.is_err(),
+            "exit 0 with malformed JSON must fail stop_per_slot_codex_kernel: {err2:?}"
+        );
+        assert!(
+            ps_paths.sock_path.exists(),
+            "exit 0 with malformed JSON must NEVER unlink socket"
+        );
+
+        // 3. Helper exits 0 with `{"ok": true}` (after listener drops) -> succeeds & unlinks socket!
+        drop(_listener);
+        fs::write(
+            &helper,
+            "import sys\nprint('{\"ok\":true,\"pid\":123}')\nsys.exit(0)\n",
+        )
+        .unwrap();
+        assert!(
+            sup.stop_per_slot_codex_kernel("vm-helper-1").await.is_ok(),
+            "exit 0 with ok:true should succeed"
+        );
+        assert!(
+            !ps_paths.sock_path.exists(),
+            "exit 0 with ok:true should CAS-unlink socket"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -707,6 +707,79 @@ impl ApiKeysRepo {
         row.as_ref().map(ApiKeyRecord::from_row).transpose()
     }
 
+    /// Canonical Level-1 pool advisory lock acquisition (`P1-G`): acquires `vm2api:vm_pool_ref`
+    /// advisory locks in sorted deduplicated order BEFORE any `api_keys` row lock so concurrent
+    /// PATCH / CREATE / pool-delete writers can never deadlock via lock inversion.
+    pub async fn acquire_pool_ref_advisory_locks_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        pool_refs: &[String],
+    ) -> Result<()> {
+        let mut sorted: Vec<&str> = pool_refs
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        for pool_ref in sorted {
+            tx.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))",
+                &[&pool_ref],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Return the pool reference ID guarded by `vm2api:vm_pool_ref` advisory lock for `rec`, if any.
+    pub fn advisory_pool_ref_for(rec: &ApiKeyRecord) -> Option<String> {
+        advisory_pool_ref(rec)
+    }
+
+    /// Lock and read an active `api_keys` row `FOR UPDATE` inside a caller-managed PG transaction
+    /// (`P1-F`). Callers that may touch a pool reference MUST acquire Level-1 pool advisory locks
+    /// via [`Self::acquire_pool_ref_advisory_locks_in_tx`] BEFORE calling this!
+    pub async fn lock_by_id_in_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        id: &str,
+    ) -> Result<Option<ApiKeyRecord>> {
+        let row = tx
+            .query_opt(
+                "SELECT * FROM api_keys WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+                &[&id],
+            )
+            .await?;
+        row.as_ref().map(ApiKeyRecord::from_row).transpose()
+    }
+
+    /// Targeted quota-only reset (`P1-G`): zeroes `quota_requests_used` and `quota_used`, restores
+    /// `status = 'active'` when `status = 'quota_exhausted'`, and updates `updated_at` WITHOUT
+    /// rewriting unrelated metadata columns or taking a `vm2api:vm_pool_ref` advisory lock.
+    pub async fn reset_quota_columns(
+        &self,
+        id: &str,
+        updated_at: &str,
+    ) -> Result<Option<ApiKeyRecord>> {
+        let c = self.store.db().write().await?;
+        let row = c
+            .query_opt(
+                "UPDATE api_keys \
+                 SET quota_requests_used = 0, \
+                     quota_used = 0, \
+                     status = CASE WHEN status = 'quota_exhausted' THEN 'active' ELSE status END, \
+                     updated_at = $2 \
+                 WHERE id = $1 AND deleted_at IS NULL \
+                 RETURNING *",
+                &[&id, &updated_at],
+            )
+            .await?;
+        drop(c);
+        self.structural_change();
+        row.as_ref().map(ApiKeyRecord::from_row).transpose()
+    }
+
     async fn write_in_tx(
         &self,
         tx: &tokio_postgres::Transaction<'_>,
@@ -714,17 +787,20 @@ impl ApiKeysRepo {
         sql: &str,
         params: Vec<Param>,
         update: bool,
+        pool_already_locked: bool,
     ) -> Result<Option<ApiKeyRecord>> {
         let refs: Vec<&(dyn ToSql + Sync)> = params
             .iter()
             .map(|p| p.as_ref() as &(dyn ToSql + Sync))
             .collect();
         if let Some(pool_ref) = advisory_pool_ref(rec) {
-            tx.execute(
-                "SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))",
-                &[&pool_ref],
-            )
-            .await?;
+            if !pool_already_locked {
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('vm2api:vm_pool_ref'), hashtext($1))",
+                    &[&pool_ref],
+                )
+                .await?;
+            }
             let ok: bool = if update {
                 tx.query_one(
                     "SELECT (EXISTS (SELECT 1 FROM vm_pools WHERE id = $1) OR EXISTS (SELECT 1 FROM scheduler_pools WHERE id = $1) \
@@ -759,17 +835,21 @@ impl ApiKeysRepo {
         tx: &tokio_postgres::Transaction<'_>,
         rec: &ApiKeyRecord,
     ) -> Result<Option<ApiKeyRecord>> {
-        self.write_in_tx(tx, rec, &insert_sql(), to_params(rec), false)
+        self.write_in_tx(tx, rec, &insert_sql(), to_params(rec), false, false)
             .await
     }
 
     /// Update non-usage metadata columns inside a caller-managed PG transaction (caller must call
     /// [`Self::mark_structural_change`] after `tx.commit()`).
+    ///
+    /// Pass `pool_already_locked = true` when the caller has already acquired the Level-1
+    /// `vm2api:vm_pool_ref` advisory lock BEFORE locking the `api_keys` row (`P1-G`).
     pub async fn update_metadata_in_tx(
         &self,
         tx: &tokio_postgres::Transaction<'_>,
         rec: &ApiKeyRecord,
         reset_quota: bool,
+        pool_already_locked: bool,
     ) -> Result<Option<ApiKeyRecord>> {
         let mut params: Vec<Param> = METADATA_UPDATE_COLUMNS
             .iter()
@@ -780,8 +860,15 @@ impl ApiKeysRepo {
             params.push(Box::new(0.0_f64));
         }
         params.push(Box::new(rec.id.clone()));
-        self.write_in_tx(tx, rec, &metadata_update_sql(reset_quota), params, true)
-            .await
+        self.write_in_tx(
+            tx,
+            rec,
+            &metadata_update_sql(reset_quota),
+            params,
+            true,
+            pool_already_locked,
+        )
+        .await
     }
 
     /// Publish structural cache invalidation after a caller-managed transaction commits.

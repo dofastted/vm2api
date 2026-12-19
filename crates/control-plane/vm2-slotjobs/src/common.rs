@@ -144,6 +144,12 @@ impl KernelFaults {
     pub fn clear(&self) {
         self.0.lock().clear();
     }
+    /// All slot IDs currently carrying a kernel fault (`C2` reconciler scan).
+    pub fn tracked_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.0.lock().keys().cloned().collect();
+        ids.sort();
+        ids
+    }
 }
 
 /// `vm.migration_pending || ['running', 'needs_attention'].includes(vm.slot_migration?.status)`.
@@ -205,4 +211,24 @@ pub fn owner_tag(prefix: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(1);
     format!("{prefix}:{}", N.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod p1_a_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn p1_a_c2_watchdog_faults_and_holds_tracked_ids_and_forget() {
+        let faults = KernelFaults::default();
+        faults.set("vm-fault-1", "kernel unhealthy".into());
+        assert_eq!(faults.tracked_ids(), vec!["vm-fault-1".to_string()]);
+        assert!(faults.delete("vm-fault-1"));
+        assert!(faults.tracked_ids().is_empty());
+
+        let holds = Holds::default();
+        holds.hold("vm-hold-1", "test-owner").await;
+        assert!(holds.tracked_ids().contains(&"vm-hold-1".to_string()));
+        assert!(holds.forget("vm-hold-1"));
+        assert!(!holds.tracked_ids().contains(&"vm-hold-1".to_string()));
+    }
 }

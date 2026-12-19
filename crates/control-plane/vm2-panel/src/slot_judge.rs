@@ -28,6 +28,7 @@ use vm2_slot::schedule_state::{
 use vm2_slot::vm_file::Patch;
 
 const BREAKER_WINDOW_MS: i64 = 60 * 60 * 1000;
+const RECHECK_AFTER_MS: i64 = 7 * 60 * 1000;
 const RETIRE_MAX_PER_HOUR: usize = 6;
 const GRACE_DAYS_DEFAULT: i64 = 7;
 const HOUR_MS: i64 = 3_600_000;
@@ -476,15 +477,32 @@ impl SlotJudge {
         }
         let now = self.now_ms();
         let now_iso = crate::jscompat_local::iso_from_ms(now);
-        let lc_val = json!({
-            "state": "quarantined",
-            "since": now_iso,
-            "reason": reason,
-            "manual": manual,
-            "note": note,
-            "actor": actor,
-            "evidence": vm.pointer("/lifecycle/evidence").cloned().unwrap_or_else(|| json!([])),
-        });
+        let due_iso = crate::jscompat_local::iso_from_ms(now + RECHECK_AFTER_MS);
+        let lc_val = if manual {
+            json!({
+                "state": "quarantined",
+                "since": now_iso,
+                "reason": reason,
+                "manual": true,
+                "note": note,
+                "actor": actor,
+                "evidence": vm.pointer("/lifecycle/evidence").cloned().unwrap_or_else(|| json!([])),
+            })
+        } else {
+            // P1-D: Schedule early recheck (`due_at` = now + 7m, matching `slot-judge.mjs`) so
+            // Rust-created quarantines produce the stored `lifecycle.recheck` metadata required
+            // before account-level auto-retire can ever trigger.
+            json!({
+                "state": "quarantined",
+                "since": now_iso,
+                "reason": reason,
+                "manual": false,
+                "note": note,
+                "actor": actor,
+                "recheck": { "due_at": due_iso },
+                "evidence": vm.pointer("/lifecycle/evidence").cloned().unwrap_or_else(|| json!([])),
+            })
+        };
         let lc_js = from_serde(&lc_val);
         let _ = self.lifecycle.deps.store.patch(id, |rec| {
             rec.set("lifecycle", lc_js.clone());
@@ -684,7 +702,12 @@ impl SlotJudge {
         if result == "dead"
             && let Some(m) = out.as_object_mut()
         {
-            let level = if is_account_level_reason(reason) {
+            // P1-D: Derive `death_level` STRICTLY from the FRESH upstream signal (`lower`),
+            // NEVER inheriting an older `account_disabled` quarantine reason when the fresh
+            // probe/refresh only reported a token-level `invalid_grant` or `revoked`!
+            let fresh_account_level = is_account_level_reason(&lower)
+                || lower.contains("not allowed for this organization");
+            let level = if fresh_account_level {
                 "account"
             } else {
                 "token"
@@ -940,7 +963,59 @@ impl SlotJudge {
                 continue;
             }
 
-            // P1-5: Match mounted `2.0.214-slot-lifecycle/vm/slot-judge.mjs:417-433` 1:1.
+            // P1-D: Rust-created quarantine recheck producer (matches `slot-judge.mjs:391-405`).
+            // When a quarantined slot has no `recheck.done_at` and its `recheck.due_at` is due
+            // (or absent on a non-manual quarantine), perform a recheck and persist `lifecycle.recheck`
+            // (with fresh-signal `death_level`) so stored recheck metadata is produced natively in Rust.
+            if is_quarantined(&vm) && !is_retiring(&vm) {
+                let manual = vm
+                    .pointer("/lifecycle/manual")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let has_done = vm
+                    .pointer("/lifecycle/recheck/done_at")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                let due_ms = vm
+                    .pointer("/lifecycle/recheck/due_at")
+                    .and_then(Value::as_str)
+                    .and_then(crate::jscompat_local::parse_iso_ms);
+                let recheck_due = !manual && !has_done && due_ms.is_none_or(|d| started >= d);
+                if recheck_due {
+                    let res = self.recheck(&vm).await;
+                    let res_str = res
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .unwrap_or("inconclusive");
+                    if res_str == "alive" {
+                        let _ = self.restore(id, "slot-judge", false).await;
+                        continue;
+                    }
+                    let existing_due = vm.pointer("/lifecycle/recheck/due_at").cloned();
+                    let mut merged_recheck = res.as_object().cloned().unwrap_or_default();
+                    if let Some(d) = existing_due {
+                        merged_recheck.entry("due_at".to_owned()).or_insert(d);
+                    }
+                    let merged_val = Value::Object(merged_recheck);
+                    let _ = self.lifecycle.deps.store.patch(id, |rec| {
+                        let mut cur = to_serde(&JsValue::Object(rec.clone()));
+                        if let Some(lc_obj) =
+                            cur.get_mut("lifecycle").and_then(Value::as_object_mut)
+                        {
+                            lc_obj.insert("recheck".into(), merged_val.clone());
+                        }
+                        if let JsValue::Object(updated) = from_serde(&cur)
+                            && let Some(lc_js) = updated.get("lifecycle").cloned()
+                        {
+                            rec.set("lifecycle", lc_js);
+                        }
+                        Patch::Mutated
+                    });
+                    continue;
+                }
+            }
+
+            // P1-5 / P1-D: Match mounted `2.0.214-slot-lifecycle/vm/slot-judge.mjs:417-433` 1:1.
             // Automatic retirement ONLY considers ALREADY-quarantined slots whose:
             //   1. `auto_retire == "account_level"` (default `"off"`) and breaker is NOT tripped;
             //   2. `lifecycle.recheck.death_level == "account"` (token-level `oauth_revoked` /
@@ -948,7 +1023,8 @@ impl SlotJudge {
             //   3. quarantine age `started - parse_iso_ms(lifecycle.since) >= grace_ms` (default 7d);
             //   4. hourly auto-retire cap (`RETIRE_MAX_PER_HOUR = 6`) has not been reached;
             //   5. a strictly FRESH upstream recheck (`recheck_fresh`, bypassing stored evidence)
-            //      confirms `result == "dead"` AND `death_level == "account"`.
+            //      confirms `result == "dead"` AND `death_level == "account"` derived from the
+            //      FRESH signal (never inheriting an older quarantine reason!).
             if is_quarantined(&vm)
                 && !is_retiring(&vm)
                 && auto_retire_mode == "account_level"
@@ -1425,7 +1501,90 @@ mod tests {
             "slot within quarantine grace period must NOT auto-retire"
         );
 
-        // (f) Hourly cap (`RETIRE_MAX_PER_HOUR = 6`): fill cap and confirm next eligible slot is held!
+        // (f) P1-D mixed case: older `account_disabled` quarantine WITH stored `death_level: "account"`
+        // past grace, whose FRESH probe returns only token-level `invalid_grant` / `revoked` ->
+        // MUST be classified `death_level: "token"` from the fresh signal and MUST NOT auto-retire!
+        std::fs::write(
+            tmp.join("vms/vm-mixed-signal.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-mixed-signal",
+                "status": "running",
+                "unschedulable": { "reason": "account_disabled" },
+                "claude": { "email": "mixed@example.com", "authenticated": true },
+                "lifecycle": {
+                    "state": "quarantined",
+                    "since": old_since,
+                    "reason": "account_disabled",
+                    "recheck": { "result": "dead", "death_level": "account", "done_at": old_since }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        *rt.probe_response.lock() = json!({
+            "ok": true,
+            "data": { "ok": false, "error": "401 invalid_grant token revoked", "via": "oauth-api" }
+        });
+        let mixed_recheck = judge_auto
+            .recheck_fresh(&judge_auto.read_vm("vm-mixed-signal").unwrap())
+            .await;
+        assert_eq!(mixed_recheck["result"], json!("dead"));
+        assert_eq!(
+            mixed_recheck["death_level"],
+            json!("token"),
+            "P1-D: fresh token-only invalid_grant/revoked MUST NOT inherit older account_disabled level"
+        );
+        judge_auto.run_once().await;
+        assert!(
+            !is_retiring(&judge_auto.read_vm("vm-mixed-signal").unwrap()),
+            "P1-D: mixed older account_disabled + fresh token-only signal must NOT enter retirement"
+        );
+
+        // (g) P1-D Rust quarantine recheck producer: Rust-created quarantine schedules `recheck.due_at`,
+        // and when due, `run_once` runs recheck and persists `lifecycle.recheck` with fresh-signal `death_level`!
+        std::fs::write(
+            tmp.join("vms/vm-rust-quar.json"),
+            serde_json::to_string(&json!({
+                "id": "vm-rust-quar",
+                "status": "running",
+                "unschedulable": { "reason": "organization_disabled" },
+                "claude": { "email": "rq@example.com", "authenticated": true }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let q_out = judge_auto
+            .quarantine_with_mode(
+                "vm-rust-quar",
+                "slot-judge",
+                "organization_disabled",
+                None,
+                false,
+            )
+            .await;
+        assert!(q_out["lifecycle"]["recheck"]["due_at"].is_string());
+        // Backdate `due_at` so `run_once` executes the stored recheck producer immediately.
+        let mut rq_vm = judge_auto.read_vm("vm-rust-quar").unwrap();
+        rq_vm["lifecycle"]["recheck"]["due_at"] = json!(old_since);
+        std::fs::write(
+            tmp.join("vms/vm-rust-quar.json"),
+            serde_json::to_string(&rq_vm).unwrap(),
+        )
+        .unwrap();
+        *rt.probe_response.lock() = json!({
+            "ok": true,
+            "data": { "ok": false, "error": "403 organization_disabled", "via": "oauth-api" }
+        });
+        judge_auto.run_once().await;
+        let rq_after = judge_auto.read_vm("vm-rust-quar").unwrap();
+        assert_eq!(rq_after["lifecycle"]["recheck"]["result"], json!("dead"));
+        assert_eq!(
+            rq_after["lifecycle"]["recheck"]["death_level"],
+            json!("account"),
+            "P1-D: Rust quarantine flow must produce stored lifecycle.recheck metadata"
+        );
+
+        // (h) Hourly cap (`RETIRE_MAX_PER_HOUR = 6`): fill cap and confirm next eligible slot is held!
         {
             let mut g = judge_auto.inner.lock();
             let now_ts = judge_auto.now_ms();
