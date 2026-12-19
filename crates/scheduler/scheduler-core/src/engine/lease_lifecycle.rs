@@ -606,15 +606,25 @@ impl SchedulerEngine {
             None
         };
 
-        let released =
-            self.release_lease_internal(&req.lease_id, req.outcome, failure.as_ref(), req.ttft_ms);
+        let released = self.release_lease_internal(
+            &req.lease_id,
+            req.outcome,
+            failure.as_ref(),
+            req.ttft_ms,
+            None,
+        );
         ReleaseResponse { ok: true, released }
     }
 
-    fn take_lease(&self, lease_id: &str) -> Option<ActiveLease> {
+    fn take_lease(&self, lease_id: &str, expired_at: Option<u64>) -> Option<ActiveLease> {
         let lifecycle = self.leases.get(lease_id)?.lifecycle.clone();
         let _published = lifecycle.lock();
-        self.leases.remove(lease_id).map(|(_, lease)| lease)
+        // Heartbeat writes under the same shard lock. Recheck expiry atomically with removal.
+        self.leases
+            .remove_if(lease_id, |_, lease| {
+                expired_at.is_none_or(|cutoff| lease.expires_at_ms <= cutoff)
+            })
+            .map(|(_, lease)| lease)
     }
 
     /// Release ONLY the node concurrency/session slot while extracting the immutable
@@ -623,7 +633,7 @@ impl SchedulerEngine {
         &self,
         lease_id: &str,
     ) -> Result<(ActiveLease, Option<GateHoldGuard>), ScheduleError> {
-        let Some(lease) = self.take_lease(lease_id) else {
+        let Some(lease) = self.take_lease(lease_id, None) else {
             return Err(ScheduleError::LeaseNotFound(format!(
                 "lease '{lease_id}' not found"
             )));
@@ -672,8 +682,9 @@ impl SchedulerEngine {
         outcome: ReleaseOutcome,
         failure: Option<&FailureReport>,
         ttft_ms: Option<u64>,
+        expired_at: Option<u64>,
     ) -> bool {
-        let Some(lease) = self.take_lease(lease_id) else {
+        let Some(lease) = self.take_lease(lease_id, expired_at) else {
             return false;
         };
 

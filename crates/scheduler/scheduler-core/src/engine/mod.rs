@@ -512,6 +512,10 @@ impl SchedulerEngine {
     /// SessionGates!), purges stale 60s idempotency entries, 120s poison windows, expired sticks,
     /// and attempts handoff on waiting pools (e.g. if a cooldown or temp park expired).
     pub fn reap_expired(&self) -> usize {
+        self.reap_with_hook(|| {})
+    }
+
+    fn reap_with_hook(&self, after_scan: impl FnOnce()) -> usize {
         let now = self.now_ms();
 
         let expired_lease_ids: Vec<LeaseId> = self
@@ -521,9 +525,10 @@ impl SchedulerEngine {
             .map(|e| e.key().clone())
             .collect();
 
+        after_scan();
         let mut reaped = 0usize;
         for lid in expired_lease_ids {
-            if self.release_lease_internal(&lid, ReleaseOutcome::Timeout, None, None) {
+            if self.release_lease_internal(&lid, ReleaseOutcome::Timeout, None, None, Some(now)) {
                 reaped += 1;
                 self.expired_leases_total.fetch_add(1, Ordering::Relaxed);
             }

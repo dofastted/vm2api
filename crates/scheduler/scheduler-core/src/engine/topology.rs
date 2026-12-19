@@ -477,7 +477,7 @@ impl SchedulerEngine {
             .collect();
         let mut orphans_reaped = 0usize;
         for lid in orphan_ids {
-            if self.release_lease_internal(&lid, ReleaseOutcome::Aborted, None, None) {
+            if self.release_lease_internal(&lid, ReleaseOutcome::Aborted, None, None, None) {
                 orphans_reaped += 1;
             }
         }

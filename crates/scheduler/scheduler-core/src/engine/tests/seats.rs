@@ -472,6 +472,28 @@ async fn heartbeat_keeps_long_stream_and_idle_ttl_starts_at_success() {
 }
 
 #[tokio::test]
+async fn heartbeat_between_scan_and_reap_keeps_the_lease() {
+    let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
+    let opts = EngineOptions::default();
+    let ttl = opts.lease_ttl_ms;
+    let engine = SchedulerEngine::with_clock(opts, clock.clone());
+    engine.bootstrap(boot(1));
+    let lease = engine.acquire(request("A", "P", None)).await.unwrap();
+    clock.advance_ms(ttl);
+    let removed = engine.reap_with_hook(|| {
+        let reply = engine.heartbeat(scheduler_proto::HeartbeatRequest {
+            controller_epoch: "ep-1".into(),
+            lease_ids: vec![lease.lease_id],
+        });
+        assert_eq!(reply.renewed, 1);
+    });
+    assert_eq!(removed, 0);
+    assert_eq!(engine.live_snapshot().nodes[0].online_sessions, Some(1));
+    clock.advance_ms(ttl);
+    assert_eq!(engine.reap_expired(), 1);
+}
+
+#[tokio::test]
 async fn release_waits_for_commit_to_publish_sticky() {
     use std::sync::mpsc;
     use std::time::Duration;
