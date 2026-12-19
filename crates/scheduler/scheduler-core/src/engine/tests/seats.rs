@@ -579,6 +579,42 @@ async fn unscoped_legacy_rows_never_create_a_primary_seat() {
 }
 
 #[tokio::test]
+async fn queued_child_survives_parent_row_expiry() {
+    let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let mut cfg = boot(3);
+    cfg.config_snapshot.pools[0].unbound_idle_first_window_seconds = 1;
+    cfg.config_snapshot.pools[0].queue_wait_ms = 5000;
+    cfg.config_snapshot.pools[0].queue_max = 8;
+    cfg.config_snapshot.nodes[0].capacity.max_concurrency = 1;
+    engine.bootstrap(cfg);
+    turn(&engine, request("A", "P", None), ReleaseOutcome::Ok).await;
+    engine.acquire(request("A", "Other", None)).await.unwrap();
+    let mut child = request("A", "C", Some("P"));
+    child.no_queue = false;
+    let queued = || {
+        engine.live_snapshot().nodes[0]
+            .sessions
+            .iter()
+            .map(|s| s.subagents_queued)
+            .sum::<u32>()
+    };
+    {
+        let mut pending = std::pin::pin!(engine.acquire(child));
+        tokio::select! { biased; result = &mut pending => panic!("unexpected {result:?}"), _ = tokio::task::yield_now() => {} }
+        assert_eq!(queued(), 1);
+        clock.advance_ms(1350);
+        assert_eq!(queued(), 1);
+        let live = &engine.live_snapshot().nodes[0];
+        assert_eq!(
+            (live.online_sessions, live.held_sessions),
+            (Some(1), Some(0))
+        );
+    }
+    assert_eq!(queued(), 0);
+}
+
+#[tokio::test]
 async fn cross_vm_gate_ticket_is_counted_once() {
     let engine = SchedulerEngine::new(EngineOptions::default());
     engine.bootstrap(pair());

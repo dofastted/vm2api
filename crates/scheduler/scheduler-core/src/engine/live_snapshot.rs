@@ -337,6 +337,41 @@ impl SchedulerEngine {
             })
             .collect();
         nodes.sort_by(|a, b| a.node_key.cmp(&b.node_key));
+        // A ticket can outlast its parent's visible seat. Attribute it once to the
+        // serving VM without adding an online or held seat to admission counters.
+        for (key, count) in queued {
+            let serving = self.session_sticks.get(&key).map(|stick| {
+                stick
+                    .stand_in_node
+                    .as_ref()
+                    .unwrap_or(&stick.pinned_node)
+                    .clone()
+            });
+            let Some(pool) = snap.get_pool(&key.pool_id) else {
+                continue;
+            };
+            let target = nodes
+                .iter()
+                .position(|node| Some(&node.node_key) == serving.as_ref())
+                .or_else(|| {
+                    nodes.iter().position(|node| {
+                        pool.members
+                            .iter()
+                            .any(|m| m.enabled && m.node_key == node.node_key)
+                    })
+                });
+            if let Some(index) = target {
+                nodes[index].sessions.push(LiveSessionEntry {
+                    session_id: key.session_id,
+                    inflight: 0,
+                    is_primary: true,
+                    subagents_running: 0,
+                    subagents_queued: count,
+                    parent_session_id: None,
+                    held_until_ms: None,
+                });
+            }
+        }
 
         let global_queue_depth = self.pool_queues.global_depth();
         let queue_max = snap
