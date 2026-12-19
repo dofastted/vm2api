@@ -1974,6 +1974,54 @@ fn codex_runtime_event_observed_after_refresh_error(
     }
 }
 
+fn current_codex_frame(engine: &SchedulerEngine, ev: &CodexRuntimePersistEvent) -> bool {
+    let snapshot = engine.config_snapshot();
+    let key = format!("codex_vm:{}", ev.vm_id);
+    let current = snapshot
+        .get_node(&key)
+        .and_then(|node| node.account_session_key.as_deref())
+        .and_then(scheduler_proto::codex_quota::quota_account);
+    passive_account(ev) == current
+}
+
+fn queue_codex_event(
+    engine: &SchedulerEngine,
+    pending: &mut HashMap<String, CodexRuntimePersistEvent>,
+    ev: CodexRuntimePersistEvent,
+) {
+    if !current_codex_frame(engine, &ev) {
+        return;
+    }
+    // The new owner wins even on a millisecond tie with the previous owner's queued frame.
+    if let Some(held) = pending.get_mut(ev.vm_id.as_str())
+        && passive_account(held) == passive_account(&ev)
+    {
+        merge_codex_runtime_event(held, ev);
+        return;
+    }
+    pending.insert(ev.vm_id.to_string(), ev);
+}
+
+pub(crate) fn apply_queued_codex_event(
+    engine: &SchedulerEngine,
+    existing: Option<vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord>,
+    ev: &CodexRuntimePersistEvent,
+    writer_now_ms: u64,
+) -> Option<(
+    vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord,
+    bool,
+)> {
+    // Ownership may change while the batch waits for the PG lock.
+    if !current_codex_frame(engine, ev) {
+        return None;
+    }
+    Some(apply_codex_runtime_event_to_record(
+        existing,
+        ev,
+        writer_now_ms,
+    ))
+}
+
 pub(crate) fn apply_codex_runtime_event_to_record(
     existing: Option<vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord>,
     ev: &CodexRuntimePersistEvent,
@@ -2152,6 +2200,7 @@ async fn persist_refresh_result(
 }
 
 async fn flush_codex_runtime_batch(
+    engine: &SchedulerEngine,
     vm2_store: &vm2_store::Store,
     pending: &mut HashMap<String, CodexRuntimePersistEvent>,
     topology_resync_wake: Option<&Arc<Notify>>,
@@ -2175,7 +2224,7 @@ async fn flush_codex_runtime_batch(
                 // A pre-lock clock would rank writes committed during our wait as future.
                 let writer_now_ms = vm2_store.now_ms() as u64;
                 let (next, changed) =
-                    apply_codex_runtime_event_to_record(existing, &ev, writer_now_ms);
+                    apply_queued_codex_event(engine, existing, &ev, writer_now_ms)?;
                 credits_changed = changed;
                 Some(next)
             })
@@ -2184,7 +2233,9 @@ async fn flush_codex_runtime_batch(
             Ok(committed) => {
                 // Defer cache invalidation to the batch throttler below; publishing per-row
                 // emits `sched:` immediately and bypasses the 5s topology resync throttle.
-                let _ = committed.into_parts();
+                if committed.into_parts().0.is_none() {
+                    continue;
+                }
                 persisted_any = true;
                 batch_critical |= ev.critical || credits_changed;
             }
@@ -2950,6 +3001,7 @@ impl WiredGatewayRuntime {
 
         // 1c. Async throttled PG write-behind for Codex runtime headers (`P1-1`).
         {
+            let quota_engine = Arc::clone(&engine);
             let vm2_store_bg = codex_vm2_store.clone();
             let topo_wake_bg = topology_resync_wake.clone();
             let topo_trigger_bg = Arc::clone(&codex_runtime_topology_trigger);
@@ -2967,13 +3019,10 @@ impl WiredGatewayRuntime {
                         _ = rx.changed() => {
                             if *rx.borrow() {
                                 while let Ok(ev) = codex_runtime_rx.try_recv() {
-                                    let vm_id = ev.vm_id.to_string();
-                                    pending
-                                        .entry(vm_id)
-                                        .and_modify(|cur| merge_codex_runtime_event(cur, ev.clone()))
-                                        .or_insert(ev);
+                                    queue_codex_event(&quota_engine, &mut pending, ev);
                                 }
                                 flush_codex_runtime_batch(
+                                    &quota_engine,
                                     &vm2_store_bg,
                                     &mut pending,
                                     topo_wake_bg.as_ref(),
@@ -2986,6 +3035,7 @@ impl WiredGatewayRuntime {
                         maybe_ev = codex_runtime_rx.recv() => {
                             let Some(ev) = maybe_ev else {
                                 flush_codex_runtime_batch(
+                                    &quota_engine,
                                     &vm2_store_bg,
                                     &mut pending,
                                     topo_wake_bg.as_ref(),
@@ -2995,21 +3045,14 @@ impl WiredGatewayRuntime {
                                 break;
                             };
                             let mut has_critical = ev.critical;
-                            let vm_id = ev.vm_id.to_string();
-                            pending
-                                .entry(vm_id)
-                                .and_modify(|cur| merge_codex_runtime_event(cur, ev.clone()))
-                                .or_insert(ev);
+                            queue_codex_event(&quota_engine, &mut pending, ev);
                             while let Ok(more) = codex_runtime_rx.try_recv() {
                                 has_critical |= more.critical;
-                                let vm_id = more.vm_id.to_string();
-                                pending
-                                    .entry(vm_id)
-                                    .and_modify(|cur| merge_codex_runtime_event(cur, more.clone()))
-                                    .or_insert(more);
+                                queue_codex_event(&quota_engine, &mut pending, more);
                             }
                             if has_critical {
                                 flush_codex_runtime_batch(
+                                    &quota_engine,
                                     &vm2_store_bg,
                                     &mut pending,
                                     topo_wake_bg.as_ref(),
@@ -3021,6 +3064,7 @@ impl WiredGatewayRuntime {
                         _ = ticker.tick() => {
                             if !pending.is_empty() {
                                 flush_codex_runtime_batch(
+                                    &quota_engine,
                                     &vm2_store_bg,
                                     &mut pending,
                                     topo_wake_bg.as_ref(),

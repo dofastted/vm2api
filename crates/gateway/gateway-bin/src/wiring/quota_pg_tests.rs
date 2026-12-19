@@ -113,7 +113,16 @@ async fn passive_comparison_clock_follows_lock_wait() {
     let writer = store.clone();
     let task = tokio::spawn(async move {
         let mut batch = HashMap::from([(id.to_owned(), ev)]);
-        flush_codex_runtime_batch(&writer, &mut batch, None, &Arc::default(), &mut None).await;
+        let engine = SchedulerEngine::new(Default::default());
+        flush_codex_runtime_batch(
+            &engine,
+            &writer,
+            &mut batch,
+            None,
+            &Arc::default(),
+            &mut None,
+        )
+        .await;
     });
     wait_for_blocked_writer(&tx).await;
     tokio::time::sleep(std::time::Duration::from_millis(31)).await;
