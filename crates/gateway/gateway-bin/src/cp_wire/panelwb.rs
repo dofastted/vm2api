@@ -15,8 +15,8 @@ use gateway_store::observability::GatewayObservabilityStore;
 use gateway_upstream::pricing::{
     ImageUsageInput, ModelPriceSpec, PriceCatalog, PriceCatalogEntry, PriceCatalogSnapshot,
     PricingChannelContext, PricingPlatform, SETTINGS_KEY_MODELS_DEV, SETTINGS_KEY_OVERRIDES,
-    UNPRICED_MODEL, UnifiedPricingInput, advisor_usage_from_iterations_json, parse_models_dev_json,
-    validate_price_json,
+    UNPRICED_MODEL, UnifiedPricingInput, advisor_usage_from_iterations_json, is_valid_override_key,
+    parse_models_dev_json, validate_price_json,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -194,6 +194,7 @@ pub fn models_dev_apply(
     Arc::new(move |fetched| {
         let (prices, store, gw) = (prices.clone(), store.clone(), gateway_store.clone());
         Box::pin(async move {
+            let writer = prices.lock_settings_writer().await;
             let now = now_iso();
             let prev = prices.snapshot();
             let (next_raw, status) = match &fetched {
@@ -259,17 +260,29 @@ pub fn models_dev_apply(
                 }
             };
 
-            prices.update_snapshot(PriceCatalogSnapshot {
-                overrides_raw: prev.overrides_raw.clone(),
-                models_dev_raw: Some(next_raw.clone()),
-            });
             if let Err(e) = store
                 .settings()
                 .set(SETTINGS_KEY_MODELS_DEV, &next_raw)
                 .await
             {
                 tracing::warn!(error = %e, "[pricing] models.dev snapshot not persisted");
+                return json!({
+                    "ok": false,
+                    "status": "error",
+                    "fetched_at": prev
+                        .models_dev_raw
+                        .as_ref()
+                        .and_then(|v| v.get("fetched_at"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    "error": "failed to persist models.dev snapshot",
+                });
             }
+            prices.update_snapshot(PriceCatalogSnapshot {
+                overrides_raw: prev.overrides_raw.clone(),
+                models_dev_raw: Some(next_raw),
+            });
+            drop(writer);
             let prefixes = vm2_store::cache::table_prefixes(&["settings"]);
             let _ = gw
                 .cache
@@ -408,39 +421,54 @@ impl vm2_panel::p10::PriceCatalog for PanelPrices {
         if clean_key.is_empty() {
             return Err("override key is required".into());
         }
+        // Reject unmatchable keys when setting an override (must match `pricing.rs`'s
+        // `is_valid_override_key`: `<anthropic|openai|google|*>/<model|*>` in lowercase,
+        // not `*/*`). Deleting (`price.is_null()`) still accepts legacy keys so operators can
+        // clean up previously persisted malformed entries.
+        if !price.is_null() && !is_valid_override_key(clean_key) {
+            return Err(
+                "invalid override key: expected lowercase <anthropic|openai|google|*>/<model|*> (not */*)"
+                    .into(),
+            );
+        }
         let platform_hint = override_platform_hint(clean_key);
 
-        let snap = self.prices.snapshot();
-        let mut next_overrides = snap.overrides_raw.clone();
-        if price.is_null() {
-            next_overrides.remove(clean_key);
-        } else {
-            let validated = validate_price_json(price, platform_hint)?;
-            let mut row = validated_override_object(&validated);
-            row.insert("updated_at".into(), json!(now_iso()));
-            next_overrides.insert(clean_key.to_owned(), Value::Object(row));
-        }
+        block(async {
+            let _writer = self.prices.lock_settings_writer().await;
+            let snap = self.prices.snapshot();
+            let mut next_overrides = snap.overrides_raw.clone();
+            if price.is_null() {
+                next_overrides.remove(clean_key);
+            } else {
+                let validated = validate_price_json(price, platform_hint)?;
+                let mut row = validated_override_object(&validated);
+                row.insert("updated_at".into(), json!(now_iso()));
+                next_overrides.insert(clean_key.to_owned(), Value::Object(row));
+            }
 
-        let next_json = Value::Object(
-            next_overrides
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        );
-        self.prices.update_snapshot(PriceCatalogSnapshot {
-            overrides_raw: next_overrides,
-            models_dev_raw: snap.models_dev_raw.clone(),
-        });
+            let next_json = Value::Object(
+                next_overrides
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            );
 
-        let st = self.store.clone();
-        let persisted =
-            block(async move { st.settings().set(SETTINGS_KEY_OVERRIDES, &next_json).await });
-        if let Some(Err(e)) = persisted {
-            tracing::warn!(error = %e, "[pricing] price override not persisted");
-            return Err(format!("failed to persist price override: {e}"));
-        }
-        self.invalidate_settings_cache();
-        Ok(())
+            self.store
+                .settings()
+                .set(SETTINGS_KEY_OVERRIDES, &next_json)
+                .await
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "[pricing] price override not persisted");
+                    "failed to persist price override"
+                })?;
+            self.prices.update_snapshot(PriceCatalogSnapshot {
+                overrides_raw: next_overrides,
+                models_dev_raw: snap.models_dev_raw.clone(),
+            });
+            self.invalidate_settings_cache();
+            Ok(())
+        })
+        .ok_or("price override persistence requires a multithreaded runtime")?
     }
 
     async fn sync_models_dev(&self) -> Value {
@@ -963,6 +991,219 @@ pub async fn usage_history(store: &vm2_store::Store) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vm2_panel::p10::PriceCatalog as _;
+    use vm2_store::jscompat_local::json_stringify;
+
+    async fn with_price_store(test: impl AsyncFnOnce(&PanelPrices)) {
+        let base = std::env::var("TEST_PG_URL").unwrap();
+        let schema = format!(
+            "prices_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let root = std::env::temp_dir().join(&schema);
+        std::fs::create_dir_all(&root).unwrap();
+        let gateway_store = Arc::new(
+            GatewayStore::open(&gateway_store::StoreConfig {
+                project_root: root.clone(),
+                data_dir: root.clone(),
+                routing_file: root.join("routing.json"),
+                db_driver: gateway_store::DbBackend::Postgres,
+                database_url: Some(format!("{base}{sep}options=-csearch_path%3D{schema}")),
+                pg_pool_max: 4,
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        );
+        let store = vm2_store::Store::from_gateway(&gateway_store);
+        let client = store.db().write().await.unwrap();
+        client.batch_execute(&format!("CREATE SCHEMA {schema}; CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT)")).await.unwrap();
+        let panel = PanelPrices {
+            prices: Arc::new(PriceCatalog::new()),
+            store,
+            gateway_store,
+            models_dev_url: String::new(),
+        };
+        test(&panel).await;
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires TEST_PG_URL"]
+    async fn price_pg_rejects_invalid_override_keys_but_allows_legacy_deletion() {
+        with_price_store(async |panel| {
+            let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
+            for key in ["fake-model", "openai/FAKE", "*/*"] {
+                assert!(panel.set_override(key, &price).is_err(), "{key}");
+            }
+            let settings = panel.store.settings();
+            assert!(
+                !settings
+                    .read_entry(SETTINGS_KEY_OVERRIDES)
+                    .await
+                    .unwrap()
+                    .found
+            );
+            let legacy = json!({"fake-model": price});
+            settings.set(SETTINGS_KEY_OVERRIDES, &legacy).await.unwrap();
+            panel.prices.update_from_settings_json(Some(&legacy), None);
+            panel.set_override("fake-model", &Value::Null).unwrap();
+            assert_eq!(
+                settings
+                    .read_entry(SETTINGS_KEY_OVERRIDES)
+                    .await
+                    .unwrap()
+                    .value,
+                json!({})
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires TEST_PG_URL"]
+    async fn price_pg_failed_override_keeps_committed_snapshot() {
+        with_price_store(async |panel| {
+            let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
+            panel.set_override("openai/fake-model", &price).unwrap();
+            let before = panel.overrides();
+            assert_eq!(before["openai/fake-model"]["input"], 1.0);
+            panel
+                .store
+                .db()
+                .write()
+                .await
+                .unwrap()
+                .batch_execute(
+                    "ALTER TABLE settings ADD CONSTRAINT reject_write CHECK (false) NOT VALID",
+                )
+                .await
+                .unwrap();
+            assert!(
+                panel
+                    .set_override("openai/fake-model", &Value::Null)
+                    .is_err()
+            );
+            assert_eq!(panel.overrides(), before);
+            let stored = panel
+                .store
+                .settings()
+                .read_entry(SETTINGS_KEY_OVERRIDES)
+                .await
+                .unwrap();
+            // Settings use JS number formatting (1.0 serializes as 1).
+            assert_eq!(json_stringify(&stored.value), json_stringify(&before));
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires TEST_PG_URL"]
+    async fn price_pg_failed_models_dev_keeps_committed_snapshot() {
+        with_price_store(async |panel| {
+            let apply = models_dev_apply(
+                panel.prices.clone(),
+                panel.store.clone(),
+                panel.gateway_store.clone(),
+            );
+            assert_eq!(apply(Ok(json!({}))).await["ok"], true);
+            let before = panel.prices.snapshot().models_dev_raw.clone().unwrap();
+            panel
+                .store
+                .db()
+                .write()
+                .await
+                .unwrap()
+                .batch_execute(
+                    "ALTER TABLE settings ADD CONSTRAINT reject_write CHECK (false) NOT VALID",
+                )
+                .await
+                .unwrap();
+            let status = apply(Ok(
+                json!({"openai": {"models": {"fake-model": {"name": "fake"}}}}),
+            ))
+            .await;
+            assert_eq!(status["ok"], false);
+            assert_eq!(status["fetched_at"], before["fetched_at"]);
+            assert_eq!(
+                panel.prices.snapshot().models_dev_raw.as_ref(),
+                Some(&before)
+            );
+            assert_eq!(
+                panel
+                    .store
+                    .settings()
+                    .read_entry(SETTINGS_KEY_MODELS_DEV)
+                    .await
+                    .unwrap()
+                    .value,
+                before
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_PG_URL"]
+    async fn price_pg_unavailable_blocking_bridge_cannot_publish() {
+        with_price_store(async |panel| {
+            let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
+            assert!(panel.set_override("openai/fake-model", &price).is_err());
+            assert_eq!(panel.overrides(), json!({}));
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires TEST_PG_URL"]
+    async fn price_pg_concurrent_updates_preserve_both_layers() {
+        with_price_store(async |panel| {
+            let apply = models_dev_apply(
+                panel.prices.clone(),
+                panel.store.clone(),
+                panel.gateway_store.clone(),
+            );
+            let mut writes = tokio::task::JoinSet::new();
+            for index in 0..4 {
+                let writer = PanelPrices::shared(
+                    panel.prices.clone(),
+                    panel.store.clone(),
+                    panel.gateway_store.clone(),
+                    &Default::default(),
+                );
+                writes.spawn_blocking(move || {
+                    let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
+                    writer
+                        .set_override(&format!("openai/fake-{index}"), &price)
+                        .unwrap();
+                });
+            }
+            assert_eq!(apply(Ok(json!({}))).await["ok"], true);
+            writes.join_all().await;
+            let settings = panel.store.settings();
+            assert_eq!(panel.overrides().as_object().unwrap().len(), 4);
+            let stored = settings.read_entry(SETTINGS_KEY_OVERRIDES).await.unwrap();
+            assert_eq!(
+                json_stringify(&stored.value),
+                json_stringify(&panel.overrides())
+            );
+            assert_eq!(
+                settings
+                    .read_entry(SETTINGS_KEY_MODELS_DEV)
+                    .await
+                    .unwrap()
+                    .value,
+                panel.prices.snapshot().models_dev_raw.clone().unwrap()
+            );
+        })
+        .await;
+    }
 
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-9, "expected {a} == {b}");
@@ -1104,5 +1345,15 @@ mod tests {
         let fb_cols = engine.cost_columns(&fb_row, "custom-unpriced-vendor-id", 0);
         assert_eq!(fb_cols.pricing_model, "claude-sonnet-5");
         close(fb_cols.total_cost.expect("total_cost"), expected_base);
+    }
+
+    #[test]
+    fn override_key_guard() {
+        assert!(is_valid_override_key("openai/gpt-6.3-astra"));
+        assert!(is_valid_override_key("openai/*"));
+        assert!(is_valid_override_key("*/gpt-6.3-astra"));
+        assert!(!is_valid_override_key("gpt-6.3-astra"));
+        assert!(!is_valid_override_key("openai/GPT-6.3-Astra"));
+        assert!(!is_valid_override_key("*/*"));
     }
 }

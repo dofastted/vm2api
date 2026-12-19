@@ -2624,7 +2624,7 @@ fn override_key_platform(key: &str) -> Option<PricingPlatform> {
     PricingPlatform::from_key(prefix)
 }
 
-fn is_valid_override_key(key: &str) -> bool {
+pub fn is_valid_override_key(key: &str) -> bool {
     if key == "*/*" {
         return false;
     }
@@ -3038,6 +3038,7 @@ pub struct PriceCatalog {
     compiled: ArcSwap<CompiledCatalog>,
     refresh_seq: AtomicU64,
     commit_lock: Mutex<()>,
+    settings_writer: tokio::sync::Mutex<()>,
 }
 
 impl Default for PriceCatalog {
@@ -3054,7 +3055,14 @@ impl PriceCatalog {
             )),
             refresh_seq: AtomicU64::new(0),
             commit_lock: Mutex::new(()),
+            settings_writer: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Serialize panel and models.dev read-modify-write operations across the PG await.
+    /// Readers still use the last committed catalog without waiting for the writer.
+    pub async fn lock_settings_writer(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.settings_writer.lock().await
     }
 
     pub fn update_snapshot(&self, snapshot: PriceCatalogSnapshot) {
