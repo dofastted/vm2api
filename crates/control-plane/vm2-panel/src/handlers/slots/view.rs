@@ -81,6 +81,9 @@ pub struct ListInputs {
     /// PANELPERF: how long each input took to gather (`(phase, ms)` in gathering order), for the
     /// slow-build log only; never part of a response.
     pub phase_ms: Vec<(&'static str, u64)>,
+    /// [`AccountIndex`] over `account_snapshot.accounts`, built on the first lookup of a build so
+    /// every slot's `find_account` is a hash probe instead of a scan of all accounts.
+    pub account_index: std::sync::OnceLock<AccountIndex>,
 }
 
 fn accounts(i: &ListInputs) -> &[Value] {
@@ -160,6 +163,95 @@ pub fn find_account<'a>(accs: &'a [Value], vm: &Value) -> Option<&'a Value> {
                 && !is_seed_account_row(a)
         })
         .or_else(|| uuid.and_then(|u| accs.iter().find(|a| a.get("account_id") == Some(u))))
+}
+
+/// Positions of the accounts by their string `account_id` / `vm_id`, ascending, so
+/// [`AccountIndex::find`] answers exactly what [`find_account`] answers (first match in snapshot
+/// order) without scanning every account per slot. Keys that are not strings, or a slice that no
+/// longer has the indexed length, take the [`find_account`] scan.
+#[derive(Clone, Debug, Default)]
+pub struct AccountIndex {
+    len: usize,
+    by_account: HashMap<String, Vec<usize>>,
+    by_vm: HashMap<String, Vec<usize>>,
+}
+
+impl AccountIndex {
+    pub fn new(accs: &[Value]) -> Self {
+        let mut ix = Self {
+            len: accs.len(),
+            ..Self::default()
+        };
+        for (n, a) in accs.iter().enumerate() {
+            if let Some(Value::String(id)) = a.get("account_id") {
+                ix.by_account.entry(id.clone()).or_default().push(n);
+            }
+            if let Some(Value::String(id)) = a.get("vm_id") {
+                ix.by_vm.entry(id.clone()).or_default().push(n);
+            }
+        }
+        ix
+    }
+
+    fn first_account<'a>(&self, accs: &'a [Value], id: &str) -> Option<&'a Value> {
+        self.by_account
+            .get(id)
+            .and_then(|v| v.first())
+            .map(|&n| &accs[n])
+    }
+
+    /// [`find_account`] through the index.
+    pub fn find<'a>(&self, accs: &'a [Value], vm: &Value) -> Option<&'a Value> {
+        let uuid = or(&[
+            vm.get("account_uuid"),
+            path(Some(vm), &["claude", "account_uuid"]),
+        ]);
+        let uuid = if truthy(uuid) { uuid } else { None };
+        let (Some(Value::String(id)), None | Some(Value::String(_))) = (vm.get("id"), uuid) else {
+            return find_account(accs, vm);
+        };
+        if accs.len() != self.len {
+            return find_account(accs, vm);
+        }
+        let uuid_s = uuid.and_then(Value::as_str);
+        if let Some(a) = uuid_s.and_then(|u| self.first_account(accs, u)) {
+            if !is_seed_account_row(a) {
+                return Some(a);
+            }
+        }
+        let empty = Vec::new();
+        let by_vm = self.by_vm.get(id.as_str()).unwrap_or(&empty);
+        let by_acc = self.by_account.get(id.as_str()).unwrap_or(&empty);
+        // Walk both ascending position lists merged, i.e. in snapshot order.
+        let (mut x, mut y) = (0, 0);
+        while x < by_vm.len() || y < by_acc.len() {
+            let n = match (by_vm.get(x), by_acc.get(y)) {
+                (Some(&p), Some(&q)) if p == q => {
+                    x += 1;
+                    y += 1;
+                    p
+                }
+                (Some(&p), Some(&q)) if p < q => {
+                    x += 1;
+                    p
+                }
+                (Some(&p), None) => {
+                    x += 1;
+                    p
+                }
+                (_, Some(&q)) => {
+                    y += 1;
+                    q
+                }
+                (None, None) => break,
+            };
+            let a = &accs[n];
+            if !is_leftover_vm_keyed_account(a, vm) && !is_seed_account_row(a) {
+                return Some(a);
+            }
+        }
+        uuid_s.and_then(|u| self.first_account(accs, u))
+    }
 }
 
 static LEFTOVER_KEY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -1334,7 +1426,10 @@ pub fn enrich_vm_with(
         None
     };
     let accs = accounts(i);
-    let acc = find_account(accs, &v);
+    let acc = i
+        .account_index
+        .get_or_init(|| AccountIndex::new(accs))
+        .find(accs, &v);
     let runtime = find_runtime(i, &v, acc, now);
     let rt = runtime.as_ref();
     let live_owned = live_credential(i, &vid, now);
@@ -2801,5 +2896,79 @@ mod codex_computer_profile_tests {
             enrich_vm(&claude, &i, "admin", 0.0)["openai_degradation"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn account_index_answers_exactly_what_the_account_scan_answers() {
+        let probed = json!({ "last_probe": { "ok": true } });
+        let seed = json!({});
+        let row = |id: Value, vm: Value, email: Option<&str>, probe: &Value| {
+            let mut a = json!({ "account_id": id, "vm_id": vm, "unified": probe });
+            if let Some(e) = email {
+                a["email"] = json!(e);
+            }
+            a
+        };
+        let accs = vec![
+            // vm-1: a seed row first, then a leftover vm-keyed row, then the real account.
+            row(json!("acct-seed"), json!("vm-1"), None, &seed),
+            row(json!("vm-1"), Value::Null, None, &probed),
+            row(json!("acct-1"), json!("vm-1"), Some("a@x"), &probed),
+            row(json!("acct-1"), json!("vm-9"), Some("dup@x"), &probed),
+            // vm-2 only matches by account_id == vm id.
+            row(json!("vm-2"), json!("vm-x"), Some("b@x"), &probed),
+            // A seed row reachable only through the uuid fallback.
+            row(json!("acct-3"), Value::Null, None, &seed),
+            // Non-string keys take the scan.
+            row(json!(7), json!(7), Some("n@x"), &probed),
+            row(json!("acct-4"), json!("vm-4"), Some("c@x"), &seed),
+            row(json!("vm-4"), json!("vm-4"), Some("d@x"), &probed),
+            // vm-5: a vm_id match ahead of an account_id match, both usable.
+            row(json!("acct-5"), json!("vm-5"), Some("e@x"), &probed),
+            row(json!("vm-5"), Value::Null, Some("f@x"), &probed),
+        ];
+        let vms = [
+            json!({ "id": "vm-1" }),
+            json!({ "id": "vm-1", "account_uuid": "acct-1" }),
+            json!({ "id": "vm-1", "claude": { "account_uuid": "acct-1" } }),
+            json!({ "id": "vm-1", "account_uuid": "acct-other" }),
+            json!({ "id": "vm-2" }),
+            json!({ "id": "vm-3", "account_uuid": "acct-3" }),
+            json!({ "id": "vm-4" }),
+            json!({ "id": "vm-4", "account_uuid": "acct-4" }),
+            json!({ "id": "vm-5" }),
+            json!({ "id": "vm-none", "account_uuid": "" }),
+            json!({ "id": 7 }),
+            json!({ "id": "vm-1", "account_uuid": 7 }),
+            json!({}),
+        ];
+        let ix = AccountIndex::new(&accs);
+        for vm in &vms {
+            let scan = find_account(&accs, vm).map(|a| a as *const Value);
+            let hit = ix.find(&accs, vm).map(|a| a as *const Value);
+            assert_eq!(hit, scan, "vm {vm}");
+        }
+        // With an unknown uuid the real account wins over the seed and leftover rows ahead of it.
+        assert_eq!(ix.find(&accs, &vms[3]), Some(&accs[2]));
+        // Without a uuid the vm-keyed row is not a leftover and is the first match.
+        assert_eq!(ix.find(&accs, &vms[0]), Some(&accs[1]));
+        // A slice that is not the indexed one falls back to the scan.
+        assert_eq!(
+            ix.find(&accs[..2], &vms[0]),
+            find_account(&accs[..2], &vms[0])
+        );
+        // The list build memoizes the index over the snapshot.
+        let i = ListInputs {
+            account_snapshot: Some(json!({ "accounts": accs.clone() })),
+            ..Default::default()
+        };
+        let out = enrich_vm(
+            &json!({ "id": "vm-2", "platform": "anthropic" }),
+            &i,
+            "admin",
+            0.0,
+        );
+        assert!(i.account_index.get().is_some());
+        assert_eq!(out["id"], "vm-2");
     }
 }

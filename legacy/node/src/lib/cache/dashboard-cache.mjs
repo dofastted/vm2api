@@ -67,6 +67,19 @@ export class DashboardCache {
     })
     /** Single-node fallback leader locks: name -> { token, expiresAt } */
     this._localLocks = new Map()
+    /** Namespace -> time of the last `markNamespaceStale`. */
+    this._staleSince = new Map()
+  }
+
+  /**
+   * Soft change (e.g. a passive quota window moved): every entry of `ns` written before now is
+   * served once as stale and refreshed in the background. Unlike `invalidateNamespace` it neither
+   * drops the entries nor orphans loads in flight, so a feed firing many times a minute no longer
+   * turns every poll into a synchronous rebuild. Local to this instance.
+   */
+  markNamespaceStale(ns, now = Date.now()) {
+    const clean = String(ns || '').trim()
+    if (clean) this._staleSince.set(clean, now)
   }
 
   /** Backward-compatible read-through with singleflight and ±10% jitter. */
@@ -95,8 +108,16 @@ export class DashboardCache {
       return withMeta ? { value, etag: computeEtag(value), cacheStatus: 'bypass' } : value
     }
     const key = stableKey(ns, keyOrParams)
+    let fresh = freshTtlMs
+    const markedAt = this._staleSince.get(ns)
+    if (markedAt !== undefined) {
+      const sinceMark = (now ?? Date.now()) - markedAt
+      // Past the configured fresh window every pre-mark entry is stale anyway: drop the mark.
+      if (sinceMark >= (Number(freshTtlMs) || Math.floor(ttlMs / 2))) this._staleSince.delete(ns)
+      else fresh = Math.max(1, sinceMark - 1)
+    }
     return this.cache.getOrSetSWR(key, loader, {
-      freshTtlMs,
+      freshTtlMs: fresh,
       ttlMs,
       prefixes: [PREFIX, `${PREFIX}${ns}:`],
       jitter,

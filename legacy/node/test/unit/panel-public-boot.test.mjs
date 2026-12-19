@@ -609,12 +609,57 @@ test('the panel namespace alias expires the panel-vms list cache the quota feed 
   assert.equal((await read()).cacheStatus, 'hit')
   assert.equal(builds, 1)
 
-  // `createQuotaFeed` invalidates `panel-vms` directly; every other panel writer still says `panel`,
-  // so the `panel` alias must keep covering `panel-vms` or the list would serve stale readings.
+  // Panel writers say `panel`, so the `panel` alias must keep covering `panel-vms` or the list
+  // would serve stale readings after a write.
   await dashboard.invalidateNamespace('panel-vms')
   assert.equal((await read()).cacheStatus, 'miss')
   assert.equal((await read()).cacheStatus, 'hit')
   await dashboard.invalidateNamespace('panel')
   assert.equal((await read()).cacheStatus, 'miss')
   assert.equal(builds, 3)
+})
+
+test('a quota mark serves panel-vms once stale and keeps the load in flight', async (t) => {
+  const client = new MultiTierCacheClient({ redisConfig: null, enablePubSub: false })
+  t.after(() => client.close?.())
+  const dashboard = new DashboardCache(client)
+  let builds = 0
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  const params = { ep: 'vms', scope: 'test-mark', role: 'admin', ownerUserId: null }
+  const read = (opts = {}) =>
+    dashboard.getOrSetSWRWithMeta(
+      'panel-vms',
+      params,
+      async () => {
+        builds += 1
+        const n = builds
+        if (n === 1) await gate
+        return { items: [{ id: 'vm-1', build: n }] }
+      },
+      { freshTtlMs: 5_000, ttlMs: 15_000, ...opts },
+    )
+  // A quota update lands while the first build runs: the next reader still joins that build.
+  const first = read()
+  dashboard.markNamespaceStale('panel-vms')
+  const second = read()
+  release()
+  assert.equal((await first).cacheStatus, 'miss')
+  assert.equal((await second).cacheStatus, 'hit')
+  assert.equal(builds, 1)
+  // A later mark: served once from cache as stale, rebuilt in the background, then fresh.
+  const markedAt = Date.now()
+  dashboard.markNamespaceStale('panel-vms', markedAt)
+  // The background rebuild must be stamped after the mark (not within the same millisecond).
+  await new Promise((r) => setTimeout(r, 5))
+  const stale = await read({ now: markedAt + 400 })
+  assert.equal(stale.cacheStatus, 'stale')
+  assert.equal(stale.value.items[0].build, 1)
+  for (let i = 0; i < 50 && builds < 2; i += 1) await new Promise((r) => setTimeout(r, 5))
+  const fresh = await read()
+  assert.equal(fresh.cacheStatus, 'hit')
+  assert.equal(fresh.value.items[0].build, 2)
+  assert.equal(builds, 2)
 })

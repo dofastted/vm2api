@@ -3,7 +3,7 @@
 //!
 //! Keeps, per `${projectRoot}\0${vmId}`:
 //! * a result cache (`perVmCache`, :19) — a hit younger than `cacheMs` (default
-//!   `LIVE_CREDENTIAL_CACHE_MS` = 3000, :14) is returned without probing; `cacheMs <= 0` bypasses
+//!   `LIVE_CREDENTIAL_CACHE_MS` = 6000, :14) is returned without probing; `cacheMs <= 0` bypasses
 //!   it; at most `MAX_PER_VM_CACHE_ENTRIES` = 2048 entries, a re-store moves the key to the end
 //!   and a new key past the cap evicts the oldest (`storePerVmCache`, :27);
 //! * single-flight (`perVmInflight`, :20) — a concurrent collect for the same key awaits the
@@ -25,8 +25,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// `LIVE_CREDENTIAL_CACHE_MS`.
-pub const LIVE_CREDENTIAL_CACHE_MS: f64 = 3000.0;
+/// `LIVE_CREDENTIAL_CACHE_MS`: longer than the panel's 5 s poll, so consecutive list builds
+/// share one probe round instead of re-probing every slot.
+pub const LIVE_CREDENTIAL_CACHE_MS: f64 = 6000.0;
 /// `MAX_PER_VM_CACHE_ENTRIES`.
 pub const MAX_PER_VM_CACHE_ENTRIES: usize = 2048;
 /// `collectLivePanelCredentials` default `concurrency`.
@@ -155,6 +156,14 @@ impl LiveCredCache {
             let g = self.state.lock();
             for vm in records {
                 let Some(id) = record_id(vm) else { continue };
+                // A stopped slot has no kernel to ask: probing it only waits out the timeout.
+                if vm
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("stopped"))
+                {
+                    continue;
+                }
                 let key = cache_key(project_root, &id);
                 if cache_ms > 0.0 {
                     if let Some((at, hit)) = g.cache.get(&key) {
@@ -264,4 +273,44 @@ impl LiveCredCache {
 pub fn global() -> &'static LiveCredCache {
     static CACHE: OnceLock<LiveCredCache> = OnceLock::new();
     CACHE.get_or_init(|| LiveCredCache::new(Arc::new(|| vm2_jscompat::time::now_millis() as f64)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn collect_skips_stopped_slots_and_reuses_probes_across_a_panel_poll() {
+        let now = Arc::new(parking_lot::Mutex::new(1_000_000.0));
+        let n = now.clone();
+        let cache = LiveCredCache::new(Arc::new(move || *n.lock()));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let p = probes.clone();
+        let probe: ProbeFn = Arc::new(move |_vm| {
+            p.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { (json!({"ok": true}), None) })
+        });
+        let records = [
+            json!({"id": "vm-run", "status": "running"}),
+            json!({"id": "vm-off", "status": "Stopped"}),
+        ];
+        let got = cache
+            .collect("/p", &records, LIVE_CREDENTIAL_CACHE_MS, 32, probe.clone())
+            .await;
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            1,
+            "the stopped slot is not probed"
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "vm-run");
+        // The next 5 s panel poll is served from the cache.
+        *now.lock() += 5_000.0;
+        cache
+            .collect("/p", &records, LIVE_CREDENTIAL_CACHE_MS, 32, probe)
+            .await;
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+    }
 }

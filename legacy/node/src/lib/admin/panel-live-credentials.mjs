@@ -11,7 +11,8 @@ import { slotExec } from '../vm/slot-runtime.mjs'
 import { CREDENTIAL_REFRESH_FAIL } from '../pool/availability.mjs'
 
 export const LIVE_CREDENTIAL_SKEW_MS = 5 * 60 * 1000
-export const LIVE_CREDENTIAL_CACHE_MS = 3000
+// Longer than the panel's 5 s poll, so consecutive list builds share one probe round.
+export const LIVE_CREDENTIAL_CACHE_MS = 6000
 const MIRROR_NEWER_MS = 2000
 const MAX_PER_VM_CACHE_ENTRIES = 2048
 
@@ -160,7 +161,7 @@ async function probeSingleVmCredential(projectRoot, vm, { timeoutMs, mirror }) {
 export async function collectLivePanelCredentials(
   projectRoot,
   vms = [],
-  { concurrency = 10, timeoutMs = 1200, cacheMs = LIVE_CREDENTIAL_CACHE_MS, mirror = true } = {},
+  { concurrency = 32, timeoutMs = 1200, cacheMs = LIVE_CREDENTIAL_CACHE_MS, mirror = true } = {},
 ) {
   const now = Date.now()
   const list = Array.isArray(vms) ? vms.filter((vm) => vm?.id) : []
@@ -168,6 +169,8 @@ export async function collectLivePanelCredentials(
   const stale = []
 
   for (const vm of list) {
+    // A stopped slot has no kernel to ask: probing it only waits out the timeout.
+    if (String(vm.status || '').toLowerCase() === 'stopped') continue
     const key = vmCacheKey(projectRoot, vm.id)
     if (cacheMs > 0) {
       const hit = perVmCache.get(key)

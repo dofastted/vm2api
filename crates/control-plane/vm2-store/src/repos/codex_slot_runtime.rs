@@ -111,6 +111,13 @@ fn decode_row(row: &tokio_postgres::Row) -> CodexSlotRuntimeRecord {
     }
 }
 
+const SELECT_SQL: &str = "SELECT vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type, \
+ subscription_active_until, extra_json, credits_json, reset_credits_json, \
+ window_history_json, used_5h_pct, used_7d_pct, reset_5h_at, reset_7d_at, \
+ limited_until_ms, temp_unschedulable_until_ms, temp_unschedulable_reason, \
+ refresh_error, refresh_error_at, usage_updated_at, updated_at \
+ FROM codex_slot_runtime";
+
 const CLEAR_REFRESH_ERROR_SQL: &str = "\
 UPDATE codex_slot_runtime \
 SET refresh_error = NULL, \
@@ -155,17 +162,38 @@ impl CodexSlotRuntimeRepo {
         }
         let c = self.store.db().hot().await?;
         let row = c
-            .query_opt(
-                "SELECT vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type, \
-                 subscription_active_until, extra_json, credits_json, reset_credits_json, \
-                 window_history_json, used_5h_pct, used_7d_pct, reset_5h_at, reset_7d_at, \
-                 limited_until_ms, temp_unschedulable_until_ms, temp_unschedulable_reason, \
-                 refresh_error, refresh_error_at, usage_updated_at, updated_at \
-                 FROM codex_slot_runtime WHERE vm_id = $1",
-                &[&id],
-            )
+            .query_opt(&format!("{SELECT_SQL} WHERE vm_id = $1"), &[&id])
             .await?;
         Ok(row.as_ref().map(decode_row))
+    }
+
+    /// [`Self::get`] for many slots in one statement (the VM list reads every Codex slot).
+    pub async fn list_by_ids(
+        &self,
+        vm_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, CodexSlotRuntimeRecord>> {
+        let mut ids: Vec<String> = vm_ids
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let c = self.store.db().hot().await?;
+        let rows = c
+            .query(
+                &format!("{SELECT_SQL} WHERE vm_id = ANY($1::text[])"),
+                &[&ids],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(decode_row)
+            .map(|r| (r.vm_id.clone(), r))
+            .collect())
     }
 
     pub async fn upsert(

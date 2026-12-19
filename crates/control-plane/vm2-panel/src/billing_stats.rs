@@ -2320,7 +2320,16 @@ pub struct BillingStats {
     meta: parking_lot::Mutex<(CoverageMeta, u64)>,
     inflight: parking_lot::Mutex<HashMap<String, Flight>>,
     slot_accounts: std::sync::OnceLock<SlotAccountsFn>,
+    /// Last slot → account read and when (ms): the source scans slot records and credential
+    /// files, so a burst of computes (rolling + aligned keys, `/vms` + `/gemini`) shares one read.
+    slot_accounts_cache: parking_lot::Mutex<Option<(i64, SlotAccounts)>>,
 }
+
+/// How long one slot → account read is reused.
+const SLOT_ACCOUNTS_TTL_MS: i64 = 5_000;
+
+/// A [`SlotAccountsFn`] result shared by the computes inside one TTL.
+type SlotAccounts = Arc<Vec<(String, String)>>;
 
 impl BillingStats {
     pub fn new(usage: Arc<UsageDeps>) -> Arc<Self> {
@@ -2329,7 +2338,27 @@ impl BillingStats {
             meta: parking_lot::Mutex::new((CoverageMeta::default(), 0)),
             inflight: parking_lot::Mutex::new(HashMap::new()),
             slot_accounts: std::sync::OnceLock::new(),
+            slot_accounts_cache: parking_lot::Mutex::new(None),
         })
+    }
+
+    /// The slot → account fold input, off the async workers (file I/O) and cached briefly.
+    async fn slot_accounts(&self, now: i64) -> SlotAccounts {
+        let Some(f) = self.slot_accounts.get().cloned() else {
+            return Arc::default();
+        };
+        if let Some((at, v)) = self.slot_accounts_cache.lock().as_ref()
+            && (0..SLOT_ACCOUNTS_TTL_MS).contains(&(now - at))
+        {
+            return v.clone();
+        }
+        let v = Arc::new(
+            tokio::task::spawn_blocking(move || f())
+                .await
+                .unwrap_or_default(),
+        );
+        *self.slot_accounts_cache.lock() = Some((now, v.clone()));
+        v
     }
 
     /// BILLFIX: attach the slot → account source (first call wins). Unset = Node's statements.
@@ -2339,6 +2368,7 @@ impl BillingStats {
 
     /// `invalidateBillingCache()`.
     pub fn invalidate(&self) {
+        *self.slot_accounts_cache.lock() = None;
         let mut g = self.meta.lock();
         g.0 = CoverageMeta::default();
         g.1 += 1;
@@ -2427,7 +2457,7 @@ impl BillingStats {
         let today_start = shanghai_day_start_iso(now);
         let five_h_start = iso(now - WINDOW_5H_MS);
         let seven_d_start = iso(now - WINDOW_7D_MS);
-        let slot_accounts = self.slot_accounts.get().map(|f| f()).unwrap_or_default();
+        let slot_accounts = self.slot_accounts(now).await;
         let b = Bounds {
             windows,
             today_start: &today_start,

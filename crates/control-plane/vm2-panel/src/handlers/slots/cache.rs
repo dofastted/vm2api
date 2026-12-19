@@ -5,7 +5,8 @@
 //! Each entry keeps the value *and* its serialized body bytes, so a fresh hit / 304 never
 //! re-serializes 350 slots. Fresh (≤5 s) → served; stale (≤15 s) → served and one background
 //! refresh per key; older or missing → loaded once per key (single-flight). A write to any slot
-//! (`invalidate`) drops every entry, like Node's `invalidateNamespaces(['panel', ...])`.
+//! (`invalidate`) drops every entry, like Node's `invalidateNamespaces(['panel', ...])`; a passive
+//! quota update (`mark_stale`) only ages the entries past fresh.
 
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -202,6 +203,19 @@ impl ListCache {
         g.generation += 1;
     }
 
+    /// A soft change (a passive quota window moved): every entry turns stale so the next read
+    /// serves it once and refreshes in the background. Unlike [`ListCache::invalidate`] it keeps
+    /// loads in flight (and lets them store their result): the quota feed fires many times a
+    /// minute, and dropping the in-flight load turned every poll into a fresh, serial rebuild.
+    pub fn mark_stale(&self) {
+        let stale_at = (self.clock)() - FRESH_MS - 1;
+        let mut g = self.inner.lock();
+        for s in g.map.values_mut() {
+            // Only ever age an entry: one already stale keeps its (older) time and expiry.
+            s.at = s.at.min(stale_at);
+        }
+    }
+
     fn spawn_load(self: &Arc<Self>, key: &str, load: LoadFut) -> Shared {
         use futures_util::FutureExt;
         let this = self.clone();
@@ -306,5 +320,120 @@ impl ListCache {
                 Ok((built, if bypass { "bypass" } else { "miss" }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    fn cache() -> (Arc<ListCache>, Arc<AtomicI64>) {
+        let clock = Arc::new(AtomicI64::new(1_000_000));
+        let c = clock.clone();
+        (
+            Arc::new(ListCache::new(Arc::new(move || c.load(Ordering::SeqCst)))),
+            clock,
+        )
+    }
+
+    fn counting(loads: &Arc<AtomicUsize>, gate: Option<Arc<tokio::sync::Notify>>) -> LoadFut {
+        let loads = loads.clone();
+        Box::pin(async move {
+            if let Some(g) = gate {
+                g.notified().await;
+            }
+            let n = loads.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(json!({ "n": n }))
+        })
+    }
+
+    #[tokio::test]
+    async fn mark_stale_keeps_the_inflight_load_and_lets_it_store() {
+        let (c, _clock) = cache();
+        let loads = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (l, g) = (loads.clone(), gate.clone());
+        let c1 = c.clone();
+        let first =
+            tokio::spawn(async move { c1.get_or_load("k", false, || counting(&l, Some(g))).await });
+        tokio::task::yield_now().await;
+        // A quota update lands while the first load runs: it must not orphan the load.
+        c.mark_stale();
+        let (l2, g2) = (loads.clone(), gate.clone());
+        let c2 = c.clone();
+        let second =
+            tokio::spawn(
+                async move { c2.get_or_load("k", false, || counting(&l2, Some(g2))).await },
+            );
+        tokio::task::yield_now().await;
+        gate.notify_waiters();
+        let (a, sa) = first.await.unwrap().unwrap();
+        let (b, sb) = second.await.unwrap().unwrap();
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            1,
+            "the second read joined the first load"
+        );
+        assert_eq!((sa, sb), ("miss", "hit"));
+        assert_eq!(a.etag, b.etag);
+        // ... and its result was stored.
+        let (_, s) = c
+            .get_or_load("k", false, || counting(&loads, None))
+            .await
+            .unwrap();
+        assert_eq!(s, "hit");
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn mark_stale_serves_the_entry_once_and_refreshes_in_background() {
+        let (c, clock) = cache();
+        let loads = Arc::new(AtomicUsize::new(0));
+        c.get_or_load("k", false, || counting(&loads, None))
+            .await
+            .unwrap();
+        c.mark_stale();
+        let (b, s) = c
+            .get_or_load("k", false, || counting(&loads, None))
+            .await
+            .unwrap();
+        assert_eq!(s, "stale");
+        assert_eq!(b.value["n"], json!(1));
+        for _ in 0..50 {
+            if loads.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let (fresh, s) = c
+            .get_or_load("k", false, || counting(&loads, None))
+            .await
+            .unwrap();
+        assert_eq!((s, fresh.value["n"].clone()), ("hit", json!(2)));
+        // Marking never extends an entry's life: an expired entry stays expired.
+        clock.fetch_add(TTL_MS + 1, Ordering::SeqCst);
+        c.mark_stale();
+        let (_, s) = c
+            .get_or_load("k", false, || counting(&loads, None))
+            .await
+            .unwrap();
+        assert_eq!(s, "miss");
+    }
+
+    #[tokio::test]
+    async fn invalidate_still_drops_entries_and_inflight_results() {
+        let (c, _clock) = cache();
+        let loads = Arc::new(AtomicUsize::new(0));
+        c.get_or_load("k", false, || counting(&loads, None))
+            .await
+            .unwrap();
+        c.invalidate();
+        let (_, s) = c
+            .get_or_load("k", false, || counting(&loads, None))
+            .await
+            .unwrap();
+        assert_eq!(s, "miss");
     }
 }
