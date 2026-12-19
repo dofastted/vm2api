@@ -247,6 +247,22 @@ impl SampleOrder {
     }
 }
 
+/// Where a node's quota field came from. A restart / promotion seed re-enters committed readings;
+/// at an equal sample time this decides whether it replaces the held value (#4680 review P1-3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuotaOrigin {
+    /// An official probe or control-plane copy (what a cold start would pick on a tie is the
+    /// committed reading, so a seed replaces it).
+    #[default]
+    Copy,
+    /// A passive frame this node took itself (`gen`, the node's frame counter), not yet known to
+    /// be committed.
+    Local(u64),
+    /// The committed runtime row at revision `rev` (or a local frame acknowledged as committed
+    /// in it).
+    Row(u64),
+}
+
 /// High-water mark of a skewed producer. Replaying any earlier future stamp cannot
 /// move the comparison clock forward, even if another future stamp intervened.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]

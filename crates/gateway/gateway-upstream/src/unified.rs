@@ -2081,16 +2081,18 @@ impl FailoverRunner {
                         }
                     }
                     let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
-                    let _ = apply_upstream_response_telemetry(
-                        self.engine(),
-                        node.node_key.clone(),
-                        up_status,
-                        &up_headers,
-                        Some(&err_text),
-                    );
                     if target_channel == TargetChannel::CodexOAuth {
-                        self.record_codex_runtime_response(
+                        self.apply_codex_response(
+                            node.node_key.clone(),
                             node.node_id.as_str(),
+                            up_status,
+                            &up_headers,
+                            Some(&err_text),
+                        );
+                    } else {
+                        let _ = apply_upstream_response_telemetry(
+                            self.engine(),
+                            node.node_key.clone(),
                             up_status,
                             &up_headers,
                             Some(&err_text),
@@ -2921,16 +2923,18 @@ impl FailoverRunner {
                     return Ok(UnifiedExecutionOutcome::Immediate(resp));
                 }
 
-                let _ = apply_upstream_response_telemetry(
-                    self.engine(),
-                    node.node_key.clone(),
-                    up_status,
-                    &up_headers,
-                    None,
-                );
                 if target_channel == TargetChannel::CodexOAuth {
-                    self.record_codex_runtime_response(
+                    self.apply_codex_response(
+                        node.node_key.clone(),
                         node.node_id.as_str(),
+                        up_status,
+                        &up_headers,
+                        None,
+                    );
+                } else {
+                    let _ = apply_upstream_response_telemetry(
+                        self.engine(),
+                        node.node_key.clone(),
                         up_status,
                         &up_headers,
                         None,

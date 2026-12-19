@@ -148,7 +148,10 @@ pub(super) async fn merge_row(pg: Option<&vm2_store::Store>, row: &mut Row, merg
             .await
             .unwrap()
             .into_parts();
-    } else if let Some(saved) = merge(row.clone()) {
+    } else if let Some(mut saved) = merge(row.clone()) {
+        // The revision `merge_with` stamps under the lock.
+        let rev = vm2_store::repos::codex_slot_runtime::row_revision(row.as_ref()) + 1;
+        vm2_store::repos::codex_slot_runtime::set_row_revision(&mut saved, rev);
         *row = Some(saved);
     }
 }

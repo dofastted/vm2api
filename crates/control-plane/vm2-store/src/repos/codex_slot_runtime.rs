@@ -239,6 +239,29 @@ ON CONFLICT (vm_id) DO UPDATE SET \
   updated_at = EXCLUDED.updated_at \
 WHERE codex_slot_runtime.updated_at <= EXCLUDED.updated_at";
 
+/// The `extra_json` key of a row's commit revision: every locked merge ([`CodexSlotRuntimeRepo::merge_with`])
+/// writes the revision it read plus one, so two committed readings of the same sample time are
+/// ordered (#4680 review P1-2 / P1-3). Same literal as
+/// `vm2_schedcfg::codex_quota_record::ROW_REVISION_KEY`.
+pub const ROW_REVISION_KEY: &str = "codex_row_rev";
+
+/// The commit revision of `row` (`0` without a row or for a row written before revisions).
+pub fn row_revision(row: Option<&CodexSlotRuntimeRecord>) -> u64 {
+    row.and_then(|r| r.extra.get(ROW_REVISION_KEY))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// Stamp the revision a merge commits.
+pub fn set_row_revision(row: &mut CodexSlotRuntimeRecord, revision: u64) {
+    if !row.extra.is_object() {
+        row.extra = Value::Object(Map::new());
+    }
+    if let Some(extra) = row.extra.as_object_mut() {
+        extra.insert(ROW_REVISION_KEY.to_owned(), Value::from(revision));
+    }
+}
+
 fn resolve_refresh_error_at_iso(at_iso: &str, fallback: impl FnOnce() -> String) -> String {
     let trimmed = at_iso.trim();
     if trimmed.is_empty() {
@@ -475,11 +498,14 @@ impl CodexSlotRuntimeRepo {
                 &[&id],
             )
             .await?;
-        let Some(mut next) = merge(row.as_ref().map(decode_row)) else {
+        let held = row.as_ref().map(decode_row);
+        let revision = row_revision(held.as_ref());
+        let Some(mut next) = merge(held) else {
             tx.rollback().await?;
             return Ok(Committed::new(None, super::Invalidation::none()));
         };
         next.vm_id = id.to_owned();
+        set_row_revision(&mut next, revision + 1);
         let saved = write_row(&tx, UPSERT_LOCKED_SQL, &next, || self.store.now_iso()).await?;
         tx.commit().await?;
         Ok(committed(Some(saved), &["codex_slot_runtime"]))
