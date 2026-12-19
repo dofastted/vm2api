@@ -583,6 +583,18 @@ fn to_iso(ms: Js<'_>) -> Value {
     iso_millis(x.min(8.64e15)).map_or(Value::Null, Value::String)
 }
 
+fn set_refresh_error(
+    next: &mut Map<String, Value>,
+    next_codex: &mut Map<String, Value>,
+    err: &Value,
+    at: Js<'_>,
+) {
+    js_set(next, "refresh_error", err.clone());
+    js_set(next_codex, "refresh_error", err.clone());
+    let at = truthy_or_null(crate::js::or(at, next_codex.get("refresh_error_at")));
+    js_set(next_codex, "refresh_error_at", at);
+}
+
 /// `mergeCodexRuntimeIntoVm(vm, rt)` (pool/codex-runtime-store.mjs:129): the pure overlay of the
 /// live `codex_slot_runtime` record (see [`build_codex_node`] for its shape) onto a raw record or a
 /// `summarizeVm()` summary. `now` is the clock `buildCodexUsageView` reads (`Date.now()` in Node).
@@ -639,13 +651,26 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
             row.get("chatgpt_account_id").and_then(Value::as_str),
         )
     });
+    let own_error =
+        codex_quota_record::refresh_error_owned(owner.as_deref(), rt.get("extra"), r.is_some())
+            .then(|| prop(Some(rt), "refresh_error").filter(|x| truthy(Some(x))))
+            .flatten()
+            .map(|err| (err, prop(Some(rt), "refresh_error_at")));
     if r.is_none()
         && rt
             .pointer("/extra/codex_quota_account")
             .and_then(Value::as_str)
             != owner.as_deref()
     {
-        return vm.clone();
+        // No quota or metadata of this account, but its own refresh error still shows.
+        let Some((err, at)) = own_error else {
+            return vm.clone();
+        };
+        let mut next = js_spread(Some(vm));
+        let mut next_codex = js_spread(prop(Some(vm), "codex"));
+        set_refresh_error(&mut next, &mut next_codex, err, at);
+        js_set(&mut next, "codex", Value::Object(next_codex));
+        return Value::Object(next);
     }
     let v = Some(vm);
     let picked = newest_codex_reading(vm, Some(rt), now as u64);
@@ -738,14 +763,8 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
     let mut next = js_spread(v);
     js_set(&mut next, "codex", Value::Null);
 
-    if let Some(err) = prop(r, "refresh_error").filter(|x| truthy(Some(x))) {
-        js_set(&mut next, "refresh_error", err.clone());
-        js_set(&mut next_codex, "refresh_error", err.clone());
-        let at = truthy_or_null(crate::js::or(
-            prop(r, "refresh_error_at"),
-            next_codex.get("refresh_error_at"),
-        ));
-        js_set(&mut next_codex, "refresh_error_at", at);
+    if let Some((err, at)) = own_error {
+        set_refresh_error(&mut next, &mut next_codex, err, at);
     } else if r.is_some() {
         js_delete(&mut next, "refresh_error");
         js_delete(&mut next_codex, "refresh_error");

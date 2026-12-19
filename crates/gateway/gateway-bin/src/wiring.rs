@@ -2186,15 +2186,20 @@ pub(crate) fn build_codex_runtime_persist_hook(
 #[cfg(test)]
 pub(crate) mod quota_pg_tests;
 
+/// `account` is the account key (`account_session_key`) whose refresh token produced `reason`.
 pub(crate) async fn persist_refresh_result(
     store: vm2_store::Store,
     vm_id: String,
     reason: Option<String>,
     at: String,
+    account: Option<String>,
 ) {
     let repo = store.codex_slot_runtime();
     let result = match reason {
-        Some(code) => repo.set_refresh_error(&vm_id, &code, &at).await,
+        Some(code) => {
+            repo.set_refresh_error(&vm_id, &code, &at, account.as_deref())
+                .await
+        }
         None => repo.clear_refresh_error(&vm_id, &at).await,
     };
     match result {
@@ -2522,11 +2527,29 @@ impl CodexPerSlotRefresher {
 
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
             if let Some(ref store) = self.vm2_store {
+                // The refresh token that failed is the credential file's first account, read
+                // under the slot lock above.
+                let account = accounts
+                    .first()
+                    .and_then(|a| a.get("chatgpt_account_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        self.runtime_view
+                            .get_vm(vm_id)
+                            .and_then(|vm| vm.account_id.as_deref().map(str::to_owned))
+                    })
+                    .and_then(|id| {
+                        vm2_schedcfg::codex::codex_chatgpt_account_session_key(
+                            &serde_json::json!({"codex": {"chatgpt_account_id": id}}),
+                        )
+                    });
                 tokio::spawn(persist_refresh_result(
                     store.clone(),
                     vm_id.to_owned(),
                     Some(reason.to_string()),
                     store.now_iso(),
+                    account,
                 ));
             }
             return CodexAccessRefreshOutcome::GrantDead { reason };
@@ -2631,6 +2654,7 @@ impl CodexPerSlotRefresher {
                 vm_id.to_owned(),
                 None,
                 store.now_iso(),
+                None,
             ));
         }
 

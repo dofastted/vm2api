@@ -24,6 +24,25 @@ use vm2_core::jscompat_local::time::iso_millis;
 /// The extra key holding the account key of the stored windows.
 pub const ACCOUNT_KEY: &str = "codex_quota_account";
 pub const CREDITS_FUTURE_KEY: &str = "codex_credits_future";
+/// The runtime-row extra key naming the account a refresh error belongs to (written next to the
+/// error by `codex_slot_runtime::set_refresh_error`).
+pub const REFRESH_ERROR_ACCOUNT_KEY: &str = "codex_refresh_error_account";
+
+/// Whether the runtime row's refresh error is the slot owner's. An error recorded with its
+/// account shows only to that account; a legacy error without one follows the row's metadata.
+pub fn refresh_error_owned(
+    owner: Option<&str>,
+    extra: Option<&Value>,
+    metadata_matches: bool,
+) -> bool {
+    match extra
+        .and_then(|e| e.get(REFRESH_ERROR_ACCOUNT_KEY))
+        .and_then(Value::as_str)
+    {
+        Some(account) => owner.is_none_or(|o| o == account),
+        None => metadata_matches,
+    }
+}
 
 /// A stored or incoming field value: a window reading, or the credits object.
 #[derive(Clone, Debug, PartialEq)]

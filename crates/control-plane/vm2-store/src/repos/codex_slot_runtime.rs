@@ -193,12 +193,24 @@ WHERE vm_id = $1 \
   AND updated_at <= $2 \
   AND (refresh_error_at IS NULL OR refresh_error_at <= $2)";
 
+/// The `extra_json` key naming the account (`account_session_key`) a refresh error belongs to.
+/// Same literal as `vm2_schedcfg::codex_quota_record::REFRESH_ERROR_ACCOUNT_KEY`.
+pub const REFRESH_ERROR_ACCOUNT_KEY: &str = "codex_refresh_error_account";
+
+// The owner is recorded next to the error in the same statement, so the error and its account
+// can never be paired with another write. A malformed legacy `extra_json` is replaced.
 const SET_REFRESH_ERROR_SQL: &str = "\
-INSERT INTO codex_slot_runtime (vm_id, refresh_error, refresh_error_at, updated_at) \
-VALUES ($1, $2, $3, $3) \
+INSERT INTO codex_slot_runtime (vm_id, refresh_error, refresh_error_at, updated_at, extra_json) \
+VALUES ($1, $2, $3, $3, \
+  jsonb_strip_nulls(jsonb_build_object('codex_refresh_error_account', $4::text))::text) \
 ON CONFLICT (vm_id) DO UPDATE SET \
   refresh_error = EXCLUDED.refresh_error, \
   refresh_error_at = EXCLUDED.refresh_error_at, \
+  extra_json = CASE \
+    WHEN NOT pg_input_is_valid(codex_slot_runtime.extra_json, 'jsonb') THEN EXCLUDED.extra_json \
+    WHEN jsonb_typeof(codex_slot_runtime.extra_json::jsonb) <> 'object' THEN EXCLUDED.extra_json \
+    ELSE ((codex_slot_runtime.extra_json::jsonb - 'codex_refresh_error_account') \
+      || EXCLUDED.extra_json::jsonb)::text END, \
   updated_at = EXCLUDED.updated_at \
 WHERE codex_slot_runtime.updated_at <= EXCLUDED.updated_at";
 
@@ -441,11 +453,14 @@ impl CodexSlotRuntimeRepo {
         Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
     }
 
+    /// Record a refresh error of the account `account` (its `account_session_key`; `None` when
+    /// the writer does not know it). Readers show the error only to that account.
     pub async fn set_refresh_error(
         &self,
         vm_id: &str,
         code: &str,
         at_iso: &str,
+        account: Option<&str>,
     ) -> Result<Committed<bool>> {
         let id = vm_id.trim();
         let err_code = code.trim();
@@ -455,7 +470,7 @@ impl CodexSlotRuntimeRepo {
         let at_val = resolve_refresh_error_at_iso(at_iso, || self.store.now_iso());
         let c = self.store.db().write().await?;
         let n = c
-            .execute(SET_REFRESH_ERROR_SQL, &[&id, &err_code, &at_val])
+            .execute(SET_REFRESH_ERROR_SQL, &[&id, &err_code, &at_val, &account])
             .await?;
         Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
     }

@@ -116,6 +116,7 @@ async fn refresh_result_preserves_concurrent_quota() {
             id.to_owned(),
             error.clone(),
             store.now_iso(),
+            None,
         ));
         wait_for_blocked_writer(&tx).await;
         tx.commit().await.unwrap();
@@ -170,4 +171,78 @@ async fn passive_comparison_clock_follows_lock_wait() {
     task.await.unwrap();
     let row = repo.get(id).await.unwrap().unwrap();
     assert_eq!(row.used_5h_pct, Some(100.0));
+}
+
+/// #4663 review P2-1: the refresh error is stored with its account, next to the row's other
+/// extra keys; a malformed legacy `extra_json` does not fail the write.
+#[tokio::test]
+#[ignore = "requires isolated QUOTA_TEST_DATABASE_URL"]
+async fn refresh_error_records_its_account() {
+    let store = isolated_store().await;
+    let repo = store.codex_slot_runtime();
+    let id = "fake-refresh-owner";
+    let _ = repo.delete(id).await.unwrap().into_parts();
+    let row = CodexSlotRuntimeRecord {
+        vm_id: id.to_owned(),
+        extra: serde_json::json!({"codex_quota_account": "openai:fake-b"}),
+        used_5h_pct: Some(30.0),
+        updated_at: "2027-01-15T08:00:00.000Z".into(),
+        ..Default::default()
+    };
+    let _ = repo
+        .merge_with(id, |_| Some(row))
+        .await
+        .unwrap()
+        .into_parts();
+    for (account, at) in [
+        (Some("openai:fake-a"), "2027-01-15T08:00:01.000Z"),
+        (None, "2027-01-15T08:00:02.000Z"),
+    ] {
+        persist_refresh_result(
+            store.clone(),
+            id.into(),
+            Some("oauth_revoked".into()),
+            at.into(),
+            account.map(str::to_owned),
+        )
+        .await;
+        let saved = repo.get(id).await.unwrap().unwrap();
+        assert_eq!(saved.extra["codex_quota_account"], "openai:fake-b");
+        assert_eq!(
+            saved
+                .extra
+                .get("codex_refresh_error_account")
+                .and_then(serde_json::Value::as_str),
+            account
+        );
+        assert_eq!(
+            (saved.refresh_error.as_deref(), saved.used_5h_pct),
+            (Some("oauth_revoked"), Some(30.0))
+        );
+    }
+    store
+        .db()
+        .write()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE codex_slot_runtime SET extra_json = 'not json' WHERE vm_id = $1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    persist_refresh_result(
+        store.clone(),
+        id.into(),
+        Some("oauth_revoked".into()),
+        "2027-01-15T08:00:03.000Z".into(),
+        Some("openai:fake-a".into()),
+    )
+    .await;
+    let saved = repo.get(id).await.unwrap().unwrap();
+    assert_eq!(
+        saved.extra,
+        serde_json::json!({"codex_refresh_error_account": "openai:fake-a"})
+    );
+    let _ = repo.delete(id).await.unwrap().into_parts();
 }

@@ -65,6 +65,8 @@ enum Event {
     Limited,
     RefreshError,
     Switch,
+    /// Back to the account before the last `Switch` (B→A→B); the interim account wrote nothing.
+    SwitchBack,
     SwitchParked,
     OldFrame,
     Future,
@@ -175,6 +177,11 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
     let mut row: Option<CodexSlotRuntimeRecord> = None;
     let mut log = Vec::new();
     let mut disk_log = Vec::new();
+    // The previous tenure's history, and whether the current account has written since.
+    let mut stashed = None;
+    let mut tenure_writes = false;
+    // The account a refresh error was last recorded for in the current row, if any.
+    let mut error_owner: Option<String> = None;
     let mut previous = codex_vm_with_account("fake-previous");
     let mut now = CLOCK_T0;
     let mut future_base = CLOCK_T0;
@@ -356,13 +363,16 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
                 disk_log.push((at, now, false, values));
             }
             RefreshError => {
-                let error = Some("fake-grant-error".to_owned());
+                let error = Some("oauth_revoked".to_owned());
+                let account = vm2_schedcfg::codex::codex_chatgpt_account_session_key(&vm);
+                error_owner = account.clone();
                 if let Some(store) = pg {
                     crate::wiring::persist_refresh_result(
                         store.clone(),
                         "vm-test".into(),
                         error,
                         iso(now),
+                        account,
                     )
                     .await;
                     assert_eq!(
@@ -376,13 +386,37 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
                         Some(iso(now))
                     );
                 } else {
+                    // The statement `set_refresh_error` runs, on the in-memory row.
                     let saved = row.get_or_insert_with(Default::default);
                     saved.refresh_error = error;
                     saved.refresh_error_at = Some(iso(now));
                     saved.updated_at = iso(now);
+                    if !saved.extra.is_object() {
+                        saved.extra = json!({});
+                    }
+                    saved.extra["codex_refresh_error_account"] = json!(account);
                 }
             }
+            SwitchBack => {
+                let (id, back_log, back_disk_log) = stashed.take().expect("a Switch preceded");
+                assert!(
+                    !tenure_writes,
+                    "the model restores a tenure nothing overwrote"
+                );
+                previous = vm.clone();
+                vm["codex"]["chatgpt_account_id"] = id;
+                write_vm(&root, &vm);
+                (log, disk_log) = (back_log, back_disk_log);
+            }
             Switch | SwitchParked => {
+                stashed = matches!(event, Switch).then(|| {
+                    (
+                        vm["codex"]["chatgpt_account_id"].clone(),
+                        log.clone(),
+                        disk_log.clone(),
+                    )
+                });
+                tenure_writes = false;
                 previous = vm.clone();
                 if matches!(event, SwitchParked) {
                     merge_row(pg, &mut row, |held| {
@@ -409,6 +443,18 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         let passive = matches!(
             event,
             Passive | TiedPassive | TiedCreditFrame | Reset | Custom | TwoStreams | StreamWeekly
+        );
+        tenure_writes |= !matches!(
+            event,
+            RefreshError
+                | Switch
+                | SwitchBack
+                | SwitchParked
+                | OldFrame
+                | Restart
+                | Promotion
+                | Tick
+                | StandbyBoot
         );
         log.push((at, now, passive, values));
         let expected = replay(&log);
@@ -451,7 +497,7 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         } else {
             assert_eq!(expected, [None; 5], "{context} missing row");
         }
-        if matches!(event, Restart | Switch | SwitchParked) {
+        if matches!(event, Restart | Switch | SwitchBack | SwitchParked) {
             let (boot, boot_clock) = boot_codex_engine_from_records(&vm, persisted.as_ref());
             (engine, clock) = (Arc::new(boot), boot_clock);
             clock.set(now);
@@ -467,13 +513,28 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         }
         if matches!(
             event,
-            Restart | Switch | SwitchParked | Promotion | StandbyBoot
+            Restart | Switch | SwitchBack | SwitchParked | Promotion | StandbyBoot
         ) {
             (standby, standby_clock) = boot_standby(&vm, persisted.as_ref(), now);
         }
         let view =
             vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, persisted.as_ref(), now as f64);
         check_view(&view, None, now, expected, &format!("{context} merged VM"));
+        // A refresh error shows to the account it was recorded for, and only to it; the usage
+        // monitor skips exactly those slots.
+        if matches!(event, RefreshError | SwitchBack) {
+            let owner = vm2_schedcfg::codex::codex_chatgpt_account_session_key(&vm);
+            let shown = view.pointer("/refresh_error").is_some_and(|e| !e.is_null());
+            assert_eq!(shown, error_owner == owner, "{context} refresh error owner");
+            let mut target = view.clone();
+            target["has_refresh"] = json!(true);
+            target["proxy"] = json!({"id": "px-local"});
+            assert_eq!(
+                vm2_oauth::usage_monitor::is_usage_probe_target(&target, false),
+                !shown,
+                "{context} usage probe target"
+            );
+        }
         if matches!(event, SwitchParked) || (i > 0 && matches!(events[i - 1], SwitchParked)) {
             control_plane_tick(&engine, &vm, persisted.as_ref());
             assert!(
@@ -579,6 +640,27 @@ async fn database() -> Option<vm2_store::Store> {
     } else {
         None
     }
+}
+
+/// #4663 review P2-1: a refresh error of an empty row's account, then B's row, a switch to A, A's
+/// `oauth_revoked` and the switch back to B (B→A→B).
+#[tokio::test]
+async fn review_refresh_owner() {
+    let _guard = PG_SLOT.lock().await;
+    run(
+        10009,
+        &[
+            RefreshError,
+            Opening,
+            Switch,
+            RefreshError,
+            SwitchBack,
+            Restart,
+            Promotion,
+        ],
+        database().await.as_ref(),
+    )
+    .await;
 }
 
 /// #4663 review P1-2: the standby seeded the probe's spendable credits; the leader then took a
@@ -905,6 +987,7 @@ async fn deterministic_quota_interleavings() {
                 FutureSample(0, true),
             ]);
             events.extend([CreditProbe, StandbyBoot, TiedCreditFrame, Tick, Promotion]);
+            events.extend([Switch, RefreshError, SwitchBack, Restart]);
             events.extend_from_slice(&block[split..]);
         }
         run(seed, &events, pg.as_ref()).await;

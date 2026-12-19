@@ -1422,7 +1422,8 @@ pub(crate) fn persist_probe_answer_for_test(
 /// from older mixed rows without transferring the previous owner's limits or errors.
 pub(crate) fn prepare_codex_runtime_row(row: &mut CodexSlotRuntimeRecord, owner: Option<&str>) {
     use vm2_schedcfg::codex_quota_record::{
-        ACCOUNT_KEY, identify_runtime_extra, is_window_key, runtime_metadata_matches,
+        ACCOUNT_KEY, REFRESH_ERROR_ACCOUNT_KEY, identify_runtime_extra, is_window_key,
+        runtime_metadata_matches,
     };
     if !row.extra.is_object() {
         row.extra = json!({});
@@ -1438,6 +1439,12 @@ pub(crate) fn prepare_codex_runtime_row(row: &mut CodexSlotRuntimeRecord, owner:
         extra: json!({}),
         ..Default::default()
     };
+    // An error recorded for this very account stays with it.
+    let own_error = row.extra[REFRESH_ERROR_ACCOUNT_KEY].as_str() == owner;
+    if own_error {
+        clean.refresh_error = row.refresh_error.take();
+        clean.refresh_error_at = row.refresh_error_at.take();
+    }
     if row.extra[ACCOUNT_KEY].as_str() == owner {
         if let Some(extra) = row.extra.as_object_mut() {
             extra.retain(|key, _| is_window_key(key));
@@ -1448,6 +1455,9 @@ pub(crate) fn prepare_codex_runtime_row(row: &mut CodexSlotRuntimeRecord, owner:
         clean.used_7d_pct = row.used_7d_pct;
         clean.reset_5h_at = row.reset_5h_at.take();
         clean.reset_7d_at = row.reset_7d_at.take();
+    }
+    if own_error {
+        clean.extra[REFRESH_ERROR_ACCOUNT_KEY] = json!(owner);
     }
     *row = clean;
 }
@@ -1655,10 +1665,19 @@ async fn persist_quota_snapshot_and_runtime(
     cp.notify_topology_resync("openai_quota_updated", &["codex_slot_runtime", "vms"]);
 }
 
+/// The account key (`account_session_key`) of a vm.json record's ChatGPT account.
+pub(crate) fn codex_record_account(rec: &JsObject) -> Option<String> {
+    vm2_schedcfg::codex::codex_chatgpt_account_session_key(&json!({
+        "codex": rec.get("codex").map(to_serde).unwrap_or(Value::Null)
+    }))
+}
+
 async fn mark_refresh_error(cp: &CpRoutesState, vm_id: &str, code: &str) {
     let now_iso = CpRoutesState::now_iso();
     let is_revoked = code == "oauth_revoked";
+    let mut account = None;
     let _ = cp.vm_store.patch(vm_id, |rec| {
+        account = codex_record_account(rec);
         rec.set("refresh_error", JsValue::String(code.to_owned()));
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),
@@ -1691,7 +1710,7 @@ async fn mark_refresh_error(cp: &CpRoutesState, vm_id: &str, code: &str) {
     match cp
         .vm2_store
         .codex_slot_runtime()
-        .set_refresh_error(vm_id, code, &now_iso)
+        .set_refresh_error(vm_id, code, &now_iso, account.as_deref())
         .await
     {
         Ok(committed) => {
