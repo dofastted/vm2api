@@ -1,6 +1,6 @@
 use super::AccumulatedBillingDelta;
 use crate::error::StoreError;
-use crate::models::{ApiKeyAuthRecord, WindowQuotaState};
+use crate::models::{ApiKeyAuthRecord, KeyMode, WindowQuotaState};
 use compact_str::CompactString;
 use scheduler_proto::PoolId;
 use std::collections::BTreeMap;
@@ -83,7 +83,9 @@ const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     k.key_suffix,
     k.created_at,
     k.last_used_at,
-    COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted')
+    COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted'),
+    CASE WHEN to_jsonb(k) ? 'key_mode' THEN to_jsonb(k) ->> 'key_mode' ELSE 'standard' END,
+    to_jsonb(k) ->> 'image_billing'
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -133,7 +135,9 @@ const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
     k.key_suffix,
     k.created_at,
     k.last_used_at,
-    COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted')
+    COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted'),
+    CASE WHEN to_jsonb(k) ? 'key_mode' THEN to_jsonb(k) ->> 'key_mode' ELSE 'standard' END,
+    to_jsonb(k) ->> 'image_billing'
  FROM api_keys k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
@@ -179,9 +183,18 @@ pub(super) async fn load_api_key_pg_with_client(
         return Ok(None);
     };
 
+    let invalid_policy = || StoreError::Database("Invalid API key capability policy".into());
+    let key_mode = match row.get::<_, Option<String>>(43).as_deref() {
+        Some("standard") => KeyMode::Standard,
+        Some("image_only") => KeyMode::ImageOnly,
+        _ => return Err(invalid_policy()),
+    };
     let user_id: Option<String> = row.get(2);
     let owner_status: Option<String> = row.get(26);
     if user_id.is_some() && owner_status.as_deref() != Some("active") {
+        if key_mode == KeyMode::ImageOnly {
+            return Err(invalid_policy());
+        }
         return Ok(None);
     }
 
@@ -265,6 +278,17 @@ pub(super) async fn load_api_key_pg_with_client(
         .filter(|s| s == "untrusted")
         .unwrap_or_else(|| "trusted".to_owned());
 
+    let image_billing = row
+        .get::<_, Option<String>>(44)
+        .map(|raw| serde_json::from_str(&raw).map_err(|_| invalid_policy()))
+        .transpose()?;
+    let allowed_models = match key_mode {
+        KeyMode::Standard => parse_string_list(Some(&allowed_models_raw)),
+        KeyMode::ImageOnly => {
+            serde_json::from_str(&allowed_models_raw).map_err(|_| invalid_policy())?
+        }
+    };
+
     let mut allowed_pool_ids: Vec<PoolId> = Vec::new();
     let mut default_binding_pool_id: Option<String> = None;
     if let Ok(pool_stmt) = client.prepare_cached(LOAD_API_KEY_POOLS_PG_SQL).await {
@@ -272,6 +296,11 @@ pub(super) async fn load_api_key_pg_with_client(
             for pr in pool_rows {
                 let pid: String = pr.get(0);
                 let is_def: i32 = pr.get(1);
+                if key_mode == KeyMode::ImageOnly
+                    && (pid.trim().is_empty() || (is_def != 0 && default_binding_pool_id.is_some()))
+                {
+                    return Err(invalid_policy());
+                }
                 if !pid.is_empty() {
                     if is_def != 0 && default_binding_pool_id.is_none() {
                         default_binding_pool_id = Some(pid.clone());
@@ -280,6 +309,11 @@ pub(super) async fn load_api_key_pg_with_client(
                 }
             }
         }
+    }
+    if key_mode == KeyMode::ImageOnly
+        && (db_default_pool_id.is_none() || db_default_pool_id != default_binding_pool_id)
+    {
+        return Err(invalid_policy());
     }
     let effective_vm_pool_id = if group_type.trim().eq_ignore_ascii_case("gemini") {
         None
@@ -378,7 +412,9 @@ pub(super) async fn load_api_key_pg_with_client(
         None
     };
 
-    Ok(Some(ApiKeyAuthRecord {
+    let record = ApiKeyAuthRecord {
+        key_mode,
+        image_billing,
         id: CompactString::from(id),
         key_hash: CompactString::from(key_hash),
         owner_id: user_id.map(CompactString::from),
@@ -386,7 +422,7 @@ pub(super) async fn load_api_key_pg_with_client(
         status: CompactString::from(status),
         allowed_vms: parse_string_list(Some(&allowed_vms_raw)),
         allowed_pool_ids,
-        allowed_models: parse_string_list(Some(&allowed_models_raw)),
+        allowed_models,
         tier_policy: Some(tier_policy),
         rate_multiplier,
         quota_limit: positive_limit(quota),
@@ -421,7 +457,11 @@ pub(super) async fn load_api_key_pg_with_client(
         key_suffix,
         created_at,
         last_used_at,
-    }))
+    };
+    if !record.valid_key_policy() {
+        return Err(invalid_policy());
+    }
+    Ok(Some(record))
 }
 
 // 1:1 parity with `src/lib/admin/api-keys.mjs` `_applyUsageBatchToPg`, hardened with per-op
