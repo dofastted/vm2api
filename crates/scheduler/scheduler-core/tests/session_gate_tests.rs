@@ -2289,3 +2289,50 @@ async fn distinct_api_keys_sharing_same_session_id_do_not_collide_in_gate_or_sti
     release_ok_lease(&engine, lease_b2.lease_id);
     assert_eq!(engine.health().active_session_gates, 0);
 }
+
+#[tokio::test]
+async fn claude_tool_continuation_waits_for_long_holder_past_session_queue_timeout() {
+    let engine = build_two_node_engine();
+    resync_pool(&engine, 2, |p| {
+        p.session_queue_timeout_ms = 80;
+        p.session_overflow_policy = SessionOverflowPolicy::Strict;
+    });
+
+    // Claude tool_result continuation waits for its in-flight long turn instead of 429.
+    let sid = "550e8400-e29b-41d4-a716-446655440901";
+    let mut holder_req = make_req("req_tc_holder", "pool_1", ModelFamily::Claude, sid);
+    holder_req.min_config_version = 2;
+    let holder = engine.acquire(holder_req).await.unwrap();
+
+    let mut waiter_req = make_req("req_tc_waiter", "pool_1", ModelFamily::Claude, sid);
+    waiter_req.min_config_version = 2;
+    waiter_req.is_tool_continuation = true;
+    let started = std::time::Instant::now();
+    let waiter = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { engine.acquire(waiter_req).await }
+    });
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    release_ok_lease(&engine, holder.lease_id);
+    let waiter_lease = waiter
+        .await
+        .unwrap()
+        .expect("tool continuation must wait for the active turn, not time out at 80ms");
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    release_ok_lease(&engine, waiter_lease.lease_id);
+
+    // A non-tool request keeps the configured short queue timeout.
+    let sid2 = "550e8400-e29b-41d4-a716-446655440902";
+    let mut holder2_req = make_req("req_tc_holder2", "pool_1", ModelFamily::Claude, sid2);
+    holder2_req.min_config_version = 2;
+    let holder2 = engine.acquire(holder2_req).await.unwrap();
+    let mut normal_req = make_req("req_tc_normal", "pool_1", ModelFamily::Claude, sid2);
+    normal_req.min_config_version = 2;
+    let err = engine
+        .acquire(normal_req)
+        .await
+        .expect_err("non-tool waiter must still obey session_queue_timeout_ms");
+    assert_eq!(err.code(), ErrorCode::SessionQueueTimeout);
+    release_ok_lease(&engine, holder2.lease_id);
+    assert_eq!(engine.health().active_session_gates, 0);
+}
