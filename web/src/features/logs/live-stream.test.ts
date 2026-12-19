@@ -1,0 +1,406 @@
+import type { UsageLogRow } from '@/types/panel-usage-logs'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { parseSseFrames } from '@/features/vm/use-pool-seat-stream'
+import {
+  STREAM_WATCHDOG_MS,
+  computeReconnectBackoffMs,
+  resetUsageLogsStreamSupport,
+  startUsageLogsStream,
+  type LiveLogsStatus,
+} from './live-stream'
+
+vi.mock('@/lib/session', () => ({
+  hasSession: () => true,
+  apiBase: () => '',
+  sessionToken: () => 'tok',
+  expirePanelSession: () => {},
+}))
+
+function createChunkStream(chunks: string[], closeAtEnd = true) {
+  const encoder = new TextEncoder()
+  let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controllerRef = controller
+      for (const chunk of chunks) {
+        controller.enqueue(encoder.encode(chunk))
+      }
+      if (closeAtEnd) {
+        controller.close()
+      }
+    },
+  })
+  return {
+    stream,
+    push(text: string) {
+      controllerRef?.enqueue(encoder.encode(text))
+    },
+    close() {
+      controllerRef?.close()
+    },
+  }
+}
+
+async function flushMicrotasks(turns = 8) {
+  for (let i = 0; i < turns; i++) {
+    await Promise.resolve()
+  }
+}
+
+beforeEach(() => {
+  resetUsageLogsStreamSupport()
+})
+
+afterEach(() => {
+  resetUsageLogsStreamSupport()
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+})
+
+describe('live-stream SSE parsing and lifecycle', () => {
+  it('parses the SSE id field alongside event and data', () => {
+    const parsed = parseSseFrames(
+      'id: 1734567890:42\nevent: log\ndata: {"id":"log_1"}\n\n'
+    )
+    expect(parsed.frames).toEqual([
+      { event: 'log', data: '{"id":"log_1"}', id: '1734567890:42' },
+    ])
+    expect(parsed.rest).toBe('')
+  })
+
+  it('buffers a half-frame split across chunks until the blank line arrives', () => {
+    const first = parseSseFrames('id: 1:7\nevent: log\ndata: {"id":')
+    expect(first.frames).toEqual([])
+    const second = parseSseFrames(`${first.rest}"log_7"}\n\n`)
+    expect(second.frames).toEqual([
+      { event: 'log', data: '{"id":"log_7"}', id: '1:7' },
+    ])
+    expect(second.rest).toBe('')
+  })
+
+  it('clears cursor, triggers onSnapshotRequired, and retries after 1s on HTTP 409', async () => {
+    vi.useFakeTimers()
+    const calls: string[] = []
+    const fetcher = vi.fn(async (path: string) => {
+      calls.push(path)
+      if (calls.length === 1) {
+        return new Response(
+          JSON.stringify({ ok: false, code: 'snapshot_required' }),
+          { status: 409 }
+        )
+      }
+      const { stream } = createChunkStream([': connected\n\n'], false)
+      return new Response(stream, { status: 200 })
+    })
+
+    const onSnapshotRequired = vi.fn()
+    const onStatus = vi.fn()
+    const ac = new AbortController()
+
+    const stop = startUsageLogsStream({
+      filters: { model: 'gpt-5' },
+      initialCursor: '1:99',
+      signal: ac.signal,
+      fetcher,
+      random: () => 0.5,
+      onRows: () => {},
+      onStatus,
+      onSnapshotRequired,
+    })
+
+    await flushMicrotasks()
+    expect(calls[0]).toContain('after=1%3A99')
+    expect(calls[0]).toContain('model=gpt-5')
+    expect(onSnapshotRequired).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushMicrotasks()
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).not.toContain('after=')
+    expect(onStatus).toHaveBeenCalledWith('live')
+
+    ac.abort()
+    stop()
+  })
+
+  it('falls back to polling permanently in the session on HTTP 404 without retrying', async () => {
+    vi.useFakeTimers()
+    const fetcher = vi.fn(
+      async () => new Response('not found', { status: 404 })
+    )
+    const statuses: LiveLogsStatus[] = []
+    const ac = new AbortController()
+
+    const stop = startUsageLogsStream({
+      filters: {},
+      signal: ac.signal,
+      fetcher,
+      onRows: () => {},
+      onStatus: (status) => statuses.push(status),
+      onSnapshotRequired: () => {},
+    })
+
+    await flushMicrotasks()
+    expect(statuses).toContain('polling')
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    // Subsequent start in the same session stays in polling without probing 404 again
+    const statuses2: LiveLogsStatus[] = []
+    const stop2 = startUsageLogsStream({
+      filters: {},
+      signal: ac.signal,
+      fetcher,
+      onRows: () => {},
+      onStatus: (status) => statuses2.push(status),
+      onSnapshotRequired: () => {},
+    })
+    expect(statuses2).toEqual(['polling'])
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    ac.abort()
+    stop()
+    stop2()
+  })
+
+  it('falls back to polling without reconnecting on HTTP 401', async () => {
+    vi.useFakeTimers()
+    const fetcher = vi.fn(
+      async () => new Response('unauthorized', { status: 401 })
+    )
+    const statuses: LiveLogsStatus[] = []
+    const ac = new AbortController()
+
+    const stop = startUsageLogsStream({
+      filters: {},
+      signal: ac.signal,
+      fetcher,
+      onRows: () => {},
+      onStatus: (status) => statuses.push(status),
+      onSnapshotRequired: () => {},
+    })
+
+    await flushMicrotasks()
+    expect(statuses).toContain('polling')
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    ac.abort()
+    stop()
+  })
+
+  it('uses 1/2/4/8/15s capped exponential backoff and resets to 1s after a successful frame', async () => {
+    expect(computeReconnectBackoffMs(0, () => 0.5)).toBe(1000)
+    expect(computeReconnectBackoffMs(1, () => 0.5)).toBe(2000)
+    expect(computeReconnectBackoffMs(2, () => 0.5)).toBe(4000)
+    expect(computeReconnectBackoffMs(3, () => 0.5)).toBe(8000)
+    expect(computeReconnectBackoffMs(4, () => 0.5)).toBe(15000)
+    expect(computeReconnectBackoffMs(8, () => 0.5)).toBe(15000)
+
+    vi.useFakeTimers()
+    let attempt = 0
+    const timestamps: number[] = []
+    const statuses: LiveLogsStatus[] = []
+    const fetcher = vi.fn(async () => {
+      attempt++
+      timestamps.push(Date.now())
+      if (attempt <= 5) {
+        return new Response('boom', { status: 502 })
+      }
+      if (attempt === 6) {
+        // Succeeds with a frame, then closes -> next retry should reset back to 1s
+        const { stream } = createChunkStream(
+          [
+            ': connected\n\nid: 2:1\nevent: log\ndata: {"id":"log_1","requestId":"req_1","createdAt":"2026-12-19T10:00:00Z"}\n\n',
+          ],
+          true
+        )
+        return new Response(stream, { status: 200 })
+      }
+      const { stream } = createChunkStream([': connected\n\n'], false)
+      return new Response(stream, { status: 200 })
+    })
+
+    const ac = new AbortController()
+    const stop = startUsageLogsStream({
+      filters: {},
+      signal: ac.signal,
+      fetcher,
+      random: () => 0.5,
+      onRows: () => {},
+      onStatus: (status) => statuses.push(status),
+      onSnapshotRequired: () => {},
+    })
+
+    await flushMicrotasks()
+    expect(attempt).toBe(1)
+
+    // 1st failure -> 1s
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushMicrotasks()
+    expect(attempt).toBe(2)
+
+    // 2nd failure -> switches to polling while continuing background retry at 2s
+    expect(statuses).toContain('polling')
+    await vi.advanceTimersByTimeAsync(2000)
+    await flushMicrotasks()
+    expect(attempt).toBe(3)
+
+    // 3rd failure -> 4s
+    await vi.advanceTimersByTimeAsync(4000)
+    await flushMicrotasks()
+    expect(attempt).toBe(4)
+
+    // 4th failure -> 8s
+    await vi.advanceTimersByTimeAsync(8000)
+    await flushMicrotasks()
+    expect(attempt).toBe(5)
+
+    // 5th failure -> 15s (capped)
+    await vi.advanceTimersByTimeAsync(15000)
+    await flushMicrotasks()
+    expect(attempt).toBe(6)
+
+    // Attempt 6 succeeded with frame then closed -> backoff reset to 1s
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushMicrotasks()
+    expect(attempt).toBe(7)
+
+    ac.abort()
+    stop()
+  })
+
+  it('aborts and reconnects when no bytes arrive for 40s (heartbeat watchdog)', async () => {
+    vi.useFakeTimers()
+    expect(STREAM_WATCHDOG_MS).toBe(40_000)
+    let attempt = 0
+    let firstAborted = false
+
+    const fetcher = vi.fn(async (_path: string, init?: RequestInit) => {
+      attempt++
+      if (attempt === 1) {
+        init?.signal?.addEventListener('abort', () => {
+          firstAborted = true
+        })
+        const { stream } = createChunkStream([': connected\n\n'], false)
+        return new Response(stream, { status: 200 })
+      }
+      const { stream } = createChunkStream([': connected\n\n'], false)
+      return new Response(stream, { status: 200 })
+    })
+
+    const ac = new AbortController()
+    const stop = startUsageLogsStream({
+      filters: {},
+      signal: ac.signal,
+      fetcher,
+      random: () => 0.5,
+      onRows: () => {},
+      onStatus: () => {},
+      onSnapshotRequired: () => {},
+    })
+
+    await flushMicrotasks()
+    expect(attempt).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(39_999)
+    expect(firstAborted).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(1)
+    await flushMicrotasks()
+    expect(firstAborted).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushMicrotasks()
+    expect(attempt).toBe(2)
+
+    ac.abort()
+    stop()
+  })
+
+  it('ignores heartbeat and ping frames without emitting rows', async () => {
+    vi.useFakeTimers()
+    const received: UsageLogRow[] = []
+    const onConnected = vi.fn()
+
+    const { stream } = createChunkStream(
+      [
+        ': connected\n\n',
+        ': ping\n\n',
+        'event: heartbeat\ndata: {}\n\n',
+        'event: ping\ndata: 1\n\n',
+        'id: 3:10\nevent: log\ndata: {"id":"log_10","requestId":"req_10","createdAt":"2026-12-19T10:00:00Z"}\n\n',
+      ],
+      false
+    )
+
+    const fetcher = vi.fn(async () => new Response(stream, { status: 200 }))
+    const ac = new AbortController()
+    const stop = startUsageLogsStream({
+      filters: {},
+      signal: ac.signal,
+      fetcher,
+      onConnected,
+      onRows: (rows) => received.push(...rows),
+      onStatus: () => {},
+      onSnapshotRequired: () => {},
+    })
+
+    await flushMicrotasks()
+    expect(onConnected).toHaveBeenCalledWith({ resumed: false })
+    expect(received).toHaveLength(1)
+    expect(received[0].id).toBe('log_10')
+
+    ac.abort()
+    stop()
+  })
+
+  it('handles mid-stream event: snapshot_required by clearing cursor and reconnecting cleanly', async () => {
+    vi.useFakeTimers()
+    const calls: string[] = []
+    const onSnapshotRequired = vi.fn()
+
+    const fetcher = vi.fn(async (path: string) => {
+      calls.push(path)
+      if (calls.length === 1) {
+        const { stream } = createChunkStream(
+          [
+            ': connected\n\n',
+            'id: 5:1\nevent: log\ndata: {"id":"log_1","requestId":"req_1","createdAt":"2026-12-19T10:00:00Z"}\n\n',
+            'event: snapshot_required\ndata: {"code":"snapshot_required"}\n\n',
+          ],
+          true
+        )
+        return new Response(stream, { status: 200 })
+      }
+      const { stream } = createChunkStream([': connected\n\n'], false)
+      return new Response(stream, { status: 200 })
+    })
+
+    const ac = new AbortController()
+    const stop = startUsageLogsStream({
+      filters: {},
+      signal: ac.signal,
+      fetcher,
+      random: () => 0.5,
+      onRows: () => {},
+      onStatus: () => {},
+      onSnapshotRequired,
+    })
+
+    await flushMicrotasks()
+    expect(onSnapshotRequired).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushMicrotasks()
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).not.toContain('after=')
+
+    ac.abort()
+    stop()
+  })
+})

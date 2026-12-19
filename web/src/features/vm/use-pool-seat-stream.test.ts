@@ -54,6 +54,16 @@ describe('seat stream frames', () => {
     const { frames } = parseSseFrames('event: seats\r\ndata: {}\r\n\r\n')
     expect(frames).toEqual([{ event: 'seats', data: '{}' }])
   })
+
+  it('extracts optional SSE id fields for cursor-based streams', () => {
+    const { frames, rest } = parseSseFrames(
+      'id: 1734567890:7\nevent: log\ndata: {"id":"log_1"}\n\n'
+    )
+    expect(frames).toEqual([
+      { event: 'log', data: '{"id":"log_1"}', id: '1734567890:7' },
+    ])
+    expect(rest).toBe('')
+  })
 })
 
 describe('seat snapshot merge', () => {

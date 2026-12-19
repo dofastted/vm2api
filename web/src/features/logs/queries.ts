@@ -58,6 +58,19 @@ export function fetchUsageLogsPage(
   return api<UsageLogsBatchResult>(`/api/panel/usage-logs?${qs}`)
 }
 
+/** 构造实时日志 SSE 端点路径：与列表共用筛选参数，不包含分页参数。 */
+export function usageLogsStreamQuery(
+  filters: UsageLogFilters,
+  after?: string
+): string {
+  const qs = usageLogFiltersQuery(filters)
+  if (after) qs.set('after', after)
+  const suffix = qs.toString()
+  return suffix
+    ? `/api/panel/usage-logs/stream?${suffix}`
+    : '/api/panel/usage-logs/stream'
+}
+
 /**
  * 将后台静默拉取到的第 1 页（无游标）合并进已缓存的无限列表，避免多页加载后
  * 滚回顶部轮询触发全量历史页级联重拉。
@@ -163,10 +176,12 @@ export function usageLogsBatchQueryOptions({
   filters,
   pollMs,
   shouldPoll,
+  liveActive = false,
 }: {
   filters: UsageLogFilters
   pollMs: number
   shouldPoll: () => boolean
+  liveActive?: boolean
 }) {
   return infiniteQueryOptions({
     queryKey: [...USAGE_LOGS_QUERY_KEY, 'batch', filters] as const,
@@ -179,7 +194,9 @@ export function usageLogsBatchQueryOptions({
     refetchOnWindowFocus: false,
     refetchIntervalInBackground: false,
     refetchInterval: (query) => {
-      if (!shouldPoll() || query.state.fetchStatus !== 'idle') return false
+      if (liveActive || !shouldPoll() || query.state.fetchStatus !== 'idle') {
+        return false
+      }
       const pageCount = query.state.data?.pages.length ?? 0
       return pageCount <= 1 ? pollMs : false
     },
