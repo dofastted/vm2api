@@ -634,6 +634,19 @@ pub(crate) fn codex_account_ref(vm: &VmRuntimeRecord) -> &str {
     }
 }
 
+/// Billing/logging account identity for a Codex slot (`usage_logs.account_id` /
+/// `final_account_id`): prefer the upstream ChatGPT account ID (`vm.account_id`) and fall back
+/// to `vm_id` only when absent — matching `unified.rs:912` and distinct from
+/// [`codex_account_ref`], which addresses the shared kernel's slot-keyed registry.
+pub(crate) fn codex_billing_account_id(vm: &VmRuntimeRecord) -> String {
+    vm.account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| vm.vm_id.trim())
+        .to_owned()
+}
+
 pub(super) fn action_failure_report(
     status: u16,
     code: Option<&str>,
@@ -1137,8 +1150,15 @@ pub(super) async fn record_action_billing_and_log(
         };
         (!normalized.is_empty()).then_some(normalized)
     });
+    let is_codex_via = via.to_ascii_lowercase().starts_with("codex");
     let logged_usage_account_id = if is_gemini_via {
         let normalized = gateway_store::canonical_gemini_usage_account_id(
+            vm_id.unwrap_or(""),
+            account_id.unwrap_or(""),
+        );
+        (!normalized.is_empty()).then_some(normalized)
+    } else if is_codex_via {
+        let normalized = gateway_store::canonical_openai_usage_account_id(
             vm_id.unwrap_or(""),
             account_id.unwrap_or(""),
         );

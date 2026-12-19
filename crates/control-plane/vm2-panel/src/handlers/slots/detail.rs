@@ -129,9 +129,16 @@ pub fn detail_billing_scope(
 ) -> BillingScope {
     let (_, summary, acc) =
         detail_summary(raw, inputs, facts, role, owner_user_id, has_tracker, now);
-    let account_id = super::js::or(&[at(acc.as_ref(), "account_id"), summary.get("account_uuid")])
-        .filter(|v| truthy(Some(v)))
-        .cloned();
+    let codex_org = super::summary::is_codex_vm_val(&summary)
+        .then(|| summary.get("org_uuid"))
+        .flatten();
+    let account_id = super::js::or(&[
+        at(acc.as_ref(), "account_id"),
+        summary.get("account_uuid"),
+        codex_org,
+    ])
+    .filter(|v| truthy(Some(v)))
+    .cloned();
     let history = at(acc.as_ref(), "window_history");
     let mut closed_windows = Vec::new();
     for key in ["5h", "7d"] {
@@ -643,9 +650,16 @@ pub fn build_vm_detail(
         }
     }
     let _ = fleet;
-    let account_id = super::js::or(&[at(acc.as_ref(), "account_id"), summary.get("account_uuid")])
-        .filter(|v| truthy(Some(v)))
-        .cloned();
+    let codex_org = super::summary::is_codex_vm_val(&summary)
+        .then(|| summary.get("org_uuid"))
+        .flatten();
+    let account_id = super::js::or(&[
+        at(acc.as_ref(), "account_id"),
+        summary.get("account_uuid"),
+        codex_org,
+    ])
+    .filter(|v| truthy(Some(v)))
+    .cloned();
     let detail = build_account_billing(
         cost.as_ref(),
         billing,

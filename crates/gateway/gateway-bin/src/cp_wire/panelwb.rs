@@ -1356,4 +1356,32 @@ mod tests {
         assert!(!is_valid_override_key("openai/GPT-6.3-Astra"));
         assert!(!is_valid_override_key("*/*"));
     }
+
+    #[test]
+    fn codex_slot_account_id_parity() {
+        let tmp = std::env::temp_dir();
+        let codex_vm = json!({
+            "id": "vm-07",
+            "platform": "openai",
+            "codex": { "chatgpt_account_id": "acct-codex-7" }
+        });
+        assert_eq!(
+            crate::cp_wire::panel::slot_account_id(&codex_vm, &tmp, "vm-07"),
+            "acct-codex-7"
+        );
+        let codex_no_acct = json!({ "id": "vm-08", "platform": "openai", "codex": {} });
+        assert_eq!(
+            crate::cp_wire::panel::slot_account_id(&codex_no_acct, &tmp, "vm-08"),
+            "vm-08"
+        );
+        let fallback = json!({
+            "platform": "openai",
+            "codex": {"chatgpt_account_id": null, "account_id": " "},
+            "org_uuid": "fake-org"
+        });
+        assert_eq!(
+            crate::cp_wire::panel::slot_account_id(&fallback, &tmp, "vm-08"),
+            "fake-org"
+        );
+    }
 }

@@ -804,7 +804,9 @@ pub(super) fn enqueue_client_cancelled_usage_log(
         vm_id: logged_vm_id.map(str::to_owned),
         account_id: account_id.map(str::to_owned),
         final_account_id: account_id.map(str::to_owned),
-        usage_account_id: logged_usage_account_id.map(str::to_owned),
+        usage_account_id: logged_usage_account_id
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         attempt_count: Some(attempt_count.max(1)),
         via: via_str.map(str::to_owned),
         final_state: Some("cancelled".to_owned()),

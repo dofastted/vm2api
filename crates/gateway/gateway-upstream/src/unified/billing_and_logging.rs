@@ -187,6 +187,8 @@ pub(super) fn canonical_logged_usage_account_id(
 ) -> String {
     if matches!(ch, TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan) {
         gateway_store::canonical_gemini_usage_account_id(slot_id, account_id)
+    } else if matches!(ch, TargetChannel::CodexOAuth) {
+        gateway_store::canonical_openai_usage_account_id(slot_id, account_id)
     } else {
         account_id.trim().to_owned()
     }
@@ -1084,7 +1086,8 @@ impl FailoverRunner {
             vm_id: Some(snap.logged_vm_id),
             account_id: Some(snap.account_id.clone()),
             final_account_id: Some(snap.account_id),
-            usage_account_id: Some(snap.logged_usage_account_id),
+            usage_account_id: (!snap.logged_usage_account_id.is_empty())
+                .then_some(snap.logged_usage_account_id),
             attempt_count: Some(snap.attempt_count),
             via: Some(snap.via_str.to_owned()),
             upstream_type: snap.upstream_type,
@@ -1672,7 +1675,8 @@ impl FailoverRunner {
                 vm_id: Some(log_ctx.logged_vm_id.to_owned()),
                 account_id: Some(log_ctx.account_id.to_owned()),
                 final_account_id: Some(log_ctx.account_id.to_owned()),
-                usage_account_id: Some(log_ctx.logged_usage_account_id.to_owned()),
+                usage_account_id: (!log_ctx.logged_usage_account_id.is_empty())
+                    .then(|| log_ctx.logged_usage_account_id.to_owned()),
                 attempt_count: Some(log_ctx.attempt_idx as i32),
                 via: Some(target_channel_via(log_ctx.target_channel).to_owned()),
                 upstream_type: upstream_type.clone(),

@@ -67,12 +67,20 @@ pub fn index_billing_accounts(billing: &Value) -> HashMap<String, Value> {
     map
 }
 
+fn codex_org_uuid(v: &Value) -> Option<&Value> {
+    super::summary::is_codex_vm_val(v)
+        .then(|| v.get("org_uuid").filter(|u| truthy(Some(u))))
+        .flatten()
+}
+
 /// `lookupBilling(index, accOrVm)`.
 pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Option<&'a Value> {
     let k = |p: &str, f: &str| truthy(v.get(f)).then(|| format!("{p}{}", string(v.get(f))));
+    let codex_org = codex_org_uuid(v).map(|u| format!("id:{}", string(Some(u))));
     let keys = [
         k("id:", "account_id"),
         k("id:", "account_uuid"),
+        codex_org,
         k("vm:", "vm_id"),
         k("vm:", "id"),
         k("id:", "id"),
@@ -135,23 +143,15 @@ pub fn account_windows_for_billing(accounts: &[Value], vms: &[Value], now: f64) 
     }
     let index = super::view::AccountIndex::new(accounts);
     for vm in vms {
-        let key_a = format!(
-            "{}\0{}",
-            s(or(&[vm.get("account_uuid"), vm.get("id")])),
-            s(vm.get("id"))
-        );
-        let key_b = format!("{}\0{}", s(vm.get("account_uuid")), s(vm.get("id")));
+        let vm_acct = or(&[vm.get("account_uuid"), codex_org_uuid(vm)]);
+        let key_a = format!("{}\0{}", s(or(&[vm_acct, vm.get("id")])), s(vm.get("id")));
+        let key_b = format!("{}\0{}", s(vm_acct), s(vm.get("id")));
         if seen.contains(&key_a) || seen.contains(&key_b) {
             continue;
         }
         let acc = index.find(accounts, vm);
         let q = quota_from_account(acc, None, now);
-        let id = or(&[
-            super::js::at(acc, "account_id"),
-            vm.get("account_uuid"),
-            vm.get("id"),
-        ])
-        .cloned();
+        let id = or(&[super::js::at(acc, "account_id"), vm_acct, vm.get("id")]).cloned();
         out.push(billing_window_of(id.as_ref(), vm.get("id"), vm, &q));
     }
     out
@@ -604,5 +604,84 @@ mod tests {
             vms[0]["lifetime_usage"],
             json!({"cost": 0, "tokens": 0, "requests": 3})
         );
+    }
+
+    #[test]
+    fn codex_slot_uses_org_uuid_for_lookup_windows_and_detail_scope() {
+        let billing = json!({
+            "accounts": [
+                {
+                    "account_id": "acct-codex-7",
+                    "vm_id": "",
+                    "today_cost": 4.2,
+                    "total_cost": 12.5,
+                    "window_5h_cost": 4.2,
+                    "window_7d_cost": 12.5,
+                    "requests": 9
+                }
+            ]
+        });
+        let idx = index_billing_accounts(&billing);
+        let dash_idx = crate::p10::dashboard::index_billing(Some(&billing));
+        let codex_summary = json!({
+            "id": "vm-07",
+            "platform": "openai",
+            "account_uuid": null,
+            "org_uuid": "acct-codex-7",
+            "codex_usage": {
+                "quota": {
+                    "reset_5h": "2026-12-20T05:00:00.000Z",
+                    "reset_7d": "2026-12-26T00:00:00.000Z"
+                }
+            }
+        });
+        assert_eq!(
+            lookup_billing(&idx, &codex_summary).and_then(|r| r.get("total_cost")),
+            Some(&json!(12.5))
+        );
+        assert_eq!(
+            crate::p10::dashboard::lookup_billing(&dash_idx, &codex_summary)
+                .and_then(|r| r.get("total_cost")),
+            Some(&json!(12.5))
+        );
+
+        // Claude slots must NOT match a billing row via `org_uuid`.
+        let claude_summary = json!({
+            "id": "vm-08",
+            "platform": "anthropic",
+            "account_uuid": null,
+            "org_uuid": "acct-codex-7"
+        });
+        assert!(lookup_billing(&idx, &claude_summary).is_none());
+        assert!(crate::p10::dashboard::lookup_billing(&dash_idx, &claude_summary).is_none());
+
+        // `account_windows_for_billing` aligns Codex 5h/7d windows under `org_uuid`.
+        let windows = account_windows_for_billing(&[], &[codex_summary], 0.0);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["account_id"], json!("acct-codex-7"));
+        assert_eq!(windows[0]["vm_id"], json!("vm-07"));
+        assert_eq!(windows[0]["reset_5h"], json!("2026-12-20T05:00:00.000Z"));
+        assert_eq!(windows[0]["reset_7d"], json!("2026-12-26T00:00:00.000Z"));
+
+        // `detail_billing_scope` resolves Codex `account_id` from `org_uuid`.
+        let raw_codex = json!({
+            "id": "vm-07",
+            "platform": "openai",
+            "codex": { "has_access": true, "chatgpt_account_id": "acct-codex-7" }
+        });
+        let scope = crate::handlers::slots::detail::detail_billing_scope(
+            &raw_codex,
+            &ListInputs {
+                billing: Some(billing),
+                ..Default::default()
+            },
+            &DetailFacts::default(),
+            "admin",
+            None,
+            false,
+            0.0,
+        );
+        assert_eq!(scope.account_id, Some(json!("acct-codex-7")));
+        assert!(scope.has_cost);
     }
 }

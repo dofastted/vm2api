@@ -98,6 +98,19 @@ pub fn parse_worker_json(bytes: &[u8], status: u16) -> Value {
 }
 
 pub fn slot_account_id(vm: &Value, project_root: &Path, vm_id: &str) -> String {
+    if vm2_schedcfg::codex::is_codex_vm(vm) {
+        return [
+            "/codex/chatgpt_account_id",
+            "/codex/account_id",
+            "/org_uuid",
+        ]
+        .into_iter()
+        .filter_map(|path| vm.pointer(path)?.as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or(vm_id)
+        .to_owned();
+    }
     let home = project_root.join("vms").join(vm_id).join("cli-home");
     let cred = vm2_oauth::credfile::read_worker_credential_file(&home);
     cred.as_ref()
