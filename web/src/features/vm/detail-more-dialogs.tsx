@@ -1,0 +1,560 @@
+import { useState, type ReactNode, type RefObject } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import type {
+  CredentialLifecycleAggregate,
+  CredentialLifecycleSummary,
+  Vm,
+  VmDetailPayload,
+  VmProxySnap,
+} from '@/types/panel-vm'
+import { LifeBuoy, RotateCcw } from 'lucide-react'
+import { toast } from 'sonner'
+import { api } from '@/lib/api'
+import {
+  fableCap,
+  fableCardInfo,
+  weeklySplitInfo,
+  type ConcurrencyInfo,
+  type RpmInfo,
+  type VmCostSummary,
+} from '@/lib/fable-status'
+import { cn } from '@/lib/utils'
+import { isCodexVm } from '@/lib/vm-kind'
+import { vmCircuit } from '@/lib/vm-status'
+import { formatWindowSpend } from '@/lib/vm-usage'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
+import { CredentialDialog } from '@/features/vm/credential-editor'
+import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
+import { EVENT_DOT_CLS, type VmRecentEvent } from '@/features/vm/detail-events'
+import { VmProxyPanel } from '@/features/vm/detail-proxy-tab'
+import { Meter } from '@/features/vm/detail-section-primitives'
+import { EventIcon } from '@/features/vm/detail-visuals'
+import { HealthEvidenceDialog } from '@/features/vm/health-status-badges'
+import { OpenaiQuotaPanel } from '@/features/vm/openai-quota-panel'
+import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
+import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
+import type { TestChatResult } from '@/features/vm/test-chat-types'
+import {
+  ClaudeQuotaObservations,
+  VmQuotaActions,
+} from '@/features/vm/usage-windows'
+import { useVmTestChat } from '@/features/vm/use-vm-test-chat'
+import { VmNameField } from '@/features/vm/vm-name-field'
+import { VmOwnerAdminCard } from '@/features/vm/vm-owner-admin-card'
+import { VmPackageDialog } from '@/features/vm/vm-package-dialog'
+import type { VmPerms } from '@/features/vm/vm-perms'
+import { vmWindows } from '@/features/vm/vm-rack-model'
+import { VmReauthDialog } from '@/features/vm/vm-reauth-dialog'
+import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
+import { VmTestDialog } from '@/features/vm/vm-test-dialog'
+import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
+
+export type VmDetailModalKind =
+  | 'test'
+  | 'quota'
+  | 'history'
+  | 'diagnostics'
+  | 'recovery'
+  | 'reauth'
+  | 'expiry'
+  | 'name'
+  | 'owner'
+  | 'package'
+  | 'ops'
+  | 'credential'
+  | 'seed'
+  | 'schedule-test'
+  | 'license'
+  | 'desktop'
+  | 'shell'
+  | 'proxy'
+  | 'reset-cards'
+  | 'stats'
+
+function ModalShell({
+  open,
+  onOpenChange,
+  title,
+  description,
+  wide = false,
+  returnFocusRef,
+  children,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  title: string
+  description: string
+  wide?: boolean
+  returnFocusRef?: RefObject<HTMLElement | null>
+  children: ReactNode
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        className={cn(
+          'flex max-h-[88vh] flex-col gap-3',
+          wide ? 'sm:max-w-3xl' : 'sm:max-w-xl'
+        )}
+        onCloseAutoFocus={(e) => {
+          const target = returnFocusRef?.current
+          if (target?.isConnected) {
+            e.preventDefault()
+            target.focus({ preventScroll: true })
+          }
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+        <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3 pb-1'>
+          {children}
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function QuotaDetailBody({
+  vm,
+  detail,
+  now,
+}: {
+  vm: Vm
+  detail?: VmDetailPayload | null
+  now: number
+}) {
+  const gpt = isCodexVm(vm)
+  const acc = (detail?.account as Record<string, unknown> | undefined) || {}
+  const windows = vmWindows(vm, now)
+  const w5 = windows.find((w) => w.key === '5h')
+  const w7 = windows.find((w) => w.key === '7d')
+  const fable = !gpt ? fableCardInfo(vm, fableCap(undefined)) : null
+  const split = !gpt
+    ? weeklySplitInfo((acc.weekly_split ? acc : vm) as Record<string, unknown>)
+    : null
+  const cost5 = Number(vm.window_5h_cost ?? acc.window_5h_cost ?? 0) || 0
+  const cost7 = Number(vm.window_7d_cost ?? acc.window_7d_cost ?? 0) || 0
+  const prev5 = detail?.billing?.prev_window_5h
+
+  if (gpt) {
+    return <OpenaiQuotaPanel vm={vm} now={now} cost5={cost5} cost7={cost7} />
+  }
+
+  return (
+    <div className='space-y-4'>
+      <Meter
+        label='本窗口 5H 已用'
+        value={w5?.pct ?? null}
+        gate={vm.quota_policy ? vm.quota_policy.limit_5h * 100 : undefined}
+        hint={
+          formatWindowSpend(cost5, vm.estimate_5h).costText ||
+          w5?.note ||
+          undefined
+        }
+      />
+      <Meter
+        label='7 天已用'
+        value={w7?.pct ?? null}
+        gate={vm.quota_policy ? vm.quota_policy.limit_7d * 100 : undefined}
+        hint={
+          formatWindowSpend(cost7, vm.estimate_7d).costText ||
+          w7?.note ||
+          undefined
+        }
+      />
+      {prev5 ? (
+        <Meter
+          label='上个 5H 已用'
+          value={prev5.used_ratio * 100}
+          hint={`${prev5.requests} req`}
+        />
+      ) : null}
+      {fable?.usedPct != null ? (
+        <Meter
+          label='Fable 已用'
+          value={fable.usedPct}
+          hint={fable.bits.join(' · ') || undefined}
+        />
+      ) : fable ? (
+        <div className='flex items-center justify-between text-xs'>
+          <span className='text-muted-foreground'>Fable</span>
+          <span>{fable.badgeText}</span>
+        </div>
+      ) : null}
+      {split ? (
+        <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>
+          <Meter
+            label='常规周额度'
+            value={Math.min(100, split.regularFill)}
+            hint={`周限 ${(split.regularUsed * 100).toFixed(1)}%`}
+          />
+          <Meter
+            label='Fable 周额度'
+            value={Math.min(100, split.fableFill)}
+            hint={`周限 ${(split.fableUsed * 100).toFixed(1)}%`}
+          />
+        </div>
+      ) : null}
+      <ClaudeQuotaObservations vm={vm} now={now} />
+      <VmQuotaActions vm={vm} now={now} />
+    </div>
+  )
+}
+
+function TestScheduleBody({ vm }: { vm: Vm }) {
+  const test = useVmTestChat(vm, true)
+  return <VmTestSchedule key={vm.id} vm={vm} {...test} />
+}
+
+export type DetailMoreDialogsProps = {
+  modal: VmDetailModalKind | null
+  onClose: () => void
+  onSwitchModal: (next: VmDetailModalKind) => void
+  returnFocusRef?: RefObject<HTMLElement | null>
+  vm: Vm
+  detail?: VmDetailPayload | null
+  proxy: VmProxySnap
+  now: number
+  perms: VmPerms
+  events: VmRecentEvent[]
+  lifecycle?: CredentialLifecycleSummary | null
+  aggregate?: CredentialLifecycleAggregate | null
+  history?: CredentialLifecycleSummary[]
+  savingName: boolean
+  onSaveName: (name: string) => void
+  onAction: (path: string, body?: unknown) => Promise<boolean> | void
+  busy: (key: string) => boolean
+  boundId: string
+  freeProxies: VmProxySnap[]
+  poolProxies: VmProxySnap[]
+  bindTarget: string
+  onBindIdChange: (id: string) => void
+  onProxyJob: (
+    key: string,
+    path: string,
+    body: unknown,
+    msg: string
+  ) => Promise<boolean>
+  onGeoJob: () => void
+  onTestResult?: (result: TestChatResult, model: string) => void
+  cost?: VmCostSummary
+  conc?: ConcurrencyInfo
+  rpm?: RpmInfo | null
+}
+
+export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
+  const {
+    modal,
+    onClose,
+    onSwitchModal,
+    returnFocusRef,
+    vm,
+    detail,
+    proxy,
+    now,
+    perms,
+    events,
+    lifecycle,
+    aggregate,
+    history,
+    savingName,
+    onSaveName,
+    onAction,
+    busy,
+    boundId,
+    freeProxies,
+    poolProxies,
+    bindTarget,
+    onBindIdChange,
+    onProxyJob,
+    onGeoJob,
+    onTestResult,
+  } = props
+
+  const qc = useQueryClient()
+  const [confirmCircuit, setConfirmCircuit] = useState(false)
+  const gpt = isCodexVm(vm)
+  const circuit = vmCircuit(vm, now)
+
+  const resetCircuit = useMutation({
+    mutationFn: () =>
+      api(`/api/panel/vms/${encodeURIComponent(vm.id)}/circuit/reset`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }),
+    onSuccess: async () => {
+      setConfirmCircuit(false)
+      toast.success('熔断已重置')
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
+        qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
+      ])
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+
+  return (
+    <>
+      <VmTestDialog
+        vm={modal === 'test' ? vm : null}
+        onOpenChange={(open) => !open && onClose()}
+        onResult={onTestResult}
+        returnFocusRef={returnFocusRef}
+      />
+
+      <ModalShell
+        open={modal === 'quota'}
+        onOpenChange={(open) => !open && onClose()}
+        title='官方额度明细'
+        description={`${vm.name || vm.id} · 官方窗口读数、估算与校准确认`}
+        returnFocusRef={returnFocusRef}
+      >
+        <QuotaDetailBody vm={vm} detail={detail} now={now} />
+      </ModalShell>
+
+      <ModalShell
+        open={modal === 'history'}
+        onOpenChange={(open) => !open && onClose()}
+        title='近期事件与凭据历史'
+        description={`${vm.name || vm.id} · 现有探测、凭据与诊断记录`}
+        wide
+        returnFocusRef={returnFocusRef}
+      >
+        <div className='space-y-4'>
+          {events.length > 0 ? (
+            <ol className='space-y-3'>
+              {events.map((ev) => (
+                <li key={ev.id} className='flex items-start gap-3 text-sm'>
+                  <span
+                    className={cn(
+                      'mt-0.5 grid size-7 shrink-0 place-items-center rounded-full',
+                      EVENT_DOT_CLS[ev.tone]
+                    )}
+                  >
+                    <EventIcon kind={ev.kind} />
+                  </span>
+                  <div className='min-w-0 flex-1'>
+                    <div className='font-medium'>{ev.title}</div>
+                    <p className='text-xs text-muted-foreground'>{ev.detail}</p>
+                  </div>
+                  <time className='shrink-0 font-mono text-xs text-muted-foreground tabular-nums'>
+                    {ev.timeText}
+                  </time>
+                </li>
+              ))}
+            </ol>
+          ) : (
+            <p className='text-xs text-muted-foreground'>暂无近期事件记录</p>
+          )}
+          <CredentialLifecyclePanel
+            lifecycle={lifecycle}
+            aggregate={aggregate}
+            history={history}
+          />
+        </div>
+      </ModalShell>
+
+      {modal === 'diagnostics' ? (
+        <HealthEvidenceDialog
+          vm={vm}
+          open
+          onOpenChange={(open) => !open && onClose()}
+          canRecover={Boolean(perms.power || perms.admin)}
+          canUnban={Boolean(perms.admin)}
+          extraActions={
+            <>
+              {perms.power ? (
+                <Button
+                  size='sm'
+                  variant='outline'
+                  onClick={() => onSwitchModal('recovery')}
+                >
+                  <LifeBuoy className='mr-1.5 size-3.5' aria-hidden='true' />
+                  恢复服务
+                </Button>
+              ) : null}
+              {!gpt && circuit && (perms.power || perms.admin) ? (
+                <Button
+                  size='sm'
+                  variant='destructive-outline'
+                  onClick={() => setConfirmCircuit(true)}
+                >
+                  <RotateCcw className='mr-1.5 size-3.5' aria-hidden='true' />
+                  重置熔断
+                </Button>
+              ) : null}
+            </>
+          }
+        />
+      ) : null}
+
+      <ConfirmDialog
+        open={confirmCircuit}
+        onOpenChange={setConfirmCircuit}
+        title='重置熔断'
+        desc={`重置 ${vm.id} 熔断并放行，异常会再触发。`}
+        confirmText='重置熔断'
+        destructive
+        isLoading={resetCircuit.isPending}
+        handleConfirm={() => resetCircuit.mutate()}
+      />
+
+      <VmRecoveryDialog
+        vm={vm}
+        open={modal === 'recovery'}
+        onOpenChange={(open) => !open && onClose()}
+      />
+
+      <VmReauthDialog
+        vm={modal === 'reauth' ? vm : null}
+        onOpenChange={(open) => !open && onClose()}
+      />
+
+      <SubscriptionExpiryDialog
+        vm={vm}
+        open={modal === 'expiry'}
+        onOpenChange={(open) => !open && onClose()}
+      />
+
+      <ModalShell
+        open={modal === 'name'}
+        onOpenChange={(open) => !open && onClose()}
+        title='编辑名称'
+        description={`${vm.id} · 修改面板展示名称`}
+        returnFocusRef={returnFocusRef}
+      >
+        <VmNameField
+          vm={vm}
+          canEdit={perms.admin}
+          saving={savingName}
+          onSave={(name) => {
+            onSaveName(name)
+            onClose()
+          }}
+        />
+      </ModalShell>
+
+      <ModalShell
+        open={modal === 'owner'}
+        onOpenChange={(open) => !open && onClose()}
+        title='管理归属'
+        description={`${vm.id} · 租户归属与供应商标记`}
+        returnFocusRef={returnFocusRef}
+      >
+        <VmOwnerAdminCard vm={vm} />
+      </ModalShell>
+
+      {perms.admin ? (
+        <VmPackageDialog
+          vmId={vm.id}
+          open={modal === 'package'}
+          onOpenChange={(open) => !open && onClose()}
+        />
+      ) : null}
+
+      {perms.admin && !gpt ? (
+        <CredentialDialog
+          vmId={vm.id}
+          open={modal === 'credential'}
+          onOpenChange={(open) => !open && onClose()}
+        />
+      ) : null}
+
+      <ModalShell
+        open={modal === 'schedule-test'}
+        onOpenChange={(open) => !open && onClose()}
+        title='定时测试'
+        description={`${vm.name || vm.id} · 自动测活与续热计划`}
+        returnFocusRef={returnFocusRef}
+      >
+        <TestScheduleBody vm={vm} />
+      </ModalShell>
+
+      <ModalShell
+        open={modal === 'proxy'}
+        onOpenChange={(open) => !open && onClose()}
+        title='编辑网络出口'
+        description={`${vm.name || vm.id} · 代理分配、绑定、探测与解绑`}
+        wide
+        returnFocusRef={returnFocusRef}
+      >
+        <VmProxyPanel
+          vm={vm}
+          proxy={proxy}
+          boundId={boundId}
+          free={freeProxies}
+          pool={poolProxies}
+          bindId={bindTarget}
+          canManage={perms.admin}
+          busy={busy}
+          onBindIdChange={onBindIdChange}
+          onUnbind={() =>
+            onProxyJob(
+              'proxy:unbind',
+              `/api/panel/proxies/${boundId}/unbind`,
+              { vm_id: vm.id },
+              '已解绑'
+            )
+          }
+          onAllocate={() => onAction('/allocate-proxy')}
+          onBind={() =>
+            void onProxyJob(
+              'proxy:bind',
+              `/api/panel/proxies/${bindTarget}/bind`,
+              { vm_id: vm.id },
+              '已绑定'
+            )
+          }
+          onProbe={() =>
+            void onProxyJob(
+              'proxy:probe',
+              `/api/panel/proxies/${boundId}/probe`,
+              {},
+              '探测完成'
+            )
+          }
+          onGeo={onGeoJob}
+        />
+      </ModalShell>
+
+      <ModalShell
+        open={modal === 'reset-cards'}
+        onOpenChange={(open) => !open && onClose()}
+        title={gpt ? '使用重置券' : '使用重置卡'}
+        description={`${vm.name || vm.id} · 查看并消费可用重置${gpt ? '券' : '卡'}`}
+        returnFocusRef={returnFocusRef}
+      >
+        {gpt ? (
+          <OpenaiQuotaPanel vm={vm} now={now} />
+        ) : (
+          <ClaudeResetActions
+            vm={vm}
+            now={now}
+            usage={{
+              fiveHour:
+                vm.utilization_5h != null ? vm.utilization_5h * 100 : null,
+              sevenDay:
+                vm.utilization_7d != null ? vm.utilization_7d * 100 : null,
+              fable: fableCap(undefined)
+                ? fableCardInfo(vm, fableCap(undefined)).usedPct
+                : null,
+              sevenDayGate: vm.quota_policy
+                ? vm.quota_policy.limit_7d * 100
+                : null,
+            }}
+          />
+        )}
+      </ModalShell>
+    </>
+  )
+}

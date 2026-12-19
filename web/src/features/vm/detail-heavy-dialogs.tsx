@@ -1,0 +1,251 @@
+import type { RefObject } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import type {
+  Vm,
+  VmKernelSnapshot,
+  VmProxySnap,
+  VmSeedSettings,
+} from '@/types/panel-vm'
+import { cn } from '@/lib/utils'
+import { isCodexVm, isRemoteVm } from '@/lib/vm-kind'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { CragLicenseEditor } from '@/features/vm/crag-license-editor'
+import { VmOpsPanel } from '@/features/vm/detail-ops-tab'
+import { VmPersonaEditor } from '@/features/vm/persona-editor'
+import { vmCragLicenseQueryOptions } from '@/features/vm/queries'
+import { SeedPolicyCard } from '@/features/vm/seed-policy-card'
+import { VmDesktopCard } from '@/features/vm/vm-desktop-card'
+import { VmMemoryBlock } from '@/features/vm/vm-memory-block'
+import { VmShellCard } from '@/features/vm/vm-shell-card'
+
+export type VmHeavyModalKind = 'ops' | 'seed' | 'license' | 'desktop' | 'shell'
+
+function HeavyModalShell({
+  open,
+  onOpenChange,
+  title,
+  description,
+  returnFocusRef,
+  children,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  title: string
+  description: string
+  returnFocusRef?: RefObject<HTMLElement | null>
+  children: React.ReactNode
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        className={cn('flex max-h-[88vh] flex-col gap-3 sm:max-w-3xl')}
+        onCloseAutoFocus={(e) => {
+          const target = returnFocusRef?.current
+          if (target?.isConnected) {
+            e.preventDefault()
+            target.focus({ preventScroll: true })
+          }
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+        <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3 pb-1'>
+          {children}
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function LicenseDialogBody({ vm, onClose }: { vm: Vm; onClose: () => void }) {
+  const licenseQuery = useQuery({
+    ...vmCragLicenseQueryOptions(vm.id),
+    enabled: vm.node_platform !== 'darwin',
+  })
+  return (
+    <CragLicenseEditor
+      vmId={vm.id}
+      data={licenseQuery.data}
+      loading={licenseQuery.isFetching}
+      loadError={licenseQuery.error}
+      onRefresh={() => void licenseQuery.refetch()}
+      onClose={onClose}
+    />
+  )
+}
+
+export function DetailHeavyDialogs(props: {
+  modal: VmHeavyModalKind | null
+  onClose: () => void
+  returnFocusRef?: RefObject<HTMLElement | null>
+  vm: Vm
+  kernel?: VmKernelSnapshot | null
+  proxy: VmProxySnap
+  seed?: VmSeedSettings
+  seedError?: string | null
+  seedDebug: boolean
+  onSeedDebug: (debug: boolean) => void
+  seedUploadLog?: string[]
+  seedUploadLoading: boolean
+  seedUploadError?: string | null
+  onSaveSeed: (next: Record<string, unknown>) => Promise<unknown>
+  savingSeed: boolean
+  savingTimezone: boolean
+  onTimezoneSave: (timezone: string) => void
+  onTimezoneFollowProxy: () => void
+  onAction: (path: string, body?: unknown) => Promise<boolean> | void
+  busy: (key: string) => boolean
+  onRefresh: () => void
+  onReset: () => void
+  onDelete: () => void
+}) {
+  const {
+    modal,
+    onClose,
+    returnFocusRef,
+    vm,
+    kernel,
+    proxy,
+    seed,
+    seedError,
+    seedDebug,
+    onSeedDebug,
+    seedUploadLog,
+    seedUploadLoading,
+    seedUploadError,
+    onSaveSeed,
+    savingSeed,
+    savingTimezone,
+    onTimezoneSave,
+    onTimezoneFollowProxy,
+    onAction,
+    busy,
+    onRefresh,
+    onReset,
+    onDelete,
+  } = props
+
+  const gpt = isCodexVm(vm)
+  const remote = isRemoteVm(vm)
+  const cragTelemetry =
+    kernel?.telemetry?.state === 'launch_policy' ||
+    vm.resolved_dataplane === 'crag'
+  const locale =
+    typeof vm.locale === 'string'
+      ? vm.locale
+      : vm.locale === null
+        ? null
+        : undefined
+  const seedSlot = {
+    timezone: vm.timezone,
+    timezone_source: vm.timezone_source,
+    locale,
+  }
+
+  return (
+    <>
+      <HeavyModalShell
+        open={modal === 'ops'}
+        onOpenChange={(open) => !open && onClose()}
+        title='运行维护'
+        description={`${vm.name || vm.id} · 容器/宿主机、内核、硬件特征与环境时区`}
+        returnFocusRef={returnFocusRef}
+      >
+        <div className='space-y-3'>
+          <VmOpsPanel
+            vm={vm}
+            kernel={kernel}
+            proxy={proxy}
+            savingTimezone={savingTimezone}
+            onAction={onAction}
+            busy={busy}
+            onRefresh={onRefresh}
+            onTimezoneSave={onTimezoneSave}
+            onTimezoneFollowProxy={onTimezoneFollowProxy}
+            onReset={onReset}
+            onDelete={onDelete}
+            showOwnerCard={false}
+            showShellCard={false}
+          />
+          <VmMemoryBlock vm={vm} />
+          {gpt ? null : <VmPersonaEditor id={vm.id} vm={vm} />}
+        </div>
+      </HeavyModalShell>
+
+      <HeavyModalShell
+        open={modal === 'seed'}
+        onOpenChange={(open) => !open && onClose()}
+        title='初始化配置'
+        description={`${vm.name || vm.id} · 种子策略、时区与遥测设置`}
+        returnFocusRef={returnFocusRef}
+      >
+        {seed ? (
+          <SeedPolicyCard
+            key={vm.id}
+            seed={seed}
+            slot={seedSlot}
+            telemetry={kernel?.telemetry}
+            cragTelemetry={cragTelemetry}
+            saving={savingSeed}
+            readError={seedError ?? null}
+            debug={seedDebug}
+            onDebug={onSeedDebug}
+            uploadLog={seedUploadLog}
+            uploadLoading={seedUploadLoading}
+            uploadError={seedUploadError ?? null}
+            proxyTimezone={proxy.geo?.timezone || ''}
+            onSave={onSaveSeed}
+          />
+        ) : (
+          <p className='py-6 text-center text-sm text-muted-foreground'>
+            {seedError ? '种子策略读取失败' : '读取种子策略…'}
+          </p>
+        )}
+      </HeavyModalShell>
+
+      <HeavyModalShell
+        open={modal === 'license'}
+        onOpenChange={(open) => !open && onClose()}
+        title='管理宿主订阅'
+        description={`${vm.name || vm.id} · CRAG 设备授权与宿主订阅`}
+        returnFocusRef={returnFocusRef}
+      >
+        {vm.node_platform === 'darwin' ? (
+          <p className='text-sm text-muted-foreground'>
+            macOS 原生节点不运行 CRAG v2 授权。
+          </p>
+        ) : (
+          <LicenseDialogBody vm={vm} onClose={onClose} />
+        )}
+      </HeavyModalShell>
+
+      <HeavyModalShell
+        open={modal === 'desktop'}
+        onOpenChange={(open) => !open && onClose()}
+        title='浏览器桌面'
+        description={`${vm.name || vm.id} · 共享出口的远程浏览器`}
+        returnFocusRef={returnFocusRef}
+      >
+        <VmDesktopCard vm={vm} active={modal === 'desktop'} />
+      </HeavyModalShell>
+
+      <HeavyModalShell
+        open={modal === 'shell'}
+        onOpenChange={(open) => !open && onClose()}
+        title='槽位终端'
+        description={`${vm.name || vm.id} · ${remote ? '远端容器' : '容器'}命令行与快捷指令`}
+        returnFocusRef={returnFocusRef}
+      >
+        <VmShellCard vm={vm} onChanged={onRefresh} />
+      </HeavyModalShell>
+    </>
+  )
+}

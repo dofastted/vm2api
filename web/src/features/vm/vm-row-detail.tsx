@@ -26,8 +26,13 @@ import {
   SLOT_BG,
   SLOT_LABEL,
 } from '@/lib/vm-health'
-import { slotCodeOf, slotRawEmail } from '@/lib/vm-kind'
-import { credentialStatus, poolStatus } from '@/lib/vm-status'
+import { platformLabel, slotCodeOf, slotRawEmail } from '@/lib/vm-kind'
+import {
+  claudeTier,
+  credentialStatus,
+  poolStatus,
+  vmSessionOccupancy,
+} from '@/lib/vm-status'
 import {
   usageAccountForVm,
   vmCacheHitPct,
@@ -647,7 +652,109 @@ function RowDetailAccountStatus({ vm }: { vm: Vm }) {
   )
 }
 
-/** 列表行展开区：请求健康 / 用量窗口 / 成本。 */
+function QuickLookSummary({
+  vm,
+  accounts,
+  now,
+  onOpenDetail,
+}: {
+  vm: Vm
+  accounts?: UsageAccountRow[]
+  now: number
+  onOpenDetail: () => void
+}) {
+  if (vm.gemini) return null
+  const windows = vmWindows(vm, now)
+  const w5 = windows.find((w) => w.key === '5h')
+  const w7 = windows.find((w) => w.key === '7d')
+  const today = vmTodayStats(vm, accounts)
+  const occ = vmSessionOccupancy(vm)
+  const tier = claudeTier(vm)
+  const statusTone = poolStatus(vm)
+
+  const renderBar = (label: string, pct: number | null | undefined) => {
+    const valid = pct != null && Number.isFinite(pct)
+    const clamped = valid ? Math.max(0, Math.min(100, pct)) : 0
+    const toneColor = !valid
+      ? 'var(--track)'
+      : clamped >= 100
+        ? 'var(--status-bad)'
+        : clamped >= 95
+          ? 'var(--status-warn)'
+          : clamped >= 85
+            ? 'var(--status-caution)'
+            : 'var(--status-ok)'
+    return (
+      <div className='min-w-0 space-y-1'>
+        <div className='flex items-baseline justify-between gap-2 text-xs'>
+          <span className='text-muted-foreground'>{label}</span>
+          <b className='font-mono tabular-nums'>
+            {valid ? `${Math.round(clamped)}%` : '未提供'}
+          </b>
+        </div>
+        <div
+          className='h-1.5 overflow-hidden rounded-full bg-[color:var(--track)]'
+          aria-hidden='true'
+        >
+          <div
+            className='h-full rounded-full'
+            style={{
+              width: `${valid ? clamped : 0}%`,
+              backgroundColor: toneColor,
+            }}
+          />
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div
+      data-vm-quick-summary=''
+      className='mb-3 flex flex-wrap items-center gap-x-5 gap-y-2.5 rounded-lg border bg-card px-3 py-2.5'
+    >
+      <StatusMark tone={statusTone} variant='pill' />
+      <div className='grid min-w-[14rem] flex-1 grid-cols-2 gap-4 sm:max-w-xs'>
+        {renderBar('5 小时已用', w5?.pct)}
+        {renderBar('7 天已用', w7?.pct)}
+      </div>
+      <dl className='flex flex-wrap items-center gap-x-5 gap-y-1 text-xs'>
+        <div className='flex items-center gap-1.5'>
+          <dt className='text-muted-foreground'>平台</dt>
+          <dd className='font-medium'>
+            {tier.key !== 'none' ? tier.label || tier.text : platformLabel(vm)}
+          </dd>
+        </div>
+        {occ ? (
+          <div className='flex items-center gap-1.5'>
+            <dt className='text-muted-foreground'>占用</dt>
+            <dd className='font-mono font-medium tabular-nums'>
+              {occ.kind === 'gemini' ? '在途' : occ.label} {occ.used ?? '—'} /{' '}
+              {occ.max ?? '不限'}
+            </dd>
+          </div>
+        ) : null}
+        <div className='flex items-center gap-1.5'>
+          <dt className='text-muted-foreground'>今日请求</dt>
+          <dd className='font-mono font-medium tabular-nums'>
+            {fmtNum(today.req)}
+          </dd>
+        </div>
+      </dl>
+      <Button
+        type='button'
+        variant='link'
+        size='sm'
+        className='ms-auto h-7 px-0 text-xs'
+        onClick={onOpenDetail}
+      >
+        打开完整详情 →
+      </Button>
+    </div>
+  )
+}
+
+/** 列表行展开区：快看概要 / 请求健康 / 用量窗口 / 成本。 */
 export function VmRowDetail({
   vm,
   accounts,
@@ -679,16 +786,24 @@ export function VmRowDetail({
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
         <RowDetailAccountStatus vm={vm} />
-        <Button
-          type='button'
-          variant='link'
-          size='sm'
-          className='h-6 px-0 text-xs'
-          onClick={onOpenDetail}
-        >
-          打开完整详情 →
-        </Button>
+        {vm.gemini ? (
+          <Button
+            type='button'
+            variant='link'
+            size='sm'
+            className='h-6 px-0 text-xs'
+            onClick={onOpenDetail}
+          >
+            打开完整详情 →
+          </Button>
+        ) : null}
       </div>
+      <QuickLookSummary
+        vm={vm}
+        accounts={accounts}
+        now={now}
+        onOpenDetail={onOpenDetail}
+      />
       {vm.auto_stop?.state === 'pending' ||
       vm.auto_stop?.state === 'completed' ? (
         <div className='mb-3'>
