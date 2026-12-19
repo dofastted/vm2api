@@ -497,7 +497,7 @@ export function DetailMoreDialogs(props: DetailMoreDialogsProps) {
         description={`${vm.name || vm.id} · 自动测活与续热计划`}
         returnFocusRef={returnFocusRef}
       >
-        <VmTestSchedule key={vm.id} vm={vm} {...testChat} />
+        <VmTestSchedule key={vm.id} vm={vm} models={testChat.models} />
       </ModalShell>
 
       <ModalShell

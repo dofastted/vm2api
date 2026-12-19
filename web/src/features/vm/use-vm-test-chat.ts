@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   useIsMutating,
   useMutation,
@@ -31,12 +31,6 @@ export function useVmTestChat(
   const [maxTokens, setMaxTokens] = useState(8192)
   const [reasoningEffort, setReasoningEffort] = useState('medium')
   const [result, setResult] = useState<TestChatResult | null>(null)
-  const edited = useRef({
-    model: false,
-    prompt: false,
-    maxTokens: false,
-    reasoningEffort: false,
-  })
   const models = useMemo(
     () => testModels.data?.items || testModels.data?.models || [],
     [testModels.data]
@@ -48,42 +42,6 @@ export function useVmTestChat(
       setModel(models[0].id)
     }
   }, [models, model])
-
-  const onModelChange = useCallback((value: string) => {
-    edited.current.model = true
-    setModel(value)
-  }, [])
-  const onPromptChange = useCallback((value: string) => {
-    edited.current.prompt = true
-    setPrompt(value)
-  }, [])
-  const onMaxTokensChange = useCallback((value: number) => {
-    edited.current.maxTokens = true
-    setMaxTokens(value)
-  }, [])
-  const onReasoningEffortChange = useCallback((value: string) => {
-    edited.current.reasoningEffort = true
-    setReasoningEffort(value)
-  }, [])
-  const onLoadSchedule = useCallback(
-    (schedule: {
-      model: string
-      prompt: string
-      max_tokens: number | null
-      reasoning_effort: string | null
-    }) => {
-      if (!edited.current.model) setModel(schedule.model)
-      if (!edited.current.prompt) setPrompt(schedule.prompt)
-      if (isCodexVm(vm)) {
-        if (!edited.current.reasoningEffort) {
-          setReasoningEffort(schedule.reasoning_effort || 'medium')
-        }
-      } else if (!edited.current.maxTokens) {
-        setMaxTokens(schedule.max_tokens || 64)
-      }
-    },
-    [vm]
-  )
 
   const mutationKey = ['panel', 'vm', id, 'test-chat'] as const
   const running = useIsMutating({ mutationKey }) > 0
@@ -166,11 +124,10 @@ export function useVmTestChat(
     running,
     modelsRefreshing: testModels.isFetching || refreshModels.isPending,
     canRefreshModels: canTest,
-    onModelChange,
-    onPromptChange,
-    onMaxTokensChange,
-    onReasoningEffortChange,
-    onLoadSchedule,
+    onModelChange: setModel,
+    onPromptChange: setPrompt,
+    onMaxTokensChange: setMaxTokens,
+    onReasoningEffortChange: setReasoningEffort,
     onTest: () => {
       // React 尚未提交禁用状态时，第二次点击也必须命中同一槽位的在途请求。
       if (qc.isMutating({ mutationKey })) return

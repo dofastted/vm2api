@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
@@ -122,6 +122,8 @@ export function VmShellCard({
   onChanged: () => void
 }) {
   const [open, setOpen] = useState(false)
+  const [connected, setConnected] = useState(false)
+  const closeRef = useRef<HTMLButtonElement>(null)
   const id = vm.id
   const container = String(
     (vm.runtime as Record<string, unknown> | undefined)?.container ||
@@ -199,20 +201,37 @@ export function VmShellCard({
         <CardTitle className='text-sm'>终端</CardTitle>
         {open ? (
           <Button
+            ref={closeRef}
             size='sm'
             variant='ghost'
             className='h-7'
             onClick={() => setOpen(false)}
           >
-            关闭
+            关闭终端
           </Button>
         ) : null}
       </CardHeader>
       <CardContent className='pt-0'>
         {open ? (
-          <div className='h-[320px] max-w-full min-w-0 overflow-hidden sm:h-[420px]'>
+          <div
+            data-shell-connected={connected || undefined}
+            className='h-[320px] max-w-full min-w-0 overflow-hidden sm:h-[420px]'
+            onKeyDownCapture={(event) => {
+              if (
+                event.ctrlKey &&
+                event.altKey &&
+                event.shiftKey &&
+                event.code === 'KeyF'
+              ) {
+                event.preventDefault()
+                event.stopPropagation()
+                closeRef.current?.focus()
+              }
+            }}
+          >
             <Terminal
-              key={`${id}:${vm.resolved_dataplane}:${vm.resolved_crag_kernel_version}`}
+              key={id}
+              onConnectionChange={setConnected}
               ticketPath={`/api/panel/vms/${encodeURIComponent(id)}/shell-ticket`}
               socketPath={`/api/panel/vms/${encodeURIComponent(id)}/shell`}
               commands={commands}
@@ -230,6 +249,12 @@ export function VmShellCard({
               <span className='font-mono'>/help</span> 查看快捷指令
             </span>
           </div>
+        )}
+        {connected && (
+          <p className='mt-2 text-xs text-muted-foreground'>
+            Esc 发送给终端。按 Ctrl + Alt + Shift + F 移出终端，再按 Esc
+            隐藏窗口并保留会话。
+          </p>
         )}
       </CardContent>
     </Card>

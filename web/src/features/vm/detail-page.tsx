@@ -1744,46 +1744,48 @@ export function VmDetailBody({
           </DialogContent>
         </Dialog>
 
-        <DetailHeavyDialogs
-          desktopSupported={desktopSupported}
-          onSwitchToReauth={
-            perms.credential ? () => setModal('reauth') : undefined
-          }
-          modal={isHeavyModal(modal) ? modal : null}
-          onClose={() => setModal(null)}
-          returnFocusRef={returnFocusRef}
-          vm={vm}
-          kernel={kernel}
-          proxy={proxy}
-          seed={seed.data}
-          seedError={seed.isError ? seed.error.message : null}
-          seedDebug={seedDebug}
-          onSeedDebug={setSeedDebug}
-          seedUploadLog={seedUploadLog.data}
-          seedUploadLoading={seedUploadLog.isPending && seedDebug}
-          seedUploadError={
-            seedUploadLog.isError ? seedUploadLog.error.message : null
-          }
-          onSaveSeed={(next) => saveSeed.mutateAsync(next)}
-          savingSeed={saveSeed.isPending}
-          savingTimezone={saveTimezone.isPending}
-          onTimezoneSave={(timezone) => saveTimezone.mutate({ timezone })}
-          onTimezoneFollowProxy={() =>
-            saveTimezone.mutate({ timezone_follow_proxy: true })
-          }
-          onAction={act}
-          busy={busy}
-          onRefresh={() => void refreshAll()}
-          onReset={() => {
-            setModal(null)
-            setResetInput('')
-            setConfirmReset(true)
-          }}
-          onDelete={() => {
-            setModal(null)
-            setConfirmDel(true)
-          }}
-        />
+        {isAdmin && (
+          <DetailHeavyDialogs
+            desktopSupported={desktopSupported}
+            onSwitchToReauth={
+              perms.credential ? () => setModal('reauth') : undefined
+            }
+            modal={isHeavyModal(modal) ? modal : null}
+            onClose={() => setModal(null)}
+            returnFocusRef={returnFocusRef}
+            vm={vm}
+            kernel={kernel}
+            proxy={proxy}
+            seed={seed.data}
+            seedError={seed.isError ? seed.error.message : null}
+            seedDebug={seedDebug}
+            onSeedDebug={setSeedDebug}
+            seedUploadLog={seedUploadLog.data}
+            seedUploadLoading={seedUploadLog.isPending && seedDebug}
+            seedUploadError={
+              seedUploadLog.isError ? seedUploadLog.error.message : null
+            }
+            onSaveSeed={(next) => saveSeed.mutateAsync(next)}
+            savingSeed={saveSeed.isPending}
+            savingTimezone={saveTimezone.isPending}
+            onTimezoneSave={(timezone) => saveTimezone.mutate({ timezone })}
+            onTimezoneFollowProxy={() =>
+              saveTimezone.mutate({ timezone_follow_proxy: true })
+            }
+            onAction={act}
+            busy={busy}
+            onRefresh={() => void refreshAll()}
+            onReset={() => {
+              setModal(null)
+              setResetInput('')
+              setConfirmReset(true)
+            }}
+            onDelete={() => {
+              setModal(null)
+              setConfirmDel(true)
+            }}
+          />
+        )}
 
         <DetailMoreDialogs
           modal={

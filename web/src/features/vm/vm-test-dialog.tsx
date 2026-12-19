@@ -30,7 +30,7 @@ function TestBody({ vm, chat }: { vm: Vm; chat: TestChat }) {
       isCodex={isCodexVm(vm)}
       dataplane={vm.resolved_dataplane}
       cragKernelVersion={vm.resolved_crag_kernel_version}
-      schedule={<VmTestSchedule key={vm.id} vm={vm} {...chat} />}
+      schedule={<VmTestSchedule key={vm.id} vm={vm} models={chat.models} />}
     />
   )
 }

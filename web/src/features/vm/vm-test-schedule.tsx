@@ -20,6 +20,7 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { meQueryOptions } from '@/features/auth/queries'
+import { VmTestParameters } from '@/features/vm/detail-test-tab'
 import { TimezonePicker } from '@/features/vm/timezone-picker'
 
 type ScheduleFrequency = 'hourly' | 'daily' | 'weekly'
@@ -91,16 +92,10 @@ type SyncPayload = {
   schedule: ScheduleStructure
 }
 
-type TestParams = {
-  vm: Vm
-  models: { id: string }[]
-  model: string
-  prompt: string
-  maxTokens: number
-  reasoningEffort: string
-  onPromptChange: (value: string) => void
-  onLoadSchedule: (schedule: TestSchedule) => void
-}
+type PlanParams = Pick<
+  TestSchedule,
+  'model' | 'prompt' | 'max_tokens' | 'reasoning_effort'
+>
 
 const WEEKDAY_OPTIONS = [
   { value: 1, label: '周一' },
@@ -164,8 +159,8 @@ export type FormState = {
   autoRenew: boolean
   model: string
   prompt: string
-  maxTokens: number
-  reasoningEffort: string
+  maxTokens: number | null
+  reasoningEffort: string | null
   codex: boolean
 }
 
@@ -193,8 +188,8 @@ function formFrom(schedule: TestSchedule): FormState {
     autoRenew: scheduleAutoRenewFrom(schedule),
     model: schedule.model,
     prompt: schedule.prompt,
-    maxTokens: schedule.max_tokens ?? 0,
-    reasoningEffort: schedule.reasoning_effort ?? '',
+    maxTokens: schedule.max_tokens,
+    reasoningEffort: schedule.reasoning_effort,
     codex: schedule.reasoning_effort != null,
   }
 }
@@ -231,13 +226,10 @@ function structureEqual(a: ScheduleStructure, b: ScheduleStructure) {
 export function VmTestSchedule({
   vm,
   models,
-  model,
-  prompt,
-  maxTokens,
-  reasoningEffort,
-  onPromptChange,
-  onLoadSchedule,
-}: TestParams) {
+}: {
+  vm: Vm
+  models: { id: string }[]
+}) {
   const codex = isCodexVm(vm)
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
@@ -251,6 +243,8 @@ export function VmTestSchedule({
   const [enabled, setEnabled] = useState(false)
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>('test')
   const [autoRenew, setAutoRenew] = useState(false)
+  // 两个计划入口只共享模型目录，临时对话的编辑不参与保存或跨槽同步。
+  const [draft, setDraft] = useState<Partial<PlanParams>>({})
   const [structure, setStructure] =
     useState<ScheduleStructure>(defaultStructure)
   const [confirmKind, setConfirmKind] = useState<
@@ -276,7 +270,12 @@ export function VmTestSchedule({
   })
   const saved = scheduleQuery.data?.schedule || null
 
-  const selectedModel = model || models[0]?.id || ''
+  const {
+    model: selectedModel = models[0]?.id || '',
+    prompt = 'hello',
+    max_tokens: maxTokens = 8192,
+    reasoning_effort: reasoningEffort = 'medium',
+  } = draft
   const form: FormState = {
     enabled,
     structure,
@@ -296,7 +295,7 @@ export function VmTestSchedule({
     setStructure(structureFromSchedule(schedule))
     setScheduleMode(scheduleModeFrom(schedule.mode))
     setAutoRenew(scheduleAutoRenewFrom(schedule))
-    onLoadSchedule(schedule)
+    setDraft(schedule)
   }
 
   useEffect(() => {
@@ -351,15 +350,7 @@ export function VmTestSchedule({
       }),
     onSuccess: (data) => {
       qc.setQueryData(queryKey, data)
-      if (data.schedule) {
-        base.current = data.schedule
-        setStale(false)
-        setEnabled(data.schedule.enabled)
-        setStructure(structureFromSchedule(data.schedule))
-        setScheduleMode(scheduleModeFrom(data.schedule.mode))
-        setAutoRenew(scheduleAutoRenewFrom(data.schedule))
-        onPromptChange(data.schedule.prompt)
-      }
+      if (data.schedule) adopt(data.schedule)
       toast.success(
         data.schedule?.enabled ? '定时测试已启用' : '测试计划已保存'
       )
@@ -375,6 +366,7 @@ export function VmTestSchedule({
       base.current = null
       setStale(false)
       setEnabled(false)
+      setDraft({})
       setScheduleMode('test')
       setAutoRenew(false)
       setStructure(defaultStructure())
@@ -661,6 +653,31 @@ export function VmTestSchedule({
             </div>
           </div>
 
+          <details className='space-y-3'>
+            <summary className='cursor-pointer text-sm'>
+              计划参数 · {selectedModel || '选择模型'}
+            </summary>
+            <VmTestParameters
+              models={models}
+              isCodex={codex}
+              model={selectedModel}
+              prompt={prompt}
+              maxTokens={maxTokens ?? 8192}
+              reasoningEffort={reasoningEffort ?? 'medium'}
+              onModelChange={(model) =>
+                setDraft((prev) => ({ ...prev, model }))
+              }
+              onPromptChange={(prompt) =>
+                setDraft((prev) => ({ ...prev, prompt }))
+              }
+              onMaxTokensChange={(max_tokens) =>
+                setDraft((prev) => ({ ...prev, max_tokens }))
+              }
+              onReasoningEffortChange={(reasoning_effort) =>
+                setDraft((prev) => ({ ...prev, reasoning_effort }))
+              }
+            />
+          </details>
           <div className='flex flex-wrap items-center gap-2'>
             <Button
               size='sm'

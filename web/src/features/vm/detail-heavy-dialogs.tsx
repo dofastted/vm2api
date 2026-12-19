@@ -6,7 +6,6 @@ import type {
   VmProxySnap,
   VmSeedSettings,
 } from '@/types/panel-vm'
-import { cn } from '@/lib/utils'
 import { isRemoteVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import {
@@ -41,6 +40,7 @@ function HeavyModalShell({
   title,
   description,
   returnFocusRef,
+  keepAlive = false,
   children,
 }: {
   open: boolean
@@ -48,12 +48,37 @@ function HeavyModalShell({
   title: string
   description: string
   returnFocusRef?: RefObject<HTMLElement | null>
+  keepAlive?: boolean
   children: React.ReactNode
 }) {
+  const content = (
+    <Suspense
+      fallback={
+        <p
+          role='status'
+          className='py-6 text-center text-sm text-muted-foreground'
+        >
+          正在加载{title}…
+        </p>
+      }
+    >
+      {children}
+    </Suspense>
+  )
+  const session = useSessionPanel(content)
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className={cn('flex max-h-[88vh] flex-col gap-3 sm:max-w-3xl')}
+        className='flex max-h-[88vh] flex-col gap-3 sm:max-w-3xl'
+        onEscapeKeyDown={(event) => {
+          // Radix 在捕获阶段关闭弹窗。保留传播，让 xterm 自己处理 Esc。
+          if (
+            event.target instanceof HTMLTextAreaElement &&
+            event.target.closest('[data-shell-connected]')
+          ) {
+            event.preventDefault()
+          }
+        }}
         onCloseAutoFocus={restoreDialogFocus(returnFocusRef)}
       >
         <DialogHeader>
@@ -61,20 +86,10 @@ function HeavyModalShell({
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3 pb-1'>
-          <Suspense
-            fallback={
-              <p
-                role='status'
-                className='py-6 text-center text-sm text-muted-foreground'
-              >
-                正在加载{title}…
-              </p>
-            }
-          >
-            {children}
-          </Suspense>
+          {keepAlive ? session.outlet : content}
         </div>
       </DialogContent>
+      {keepAlive && session.panel}
     </Dialog>
   )
 }
@@ -176,6 +191,7 @@ export function DetailHeavyDialogs(props: {
     <>
       <HeavyModalShell
         open={modal === 'ops'}
+        keepAlive
         onOpenChange={(open) => !open && onClose()}
         title='运行维护'
         description={`${vm.name || vm.id} · 容器/宿主机、内核、硬件特征与环境时区`}
@@ -199,6 +215,7 @@ export function DetailHeavyDialogs(props: {
 
       <HeavyModalShell
         open={modal === 'seed'}
+        keepAlive
         onOpenChange={(open) => !open && onClose()}
         title='初始化配置'
         description={`${vm.name || vm.id} · 种子策略、时区与遥测设置`}
@@ -268,6 +285,7 @@ export function DetailHeavyDialogs(props: {
 
       <HeavyModalShell
         open={modal === 'shell'}
+        keepAlive
         onOpenChange={(open) => !open && onClose()}
         title='槽位终端'
         description={`${vm.name || vm.id} · ${remote ? '远端容器' : '容器'}命令行与快捷指令`}

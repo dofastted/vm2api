@@ -1858,6 +1858,98 @@ describe('VM destructive action confirmations', () => {
     }
   })
 
+  const findScheduleNodes = (
+    node: ReactNode,
+    pred: (el: ReactElement<Record<string, unknown>>) => boolean
+  ): ReactElement<Record<string, unknown>>[] => {
+    const out: ReactElement<Record<string, unknown>>[] = []
+    const walk = (n: ReactNode) => {
+      if (!n || typeof n !== 'object') return
+      if (Array.isArray(n)) {
+        n.forEach(walk)
+        return
+      }
+      const el = n as ReactElement<Record<string, unknown>>
+      if (pred(el)) out.push(el)
+      if (el.props?.children) walk(el.props.children as ReactNode)
+    }
+    walk(node)
+    return out
+  }
+  it.each(['anthropic', 'openai'])(
+    'saves only the timezone change after a temporary %s chat',
+    async (platform) => {
+      const h = await setupStatefulQueryHarness()
+      const codex = platform === 'openai'
+      const plan = {
+        enabled: true,
+        frequency: 'daily',
+        time: '09:00',
+        timezone: 'Asia/Shanghai',
+        model: codex ? 'gpt-scheduled' : 'claude-scheduled',
+        prompt: 'SCHEDULED',
+        ...(codex ? { reasoning_effort: 'high' } : { max_tokens: 128 }),
+      }
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      h.client.setQueryData(['panel', 'vm', 'vm-01', 'test-schedule'], {
+        schedule: plan,
+      })
+      h.client.setQueryData(['panel', 'test-schedule', 'default'], {
+        schedule: null,
+      })
+      h.apiMock.mockResolvedValue({ schedule: plan })
+      const { VmTestSchedule } = await import('./vm-test-schedule')
+      const { TimezonePicker } = await import('./timezone-picker')
+      const { Button } = await import('@/components/ui/button')
+      try {
+        // Simulate the old caller forwarding every temporary chat field, including a different model catalog.
+        const props = {
+          vm: { id: 'vm-01', platform } as never,
+          models: [{ id: 'temporary' }],
+          model: 'temporary',
+          prompt: 'Q',
+          maxTokens: 8192,
+          reasoningEffort: 'low',
+          onLoadSchedule: vi.fn(),
+          onPromptChange: vi.fn(),
+        }
+        h.render(VmTestSchedule, props)
+        const tree = h.render(VmTestSchedule, props)
+        const [timezone] = findScheduleNodes(
+          tree,
+          (el) => el.type === TimezonePicker
+        )
+        ;(timezone.props.onChange as (zone: string) => void)('Asia/Tokyo')
+        const [save] = findScheduleNodes(
+          h.render(VmTestSchedule, props),
+          (el) =>
+            el.type === Button &&
+            JSON.stringify(el.props.children).includes('保存计划')
+        )
+        ;(save.props.onClick as () => void)()
+        await vi.waitFor(() =>
+          expect(h.apiMock).toHaveBeenCalledWith(
+            '/api/panel/vms/vm-01/test-schedule',
+            expect.objectContaining({ method: 'PUT' })
+          )
+        )
+        const call = h.apiMock.mock.calls.find(
+          ([, options]) => (options as RequestInit)?.method === 'PUT'
+        )
+        expect(JSON.parse(String((call?.[1] as RequestInit).body))).toEqual({
+          ...plan,
+          timezone: 'Asia/Tokyo',
+          minute: 0,
+          weekdays: [1],
+          mode: 'test',
+          auto_renew: false,
+        })
+      } finally {
+        h.unmount()
+      }
+    }
+  )
+
   it('describes cross-type syncAll impact accurately and submits explicit auto_renew (both false and true)', async () => {
     const runSyncCase = async (
       autoRenew: boolean,
@@ -1885,24 +1977,6 @@ describe('VM destructive action confirmations', () => {
       const { ConfirmDialog } = await import('@/components/confirm-dialog')
       const { Button } = await import('@/components/ui/button')
       const { VmTestSchedule } = await import('./vm-test-schedule')
-      const findNodes = (
-        node: ReactNode,
-        pred: (el: ReactElement<Record<string, unknown>>) => boolean
-      ): ReactElement<Record<string, unknown>>[] => {
-        const out: ReactElement<Record<string, unknown>>[] = []
-        const walk = (n: ReactNode) => {
-          if (!n || typeof n !== 'object') return
-          if (Array.isArray(n)) {
-            n.forEach(walk)
-            return
-          }
-          const el = n as ReactElement<Record<string, unknown>>
-          if (pred(el)) out.push(el)
-          if (el.props?.children) walk(el.props.children as ReactNode)
-        }
-        walk(node)
-        return out
-      }
       try {
         const props = {
           vm: { id: 'vm-01', name: 'Slot 01' } as never,
@@ -1915,7 +1989,7 @@ describe('VM destructive action confirmations', () => {
           onLoadSchedule: vi.fn(),
         }
         let tree = h.render(VmTestSchedule, props)
-        const syncAllBtn = findNodes(
+        const syncAllBtn = findScheduleNodes(
           tree,
           (el) =>
             el.type === Button &&
@@ -1925,7 +1999,7 @@ describe('VM destructive action confirmations', () => {
         expect(syncAllBtn).toBeDefined()
         ;(syncAllBtn.props.onClick as () => void)()
         tree = h.render(VmTestSchedule, props)
-        const dialog = findNodes(
+        const dialog = findScheduleNodes(
           tree,
           (el) => el.type === ConfirmDialog && el.props.open === true
         )[0]
