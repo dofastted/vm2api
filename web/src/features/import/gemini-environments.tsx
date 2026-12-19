@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
@@ -967,7 +967,7 @@ function EnvironmentData({
   const account = environment.account
   const perms = useVmPerms()
   const [subDialogOpen, setSubDialogOpen] = useState(false)
-  const envVm = geminiSlot(environment)
+  const envVm = useMemo(() => geminiSlot(environment), [environment])
   const subExpiry = resolveSubscriptionExpiry(envVm, now)
   return (
     <dl className='grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-3'>
@@ -1125,11 +1125,13 @@ function EnvironmentData({
               >
                 {subExpiry ? '修改' : '设置'}
               </Button>
-              <SubscriptionExpiryDialog
-                vm={envVm}
-                open={subDialogOpen}
-                onOpenChange={setSubDialogOpen}
-              />
+              {subDialogOpen ? (
+                <SubscriptionExpiryDialog
+                  vm={envVm}
+                  open={subDialogOpen}
+                  onOpenChange={setSubDialogOpen}
+                />
+              ) : null}
             </>
           ) : null}
         </dd>
@@ -2092,16 +2094,26 @@ export function GeminiEnvironments({
     ...geminiProxyOptions,
     enabled: inventory.data?.available === true,
   })
-  const proxyPool = proxies.data?.proxies ?? []
-  const exits = proxyPool.filter((proxy) => isGeminiProxy(proxy))
+  const proxyPool = useMemo(
+    () => proxies.data?.proxies ?? [],
+    [proxies.data?.proxies]
+  )
+  const exits = useMemo(
+    () => proxyPool.filter((proxy) => isGeminiProxy(proxy)),
+    [proxyPool]
+  )
   // Gemini seats per row (`bind_limit_gemini`), counted from this inventory.
   // A new environment is only offered rows with a free seat.
-  const seats = geminiSeats(
-    proxies.data?.config?.bind_limit_gemini,
-    inventory.data?.environments
+  const seats = useMemo(
+    () =>
+      geminiSeats(
+        proxies.data?.config?.bind_limit_gemini,
+        inventory.data?.environments
+      ),
+    [proxies.data?.config?.bind_limit_gemini, inventory.data?.environments]
   )
   const busy = useGeminiBusy()
-  const now = useNow(60_000)
+  const now = useNow(60_000, !isImport)
   const [proxyId, setProxyId] = useState('')
   const [proxyPasteText, setProxyPasteText] = useState('')
   const [authMethod, setAuthMethod] = useState<'oauth' | 'oauth_file'>('oauth')
@@ -2142,14 +2154,25 @@ export function GeminiEnvironments({
   const environment = inventory.data?.environments.find(
     (item) => item.id === selectedId
   )
+  const boundProxy = useMemo(
+    () =>
+      environment
+        ? (proxyPool.find((item) => item.id === environment.proxy_id) ?? null)
+        : null,
+    [environment, proxyPool]
+  )
   // While an OAuth import is mid-flight/retrying, keep its own seat selectable so
   // retrying with the same proxy or switching to another free proxy both work.
   const retrySeatEnvId =
     isImport && createdDraft && environment?.auth_state !== 'authorized'
       ? createdDraft.id
       : null
-  const openExits = exits.filter((proxy) =>
-    geminiProxyHasSeat(proxy.id, seats, retrySeatEnvId)
+  const openExits = useMemo(
+    () =>
+      exits.filter((proxy) =>
+        geminiProxyHasSeat(proxy.id, seats, retrySeatEnvId)
+      ),
+    [exits, seats, retrySeatEnvId]
   )
 
   // Accounts a batch import would skip for want of a free Gemini seat.
@@ -2533,10 +2556,6 @@ export function GeminiEnvironments({
             ? '请先兑换 CRAGGemini 内核。'
             : null)
 
-  const boundProxy = environment
-    ? (proxyPool.find((item) => item.id === environment.proxy_id) ?? null)
-    : null
-
   const isOAuthInProgress =
     isImport &&
     authMethod === 'oauth' &&
@@ -2631,14 +2650,16 @@ export function GeminiEnvironments({
                 <Download className='size-4' aria-hidden='true' />
                 导出完整包
               </Button>
-              <VmPackageDialog
-                kind='gemini'
-                vmId={environment.id}
-                open={exportPackId === environment.id}
-                onOpenChange={(open) => {
-                  if (!open) setExportPackId(null)
-                }}
-              />
+              {exportPackId === environment.id ? (
+                <VmPackageDialog
+                  kind='gemini'
+                  vmId={environment.id}
+                  open
+                  onOpenChange={(open) => {
+                    if (!open) setExportPackId(null)
+                  }}
+                />
+              ) : null}
             </>
           ) : null}
           {environment.auth_method === 'oauth' &&

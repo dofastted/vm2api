@@ -9,11 +9,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from '@/components/ui/popover'
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from '@/components/ui/tooltip'
+import { LOG_FOCUS_RING, TooltipButton } from './log-cells'
 import {
   chainItemName,
   chainItemStatus,
@@ -78,6 +74,8 @@ function attemptMeta(item: ProviderChainItem): string[] {
   return parts
 }
 
+const ATTEMPT_BTN_CLASS = `relative z-10 flex min-h-6 w-full min-w-0 cursor-help items-center rounded-xs text-left ${LOG_FOCUS_RING}`
+
 /** 单次请求：表格仅展示短编号（带平台色点），邮箱/展示名/ID 放悬停 tooltip。 */
 function SingleAttempt({
   name,
@@ -95,24 +93,13 @@ function SingleAttempt({
   const displayName = item?.vmDisplayName || row.vmDisplayName
   const rawVmId = item?.vmId || row.vmId
   return (
-    <Tooltip delayDuration={300}>
-      <TooltipTrigger asChild>
-        <span className='flex min-w-0 cursor-help items-center gap-1.5'>
-          {dot ? (
-            <span
-              aria-hidden='true'
-              className={cn('h-1.5 w-1.5 shrink-0 rounded-full', dot)}
-            />
-          ) : null}
-          <span className='logs-text-mono min-w-0 truncate font-mono'>
-            {name}
-          </span>
-          {sticky ? (
-            <Link2 className='h-3 w-3 shrink-0 text-violet-500' />
-          ) : null}
-        </span>
-      </TooltipTrigger>
-      <TooltipContent side='bottom' align='start' className='max-w-[320px]'>
+    <TooltipButton
+      delayDuration={300}
+      side='bottom'
+      align='start'
+      contentClassName='max-w-[320px]'
+      buttonClassName={`${ATTEMPT_BTN_CLASS} gap-1.5`}
+      content={
         <div className='space-y-1.5'>
           <div className='flex items-center gap-1.5 text-xs font-medium'>
             <span className='font-mono'>{name}</span>
@@ -163,8 +150,22 @@ function SingleAttempt({
             ) : null}
           </div>
         </div>
-      </TooltipContent>
-    </Tooltip>
+      }
+    >
+      {dot ? (
+        <span
+          aria-hidden='true'
+          className={cn('h-1.5 w-1.5 shrink-0 rounded-full', dot)}
+        />
+      ) : null}
+      <span className='logs-text-mono min-w-0 truncate font-mono'>{name}</span>
+      {sticky ? (
+        <Link2
+          className='h-3 w-3 shrink-0 text-violet-500'
+          aria-hidden='true'
+        />
+      ) : null}
+    </TooltipButton>
   )
 }
 
@@ -192,7 +193,7 @@ export function ProviderChainPopover({
         <Button
           type='button'
           variant='ghost'
-          className='h-auto w-full min-w-0 p-0 font-normal hover:bg-transparent'
+          className='relative z-10 h-auto min-h-6 w-full min-w-0 p-0 font-normal hover:bg-transparent'
           aria-label={`${name} - ${chain.length}次`}
         >
           <span className='flex w-full min-w-0 items-center gap-1'>
@@ -208,7 +209,10 @@ export function ProviderChainPopover({
             <Badge variant='secondary' className='shrink-0 px-1 text-[10px]'>
               {chain.length}次
             </Badge>
-            <InfoIcon className='h-3 w-3 shrink-0 text-muted-foreground' />
+            <InfoIcon
+              className='h-3 w-3 shrink-0 text-muted-foreground'
+              aria-hidden='true'
+            />
           </span>
         </Button>
       </PopoverTrigger>
@@ -233,18 +237,11 @@ export function ProviderChainPopover({
             const isLast = index === chain.length - 1
             const terminal = terminalStateLabel(item.terminalState)
             return (
-              <div
+              <button
                 key={`${item.attemptNumber}-${index}`}
-                role='button'
-                tabIndex={0}
-                className='relative -m-1 flex cursor-pointer gap-2 rounded-md p-1 transition-colors hover:bg-muted/50'
+                type='button'
+                className={`relative -m-1 flex w-[calc(100%+0.5rem)] cursor-pointer gap-2 rounded-md p-1 text-left transition-colors hover:bg-muted/50 ${LOG_FOCUS_RING}`}
                 onClick={() => onChainItemClick(index)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault()
-                    onChainItemClick(index)
-                  }
-                }}
               >
                 <div className='flex flex-col items-center'>
                   <div
@@ -253,7 +250,10 @@ export function ProviderChainPopover({
                       style.bg
                     )}
                   >
-                    <Icon className={cn('h-3 w-3', style.color)} />
+                    <Icon
+                      className={cn('h-3 w-3', style.color)}
+                      aria-hidden='true'
+                    />
                   </div>
                   {!isLast ? (
                     <div className='min-h-[8px] w-0.5 flex-1 bg-border' />
@@ -285,7 +285,7 @@ export function ProviderChainPopover({
                     </p>
                   ) : null}
                 </div>
-              </div>
+              </button>
             )
           })}
         </div>
@@ -296,6 +296,22 @@ export function ProviderChainPopover({
         </div>
       </PopoverContent>
     </Popover>
+  )
+}
+
+function MultiplierBadge({ multiplier }: { multiplier: number | null }) {
+  if (multiplier == null) return null
+  return (
+    <Badge
+      variant='outline'
+      className={cn(
+        'shrink-0 px-1 py-0 text-[10px]',
+        multiplierBadgeClass(multiplier)
+      )}
+      title='分组倍率'
+    >
+      x{multiplier.toFixed(2)}
+    </Badge>
   )
 }
 
@@ -329,7 +345,7 @@ export function ProviderCell({
       <div className='flex min-w-0 flex-col items-start gap-0.5'>
         <div className='flex w-full min-w-0 items-center gap-1.5 overflow-hidden'>
           <span className='relative flex h-2 w-2 shrink-0'>
-            <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400 opacity-75' />
+            <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400 opacity-75 motion-reduce:animate-none' />
             <span className='relative inline-flex h-2 w-2 rounded-full bg-sky-500' />
           </span>
           <div className='min-w-0 flex-1 overflow-hidden'>
@@ -339,55 +355,44 @@ export function ProviderCell({
                 onChainItemClick={onChainItemClick}
               />
             ) : (
-              <Tooltip delayDuration={300}>
-                <TooltipTrigger asChild>
-                  <span className='flex min-w-0 cursor-help items-center gap-1'>
-                    <span className='logs-text-mono min-w-0 truncate font-mono'>
-                      {activeName}
-                    </span>
-                    {attempts != null && attempts > 1 ? (
-                      <Badge
-                        variant='secondary'
-                        className='shrink-0 px-1 text-[10px]'
-                      >
-                        第{attempts}次
-                      </Badge>
-                    ) : null}
-                  </span>
-                </TooltipTrigger>
-                <TooltipContent
-                  side='bottom'
-                  align='start'
-                  className='max-w-[320px] space-y-1 text-xs'
-                >
-                  <div className='font-medium'>{activeName}</div>
-                  <div className='text-[11px] opacity-80'>
-                    阶段：{livePhaseLabel(live.phase)}
-                    {attempts != null && attempts > 0
-                      ? ` · 第 ${attempts} 次尝试`
-                      : ''}
-                  </div>
-                  {live.accountId || row.providerName ? (
+              <TooltipButton
+                delayDuration={300}
+                side='bottom'
+                align='start'
+                contentClassName='max-w-[320px] space-y-1 text-xs'
+                buttonClassName={`${ATTEMPT_BTN_CLASS} gap-1`}
+                content={
+                  <>
+                    <div className='font-medium'>{activeName}</div>
                     <div className='text-[11px] opacity-80'>
-                      账号：{row.providerName || live.accountId}
+                      阶段：{livePhaseLabel(live.phase)}
+                      {attempts != null && attempts > 0
+                        ? ` · 第 ${attempts} 次尝试`
+                        : ''}
                     </div>
-                  ) : null}
-                </TooltipContent>
-              </Tooltip>
+                    {row.providerName || live.accountId ? (
+                      <div className='text-[11px] opacity-80'>
+                        账号：{row.providerName || live.accountId}
+                      </div>
+                    ) : null}
+                  </>
+                }
+              >
+                <span className='logs-text-mono min-w-0 truncate font-mono'>
+                  {activeName}
+                </span>
+                {attempts != null && attempts > 1 ? (
+                  <Badge
+                    variant='secondary'
+                    className='shrink-0 px-1 text-[10px]'
+                  >
+                    第{attempts}次
+                  </Badge>
+                ) : null}
+              </TooltipButton>
             )}
           </div>
-          {multiplier != null ? (
-            <Badge
-              variant='outline'
-              className={cn(
-                'shrink-0 px-1 py-0 text-[10px]',
-                multiplierBadgeClass(multiplier)
-              )}
-              title='分组倍率'
-            >
-              x{multiplier.toFixed(2)}
-            </Badge>
-          ) : null}
+          <MultiplierBadge multiplier={multiplier} />
         </div>
       </div>
     )
@@ -398,18 +403,7 @@ export function ProviderCell({
         <div className='min-w-0 flex-1 overflow-hidden'>
           <ProviderChainPopover row={row} onChainItemClick={onChainItemClick} />
         </div>
-        {multiplier != null ? (
-          <Badge
-            variant='outline'
-            className={cn(
-              'shrink-0 px-1 py-0 text-[10px]',
-              multiplierBadgeClass(multiplier)
-            )}
-            title='分组倍率'
-          >
-            x{multiplier.toFixed(2)}
-          </Badge>
-        ) : null}
+        <MultiplierBadge multiplier={multiplier} />
       </div>
     </div>
   )

@@ -1271,7 +1271,19 @@ pub async fn build_live_ctx(
         .as_ref()
         .map(|r| (*r.current()).clone())
         .unwrap_or_else(|| json!({}));
-    let vms = d.slots.list().await;
+    // The slot list, endpoints, account snapshot, Gemini prefs and the two scheduler tables are
+    // independent reads: run them at once (the pools page used to pay their sum).
+    let live = &d.pool_live;
+    let pools_repo = store.scheduler_pools();
+    let endpoints_repo = store.api_endpoints();
+    let (vms, endpoints, account_snap, gemini_prefs, active_penalties, health_states) = tokio::join!(
+        d.slots.list(),
+        endpoints_repo.list_hydrated(),
+        d.accounts.snapshot(),
+        live.gemini_prefs(),
+        pools_repo.list_active_node_penalties(Some(now_ms)),
+        pools_repo.list_credential_health_states(Some(now_ms)),
+    );
     let mut vm_by_id = HashMap::new();
     for v in &vms {
         if let Some(id) = v.get("id") {
@@ -1279,7 +1291,7 @@ pub async fn build_live_ctx(
         }
     }
     let mut ep_by_id = HashMap::new();
-    if let Ok(endpoints) = store.api_endpoints().list_hydrated().await {
+    if let Ok(endpoints) = endpoints {
         for ep in endpoints {
             let id = ep.id.clone();
             if let Ok(v) = serde_json::to_value(&ep) {
@@ -1287,8 +1299,7 @@ pub async fn build_live_ctx(
             }
         }
     }
-    let account_snap = Some(d.accounts.snapshot().await).filter(|v| !v.is_null());
-    let live = &d.pool_live;
+    let account_snap = Some(account_snap).filter(|v| !v.is_null());
     let live_snap = live.live_snapshot();
     let mut live_nodes = HashMap::new();
     if let Some(Value::Array(nodes)) = live_snap.as_ref().and_then(|l| l.get("nodes")) {
@@ -1311,13 +1322,8 @@ pub async fn build_live_ctx(
             gemini_by_id.insert(id, env);
         }
     }
-    let gemini_prefs = live.gemini_prefs().await;
     let mut penalties: HashMap<String, (i64, String)> = HashMap::new();
-    for p in store
-        .scheduler_pools()
-        .list_active_node_penalties(Some(now_ms))
-        .await?
-    {
+    for p in active_penalties? {
         let k = format!("{}:{}", p.node_type, p.node_id);
         if penalties
             .get(&k)
@@ -1327,11 +1333,7 @@ pub async fn build_live_ctx(
         }
     }
     let mut credential_health: HashMap<String, Value> = HashMap::new();
-    if let Ok(states) = store
-        .scheduler_pools()
-        .list_credential_health_states(Some(now_ms))
-        .await
-    {
+    if let Ok(states) = health_states {
         for st in states {
             let key = st.node_key.clone();
             if let Ok(v) = serde_json::to_value(&st) {
@@ -2608,20 +2610,19 @@ async fn pools_baseline(
         let (store, deps) = (store.clone(), deps.clone());
         Box::pin(async move {
             let repo = store.scheduler_pools();
-            let raw: Vec<Value> = repo
-                .list()
-                .await
+            // Pools, bound keys and the live context are independent: load them together.
+            let (raw, bound, ctx) = tokio::join!(
+                repo.list(),
+                repo.list_all_bound_key_summaries(),
+                build_live_ctx(&deps, &store, now_ms),
+            );
+            let raw: Vec<Value> = raw
                 .map_err(|e| e.to_string())?
                 .iter()
                 .map(to_value)
                 .collect();
-            let bound = repo
-                .list_all_bound_key_summaries()
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut ctx = build_live_ctx(&deps, &store, now_ms)
-                .await
-                .map_err(|e| e.message)?;
+            let bound = bound.map_err(|e| e.to_string())?;
+            let mut ctx = ctx.map_err(|e| e.message)?;
             ctx.slot_identities = load_slot_identities(deps.pool_live.as_ref(), &raw).await;
             let mut by_pool: HashMap<String, Vec<Value>> = HashMap::new();
             for b in &bound {

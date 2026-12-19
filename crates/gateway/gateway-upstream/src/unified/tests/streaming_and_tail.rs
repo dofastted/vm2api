@@ -1389,6 +1389,43 @@ pub(super) fn resolve_effective_prompt_mask_enabled_precedence_and_exemptions() 
     let vm_on = view.get_vm("vm-on").unwrap();
     let vm_off = view.get_vm("vm-off").unwrap();
 
+    let google = json!({"compatibility": {
+        "usage_passthrough_presets": {"official_full":true},
+        "craggemini_usage_passthrough_presets": {"zero":true, "official_full":false}
+    }});
+    let mut slot = SlotContext::new(TargetChannel::GeminiCrag, "google-mask");
+    let enabled = |slot: &SlotContext, mode, vm, agy, routing: &Value| {
+        request_prep::resolve_effective_gemini_prompt_mask_enabled(
+            slot,
+            agy,
+            &ResolvedPromptPolicy {
+                prompt_mask_mode: mode,
+                ..policy.clone()
+            },
+            vm,
+            routing,
+        )
+    };
+    use PromptMaskMode::{Inherit, Off, On};
+    for channel in [TargetChannel::GeminiCrag, TargetChannel::GoogleAiPlan] {
+        slot.channel = channel;
+        slot.official_passthrough = false;
+        slot.persona_preset = Some("official_full".into());
+        assert!(!enabled(&slot, Inherit, None, false, &google));
+        assert!(enabled(&slot, Inherit, Some(&vm_on), false, &google));
+        assert!(!enabled(&slot, Off, Some(&vm_on), false, &google));
+        slot.persona_preset = Some("zero_inject".into());
+        assert!(!enabled(&slot, Inherit, None, false, &json!({})));
+        assert!(enabled(&slot, Inherit, None, false, &google));
+        assert!(!enabled(&slot, Inherit, Some(&vm_off), false, &google));
+        assert!(enabled(&slot, On, Some(&vm_off), false, &google));
+        slot.official_passthrough = true;
+        assert!(!enabled(&slot, On, Some(&vm_on), true, &google));
+        assert!(enabled(&slot, Inherit, None, false, &google));
+    }
+    slot.channel = TargetChannel::ApiDirect(WireProtocol::Gemini);
+    assert!(!enabled(&slot, On, Some(&vm_on), false, &google));
+
     // Official CC / aux / effective passthrough are always exempt even when pool says On.
     assert!(!resolve_effective_prompt_mask_enabled(
         true,

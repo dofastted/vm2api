@@ -464,17 +464,31 @@ impl FileSlotData {
         live_cache_ms: f64,
     ) -> vm2_panel::handlers::slots::ListInputs {
         let mut phases: Vec<(&'static str, u64)> = Vec::new();
-        let (lifecycles, slot_identities) = match &self.store {
+        // Lifecycles, identities and the degradation plugin state are independent reads.
+        let (lifecycles, slot_identities, degraded) = match &self.store {
             Some(st) => {
-                let t = std::time::Instant::now();
-                let l = slot_lifecycles(st, records).await;
-                phases.push(("lifecycles", t.elapsed().as_millis() as u64));
-                let t = std::time::Instant::now();
-                let i = slot_identity_map(st, records).await;
-                phases.push(("identities", t.elapsed().as_millis() as u64));
-                (l, i)
+                let lifecycles = async {
+                    let t = std::time::Instant::now();
+                    (
+                        slot_lifecycles(st, records).await,
+                        t.elapsed().as_millis() as u64,
+                    )
+                };
+                let identities = async {
+                    let t = std::time::Instant::now();
+                    (
+                        slot_identity_map(st, records).await,
+                        t.elapsed().as_millis() as u64,
+                    )
+                };
+                let plugins = st.plugins();
+                let degraded = plugins.slot_state_map(vm2_monitors::openai_degraded::PLUGIN_ID);
+                let ((l, l_ms), (i, i_ms), d) = tokio::join!(lifecycles, identities, degraded);
+                phases.push(("lifecycles", l_ms));
+                phases.push(("identities", i_ms));
+                (l, i, d.ok())
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let mut inputs = vm2_panel::handlers::slots::ListInputs {
             active_vm: active_vm_id(&self.project_root),
@@ -493,22 +507,16 @@ impl FileSlotData {
             live.fill_with(records, &mut inputs, live_cache_ms).await;
         }
         inputs.codex_computer_profiles = codex_computer_profiles(&self.project_root, records);
-        if let Some(st) = &self.store {
-            if let Ok(map) = st
-                .plugins()
-                .slot_state_map(vm2_monitors::openai_degraded::PLUGIN_ID)
-                .await
-            {
-                inputs.openai_degradation = map
-                    .into_iter()
-                    .map(|(vid, rec)| {
-                        (
-                            vid,
-                            vm2_monitors::openai_degraded::vm_degradation_view(&rec),
-                        )
-                    })
-                    .collect();
-            }
+        if let Some(map) = degraded {
+            inputs.openai_degradation = map
+                .into_iter()
+                .map(|(vid, rec)| {
+                    (
+                        vid,
+                        vm2_monitors::openai_degraded::vm_degradation_view(&rec),
+                    )
+                })
+                .collect();
         }
         inputs.ipv6_enabled =
             vm2_panel::handlers::slots::view::ipv6_enabled_of(inputs.proxy_pool.as_ref());
@@ -620,21 +628,40 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
     /// Scan slot records and merge live Codex slot runtime (PR #4294) into Codex slots.
     async fn records(&self) -> Vec<Value> {
         let now = vm2_jscompat::time::now_millis();
-        let scanned = vm2_slot::vm_file::scan_vm_records(&self.vm_store.vms_dir()).0;
-        let has_codex = scanned
+        let dir = self.vm_store.vms_dir();
+        let scanned =
+            tokio::task::spawn_blocking(move || vm2_slot::vm_file::scan_vm_records(&dir).0)
+                .await
+                .unwrap_or_default();
+        let values: Vec<(String, Value)> = scanned
+            .into_iter()
+            .map(|(id, vm)| (id, vm_value(&vm)))
+            .collect();
+        // One statement for every Codex slot's runtime instead of one round trip per slot.
+        let codex_ids: Vec<String> = values
             .iter()
-            .any(|(_, vm)| vm2_slot::kind::is_codex_vm(&JsValue::Object(vm.clone())));
-        let rt_by_id = if has_codex {
-            load_codex_runtime_map(self.store.as_ref()).await
-        } else {
-            std::collections::HashMap::new()
+            .filter(|(_, v)| vm2_schedcfg::codex::is_codex_vm(v))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut runtimes = match &self.store {
+            Some(st) if !codex_ids.is_empty() => st
+                .codex_slot_runtime()
+                .list_by_ids(&codex_ids)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "[panel] codex slot runtime batch read failed");
+                    Default::default()
+                }),
+            _ => Default::default(),
         };
-        let mut out = Vec::with_capacity(scanned.len());
-        for (id, vm) in scanned {
-            let val = vm_value(&vm);
+        let mut out = Vec::with_capacity(values.len());
+        for (id, val) in values {
             if vm2_schedcfg::codex::is_codex_vm(&val) {
+                let rt = runtimes
+                    .remove(id.trim())
+                    .and_then(|rec| serde_json::to_value(rec).ok());
                 let mut vm =
-                    vm2_schedcfg::codex::merge_codex_runtime_into_vm(&val, rt_by_id.get(&id), now);
+                    vm2_schedcfg::codex::merge_codex_runtime_into_vm(&val, rt.as_ref(), now);
                 if let Some(live) = &self.live {
                     let account = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm);
                     let samples = live
@@ -1528,5 +1555,105 @@ mod quota_tests {
             assert_eq!(vm["reset_5h"], windows[0]["reset_5h"]);
             assert_eq!(vm["reset_7d"], windows[0]["reset_7d"]);
         }
+    }
+
+    #[tokio::test]
+    async fn pg_codex_slot_runtime_list_by_ids_matches_per_slot_reads() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!(
+            "codex_rt_{}_{}",
+            std::process::id(),
+            vm2_jscompat::time::now_millis() as u64 % 1_000_000
+        );
+        let admin = gateway_store::build_pg_pool(&base_url, 2).expect("admin pool");
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("migrate");
+        let pool = gateway_store::build_pg_pool(&url, 4).expect("pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let repo = store.codex_slot_runtime();
+        for i in 0..5 {
+            let _ = repo
+                .upsert(
+                    &vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
+                        vm_id: format!("codex-{i}"),
+                        email: Some(format!("c{i}@example.com")),
+                        used_5h_pct: Some(f64::from(i) * 10.0),
+                        extra: json!({ "seq": i }),
+                        updated_at: "2026-12-18T10:00:00.000Z".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("upsert")
+                .publish(store.cache().as_ref());
+        }
+        // Padded, duplicated, blank and unknown ids are all tolerated.
+        let ids: Vec<String> = [
+            " codex-1 ",
+            "codex-3",
+            "codex-3",
+            "",
+            "codex-missing",
+            "codex-4",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let batch = repo.list_by_ids(&ids).await.expect("list_by_ids");
+        let mut keys: Vec<&String> = batch.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["codex-1", "codex-3", "codex-4"]);
+        for id in ["codex-1", "codex-3", "codex-4"] {
+            let one = repo.get(id).await.expect("get").expect("row");
+            assert_eq!(
+                serde_json::to_value(&batch[id]).unwrap(),
+                serde_json::to_value(&one).unwrap(),
+                "{id}"
+            );
+        }
+        assert!(repo.list_by_ids(&[]).await.expect("empty").is_empty());
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await
+            .ok();
     }
 }

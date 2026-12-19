@@ -29,7 +29,8 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { SettingRow } from '@/components/setting-row'
-import { ChipGroup, PaneSection } from './scheduler-controls'
+import { flushStepperCommits } from './int-input'
+import { ChipGroup, DraftIntInput, PaneSection } from './scheduler-controls'
 
 export type GoogleAiPlanDefaultTransport =
   'craggemini' | 'google_ai_plan' | 'auto_fallback'
@@ -428,6 +429,8 @@ function CopyableEndpoint({ label, value }: { label: string; value: string }) {
       setCopied(true)
       toast.success(`已复制 ${label}`)
       setTimeout(() => setCopied(false), 1500)
+    } else {
+      toast.error('复制失败')
     }
   }
   return (
@@ -456,6 +459,51 @@ function CopyableEndpoint({ label, value }: { label: string; value: string }) {
   )
 }
 
+type UnbindRequest = {
+  envId: string
+  perform: () => Promise<boolean>
+}
+
+type ConfirmTarget =
+  | { kind: 'delete_standalone'; id: string }
+  | ({ kind: 'unbind_oauth' } & UnbindRequest)
+
+const unbindConfirmTitle = (envId: string) =>
+  `解绑 Google AI Plan OAuth（${envId}）`
+
+const unbindConfirmDesc = (envId: string) =>
+  `清除 ${envId} 本地 OAuth 凭证与 DPoP 密钥；解绑后官方转发不可用，需重新授权。`
+
+const GAP_TIMEOUT_FIELDS = [
+  [
+    'header_timeout_ms',
+    'gap-hdr-timeout',
+    '首响应头超时 (ms)',
+    '未单独设置时跟随 Gemini「首字节超时」（默认 180s）',
+    5000,
+    600000,
+    180_000,
+  ],
+  [
+    'stream_idle_timeout_ms',
+    'gap-idle-timeout',
+    '流式空闲超时 (ms)',
+    null,
+    10000,
+    3600000,
+    180_000,
+  ],
+  [
+    'oauth_timeout_ms',
+    'gap-oauth-timeout',
+    'OAuth 回调超时 (ms)',
+    null,
+    30000,
+    900000,
+    600_000,
+  ],
+] as const
+
 /**
  * Per-account Google AI Plan transport selector + OAuth PKCE/DPoP binding + proxy probe + test chat.
  * Works identically for BOTH shared CRAGGemini accounts and standalone Google AI Plan accounts.
@@ -465,6 +513,7 @@ type GoogleAiPlanAccountCardProps = {
   standalone?: boolean
   title?: string
   onDeleteStandalone?: (id: string) => void
+  onRequestUnbind?: (request: UnbindRequest) => void
 }
 
 export function GoogleAiPlanAccountCard(props: GoogleAiPlanAccountCardProps) {
@@ -478,6 +527,7 @@ function GoogleAiPlanAccountCardBody({
   standalone = false,
   title,
   onDeleteStandalone,
+  onRequestUnbind,
 }: GoogleAiPlanAccountCardProps) {
   const queryClient = useQueryClient()
   const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
@@ -502,6 +552,7 @@ function GoogleAiPlanAccountCardBody({
   const [testResult, setTestResult] = useState<TestChatResponse | null>(null)
   const [probeResult, setProbeResult] = useState<ProbeResponse | null>(null)
   const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [standaloneUnbindConfirm, setStandaloneUnbindConfirm] = useState(false)
 
   const refreshStatus = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: GOOGLE_AI_PLAN_STATUS_KEY })
@@ -629,7 +680,7 @@ function GoogleAiPlanAccountCardBody({
     }
   }
 
-  const unbindOAuth = async () => {
+  const unbindOAuth = async (): Promise<boolean> => {
     setBusyAction('oauth_unbind')
     try {
       await api(
@@ -638,13 +689,24 @@ function GoogleAiPlanAccountCardBody({
       )
       setSession(null)
       setTestResult(null)
+      setStandaloneUnbindConfirm(false)
       toast.success('已解绑 Google AI Plan 凭证')
       refreshStatus()
+      return true
     } catch (err) {
       toast.error(errorMessage(err, '解绑失败'))
+      return false
     } finally {
       setBusyAction(null)
     }
+  }
+
+  const requestUnbind = () => {
+    if (onRequestUnbind) {
+      onRequestUnbind({ envId, perform: unbindOAuth })
+      return
+    }
+    setStandaloneUnbindConfirm(true)
   }
 
   const runProbe = async () => {
@@ -737,13 +799,13 @@ function GoogleAiPlanAccountCardBody({
         {standalone && onDeleteStandalone ? (
           <Button
             type='button'
-            variant='ghost'
+            variant='destructive-outline'
             size='sm'
-            className='h-7 text-xs text-destructive hover:text-destructive'
+            className='h-7 text-xs'
             onClick={() => onDeleteStandalone(envId)}
             disabled={busyAction !== null}
           >
-            <Trash2 className='mr-1 size-3.5' />
+            <Trash2 className='mr-1 size-3.5' aria-hidden />
             删除账号
           </Button>
         ) : null}
@@ -802,9 +864,10 @@ function GoogleAiPlanAccountCardBody({
               disabled={busyAction !== null}
             >
               <RefreshCw
+                aria-hidden
                 className={cn(
                   'mr-1.5 size-3.5',
-                  busyAction === 'oauth_refresh' && 'animate-spin'
+                  busyAction === 'oauth_refresh' && 'motion-safe:animate-spin'
                 )}
               />
               刷新 Token
@@ -816,19 +879,18 @@ function GoogleAiPlanAccountCardBody({
               onClick={runProbe}
               disabled={busyAction !== null}
             >
-              <Wifi className='mr-1.5 size-3.5' />
+              <Wifi className='mr-1.5 size-3.5' aria-hidden />
               探测代理
             </Button>
             <Button
               type='button'
               size='sm'
-              variant='ghost'
-              className='text-destructive hover:text-destructive'
-              onClick={unbindOAuth}
+              variant='destructive-outline'
+              onClick={requestUnbind}
               disabled={busyAction !== null}
             >
-              <Unlink className='mr-1.5 size-3.5' />
-              解绑
+              <Unlink className='mr-1.5 size-3.5' aria-hidden />
+              解绑 OAuth
             </Button>
           </>
         ) : null}
@@ -848,12 +910,14 @@ function GoogleAiPlanAccountCardBody({
                 variant='outline'
                 className='h-7 text-xs'
                 onClick={() =>
-                  void copyText(session.auth_url).then(() =>
-                    toast.success('已复制授权链接')
+                  void copyText(session.auth_url).then((ok) =>
+                    ok
+                      ? toast.success('已复制授权链接')
+                      : toast.error('复制失败')
                   )
                 }
               >
-                <Copy className='mr-1 size-3' />
+                <Copy className='mr-1 size-3' aria-hidden />
                 复制链接
               </Button>
               <a
@@ -863,7 +927,8 @@ function GoogleAiPlanAccountCardBody({
                 className='inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:bg-primary/90'
               >
                 打开 Google 登录
-                <ExternalLink className='size-3' />
+                <ExternalLink className='size-3' aria-hidden />
+                <span className='sr-only'>（在新标签页打开）</span>
               </a>
             </div>
           </div>
@@ -876,6 +941,7 @@ function GoogleAiPlanAccountCardBody({
           </p>
           <div className='flex gap-2'>
             <Input
+              aria-label='OAuth 回调 URL'
               value={callbackUrl}
               onChange={(e) => setCallbackUrl(e.target.value)}
               placeholder={`${session.redirect_uri}?state=...&code=...`}
@@ -936,6 +1002,7 @@ function GoogleAiPlanAccountCardBody({
               ))}
             </select>
             <Input
+              aria-label='测试提示词'
               value={testPrompt}
               onChange={(e) => setTestPrompt(e.target.value)}
               placeholder='测试提示词'
@@ -981,6 +1048,23 @@ function GoogleAiPlanAccountCardBody({
             </div>
           ) : null}
         </div>
+      ) : null}
+      {!onRequestUnbind ? (
+        <ConfirmDialog
+          open={standaloneUnbindConfirm}
+          onOpenChange={(open) => {
+            if (!open && busyAction !== 'oauth_unbind') {
+              setStandaloneUnbindConfirm(false)
+            }
+          }}
+          title={unbindConfirmTitle(envId)}
+          desc={unbindConfirmDesc(envId)}
+          confirmText='确认解绑 OAuth'
+          cancelBtnText='取消'
+          destructive
+          isLoading={busyAction === 'oauth_unbind'}
+          handleConfirm={() => void unbindOAuth()}
+        />
       ) : null}
     </div>
   )
@@ -1202,9 +1286,11 @@ function GoogleAiPlanConfigSectionBody({
     draft: GoogleAiPlanConfigView
     headersJson: string
   } | null>(null)
-  const [deleteTargetId, setDeleteTargetId] = useState('')
+  const [confirmTarget, setConfirmTarget] = useState<ConfirmTarget | null>(null)
+  const [unbindPending, setUnbindPending] = useState(false)
   const [deleteInput, setDeleteInput] = useState('')
   const deleteInputId = useId()
+  const deleteInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     const nextStatus = normalizeGoogleAiPlanStatus(data)
@@ -1274,6 +1360,7 @@ function GoogleAiPlanConfigSectionBody({
   })
 
   const handleSave = () => {
+    flushStepperCommits()
     let parsedHeaders: Record<string, string> = {}
     try {
       const trimmed = headersJson.trim()
@@ -1314,10 +1401,7 @@ function GoogleAiPlanConfigSectionBody({
         stream_idle_timeout_ms: Number(draft.stream_idle_timeout_ms) || 180_000,
         oauth_timeout_ms: Number(draft.oauth_timeout_ms) || 600_000,
       },
-      snapshot: {
-        draft: { ...draft },
-        headersJson,
-      },
+      snapshot: { draft: { ...draft }, headersJson },
     })
   }
 
@@ -1352,7 +1436,7 @@ function GoogleAiPlanConfigSectionBody({
       ),
     onSuccess: (_data, id) => {
       toast.success(`已删除独立账号 ${id}`)
-      setDeleteTargetId('')
+      setConfirmTarget(null)
       setDeleteInput('')
       void queryClient.invalidateQueries({
         queryKey: GOOGLE_AI_PLAN_STATUS_KEY,
@@ -1377,15 +1461,34 @@ function GoogleAiPlanConfigSectionBody({
 
   const standaloneEnvs = status?.standalone_environments ?? []
   const openDeleteDialog = (id: string) => {
-    setDeleteTargetId(id)
+    setConfirmTarget({ kind: 'delete_standalone', id })
     setDeleteInput('')
   }
+  const deleteTargetId =
+    confirmTarget?.kind === 'delete_standalone' ? confirmTarget.id : ''
   const deleteIdMatched =
     Boolean(deleteTargetId) && deleteInput.trim() === deleteTargetId
-  const submitDeleteStandalone = () => {
-    if (deleteIdMatched && !deleteStandaloneMutation.isPending) {
-      deleteStandaloneMutation.mutate(deleteTargetId)
+  const deleteConfirm =
+    confirmTarget?.kind === 'delete_standalone' ? confirmTarget : null
+  const unbindConfirm =
+    confirmTarget?.kind === 'unbind_oauth' ? confirmTarget : null
+  const confirmLoading = deleteConfirm
+    ? deleteStandaloneMutation.isPending
+    : unbindConfirm
+      ? unbindPending
+      : false
+  const submitConfirmTarget = () => {
+    if (confirmLoading) return
+    if (deleteConfirm) {
+      if (deleteIdMatched) deleteStandaloneMutation.mutate(deleteConfirm.id)
+      return
     }
+    if (!unbindConfirm) return
+    setUnbindPending(true)
+    void unbindConfirm.perform().then((ok) => {
+      setUnbindPending(false)
+      if (ok) setConfirmTarget(null)
+    })
   }
 
   return (
@@ -1575,6 +1678,7 @@ function GoogleAiPlanConfigSectionBody({
             />
             {draft.system_prompt_mode !== 'passthrough' ? (
               <Textarea
+                aria-label='System Prompt 改写内容'
                 value={draft.system_prompt_text}
                 onChange={(e) =>
                   setDraft((prev) => ({
@@ -1595,80 +1699,55 @@ function GoogleAiPlanConfigSectionBody({
             </Label>
             <Textarea
               id='gap-custom-headers'
+              aria-invalid={Boolean(headersError)}
+              aria-describedby={
+                headersError ? 'gap-custom-headers-error' : undefined
+              }
               value={headersJson}
               onChange={(e) => {
                 headersJsonRef.current = e.target.value
                 setHeadersJson(e.target.value)
+                if (headersError) setHeadersError(null)
               }}
               rows={2}
               className='font-mono text-xs'
             />
             {headersError ? (
-              <p className='text-xs text-destructive'>{headersError}</p>
+              <p
+                id='gap-custom-headers-error'
+                role='alert'
+                className='text-xs text-destructive'
+              >
+                {headersError}
+              </p>
             ) : null}
           </div>
 
           <div className='grid gap-3 md:grid-cols-3'>
-            <div className='space-y-1'>
-              <Label htmlFor='gap-hdr-timeout' className='text-xs'>
-                首响应头超时 (ms)
-              </Label>
-              <p className='text-[11px] text-muted-foreground'>
-                未单独设置时跟随 Gemini「首字节超时」（默认 180s）
-              </p>
-              <Input
-                id='gap-hdr-timeout'
-                type='number'
-                min={5000}
-                max={600000}
-                value={draft.header_timeout_ms}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    header_timeout_ms: Number(e.target.value),
-                  }))
-                }
-                className='h-8 font-mono text-xs'
-              />
-            </div>
-            <div className='space-y-1'>
-              <Label htmlFor='gap-idle-timeout' className='text-xs'>
-                流式空闲超时 (ms)
-              </Label>
-              <Input
-                id='gap-idle-timeout'
-                type='number'
-                min={10000}
-                max={3600000}
-                value={draft.stream_idle_timeout_ms}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    stream_idle_timeout_ms: Number(e.target.value),
-                  }))
-                }
-                className='h-8 font-mono text-xs'
-              />
-            </div>
-            <div className='space-y-1'>
-              <Label htmlFor='gap-oauth-timeout' className='text-xs'>
-                OAuth 回调超时 (ms)
-              </Label>
-              <Input
-                id='gap-oauth-timeout'
-                type='number'
-                min={30000}
-                max={900000}
-                value={draft.oauth_timeout_ms}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    oauth_timeout_ms: Number(e.target.value),
-                  }))
-                }
-                className='h-8 font-mono text-xs'
-              />
-            </div>
+            {GAP_TIMEOUT_FIELDS.map(
+              ([field, inputId, labelText, hint, min, max, fallback]) => (
+                <div key={inputId} className='space-y-1'>
+                  <Label htmlFor={inputId} className='text-xs'>
+                    {labelText}
+                  </Label>
+                  {hint ? (
+                    <p className='text-[11px] text-muted-foreground'>{hint}</p>
+                  ) : null}
+                  <DraftIntInput
+                    id={inputId}
+                    min={min}
+                    max={max}
+                    fallback={fallback}
+                    commitOnType
+                    value={draft[field]}
+                    onCommit={(val) =>
+                      setDraft((prev) => ({ ...prev, [field]: val }))
+                    }
+                    className='h-8 font-mono text-xs'
+                  />
+                </div>
+              )
+            )}
           </div>
 
           <div className='flex justify-end'>
@@ -1704,12 +1783,14 @@ function GoogleAiPlanConfigSectionBody({
             </div>
             <div className='flex flex-wrap gap-2'>
               <Input
+                aria-label='独立账号名称'
                 value={newEnvName}
                 onChange={(e) => setNewEnvName(e.target.value)}
                 placeholder='账号名称（如 Ultra-01）'
                 className='h-8 min-w-44 flex-1 text-xs'
               />
               <Input
+                aria-label='独立账号代理 URL'
                 value={newEnvProxyUrl}
                 onChange={(e) => setNewEnvProxyUrl(e.target.value)}
                 placeholder='可选代理 URL（socks5://user:pass@host:port）'
@@ -1718,11 +1799,12 @@ function GoogleAiPlanConfigSectionBody({
               <Button
                 type='button'
                 size='sm'
+                variant='outline'
                 className='h-8'
                 onClick={handleCreateStandalone}
                 disabled={creatingEnv}
               >
-                <Plus className='mr-1 size-3.5' />
+                <Plus className='mr-1 size-3.5' aria-hidden />
                 新增独立账号
               </Button>
             </div>
@@ -1735,6 +1817,9 @@ function GoogleAiPlanConfigSectionBody({
                     standalone
                     title={`${env.name} (${env.id})`}
                     onDeleteStandalone={openDeleteDialog}
+                    onRequestUnbind={(request) =>
+                      setConfirmTarget({ kind: 'unbind_oauth', ...request })
+                    }
                   />
                 ))}
               </div>
@@ -1743,27 +1828,36 @@ function GoogleAiPlanConfigSectionBody({
         </div>
       </PaneSection>
       <ConfirmDialog
-        open={!!deleteTargetId}
+        open={confirmTarget !== null}
         onOpenChange={(open) => {
-          if (!open && !deleteStandaloneMutation.isPending) {
-            setDeleteTargetId('')
+          if (!open && !confirmLoading) {
+            setConfirmTarget(null)
             setDeleteInput('')
           }
         }}
-        title={deleteTargetId ? `删除独立账号 ${deleteTargetId}` : ''}
-        desc={
-          deleteTargetId
-            ? `将永久移除独立账号 ${deleteTargetId} 的本地 OAuth 凭证、DPoP 密钥与 /v1/google-ai-plan 绑定，操作不可撤销。`
-            : ''
+        title={
+          deleteConfirm
+            ? `删除独立账号 ${deleteConfirm.id}`
+            : unbindConfirm
+              ? unbindConfirmTitle(unbindConfirm.envId)
+              : ''
         }
-        confirmText='删除账号'
+        desc={
+          deleteConfirm
+            ? `永久移除独立账号 ${deleteConfirm.id} 的本地 OAuth 凭证、DPoP 密钥与转发绑定，不可撤销。`
+            : unbindConfirm
+              ? unbindConfirmDesc(unbindConfirm.envId)
+              : ''
+        }
+        confirmText={deleteConfirm ? '删除账号' : '确认解绑 OAuth'}
         cancelBtnText='取消'
         destructive
-        disabled={!deleteIdMatched}
-        isLoading={deleteStandaloneMutation.isPending}
-        handleConfirm={submitDeleteStandalone}
+        disabled={deleteConfirm ? !deleteIdMatched : false}
+        isLoading={confirmLoading}
+        initialFocusRef={deleteConfirm ? deleteInputRef : undefined}
+        handleConfirm={submitConfirmTarget}
       >
-        {deleteTargetId ? (
+        {deleteConfirm ? (
           <div className='space-y-1.5'>
             <Label
               htmlFor={deleteInputId}
@@ -1771,25 +1865,26 @@ function GoogleAiPlanConfigSectionBody({
             >
               输入独立账号 ID{' '}
               <code className='font-mono text-foreground'>
-                {deleteTargetId}
+                {deleteConfirm.id}
               </code>{' '}
               确认删除
             </Label>
             <Input
+              ref={deleteInputRef}
               id={deleteInputId}
               autoComplete='off'
               spellCheck={false}
-              placeholder={deleteTargetId}
+              placeholder={deleteConfirm.id}
               aria-label='确认 ID'
               value={deleteInput}
               onChange={(e) => setDeleteInput(e.target.value)}
               onKeyDown={(event) => {
                 if (
                   deleteIdMatched &&
-                  !deleteStandaloneMutation.isPending &&
+                  !confirmLoading &&
                   consumeSubmitEnter(event)
                 ) {
-                  submitDeleteStandalone()
+                  submitConfirmTarget()
                 }
               }}
             />

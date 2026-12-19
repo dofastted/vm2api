@@ -205,7 +205,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
                       type='button'
                       size='sm'
                       variant='ghost'
-                      className='h-5 px-1.5 text-xs text-primary'
+                      className='h-6 px-1.5 text-xs text-primary'
                       onClick={() => setSubDialogOpen(true)}
                     >
                       {subExpiry ? '修改' : '设置'}

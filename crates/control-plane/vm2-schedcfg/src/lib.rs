@@ -23,6 +23,7 @@
 pub mod api;
 pub mod claude;
 pub mod codex;
+pub mod codex_quota_record;
 pub mod credential_weight;
 pub mod drift;
 pub mod gate;
@@ -123,9 +124,8 @@ fn openai_own(vm: &Value, raw_keys: [&[&str]; 2], own_keys: &[&[&str]], global: 
 /// `buildConfigSnapshot` / `buildTelemetryBatch` read off a Codex summary: identity
 /// (`codex_kernel`, `email`, `account_uuid`, `org_uuid`, `account_tier`), the effective OpenAI
 /// policy (`effectiveOpenAIPolicy(vm, normalizeOpenAIQuotaPolicy(routing.codex.quota))`) and the
-/// Claude-only fields Codex nulls out. `codex_usage` (`summarizeCodexSlot` reads the slot's
-/// credential files) is not produced: the builder takes Codex usage from the merged
-/// `codex_slot_runtime` row instead (`mergeCodexRuntimeIntoVm`).
+/// Claude-only fields Codex nulls out. Retain the disk reading so the builder can compare
+/// individual field times with the runtime row, including after a failed PG write.
 pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) {
     let Value::Object(m) = summary else {
         return;
@@ -195,20 +195,16 @@ pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) 
         .filter(|v| crate::js::truthy(Some(v)))
         .cloned()
         .unwrap_or(Value::Null);
-    // The slot's own ChatGPT account (plus any persisted `extra`/`usage` fallback for slots
-    // without a `codex_slot_runtime` row yet): the merged runtime row overrides it when present.
-    let mut codex_meta = Map::new();
-    if !org.is_null() {
-        codex_meta.insert("chatgpt_account_id".into(), org.clone());
-    }
-    if let Some(extra) = crate::js::prop(codex_obj, "extra").filter(|v| v.is_object()) {
-        codex_meta.insert("extra".into(), extra.clone());
-    }
-    if let Some(usage) = crate::js::prop(codex_obj, "usage").filter(|v| v.is_object()) {
-        codex_meta.insert("usage".into(), usage.clone());
-    }
-    if !codex_meta.is_empty() {
-        m.insert("codex".into(), Value::Object(codex_meta));
+    if let Some(codex) = codex_obj {
+        let mut quota = serde_json::Map::new();
+        for key in ["chatgpt_account_id", "credits", "extra", "usage"] {
+            if let Some(value) = codex.get(key) {
+                quota.insert(key.into(), value.clone());
+            }
+        }
+        if !quota.is_empty() {
+            m.insert("codex".into(), Value::Object(quota));
+        }
     }
     m.insert("codex_kernel".into(), Value::Bool(true));
     m.insert("email".into(), email);

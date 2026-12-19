@@ -40,14 +40,21 @@ export function KeyStatsDialog({
   item,
   vms,
   onOpenChange,
+  onCloseAutoFocus,
 }: {
   item: ApiKeyItem | null
   vms: Vm[]
   onOpenChange: (open: boolean) => void
+  onCloseAutoFocus?: React.ComponentProps<
+    typeof DialogContent
+  >['onCloseAutoFocus']
 }) {
   return (
     <Dialog open={item != null} onOpenChange={onOpenChange}>
-      <DialogContent className='flex max-h-[92vh] flex-col gap-3 sm:max-w-4xl'>
+      <DialogContent
+        className='flex max-h-[92vh] flex-col gap-3 sm:max-w-4xl'
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <DialogHeader>
           <DialogTitle className='text-base'>
             查看统计

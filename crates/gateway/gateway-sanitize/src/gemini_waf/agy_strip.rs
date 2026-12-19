@@ -60,9 +60,8 @@ pub(super) fn apply_agy_cli_strip_with_config(
         }
     }
     if any_dir_mutated {
-        let dirs = draft.directives_mut();
         let mut idx = 0usize;
-        dirs.retain_mut(|dir| {
+        draft.retain_directives_mut(|dir| {
             if let Some(updated) = dir_updates[idx].take() {
                 dir.text = updated;
                 // RC-3: When official boilerplate is peeled off an `OfficialHarness` directive

@@ -22,6 +22,7 @@ import {
   vmRunning,
 } from '@/lib/vm-status'
 import { cacheHitPct } from '@/lib/vm-usage'
+import { useNow } from '@/hooks/use-now'
 import { Card, CardContent } from '@/components/ui/card'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
@@ -88,9 +89,10 @@ export function OverviewPage() {
         )
       : EMPTY_VMS
   const poolCounts = mainPoolCounts([...vms, ...geminiSlots])
+  const now = useNow()
   const score = healthScore(vms)
   const fableCool = vms.filter(
-    (v) => v.fable_cooldown_until && Number(v.fable_cooldown_until) > Date.now()
+    (v) => v.fable_cooldown_until && Number(v.fable_cooldown_until) > now
   ).length
   const cachePct =
     summary.cache_hit_rate != null
@@ -204,7 +206,7 @@ export function OverviewPage() {
 
           <PoolQuota vms={vms} />
 
-          <div className='grid grid-cols-2 gap-3 xl:grid-cols-4'>
+          <div className='grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 xl:grid-cols-4'>
             <KpiCard
               icon={ShieldCheck}
               label='可用账号'

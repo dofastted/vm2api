@@ -97,7 +97,7 @@ export function AutoStopBadge({
   className?: string
 }) {
   const qc = useQueryClient()
-  const now = useNow(30_000)
+  const now = useNow(30_000, autoStop?.state === 'pending')
   const verb = isGemini ? '自动停用' : '自动关机'
   const mutation = useMutation({
     mutationFn: () =>
@@ -192,7 +192,7 @@ export function AutoStopBadge({
             }}
             aria-label={`取消${verb}`}
             title={`取消${verb}`}
-            className='ml-0.5 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-semibold underline-offset-2 transition-colors hover:bg-black/10 hover:underline focus-visible:ring-1 focus-visible:ring-current focus-visible:outline-none disabled:opacity-50 dark:hover:bg-white/15'
+            className='ml-0.5 inline-flex min-h-6 items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-semibold underline-offset-2 transition-colors hover:bg-black/10 hover:underline focus-visible:ring-1 focus-visible:ring-current focus-visible:outline-none disabled:opacity-50 dark:hover:bg-white/15 pointer-coarse:min-h-11 pointer-coarse:px-2'
           >
             <X className='size-2.5' aria-hidden />
             <span>{mutation.isPending ? '取消中…' : `取消${verb}`}</span>

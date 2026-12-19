@@ -2238,6 +2238,7 @@ export class MultiTierCacheClient {
       cacheUndefined = false,
       withMeta = false,
       now = Date.now(),
+      staleBefore = null,
     } = {},
   ) {
     if (!this.enabled) {
@@ -2326,7 +2327,9 @@ export class MultiTierCacheClient {
       if (cached.hit) {
         const env = cached.value
         const age = Math.max(0, now - env.ts)
-        if (age <= freshWindow) {
+        // `staleBefore`: an envelope written before a soft mark is never fresh, however young.
+        const markedStale = staleBefore != null && env.ts <= staleBefore
+        if (age <= freshWindow && !markedStale) {
           return withMeta ? { value: env.v, etag: etagOf(env), cacheStatus: 'hit' } : env.v
         }
         if (age <= hardTtl) {

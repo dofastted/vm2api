@@ -409,13 +409,9 @@ pub fn proxy_record_for(
         return None;
     }
     let target = normalize_owner_id(owner);
-    let find = |list: Vec<Value>| {
-        list.into_iter()
-            .find(|e| e.get("id").and_then(Value::as_str) == Some(proxy_id))
-    };
-    let mut proxy = find(pool.proxies(target.as_deref()));
+    let mut proxy = pool.proxy_row(target.as_deref(), proxy_id);
     if proxy.is_none() && target.is_some() {
-        proxy = find(pool.proxies(None));
+        proxy = pool.proxy_row(None, proxy_id);
     }
     proxy
 }

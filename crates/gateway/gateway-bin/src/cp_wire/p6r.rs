@@ -2177,6 +2177,9 @@ pub struct P6Runtime {
     pub monitors: OnceLock<Arc<crate::cp_wire::monitors::LateMonitors>>,
     /// #4016: coalesced `event: quota` feed, notified on every quota window write.
     pub quota_feed: OnceLock<Arc<crate::cp_wire::quota_feed::QuotaFeed>>,
+    /// Shared billing stats cache: invalidated on credential/account switches so slot → account
+    /// folding never serves stale account bindings.
+    pub billing: OnceLock<Arc<vm2_panel::billing_stats::BillingStats>>,
 }
 
 /// Inputs of [`P6Runtime::new`].
@@ -2321,6 +2324,7 @@ impl P6Runtime {
             test_chat: OnceLock::new(),
             monitors: OnceLock::new(),
             quota_feed: OnceLock::new(),
+            billing: OnceLock::new(),
         })
     }
 
@@ -4110,6 +4114,9 @@ impl SlotCredRuntime for P6Runtime {
 
     fn invalidate_live_credentials(&self) {
         crate::cp_wire::live_cred_cache::global().invalidate_all();
+        if let Some(b) = self.billing.get() {
+            b.invalidate_slot_bindings();
+        }
     }
 
     async fn generate_auth_url(
@@ -4929,9 +4936,14 @@ impl SlotCredRuntime for P6Runtime {
         body: &Value,
         actor: &str,
     ) -> Result<Value, CodexCredError> {
-        self.codex_cred
+        let res = self
+            .codex_cred
             .codex_exchange_auth_code(vm, session_id, code, proxy_url, body, actor)
-            .await
+            .await?;
+        if let Some(b) = self.billing.get() {
+            b.invalidate_slot_bindings();
+        }
+        Ok(res)
     }
 
     async fn codex_import_credential(
@@ -4941,9 +4953,14 @@ impl SlotCredRuntime for P6Runtime {
         proxy_url: &str,
         actor: &str,
     ) -> Result<Value, CodexCredError> {
-        self.codex_cred
+        let res = self
+            .codex_cred
             .codex_import_credential(vm, body, proxy_url, actor)
-            .await
+            .await?;
+        if let Some(b) = self.billing.get() {
+            b.invalidate_slot_bindings();
+        }
+        Ok(res)
     }
 
     async fn codex_edit_credential(
@@ -4952,11 +4969,22 @@ impl SlotCredRuntime for P6Runtime {
         body: &Value,
         actor: &str,
     ) -> Result<Value, CodexCredError> {
-        self.codex_cred.codex_edit_credential(vm, body, actor).await
+        let res = self
+            .codex_cred
+            .codex_edit_credential(vm, body, actor)
+            .await?;
+        if let Some(b) = self.billing.get() {
+            b.invalidate_slot_bindings();
+        }
+        Ok(res)
     }
 
     async fn codex_refresh_credential(&self, vm: &Value) -> Result<Value, CodexCredError> {
-        self.codex_cred.codex_refresh_credential(vm).await
+        let res = self.codex_cred.codex_refresh_credential(vm).await?;
+        if let Some(b) = self.billing.get() {
+            b.invalidate_slot_bindings();
+        }
+        Ok(res)
     }
 }
 

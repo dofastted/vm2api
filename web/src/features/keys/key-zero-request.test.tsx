@@ -24,10 +24,19 @@ const keysHarness = vi.hoisted(() => ({
     onOpenChange: (open: boolean) => void
     handleConfirm?: () => void
   }>,
+  menuItems: [] as Array<{
+    label: string
+    ariaLabel?: string
+    onSelect?: () => void
+    disabled?: boolean
+    variant?: string
+  }>,
   buttonClicks: [] as Array<{
     label: string
+    ariaLabel?: string
     onClick?: () => void
     disabled?: boolean
+    loading?: boolean
   }>,
   mutations: [] as Array<{
     options: UseMutationOptions<unknown, Error, unknown, unknown>
@@ -87,12 +96,26 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       const mutateSpy = vi.fn((vars: unknown) =>
         options.mutationFn ? options.mutationFn(vars, {} as never) : undefined
       )
+      const mutateAsyncSpy = vi.fn(async (vars: unknown) => {
+        try {
+          return await options.mutationFn?.(vars, {} as never)
+        } finally {
+          await options.onSettled?.(
+            undefined,
+            null,
+            vars,
+            undefined,
+            {} as never
+          )
+        }
+      })
       keysHarness.mutations.push({ options, mutateSpy })
       if (!keysHarness.hooks) return result
       return {
         ...result,
         isPending: Boolean(keysHarness.pendingPredicate?.(options)),
         mutate: mutateSpy,
+        mutateAsync: mutateAsyncSpy,
       }
     }) as typeof UseMutationFn,
   }
@@ -163,10 +186,62 @@ vi.mock('@/components/ui/button', async (importOriginal) => {
     Button: (props: React.ComponentProps<typeof actual.Button>) => {
       keysHarness.buttonClicks.push({
         label: textOf(props.children).trim(),
+        ariaLabel: props['aria-label'],
         onClick: props.onClick as (() => void) | undefined,
         disabled: props.disabled,
+        loading: props.loading,
       })
       return actual.Button(props)
+    },
+  }
+})
+
+vi.mock('@/components/ui/dropdown-menu', () => {
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number')
+      return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && 'props' in node) {
+      return textOf(
+        (node as { props?: { children?: unknown } }).props?.children
+      )
+    }
+    return ''
+  }
+  return {
+    DropdownMenu: ({ children }: { children?: ReactNode }) => <>{children}</>,
+    DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => (
+      <>{children}</>
+    ),
+    DropdownMenuContent: ({ children }: { children?: ReactNode }) => (
+      <div>{children}</div>
+    ),
+    DropdownMenuSeparator: () => <hr />,
+    DropdownMenuItem: ({
+      children,
+      onSelect,
+      disabled,
+      variant,
+      'aria-label': ariaLabel,
+    }: {
+      children?: ReactNode
+      onSelect?: () => void
+      disabled?: boolean
+      variant?: string
+      'aria-label'?: string
+    }) => {
+      keysHarness.menuItems.push({
+        label: textOf(children).trim(),
+        ariaLabel,
+        onSelect,
+        disabled,
+        variant,
+      })
+      return (
+        <button type='button' disabled={disabled} aria-label={ariaLabel}>
+          {children}
+        </button>
+      )
     },
   }
 })
@@ -225,7 +300,7 @@ describe('key zero request wording', () => {
 })
 
 describe('keys destructive confirmations', () => {
-  it('requires ConfirmDialog before resetting key quota and disables confirm while isLoading', () => {
+  it('requires ConfirmDialog before resetting key quota and disables confirm while isLoading', async () => {
     const apiSpy = vi
       .spyOn(apiModule, 'api')
       .mockResolvedValue({ ok: true } as never)
@@ -241,6 +316,23 @@ describe('keys destructive confirmations', () => {
           status: 'active',
           category: 'all',
           requests: 12,
+          revealable: true,
+        },
+        {
+          id: 'key-2',
+          name: 'Staging Key',
+          status: 'active',
+          category: 'all',
+          requests: 3,
+          revealable: true,
+        },
+        {
+          id: 'key-3',
+          name: 'Backup Key',
+          status: 'active',
+          category: 'all',
+          requests: 5,
+          revealable: false,
         },
       ],
     })
@@ -252,6 +344,7 @@ describe('keys destructive confirmations', () => {
       keysHarness.hooks!.cursor = 0
       keysHarness.confirmDialogs.length = 0
       keysHarness.buttonClicks.length = 0
+      keysHarness.menuItems.length = 0
       keysHarness.mutations.length = 0
       return renderToStaticMarkup(
         <QueryClientProvider client={client}>
@@ -261,12 +354,20 @@ describe('keys destructive confirmations', () => {
     }
 
     try {
-      renderPage()
-      const resetTrigger = keysHarness.buttonClicks.find(
-        (b) => b.label === '清零'
+      const initialHtml = renderPage()
+      expect(initialHtml).toContain('aria-label="API 密钥列表"')
+      expect(initialHtml).toContain('<span class="sr-only">操作</span>')
+      expect(initialHtml).toContain('aria-label="复制密钥 Prod Key"')
+      expect(initialHtml).toContain('aria-label="编辑密钥 Prod Key"')
+      expect(initialHtml).toContain('aria-label="更多操作 Prod Key"')
+      expect(initialHtml).toContain('aria-label="换新密钥 Backup Key"')
+
+      const resetTrigger = keysHarness.menuItems.find(
+        (m) => m.ariaLabel === '清零密钥 Prod Key 配额'
       )
       expect(resetTrigger).toBeDefined()
-      resetTrigger?.onClick?.()
+      expect(resetTrigger?.variant).toBe('destructive')
+      resetTrigger?.onSelect?.()
       expect(apiSpy).not.toHaveBeenCalled()
 
       const openHtml = renderPage()
@@ -305,6 +406,117 @@ describe('keys destructive confirmations', () => {
       )
       pendingDialog?.handleConfirm?.()
       expect(apiSpy).not.toHaveBeenCalled()
+
+      // Per-row pending on key-1 (reset-quota) keeps key-1 locked while key-3 remains enabled
+      expect(
+        keysHarness.buttonClicks.find(
+          (b) => b.ariaLabel === '编辑密钥 Prod Key'
+        )?.disabled
+      ).toBe(true)
+      expect(
+        keysHarness.buttonClicks.find(
+          (b) => b.ariaLabel === '编辑密钥 Backup Key'
+        )?.disabled
+      ).toBe(false)
+
+      // Settle key-1 reset-quota normally, then test concurrent key-1 + key-2 copy with out-of-order completion
+      keysHarness.pendingPredicate = null
+      const resetMut = keysHarness.mutations.find((m) =>
+        String(m.options.mutationFn).includes('reset-quota')
+      )
+      await resetMut?.options.onSuccess?.(
+        { ok: true },
+        'key-1',
+        undefined,
+        {} as never
+      )
+      resetMut?.options.onSettled?.(
+        { ok: true },
+        null,
+        'key-1',
+        undefined,
+        {} as never
+      )
+      renderPage()
+
+      const deferred = () => {
+        let resolve!: (v: unknown) => void
+        const promise = new Promise((r) => {
+          resolve = r
+        })
+        return { promise, resolve }
+      }
+      const d1 = deferred()
+      const d2 = deferred()
+      apiSpy.mockImplementation((url: string) => {
+        if (url.includes('key-1/reveal')) return d1.promise as never
+        if (url.includes('key-2/reveal')) return d2.promise as never
+        return Promise.resolve({ ok: true }) as never
+      })
+
+      // Trigger concurrent copy on key-1 (A) and key-2 (B) while key-3 (C) stays idle
+      keysHarness.buttonClicks
+        .find((b) => b.ariaLabel === '复制密钥 Prod Key')
+        ?.onClick?.()
+      keysHarness.buttonClicks
+        .find((b) => b.ariaLabel === '复制密钥 Staging Key')
+        ?.onClick?.()
+      renderPage()
+
+      expect(
+        keysHarness.buttonClicks.find(
+          (b) => b.ariaLabel === '编辑密钥 Prod Key'
+        )?.disabled
+      ).toBe(true)
+      expect(
+        keysHarness.buttonClicks.find(
+          (b) => b.ariaLabel === '复制密钥 Prod Key'
+        )?.loading
+      ).toBe(true)
+      expect(
+        keysHarness.buttonClicks.find(
+          (b) => b.ariaLabel === '编辑密钥 Staging Key'
+        )?.disabled
+      ).toBe(true)
+      expect(
+        keysHarness.buttonClicks.find(
+          (b) => b.ariaLabel === '编辑密钥 Backup Key'
+        )?.disabled
+      ).toBe(false)
+
+      // Complete B (key-2) BEFORE A (key-1): B unlocks, C stays unlocked, A stays locked
+      d2.resolve({ key: 'sk-vm-staging' })
+      await new Promise((r) => setTimeout(r, 0))
+      await new Promise((r) => setTimeout(r, 0))
+      renderPage()
+
+      expect(
+        keysHarness.buttonClicks.find(
+          (b) => b.ariaLabel === '编辑密钥 Staging Key'
+        )?.disabled
+      ).toBe(false)
+      expect(
+        keysHarness.buttonClicks.find(
+          (b) => b.ariaLabel === '编辑密钥 Backup Key'
+        )?.disabled
+      ).toBe(false)
+      expect(
+        keysHarness.buttonClicks.find(
+          (b) => b.ariaLabel === '编辑密钥 Prod Key'
+        )?.disabled
+      ).toBe(true)
+
+      // Complete A (key-1): A unlocks
+      d1.resolve({ key: 'sk-vm-prod' })
+      await new Promise((r) => setTimeout(r, 0))
+      await new Promise((r) => setTimeout(r, 0))
+      renderPage()
+
+      expect(
+        keysHarness.buttonClicks.find(
+          (b) => b.ariaLabel === '编辑密钥 Prod Key'
+        )?.disabled
+      ).toBe(false)
     } finally {
       keysHarness.hooks = null
       keysHarness.pendingPredicate = null

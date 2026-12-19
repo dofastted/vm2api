@@ -6,6 +6,11 @@ export type PoolStrategy = MainPoolStrategy
 /** `routing.compatibility.persona_preset`。PUT 严格匹配，不做别名归一化。 */
 export type PersonaPreset = 'official' | 'official_full' | 'zero' | 'custom'
 
+/** `routing.compatibility.craggemini_usage_passthrough_presets`。缺省关闭。 */
+export type CragGeminiUsageMaskPresets = Partial<
+  Record<'official_full' | 'zero', boolean>
+>
+
 /** `routing.compatibility.overlay_preset`。`off` 没有模板体。 */
 export type OverlayPreset = 'off' | 'official' | 'minimal' | 'custom'
 

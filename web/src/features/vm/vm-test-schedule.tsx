@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { Clock3, Save, Trash2 } from 'lucide-react'
@@ -6,16 +6,6 @@ import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { validTimezone } from '@/lib/timezone'
 import { isCodexVm } from '@/lib/vm-kind'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
@@ -28,6 +18,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { meQueryOptions } from '@/features/auth/queries'
 import { TimezonePicker } from '@/features/vm/timezone-picker'
 
@@ -262,8 +253,10 @@ export function VmTestSchedule({
   const [autoRenew, setAutoRenew] = useState(false)
   const [structure, setStructure] =
     useState<ScheduleStructure>(defaultStructure)
-  const [syncOpen, setSyncOpen] = useState(false)
-  const [syncAllOpen, setSyncAllOpen] = useState(false)
+  const [confirmKind, setConfirmKind] = useState<
+    'remove' | 'sync' | 'syncAll' | null
+  >(null)
+  const idBase = useId()
   const scheduleQuery = useQuery({
     queryKey,
     queryFn: ({ queryKey: key, signal }) =>
@@ -333,21 +326,8 @@ export function VmTestSchedule({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- re-run on new data, not on each keystroke
   }, [defaultQuery.data?.schedule, scheduleQuery.data])
 
-  const savedStructure = useMemo(
-    () => (saved ? structureFromSchedule(saved) : null),
-    [saved]
-  )
   const dirty = saved
-    ? enabled !== saved.enabled ||
-      scheduleMode !== scheduleModeFrom(saved.mode) ||
-      autoRenew !== scheduleAutoRenewFrom(saved) ||
-      !savedStructure ||
-      !structureEqual(structure, savedStructure) ||
-      selectedModel !== saved.model ||
-      prompt.trim() !== saved.prompt ||
-      (codex
-        ? reasoningEffort !== saved.reasoning_effort
-        : maxTokens !== saved.max_tokens)
+    ? !formShows(form, saved)
     : enabled ||
       scheduleMode !== 'test' ||
       autoRenew ||
@@ -398,6 +378,7 @@ export function VmTestSchedule({
       setScheduleMode('test')
       setAutoRenew(false)
       setStructure(defaultStructure())
+      setConfirmKind(null)
       toast.success('测试计划已删除')
     },
     onError: (error: Error) => toast.error(error.message),
@@ -442,6 +423,7 @@ export function VmTestSchedule({
         }),
       }),
     onSuccess: (data, scope) => {
+      setConfirmKind(null)
       toast.success(
         scope === 'all'
           ? `已把定时测试同步到 ${data.updated.length} 个槽`
@@ -455,10 +437,6 @@ export function VmTestSchedule({
       })
     },
     onError: (error: Error) => toast.error(error.message),
-    onSettled: () => {
-      setSyncOpen(false)
-      setSyncAllOpen(false)
-    },
   })
   const busy =
     save.isPending ||
@@ -598,8 +576,9 @@ export function VmTestSchedule({
             )}
 
             <div className='space-y-1.5'>
-              <Label>时区</Label>
+              <Label htmlFor={`${idBase}-tz`}>时区</Label>
               <TimezonePicker
+                id={`${idBase}-tz`}
                 value={structure.timezone}
                 onChange={(timezone) =>
                   setStructure((prev) => ({ ...prev, timezone }))
@@ -619,12 +598,15 @@ export function VmTestSchedule({
                     const checked = (structure.weekdays || []).includes(
                       day.value
                     )
+                    const dayId = `${idBase}-${day.value}`
                     return (
                       <label
                         key={day.value}
+                        htmlFor={dayId}
                         className='flex items-center gap-2 text-sm'
                       >
                         <Checkbox
+                          id={dayId}
                           checked={checked}
                           onCheckedChange={(next) =>
                             toggleWeekday(day.value, next === true)
@@ -639,7 +621,7 @@ export function VmTestSchedule({
             ) : null}
 
             <div className='space-y-1.5 sm:col-span-2'>
-              <Label htmlFor={`vm-test-mode-${vm.id}`}>运行模式</Label>
+              <Label htmlFor={`${idBase}-mode`}>运行模式</Label>
               <Select
                 value={scheduleMode}
                 onValueChange={(value: ScheduleMode) => {
@@ -647,7 +629,7 @@ export function VmTestSchedule({
                   if (value !== 'preheat') setAutoRenew(false)
                 }}
               >
-                <SelectTrigger id={`vm-test-mode-${vm.id}`}>
+                <SelectTrigger id={`${idBase}-mode`}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -661,8 +643,12 @@ export function VmTestSchedule({
             </div>
 
             <div className='space-y-2 sm:col-span-2'>
-              <label className='flex items-center gap-2 text-sm'>
+              <label
+                htmlFor={`${idBase}-ar`}
+                className='flex items-center gap-2 text-sm'
+              >
                 <Checkbox
+                  id={`${idBase}-ar`}
                   checked={autoRenew}
                   disabled={scheduleMode !== 'preheat'}
                   onCheckedChange={(next) => setAutoRenew(next === true)}
@@ -693,12 +679,13 @@ export function VmTestSchedule({
             {saved ? (
               <Button
                 size='icon'
-                variant='ghost'
-                className='size-8 text-muted-foreground'
+                variant='destructive-outline'
+                className='size-8'
                 aria-label='删除定时测试'
                 title='删除定时测试'
-                onClick={() => remove.mutate()}
+                onClick={() => setConfirmKind('remove')}
                 disabled={busy}
+                loading={remove.isPending}
               >
                 <Trash2 />
               </Button>
@@ -707,15 +694,15 @@ export function VmTestSchedule({
               size='sm'
               variant='outline'
               disabled={busy}
-              onClick={() => setSyncOpen(true)}
+              onClick={() => setConfirmKind('sync')}
             >
               同步到本槽
             </Button>
             <Button
               size='sm'
-              variant='outline'
+              variant='destructive-outline'
               disabled={busy || !selectedModel || !prompt.trim()}
-              onClick={() => setSyncAllOpen(true)}
+              onClick={() => setConfirmKind('syncAll')}
             >
               同步到全部槽
             </Button>
@@ -763,62 +750,40 @@ export function VmTestSchedule({
         </>
       )}
 
-      <AlertDialog open={syncOpen} onOpenChange={setSyncOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>同步调度时间？</AlertDialogTitle>
-            <AlertDialogDescription>
-              将把当前表单的调度时间（频率、时刻/分钟、星期、时区）及运行模式、自动续热覆盖写入本槽
-              {saved ? '' : '（若无计划将创建且保持关闭）'}
-              。不会修改 Prompt、模型、token/effort 或启用开关。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={syncSchedule.isPending}>
-              取消
-            </AlertDialogCancel>
-            <AlertDialogAction
-              disabled={syncSchedule.isPending}
-              onClick={(event) => {
-                event.preventDefault()
-                syncSchedule.mutate('ids')
-              }}
-            >
-              覆盖写入
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-
-      <AlertDialog open={syncAllOpen} onOpenChange={setSyncAllOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>同步到全部槽？</AlertDialogTitle>
-            <AlertDialogDescription>
-              把本槽当前显示的定时测试整个覆盖到你有权限的全部槽（租户仅自己的槽）：
-              开关（{enabled ? '启用' : '暂停'}
-              ）、频率、时刻/分钟、星期、时区、运行模式、自动续热、模型、Prompt、
-              {codex ? 'effort' : 'token 上限'}。不用先点保存。
-              另一类槽（Claude/Codex 不同）保留自己的模型与
-              Prompt，但仍同步开关、时间，以及本表单显式提供的运行模式与自动续热。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={syncSchedule.isPending}>
-              取消
-            </AlertDialogCancel>
-            <AlertDialogAction
-              disabled={syncSchedule.isPending}
-              onClick={(event) => {
-                event.preventDefault()
-                syncSchedule.mutate('all')
-              }}
-            >
-              覆盖全部
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={confirmKind != null}
+        onOpenChange={(open) => !open && setConfirmKind(null)}
+        title={
+          confirmKind === 'remove'
+            ? '删除定时测试'
+            : confirmKind === 'sync'
+              ? '同步调度时间？'
+              : '同步到全部槽？'
+        }
+        desc={
+          confirmKind === 'remove'
+            ? `删除槽位 ${vm.id} 定时测试并恢复默认，不可恢复。`
+            : confirmKind === 'sync'
+              ? `同步调度时间、模式与自动续热到本槽${saved ? '' : '（无计划将新建且暂停）'}，不改 Prompt、模型与开关。`
+              : `把本槽设定（${enabled ? '启用' : '暂停'}、调度、模式、自动续热、模型、Prompt、${codex ? 'effort' : 'token 上限'}）覆盖有权限槽，免先保存；跨类型槽同步开关、调度、模式与自动续热（含关闭值），模型与 Prompt 沿用已有或默认值。`
+        }
+        confirmText={
+          confirmKind === 'remove'
+            ? '删除定时测试'
+            : confirmKind === 'sync'
+              ? '覆盖写入'
+              : '覆盖全部'
+        }
+        destructive={confirmKind !== 'sync'}
+        isLoading={
+          confirmKind === 'remove' ? remove.isPending : syncSchedule.isPending
+        }
+        handleConfirm={() =>
+          confirmKind === 'remove'
+            ? remove.mutate()
+            : syncSchedule.mutate(confirmKind === 'sync' ? 'ids' : 'all')
+        }
+      />
     </section>
   )
 }

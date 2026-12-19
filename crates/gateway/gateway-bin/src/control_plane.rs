@@ -167,9 +167,10 @@ impl GatewayTopologyTrigger {
 }
 
 /// Executes [`MutationPlan`]s: the plan's real cache prefixes, plus the scheduler revision when
-/// the route syncs the scheduler.
+/// the route syncs the scheduler, plus billing slot-binding invalidation on VM/account writes.
 struct GatewayMutationObserver {
     trigger: Arc<GatewayTopologyTrigger>,
+    billing: Option<Arc<vm2_panel::billing_stats::BillingStats>>,
 }
 
 impl GatewayMutationObserver {
@@ -198,6 +199,13 @@ impl MutationObserver for GatewayMutationObserver {
         plan: Option<&MutationPlan>,
         sync_scheduler: bool,
     ) {
+        if let (Some(b), Some(p)) = (&self.billing, plan) {
+            if p.clear_billing {
+                b.invalidate();
+            } else if p.tables.contains(&"vms") || p.tables.contains(&"accounts") {
+                b.invalidate_slot_bindings();
+            }
+        }
         let inv = Self::invalidation(plan, sync_scheduler);
         if !inv.is_empty() {
             self.trigger.invalidate(inv);
@@ -703,6 +711,7 @@ impl ControlPlaneRuntime {
 
         // 8. Shared `BillingStats` + `PanelShopAuth` + full `GeminiPlane` (`cp_wire::gemini`).
         let billing = vm2_panel::billing_stats::BillingStats::new(Arc::clone(&usage_deps));
+        let _ = p6_runtime.billing.set(Arc::clone(&billing));
         {
             let vm_store_b = Arc::clone(&vm_store);
             let root_b = cfg.project_root.clone();
@@ -803,6 +812,7 @@ impl ControlPlaneRuntime {
         let gate_rebuild = Arc::new(GateRebuild::new(
             Arc::new(GatewayMutationObserver {
                 trigger: Arc::clone(&trigger),
+                billing: Some(Arc::clone(&billing)),
             }),
             Arc::clone(&wired.store),
             wired.vm2_risk_engine(),

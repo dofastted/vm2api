@@ -1,3 +1,4 @@
+import { useId } from 'react'
 import { Plus, Trash2 } from 'lucide-react'
 import { PERSONA_TEMPLATE_VARS, type RawBlock } from '@/lib/persona-template'
 import { Button } from '@/components/ui/button'
@@ -7,22 +8,29 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 
 export function VarsHint({ vars }: { vars: [string, string][] }) {
   return (
-    <div className='flex flex-wrap gap-1'>
+    <dl className='grid gap-x-4 gap-y-1 text-[11px] text-muted-foreground sm:grid-cols-2'>
       {vars.map(([name, note]) => (
-        <code
-          key={name}
-          title={note}
-          className='rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground'
-        >
-          {`{{${name}}}`}
-        </code>
+        <div key={name} className='flex items-baseline gap-1.5'>
+          <dt className='shrink-0'>
+            <code className='rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground'>
+              {`{{${name}}}`}
+            </code>
+          </dt>
+          <dd className='min-w-0 break-words'>{note}</dd>
+        </div>
       ))}
-    </div>
+    </dl>
   )
 }
 
@@ -84,6 +92,9 @@ function PersonaBlockCard({
   onChange: (block: RawBlock) => void
   onRemove: () => void
 }) {
+  const uid = useId()
+  const hideId = `${uid}-hide`
+  const dropId = `${uid}-drop`
   const cache = cacheControlOf(block)
   const n = index + 1
   return (
@@ -99,32 +110,51 @@ function PersonaBlockCard({
           aria-label={`第 ${n} 块 id`}
           onChange={(e) => onChange({ ...block, id: e.target.value })}
         />
-        <label className='flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground'>
+        <div className='flex items-center gap-1.5'>
           <Switch
+            id={hideId}
             checked={block.hide === true}
+            aria-label={`第 ${n} 块遮罩`}
             onCheckedChange={(on) => onChange(withFlag(block, 'hide', on))}
           />
-          遮罩
-        </label>
-        <label className='flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground'>
+          <Label
+            htmlFor={hideId}
+            className='cursor-pointer text-[11px] font-normal text-muted-foreground'
+          >
+            遮罩
+          </Label>
+        </div>
+        <div className='flex items-center gap-1.5'>
           <Switch
+            id={dropId}
             checked={block.drop_if_empty === true}
+            aria-label={`第 ${n} 块空丢`}
             onCheckedChange={(on) =>
               onChange(withFlag(block, 'drop_if_empty', on))
             }
           />
-          空丢
-        </label>
-        <Button
-          type='button'
-          size='icon'
-          variant='ghost'
-          className='ml-auto size-7 cursor-pointer text-muted-foreground hover:text-foreground'
-          aria-label={`删除第 ${n} 块`}
-          onClick={onRemove}
-        >
-          <Trash2 />
-        </Button>
+          <Label
+            htmlFor={dropId}
+            className='cursor-pointer text-[11px] font-normal text-muted-foreground'
+          >
+            空丢
+          </Label>
+        </div>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type='button'
+              size='icon'
+              variant='destructive-outline'
+              className='ml-auto size-7 cursor-pointer'
+              aria-label={`删除第 ${n} 块`}
+              onClick={onRemove}
+            >
+              <Trash2 aria-hidden />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>删除第 {n} 块</TooltipContent>
+        </Tooltip>
       </div>
       <div className='space-y-2 p-3'>
         <Textarea

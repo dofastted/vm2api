@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { CalendarIcon, ChevronLeft, ChevronRight } from 'lucide-react'
 import type { DateRange } from 'react-day-picker'
 import { cn } from '@/lib/utils'
@@ -91,14 +91,14 @@ function LogsDateRangePicker({
           size='icon'
           className='size-8 shrink-0'
           disabled={!hasRange}
-          title='上一周期'
+          aria-label='上一周期'
           onClick={() =>
             startDate &&
             endDate &&
             onChange(shiftDateRange({ startDate, endDate }, 'prev'))
           }
         >
-          <ChevronLeft className='h-4 w-4' />
+          <ChevronLeft className='h-4 w-4' aria-hidden='true' />
         </Button>
         <Popover open={calendarOpen} onOpenChange={setCalendarOpen}>
           <PopoverTrigger asChild>
@@ -111,7 +111,10 @@ function LogsDateRangePicker({
                 !hasRange && 'text-muted-foreground'
               )}
             >
-              <CalendarIcon className='mr-2 h-4 w-4 shrink-0' />
+              <CalendarIcon
+                className='mr-2 h-4 w-4 shrink-0'
+                aria-hidden='true'
+              />
               <span className='truncate'>{label}</span>
             </Button>
           </PopoverTrigger>
@@ -159,14 +162,14 @@ function LogsDateRangePicker({
           size='icon'
           className='size-8 shrink-0'
           disabled={!hasRange || (endDate !== undefined && endDate >= today)}
-          title='下一周期'
+          aria-label='下一周期'
           onClick={() =>
             startDate &&
             endDate &&
             onChange(shiftDateRange({ startDate, endDate }, 'next'))
           }
         >
-          <ChevronRight className='h-4 w-4' />
+          <ChevronRight className='h-4 w-4' aria-hidden='true' />
         </Button>
       </div>
     </div>
@@ -193,6 +196,7 @@ export function TimeFilters({
   const endDate =
     inclusiveEnd != null ? formatDate(new Date(inclusiveEnd)) : undefined
   const endClock = inclusiveEnd != null ? formatClock(inclusiveEnd) : undefined
+  const id = useId()
 
   function handleRange(range: DateRangeStrings) {
     const start =
@@ -210,18 +214,21 @@ export function TimeFilters({
 
   return (
     <div className='space-y-3'>
-      <div className='space-y-2'>
-        <Label>日期范围</Label>
+      <fieldset className='space-y-2'>
+        <legend className='text-sm leading-none font-medium'>日期范围</legend>
         <LogsDateRangePicker
           startDate={startDate}
           endDate={endDate}
           onChange={handleRange}
         />
-      </div>
+      </fieldset>
       <div className='grid grid-cols-1 gap-2 sm:grid-cols-2'>
         <div className='space-y-1'>
-          <Label className='text-xs text-muted-foreground'>开始时间</Label>
+          <Label htmlFor={`${id}-s`} className='text-xs text-muted-foreground'>
+            开始时间
+          </Label>
           <Input
+            id={`${id}-s`}
             type='time'
             step={1}
             value={startClock ?? ''}
@@ -237,8 +244,11 @@ export function TimeFilters({
           />
         </div>
         <div className='space-y-1'>
-          <Label className='text-xs text-muted-foreground'>结束时间</Label>
+          <Label htmlFor={`${id}-e`} className='text-xs text-muted-foreground'>
+            结束时间
+          </Label>
           <Input
+            id={`${id}-e`}
             type='time'
             step={1}
             value={endClock ?? ''}

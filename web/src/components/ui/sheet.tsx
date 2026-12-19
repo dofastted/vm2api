@@ -33,7 +33,7 @@ function SheetOverlay({
     <SheetPrimitive.Overlay
       data-slot='sheet-overlay'
       className={cn(
-        'fixed inset-0 z-50 bg-black/50 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0',
+        'fixed inset-0 z-50 bg-black/50 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0 motion-reduce:animate-none',
         className
       )}
       {...props}
@@ -55,7 +55,7 @@ function SheetContent({
       <SheetPrimitive.Content
         data-slot='sheet-content'
         className={cn(
-          'fixed z-50 flex flex-col gap-4 bg-background shadow-lg transition ease-in-out data-[state=closed]:animate-out data-[state=closed]:duration-300 data-[state=open]:animate-in data-[state=open]:duration-500',
+          'fixed z-50 flex flex-col gap-4 bg-background shadow-lg transition ease-in-out data-[state=closed]:animate-out data-[state=closed]:duration-300 data-[state=open]:animate-in data-[state=open]:duration-500 motion-reduce:animate-none motion-reduce:transition-none',
           side === 'right' &&
             'inset-y-0 inset-e-0 h-full w-3/4 border-s pt-safe pr-safe pb-safe data-[state=closed]:slide-out-to-end data-[state=open]:slide-in-from-end sm:max-w-sm',
           side === 'left' &&
@@ -75,8 +75,8 @@ function SheetContent({
             side !== 'bottom' && 'top-[calc(1rem+env(safe-area-inset-top,0px))]'
           )}
         >
-          <XIcon className='size-4' />
-          <span className='sr-only'>Close</span>
+          <XIcon className='size-4' aria-hidden='true' />
+          <span className='sr-only'>关闭</span>
         </SheetPrimitive.Close>
       </SheetPrimitive.Content>
     </SheetPortal>

@@ -183,6 +183,7 @@ export function PlacementField({
                     : '等待预检'}
             </span>
             <Button
+              type='button'
               size='sm'
               variant='ghost'
               className='h-6 px-2 text-xs'
@@ -283,6 +284,7 @@ function SlotImagePrep({
           ) : null}
         </span>
         <Button
+          type='button'
           size='sm'
           variant='outline'
           disabled={running || start.isPending}
