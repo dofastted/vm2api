@@ -121,26 +121,27 @@ pub(super) fn is_codex_account_model_unsupported(
         )
 }
 
-pub(super) fn is_codex_audio_unsupported(payload: &Value) -> bool {
-    let error = &payload["error"];
+/// A recognized capability rejection still gates the slot if replay was explicitly vetoed.
+pub(super) fn codex_audio_failover(payload: &Value) -> Option<bool> {
+    let permits_retry = |body: &Value| {
+        body["failoverable"] != false
+            && body["error"]["failoverable"] != false
+            && body["error"]["details"]["retryable"] != false
+    };
+    let mut retry = permits_retry(payload);
     // Kernel HTTP rejections embed the upstream JSON. First-event WS errors are direct.
-    let nested;
-    let error = if error["code"] == "upstream_status" {
-        let Some(raw) = error["message"]
-            .as_str()
-            .and_then(|m| m.strip_prefix("upstream status 400: "))
-        else {
-            return false;
-        };
-        let Ok(body) = serde_json::from_str::<Value>(raw) else {
-            return false;
-        };
-        nested = body;
+    let nested: Value;
+    let error = if payload["error"]["code"] == "upstream_status" {
+        let raw = payload["error"]["message"]
+            .as_str()?
+            .strip_prefix("upstream status 400: ")?;
+        nested = serde_json::from_str(raw).ok()?;
+        retry &= permits_retry(&nested);
         &nested["error"]
     } else {
-        error
+        &payload["error"]
     };
-    error["type"] == "invalid_request_error"
+    let unsupported = error["type"] == "invalid_request_error"
         && error["code"] == "invalid_value"
         && error["param"] == "input"
         && error["message"].as_str().is_some_and(|msg| {
@@ -150,7 +151,8 @@ pub(super) fn is_codex_audio_unsupported(payload: &Value) -> bool {
                     .trim()
                     .trim_end_matches('.')
                     .ends_with("this model does not support audio input")
-        })
+        });
+    unsupported.then_some(retry)
 }
 
 #[derive(Clone, Debug)]

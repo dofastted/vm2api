@@ -224,23 +224,29 @@ function codexPolicyBase({ status, code, message }) {
 
 export const CODEX_AUDIO_UNSUPPORTED = 'codex_audio_unsupported'
 
-function audioUnsupported(error) {
+function codexAudioFailover(body) {
+  const permitsRetry = (value) =>
+    value?.failoverable !== false && value?.error?.failoverable !== false && value?.error?.details?.retryable !== false
+  let retry = permitsRetry(body)
+  let error = body?.error
   // HTTP errors embed the upstream body, WS validation errors retain the original fields.
   const prefix = 'upstream status 400: '
   if (error?.code === 'upstream_status' && typeof error.message === 'string' && error.message.startsWith(prefix)) {
     try {
-      error = JSON.parse(error.message.slice(prefix.length))?.error
+      const nested = JSON.parse(error.message.slice(prefix.length))
+      retry = retry && permitsRetry(nested)
+      error = nested?.error
     } catch {
-      return false
+      return null
     }
   }
-  return (
+  const unsupported =
     error?.type === 'invalid_request_error' &&
     error.code === 'invalid_value' &&
     error.param === 'input' &&
     typeof error.message === 'string' &&
     /audio input is not supported by this model|this model does not support audio input\.?$/i.test(error.message.trim())
-  )
+  return unsupported ? retry : null
 }
 
 /**
@@ -278,11 +284,16 @@ export function classifyCodexFailure(
     })
   }
 
-  if (inputAudio && status === 400 && sent === '1' && !result.transportError && audioUnsupported(bodyErr)) {
-    const failoverable =
-      !/^(false|0)$/i.test(result.headers?.['x-should-failover']) &&
-      bodyErr.failoverable !== false &&
-      result.body.failoverable !== false
+  const audioFailover =
+    inputAudio &&
+    status === 400 &&
+    sent === '1' &&
+    !result.transportError &&
+    (result.upstreamStatus == null || Number(result.upstreamStatus) === 400)
+      ? codexAudioFailover(result.body)
+      : null
+  if (audioFailover != null) {
+    const failoverable = audioFailover && !/^(false|0)$/i.test(result.headers?.['x-should-failover'])
     return attachFailureDecision({
       ...base,
       scope: 'model',

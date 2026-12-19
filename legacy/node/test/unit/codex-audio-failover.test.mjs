@@ -37,6 +37,7 @@ test('Codex switches only on an uncommitted audio capability rejection and repla
     [input, error, false, 200],
     [input, wrapped, false, 200],
     [input, error, true, 400],
+    [input, { ...error, details: { retryable: false } }, false, 400],
     ['text', error, false, 400],
     [input, { ...error, message: 'Audio input format is not supported by this model.' }, false, 400],
   ]) {

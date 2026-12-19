@@ -2130,16 +2130,18 @@ impl FailoverRunner {
                         }
                     };
                     let mut cc_error = None;
-                    let mut audio_unsupported = false;
+                    let mut audio_failover = None;
                     if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
                         diagnostics.observe_body(&body);
-                        audio_unsupported = input_audio
+                        if input_audio
                             && target_channel == TargetChannel::CodexOAuth
                             && up_status == StatusCode::BAD_REQUEST
                             && up_headers
                                 .get("x-kin-upstream-sent")
                                 .is_some_and(|v| v == "1")
-                            && failure_and_retry::is_codex_audio_unsupported(&body);
+                        {
+                            audio_failover = failure_and_retry::codex_audio_failover(&body);
+                        }
                         if let Some(identity) = cc_identity {
                             let root = body.as_object().and_then(|obj| identity.project(obj));
                             let nested = body
@@ -2703,8 +2705,10 @@ impl FailoverRunner {
                     // to another node.
                     let account_model_unsupported =
                         is_codex_account_model_unsupported(target_channel, &canonical);
-                    if audio_unsupported {
-                        canonical.retryable = !failover_veto
+                    let audio_unsupported = audio_failover.is_some();
+                    if let Some(allow_retry) = audio_failover {
+                        canonical.retryable = allow_retry
+                            && !failover_veto
                             && !has_previous_response_id
                             && active_lease
                                 .as_ref()
