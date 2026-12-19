@@ -2160,12 +2160,15 @@ pub fn build_slot_lifecycle_bundle(
         store: store.clone(),
         data_dir: data_dir.clone(),
     });
-    let reconciler = Arc::new(SlotReconciler::new(
-        settings_store,
-        Arc::clone(&judge),
-        reconcile_rt,
-        Arc::new(now_ms),
-    ));
+    let reconciler = Arc::new(
+        SlotReconciler::new(
+            settings_store,
+            Arc::clone(&judge),
+            reconcile_rt,
+            Arc::new(now_ms),
+        )
+        .with_data_dir(data_dir.clone()),
+    );
 
     Arc::new(SlotLifecycleBundle {
         data_dir,

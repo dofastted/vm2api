@@ -1177,4 +1177,236 @@ mod p1_3_and_p2_2_archive_http_tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn lifecycle_routes_full_parity_including_on_disk_reconcile_last_json() {
+        use tower::ServiceExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-panel-lifecycle-parity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let data_dir = tmp.join("data");
+        let inv_dir = data_dir.join("slot-inventory");
+        std::fs::create_dir_all(&inv_dir).unwrap();
+
+        // Seed a realistic Node-generated `<data_dir>/slot-inventory/last.json` BEFORE Rust boots
+        // (exact blue->green cutover scenario where Node already wrote last.json to shared data dir).
+        let node_report = json!({
+            "version": 2,
+            "generated_at": "2026-12-19T10:29:16.010Z",
+            "totals": {
+                "vms": 53,
+                "gemini_environments": 127,
+                "proxies": 1084,
+                "hosts": [
+                    { "id": "local", "containers": 86, "error": null },
+                    { "id": "node-d7c3910a", "containers": 24, "error": null }
+                ]
+            },
+            "summary": { "A1": 0, "E1": 0 },
+            "items": [],
+            "reconcile": { "at": "2026-12-19T10:29:16.010Z", "fixed": 0, "failed": 0 }
+        });
+        std::fs::write(
+            inv_dir.join("last.json"),
+            serde_json::to_vec(&node_report).unwrap(),
+        )
+        .unwrap();
+
+        let now_ms = 1_776_000_000_000i64;
+        let settings: Arc<dyn SettingsStore> = Arc::new(MemorySettings::default());
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let judge_rt: Arc<dyn SlotJudgeRuntime> = Arc::new(NoopJudgeRt);
+        let judge = Arc::new(SlotJudge::new(
+            lc.clone(),
+            settings.clone(),
+            judge_rt.clone(),
+            None,
+        ));
+        let retirer = Arc::new(SlotRetirer::new(
+            lc.clone(),
+            Arc::new(NoopRetireRt(tmp.clone())),
+        ));
+        let reconciler = Arc::new(
+            SlotReconciler::new(
+                settings.clone(),
+                judge.clone(),
+                Arc::new(H1HttpReconcileRt {
+                    archive_root: slot_archive_root(&data_dir),
+                    now_ms,
+                }),
+                Arc::new(move || now_ms),
+            )
+            .with_data_dir(data_dir.clone()),
+        );
+        let svc = SlotsService::new(Arc::new(EmptySlotData), Arc::new(move || now_ms));
+        let bundle = Arc::new(SlotLifecycleBundle {
+            data_dir: data_dir.clone(),
+            judge: judge.clone(),
+            judge_runtime: judge_rt.clone(),
+            retirer: retirer.clone(),
+            reconciler: reconciler.clone(),
+        });
+        let cfg = PanelConfig {
+            api_key: Some("master-parity-key".to_owned()),
+            ..PanelConfig::default()
+        };
+        let state = PanelStateBuilder::new(
+            cfg,
+            settings.clone(),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .slots(Arc::new(svc))
+        .slot_lifecycle(bundle)
+        .build();
+        let app = crate::app::panel_app(state);
+
+        async fn send(
+            app: axum::Router,
+            method: &str,
+            uri: &str,
+            body: &str,
+        ) -> (StatusCode, Value) {
+            let req = http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("x-api-key", "master-parity-key")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let doc: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, doc)
+        }
+
+        // 1. Cold-boot `GET /api/panel/lifecycle/reconcile` MUST return 200 with Node's on-disk `last.json`!
+        let (st, doc) = send(app.clone(), "GET", "/api/panel/lifecycle/reconcile", "").await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "expected 200 from on-disk last.json: {doc}"
+        );
+        assert_eq!(doc["ok"], json!(true));
+        assert_eq!(doc["data"]["version"], json!(2));
+        assert_eq!(doc["data"]["totals"]["vms"], json!(53));
+        assert_eq!(doc["data"]["totals"]["gemini_environments"], json!(127));
+        assert_eq!(doc["data"]["totals"]["proxies"], json!(1084));
+
+        // 2. `GET /api/panel/lifecycle/reconcile?run=1` -> 202 and persists updated last.json to disk.
+        let (st, doc) = send(
+            app.clone(),
+            "GET",
+            "/api/panel/lifecycle/reconcile?run=1",
+            "",
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "expected 202 for ?run=1: {doc}");
+        assert_eq!(doc["data"]["running"], json!(true));
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let fresh_rec = SlotReconciler::new(
+            settings.clone(),
+            judge,
+            Arc::new(H1HttpReconcileRt {
+                archive_root: slot_archive_root(&data_dir),
+                now_ms,
+            }),
+            Arc::new(move || now_ms),
+        )
+        .with_data_dir(data_dir.clone());
+        let (reloaded, _, _) = fresh_rec.read_last();
+        assert!(
+            reloaded.is_some(),
+            "fresh SlotReconciler after restart must read persisted last.json"
+        );
+
+        // 3-11. Exercise EVERY remaining `/api/panel/lifecycle/*` route for full route parity.
+        let (st, _) = send(
+            app.clone(),
+            "POST",
+            "/api/panel/lifecycle/reconcile/fix",
+            r#"{"classes":["H1"],"dry_run":true}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _) = send(app.clone(), "GET", "/api/panel/lifecycle/slots", "").await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, doc) = send(
+            app.clone(),
+            "GET",
+            "/api/panel/lifecycle/slots/vm-missing",
+            "",
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(doc["error"]["code"], json!("vm_not_found"));
+
+        let (st, doc) = send(
+            app.clone(),
+            "POST",
+            "/api/panel/lifecycle/slots/vm-missing/quarantine",
+            r#"{"note":"test"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(doc["error"]["code"], json!("vm_not_found"));
+
+        let (st, doc) = send(
+            app.clone(),
+            "POST",
+            "/api/panel/lifecycle/slots/vm-missing/restore",
+            "{}",
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(doc["error"]["code"], json!("vm_not_found"));
+
+        let (st, doc) = send(
+            app.clone(),
+            "POST",
+            "/api/panel/lifecycle/slots/vm-missing/retire",
+            "{}",
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(doc["error"]["code"], json!("vm_not_found"));
+
+        let (st, doc) = send(
+            app.clone(),
+            "POST",
+            "/api/panel/lifecycle/retire",
+            r#"{"ids":["vm-missing"],"dry_run":true}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "batch retire dry_run: {doc}");
+
+        let (st, _) = send(app.clone(), "GET", "/api/panel/lifecycle/archived", "").await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _) = send(
+            app.clone(),
+            "POST",
+            "/api/panel/lifecycle/breaker/reset",
+            "{}",
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _) = send(app, "POST", "/api/panel/lifecycle/judge/run", "{}").await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

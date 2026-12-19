@@ -1,7 +1,8 @@
 //! Gemini host control socket (`/run/vm2api-gemini/control.sock`, Python `gemini-host.py`).
 //!
 //! Protocol: HTTP/1.1 over a Unix socket, `POST /<op>`, JSON body, JSON answer of at most
-//! 512 KiB; errors are `{code?, message?, stage?}` with a status. `infer` is the one streaming
+//! 16 MiB (high-density deployments with 120+ Gemini environments easily exceed 1.3 MiB on `/list`);
+//! errors are `{code?, message?, stage?}` with a status. `infer` is the one streaming
 //! operation (SSE back, 64 MiB request cap).
 //!
 //! Two Node clients speak it and both are ported:
@@ -25,7 +26,7 @@ use tokio::time::Instant;
 use vm2_catalog::gemini_policy::js;
 
 pub const DEFAULT_GEMINI_HOST_SOCKET: &str = "/run/vm2api-gemini/control.sock";
-pub const MAX_HOST_RESPONSE_BYTES: usize = 512 * 1024;
+pub const MAX_HOST_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// `MAX_INFER_BODY` (gemini-host.py:2032).
 pub const MAX_INFER_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_CONNECT_RETRY_DELAYS_MS: [u64; 4] = [150, 350, 700, 1000];

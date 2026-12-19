@@ -701,7 +701,7 @@ const GEMINI_HOST_LIST_FRESH_TTL: Duration = Duration::from_secs(5);
 const GEMINI_HOST_LIST_RETRY_MIN_MS: u64 = 5_000;
 const GEMINI_HOST_LIST_RETRY_MAX_MS: u64 = 60_000;
 #[cfg(unix)]
-const GEMINI_HOST_LIST_MAX_BYTES: usize = 8 * 1024 * 1024;
+const GEMINI_HOST_LIST_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// `std::fs` implementation of `vm2_schedcfg::ManifestFs` for CRAG manifest capability lookup.
 #[derive(Clone, Copy, Debug, Default)]

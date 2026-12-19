@@ -164,6 +164,29 @@ fn send_signal(pid: u32, sig: libc::c_int) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, sig) == 0 }
 }
 
+/// Read the last non-empty log line written to `log_path` since `start_offset` (bounded to 512 bytes)
+/// so premature `kin-codex-kernel` exits always surface their concrete diagnostic line.
+fn read_log_tail_since(log_path: &Path, start_offset: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(log_path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len <= start_offset {
+        return None;
+    }
+    let read_from = start_offset.max(len.saturating_sub(2048));
+    f.seek(SeekFrom::Start(read_from)).ok()?;
+    let mut buf = Vec::with_capacity((len - read_from).min(2048) as usize);
+    let _ = f.take(2048).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let trimmed = if line.len() > 300 {
+        &line[..line.floor_char_boundary(300)]
+    } else {
+        line
+    };
+    Some(trimmed.to_owned())
+}
+
 /// Inspect `<sock_path>` stat `(dev, ino)` for CAS unlink protection.
 fn socket_stat_key(path: &Path) -> Option<(u64, u64)> {
     let meta = fs::symlink_metadata(path).ok()?;
@@ -1545,6 +1568,7 @@ impl CodexKernelSupervisor {
         atomic_write_file(&paths.cfg_path, &cfg_bytes, 0o600)
             .map_err(|e| format!("write shared codex config failed: {e}"))?;
 
+        let log_offset = fs::metadata(&paths.log_path).map(|m| m.len()).unwrap_or(0);
         let log_file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1582,7 +1606,14 @@ impl CodexKernelSupervisor {
         while Instant::now() < deadline {
             if let Ok(Some(status)) = child.try_wait() {
                 self.stats.shared_failures.fetch_add(1, Ordering::Relaxed);
-                let msg = format!("shared kin-codex-kernel exited prematurely: {status}");
+                let detail = read_log_tail_since(&paths.log_path, log_offset);
+                let msg = match detail {
+                    Some(ref line) => {
+                        format!("shared kin-codex-kernel exited prematurely: {status} ({line})")
+                    }
+                    None => format!("shared kin-codex-kernel exited prematurely: {status}"),
+                };
+                warn!(pid, status = %status, detail = ?detail, "shared kin-codex-kernel exited prematurely");
                 self.shared.lock().last_error = Some(msg.clone());
                 return Err(msg);
             }
@@ -2737,9 +2768,28 @@ impl CodexKernelSupervisor {
         if shared_gone {
             // Recovery cannot interrupt a live stream. Unrelated in-flight requests
             // must not suppress the only exclusive pass after a handover.
-            let result = self
+            // Retry briefly if SIGHUP arrived milliseconds before the old color's kernel
+            // finished releasing its socket / `.sock.lock`.
+            let mut result = self
                 .reconcile_shared_codex_accounts_verified(codex_vms, routing, 3)
                 .await;
+            for _ in 0..4 {
+                if result.ok {
+                    break;
+                }
+                let transient_peer_exit = result.error.as_deref().is_some_and(|e| {
+                    e.contains("still held by an active peer")
+                        || e.contains("owned by another process")
+                        || e.contains("socket is listening")
+                });
+                if !transient_peer_exit || self.shutting_down.load(Ordering::Relaxed) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                result = self
+                    .reconcile_shared_codex_accounts_verified(codex_vms, routing, 3)
+                    .await;
+            }
             if result.ok {
                 self.startup_reconcile_incomplete
                     .store(false, Ordering::Release);
@@ -3127,7 +3177,11 @@ async fn acquire_shared_socket_flock_bounded(
     cancel: &AtomicBool,
 ) -> Result<SharedSocketFlock, String> {
     use std::os::unix::io::AsRawFd;
-    let lock_path = sock_path.with_extension("sock.lock");
+    // IMPORTANT: NEVER lock `<sock_path>.lock`! `kin-codex-kernel` itself takes `flock(LOCK_EX)`
+    // on `<sock_path>.lock` in `listener::locked_bind()`; holding `<sock_path>.lock` here across
+    // `Command::spawn()` deadlocks the spawned child with `"kernel socket is owned by another process"`.
+    // Use a separate supervisor coordination lock `<sock_path>.supervisor.lock` instead.
+    let lock_path = sock_path.with_extension("sock.supervisor.lock");
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("create shared codex lock dir failed: {e}"))?;
@@ -4040,8 +4094,8 @@ mod diagnose_kernel_tests {
 
         // 2. P1-8: Flock failure in `stop_shared_codex_kernel_inner` MUST fail closed without
         // taking child or unlinking socket!
-        // Create a directory at `<sock>.lock` so opening the lock file fails immediately (`EISDIR`).
-        let lock_path = PathBuf::from(format!("{}.lock", paths.sock_path.display()));
+        // Create a directory at `<sock>.supervisor.lock` so opening the supervisor lock file fails immediately (`EISDIR`).
+        let lock_path = paths.sock_path.with_extension("sock.supervisor.lock");
         let _ = fs::remove_file(&lock_path);
         fs::create_dir_all(&lock_path).unwrap();
         sup.shared.lock().child = Some(ManagedChild {

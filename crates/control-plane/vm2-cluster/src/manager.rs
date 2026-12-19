@@ -438,11 +438,21 @@ impl ClusterManager {
         self.bridges.lock().insert(id.to_string(), bridge);
     }
 
-    /// Promote this manager to Leader: enable relay binding, start Docker bridge relays for all
-    /// attached nodes, and restore slot kernel/worker relays.
+    /// Promote this manager to Leader: enable relay binding, load/adopt all stored & prewarmed
+    /// cluster nodes into `self.links` (starting their SSH connectors, state hooks, and Docker
+    /// bridge relays), and restore slot kernel/worker relays AFTER all nodes are attached.
     pub async fn promote_to_leader(self: &Arc<Self>) -> ClusterResult<()> {
         self.set_leader(true);
         self.require_leader("Leader 提升与中继绑定")?;
+        for node in self.repo.list().await? {
+            if !self.links.lock().contains_key(&node.id()) {
+                self.attach(&node);
+            }
+        }
+        // Drop any prewarmed links for nodes that were deleted from PG while Standby.
+        for orphan in std::mem::take(&mut *self.prewarmed.lock()).into_values() {
+            orphan.stop();
+        }
         let attached: Vec<(String, Arc<SshLink>)> = self
             .links
             .lock()
@@ -473,11 +483,17 @@ impl ClusterManager {
         self.clock.now_ms()
     }
 
-    /// `start()`: attach every stored node. The periodic health / direct-probe loops are
-    /// registered on vm2-jobs by the caller ([`Self::health_tick`], [`Self::direct_tick`]).
+    /// `start()`: attach every stored node (idempotent for already-attached IDs). The periodic
+    /// health / direct-probe loops are registered on vm2-jobs by the caller ([`Self::health_tick`],
+    /// [`Self::direct_tick`]).
     pub async fn start(self: &Arc<Self>) -> ClusterResult<()> {
         for node in self.repo.list().await? {
-            self.attach(&node);
+            if !self.links.lock().contains_key(&node.id()) {
+                self.attach(&node);
+            }
+        }
+        for orphan in std::mem::take(&mut *self.prewarmed.lock()).into_values() {
+            orphan.stop();
         }
         Ok(())
     }
@@ -2127,4 +2143,125 @@ pub fn remote_slot_owner(host: &NodeHost, slot_owner: (u32, u32)) -> (u32, u32) 
 /// `path.dirname` of a local relay path (for tests).
 pub fn parent(p: &Path) -> PathBuf {
     p.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod standby_promotion_tests {
+    use super::*;
+    use crate::repo::{MemoryRepo, NodeSpec};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct ToggleHooks {
+        leader: AtomicBool,
+        slots_by_node: BTreeMap<String, Vec<String>>,
+    }
+
+    impl ManagerHooks for ToggleHooks {
+        fn vms_on_node(&self, node_id: &str) -> Vec<String> {
+            self.slots_by_node.get(node_id).cloned().unwrap_or_default()
+        }
+
+        fn is_leader(&self) -> bool {
+            self.leader.load(Ordering::Acquire)
+        }
+    }
+
+    fn node_spec(id: &str, port: u16) -> NodeSpec {
+        NodeSpec {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+            username: "root".to_owned(),
+            auth_type: "password".to_owned(),
+            password: Some("unused".to_owned()),
+            host_key_alg: Some("ssh-ed25519".to_owned()),
+            host_key_sha256: Some("SHA256:test".to_owned()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn standby_prewarm_then_sigusr2_promote_attaches_nodes_bridges_and_slot_relays() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-cluster-promote-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let repo = Arc::new(MemoryRepo::default());
+        repo.insert(&node_spec("node-d7c3910a", 1)).await.unwrap();
+        repo.insert(&node_spec("node-541e7ea3", 2)).await.unwrap();
+
+        let mut slots_by_node = BTreeMap::new();
+        slots_by_node.insert(
+            "node-d7c3910a".to_owned(),
+            vec!["cf-slot-1".to_owned(), "cf-slot-2".to_owned()],
+        );
+        let hooks = Arc::new(ToggleHooks {
+            leader: AtomicBool::new(false),
+            slots_by_node,
+        });
+        let mgr = ClusterManager::new(
+            repo.clone(),
+            ManagerConfig {
+                socket_dir: tmp.clone(),
+                public_ip: "127.0.0.1".to_owned(),
+            },
+            hooks.clone(),
+        );
+        mgr.set_leader(false);
+
+        // 1. Standby boot prewarms SSH links without binding relays or attaching into `links`.
+        mgr.prewarm_links().await.unwrap();
+        assert_eq!(mgr.prewarmed.lock().len(), 2);
+        assert!(mgr.links.lock().is_empty());
+        assert!(mgr.bridges.lock().is_empty());
+        assert!(mgr.slot_relays.lock().is_empty());
+
+        // Simulate a 3rd node added to PG while Standby was warm.
+        repo.insert(&node_spec("node-ab46ee50", 3)).await.unwrap();
+
+        // 2. SIGUSR2 promotion: flip role to Leader and invoke `promote_to_leader()`.
+        hooks.leader.store(true, Ordering::Release);
+        mgr.promote_to_leader().await.unwrap();
+
+        // All 3 nodes MUST be registered in `links`, prewarmed map drained, links started
+        // (not stuck in `Idle`), Docker bridges bound, AND slot relays bound without "节点不存在"!
+        assert!(mgr.prewarmed.lock().is_empty());
+        for nid in ["node-d7c3910a", "node-541e7ea3", "node-ab46ee50"] {
+            let link = mgr
+                .link(nid)
+                .unwrap_or_else(|| panic!("promoted ClusterManager missing link for {nid}"));
+            assert_ne!(
+                link.state(),
+                LinkState::Idle,
+                "promoted node {nid} must initiate connection and not stay Idle"
+            );
+            assert!(
+                mgr.bridges.lock().contains_key(nid),
+                "promoted node {nid} must bind Docker bridge relay"
+            );
+            assert!(
+                mgr.bridge_socket_path(nid).exists(),
+                "promoted node {nid} docker.sock bridge must exist on disk"
+            );
+        }
+        for slot in ["cf-slot-1", "cf-slot-2"] {
+            assert!(
+                mgr.slot_relays.lock().contains_key(slot),
+                "promoted slot relay {slot} on node-d7c3910a must bind without 节点不存在"
+            );
+            let (ksock, wsock) = mgr.slot_relay_paths("node-d7c3910a", slot);
+            assert!(ksock.exists(), "slot {slot} kernel.sock must exist");
+            assert!(wsock.exists(), "slot {slot} worker.sock must exist");
+        }
+
+        mgr.stop(true).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

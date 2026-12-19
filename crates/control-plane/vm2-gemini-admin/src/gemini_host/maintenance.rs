@@ -13,7 +13,7 @@ use std::time::Duration;
 use vm2_catalog::gemini_policy::js;
 
 pub const DEFAULT_MAINTENANCE_SOCKET: &str = "/run/vm2api-gemini-maintenance/control.sock";
-pub const MAX_MAINTENANCE_RESPONSE_BYTES: usize = 256 * 1024;
+pub const MAX_MAINTENANCE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAINTENANCE_TIMEOUT: Duration = Duration::from_millis(8_000);
 pub const MAINTENANCE_ROOT: &str = "/api/panel/gemini/maintenance";
 pub const ACTIONS: &[&str] = &[

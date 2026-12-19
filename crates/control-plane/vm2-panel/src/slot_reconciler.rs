@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -158,6 +159,7 @@ pub struct SlotReconciler {
     judge: Arc<SlotJudge>,
     runtime: Arc<dyn SlotReconcileRuntime>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    data_dir: Option<PathBuf>,
     running: AtomicBool,
     inner: Mutex<ReconcilerInner>,
 }
@@ -174,8 +176,58 @@ impl SlotReconciler {
             judge,
             runtime,
             clock,
+            data_dir: None,
             running: AtomicBool::new(false),
             inner: Mutex::new(ReconcilerInner::default()),
+        }
+    }
+
+    /// Attach `<data_dir>` so `read_last()` / `scan_once()` / `run_now()` share
+    /// `<data_dir>/slot-inventory/last.json` across restarts and blue-green colors
+    /// (matching Node `slot-inventory-runner.mjs`).
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = Some(data_dir);
+        self
+    }
+
+    fn last_report_path(&self) -> Option<PathBuf> {
+        self.data_dir
+            .as_ref()
+            .map(|d| d.join("slot-inventory").join("last.json"))
+    }
+
+    fn persist_last_report(&self, report: &Value) {
+        let Some(path) = self.last_report_path() else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            tracing::warn!(error = %e, "[slot-reconciler] failed to create slot-inventory dir");
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+        let Ok(bytes) = serde_json::to_vec(report) else {
+            return;
+        };
+        let tmp = parent.join(format!("last.json.tmp.{}", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, &bytes) {
+            tracing::warn!(error = %e, "[slot-reconciler] failed to write last.json.tmp");
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            tracing::warn!(error = %e, "[slot-reconciler] failed to rename last.json");
         }
     }
 
@@ -184,12 +236,16 @@ impl SlotReconciler {
     }
 
     pub fn read_last(&self) -> (Option<Value>, bool, Option<String>) {
-        let g = self.inner.lock();
-        (
-            g.last_report.clone(),
-            self.is_running(),
-            g.last_error.clone(),
-        )
+        let (in_mem, last_err) = {
+            let g = self.inner.lock();
+            (g.last_report.clone(), g.last_error.clone())
+        };
+        let report = in_mem.or_else(|| {
+            let path = self.last_report_path()?;
+            let bytes = std::fs::read(&path).ok()?;
+            serde_json::from_slice::<Value>(&bytes).ok()
+        });
+        (report, self.is_running(), last_err)
     }
 
     /// Read `settings['slot_lifecycle'].reconcile.autofix` map; defaults to all OFF.
@@ -355,8 +411,11 @@ impl SlotReconciler {
         }
 
         let autofix = self.autofix_flags().await;
+        let now_iso = crate::jscompat_local::iso_from_ms(now);
         let report = json!({
-            "at": crate::jscompat_local::iso_from_ms(now),
+            "version": 2,
+            "generated_at": now_iso,
+            "at": now_iso,
             "totals": { "vms": total_slots },
             "total_slots": total_slots,
             "scan_unsafe": scan_unsafe,
@@ -364,7 +423,7 @@ impl SlotReconciler {
             "summary": summary,
             "items": enriched,
             "reconcile": {
-                "at": crate::jscompat_local::iso_from_ms(now),
+                "at": now_iso,
                 "autofix": autofix,
                 "breaker_tripped": self.judge.breaker_tripped(),
                 "fixed": 0,
@@ -377,6 +436,7 @@ impl SlotReconciler {
             g.last_report = Some(report.clone());
             g.last_error = None;
         }
+        self.persist_last_report(&report);
         Ok(report)
     }
 
@@ -582,6 +642,7 @@ impl SlotReconciler {
             rec.insert("by_class".into(), Value::Object(by_class));
         }
         self.inner.lock().last_report = Some(last_report.clone());
+        self.persist_last_report(&last_report);
         Ok(last_report)
     }
 }
