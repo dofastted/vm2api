@@ -1164,6 +1164,33 @@ export function VirtualizedLogsTable({
     firstPage: currentFirstPage,
   })
 
+  const cancelInFlightHeadPoll = useCallback(() => {
+    if (!queryClient) return
+    const state = queryClient.getQueryState(queryKeyRef.current)
+    // 滚下时仅取消顶部自动轮询，保留在途翻页与数据清空后的显式刷新。
+    if (
+      state?.fetchStatus === 'fetching' &&
+      !state.fetchMeta?.fetchMore &&
+      state.data !== undefined
+    ) {
+      void queryClient.cancelQueries({
+        queryKey: queryKeyRef.current,
+        exact: true,
+      })
+    }
+  }, [queryClient])
+
+  const onBodyScroll = useCallback(() => {
+    handleScroll()
+    const isDown = (parentRef.current?.scrollTop ?? 0) > SCROLL_TOP_THRESHOLD
+    scrolledDownRef.current = isDown
+    if (isDown) cancelInFlightHeadPoll()
+  }, [handleScroll, parentRef, cancelInFlightHeadPoll])
+
+  useEffect(() => {
+    if (showScrollToTop) cancelInFlightHeadPoll()
+  }, [showScrollToTop, cancelInFlightHeadPoll])
+
   const resetRef = useRef(resetScrollPosition)
   resetRef.current = resetScrollPosition
 
@@ -1843,7 +1870,7 @@ export function VirtualizedLogsTable({
                   : 'h-[min(65dvh,600px)] scroll-pb-14 [scrollbar-gutter:stable] overflow-auto overscroll-y-auto sm:h-[600px]',
                 bodyClassName
               )}
-              onScroll={handleScroll}
+              onScroll={onBodyScroll}
             >
               <div
                 role={isMobile ? 'list' : 'rowgroup'}
