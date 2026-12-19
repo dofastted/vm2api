@@ -9,24 +9,24 @@ use super::{
     CancelledUsageBilling, ClientOutputLimiter, ClientStreamEncoder, CodexReceipt,
     CommittedCancelAttempt, CompactString, CragUdsClient, DebugOutboundCapture,
     DebugResponseCapture, ErrorClass, ExtraBillingUsage, FailureReport, FlatItem,
-    FlatResultCollector, FlatStreamEvent, FlatToolDef, FlatUsage, GeminiSessionAcp,
-    GeminiSessionPresetStore, GeminiToolContinuationEntry, GeminiToolContinuationStore,
-    GeminiTurnLogAction, GenericStreamMaskState, HeaderMap, HeartbeatRequest, Instant,
-    KeepaliveTarget, LeaseGuard, LogSink, ParsedInbound, PersonaHideConfig,
-    PersonaResponseMaskConfig, PreviousResponseStore, PriceCatalog, ProtoCacheTtl, QuotaHeaders,
-    RawAttemptTelemetry, ReleaseOutcome, ResolvedRequestLog, RiskPrincipal, SchedulerEngine,
-    SidebandObservabilitySink, SseMode, SseRedactionRestorer, SseStreamProcessor, StreamKeepalive,
-    StreamOutcome, SystemDirective, TargetChannel, ToolContinuationRecord, UnifiedInflightGuard,
-    UnifiedRawStream, UnifiedRequestContext, UnifiedUsageLogMeta, UpstreamRefusalRememberInput,
-    Utf8SseFrameDecoder, Value, VmRuntimeRecord, advisor_usage_from_iterations_json,
-    append_collected_blocks_to_items, apply_persona_hide_to_flat_usage,
-    clear_gemini_continuation_ids, collect_response_custom_call_ids,
-    collect_response_namespaced_tools, committed_stream_log_outcome, encode_stream_events,
-    enqueue_client_cancelled_usage_log, finalize_gemini_tool_continuation,
-    flatten_headers_lowercase, flush_stream_tail, is_valid_gemini_conversation_id, json, mpsc,
-    observe_stream_events_for_log, quota_reads, record_session_last_message_id,
-    record_usage_and_billing_standalone, session_id_for_log, stream_lease_heartbeat_interval,
-    target_channel_via, valid_utf8_prefix_len,
+    FlatResultCollector, FlatStreamEvent, FlatToolDef, FlatUsage, GeminiConversationLineageStore,
+    GeminiLineageInflightGuard, GeminiSessionAcp, GeminiSessionPresetStore,
+    GeminiToolContinuationEntry, GeminiToolContinuationStore, GeminiTurnLogAction,
+    GenericStreamMaskState, HeaderMap, HeartbeatRequest, Instant, KeepaliveTarget, LeaseGuard,
+    LogSink, ParsedInbound, PersonaHideConfig, PersonaResponseMaskConfig, PreviousResponseStore,
+    PriceCatalog, ProtoCacheTtl, QuotaHeaders, RawAttemptTelemetry, ReleaseOutcome,
+    ResolvedRequestLog, RiskPrincipal, SchedulerEngine, SidebandObservabilitySink, SseMode,
+    SseRedactionRestorer, SseStreamProcessor, StreamKeepalive, StreamOutcome, SystemDirective,
+    TargetChannel, ToolContinuationRecord, UnifiedInflightGuard, UnifiedRawStream,
+    UnifiedRequestContext, UnifiedUsageLogMeta, UpstreamRefusalRememberInput, Utf8SseFrameDecoder,
+    Value, VmRuntimeRecord, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
+    apply_persona_hide_to_flat_usage, clear_gemini_continuation_ids,
+    collect_response_custom_call_ids, collect_response_namespaced_tools,
+    committed_stream_log_outcome, encode_stream_events, enqueue_client_cancelled_usage_log,
+    finalize_gemini_tool_continuation, flatten_headers_lowercase, flush_stream_tail,
+    is_valid_gemini_conversation_id, json, mpsc, observe_stream_events_for_log, quota_reads,
+    record_session_last_message_id, record_usage_and_billing_standalone, session_id_for_log,
+    stream_lease_heartbeat_interval, target_channel_via, valid_utf8_prefix_len,
 };
 
 pub(super) struct RawSseStreamTaskArgs {
@@ -655,6 +655,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) generic_persona_mask: Option<PersonaResponseMaskConfig>,
     pub(super) generic_persona_hide: Option<PersonaHideConfig>,
     pub(super) record_prev: bool,
+    pub(super) record_gemini_lineage: bool,
     pub(super) initial_events: Vec<FlatStreamEvent>,
     pub(super) initial_extra_billing: ExtraBillingUsage,
     pub(super) decoder: AnyUpstreamDecoder,
@@ -665,7 +666,11 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) tx: mpsc::Sender<Bytes>,
     pub(super) is_gemini_compact: bool,
     pub(super) gemini_cont_store: Arc<GeminiToolContinuationStore>,
+    pub(super) gemini_lineage_store: Arc<GeminiConversationLineageStore>,
+    pub(super) stream_base_gemini_conv_id: Option<String>,
+    pub(super) stream_gemini_lineage_lease: Option<GeminiLineageInflightGuard>,
     pub(super) stream_continuation_call_ids: Vec<String>,
+    pub(super) stream_trailing_tool_result_count: usize,
     pub(super) lease_guard: LeaseGuard,
     pub(super) stream_diagnostics: AttemptDiagnostics,
     pub(super) stream_already_eof: bool,
@@ -1036,6 +1041,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         generic_persona_mask,
         generic_persona_hide,
         record_prev,
+        record_gemini_lineage,
         initial_events,
         initial_extra_billing,
         mut decoder,
@@ -1046,7 +1052,11 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         tx,
         is_gemini_compact,
         gemini_cont_store,
+        gemini_lineage_store,
+        stream_base_gemini_conv_id,
+        stream_gemini_lineage_lease,
         stream_continuation_call_ids,
+        stream_trailing_tool_result_count,
         lease_guard,
         mut stream_diagnostics,
         stream_already_eof,
@@ -1092,6 +1102,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         mut codex_graceful_interrupt,
     } = args;
     let _stream_inflight = stream_inflight;
+    let stream_gemini_lineage_lease = stream_gemini_lineage_lease;
     let mut up_stream = Some(up_stream);
     let mut inflight_guard = inflight_guard;
     let emit_conv_cancelled = |stream_diagnostics: &AttemptDiagnostics,
@@ -1153,7 +1164,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let mut mask_state = GenericStreamMaskState::new(generic_persona_mask, generic_persona_hide);
     let mut usage = FlatUsage::default();
     let mut extra_billing = initial_extra_billing;
-    let mut collector = record_prev.then(FlatResultCollector::new);
+    let mut collector = (record_prev || record_gemini_lineage).then(FlatResultCollector::new);
     let mut truncated = false;
     let mut saw_error_event = false;
     let mut stream_error = None;
@@ -1736,29 +1747,61 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     }
     usage = billed_usage;
 
-    if let Some(col) = collector {
-        if let Ok(collected) = col.finish() {
-            let mut full_items = base_items;
-            append_collected_blocks_to_items(&mut full_items, &collected.blocks);
-            let full_custom_ids = collect_response_custom_call_ids(
-                &base_custom_call_ids,
-                &stream_custom_tool_names,
-                &collected,
-            );
-            let full_namespaced_tools =
-                collect_response_namespaced_tools(&stream_namespaced_tools, &collected);
-            prev_store.record_turn(
-                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
-                base_dirs,
-                full_items,
-                base_tools,
-                full_custom_ids,
-                stream_custom_tool_names,
-                full_namespaced_tools,
-                scheduler_session_clone.as_deref().map(CompactString::from),
-            );
+    let effective_outbound_session = decoder
+        .gemini_provider_result_meta()
+        .and_then(|m| m.conversation_id.as_deref())
+        .and_then(|s| session_id_for_log(Some(s)))
+        .or(outbound_session_clone);
+    if !truncated && !saw_error_event && !limiter_triggered {
+        if let Some(col) = collector {
+            if let Ok(collected) = col.finish() {
+                if record_gemini_lineage {
+                    if let (Some(base_cid), Some(active_cid)) = (
+                        stream_base_gemini_conv_id.as_deref(),
+                        effective_outbound_session
+                            .as_deref()
+                            .filter(|s| is_valid_gemini_conversation_id(s)),
+                    ) {
+                        gemini_lineage_store.record_settled_turn(
+                            &acct_id_str,
+                            base_cid,
+                            active_cid,
+                            &base_items,
+                            &collected.blocks,
+                            decoder.gemini_observed_tool_calls(),
+                            decoder
+                                .gemini_provider_result_meta()
+                                .is_some_and(|m| m.awaiting_tool_results),
+                        );
+                    }
+                }
+                if record_prev {
+                    let mut full_items = base_items;
+                    append_collected_blocks_to_items(&mut full_items, &collected.blocks);
+                    let full_custom_ids = collect_response_custom_call_ids(
+                        &base_custom_call_ids,
+                        &stream_custom_tool_names,
+                        &collected,
+                    );
+                    let full_namespaced_tools =
+                        collect_response_namespaced_tools(&stream_namespaced_tools, &collected);
+                    prev_store.record_turn(
+                        gateway_proto::wire::openai_responses::responses_wire_id(
+                            &collected.message_id,
+                        ),
+                        base_dirs,
+                        full_items,
+                        base_tools,
+                        full_custom_ids,
+                        stream_custom_tool_names,
+                        full_namespaced_tools,
+                        scheduler_session_clone.as_deref().map(CompactString::from),
+                    );
+                }
+            }
         }
     }
+    drop(stream_gemini_lineage_lease);
 
     if saw_refusal && !is_auto_mode_classifier {
         let refusal_marker = if decoder
@@ -1870,11 +1913,6 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         transport_error,
         stream_error_code.as_deref(),
     );
-    let effective_outbound_session = decoder
-        .gemini_provider_result_meta()
-        .and_then(|m| m.conversation_id.as_deref())
-        .and_then(|s| session_id_for_log(Some(s)))
-        .or(outbound_session_clone);
     let gemini_log_action = if truncated || saw_error_event {
         if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
             clear_gemini_continuation_ids(
@@ -1898,6 +1936,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             effective_outbound_session.as_deref(),
             stream_continuation_binding.as_ref(),
             &stream_continuation_call_ids,
+            stream_trailing_tool_result_count,
             stream_has_trailing_tool_results,
             decoder.gemini_provider_result_meta(),
             decoder.gemini_observed_tool_calls(),

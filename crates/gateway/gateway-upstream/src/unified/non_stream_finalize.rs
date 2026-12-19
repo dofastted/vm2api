@@ -232,7 +232,9 @@ pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
     pub(super) session_acp: &'a Option<GeminiSessionAcp>,
     pub(super) attempt_continuation_binding: &'a Option<GeminiToolContinuationEntry>,
     pub(super) attempt_continuation_call_ids: &'a [String],
+    pub(super) trailing_tool_result_count: usize,
     pub(super) has_trailing_tool_results: bool,
+    pub(super) attempt_base_gemini_conv_id: Option<&'a str>,
     pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
     pub(super) effective_fast_mode: bool,
     pub(super) jev_state: &'a Option<String>,
@@ -516,7 +518,9 @@ impl FailoverRunner {
             session_acp,
             attempt_continuation_binding,
             attempt_continuation_call_ids,
+            trailing_tool_result_count,
             has_trailing_tool_results,
+            attempt_base_gemini_conv_id,
             effective_cache_ttl,
             effective_fast_mode,
             jev_state,
@@ -699,6 +703,19 @@ impl FailoverRunner {
                     slot_ctx.persona_preset.as_deref(),
                     session_acp.clone(),
                 );
+                if let Some(base_cid) = attempt_base_gemini_conv_id {
+                    self.gemini_conversation_lineage().record_settled_turn(
+                        slot_ctx.account_id.as_str(),
+                        base_cid,
+                        cid,
+                        &shared_flat.items,
+                        &collected.blocks,
+                        decoder.gemini_observed_tool_calls(),
+                        decoder
+                            .gemini_provider_result_meta()
+                            .is_some_and(|m| m.awaiting_tool_results),
+                    );
+                }
             }
         }
         let gemini_log_action = finalize_gemini_tool_continuation(
@@ -711,6 +728,7 @@ impl FailoverRunner {
             effective_outbound_session_id.as_deref(),
             attempt_continuation_binding.as_ref(),
             attempt_continuation_call_ids,
+            trailing_tool_result_count,
             has_trailing_tool_results,
             decoder.gemini_provider_result_meta(),
             decoder.gemini_observed_tool_calls(),
