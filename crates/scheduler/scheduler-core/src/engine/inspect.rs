@@ -4,6 +4,14 @@ use crate::node_state::TransientBanHold;
 use compact_str::CompactString;
 
 impl SchedulerEngine {
+    /// A failed promotion read needs one full seed on the next healthy tick,
+    /// even if the slot configuration and the telemetry diff are unchanged.
+    pub fn set_codex_seed_pending(&self, key: &str, pending: bool) -> bool {
+        self.nodes
+            .get(key)
+            .is_some_and(|rt| std::mem::replace(&mut rt.inner.lock().codex_seed_pending, pending))
+    }
+
     /// Whether `node_key` is present in the current config snapshot. Telemetry for an
     /// unknown node is dropped by the scheduler anyway; the check lets callers bail out
     /// before pushing a fact onto a node the account no longer backs.

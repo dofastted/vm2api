@@ -148,6 +148,32 @@ async fn extra4703_owner_lock() {
     switched_response(false).await;
 }
 
+#[tokio::test]
+async fn extra4703_failed_old() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(U).await;
+    let (vm, _, latest, standby) = credit_schedule(pg.as_ref(), true).await;
+    for engine in [standby, boot_standby(&vm, None, U).0] {
+        promote(&engine, &vm, None).await;
+        control_plane_tick(&engine, &vm, Some(&latest));
+        let snap = engine.config_snapshot();
+        crate::wiring::seed_newly_configured_codex_slots(
+            &engine,
+            &snap,
+            &snap,
+            &HashMap::from([("vm-test".into(), vm.clone())]),
+            &HashMap::from([("vm-test".into(), latest.clone())]),
+            RuntimeRows::Loaded,
+            U as i64,
+        );
+        assert!(
+            gate_reached(&engine),
+            "recovered credits {:?}",
+            live_spendable(&engine)
+        );
+    }
+}
+
 #[derive(Debug)]
 struct StepClock(AtomicU64);
 

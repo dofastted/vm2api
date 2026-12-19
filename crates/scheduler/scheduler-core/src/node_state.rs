@@ -355,6 +355,7 @@ pub struct NodeMutable {
     pub quota_reading_origin: [QuotaOrigin; 5],
     /// Counter of the passive Codex frames this node applied (`QuotaOrigin::Local`).
     pub quota_passive_gen: u64,
+    pub codex_seed_pending: bool,
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
     pub daily_sessions_used: u32,
@@ -515,6 +516,7 @@ impl Default for NodeMutable {
             quota_future_clamps: Default::default(),
             quota_reading_origin: [QuotaOrigin::Copy; 5],
             quota_passive_gen: 0,
+            codex_seed_pending: false,
             host_memory_pressure: false,
             new_sessions_blocked: false,
             daily_sessions_used: 0,

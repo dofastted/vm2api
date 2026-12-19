@@ -1387,6 +1387,18 @@ impl RustTopologyController {
 
     fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> usize {
         let now_u64 = gathered.input.now_ms as u64;
+        if diff && self.inner.dataplane_platforms.codex {
+            let current = self.inner.engine.config_snapshot();
+            seed_newly_configured_codex_slots(
+                &self.inner.engine,
+                &current,
+                &current,
+                &gathered.raw_by_id,
+                &gathered.input.codex_runtime,
+                gathered.codex_runtime_read,
+                now_u64 as i64,
+            );
+        }
         let pool_cfg = PoolCfg::from_routing(&gathered.input.routing);
         let live_ctx = LiveCtx {
             omit_dynamic_quota: self.inner.dataplane_platforms.anthropic,
@@ -1734,9 +1746,12 @@ pub(crate) fn seed_newly_configured_codex_slots(
     let slots = raw_by_id.iter().filter_map(|(id, vm)| {
         let key = format!("codex_vm:{id}");
         let node = current.get_node(&key)?;
-        if previous
-            .get_node(&key)
-            .is_some_and(|old| old.account_session_key == node.account_session_key)
+        let recovering = rows == crate::codex_cooldown_revalidation::RuntimeRows::Loaded
+            && engine.set_codex_seed_pending(&key, false);
+        if !recovering
+            && previous
+                .get_node(&key)
+                .is_some_and(|old| old.account_session_key == node.account_session_key)
             && previous.raw.codex_grant_versions.get(key.as_str())
                 == current.raw.codex_grant_versions.get(key.as_str())
         {

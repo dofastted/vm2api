@@ -552,6 +552,9 @@ pub(crate) fn seed_scheduler_from_codex_slots_read(
             ));
         }
         let node_key = NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}"));
+        if rows == RuntimeRows::Failed {
+            engine.set_codex_seed_pending(&node_key, true);
+        }
         let mut accepted = false;
         for (sample, origin) in &samples {
             accepted |= push_quota_sample(
