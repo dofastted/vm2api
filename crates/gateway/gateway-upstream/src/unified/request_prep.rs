@@ -109,9 +109,7 @@ pub(super) fn resolve_unified_scheduler_identity(
     let session_id_source = resolved
         .session_id_source
         .or_else(|| Some(CompactString::const_new("generated_random")));
-    let parent_session_id = resolved
-        .parent_session_id
-        .or_else(|| inbound_parent_session_id.cloned());
+    let parent_session_id = resolved.parent_session_id;
     UnifiedSchedulerIdentityResolution {
         effective_pre_session_id,
         legacy_session_id,
