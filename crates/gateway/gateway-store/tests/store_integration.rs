@@ -4599,19 +4599,19 @@ async fn sticky_batch_preserves_callers_and_scopes_deletes() {
     client.batch_execute(&schema[start..end]).await.unwrap();
     client
         .batch_execute(include_str!(
-            "../../../../migrations/042_scheduler_session_seats.sql"
+            "../../../../migrations/043_scheduler_session_seats.sql"
         ))
         .await
         .unwrap();
     client
         .batch_execute(include_str!(
-            "../../../../migrations/043_scheduler_sticky_callers.sql"
+            "../../../../migrations/044_scheduler_sticky_callers.sql"
         ))
         .await
         .unwrap();
     client
         .batch_execute(include_str!(
-            "../../../../migrations/044_scheduler_stand_in.sql"
+            "../../../../migrations/045_scheduler_stand_in.sql"
         ))
         .await
         .unwrap();

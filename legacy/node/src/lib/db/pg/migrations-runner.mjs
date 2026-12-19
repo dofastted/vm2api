@@ -184,10 +184,6 @@ async function queryIndexValidity(client, { schema, name }) {
   return { supported: true, exists: true, valid: Boolean(row.indisvalid) }
 }
 
-// Same ledger mapping as vm2-store for the two branches that added 042.
-const seatMigration = '042_scheduler_session_seats.sql'
-const migrationVersion = (file) => file === seatMigration ? '042b' : file.split('_')[0]
-
 export function listPgMigrationFiles(migrationsDir = PG_MIGRATIONS_DIR) {
   if (!fs.existsSync(migrationsDir)) return []
   const files = fs
@@ -196,7 +192,7 @@ export function listPgMigrationFiles(migrationsDir = PG_MIGRATIONS_DIR) {
     .sort()
   const seenVersions = new Map()
   for (const file of files) {
-    const version = migrationVersion(file)
+    const version = file.split('_')[0]
     if (seenVersions.has(version)) {
       throw new Error(
         `duplicate pg migration version prefix "${version}" in ${migrationsDir}: ${seenVersions.get(version)} vs ${file}`,
@@ -241,15 +237,12 @@ export async function applyPgMigrations(
         applied_at TEXT
       )
     `)
-    if (files.includes(seatMigration)) {
-      await client.query("UPDATE schema_migrations SET version = '042b' WHERE version = '042' AND name = $1", [seatMigration])
-    }
     const existingRes = await client.query('SELECT version, checksum FROM schema_migrations')
     const applied = new Map(existingRes.rows.map((r) => [String(r.version), String(r.checksum || '')]))
 
     const results = []
     for (const file of files) {
-      const version = migrationVersion(file)
+      const version = file.split('_')[0]
       const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8')
       const { canonical: checksum, variants } = migrationChecksums(sql)
 

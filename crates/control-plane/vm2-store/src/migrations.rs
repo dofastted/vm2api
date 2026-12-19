@@ -91,20 +91,13 @@ fn is_migration_name(name: &str) -> bool {
         && !name.contains('\n')
 }
 
-// Both branches shipped a 042. Keep the original SQL and checksum for upgrades.
-const SEAT_MIGRATION: &str = "042_scheduler_session_seats.sql";
-
 /// Order like `Array.prototype.sort` and reject duplicate version prefixes.
 fn order_and_check(mut items: Vec<(String, String)>, origin: &str) -> Result<Vec<MigrationFile>> {
     items.sort_by(|a, b| cmp_utf16(&a.0, &b.0));
     let mut seen: HashMap<String, String> = HashMap::new();
     let mut out = Vec::with_capacity(items.len());
     for (name, sql) in items {
-        let version = if name == SEAT_MIGRATION {
-            "042b".to_string()
-        } else {
-            name.split('_').next().unwrap_or(&name).to_string()
-        };
+        let version = name.split('_').next().unwrap_or(&name).to_string();
         if let Some(prev) = seen.get(&version) {
             return Err(StoreError::Migration(format!(
                 "duplicate pg migration version prefix \"{version}\" in {origin}: {prev} vs {name}"
@@ -474,14 +467,6 @@ async fn run_locked(
             "CREATE TABLE IF NOT EXISTS schema_migrations (\n        version TEXT PRIMARY KEY,\n        name TEXT,\n        checksum TEXT,\n        applied_at TEXT\n      )",
         )
         .await?;
-    if files.iter().any(|file| file.name == SEAT_MIGRATION) {
-        client
-            .execute(
-                "UPDATE schema_migrations SET version = '042b' WHERE version = '042' AND name = $1",
-                &[&SEAT_MIGRATION],
-            )
-            .await?;
-    }
     let applied = read_ledger(client).await?;
 
     let mut results = Vec::new();
@@ -711,4 +696,43 @@ async fn verify_locked(
         }
     }
     Ok(report)
+}
+
+#[tokio::test]
+async fn gateway_verifies_full_scheduler_ledger() {
+    let Ok(url) = std::env::var("TEST_PG_URL") else {
+        return;
+    };
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../migrations");
+    let files = embedded_migrations().unwrap();
+    assert_eq!(files, list_migration_files(&dir).unwrap());
+    let opts = MigrateOptions {
+        lock_scope: LockScope::Schema,
+        ..Default::default()
+    };
+    for prefix in [0, 41, 42] {
+        let schema = format!("seat_{}_{}", std::process::id(), prefix);
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema}; SET search_path TO {schema}"
+            ))
+            .await
+            .unwrap();
+        run_locked(&client, &files[..prefix], &opts, &SystemClock)
+            .await
+            .unwrap();
+        run_locked(&client, &files, &opts, &SystemClock)
+            .await
+            .unwrap();
+        let result = gateway_store::verify_pg_schema_migrations(&client, &dir, false).await;
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap().verified, files.len());
+    }
 }
