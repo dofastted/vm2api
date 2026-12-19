@@ -62,16 +62,11 @@ pub struct ResolvedCragClaude {
     pub custom_os: bool,
 }
 
-fn read_shared_store_claude_version(project_root: &str, env: &SlotEnv) -> String {
-    let explicit = env.trimmed("KIN_SHARED_STORE_DIR");
-    let store_root = if !explicit.is_empty() {
-        explicit
-    } else if !project_root.is_empty() {
-        jspath::join(&[project_root, "store"])
-    } else {
+fn read_shared_store_claude_version(store_root: &str) -> String {
+    if store_root.is_empty() {
         return String::new();
-    };
-    let link = std::path::Path::new(&store_root)
+    }
+    let link = std::path::Path::new(store_root)
         .join("claude")
         .join("current");
     vm2_crag::shared_store::read_shared_store_claude_symlink(&link)
@@ -172,8 +167,18 @@ pub fn resolve_active_crag_claude(
     let custom_os = vm2_slot::kind::is_custom_os_slot(&v, &ModeOpts::default(), env)
         && (!baked_kernel || vm2_slot::kind::is_kvm_runtime(&v) || unbundled)
         && !explicit_non_v4_docker;
+    let base = resolve_host_shared_store_dir(project_root, env);
+    let store_root =
+        if vm2_slot::kind::is_kvm_runtime(&v) || v.get("node_id").is_some_and(JsValue::truthy) {
+            base
+        } else {
+            vm2_core::crag_target::store_dir(
+                base,
+                vm2_slot::kernel_config::slot_crag_arch(&v, env, process_arch),
+            )
+        };
     let store_version = if custom_os && !baked_kernel {
-        read_shared_store_claude_version(project_root, env)
+        read_shared_store_claude_version(&store_root)
     } else {
         String::new()
     };
@@ -205,7 +210,6 @@ pub fn resolve_active_crag_claude(
     let host_bin = if baked_kernel {
         String::new()
     } else if custom_os {
-        let store_root = resolve_host_shared_store_dir(project_root, env);
         if store_root.is_empty() {
             String::new()
         } else {

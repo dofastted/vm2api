@@ -1,6 +1,13 @@
 import crypto from 'node:crypto'
 
-export const nativeCragArch = process.platform === 'linux' && process.arch === 'arm64' ? 'arm64' : 'amd64'
+export function localCragArch({ arch = process.arch, platform = process.platform, dockerDefaultPlatform = process.env.DOCKER_DEFAULT_PLATFORM } = {}) {
+  if (platform === 'linux' && ['arm64', 'aarch64'].includes(arch)) return 'arm64'
+  const target = String(dockerDefaultPlatform || '').trim().toLowerCase()
+  if (/^(?:linux\/)?(?:arm64|aarch64)(?:\/|$)/.test(target)) return 'arm64'
+  return 'amd64'
+}
+
+export const nativeCragArch = localCragArch()
 export const cragArchive = (arch = nativeCragArch) => `crag-v2-licensed-${arch}.tar.gz`
 export const artifactArch = (product) => (product === 'crag' ? `linux-${nativeCragArch}` : 'linux-amd64')
 
@@ -48,6 +55,7 @@ export function validateArtifactGrantResponse(
   data,
   {
     product,
+    arch = artifactArch(product),
     hostId,
     publicKeyPem,
     publicKey,
@@ -89,7 +97,8 @@ export function validateArtifactGrantResponse(
     claims.v !== 1 ||
     claims.product !== product ||
     claims.host_id !== hostId ||
-    claims.arch !== artifactArch(product) ||
+    claims.arch !== arch ||
+    (arch !== 'linux-amd64' && !(product === 'crag' && arch === 'linux-arm64')) ||
     typeof claims.jti !== 'string' ||
     !/^[A-Za-z0-9_-]{8,64}$/.test(claims.jti) ||
     !Number.isSafeInteger(claims.iat) ||

@@ -995,16 +995,9 @@ test('CRAG cache keeps several releases and switches between them without downlo
 
 test('Linux ARM64 pulls and stages native CRAG despite an amd64 Docker default and stale wrap ELF', async (t) => {
   const root = fixture(t)
-  const supplier = seedEncryptedPackage(fixture(t), { arch: 'arm64' })
+  const supplier = seedEncryptedPackage(fixture(t), { arch: 'arm64', softwareVersion: '6.0.39' })
   const manifestPath = path.join(supplier, 'manifest.json')
   const manifest = JSON.parse(fs.readFileSync(manifestPath))
-  Object.assign(manifest, {
-    kernel_generation: 6,
-    target: 'aarch64-unknown-linux-gnu',
-    elf: { machine: 183 },
-    officialClaude: { path: 'claude-code-2.1.321/claude', version: '2.1.321', elf: { machine: 183 } },
-  })
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest))
   const bytes = archive(supplier)
   const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`
   const runtime = { arch: 'arm64', platform: 'linux', dockerDefaultPlatform: 'linux/amd64' }
@@ -1018,7 +1011,25 @@ test('Linux ARM64 pulls and stages native CRAG despite an amd64 Docker default a
   assert.match(rejected.error, /crag-v2-licensed-arm64/)
   assert.equal(old.seen.some((url) => url.includes('/assets/')), false)
   files['crag-v2-licensed-arm64.tar.gz'] = bytes
-  const pulled = await pullKernelRelease(root, { kernel: 'crag' }, { ...transport(files, { digest }), ...runtime })
+  delete manifest.officialClaude.signature
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest))
+  const unsigned = archive(supplier)
+  const pull = (body, hash) => pullKernelRelease(root, { kernel: 'crag', tag: 'v6.0.39' }, {
+    ...transport({ ...files, 'crag-v2-licensed-arm64.tar.gz': body }, { digest: hash, tag: 'v6.0.39' }), ...runtime,
+  })
+  assert.equal((await pull(unsigned, `sha256:${createHash('sha256').update(unsigned).digest('hex')}`)).code, 'crag_v2_manifest_invalid')
+  const descriptor = path.join(root, 'deploy/payload.json')
+  const pins = JSON.parse(fs.readFileSync(descriptor))
+  pins.crag_release = 'payload-2026.11.15-crag-6.0.39'
+  pins.files.push(
+    { path: 'dist/crag-v2-licensed-arm64.tar.gz', asset: 'crag-v2-licensed-arm64.tar.gz', size: bytes.length, sha256: digest.slice(7) },
+    { path: 'share/crag/kernels/v2/arm64/manifest.json', sha256: '0'.repeat(64) },
+  )
+  fs.writeFileSync(descriptor, JSON.stringify(pins))
+  assert.equal((await pull(bytes, digest)).code, 'crag_v2_digest_mismatch')
+  assert.equal(fs.existsSync(path.join(root, 'share/crag/kernels/v2/current-arm64.json')), false)
+  writeIssuerPins(root, pins.files.slice(0, 1))
+  const pulled = await pull(bytes, digest)
   assert.equal(pulled.ok, true, pulled.error)
   assert.equal(fs.existsSync(path.join(root, 'share/crag/kernels/v2/current-arm64.json')), true)
   assert.equal(describeKernelCatalog(root, runtime)[1].ready, true)

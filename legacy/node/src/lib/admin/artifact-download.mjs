@@ -49,7 +49,7 @@ function compareSemverDesc(left, right) {
   return 0
 }
 
-export function readArtifactIssuer(projectRoot, product) {
+export function readArtifactIssuer(projectRoot, product, arch = nativeCragArch) {
   const spec = specs[product]
   if (!spec) throw failure('artifact_product_invalid', 400)
   try {
@@ -66,7 +66,7 @@ export function readArtifactIssuer(projectRoot, product) {
     const raw = Buffer.from(key.export({ format: 'jwk' }).x, 'base64url')
     const pemSha =
       product === 'crag'
-        ? (nativeCragArch === 'arm64' ? descriptor.cragDefaultLinuxArm64 : descriptor.cragDefaultLinuxAmd64)?.issuer_public_key_sha256 || cragIssuerPin(descriptor)
+        ? (arch === 'arm64' ? descriptor.cragDefaultLinuxArm64 : descriptor.cragDefaultLinuxAmd64)?.issuer_public_key_sha256 || cragIssuerPin(descriptor, arch)
         : descriptor.geminiPublicKeyPin?.['crag-license-public.pem']?.sha256 ||
           descriptor.geminiDefaultLinuxAmd64?.assets?.['crag-license-public.pem']?.sha256
     if (
@@ -85,7 +85,7 @@ export function readArtifactIssuer(projectRoot, product) {
 export async function getPurchasedArtifactBroker(
   projectRoot,
   product,
-  { subscription, fetchImpl = globalThis.fetch, brokerUrl = null } = {},
+  { subscription, fetchImpl = globalThis.fetch, brokerUrl = null, arch = artifactArch(product) } = {},
 ) {
   const spec = specs[product]
   if (!spec) throw failure('artifact_product_invalid', 400)
@@ -94,7 +94,7 @@ export async function getPurchasedArtifactBroker(
     subscription = module[spec.factory]({ projectRoot, fetchImpl })
   }
   if (typeof subscription?.requestArtifactGrant !== 'function') throw failure(`${spec.prefix}_purchase_required`, 403)
-  const issued = await subscription.requestArtifactGrant({ arch: artifactArch(product), forceRefresh: true })
+  const issued = await subscription.requestArtifactGrant({ arch, forceRefresh: true })
   const raw = String(issued?.grant || '').split('.')[1]
   let hostId
   try {
@@ -106,10 +106,12 @@ export async function getPurchasedArtifactBroker(
   const validated = validateArtifactGrantResponse(issued, {
     product,
     hostId,
-    publicKey: readArtifactIssuer(projectRoot, product),
+    arch,
+    publicKey: readArtifactIssuer(projectRoot, product, arch.slice(6)),
     expectedBrokerUrl,
   })
   return {
+    arch: validated.arch,
     brokerUrl: validated.broker_url,
     token: validated.grant,
     expiresAt: validated.expires_at,
@@ -117,7 +119,8 @@ export async function getPurchasedArtifactBroker(
   }
 }
 
-function normalizeCatalogRelease(product, row) {
+function normalizeCatalogRelease(product, row, arch) {
+  if (row?.arch !== undefined && row.arch !== arch) return null
   if (!row || typeof row !== 'object' || typeof row.tag !== 'string' || !row.assets || typeof row.assets !== 'object')
     return null
   if (product === 'craggemini') {
@@ -148,19 +151,11 @@ function normalizeCatalogRelease(product, row) {
     const match = CRAG_TAG_RE.exec(row.tag)
     if (!match) return null
     const assets = {}
-    for (const name of CRAG_REQUIRED_ASSETS) {
-      const entry = row.assets[name]
-      if (
-        !entry ||
-        !Number.isSafeInteger(entry.size) ||
-        entry.size <= 0 ||
-        typeof entry.sha256 !== 'string' ||
-        !HEX64_RE.test(entry.sha256)
-      ) {
-        return null
-      }
-      assets[name] = { size: entry.size, sha256: entry.sha256 }
-    }
+    const archive = cragArchive(arch.slice(6))
+    const file = row.assets[archive]
+    if (!file || !Number.isSafeInteger(file.size) || file.size <= 0 || typeof file.sha256 !== 'string' || !HEX64_RE.test(file.sha256))
+      return null
+    assets[archive] = { size: file.size, sha256: file.sha256 }
     for (const name of CRAG_OPTIONAL_ASSETS) {
       const entry = row.assets[name]
       if (
@@ -193,8 +188,9 @@ export async function listPurchasedArtifactReleases(
 ) {
   const activeBroker =
     broker || (await getPurchasedArtifactBroker(projectRoot, product, { subscription, fetchImpl, brokerUrl }))
+  const arch = activeBroker.arch || artifactArch(product)
   const response = await fetchImpl(
-    `${activeBroker.brokerUrl}/v1/catalog?product=${encodeURIComponent(product)}&arch=${artifactArch(product)}`,
+    `${activeBroker.brokerUrl}/v1/catalog?product=${encodeURIComponent(product)}&arch=${arch}`,
     {
       method: 'GET',
       redirect: 'error',
@@ -213,16 +209,18 @@ export async function listPurchasedArtifactReleases(
     )
   }
   const data = await response.json().catch(() => null)
-  if (!data || data.ok !== true || !Array.isArray(data.releases)) {
+  if (!data || data.ok !== true || !Array.isArray(data.releases) ||
+      (data.arch !== undefined && data.arch !== arch) ||
+      (data.product !== undefined && data.product !== product)) {
     throw failure('artifact_catalog_invalid', 502)
   }
   const releases = data.releases
-    .map((row) => normalizeCatalogRelease(product, row))
+    .map((row) => normalizeCatalogRelease(product, row, arch))
     .filter(Boolean)
     .sort((a, b) => compareSemverDesc(a.version, b.version) || b.tag.localeCompare(a.tag))
   return {
     product,
-    arch: artifactArch(product),
+    arch,
     broker_url: activeBroker.brokerUrl,
     releases,
   }
@@ -241,7 +239,7 @@ async function presignWithBroker(broker, { product, tag, asset, ttlSeconds = 300
       'Content-Type': 'application/json',
       'User-Agent': 'vm2api-artifact-client/1.0',
     },
-    body: JSON.stringify({ product, arch: artifactArch(product), tag, asset, ttl_seconds: ttl, mode: 'worker_signed' }),
+    body: JSON.stringify({ product, arch: broker.arch || artifactArch(product), tag, asset, ttl_seconds: ttl, mode: 'worker_signed' }),
   })
   if (!response.ok) {
     throw failure(
@@ -265,6 +263,10 @@ async function presignWithBroker(broker, { product, tag, asset, ttlSeconds = 300
   const expires = Date.parse(data.expires_at)
   if (
     data.ok !== true ||
+    (data.arch !== undefined && data.arch !== (broker.arch || artifactArch(product))) ||
+    (data.product !== undefined && data.product !== product) ||
+    (data.tag !== undefined && data.tag !== tag) ||
+    (data.asset !== undefined && data.asset !== asset) ||
     data.route !== 'worker_signed' ||
     url.origin !== broker.brokerUrl ||
     url.username ||
@@ -328,7 +330,7 @@ export async function openPurchasedArtifactStream(
   const activeBroker =
     broker || (await getPurchasedArtifactBroker(projectRoot, product, { subscription, fetchImpl, brokerUrl }))
   const response = await fetchImpl(
-    `${activeBroker.brokerUrl}/v1/download/${encodeURIComponent(product)}/${artifactArch(product)}/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`,
+    `${activeBroker.brokerUrl}/v1/download/${encodeURIComponent(product)}/${activeBroker.arch || artifactArch(product)}/${encodeURIComponent(tag)}/${encodeURIComponent(asset)}`,
     {
       method: 'GET',
       redirect: 'error',

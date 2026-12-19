@@ -629,8 +629,9 @@ impl BodyFactory<'_> {
                 "此机器不支持 CRAG，只安装标准内核",
             ));
         }
-        let local_arm =
-            cfg!(all(target_os = "linux", target_arch = "aarch64")) && node_id.is_none();
+        let local_arm = node_id.is_none()
+            && runtime == "docker"
+            && vm2_core::crag_target::process_arch() == "arm64";
         if local_arm
             && crag_selected
             && runtime == "docker"

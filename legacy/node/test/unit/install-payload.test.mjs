@@ -13,7 +13,7 @@ import { runFetchPayload } from '../../../../scripts/fetch-payload.mjs'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
 const execFileAsync = promisify(execFile)
 
-test('CRAG ARM64 resolves only its pinned archive and flat files from the component release', async (t) => {
+test('ARM64 download rejects a late digest mismatch or corrupt archive before publishing', async (t) => {
   const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-arm64-'))
   t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
   const manifest = path.join(dest, 'payload.json')
@@ -35,8 +35,19 @@ test('CRAG ARM64 resolves only its pinned archive and flat files from the compon
     sha256: crypto.createHash('sha256').update('test').digest('hex'),
   }))
   doc.files.push(...arm)
+  const first = path.join(dest, arm[0].path)
+  fs.mkdirSync(path.dirname(first), { recursive: true })
+  fs.writeFileSync(first, 'previous')
+  const digest = arm[1].sha256
+  arm[1].sha256 = '0'.repeat(64)
   fs.writeFileSync(manifest, JSON.stringify(doc))
-  await runFetchPayload(args, { fetchImpl })
+  await assert.rejects(runFetchPayload(args, { fetchImpl }), /does not match/)
+  assert.equal(fs.readFileSync(first, 'utf8'), 'previous')
+  arm[1].sha256 = digest
+  seen.length = 0
+  fs.writeFileSync(manifest, JSON.stringify(doc))
+  await assert.rejects(runFetchPayload(args, { fetchImpl }), { code: 'Z_DATA_ERROR' })
+  assert.equal(fs.readFileSync(first, 'utf8'), 'previous')
   assert.deepEqual(seen, arm.map((f) => `https://github.com/${doc.repo}/releases/download/${doc.crag_release}/${f.asset}`))
 })
 
@@ -52,6 +63,7 @@ test('installation payload verifies and stages without cc-node', (t) => {
   const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'install-payload-'))
   t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
   // Exercise the real checker and stager without depending on proprietary binaries.
+  manifest.files = manifest.files.filter((f) => !f.asset.startsWith('crag-v2-'))
   for (const file of manifest.files) {
     const bytes = Buffer.from(file.asset)
     file.size = bytes.length

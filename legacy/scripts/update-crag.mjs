@@ -55,7 +55,6 @@ export function cragUpdateInventory(root, routing) {
   for (const vm of vms) {
     if (
       !isCodexVm(vm) &&
-      !vm.node_id &&
       resolveKernelDataplane(vm, routing) === 'crag' &&
       resolveCragKernelVersion(vm, routing) === 'v2'
     ) {
@@ -117,7 +116,7 @@ function matchLocalPinnedCrag(root, arch, { tag = '', latest = false, verifyOpts
   const manifestEntry = Array.isArray(doc?.files)
     ? doc.files.find((item) => item?.path === `share/crag/kernels/v2/${arch}/manifest.json`)
     : null
-  const known = CRAG_PINNED_RELEASES.find((entry) => entry.tag === pinnedTag)
+  const known = arch === 'amd64' && CRAG_PINNED_RELEASES.find((entry) => entry.tag === pinnedTag)
   const expectedManifestSha = manifestEntry?.sha256 || known?.manifestSha256 || ''
   if (!expectedManifestSha) return null
 
@@ -182,8 +181,10 @@ export async function updateCrag(
     const routing = JSON.parse(fs.readFileSync(routingPath, 'utf8'))
     const inventory = cragUpdateInventory(root, routing)
     const targetArch = cragTargetArch(root)
-    const storeRoot = resolveHostSharedStoreDir(root)
+    const storeFor = (storeArch) => resolveHostSharedStoreDir(root, { storeArch })
+    const storeRoot = storeFor(targetArch)
     const verifyOptsFor = (arch, vm = null) => {
+      const storeRoot = storeFor(arch)
       const customOs = vm ? isCustomOsSlot(vm) : Boolean(storeRoot && fs.existsSync(storeRoot))
       return {
         arch,
@@ -199,11 +200,11 @@ export async function updateCrag(
     if (!pulled.ok) throw new Error(pulled.code === 'crag_v2_asset_missing' ? pulled.error : pulled.code || 'crag_pull_failed')
     const extraArchs = new Set()
     for (const { vm, action } of inventory) {
-      if (action !== 'sync' || vm.node_id) continue
+      if (action !== 'sync') continue
       const slotArch = cragSlotArch(root, vm)
       if (slotArch && slotArch !== 'darwin' && slotArch !== targetArch) extraArchs.add(slotArch)
     }
-    const pinnedTag = pulled.release?.tag || tag
+    const pinnedTag = pulled.release?.payload_tag || pulled.release?.tag || tag
     for (const arch of extraArchs) {
       const extraHit = matchLocalPinnedCrag(root, arch, {
         tag: pinnedTag,
@@ -212,15 +213,18 @@ export async function updateCrag(
       })
       const extraPulled =
         extraHit ||
-        (await pull(root, { kernel: 'crag', tag: pinnedTag, latest: !pinnedTag && Boolean(latest) }, { arch }))
+        (await pull(
+          root,
+          { kernel: 'crag', tag: pinnedTag, latest: !pinnedTag && Boolean(latest) },
+          { arch, platform: 'linux', dockerDefaultPlatform: `linux/${arch}` },
+        ))
       if (!extraPulled.ok) throw new Error(extraPulled.code || 'crag_pull_failed')
     }
     const usesSharedStoreFor = (vm) =>
       Boolean(
         !vm?.node_id &&
           isCustomOsSlot(vm) &&
-          storeRoot &&
-          (isCragDebian13Kernel(vm?.kernel) || fs.existsSync(storeRoot)),
+          (isCragDebian13Kernel(vm?.kernel) || fs.existsSync(storeFor(cragSlotArch(root, vm)))),
       )
     const packagesByArch = new Map()
     const packageForArch = (arch) => {
@@ -273,7 +277,7 @@ export async function updateCrag(
       if (!usesSharedStoreFor(vm)) return true
       const slotArch = cragSlotArch(root, vm)
       const pkg = packageForArch(slotArch)
-      return !sharedStoreCragWouldChange(pkg.src, storeRoot, slotArch, verifyOptsFor(slotArch, vm))
+      return !sharedStoreCragWouldChange(pkg.src, storeFor(slotArch), slotArch, verifyOptsFor(slotArch, vm))
     }
     const matchingCore = (hashes, vm) => {
       const expectedCore = packageForArch(vm ? cragSlotArch(root, vm) : targetArch).expectedCore

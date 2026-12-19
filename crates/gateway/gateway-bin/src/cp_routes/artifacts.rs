@@ -114,7 +114,7 @@ async fn artifacts_status(Extension(cp): Extension<Arc<CpRoutesState>>) -> Respo
     }
     stamp_no_store_headers(panel_json(
         StatusCode::OK,
-        &json!({ "ok": true, "data": { "products": products, "crag_asset": vm2_crag::release_kernel::CRAG_V2_RELEASE_ASSET } }),
+        &json!({ "ok": true, "data": { "products": products, "crag_asset": vm2_crag::artifacts::crag_asset() } }),
     ))
 }
 
@@ -187,7 +187,7 @@ async fn handle_link_or_links(
         Some(a.to_owned())
     } else {
         Some(if product == "crag" {
-            vm2_crag::release_kernel::CRAG_V2_RELEASE_ASSET.to_owned()
+            vm2_crag::artifacts::crag_asset().to_owned()
         } else {
             "craggemini".to_owned()
         })

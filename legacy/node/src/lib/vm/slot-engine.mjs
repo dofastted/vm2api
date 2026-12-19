@@ -1,3 +1,4 @@
+import { guestCragArch } from './crag-target.mjs'
 /**
  * Slot data-plane engine + unofficial persona override.
  *
@@ -222,11 +223,7 @@ export function activeCragManifestForSlot(projectRoot, vm = null, homeDir = '') 
   const envRoot = String(process.env.KIN_CRAG_V2_ROOT || '').trim()
   if (envRoot) dirs.push(envRoot)
   if (projectRoot) {
-    const archRaw = String(vm?.runtime?.arch || vm?.node_arch || vm?.arch || '')
-      .trim()
-      .toLowerCase()
-    const localArm = process.arch === 'arm64' && !vm?.node_id && vm?.runtime?.type !== 'kvm'
-    const arch = localArm || ['arm64', 'aarch64'].includes(archRaw) ? 'arm64' : 'amd64'
+    const arch = guestCragArch(vm)
     const base = path.join(projectRoot, 'share', 'crag', 'kernels', 'v2')
     try {
       const ptr = path.join(base, `current-${arch}.json`)
@@ -285,7 +282,8 @@ export function resolveActiveCragClaude(projectRoot = '', vm = null, host = {}) 
       : null)
   const fromManifest = resolveManifestClaudePath(manifest)
   const customOs = !bakedKernel && isCustomOsSlot(vm, opts)
-  const storeVersion = customOs ? readSharedStoreClaudeVersion(effectiveRoot, opts) : ''
+  const storeOptions = { ...opts, storeArch: guestCragArch(vm, opts) }
+  const storeVersion = customOs ? readSharedStoreClaudeVersion(effectiveRoot, storeOptions) : ''
   const version = fromManifest?.version || storeVersion || CRAG_CLAUDE_VERSION
   const relativePath = fromManifest?.path || `claude-code-${version}/claude`
   const storeGuestDir = String(opts.storeGuestDir || CUSTOM_OS_STORE_GUEST_DIR).replace(/\/+$/, '')
@@ -299,7 +297,7 @@ export function resolveActiveCragClaude(projectRoot = '', vm = null, host = {}) 
   let hostBin = ''
   if (!bakedKernel) {
     if (customOs) {
-      const storeRoot = resolveHostSharedStoreDir(effectiveRoot, opts)
+      const storeRoot = resolveHostSharedStoreDir(effectiveRoot, storeOptions)
       if (storeRoot) {
         hostBin = path.join(storeRoot, 'claude', 'versions', storeVersion || version, 'claude')
       }

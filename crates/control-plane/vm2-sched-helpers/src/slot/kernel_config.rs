@@ -123,6 +123,24 @@ fn is_package_pointer(value: &str, arch: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
 }
 
+pub fn slot_crag_arch(vm: &JsValue, env: &SlotEnv, process_arch: &str) -> &'static str {
+    let arch_raw = first_truthy([
+        get(vm.get("runtime"), "arch"),
+        vm.get("node_arch"),
+        vm.get("arch"),
+    ])
+    .map(|v| js_trim(&v.to_js_string()).to_lowercase())
+    .unwrap_or_default();
+    let remote = vm.get("node_id").is_some_and(JsValue::truthy)
+        || get(vm.get("runtime"), "type").and_then(JsValue::as_str) == Some("kvm");
+    vm2_core::crag_target::slot_arch(
+        process_arch,
+        env.get_or_empty("DOCKER_DEFAULT_PLATFORM"),
+        &arch_raw,
+        remote,
+    )
+}
+
 /// `activeCragManifestForSlot(projectRoot, vm, homeDir)`. `process_arch` is
 /// Node's `process.arch` of the control plane (`arm64` / `x64`).
 pub fn active_crag_manifest_for_slot(
@@ -152,20 +170,7 @@ pub fn active_crag_manifest_for_slot(
         dirs.push(env_root);
     }
     if !project_root.is_empty() {
-        let arch_raw = first_truthy([
-            get(vm.get("runtime"), "arch"),
-            vm.get("node_arch"),
-            vm.get("arch"),
-        ])
-        .map(|v| js_trim(&v.to_js_string()).to_lowercase())
-        .unwrap_or_default();
-        let remote = vm.get("node_id").is_some_and(JsValue::truthy)
-            || get(vm.get("runtime"), "type").and_then(JsValue::as_str) == Some("kvm");
-        let arch = match arch_raw.as_str() {
-            _ if !remote && process_arch == "arm64" => "arm64",
-            "arm64" | "aarch64" => "arm64",
-            _ => "amd64",
-        };
+        let arch = slot_crag_arch(vm, env, process_arch);
         let base = jspath::join(&[project_root, "share", "crag", "kernels", "v2"]);
         let ptr = jspath::join(&[&base, &format!("current-{arch}.json")]);
         if let Some(st) = fs.lstat(&ptr)

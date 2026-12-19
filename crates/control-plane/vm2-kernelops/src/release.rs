@@ -264,8 +264,13 @@ impl ReleaseSource {
 
     /// `fetchKernelReleaseMetadata({ tag, kernel, cragReleaseTag })`.
     pub async fn metadata(&self, tag: &str, kernel: &str, crag_release_tag: &str) -> R<Value> {
-        self.metadata_for_asset(tag, kernel, crag_release_tag, CRAG_V2_RELEASE_ASSET)
-            .await
+        self.metadata_for_asset(
+            tag,
+            kernel,
+            crag_release_tag,
+            vm2_crag::artifacts::crag_asset(),
+        )
+        .await
     }
 
     async fn metadata_for_asset(
@@ -657,6 +662,10 @@ fn tar_invalid(message: &str) -> Coded {
 /// `PackageTar`: the bounded ustar reader (no links, extensions, devices, duplicates, unknown
 /// members, setuid bits; ≤64 members, ≤768 MiB expanded).
 pub fn extract_crag_tar(tar: &[u8], root: &Path) -> R<()> {
+    extract_crag_tar_for_asset(tar, root, CRAG_V2_RELEASE_ASSET)
+}
+
+fn extract_crag_tar_for_asset(tar: &[u8], root: &Path, asset: &str) -> R<()> {
     let mut off = 0usize;
     let mut zeros = 0usize;
     let mut names: Vec<String> = Vec::new();
@@ -749,7 +758,7 @@ pub fn extract_crag_tar(tar: &[u8], root: &Path) -> R<()> {
         if name == "." && !directory {
             return Err(tar_invalid("CRAG tar 根路径无效"));
         }
-        let wrapper = CRAG_V2_RELEASE_ASSET.trim_end_matches(".tar.gz");
+        let wrapper = asset.trim_end_matches(".tar.gz");
         if name != "." {
             let wrapped = name == wrapper || name.starts_with(&format!("{wrapper}/"));
             let l = if wrapped { "wrapped" } else { "bare" };
@@ -1236,14 +1245,34 @@ impl PullEnv {
                 }
             }
             let descriptor = release_payload(&self.project_root)?.unwrap_or_default();
-            let arm_pin = descriptor["files"].as_array().and_then(|files| {
-                files.iter().find(|file| {
-                    target_arch == "arm64"
-                        && descriptor["crag_release"] == payload_tag
-                        && file["asset"] == asset
-                })
-            });
-            if let Some(file) = arm_pin {
+            let files = descriptor["files"]
+                .as_array()
+                .filter(|_| !payload_tag.is_empty() && descriptor["crag_release"] == payload_tag);
+            let manifest_path = format!("share/crag/kernels/v2/{target_arch}/manifest.json");
+            let archive_path = format!("dist/{asset}");
+            let find_pin = |path: &str| -> R<Option<&Value>> {
+                let mut matches = files.into_iter().flatten().filter(|f| f["path"] == path);
+                let file = matches.next();
+                if matches.next().is_some()
+                    || file.is_some_and(|f| {
+                        !f["sha256"]
+                            .as_str()
+                            .is_some_and(vm2_crag::subscription::is_digest)
+                    })
+                {
+                    return Err(coded("crag_v2_digest_mismatch", "CRAG 发行记录重复或无效"));
+                }
+                Ok(file)
+            };
+            let archive_pin = find_pin(&archive_path)?;
+            let manifest_pin = find_pin(&manifest_path)?;
+            if archive_pin.is_some() != manifest_pin.is_some() {
+                return Err(coded("crag_v2_digest_missing", "CRAG 发行记录不完整"));
+            }
+            if let Some(file) = archive_pin {
+                if file["asset"] != asset || pin.is_some_and(|p| file["sha256"] != p.sha256) {
+                    return Err(coded("crag_v2_digest_mismatch", "CRAG 发行记录不一致"));
+                }
                 if file["size"].as_f64() != Some(size) {
                     return Err(coded("kernel_size_mismatch", "CRAG 发行包大小不匹配"));
                 }
@@ -1262,14 +1291,16 @@ impl PullEnv {
                 .and_then(|a| a.get("digest"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let sha256 = match (pin, arm_pin) {
+            let sha256 = match (pin, archive_pin) {
                 (Some(p), _) => Some(p.sha256),
                 (_, Some(file)) => file["sha256"].as_str(),
                 _ => remote_digest.strip_prefix("sha256:"),
             }
             .filter(|d| vm2_crag::subscription::is_digest(d))
             .unwrap_or_default();
-            if (standard.is_some() || target_arch == "arm64") && sha256.is_empty() {
+            if (standard.is_some() || target_arch == "arm64" || version.starts_with("6."))
+                && sha256.is_empty()
+            {
                 return Err(coded(
                     "crag_v2_digest_missing",
                     "CRAG 发行未提供可信归档摘要",
@@ -1303,7 +1334,7 @@ impl PullEnv {
             if tar.len() as u64 > MAX_EXPANDED {
                 return Err(coded("crag_v2_archive_invalid", "内核下载或解压大小超限"));
             }
-            extract_crag_tar(&tar, &stage)?;
+            extract_crag_tar_for_asset(&tar, &stage, asset)?;
             let verified = vm2_crag::package::verify_crag_v2_tree(
                 &stage,
                 &vm2_crag::package::VerifyOpts::new(&target_arch),
@@ -1311,15 +1342,30 @@ impl PullEnv {
             )
             .map_err(|e| coded(&e.code, "CRAG 签名加密包校验失败"))?;
             let manifest = verified.manifest;
-            if let Some(p) = pin {
-                let m = fs::read(stage.join("manifest.json"))
-                    .map_err(|e| coded("kernel_pull_failed", e.to_string()))?;
-                if sha_hex(&m) != p.manifest_sha256 {
-                    return Err(coded(
-                        "crag_v2_digest_mismatch",
-                        "CRAG 签名包的 manifest 与发行记录不一致",
-                    ));
-                }
+            let m = fs::read(stage.join("manifest.json"))
+                .map_err(|e| coded("kernel_pull_failed", e.to_string()))?;
+            let digest = sha_hex(&m);
+            let manifest_asset = format!("crag-v2-{target_arch}-v{version}-manifest.json");
+            let mut flat = payload["assets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| a["name"] == manifest_asset);
+            let remote = flat.next();
+            if flat.next().is_some()
+                || remote.is_some_and(|a| a["digest"] != format!("sha256:{digest}"))
+                || manifest_pin.is_some_and(|f| f["sha256"] != digest)
+                || pin.is_some_and(|p| digest != p.manifest_sha256)
+                || ((target_arch == "arm64"
+                    || version.starts_with("6.")
+                    || manifest.get("software_version").is_some())
+                    && manifest["software_version"] != version)
+                || (version.starts_with("6.") && manifest["kernel_generation"] != 6)
+            {
+                return Err(coded(
+                    "crag_v2_digest_mismatch",
+                    "CRAG 签名包的 manifest 与发行记录不一致",
+                ));
             }
             if let (Some(std), None) = (&standard, pin) {
                 let g = |v: &Value, path: &[&str]| -> Value {

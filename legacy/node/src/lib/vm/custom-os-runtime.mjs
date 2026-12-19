@@ -296,15 +296,15 @@ export function isCustomOsSlot(vm = null, options = null) {
 
 export function resolveHostSharedStoreDir(projectRoot = '', options = null) {
   const explicit = String(
-    options?.sharedStoreHostDir ??
+    (options?.sharedStoreHostDir || undefined) ??
       options?.sharedClaudeStoreRoot ??
       options?.env?.KIN_SHARED_STORE_DIR ??
       process.env.KIN_SHARED_STORE_DIR ??
       '',
   ).trim()
-  if (explicit) return path.resolve(explicit)
-  if (projectRoot) return path.resolve(projectRoot, 'store')
-  return ''
+  const base = explicit ? path.resolve(explicit) : projectRoot ? path.resolve(projectRoot, 'store') : ''
+  if (!base || options?.storeArch !== 'arm64') return base
+  return path.join(base, 'arm64')
 }
 
 export function resolveHostCragDebian13OsDir(projectRoot = '', options = null) {

@@ -267,8 +267,8 @@ pub fn slot_start_image(vm: &JsValue, env: &SlotEnv) -> String {
     })
 }
 
-pub fn native_arm_crag(vm: &JsValue, routing: &JsValue) -> bool {
-    cfg!(all(target_os = "linux", target_arch = "aarch64"))
+pub fn native_arm_crag(vm: &JsValue, routing: &JsValue, env: &SlotEnv) -> bool {
+    crate::kernel_config::slot_crag_arch(vm, env, std::env::consts::ARCH) == "arm64"
         && !vm.get("node_id").is_some_and(JsValue::truthy)
         && !is_kvm_runtime(vm)
         && crate::engine::resolve_kernel_dataplane(vm, routing) == Some("crag")
@@ -276,7 +276,7 @@ pub fn native_arm_crag(vm: &JsValue, routing: &JsValue) -> bool {
 
 pub fn docker_slot_image(vm: &JsValue, routing: &JsValue, env: &SlotEnv) -> String {
     let mut image = image_for_kernel(&str_or_empty(vm.get("kernel")), env);
-    if native_arm_crag(vm, routing) {
+    if native_arm_crag(vm, routing, env) {
         image.push_str("-arm64");
     }
     image

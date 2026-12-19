@@ -419,7 +419,7 @@ impl ReleaseHost<'_> {
                     let rel = Value::Object(rel);
                     let spec = select_release_asset(
                         &rel,
-                        CRAG_V2_RELEASE_ASSET,
+                        crate::artifacts::crag_asset(),
                         MAX_CRAG_V2_DOWNLOAD_BYTES,
                         "crag_v2_asset_missing",
                         "crag_v2_too_large",

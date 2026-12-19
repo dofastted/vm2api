@@ -134,13 +134,13 @@ function updateReleaseIndex(base, arch, current, added) {
 }
 
 function syncSharedStoreIfPresent(root, arch, srcDir) {
-  const storeRoot = resolveHostSharedStoreDir(root)
-  if (!storeRoot || !fs.existsSync(storeRoot)) return { changed: false, skipped: true, claude_version: null }
+  const storeRoot = resolveHostSharedStoreDir(root, { storeArch: arch })
+  if (!storeRoot || !fs.existsSync(resolveHostSharedStoreDir(root))) return { changed: false, skipped: true, claude_version: null }
   const verifyOpts = { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot }
   if (!sharedStoreCragWouldChange(srcDir, storeRoot, arch, verifyOpts)) {
     return { changed: false, skipped: false, claude_version: null }
   }
-  const synced = syncSharedStoreCrag(root, { arch, srcDir, createIfMissing: false })
+  const synced = syncSharedStoreCrag(root, { arch, srcDir, createIfMissing: arch === 'arm64' })
   if (!synced.ok) throw new Error(synced.code || 'crag_v2_store_sync_failed')
   return {
     changed: synced.changed === true,
@@ -331,7 +331,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const root = path.resolve(process.argv[2] || process.env.KIN_PROJECT_ROOT || '/opt/vm2api')
   const imageRoot = path.resolve(process.argv[3] || '/opt/vm2api/image-crag')
   try {
-    console.log(JSON.stringify(seedCragFactory(root, imageRoot)))
+    const arch = cragV2Arch()
+    const other = arch === 'arm64' ? 'amd64' : 'arm64'
+    if (fs.existsSync(path.join(imageRoot, 'kernels/v2', other))) seedCragFactory(root, imageRoot, { arch: other })
+    console.log(JSON.stringify(seedCragFactory(root, imageRoot, { arch })))
   } catch (error) {
     console.error(`CRAG factory initialization failed: ${error.message}`)
     process.exitCode = 1

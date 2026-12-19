@@ -473,11 +473,12 @@ function trust(projectRoot, installedRoot, arch, { allowUnbundledStore = false, 
 
 function slotAuthority(projectRoot, vm, preferInstalled = true) {
   const customOs = isCustomOsSlot(vm)
+  const arch = vm ? cragSlotArch(projectRoot, vm) : cragTargetArch(projectRoot)
   return trust(
     projectRoot,
     preferInstalled ? installedCragV2Root(projectRoot, vm) : undefined,
-    vm ? cragSlotArch(projectRoot, vm) : cragTargetArch(projectRoot),
-    customOs ? { allowUnbundledStore: true, sharedClaudeStoreRoot: resolveHostSharedStoreDir(projectRoot) } : undefined,
+    arch,
+    customOs ? { allowUnbundledStore: true, sharedClaudeStoreRoot: resolveHostSharedStoreDir(projectRoot, { storeArch: arch }) } : undefined,
   )
 }
 

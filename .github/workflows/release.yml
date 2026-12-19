@@ -50,6 +50,7 @@ jobs:
           }
       - name: stage pinned payload
         run: |
+          npm ci --omit=dev --ignore-scripts --no-audit --no-fund
           # Every amd64 asset, Go helpers included, is the pinned production build.
           node scripts/fetch-payload.mjs --crag-arch all
           node scripts/fetch-payload.mjs --crag-arch all --stage dist

@@ -1438,6 +1438,14 @@ impl<C: DockerConnector> Engine<C> {
 
     /// `imageIdOrNull`: the local image ID of a reference, `None` on 404.
     pub async fn image_id_or_null(&self, reference: &str) -> Result<Option<String>, EngineError> {
+        self.image_id_for_platform(reference, None).await
+    }
+
+    pub async fn image_id_for_platform(
+        &self,
+        reference: &str,
+        arch: Option<&str>,
+    ) -> Result<Option<String>, EngineError> {
         let path = format!("/images/{}/json", encode_uri_component(reference));
         let res = self
             .request("GET", &path, None, Duration::from_secs(15))
@@ -1449,6 +1457,13 @@ impl<C: DockerConnector> Engine<C> {
             return Err(EngineError::answer("docker_api_error", &res));
         }
         Ok(res.json().and_then(|v| {
+            if let Some(arch) = arch {
+                if v.get("Os").and_then(JsValue::as_str) != Some("linux")
+                    || v.get("Architecture").and_then(JsValue::as_str) != Some(arch)
+                {
+                    return None;
+                }
+            }
             v.get("Id")
                 .filter(|i| i.truthy())
                 .map(JsValue::to_js_string)

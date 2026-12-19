@@ -39,7 +39,11 @@ def elf(path, machine, static=False):
         assert all(struct.unpack_from('<I', data, offset + i * size)[0] != 3 for i in range(count)), path
 
 crag = root / 'image-crag/kernels/v2/arm64'
-assert not (crag.parent / 'amd64').exists()
+remote = crag.parent / 'amd64'
+remote_manifest = json.loads((remote / 'manifest.json').read_text())
+assert remote_manifest['arch'] == 'amd64'
+for member in ('crag-v2', remote_manifest['officialClaude']['path']):
+    elf(remote / member, 62)
 if crag.exists():
     manifest = json.loads((crag / 'manifest.json').read_text())
     assert manifest['arch'] == 'arm64' and manifest['target'] == 'aarch64-unknown-linux-gnu'

@@ -206,9 +206,18 @@ function dockerGuestImage(kernel, nativeCrag) {
   return nativeCrag ? `${imageForKernel(kernel)}-arm64` : imageForKernel(kernel)
 }
 
+function imagePlatform(stdout) {
+  try {
+    const [image] = JSON.parse(stdout)
+    return `${image.Os}/${image.Architecture}`
+  } catch {
+    return ''
+  }
+}
+
 function guestPlatform(nativeCrag) {
   if (nativeCrag) return ['--platform', 'linux/arm64']
-  return process.platform === 'linux' && process.arch === 'arm64' ? ['--platform', 'linux/amd64'] : []
+  return (process.platform === 'linux' && process.arch === 'arm64') || process.env.DOCKER_DEFAULT_PLATFORM ? ['--platform', 'linux/amd64'] : []
 }
 
 /**
@@ -221,7 +230,8 @@ export async function ensureSlotImage(kernel, { run = shAsync, projectRoot, runt
   const platform = guestPlatform(nativeCrag)
   const image = kvm ? kvmImageForKernel(kernel) : dockerGuestImage(kernel, nativeCrag)
   if ((await run(['docker', 'pull', ...platform, image], { timeout: 300_000 })).ok) return { ok: true, action: 'pulled', image }
-  if ((await run(['docker', 'image', 'inspect', image], { timeout: 10_000 })).ok)
+  const cached = await run(['docker', 'image', 'inspect', image], { timeout: 10_000 })
+  if (cached.ok && (!platform.length || imagePlatform(cached.stdout) === platform[1]))
     return { ok: true, action: 'present', image }
   if (kvm) {
     const dir = path.join(projectRoot || MODULE_ROOT, KVM_BUILD_DIR)
@@ -395,7 +405,7 @@ export function slotContainerImageMismatch(existing, vm, { run = sh } = {}) {
   const kvm = isKvmRuntime(vm)
   if (kvm && /^sha256:[a-f0-9]{64}$/.test(String(vm.machine?.kvm_image_id || ''))) return false
   const kernel = vm.kernel && OS_CATALOG[vm.kernel] ? vm.kernel : 'ubuntu-24.04'
-  const nativeCrag = process.platform === 'linux' && process.arch === 'arm64' && !vm.node_id && resolveKernelDataplane(vm) === 'crag'
+  const nativeCrag = !kvm && !vm.node_id && resolveKernelDataplane(vm) === 'crag' && cragSlotArch('', vm) === 'arm64'
   const targetImage = kvm ? kvmImageForKernel(kernel) : dockerGuestImage(kernel, nativeCrag)
   const targetImageId = resolveLocalImageId(targetImage, { run })
   return !!(targetImageId && existing.imageId && existing.imageId !== targetImageId)
@@ -632,13 +642,13 @@ export function cragCustomOsDockerMountArgs(
 ) {
   if (!isV4CustomOsDockerSlot(vm, routing, { runtimeMode, capabilities, headlessBridge })) return []
   const args = ['--tmpfs', `${CUSTOM_OS_BRIDGE_TMPFS_DIR}:${CUSTOM_OS_BRIDGE_TMPFS_OPTS}`]
-  const storeDir = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
+  const storeDir = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir, storeArch: cragSlotArch(projectRoot, vm) })
   const autoCreateStore = Boolean(projectRoot && storeDir && !sharedStoreHostDir && isCragDebian13Kernel(vm?.kernel))
   if (storeDir && (sharedStoreHostDir || fs.existsSync(storeDir) || autoCreateStore)) {
     if (projectRoot && (fs.existsSync(storeDir) || autoCreateStore)) {
       try {
         syncSharedStoreCrag(projectRoot, {
-          sharedStoreHostDir: storeDir,
+          sharedStoreHostDir,
           arch: cragSlotArch(projectRoot, vm),
           createIfMissing: autoCreateStore,
         })
@@ -1961,7 +1971,7 @@ async function startVmRuntimeAdmitted(
     const installed = inspectInstalledCragEntry(projectRoot, vm)
     if (!installed.ok) return installed
     if (isCustomOsSlot(vm) && !vm.node_id) {
-      const storeHost = resolveHostSharedStoreDir(projectRoot)
+      const storeHost = resolveHostSharedStoreDir(projectRoot, { storeArch: cragSlotArch(projectRoot, vm) })
       const autoCreateStore = Boolean(storeHost && isCragDebian13Kernel(vm.kernel))
       if (storeHost && (fs.existsSync(storeHost) || autoCreateStore)) {
         const slotArch = cragSlotArch(projectRoot, vm)
@@ -1978,7 +1988,6 @@ async function startVmRuntimeAdmitted(
             }))
         if (needsStoreSync) {
           const seeded = syncSharedStoreCrag(projectRoot, {
-            sharedStoreHostDir: storeHost,
             arch: slotArch,
             srcDir: syncSource,
             allowUnbundledStore: true,
@@ -2019,7 +2028,7 @@ async function startVmRuntimeAdmitted(
     kvm && !vm.node_id && /^sha256:[a-f0-9]{64}$/.test(String(vm.machine?.kvm_image_id || ''))
       ? vm.machine.kvm_image_id
       : null
-  const nativeCrag = !kvm && !vm.node_id && dataplane === 'crag' && process.platform === 'linux' && process.arch === 'arm64'
+  const nativeCrag = !kvm && !vm.node_id && dataplane === 'crag' && cragSlotArch(projectRoot, vm) === 'arm64'
   if (nativeCrag && kernel === 'archlinux') {
     return { ok: false, code: 'slot_image_missing', error: 'Arch Linux 缺少 ARM64 镜像，请选择 Debian 或 Ubuntu' }
   }
@@ -2137,9 +2146,19 @@ async function startVmRuntimeAdmitted(
       replaceContainer = true
     }
   }
+  if (replaceContainer || !existing) {
+    if (pinnedKvmImage) {
+      if (!sh(['docker', 'image', 'inspect', pinnedKvmImage], { timeout: 15_000 }).ok)
+        return { ok: false, code: 'kvm_pinned_image_missing', error: '槽位锁定的基础镜像不存在' }
+    } else {
+      const img = await ensureSlotImage(kernel, { projectRoot, runtime: runtimeKind(vm), nativeCrag })
+      if (!img.ok) return img
+    }
+  }
   if (replaceContainer) {
     // Container only. Host bind mounts (cli-home, run, kvm/, machine-id) stay.
-    sh(['docker', 'rm', '-f', name])
+    const removed = sh(['docker', 'rm', '-f', name])
+    if (!removed.ok && existing) return { ok: false, error: removed.stderr || 'docker rm failed' }
     existing = null
   }
   if (existing?.running) {
@@ -2200,14 +2219,6 @@ async function startVmRuntimeAdmitted(
   }
   if (!kvm && !computer?.mac) return { ok: false, error: 'computer MAC missing' }
   host = computer.hostname
-
-  if (pinnedKvmImage) {
-    if (!sh(['docker', 'image', 'inspect', pinnedKvmImage], { timeout: 15_000 }).ok)
-      return { ok: false, code: 'kvm_pinned_image_missing', error: '槽位锁定的基础镜像不存在' }
-  } else {
-    const img = await ensureSlotImage(kernel, { projectRoot, runtime: runtimeKind(vm), nativeCrag })
-    if (!img.ok) return img
-  }
 
   try {
     fs.rmSync(worker.socket, { force: true })

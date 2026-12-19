@@ -9082,7 +9082,7 @@ export function createPanelHandler(ctx) {
         }
         const hostCodexCreate = codexCreate && runtime === RUNTIME_HOST
         const explicitKernel = normalizeOsKernel(body.kernel)
-        const wantKernel = hostCodexCreate
+        let wantKernel = hostCodexCreate
           ? null
           : explicitKernel ||
             (!codexCreate && afoCfg.enabled && afoCfg.default_anthropic_kernel
@@ -9222,7 +9222,17 @@ export function createPanelHandler(ctx) {
         }
         const cragSupported = nodeId ? cragCapableNodes.has(nodeId) : localCragSupported
         if (selectedCrag && !cragSupported) return unsupportedCrag()
-        const preinstallBoth = !codexCreate && cragSupported && (Boolean(nodeId) || selectedCrag || process.arch !== 'arm64')
+        const localArm = !nodeId && runtime === 'docker' && cragTargetArch(cfg.paths.project) === 'arm64'
+        if (localArm && selectedCrag && wantKernel === 'archlinux') {
+          if (explicitKernel) {
+            return json(res, 409, {
+              ok: false,
+              error: { code: 'crag_v2_unsupported_placement', message: 'Arch Linux 缺少 ARM64 镜像，请选择 Debian 或 Ubuntu' },
+            })
+          }
+          wantKernel = 'debian-12'
+        }
+        const preinstallBoth = !codexCreate && cragSupported && (!localArm || selectedCrag)
         // An explicit exit (e.g. local egress for a node: that VPS's own route) replaces auto-allocation.
         let pickedProxyId = typeof body.proxy_id === 'string' ? body.proxy_id.trim() : ''
         if (pickedProxyId && isLocalEgressId(pickedProxyId)) {

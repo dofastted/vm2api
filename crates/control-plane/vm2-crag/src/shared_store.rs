@@ -1055,6 +1055,15 @@ pub fn sync_shared_store_crag(
     if store_host.as_os_str().is_empty() {
         return Ok(StoreSyncOutcome::skipped());
     }
+    // Never follow an ARM store alias into the legacy amd64 tree.
+    if arch == "arm64"
+        && (store_host.file_name().is_none_or(|name| name != "arm64") || store_host.is_symlink())
+    {
+        return Err(StoreSyncError::new(
+            "shared_store_arch_mismatch",
+            "invalid ARM64 store root",
+        ));
+    }
     let store_exists = fs::symlink_metadata(store_host).is_ok();
     if !store_exists && !opts.create_if_missing {
         return Ok(StoreSyncOutcome::skipped());

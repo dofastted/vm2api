@@ -18,6 +18,7 @@ import { kernelBinPath } from '../transport/rust-kernel-supervisor.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
 import { cragIssuerPin } from '../admin/artifact-grant.mjs'
+import { guestCragArch, localCragArch } from './crag-target.mjs'
 import { nativeCliForVm, NATIVE_CLI_FILES } from './native-cli.mjs'
 import {
   CRAG_CLAUDE_DIR_RE,
@@ -112,7 +113,7 @@ export function cragV2Arch({
   platform = process.platform,
   dockerDefaultPlatform = process.env.DOCKER_DEFAULT_PLATFORM,
 } = {}) {
-  if (platform === 'linux' && normalizeCragArch(arch) === 'arm64') return 'arm64'
+  if (platform === 'linux') return localCragArch({ arch, platform, dockerDefaultPlatform })
   const slotArch = dockerPlatformArch(dockerDefaultPlatform, platform)
   if (slotArch) return slotArch
   return normalizeCragArch(arch)
@@ -159,16 +160,13 @@ export function cragSlotArch(projectRoot, vm, options = {}) {
   if (!vm) return cragTargetArch(projectRoot, options)
   if (vm.node_platform === 'darwin') return 'darwin'
   const explicit = normalizeCragArch(vm.runtime?.arch || vm.node_arch || vm.arch)
-  if ((options.platform ?? process.platform) === 'linux' && normalizeCragArch(options.arch ?? process.arch) === 'arm64') {
-    if (clusterDockerSlot(vm) || isKvmRuntime(vm)) return explicit || 'amd64'
-    return 'arm64'
-  }
+  if (clusterDockerSlot(vm) || isKvmRuntime(vm)) return explicit || 'amd64'
+  if ((options.platform ?? process.platform) === 'linux') return guestCragArch(vm, options)
   if (explicit) return explicit
   const platformArch = dockerPlatformArch(options.dockerDefaultPlatform, options.platform)
   if (platformArch) return platformArch
   const hostArch = normalizeCragArch(options.arch ?? process.arch)
   if (hostArch !== 'amd64' && hasCragSelectionForArch(projectRoot, hostArch)) return hostArch
-  if (clusterDockerSlot(vm) || isKvmRuntime(vm)) return 'amd64'
   const staged = stagedSlotBinaryArch(projectRoot, vm.id)
   if (staged) return staged
   return cragTargetArch(projectRoot, options)
@@ -176,9 +174,7 @@ export function cragSlotArch(projectRoot, vm, options = {}) {
 
 /** Runtime architecture targeted by this installation's CRAG cache/pull operations. */
 export function cragTargetArch(projectRoot = '', options = {}) {
-  if ((options.platform ?? process.platform) === 'linux' && normalizeCragArch(options.arch ?? process.arch) === 'arm64') {
-    return 'arm64'
-  }
+  if ((options.platform ?? process.platform) === 'linux') return localCragArch(options)
   const platformArch = dockerPlatformArch(options.dockerDefaultPlatform, options.platform)
   if (platformArch) return platformArch
   const hostArch = normalizeCragArch(options.arch ?? process.arch)
@@ -523,8 +519,9 @@ export function verifyCragV2Tree(
       error: `CRAG v2 arch ${manifest.arch} does not match ${targetArch}`,
     }
   }
+  const v6 = manifest.kernel_generation === 6 || /^6\./.test(manifest.software_version)
   if (
-    targetArch === 'arm64' && manifest.kernel_generation === 6 &&
+    targetArch === 'arm64' && v6 &&
     (manifest.target !== 'aarch64-unknown-linux-gnu' || manifest.elf?.machine !== 183 || manifest.officialClaude?.elf?.machine !== 183)
   ) {
     return { ok: false, code: 'crag_v2_arch_mismatch', error: 'CRAG 6 requires Linux ARM64 binaries' }
@@ -555,6 +552,9 @@ export function verifyCragV2Tree(
       ? manifest.officialClaude
       : null
   const unbundledOfficial = Boolean(officialObj && officialObj.bundled === false)
+  if ((v6 || targetArch === 'arm64') && !officialObj) {
+    return { ok: false, code: 'crag_v2_manifest_invalid', error: 'Missing signed officialClaude' }
+  }
   if (unbundledOfficial && !allowUnbundledStore) {
     return { ok: false, code: 'crag_v2_manifest_invalid', error: 'CRAG v2 encrypted package authorization is invalid' }
   }
@@ -779,9 +779,8 @@ export function verifyCragV2Tree(
         verifiedExternalClaudeBin = pathCheck.path
       } else {
         const expectedSha = manifest.sha256[claude.path]
-        const requireOfficialSha =
-          official.sha256 !== undefined || (official.bundled === true && official.signature !== undefined)
-        if (requireOfficialSha) {
+        const signedBundle = v6 || targetArch === 'arm64' || official.bundled === true
+        if (signedBundle || official.sha256 !== undefined || official.signature !== undefined) {
           if (
             typeof official.sha256 !== 'string' ||
             !/^[a-f0-9]{64}$/.test(official.sha256) ||
@@ -789,8 +788,6 @@ export function verifyCragV2Tree(
           ) {
             throw new Error('official_claude_sha256')
           }
-        }
-        if (official.signature !== undefined) {
           if (official.signature == null || typeof official.signature !== 'string') {
             throw new Error('official_claude_signature')
           }
@@ -1543,7 +1540,10 @@ export function syncSharedStoreCrag(
     retainCount = DEFAULT_STORE_CRAG_RETAIN,
   } = {},
 ) {
-  const storeHost = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
+  const storeHost = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir, storeArch: arch })
+  if (arch === 'arm64' && fs.lstatSync(storeHost, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    return { ok: false, code: 'shared_store_arch_mismatch', error: 'Invalid ARM64 store root' }
+  }
   if (!storeHost) {
     if (requireStore) {
       return { ok: false, code: 'shared_store_missing', error: 'shared store root directory is missing' }
@@ -1834,7 +1834,7 @@ export function materializeCragV2(projectRoot, vm, { uid = null, gid = null, sel
     return missingCragPackageResult(projectRoot, slotArch)
   }
   const customOs = isCustomOsSlot(vm, runtimeOptions)
-  const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot, runtimeOptions) : ''
+  const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot, { ...runtimeOptions, storeArch: slotArch }) : ''
   const verifyOpts = {
     arch: slotArch,
     ...(customOs ? { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot } : {}),
@@ -1898,7 +1898,7 @@ export function materializeCragV2(projectRoot, vm, { uid = null, gid = null, sel
   let storeClaudeVersion = ''
   if (syncStore) {
     const storeSync = syncSharedStoreCrag(projectRoot, {
-      sharedStoreHostDir: storeRoot,
+      sharedStoreHostDir: runtimeOptions.sharedStoreHostDir,
       arch: slotArch,
       srcDir: src,
       allowUnbundledStore: true,
@@ -2637,7 +2637,7 @@ export function inspectKernelChanges(projectRoot, vms, { routing, nativeCliOptio
         continue
       }
       const customOs = isCustomOsSlot(vm, runtimeOptions)
-      const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot, runtimeOptions) : ''
+      const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot, { ...runtimeOptions, storeArch: slotArch }) : ''
       const verifyOpts = {
         arch: slotArch,
         ...(customOs ? { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot } : {}),

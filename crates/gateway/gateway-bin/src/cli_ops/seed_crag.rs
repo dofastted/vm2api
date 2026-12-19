@@ -44,11 +44,16 @@ pub fn run(args: &[String]) -> i32 {
     let root = resolve(Path::new(&raw_root));
     let image_root = resolve(Path::new(&raw_image_root));
 
-    match seed_crag_factory(
-        &root,
-        &image_root,
-        &PackageEnv::from_process(root.clone()).target_arch(),
-    ) {
+    let target = PackageEnv::from_process(root.clone()).target_arch();
+    let other = if target == "arm64" { "amd64" } else { "arm64" };
+    // A fresh bind mount must also serve workers with a different CPU.
+    if image_root.join("kernels/v2").join(other).is_dir() {
+        if let Err(err) = seed_crag_factory(&root, &image_root, other) {
+            eprintln!("CRAG {other} factory initialization failed: {err}");
+            return 1;
+        }
+    }
+    match seed_crag_factory(&root, &image_root, &target) {
         Ok(result) => {
             println!("{result}");
             0
@@ -466,12 +471,12 @@ fn sync_shared_store_if_present(
     digests: &DigestCache,
 ) -> Result<StoreSyncOutcome, String> {
     let env = PackageEnv::from_process(root.to_path_buf());
-    let store_root_str = env.shared_store_dir();
+    let store_root_str = env.store_for_arch(arch);
     if store_root_str.is_empty() {
         return Ok(StoreSyncOutcome::skipped());
     }
     let store_root = PathBuf::from(&store_root_str);
-    if fs::symlink_metadata(&store_root).is_err() {
+    if !Path::new(&env.shared_store_dir()).is_dir() {
         return Ok(StoreSyncOutcome::skipped());
     }
     let mut verify_opts = VerifyOpts::new(arch);
@@ -485,7 +490,10 @@ fn sync_shared_store_if_present(
         arch,
         src_dir,
         digests,
-        &StoreSyncOptions::default(),
+        &StoreSyncOptions {
+            create_if_missing: arch == "arm64",
+            ..Default::default()
+        },
     )
     .map_err(|e| e.code)
 }

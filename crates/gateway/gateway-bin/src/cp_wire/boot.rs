@@ -637,7 +637,7 @@ impl LocalSlots {
                         // `KIN_SHARED_STORE_DIR` points to a real bind mount outside
                         // `project_root`, retain matching self-mount entries so `host.host_of`
                         // and `recreate::custom_os_store_mount_matches` translate it accurately.
-                        let store_dir = vm2_slot::spec::shared_store_dir(&host, &self.env);
+                        let store_dir = vm2_slot::spec::shared_store_base(&host, &self.env);
                         if !store_dir.is_empty()
                             && !path_covered_by_mounts(&host.host_map, &host.cwd, &store_dir)
                         {
@@ -916,7 +916,11 @@ impl LocalSlots {
                     Ok(h) => h,
                     Err(r) => return r,
                 };
-                let store_dir_str = vm2_slot::spec::shared_store_dir(&h, &self.env);
+                let store_dir_str = if vm2_slot::kind::is_kvm_runtime(&from_serde(vm)) {
+                    vm2_slot::spec::shared_store_base(&h, &self.env)
+                } else {
+                    vm2_slot::spec::shared_store_dir(&h, &self.env, &from_serde(vm))
+                };
                 let kernel = s(vm, "kernel");
                 let auto_create =
                     !store_dir_str.is_empty() && vm2_slot::kind::is_crag_debian13_kernel(&kernel);
@@ -1054,7 +1058,7 @@ impl LocalSlots {
         } else {
             None
         };
-        let native_crag = vm2_slot::naming::native_arm_crag(&js, &rjs);
+        let native_crag = vm2_slot::naming::native_arm_crag(&js, &rjs, &self.env);
         let image = if kvm {
             vm2_slot::spec::start_image(&js, &self.env).image
         } else {
@@ -1091,22 +1095,26 @@ impl LocalSlots {
             Ok(e) => e,
             Err(r) => return r,
         };
-        if native_crag
-            && self
+        if native_crag {
+            match self
                 .engine
-                .image_id_or_null(&image)
-                .await
-                .is_ok_and(|id| id.is_none())
-        {
-            if let Err(e) = self
-                .engine
-                .pull_image_for_platform(&image, Some("linux/arm64"))
+                .image_id_for_platform(&image, Some("arm64"))
                 .await
             {
-                return fail(
-                    "slot_image_missing",
-                    format!("无法拉取 Linux ARM64 镜像 {image}: {}", e.message),
-                );
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    if let Err(e) = self
+                        .engine
+                        .pull_image_for_platform(&image, Some("linux/arm64"))
+                        .await
+                    {
+                        return fail(
+                            "slot_image_missing",
+                            format!("无法拉取 Linux ARM64 镜像 {image}: {}", e.message),
+                        );
+                    }
+                }
+                Err(e) => return fail("slot_image_missing", e.message),
             }
         }
         // :2034 a runner's MAC / disk serial back into the record.
@@ -1292,7 +1300,7 @@ impl LocalSlots {
             let pre_custom_kvm =
                 kvm && vm2_slot::kind::is_custom_kvm_mode(&js, &pre_mode, &self.env);
             if pre_v4_custom_docker || pkg_v4_custom_docker || pre_custom_kvm {
-                let store_dir = vm2_slot::spec::shared_store_dir(&host, &self.env);
+                let store_dir = vm2_slot::spec::shared_store_base(&host, &self.env);
                 if let Err(r) = self.ensure_shared_store_mounted(&host, &store_dir) {
                     return r;
                 }
@@ -1329,7 +1337,7 @@ impl LocalSlots {
             let post_custom_kvm =
                 kvm && vm2_slot::kind::is_custom_kvm_mode(&js, &post_mode, &self.env);
             if post_v4_custom_docker || post_custom_kvm {
-                let store_dir = vm2_slot::spec::shared_store_dir(&host, &self.env);
+                let store_dir = vm2_slot::spec::shared_store_base(&host, &self.env);
                 if let Err(r) = self.ensure_shared_store_mounted(&host, &store_dir) {
                     return r;
                 }
@@ -1505,7 +1513,11 @@ impl LocalSlots {
         );
         let mut custom = vm2_slot::spec::CustomFacts::default();
         if !node && (custom_os || custom_kvm) {
-            let store_dir = vm2_slot::spec::shared_store_dir(&host, &self.env);
+            let store_dir = if kvm {
+                vm2_slot::spec::shared_store_base(&host, &self.env)
+            } else {
+                vm2_slot::spec::shared_store_dir(&host, &self.env, &js)
+            };
             let store_mount_check = self.ensure_shared_store_mounted(&host, &store_dir);
             if v4_custom_docker || custom_kvm {
                 if let Err(r) = store_mount_check {

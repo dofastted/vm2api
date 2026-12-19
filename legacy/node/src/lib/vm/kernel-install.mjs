@@ -215,7 +215,7 @@ function manifestDigest(root) {
 
 function cragVerifyOptsForVm(projectRoot, vm, slotArch) {
   const customOs = isCustomOsSlot(vm)
-  const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot) : ''
+  const storeRoot = customOs ? resolveHostSharedStoreDir(projectRoot, { storeArch: slotArch }) : ''
   return {
     arch: slotArch,
     ...(customOs ? { allowUnbundledStore: true, sharedClaudeStoreRoot: storeRoot } : {}),
@@ -289,10 +289,9 @@ async function restoreCragRollback({ projectRoot, vm, rollback, routing, ops, bo
   }
   tree.commit()
   if (isCustomOsSlot(vm) && !vm.node_id) {
-    const storeHost = resolveHostSharedStoreDir(projectRoot)
+    const storeHost = resolveHostSharedStoreDir(projectRoot, { storeArch: slotArch })
     if (storeHost && fs.existsSync(storeHost)) {
       const storeRestored = syncSharedStoreCrag(projectRoot, {
-        sharedStoreHostDir: storeHost,
         arch: slotArch,
         srcDir: rollback.dest,
         allowUnbundledStore: true,

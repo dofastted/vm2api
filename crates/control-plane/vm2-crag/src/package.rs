@@ -581,8 +581,10 @@ pub fn verify_crag_v2_tree(
         ));
     }
     let manifest_arch = arch.unwrap_or("").to_string();
+    let v6 = manifest["kernel_generation"] == 6
+        || s("software_version").is_some_and(|v| v.starts_with("6."));
     if manifest_arch == "arm64"
-        && manifest["kernel_generation"] == 6
+        && v6
         && (s("target") != Some("aarch64-unknown-linux-gnu")
             || manifest["elf"]["machine"] != 183
             || manifest["officialClaude"]["elf"]["machine"] != 183)
@@ -629,6 +631,9 @@ pub fn verify_crag_v2_tree(
         ));
     };
     let official_obj = m.get("officialClaude").and_then(Value::as_object);
+    if (v6 || manifest_arch == "arm64") && !manifest["officialClaude"]["signature"].is_string() {
+        return Err(invalid_auth());
+    }
     let unbundled = official_obj.is_some_and(|o| o.get("bundled") == Some(&Value::Bool(false)));
     if unbundled && !opts.allow_unbundled_store {
         return Err(invalid_auth());
@@ -954,20 +959,12 @@ fn authorize(
         return Ok(Some(checked));
     }
     let expected_sha = sha.get(claude_path).and_then(Value::as_str).unwrap_or("");
-    let has = |k: &str| official.contains_key(k);
-    let require_sha =
-        has("sha256") || (official.get("bundled") == Some(&Value::Bool(true)) && has("signature"));
-    if require_sha
-        && !official
-            .get("sha256")
-            .and_then(Value::as_str)
-            .is_some_and(|s| is_hex64(s) && s == expected_sha)
-    {
-        return Err(invalid_auth());
-    }
-    if has("signature") {
+    // Pre-v6 manifests could contain just a Claude path and version.
+    if bundled.is_some() || official.contains_key("sha256") || official.contains_key("signature") {
         let sig = official.get("signature").unwrap_or(&Value::Null);
-        if !sig.is_string() {
+        if official.get("sha256").and_then(Value::as_str) != Some(expected_sha)
+            || !is_hex64(expected_sha)
+        {
             return Err(invalid_auth());
         }
         if !verify_domain(
@@ -1092,17 +1089,18 @@ impl PackageEnv {
     /// `cragTargetArch(projectRoot)`.
     pub fn target_arch(&self) -> String {
         // A legacy Docker default or staged wrap binary cannot run CRAG's user namespaces.
-        if self.host_arch == "arm64" {
-            return self.host_arch.clone();
+        if matches!(self.host_arch.as_str(), "arm64" | "amd64") {
+            return vm2_core::crag_target::local_arch(
+                &self.host_arch,
+                &self.docker_default_platform,
+            )
+            .into();
         }
         let pa = docker_platform_arch(&self.docker_default_platform);
         if !pa.is_empty() {
             return pa;
         }
         let host = self.host_arch.clone();
-        if host == "amd64" {
-            return host;
-        }
         if self.has_selection_for_arch(&host) {
             return host;
         }
@@ -1165,15 +1163,16 @@ impl PackageEnv {
             return "darwin".into();
         }
         let explicit = explicit_arch(vm);
-        if self.host_arch == "arm64" {
-            if crate::js::truthy(vm.get("node_id")) || crate::subscription::is_kvm_runtime(vm) {
-                return if explicit.is_empty() {
-                    "amd64".into()
-                } else {
-                    explicit
-                };
-            }
-            return self.host_arch.clone();
+        let remote =
+            crate::js::truthy(vm.get("node_id")) || crate::subscription::is_kvm_runtime(vm);
+        if remote || matches!(self.host_arch.as_str(), "arm64" | "amd64") {
+            return vm2_core::crag_target::slot_arch(
+                &self.host_arch,
+                &self.docker_default_platform,
+                &explicit,
+                remote,
+            )
+            .into();
         }
         if !explicit.is_empty() {
             return explicit;
@@ -1184,9 +1183,6 @@ impl PackageEnv {
         }
         if self.host_arch != "amd64" && self.has_selection_for_arch(&self.host_arch) {
             return self.host_arch.clone();
-        }
-        if crate::js::truthy(vm.get("node_id")) || crate::subscription::is_kvm_runtime(vm) {
-            return "amd64".into();
         }
         let staged = self.staged_slot_binary_arch(&str_of(vm, "id"));
         if !staged.is_empty() {
@@ -1271,6 +1267,10 @@ impl PackageEnv {
         crate::fsx::resolve(&self.project_root.join("store"))
             .to_string_lossy()
             .into_owned()
+    }
+
+    pub fn store_for_arch(&self, arch: &str) -> String {
+        vm2_core::crag_target::store_dir(self.shared_store_dir(), arch)
     }
 
     /// `isCustomOsRuntimeMode()` (global env only).
@@ -1652,7 +1652,7 @@ impl PackageTrust for FsPackageTrust {
             Some(v) => self.env.slot_arch(v),
             None => self.env.target_arch(),
         };
-        let store = custom_os.then(|| self.env.shared_store_dir());
+        let store = custom_os.then(|| self.env.store_for_arch(&arch));
         self.trust(installed.as_deref(), &arch, store.as_deref())
     }
 

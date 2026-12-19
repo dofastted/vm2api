@@ -3250,7 +3250,7 @@ export function createCragSubscription({
       })
     },
     async requestArtifactGrant({ arch = artifactArch('crag') } = {}) {
-      if (arch !== artifactArch('crag')) throw fail('invalid_request', 400)
+      if (!['linux-amd64', 'linux-arm64'].includes(arch)) throw fail('invalid_request', 400)
       const hostId = identity()
       await ensureCredential(hostId).catch(() => {})
       let key = optionalCredential(hostId)
@@ -3299,8 +3299,9 @@ export function createCragSubscription({
       }
       return validateArtifactGrantResponse(data, {
         product: 'crag',
+        arch,
         hostId,
-        publicKey: readArtifactIssuer(projectRoot, 'crag'),
+        publicKey: readArtifactIssuer(projectRoot, 'crag', arch.slice(6)),
       })
     },
   }
