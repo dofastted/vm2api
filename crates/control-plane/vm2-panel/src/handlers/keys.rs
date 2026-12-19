@@ -2599,4 +2599,197 @@ mod p0_keys_cache_tests {
         assert_eq!(cs_b2, "hit");
         assert_eq!(body_b2["keys"][0]["id"], "b-v1");
     }
+
+    #[tokio::test]
+    async fn p0_admin_patch_scope_clears_pool_binding_and_invalidates_key_list_cache() {
+        use crate::config::{Env, PanelConfig};
+        use crate::state::PanelStateBuilder;
+        use crate::store::{MemorySessions, MemorySettings, MemoryUsers};
+        use axum::body::Body;
+        use http::Request;
+        use tower::ServiceExt as _;
+
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+
+        let schema = format!(
+            "p0_keys_patch_inv_{}_{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms() % 1_000_000
+        );
+        let admin = gateway_store::build_pg_pool(&base_url, 2).expect("admin pool");
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!(r#"CREATE SCHEMA "{schema}""#))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let schema_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(schema_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("migrate");
+
+        let pool = gateway_store::build_pg_pool(&schema_url, 4).expect("pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+
+        let now_iso = crate::jscompat_local::iso_from_ms(store.now_ms());
+        {
+            let c = pool.get().await.expect("seed conn");
+            c.execute(
+                "INSERT INTO scheduler_pools (
+                    id, slug, name, description, enabled, provider_scope, created_at, updated_at
+                 ) VALUES (
+                    'pool-strict-1', 'pool-strict-1', 'Strict Pool 1', '', 1, 'mixed', $1, $1
+                 )",
+                &[&now_iso],
+            )
+            .await
+            .expect("seed pool");
+            c.execute(
+                "INSERT INTO api_keys (
+                    id, name, key, status, max_concurrency, created_at, updated_at,
+                    key_hash, key_prefix, key_suffix, user_id, group_type,
+                    default_pool_id, vm_pool_id, pool_binding_mode
+                 ) VALUES (
+                    'k-strict-1', 'Strict Key', 'sk-vm-strict-0001', 'active', 10, $1, $1,
+                    'hash-strict-1', 'sk-vm-', '0001', NULL, 'all',
+                    'pool-strict-1', NULL, 'strict_pool'
+                 )",
+                &[&now_iso],
+            )
+            .await
+            .expect("seed api_key");
+            c.execute(
+                "INSERT INTO api_key_pool_bindings (api_key_id, pool_id, is_default, created_at)
+                 VALUES ('k-strict-1', 'pool-strict-1', 1, $1)",
+                &[&now_iso],
+            )
+            .await
+            .expect("seed api_key_pool_bindings");
+        }
+
+        struct OneOpenAiSlot;
+        #[async_trait::async_trait]
+        impl crate::services::SlotDirectory for OneOpenAiSlot {
+            async fn list_views(&self) -> Vec<Value> {
+                vec![json!({
+                    "id": "vm-openai-1",
+                    "platform": "openai",
+                    "kind": "codex",
+                    "status": "running",
+                })]
+            }
+            async fn reclaim_assigned(&self, _owner_user_id: &str) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+        }
+
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("KIN_API_KEY", "sk-p0-keys-master"),
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", "test-pass-123"),
+        ]));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .data(PanelData::new(store, Arc::new(OneOpenAiSlot)))
+        .build();
+        let app = crate::app::panel_app(state);
+
+        // 1. Cold GET primes key_list_cache with strict_pool binding.
+        let get_req = || {
+            Request::builder()
+                .method("GET")
+                .uri("/api/panel/api-keys")
+                .header("authorization", "Bearer sk-p0-keys-master")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (st1, cs1, _, b1) = read_res(app.clone().oneshot(get_req()).await.unwrap()).await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(cs1, "miss");
+        assert_eq!(b1["keys"][0]["id"], "k-strict-1");
+        assert_eq!(b1["keys"][0]["pool_binding_mode"], "strict_pool");
+        assert_eq!(b1["keys"][0]["default_pool_id"], "pool-strict-1");
+        assert_eq!(b1["keys"][0]["allowed_pool_ids"], json!(["pool-strict-1"]));
+
+        // 2. Second GET confirms cache is warm (`hit`).
+        let (st2, cs2, _, b2) = read_res(app.clone().oneshot(get_req()).await.unwrap()).await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(cs2, "hit");
+        assert_eq!(b2["keys"][0]["pool_binding_mode"], "strict_pool");
+
+        // 3. Admin PATCH changes scope (`group_type: "openai"`, `allowed_vms: ["vm-openai-1"]`),
+        //    hitting #4674's `update_inner` branch that clears strict pool bindings into `legacy_scope`.
+        let patch_req = Request::builder()
+            .method("PATCH")
+            .uri("/api/panel/api-keys/k-strict-1")
+            .header("authorization", "Bearer sk-p0-keys-master")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "group_type": "openai",
+                    "allowed_vms": ["vm-openai-1"],
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let (st_p, _, _, bp) = read_res(app.clone().oneshot(patch_req).await.unwrap()).await;
+        assert_eq!(st_p, StatusCode::OK, "patch response: {bp}");
+        assert_eq!(bp["item"]["group_type"], "openai");
+        assert_eq!(bp["item"]["allowed_vms"], json!(["vm-openai-1"]));
+        assert_eq!(bp["item"]["pool_binding_mode"], "legacy_scope");
+        assert!(bp["item"]["default_pool_id"].is_null());
+        assert_eq!(bp["item"]["allowed_pool_ids"], json!([]));
+
+        // 4. Immediate GET must see cache invalidated (`miss`) and fresh cleared bindings.
+        let (st3, cs3, _, b3) = read_res(app.clone().oneshot(get_req()).await.unwrap()).await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(
+            cs3, "miss",
+            "PATCH /api/panel/api-keys/:id must invalidate key_list_cache via panel namespace"
+        );
+        assert_eq!(b3["keys"][0]["id"], "k-strict-1");
+        assert_eq!(b3["keys"][0]["group_type"], "openai");
+        assert_eq!(b3["keys"][0]["allowed_vms"], json!(["vm-openai-1"]));
+        assert_eq!(b3["keys"][0]["pool_binding_mode"], "legacy_scope");
+        assert!(b3["keys"][0]["default_pool_id"].is_null());
+        assert_eq!(b3["keys"][0]["allowed_pool_ids"], json!([]));
+
+        if let Ok(c) = admin.get().await {
+            let _ = c
+                .batch_execute(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+                .await;
+        }
+    }
 }
