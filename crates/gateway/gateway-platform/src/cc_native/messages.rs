@@ -964,11 +964,7 @@ pub(super) fn assemble_cc_messages(
                     }
                     if allow_per_turn_control {
                         if let Some(cfg_val) = cleaned_out_cfg {
-                            out_messages.push(json!({
-                                "role": "system",
-                                "content": [],
-                                "output_config": cfg_val,
-                            }));
+                            push_pure_control_system(&mut out_messages, cfg_val);
                         }
                     }
                     continue;
@@ -985,11 +981,7 @@ pub(super) fn assemble_cc_messages(
                     }
                     if allow_per_turn_control {
                         if let Some(cfg_val) = cleaned_out_cfg {
-                            out_messages.push(json!({
-                                "role": "system",
-                                "content": [],
-                                "output_config": cfg_val,
-                            }));
+                            push_pure_control_system(&mut out_messages, cfg_val);
                         }
                     }
                     continue;
@@ -1067,11 +1059,7 @@ pub(super) fn assemble_cc_messages(
                     // Preserve any valid `output_config` as a pure-control `content: []` turn (C3 Rule 3).
                     if allow_per_turn_control {
                         if let Some(cfg_val) = cleaned_out_cfg {
-                            out_messages.push(json!({
-                                "role": "system",
-                                "content": [],
-                                "output_config": cfg_val,
-                            }));
+                            push_pure_control_system(&mut out_messages, cfg_val);
                         }
                     }
                 }
@@ -1134,35 +1122,91 @@ fn find_next_non_pure_role(rest: &[StagedMessage]) -> Option<FlatRole> {
     None
 }
 
-fn push_or_merge_non_directive_system(out_messages: &mut Vec<Value>, sys_msg: Value) {
+fn merge_output_config_into_system_msg(target: &mut Value, incoming_cfg: &Value) {
+    let Some(target_obj) = target.as_object_mut() else {
+        return;
+    };
+    match (
+        target_obj
+            .get_mut("output_config")
+            .and_then(Value::as_object_mut),
+        incoming_cfg.as_object(),
+    ) {
+        (Some(dst), Some(src)) => {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        _ => {
+            target_obj.insert("output_config".to_owned(), incoming_cfg.clone());
+        }
+    }
+}
+
+fn push_pure_control_system(out_messages: &mut Vec<Value>, cfg_val: Value) {
+    if let Some(last) = out_messages.last_mut() {
+        if last.get("role").and_then(Value::as_str) == Some("system") {
+            merge_output_config_into_system_msg(last, &cfg_val);
+            return;
+        }
+    }
+    out_messages.push(json!({
+        "role": "system",
+        "content": [],
+        "output_config": cfg_val,
+    }));
+}
+
+fn push_or_merge_non_directive_system(out_messages: &mut Vec<Value>, mut sys_msg: Value) {
     let mut trailing_pure = Vec::new();
     while out_messages.last().is_some_and(is_pure_control_wire_msg) {
         trailing_pure.push(out_messages.pop().unwrap());
     }
+    trailing_pure.reverse();
     if let Some(prev) = out_messages.last_mut() {
         if prev.get("role").and_then(Value::as_str) == Some("system")
             && !is_pure_control_wire_msg(prev)
         {
+            for p in &trailing_pure {
+                if let Some(cfg) = p.get("output_config") {
+                    merge_output_config_into_system_msg(prev, cfg);
+                }
+            }
             if let Some(new_blocks) = sys_msg.get("content").and_then(Value::as_array).cloned() {
                 if let Some(prev_blocks) = prev.get_mut("content").and_then(Value::as_array_mut) {
                     prev_blocks.extend(new_blocks);
                 }
             }
-            if let Some(cfg) = sys_msg.get("output_config").cloned() {
-                if let Some(pobj) = prev.as_object_mut() {
-                    pobj.insert("output_config".to_owned(), cfg);
-                }
+            if let Some(cfg) = sys_msg.get("output_config") {
+                merge_output_config_into_system_msg(prev, cfg);
             }
-            for p in trailing_pure.into_iter().rev() {
-                out_messages.push(p);
+            if prev.get("clear_at").is_none() {
+                if let Some(clear_at) = sys_msg.get("clear_at").cloned() {
+                    if let Some(pobj) = prev.as_object_mut() {
+                        pobj.insert("clear_at".to_owned(), clear_at);
+                    }
+                }
             }
             return;
         }
     }
-    out_messages.push(sys_msg);
-    for p in trailing_pure.into_iter().rev() {
-        out_messages.push(p);
+    if !trailing_pure.is_empty() {
+        // Fold preceding adjacent pure-control `output_config` into this non-empty `role: "system"`
+        // turn (with `sys_msg`'s own `output_config` taking precedence) so stripping `# Environment`
+        // ahead of a sibling `tool_addition` never leaves a dangling `content: []` system turn.
+        let own_cfg = sys_msg
+            .as_object_mut()
+            .and_then(|o| o.remove("output_config"));
+        for p in &trailing_pure {
+            if let Some(cfg) = p.get("output_config") {
+                merge_output_config_into_system_msg(&mut sys_msg, cfg);
+            }
+        }
+        if let Some(cfg) = own_cfg {
+            merge_output_config_into_system_msg(&mut sys_msg, &cfg);
+        }
     }
+    out_messages.push(sys_msg);
 }
 
 fn fold_reminder_into_nearest_user(out_messages: &mut Vec<Value>, reminder_block: Value) {

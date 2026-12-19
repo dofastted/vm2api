@@ -111,12 +111,37 @@ fn decode_row(row: &tokio_postgres::Row) -> CodexSlotRuntimeRecord {
     }
 }
 
+#[cfg(test)]
+const SELECT_COLUMNS: &str = "\
+vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type, \
+subscription_active_until, extra_json, credits_json, reset_credits_json, \
+window_history_json, used_5h_pct, used_7d_pct, reset_5h_at, reset_7d_at, \
+limited_until_ms, temp_unschedulable_until_ms, temp_unschedulable_reason, \
+refresh_error, refresh_error_at, usage_updated_at, updated_at";
+
 const SELECT_SQL: &str = "SELECT vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type, \
  subscription_active_until, extra_json, credits_json, reset_credits_json, \
  window_history_json, used_5h_pct, used_7d_pct, reset_5h_at, reset_7d_at, \
  limited_until_ms, temp_unschedulable_until_ms, temp_unschedulable_reason, \
  refresh_error, refresh_error_at, usage_updated_at, updated_at \
  FROM codex_slot_runtime";
+
+const CLEAR_COOLDOWN_SELECT_FOR_UPDATE_SQL: &str = "\
+SELECT vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type, \
+subscription_active_until, extra_json, credits_json, reset_credits_json, \
+window_history_json, used_5h_pct, used_7d_pct, reset_5h_at, reset_7d_at, \
+limited_until_ms, temp_unschedulable_until_ms, temp_unschedulable_reason, \
+refresh_error, refresh_error_at, usage_updated_at, updated_at \
+FROM codex_slot_runtime WHERE vm_id = $1 FOR UPDATE";
+
+const CLEAR_COOLDOWN_SQL: &str = "\
+UPDATE codex_slot_runtime \
+SET extra_json = $2, \
+    limited_until_ms = NULL, \
+    temp_unschedulable_until_ms = NULL, \
+    temp_unschedulable_reason = NULL, \
+    updated_at = GREATEST(updated_at, $3) \
+WHERE vm_id = $1";
 
 const UPSERT_SQL: &str = "INSERT INTO codex_slot_runtime ( \
                vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type, \
@@ -209,6 +234,30 @@ fn resolve_refresh_error_at_iso(at_iso: &str, fallback: impl FnOnce() -> String)
     } else {
         trimmed.to_owned()
     }
+}
+
+/// Strip transient cooldown / temp-park fields from a `CodexSlotRuntimeRecord`, returning `true`
+/// if any field changed.
+pub fn strip_codex_runtime_cooldown_fields(rec: &mut CodexSlotRuntimeRecord) -> bool {
+    let mut changed = rec.limited_until_ms.take().is_some();
+    if rec.temp_unschedulable_until_ms.take().is_some() {
+        changed = true;
+    }
+    if rec.temp_unschedulable_reason.take().is_some() {
+        changed = true;
+    }
+    if let Value::Object(map) = &mut rec.extra {
+        for key in [
+            "codex_limited_until",
+            "temp_unschedulable_until",
+            "temp_unschedulable_reason",
+        ] {
+            if map.remove(key).is_some() {
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 async fn write_row<C: deadpool_postgres::GenericClient>(
@@ -329,6 +378,14 @@ impl CodexSlotRuntimeRepo {
             .query_opt(&format!("{SELECT_SQL} WHERE vm_id = $1"), &[&id])
             .await?;
         Ok(row.as_ref().map(decode_row))
+    }
+
+    pub async fn list_all(&self) -> Result<Vec<CodexSlotRuntimeRecord>> {
+        let c = self.store.db().hot().await?;
+        let rows = c
+            .query(&format!("{SELECT_SQL} ORDER BY vm_id"), &[])
+            .await?;
+        Ok(rows.iter().map(decode_row).collect())
     }
 
     /// [`Self::get`] for many slots in one statement (the VM list reads every Codex slot).
@@ -459,6 +516,36 @@ impl CodexSlotRuntimeRepo {
             .await?;
         Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
     }
+
+    pub async fn clear_cooldown(&self, vm_id: &str) -> Result<Committed<bool>> {
+        let id = vm_id.trim();
+        if id.is_empty() {
+            return Ok(Committed::new(false, super::Invalidation::none()));
+        }
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        let Some(row) = tx
+            .query_opt(CLEAR_COOLDOWN_SELECT_FOR_UPDATE_SQL, &[&id])
+            .await?
+        else {
+            return Ok(Committed::new(false, super::Invalidation::none()));
+        };
+        let mut rec = decode_row(&row);
+        if !strip_codex_runtime_cooldown_fields(&mut rec) {
+            return Ok(Committed::new(false, super::Invalidation::none()));
+        }
+        let extra_sanitized = match sanitize_json(&rec.extra, 0) {
+            Value::Object(m) => Value::Object(m),
+            _ => Value::Object(Map::new()),
+        };
+        let extra_json = extra_sanitized.to_string();
+        let updated_at = self.store.now_iso();
+        let n = tx
+            .execute(CLEAR_COOLDOWN_SQL, &[&id, &extra_json, &updated_at])
+            .await?;
+        tx.commit().await?;
+        Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
+    }
 }
 
 #[cfg(test)]
@@ -498,5 +585,41 @@ mod tests {
 
         let fallback = resolve_refresh_error_at_iso("   ", || "2026-12-18T10:00:01.000Z".into());
         assert_eq!(fallback, "2026-12-18T10:00:01.000Z");
+    }
+
+    #[test]
+    fn strip_codex_runtime_cooldown_fields_clears_db_and_extra_keys() {
+        let mut rec = CodexSlotRuntimeRecord {
+            vm_id: "cx-1".into(),
+            limited_until_ms: Some(1_800_000_060_000),
+            temp_unschedulable_until_ms: Some(1_800_000_120_000),
+            temp_unschedulable_reason: Some("rate_limited".into()),
+            extra: serde_json::json!({
+                "codex_limited_until": "2026-12-19T00:01:00.000Z",
+                "temp_unschedulable_until": 1_800_000_120_000_i64,
+                "temp_unschedulable_reason": "rate_limited",
+                "codex_7d_reset_at": "2026-12-25T00:00:00.000Z"
+            }),
+            ..Default::default()
+        };
+        assert!(strip_codex_runtime_cooldown_fields(&mut rec));
+        assert!(rec.limited_until_ms.is_none());
+        assert!(rec.temp_unschedulable_until_ms.is_none());
+        assert!(rec.temp_unschedulable_reason.is_none());
+        assert!(rec.extra.get("codex_limited_until").is_none());
+        assert!(rec.extra.get("temp_unschedulable_until").is_none());
+        assert!(rec.extra.get("temp_unschedulable_reason").is_none());
+        assert_eq!(
+            rec.extra.get("codex_7d_reset_at"),
+            Some(&serde_json::json!("2026-12-25T00:00:00.000Z"))
+        );
+        // Second call is idempotent no-op.
+        assert!(!strip_codex_runtime_cooldown_fields(&mut rec));
+        assert!(CLEAR_COOLDOWN_SELECT_FOR_UPDATE_SQL.contains(SELECT_COLUMNS));
+        assert!(CLEAR_COOLDOWN_SELECT_FOR_UPDATE_SQL.ends_with("WHERE vm_id = $1 FOR UPDATE"));
+        assert!(CLEAR_COOLDOWN_SQL.contains("limited_until_ms = NULL"));
+        assert!(CLEAR_COOLDOWN_SQL.contains("temp_unschedulable_until_ms = NULL"));
+        assert!(CLEAR_COOLDOWN_SQL.contains("temp_unschedulable_reason = NULL"));
+        assert!(CLEAR_COOLDOWN_SQL.contains("updated_at = GREATEST(updated_at, $3)"));
     }
 }

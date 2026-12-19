@@ -177,13 +177,35 @@ impl DailySessionLedger {
         reset_tz: &str,
         now_ms: u64,
     ) -> u32 {
+        let (used, pending) = self.usage_counts(account_key, node_telemetry_used, reset_tz, now_ms);
+        used.saturating_add(pending)
+    }
+
+    /// Return `(committed_or_baseline_used, pending_distinct)` for panel observability.
+    pub fn usage_counts(
+        &self,
+        account_key: &str,
+        node_telemetry_used: u32,
+        reset_tz: &str,
+        now_ms: u64,
+    ) -> (u32, u32) {
         let bucket = day_bucket_id(now_ms, reset_tz);
         let Some(entry) = self.accounts.get(account_key) else {
-            return node_telemetry_used;
+            return (node_telemetry_used, 0);
         };
         let mut st = entry.lock();
         st.ensure_day(bucket, now_ms);
-        st.effective_used().max(node_telemetry_used)
+        let base = st
+            .telemetry_baseline
+            .max(st.committed_sessions.len() as u32)
+            .max(node_telemetry_used);
+        let mut pending_distinct: HashSet<&str> = HashSet::new();
+        for sid in st.pending_leases.values() {
+            if !st.committed_sessions.contains(sid) {
+                pending_distinct.insert(sid.as_str());
+            }
+        }
+        (base, pending_distinct.len() as u32)
     }
 
     #[allow(clippy::too_many_arguments)]
