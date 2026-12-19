@@ -620,6 +620,27 @@ pub(super) fn prompt_lock_config1_config2_forbids_passthrough_and_honors_per_vm_
 
 pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advisor_and_raw_sse_iterations()
  {
+    let cc_parent = |headers: &HeaderMap, body: &Value| {
+        extract_inbound_parent_session_id(headers, body, WireProtocol::Anthropic, "")
+    };
+    let codex_parent = |headers: &HeaderMap, body: &Value| {
+        extract_inbound_parent_session_id(headers, body, WireProtocol::OpenAiResponses, "")
+    };
+    let mut invalid = HeaderMap::new();
+    invalid.insert(
+        "x-claude-code-parent-session-id",
+        HeaderValue::from_static("00000000-0000-0000-0000-000000000000"),
+    );
+    let own = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let parent = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let nested = json!({"root_session_id":own,"metadata":{"user_id":{"parent_session_id":parent}}});
+    assert_eq!(
+        extract_inbound_parent_session_id(&invalid, &nested, WireProtocol::Anthropic, own)
+            .as_deref(),
+        Some(parent)
+    );
+    assert!(codex_parent(&invalid, &nested).is_none());
+    assert!(cc_parent(&invalid, &json!({"parent_thread_id":"fake-parent"})).is_none());
     // 1. Subagent `parent_session_id` extraction from header and JSON body fallback.
     let mut hdrs = HeaderMap::new();
     hdrs.insert(
@@ -627,11 +648,11 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
         HeaderValue::from_static("11111111-1111-4111-8111-111111111111"),
     );
     assert_eq!(
-        extract_inbound_parent_session_id(&hdrs, &json!({})).as_deref(),
+        cc_parent(&hdrs, &json!({})).as_deref(),
         Some("11111111-1111-4111-8111-111111111111")
     );
     assert_eq!(
-        extract_inbound_parent_session_id(
+        cc_parent(
             &HeaderMap::new(),
             &json!({"metadata": {"parent_session_id": "22222222-2222-4222-8222-222222222222"}}),
         )
@@ -640,7 +661,7 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
     );
     // CC Desktop 3P JSON object & stringified `metadata.user_id` parent/root fields
     assert_eq!(
-        extract_inbound_parent_session_id(
+        cc_parent(
             &HeaderMap::new(),
             &json!({
                 "metadata": {
@@ -655,7 +676,7 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
         Some("33333333-3333-4333-8333-333333333333")
     );
     assert_eq!(
-        extract_inbound_parent_session_id(
+        cc_parent(
             &HeaderMap::new(),
             &json!({
                 "metadata": {
@@ -673,11 +694,11 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
         HeaderValue::from_static("thread-parent-1"),
     );
     assert_eq!(
-        extract_inbound_parent_session_id(&codex_hdrs, &json!({})).as_deref(),
+        codex_parent(&codex_hdrs, &json!({})).as_deref(),
         Some("thread-parent-1")
     );
     assert_eq!(
-        extract_inbound_parent_session_id(
+        codex_parent(
             &HeaderMap::new(),
             &json!({"client_metadata": {"x-codex-parent-thread-id": "thread-parent-2"}}),
         )
@@ -685,7 +706,7 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
         Some("thread-parent-2")
     );
     assert_eq!(
-        extract_inbound_parent_session_id(
+        codex_parent(
             &HeaderMap::new(),
             &json!({"parent_thread_id": "thread-parent-3"}),
         )
@@ -706,7 +727,7 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
         },
         "messages": [{"role": "user", "content": "search the repo for auth bugs"}]
     });
-    let explicit_parent = extract_inbound_parent_session_id(&HeaderMap::new(), &sub_body);
+    let explicit_parent = cc_parent(&HeaderMap::new(), &sub_body);
     let sub_resolved = gateway_proto::session_identity::resolve_scheduler_session_identity(
         &gateway_proto::session_identity::SessionIdentityInput {
             request_id: "req-sub-explicit-parent",

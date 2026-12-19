@@ -1923,7 +1923,7 @@ fn extract_gemini_cli_session(headers: &HeaderMap, eff: &Value) -> Option<Compac
 
 /// Extract sanitized direct caller session ID (`metadata.user_id` -> headers -> body -> metadata ->
 /// `client_metadata` -> `x-codex-window-id`), used for both Tier 1 routing and audit logging.
-fn extract_direct_caller_session(
+pub fn extract_direct_caller_session(
     explicit_metadata_session_id: &str,
     headers: &HeaderMap,
     eff: &Value,

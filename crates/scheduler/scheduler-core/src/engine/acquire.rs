@@ -95,9 +95,36 @@ impl SchedulerEngine {
         Ok(Some(hit.response.clone()))
     }
 
+    pub(super) fn verified_parent(
+        &self,
+        req: &AcquireRequest,
+        pool: &PoolConfig,
+        now: u64,
+    ) -> Option<ScopedSessionKey> {
+        let parent = req.parent_session_id.as_deref()?;
+        if parent.is_empty() || parent == req.session_id {
+            return None;
+        }
+        let key = ScopedSessionKey::for_api_key(
+            &pool.id,
+            req.model_family,
+            &req.api_key_scope.api_key_id,
+            parent,
+        );
+        if self.leases.iter().any(|lease| {
+            lease.session_key == key && !lease.is_ephemeral_probe && lease.expires_at_ms > now
+        }) {
+            return Some(key);
+        }
+        let retained = self.session_sticks.get(&key).is_some_and(|stick| {
+            pool.session_sticky_enabled && stick.is_primary && stick.expires_at_ms > now
+        });
+        retained.then_some(key)
+    }
+
     async fn acquire_inner(
         &self,
-        req: AcquireRequest,
+        mut req: AcquireRequest,
         dry_run: bool,
         explicit_deadline: Option<tokio::time::Instant>,
     ) -> Result<AcquireResponse, ScheduleError> {
@@ -123,6 +150,10 @@ impl SchedulerEngine {
             ),
             _ => (origin_pool, false),
         };
+
+        req.parent_session_id = self
+            .verified_parent(&req, start_pool, self.now_ms())
+            .map(|key| key.session_id);
 
         // 2. Admin diagnostic pin_node_key bypass (strictly requires is_admin_diagnostic=true).
         if let Some(pin_key) = req.pin_node_key.as_deref().filter(|s| !s.is_empty()) {

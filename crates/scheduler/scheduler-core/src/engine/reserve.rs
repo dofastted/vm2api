@@ -203,18 +203,8 @@ impl SchedulerEngine {
             None
         };
 
-        let parent_key = req
-            .parent_session_id
-            .as_deref()
-            .filter(|s| !s.is_empty() && *s != req.session_id.as_str())
-            .map(|pid| {
-                ScopedSessionKey::for_api_key(
-                    &pool.id,
-                    req.model_family,
-                    &req.api_key_scope.api_key_id,
-                    pid,
-                )
-            });
+        // A fallback pool has its own caller namespace. Recheck before charging a child.
+        let parent_key = self.verified_parent(req, pool, now);
 
         // Claim the pool-level probeOne throttle slot BEFORE taking `NodeMutable` (zero nested
         // locks). Automatically rolls back via `Drop` if node/daily reservation fails below.

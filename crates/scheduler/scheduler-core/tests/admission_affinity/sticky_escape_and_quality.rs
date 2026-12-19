@@ -964,6 +964,16 @@ pub(crate) async fn sticky_escape_reserves_probe_budget_slot_for_home_fallback()
     )
     .await;
 
+    eng.acquire(base_req(
+        "root-r7-r8",
+        "p_r7_r8",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "parent-r7-r8",
+        None,
+    ))
+    .await
+    .unwrap();
     let mut turn2 = base_req(
         "s-r7-r8-t2",
         "p_r7_r8",

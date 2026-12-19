@@ -1174,8 +1174,16 @@ impl FailoverRunner {
         let inbound_body_json: &Value = inbound_body_json_arc.as_deref().unwrap_or(&Value::Null);
         let caller_identity = (ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages)
             .then(|| Arc::new(CcIdentity::capture(inbound_body_json, &ctx.headers)));
-        let inbound_parent_session_id =
-            extract_inbound_parent_session_id(&ctx.headers, inbound_body_json);
+        let protocol = ctx.endpoint_kind.wire_protocol();
+        let inbound_parent_session_id = match protocol {
+            WireProtocol::Anthropic if !facts.client_origin.is_verified_official_cc() => None,
+            _ => extract_inbound_parent_session_id(
+                &ctx.headers,
+                inbound_body_json,
+                protocol,
+                facts.session_key.as_deref().unwrap_or_default(),
+            ),
+        };
         let is_anthropic_count_tokens =
             ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
         let machine_id = machine_id.or_else(|| effective_device_id.clone());

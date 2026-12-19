@@ -1,4 +1,5 @@
 use super::*;
+mod seats;
 use compact_str::CompactString;
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, BackendNodeConfig, BootstrapRequest, ConfigSnapshot, DrainRequest,
@@ -1283,6 +1284,11 @@ async fn child_sticky_survives_restart_without_a_separate_seat() {
         ..Default::default()
     };
     engine.bootstrap(boot.clone());
+    // A child must have a live parent. Leave the root uncommitted so only the child persists.
+    let mut root = minimal_acquire_req("p", "claude-sonnet-4-6");
+    root.session_id = "root".into();
+    root.request_id = "root".into();
+    engine.acquire(root).await.unwrap();
     let mut child = minimal_acquire_req("p", "claude-sonnet-4-6");
     child.parent_session_id = Some("root".into());
     let lease = engine.acquire(child).await.unwrap();

@@ -2349,10 +2349,10 @@ mod codex_credits_tests {
     fn codex_seat_limits_survive_list_vms_and_snapshot() {
         let routing = json!({"pool":{"max_primary_sessions":3,"max_subagents_per_session":2}});
         let vm = json!({"id":"cx-seat", "platform":"openai", "codex_kernel":true,
-            "status":"running", "policy":{
-                "maxPrimarySessionsOverride":true, "maxPrimarySessions":1,
-                "maxSubagentsPerSessionOverride":true, "maxSubagentsPerSession":0
-            }});
+        "status":"running", "policy":{
+            "maxPrimarySessionsOverride":true, "maxPrimarySessions":1,
+            "maxSubagentsPerSessionOverride":true, "maxSubagentsPerSession":0
+        }});
         let input = crate::TopologyInput {
             vms: crate::list_vms(&[vm], &routing, 1_800_000_000_000.0),
             routing,
