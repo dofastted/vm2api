@@ -397,6 +397,44 @@ impl SlotIdentitiesRepo {
         Ok(committed(self.get(slot_id).await?, &["slot_identities"]))
     }
 
+    /// [`Self::update_metadata`] for many slots in one statement, touching only rows whose
+    /// `email` / `display_name` actually change (`None` keeps the stored value). Returns the
+    /// number of rows written: 0 when everything already matches.
+    pub async fn sync_metadata_many(
+        &self,
+        rows: &[(String, Option<String>, Option<String>)],
+    ) -> Result<Committed<u64>> {
+        let mut ids: Vec<String> = Vec::new();
+        let mut emails: Vec<Option<String>> = Vec::new();
+        let mut names: Vec<Option<String>> = Vec::new();
+        for (id, email, name) in rows {
+            let email = email.as_deref().and_then(|e| clean_str(Some(e)));
+            let name = name.as_deref().and_then(|n| clean_str(Some(n)));
+            if id.is_empty() || (email.is_none() && name.is_none()) || ids.contains(id) {
+                continue;
+            }
+            ids.push(id.clone());
+            emails.push(email);
+            names.push(name);
+        }
+        if ids.is_empty() {
+            return Ok(Committed::new(0, super::Invalidation::none()));
+        }
+        let c = self.store.db().write().await?;
+        let n = c
+            .execute(
+                "UPDATE slot_identities s SET email = COALESCE(v.email, s.email), \
+                 display_name = COALESCE(v.display_name, s.display_name), updated_at = $4 \
+                 FROM unnest($1::text[], $2::text[], $3::text[]) AS v(slot_id, email, display_name) \
+                 WHERE s.slot_id = v.slot_id \
+                 AND (s.email IS DISTINCT FROM COALESCE(v.email, s.email) \
+                   OR s.display_name IS DISTINCT FROM COALESCE(v.display_name, s.display_name))",
+                &[&ids, &emails, &names, &self.store.now_iso()],
+            )
+            .await?;
+        Ok(committed_if(n, n > 0, &["slot_identities"]))
+    }
+
     /// `markInactive(slotId, nowIso)`.
     pub async fn mark_inactive(
         &self,

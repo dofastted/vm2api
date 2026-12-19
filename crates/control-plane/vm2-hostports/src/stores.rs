@@ -642,6 +642,9 @@ impl vm2_gemini_admin::collab::SupplierTags for GeminiSupplierTags {
     fn get(&self, env_id: &str) -> Option<Value> {
         self.0.get("gemini", env_id)
     }
+    fn map(&self) -> std::collections::HashMap<String, Value> {
+        self.0.map_for("gemini").into_iter().collect()
+    }
     fn set(&self, env_id: &str, tag: Option<&Value>) -> Option<Value> {
         match tag {
             Some(t) => self.0.set("gemini", env_id, t),

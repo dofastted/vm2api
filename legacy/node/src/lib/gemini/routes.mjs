@@ -4167,6 +4167,23 @@ export function createGeminiPanelHandler({
     }
     return { restriction: null, circuit: null, liveUnschedulable: null, modelCooldowns, liveNode: live }
   }
+  // Overlay stamp of a live node without its countdowns: `cooldown_left_ms` moves every
+  // millisecond while a node cools down (the absolute `cooldown_until_ms` stays put), so stamping it
+  // re-rendered the whole inventory and changed its ETag on every poll.
+  const stampLiveNode = (live) => {
+    if (!live || typeof live !== 'object') return live
+    const { cooldown_left_ms: _left, model_cooldowns: mcs, ...rest } = live
+    return {
+      ...rest,
+      model_cooldowns: Array.isArray(mcs)
+        ? mcs.map((m) => {
+            if (!m || typeof m !== 'object') return m
+            const { cooldown_left_ms: _l, ...kept } = m
+            return kept
+          })
+        : mcs,
+    }
+  }
   const liveInflightOf = (envId, liveNode = null) => {
     const nodeInf = geminiScheduler?.inflightOf ? geminiScheduler.inflightOf(envId) : null
     return resolveLiveInflight(nodeInf, null, liveNode)
@@ -4864,7 +4881,7 @@ export function createGeminiPanelHandler({
               runtimeState?.restriction ?? null,
               runtimeState?.circuit ?? null,
               runtimeState?.liveUnschedulable ?? null,
-              runtimeState?.liveNode ?? null,
+              stampLiveNode(runtimeState?.liveNode ?? null),
             ]
             items.push(row)
             rows.set(id, JSON.stringify(row))
