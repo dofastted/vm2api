@@ -16,7 +16,7 @@ use scheduler_proto::{
     TransientBanCause,
 };
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const FLAG_KERNEL_BUSY: u16 = 1 << 0;
@@ -407,6 +407,11 @@ pub struct NodeMutable {
     pub active_subagents: HashMap<ScopedSessionKey, u32>,
     /// Sticky execution seats held across turns until idle TTL expiry (evictable via LRU when full).
     pub held_seats: HashMap<ScopedSessionKey, HeldSeatEntry>,
+    // Expiry includes temporarily active roots. LRU only indexes evictable seats.
+    pub held_expiry: BTreeSet<(u64, ScopedSessionKey)>,
+    pub idle_lru: BTreeSet<(u64, u64, ScopedSessionKey)>,
+    pub idle_primary: u32,
+    pub online_roots: u32,
     pub rpm_ring: VecDeque<u64>,
     /// Bounded top-4 most recent distinct sticky sessions on this node (for O(1) idle-first check).
     pub recent_sessions: SmallVec<[RecentStickSlot; 4]>,
@@ -552,6 +557,10 @@ impl Default for NodeMutable {
             active_primary_sessions: HashMap::new(),
             active_subagents: HashMap::new(),
             held_seats: HashMap::new(),
+            held_expiry: BTreeSet::new(),
+            idle_lru: BTreeSet::new(),
+            idle_primary: 0,
+            online_roots: 0,
             rpm_ring: VecDeque::new(),
             recent_sessions: SmallVec::new(),
             codex_recent_sessions: HashMap::new(),
@@ -1383,12 +1392,59 @@ impl NodeMutable {
     }
 
     pub fn prune_expired_held_seats(&mut self, now_ms: u64) -> bool {
-        let before = self.held_seats.len();
-        if before == 0 {
-            return false;
+        let mut changed = false;
+        while let Some((expiry, key)) = self.held_expiry.first() {
+            if *expiry > now_ms {
+                break;
+            }
+            let key = key.clone();
+            self.remove_held_seat(&key);
+            changed = true;
         }
-        self.held_seats.retain(|_, h| h.held_until_ms > now_ms);
-        self.held_seats.len() != before
+        changed
+    }
+
+    fn set_idle(&mut self, key: &ScopedSessionKey, idle: bool) {
+        let Some(seat) = self.held_seats.get(key) else {
+            return;
+        };
+        let entry = (seat.last_seen_ms, seat.held_until_ms, key.clone());
+        if idle {
+            if self.idle_lru.insert(entry) && seat.is_primary {
+                self.idle_primary += 1;
+            }
+        } else if self.idle_lru.remove(&entry) && seat.is_primary {
+            self.idle_primary -= 1;
+        }
+    }
+
+    // Called before adding a turn and after removing it, while holding the node lock.
+    pub(crate) fn begin_root_turn(&mut self, root: &ScopedSessionKey) {
+        if !self.has_online_root(root) {
+            self.online_roots += 1;
+            self.set_idle(root, false);
+        }
+    }
+
+    pub(crate) fn end_root_turn(&mut self, root: &ScopedSessionKey) {
+        if !self.has_online_root(root) {
+            self.online_roots -= 1;
+            self.set_idle(root, true);
+        }
+    }
+
+    pub(crate) fn rebuild_held_indexes(&mut self) {
+        self.held_expiry.clear();
+        self.idle_lru.clear();
+        self.idle_primary = 0;
+        for (key, seat) in &self.held_seats {
+            self.held_expiry.insert((seat.held_until_ms, key.clone()));
+            if !self.has_online_root(key) {
+                self.idle_lru
+                    .insert((seat.last_seen_ms, seat.held_until_ms, key.clone()));
+                self.idle_primary += u32::from(seat.is_primary);
+            }
+        }
     }
 
     pub fn prune_expired_codex_recent_sessions(&mut self, now_ms: u64) -> bool {
@@ -1413,22 +1469,33 @@ impl NodeMutable {
         }
         self.prune_expired_held_seats(now_ms);
         let held_until_ms = now_ms.saturating_add(hold_ttl_ms);
-        self.held_seats
-            .entry(session_key)
-            .and_modify(|h| {
-                h.last_seen_ms = h.last_seen_ms.max(now_ms);
-                h.held_until_ms = h.held_until_ms.max(held_until_ms);
-                h.is_primary = h.is_primary || is_primary;
-            })
-            .or_insert(HeldSeatEntry {
-                last_seen_ms: now_ms,
-                held_until_ms,
-                is_primary,
-            });
+        let mut seat = HeldSeatEntry {
+            last_seen_ms: now_ms,
+            held_until_ms,
+            is_primary,
+        };
+        if let Some(previous) = self.held_seats.get(&session_key) {
+            seat.last_seen_ms = seat.last_seen_ms.max(previous.last_seen_ms);
+            seat.held_until_ms = seat.held_until_ms.max(previous.held_until_ms);
+            seat.is_primary |= previous.is_primary;
+            self.remove_held_seat(&session_key);
+        }
+        self.held_expiry
+            .insert((seat.held_until_ms, session_key.clone()));
+        self.held_seats.insert(session_key.clone(), seat);
+        if !self.has_online_root(&session_key) {
+            self.set_idle(&session_key, true);
+        }
     }
 
     pub fn remove_held_seat(&mut self, session_key: &ScopedSessionKey) -> bool {
-        self.held_seats.remove(session_key).is_some()
+        self.set_idle(session_key, false);
+        let Some(seat) = self.held_seats.remove(session_key) else {
+            return false;
+        };
+        self.held_expiry
+            .remove(&(seat.held_until_ms, session_key.clone()));
+        true
     }
 
     pub fn has_online_root(&self, key: &ScopedSessionKey) -> bool {
@@ -1443,50 +1510,47 @@ impl NodeMutable {
                 .is_some_and(|h| h.held_until_ms > now_ms)
     }
 
-    // Children can outlive their parent request, or start before its first byte.
-    // The two maps already group all running turns by root, including that gap.
     pub fn online_root_count(&self) -> u32 {
-        let children_only = self
-            .active_subagents
-            .keys()
-            .filter(|pk| !self.active_primary_sessions.contains_key(*pk))
-            .count();
-        (self.active_primary_sessions.len() + children_only) as u32
+        self.online_roots
+    }
+
+    // Dry-run reads cannot prune. Only visit the expired prefix in that case.
+    fn expired_idle_count(&self, now_ms: u64, primary_only: bool) -> u32 {
+        self.held_expiry
+            .iter()
+            .take_while(|(expiry, _)| *expiry <= now_ms)
+            .filter(|(_, key)| {
+                !self.has_online_root(key) && (!primary_only || self.held_seats[key].is_primary)
+            })
+            .count() as u32
     }
 
     pub fn occupied_seat_count_at(&self, now_ms: u64) -> u32 {
-        let mut total = self.online_root_count();
-        for (sk, h) in &self.held_seats {
-            if h.held_until_ms > now_ms && !self.has_online_root(sk) {
-                total = total.saturating_add(1);
-            }
-        }
-        total
+        self.online_roots + self.idle_lru.len() as u32 - self.expired_idle_count(now_ms, false)
     }
 
     pub fn occupied_primary_seat_count_at(&self, now_ms: u64) -> u32 {
-        let mut total = self.online_root_count();
-        for (sk, h) in &self.held_seats {
-            if h.is_primary && h.held_until_ms > now_ms && !self.has_online_root(sk) {
-                total = total.saturating_add(1);
-            }
-        }
-        total
+        self.online_roots + self.idle_primary - self.expired_idle_count(now_ms, true)
     }
 
     pub fn oldest_idle_held_last_seen_ms(&self, now_ms: u64) -> u64 {
-        self.held_seats
+        self.idle_lru
             .iter()
-            .filter(|(sk, h)| h.held_until_ms > now_ms && !self.has_online_root(sk))
-            .map(|(_, h)| h.last_seen_ms)
-            .min()
-            .unwrap_or(0)
+            .find(|(_, end, _)| *end > now_ms)
+            .map_or(0, |entry| entry.0)
+    }
+
+    fn oldest_idle_key(&self, now_ms: u64, primary_only: bool) -> Option<&ScopedSessionKey> {
+        self.idle_lru
+            .iter()
+            .find(|(_, end, key)| {
+                *end > now_ms && (!primary_only || self.held_seats[key].is_primary)
+            })
+            .map(|entry| &entry.2)
     }
 
     pub fn has_evictable_idle_held_seat(&self, now_ms: u64, primary_only: bool) -> bool {
-        self.held_seats.iter().any(|(sk, h)| {
-            h.held_until_ms > now_ms && !self.has_online_root(sk) && (!primary_only || h.is_primary)
-        })
+        self.oldest_idle_key(now_ms, primary_only).is_some()
     }
 
     pub fn evict_oldest_idle_held_seat(
@@ -1494,48 +1558,16 @@ impl NodeMutable {
         now_ms: u64,
         primary_only: bool,
     ) -> Option<ScopedSessionKey> {
-        let victim = self
-            .held_seats
-            .iter()
-            .filter(|(sk, h)| {
-                h.held_until_ms > now_ms
-                    && !self.has_online_root(sk)
-                    && (!primary_only || h.is_primary)
-            })
-            .min_by(|(ka, ha), (kb, hb)| {
-                ha.last_seen_ms
-                    .cmp(&hb.last_seen_ms)
-                    .then_with(|| ha.held_until_ms.cmp(&hb.held_until_ms))
-                    .then_with(|| ka.session_id.cmp(&kb.session_id))
-            })
-            .map(|(k, _)| k.clone())?;
-        self.held_seats.remove(&victim);
+        let victim = self.oldest_idle_key(now_ms, primary_only)?.clone();
+        self.remove_held_seat(&victim);
         Some(victim)
     }
 
     fn held_seat_summary_unpruned(&self) -> (u32, u64, u64) {
-        let mut total = self.online_root_count();
-        let mut oldest_idle = u64::MAX;
-        let mut earliest_exp = u64::MAX;
-        for (sk, h) in &self.held_seats {
-            earliest_exp = earliest_exp.min(h.held_until_ms);
-            if !self.has_online_root(sk) {
-                total = total.saturating_add(1);
-                oldest_idle = oldest_idle.min(h.last_seen_ms);
-            }
-        }
         (
-            total,
-            if oldest_idle == u64::MAX {
-                0
-            } else {
-                oldest_idle
-            },
-            if earliest_exp == u64::MAX {
-                0
-            } else {
-                earliest_exp
-            },
+            self.online_roots + self.idle_lru.len() as u32,
+            self.idle_lru.first().map_or(0, |entry| entry.0),
+            self.held_expiry.first().map_or(0, |entry| entry.0),
         )
     }
 

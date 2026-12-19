@@ -987,6 +987,7 @@ impl SchedulerEngine {
                     }
                     keep
                 });
+                st.rebuild_held_indexes();
                 st.codex_recent_sessions
                     .retain(|key, seat| trim(key, seat, false));
                 st.sync_fast(&rt.fast);

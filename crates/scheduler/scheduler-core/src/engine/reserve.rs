@@ -449,6 +449,7 @@ impl SchedulerEngine {
                 // Q1 = B: claim the single half-open probe atomically with the reservation.
                 st.note_reserved_for_transient_ban(&id, now);
                 if !req.is_ephemeral_probe {
+                    st.begin_root_turn(parent_key.as_ref().unwrap_or(session_key));
                     *st.active_sessions.entry(session_key.clone()).or_insert(0) += 1;
                     if let Some(mid) = req.machine_id.as_deref().filter(|s| !s.is_empty()) {
                         st.active_session_machines
@@ -633,6 +634,7 @@ impl SchedulerEngine {
                     *cnt -= 1;
                 }
             }
+            st.end_root_turn(parent_session_key.unwrap_or(session_key));
         }
         st.sync_fast(&rt.fast);
         drop(st);

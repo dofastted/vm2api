@@ -463,3 +463,43 @@ async fn cross_vm_gate_ticket_is_counted_once() {
     }
     assert_eq!(queued(), 0);
 }
+
+#[tokio::test]
+async fn codex_unlimited_window_counts_and_expires_300_sessions() {
+    let clock = Arc::new(crate::ManualClock::new(1_800_000_000_000));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let mut cfg = boot(0);
+    let pool = &mut cfg.config_snapshot.pools[0];
+    pool.provider_scope = ProviderScope::Openai;
+    pool.main_pool = Some(MainPoolKind::Openai);
+    pool.unbound_idle_first_window_seconds = 300;
+    pool.session_ttl_seconds = 600;
+    pool.members[0].node_type = NodeType::CodexVm;
+    pool.members[0].node_key = "codex_vm:A".into();
+    let node = &mut cfg.config_snapshot.nodes[0];
+    node.node_type = NodeType::CodexVm;
+    node.provider = Provider::Openai;
+    node.protocol = Some("openai".into());
+    node.node_key = "codex_vm:A".into();
+    node.capacity.max_primary_sessions = None;
+    engine.bootstrap(cfg);
+    let started = std::time::Instant::now();
+    for id in 0..300 {
+        let mut req = request("A", &format!("session-{id}"), None);
+        req.model = "gpt-5.4".into();
+        req.model_family = ModelFamily::Openai;
+        req.protocol = "openai".into();
+        req.session_id_source = Some("explicit".into());
+        turn(&engine, req, ReleaseOutcome::Ok).await;
+        clock.advance_ms(1);
+    }
+    eprintln!("300 Codex turns: {:?}", started.elapsed());
+    let node = &engine.live_snapshot().nodes[0];
+    assert_eq!((node.online_sessions, node.held_sessions), (0, 300));
+    clock.advance_ms(299_750);
+    engine.reap_expired();
+    assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 249);
+    clock.advance_ms(250);
+    engine.reap_expired();
+    assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 0);
+}
