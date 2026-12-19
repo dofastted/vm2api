@@ -355,7 +355,7 @@ export function vmSessionOccupancy(vm: Vm): VmSessionOccupancy | null {
   if (isCodexVm(vm)) {
     const used = Number(vm.sessions?.active ?? vm.session_active ?? 0) || 0
     const rawMax =
-      Number(vm.sessions?.max ?? vm.session_max ?? vm.max_sessions ?? 0) || 0
+      Number(vm.sessions?.max ?? vm.session_max ?? vm.max_sessions ?? vm.seats_max ?? 0) || 0
     const max = rawMax > 0 ? rawMax : null
     const sessions = Array.isArray(vm.sessions?.items) ? vm.sessions.items : []
     return {
