@@ -50,6 +50,9 @@ enum Event {
     TwoStreams,
     /// The first of those streams later reports only 7d; its event carries the stale 5h = 30.
     StreamWeekly,
+    /// The same stream then reports only a new 5h reset (`window_minutes` + `reset_at`, no
+    /// utilization). Its event carries the stream's stale 5h = 30 without sampling it again.
+    StreamReset,
     Passive,
     Opening,
     TiedPassive,
@@ -227,6 +230,18 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
                 );
                 values[1] = Some(42);
                 values[3] = Some(reset * 1000);
+                stream = Some(first);
+                flush_test_frames(&engine, pg, &mut row, drain(&mut rx)).await;
+            }
+            StreamReset => {
+                let reset = now / 1000 + 4200;
+                let mut first = stream.take().expect("TwoStreams opened the stream");
+                stream_frame(
+                    &mut first,
+                    json!({"primary": {"window_minutes": 300, "reset_at": reset}}),
+                );
+                values[2] = Some(reset * 1000);
+                stream = Some(first);
                 flush_test_frames(&engine, pg, &mut row, drain(&mut rx)).await;
             }
             Passive | TiedPassive | TiedCreditFrame | Reset | Custom | Limited | OldFrame => {
@@ -454,7 +469,14 @@ async fn run(seed: u64, events: &[Event], pg: Option<&vm2_store::Store>) {
         }
         let passive = matches!(
             event,
-            Passive | TiedPassive | TiedCreditFrame | Reset | Custom | TwoStreams | StreamWeekly
+            Passive
+                | TiedPassive
+                | TiedCreditFrame
+                | Reset
+                | Custom
+                | TwoStreams
+                | StreamWeekly
+                | StreamReset
         );
         tenure_writes |= !matches!(
             event,
@@ -711,6 +733,19 @@ async fn review_promotion_credit() {
             Promotion,
             Restart,
         ],
+        database().await.as_ref(),
+    )
+    .await;
+}
+
+/// #4680 review P1-1 (`extra4680_partial`): after the two same-ms streams and the 7d-only frame,
+/// the first stream reports only a new 5h reset. Its 5h utilization was not sampled again.
+#[tokio::test]
+async fn extra4680_partial() {
+    let _guard = PG_SLOT.lock().await;
+    run(
+        10011,
+        &[TwoStreams, StreamWeekly, StreamReset, Restart, Promotion],
         database().await.as_ref(),
     )
     .await;
@@ -1102,7 +1137,7 @@ async fn deterministic_quota_interleavings() {
             events.extend_from_slice(&block[..split]);
             events.extend([Opening, TiedPassive, Tick, TiedProbe]);
             events.extend([SwitchParked, Passive]);
-            events.extend([TwoStreams, StreamWeekly]);
+            events.extend([TwoStreams, StreamWeekly, StreamReset]);
             events.extend([
                 Gate,
                 FutureSample(0, true),

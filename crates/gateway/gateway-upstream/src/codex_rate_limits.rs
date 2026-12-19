@@ -390,13 +390,18 @@ impl CodexRateLimitTap {
         };
         let mut delta = snapshot.clone();
         self.merged.merge(snapshot);
-        // Only the fields in this frame were sampled now. Recover a partial window's
-        // identity and reset without re-dating its sibling or an earlier credits reading.
-        if delta.primary.is_some() {
-            delta.primary = self.merged.primary;
-        }
-        if delta.secondary.is_some() {
-            delta.secondary = self.merged.secondary;
+        // Only the fields in this frame were sampled now. A partial window recovers its
+        // identity (the length) from the turn, never an earlier utilization or reset: those
+        // keep their own sample time in the merged reading (#4680 review P1-1).
+        for (frame, merged) in [
+            (&mut delta.primary, self.merged.primary),
+            (&mut delta.secondary, self.merged.secondary),
+        ] {
+            if let Some(w) = frame.as_mut() {
+                w.window_minutes = w
+                    .window_minutes
+                    .or(merged.and_then(|m| m.window_minutes));
+            }
         }
         (self.on_update)(&delta.to_headers(), &self.merged.to_headers());
     }

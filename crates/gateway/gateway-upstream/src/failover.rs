@@ -519,7 +519,8 @@ impl FailoverRunner {
         let vm_id = vm_id.to_owned();
         let sink = Arc::clone(&cell);
         let account = codex_node_account_key(&engine, &vm_id);
-        let mut sampled = [None; 3];
+        // Per field (`QuotaField` order): when the stream last sampled it.
+        let mut sampled = [None; 5];
         let tap = CodexRateLimitTap::with_delta(Box::new(move |headers, merged| {
             if account != codex_node_account_key(&engine, &vm_id) {
                 return;
@@ -542,40 +543,33 @@ impl FailoverRunner {
                 )
             {
                 // The write-behind event includes the whole turn so a dropped earlier event
-                // does not lose a window. Only the delta advances its sampling clock, and only
-                // the delta's fields (what the node just took) can win a same-ms tie in PG.
+                // does not lose a window. Only the fields the delta carries (what the node just
+                // took) advance their own sampling clock and can win a same-ms tie in PG; a
+                // utilization and a reset of the same window are dated independently.
                 let delta = crate::quota_headers::parse_codex_ratelimit_headers(headers, now_ms)
                     .unwrap_or_default();
-                let mut fresh = [false; 5];
-                for (i, (id, present)) in [
-                    (
-                        "5h",
-                        delta.quota_util_5h_pct.is_some() || delta.quota_reset_5h_at_ms.is_some(),
-                    ),
-                    (
-                        "7d",
-                        delta.quota_util_7d_pct.is_some() || delta.quota_reset_7d_at_ms.is_some(),
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
-                {
+                let credits = crate::quota_headers::parse_codex_credits_headers(headers, now_ms);
+                let present = [
+                    delta.quota_util_5h_pct.is_some(),
+                    delta.quota_util_7d_pct.is_some(),
+                    credits.is_some(),
+                    delta.quota_reset_5h_at_ms.is_some(),
+                    delta.quota_reset_7d_at_ms.is_some(),
+                ];
+                for (i, present) in present.into_iter().enumerate() {
                     if present {
                         sampled[i] = Some(now_ms);
-                        // A window's reset is dated by the window's own time here.
-                        fresh[i] = true;
-                        fresh[i + 3] = true;
-                    }
-                    if let Some(at) = sampled[i] {
-                        ev.extra_patch
-                            .insert(format!("codex_{id}_sampled_at"), serde_json::json!(at));
                     }
                 }
-                if crate::quota_headers::parse_codex_credits_headers(headers, now_ms).is_some() {
-                    sampled[2] = Some(now_ms);
-                    fresh[2] = true;
+                for (id, used, reset) in [("5h", 0, 3), ("7d", 1, 4)] {
+                    for (suffix, i) in [("sampled_at", used), ("reset_sampled_at", reset)] {
+                        if let Some(at) = sampled[i] {
+                            ev.extra_patch
+                                .insert(format!("codex_{id}_{suffix}"), serde_json::json!(at));
+                        }
+                    }
                 }
-                ev.carried = fresh.map(|f| !f);
+                ev.carried = present.map(|p| !p);
                 if let (Some(c), Some(at)) = (&mut ev.credits, sampled[2]) {
                     c.fetched_at_ms = at;
                 }
