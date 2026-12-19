@@ -13,7 +13,7 @@
 
 use crate::jscompat_local::{random_bytes, truthy};
 use crate::security::{PANEL_TOKEN_PREFIX, hash_key};
-use crate::store::{SessionBackend, SessionRow, StoreError, UserStore};
+use crate::store::{SessionBackend, SessionRow, SessionUserLookup, StoreError, UserStore};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -34,6 +34,13 @@ pub struct SessionEntry {
     pub buyer: Option<Value>,
     pub exp: i64,
     pub user_id: Option<String>,
+}
+
+/// Verified session paired with the optional joined user subject from the backend read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerifiedSession {
+    pub session: SessionEntry,
+    pub subject: SessionUserLookup,
 }
 
 impl SessionEntry {
@@ -212,9 +219,15 @@ impl SessionService {
         self.maybe_prune(now).await;
     }
 
-    async fn resolve_role(&self, entry: &mut SessionEntry) {
+    async fn resolve_role(&self, entry: &mut SessionEntry, subject: &SessionUserLookup) {
         if entry.role.is_none() {
-            entry.role = self.lookup_role(&entry.user).await;
+            entry.role = match subject {
+                SessionUserLookup::Loaded(Some(rec)) if !rec.role.is_empty() => {
+                    Some(rec.role.clone())
+                }
+                SessionUserLookup::Loaded(_) => None,
+                SessionUserLookup::NotLoaded => self.lookup_role(&entry.user).await,
+            };
         }
         if entry.role.is_none() {
             let admin = !self.admin_username.is_empty() && entry.user == self.admin_username;
@@ -224,14 +237,28 @@ impl SessionService {
 
     /// `verifyPanelSessionAsync(token)`.
     pub async fn verify(&self, token: &str, now: i64) -> Option<SessionEntry> {
+        self.verify_with_subject(token, now)
+            .await
+            .ok()
+            .flatten()
+            .map(|v| v.session)
+    }
+
+    /// `verifyPanelSessionAsync(token)` returning any joined user subject from the same PG read
+    /// and surfacing backend outages (`Err`) distinctly from missing sessions (`Ok(None)`).
+    pub async fn verify_with_subject(
+        &self,
+        token: &str,
+        now: i64,
+    ) -> Result<Option<VerifiedSession>, StoreError> {
         if !token.starts_with(PANEL_TOKEN_PREFIX) {
-            return None;
+            return Ok(None);
         }
         let hash = hash_key(token);
         {
             let mut neg = self.neg_cache.lock();
             match neg.get(&hash).copied() {
-                Some(exp) if now < exp => return None,
+                Some(exp) if now < exp => return Ok(None),
                 Some(_) => {
                     neg.remove(&hash);
                 }
@@ -239,21 +266,20 @@ impl SessionService {
             }
         }
         let mut from_fallback = false;
-        let read = self.backend.read(&hash).await;
-        let pg_ok = read.is_ok();
-        let mut entry = match read {
-            Ok(Some(row)) => {
-                if now > row.exp_ms {
-                    let user = row.username.clone();
+        let read = self.backend.read_with_subject(&hash).await;
+        let (mut entry, mut subject, read_err) = match read {
+            Ok(Some(sws)) => {
+                if now > sws.session.exp_ms {
+                    let user = sws.session.username.clone();
                     self.revoke_hash(&hash, Some(&user)).await;
-                    return None;
+                    return Ok(None);
                 }
-                Some(from_row(row))
+                (Some(from_row(sws.session)), sws.subject, None)
             }
-            Ok(None) => None,
+            Ok(None) => (None, SessionUserLookup::NotLoaded, None),
             Err(e) => {
                 tracing::warn!(error = %e, "panel session pg read degraded");
-                None
+                (None, SessionUserLookup::NotLoaded, Some(e))
             }
         };
         if entry.is_none() {
@@ -261,6 +287,7 @@ impl SessionService {
             match fb {
                 Some(e) if now <= e.exp => {
                     entry = Some(e);
+                    subject = SessionUserLookup::NotLoaded;
                     from_fallback = true;
                 }
                 Some(_) => {
@@ -270,22 +297,23 @@ impl SessionService {
             }
         }
         let Some(mut entry) = entry else {
-            if pg_ok {
-                let mut neg = self.neg_cache.lock();
+            if let Some(err) = read_err {
+                return Err(err);
+            }
+            let mut neg = self.neg_cache.lock();
+            if neg.len() >= MAX_CACHE_ENTRIES {
+                neg.retain(|_, exp| *exp > now);
                 if neg.len() >= MAX_CACHE_ENTRIES {
-                    neg.retain(|_, exp| *exp > now);
-                    if neg.len() >= MAX_CACHE_ENTRIES {
-                        if let Some(k) = neg.keys().next().cloned() {
-                            neg.remove(&k);
-                        }
+                    if let Some(k) = neg.keys().next().cloned() {
+                        neg.remove(&k);
                     }
                 }
-                neg.insert(hash, now + NEG_CACHE_TTL_MS);
             }
-            return None;
+            neg.insert(hash, now + NEG_CACHE_TTL_MS);
+            return Ok(None);
         };
         self.neg_cache.lock().remove(&hash);
-        self.resolve_role(&mut entry).await;
+        self.resolve_role(&mut entry, &subject).await;
         let remaining = entry.exp - now;
         let renewed = remaining > 0 && remaining < SESSION_TTL_MS / 2;
         if renewed {
@@ -303,13 +331,29 @@ impl SessionService {
             }
         }
         self.maybe_prune(now).await;
-        Some(entry)
+        Ok(Some(VerifiedSession {
+            session: entry,
+            subject,
+        }))
     }
 
     /// Read-only session verification for background/long-lived streams (e.g. SSE re-checks).
     /// Unlike [`Self::verify`], this NEVER performs sliding renewal, NEVER writes/prunes PG, and
     /// NEVER mutates `neg_cache` or `fallback`.
     pub async fn verify_readonly(&self, token: &str, now: i64) -> Option<SessionEntry> {
+        self.verify_readonly_with_subject(token, now)
+            .await
+            .map(|v| v.session)
+    }
+
+    /// Read-only counterpart of [`Self::verify_with_subject`]: reuses the backend's single-query
+    /// `read_with_subject` LEFT JOIN to return both [`SessionEntry`] and [`SessionUserLookup`]
+    /// without sliding renewal, PG writes/prunes, or cache mutation.
+    pub async fn verify_readonly_with_subject(
+        &self,
+        token: &str,
+        now: i64,
+    ) -> Option<VerifiedSession> {
         if !token.starts_with(PANEL_TOKEN_PREFIX) {
             return None;
         }
@@ -323,17 +367,17 @@ impl SessionService {
         {
             return None;
         }
-        let mut entry = match self.backend.read(&hash).await {
-            Ok(Some(row)) => {
-                if now > row.exp_ms {
+        let (mut entry, mut subject) = match self.backend.read_with_subject(&hash).await {
+            Ok(Some(sws)) => {
+                if now > sws.session.exp_ms {
                     return None;
                 }
-                Some(from_row(row))
+                (Some(from_row(sws.session)), sws.subject)
             }
-            Ok(None) => None,
+            Ok(None) => (None, SessionUserLookup::NotLoaded),
             Err(e) => {
                 tracing::warn!(error = %e, "panel session pg read degraded (readonly)");
-                None
+                (None, SessionUserLookup::NotLoaded)
             }
         };
         if entry.is_none() {
@@ -343,10 +387,14 @@ impl SessionService {
                 .get(&hash)
                 .cloned()
                 .filter(|e| now <= e.exp);
+            subject = SessionUserLookup::NotLoaded;
         }
         let mut entry = entry?;
-        self.resolve_role(&mut entry).await;
-        Some(entry)
+        self.resolve_role(&mut entry, &subject).await;
+        Some(VerifiedSession {
+            session: entry,
+            subject,
+        })
     }
 
     async fn revoke_hash(&self, hash: &str, _known_user: Option<&str>) -> bool {

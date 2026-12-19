@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { Suspense, lazy, useCallback, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useBlocker, useNavigate, useSearch } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -10,14 +10,13 @@ import {
   SlidersHorizontal,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { StatusMark } from '@/components/status-mark'
-import {
-  type DetailState,
-  LogDetailDialog,
-} from '@/features/logs/log-detail/log-detail-dialog'
+import type { DetailState } from '@/features/logs/log-detail/log-detail-dialog'
 import { RiskBansView } from './bans-view'
 import { RiskLogsView } from './logs-view'
 import {
@@ -28,6 +27,13 @@ import {
 } from './model'
 import { RiskPolicyView } from './policy-view'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
+
+// LogDetailDialog 含 3200+ 行详情视图，只在点开某条请求时按需加载（§4.6 ③）。
+const LazyLogDetailDialog = lazy(() =>
+  import('@/features/logs/log-detail/log-detail-dialog').then((m) => ({
+    default: m.LogDetailDialog,
+  }))
+)
 
 const PAGES = [
   {
@@ -72,6 +78,8 @@ export function RiskAuditPage() {
   const [policyDirty, setPolicyDirty] = useState(false)
   const [focusRule] = useState<string | null>(null)
   const [detail, setDetail] = useState<DetailState | null>(null)
+  const [detailOpened, setDetailOpened] = useState(false)
+  if (detail && !detailOpened) setDetailOpened(true)
 
   const guards = useQuery(refusalGuardsQueryOptions())
   const activeBans = countActiveBans(guards.data)
@@ -162,7 +170,25 @@ export function RiskAuditPage() {
           />
         </TabsContent>
       </Tabs>
-      <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
+      {detailOpened ? (
+        <Suspense
+          fallback={
+            <Dialog
+              open={detail !== null}
+              onOpenChange={(isOpen) => {
+                if (!isOpen) setDetail(null)
+              }}
+            >
+              <DialogContent aria-busy='true' className='sm:max-w-4xl'>
+                <DialogTitle className='sr-only'>请求详情</DialogTitle>
+                <Skeleton className='h-64 w-full' />
+              </DialogContent>
+            </Dialog>
+          }
+        >
+          <LazyLogDetailDialog state={detail} onClose={() => setDetail(null)} />
+        </Suspense>
+      ) : null}
       <ConfirmDialog
         open={leaveBlocker.status === 'blocked'}
         onOpenChange={(open) => {

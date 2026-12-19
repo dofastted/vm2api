@@ -261,7 +261,10 @@ fn tools_supported(policy: &ModelPolicy, model: &str) -> bool {
     let lower = base.to_lowercase();
     let image = IMAGE_OUTPUT_RE.test(&lower)
         || lower == "gemini-3.1-flash-image"
-        || lower == "nano-banana-2";
+        || matches!(
+            lower.as_str(),
+            "nano-banana-2" | "nano-banana-3" | "gemini-nano-banana-3"
+        );
     !NON_CHAT_RE.test(&lower) && !image
 }
 

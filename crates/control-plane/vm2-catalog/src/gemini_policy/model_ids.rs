@@ -509,6 +509,9 @@ pub fn resolve_gemini_model_alias(raw_id: &str, alias_map: &[(String, String)]) 
     if lw == "nano-banana-2" {
         return "gemini-3.1-flash-image".to_owned();
     }
+    if lw == "nano-banana-3" {
+        return "gemini-nano-banana-3".to_owned();
+    }
     s.to_owned()
 }
 

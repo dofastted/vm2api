@@ -21,6 +21,7 @@ pub struct ActiveLease {
     pub origin_pool_id: PoolId,
     pub resolved_pool_id: PoolId,
     pub model: CompactString,
+    pub input_audio: bool,
     pub model_group: Option<CompactString>,
     pub model_family: ModelFamily,
     pub quota_group: Option<CompactString>,

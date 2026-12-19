@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { LiveSessionsPanel } from './live-sessions-panel'
+import { activeSessionsQueryOptions } from './queries'
 
 vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => () => {},
@@ -13,7 +14,11 @@ function renderPanel(data?: { total: number; sessions: unknown[] }) {
     defaultOptions: { queries: { retry: false } },
   })
   if (data) {
-    client.setQueryData(['panel', 'usage-logs', 'active-sessions'], data)
+    client.setQueryData(activeSessionsQueryOptions(5, 12).queryKey, {
+      minutes: 5,
+      oneOffTotal: 0,
+      ...data,
+    } as never)
   }
   return renderToStaticMarkup(
     <QueryClientProvider client={client}>

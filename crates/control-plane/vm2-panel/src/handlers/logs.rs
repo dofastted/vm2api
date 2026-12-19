@@ -74,11 +74,22 @@ async fn session_still_valid(state: &PanelState, auth: &AuthContext) -> bool {
         return true;
     }
     let now = state.now();
-    let Some(session) = state.sessions.verify_readonly(&auth.token, now).await else {
+    let Some(verified) = state
+        .sessions
+        .verify_readonly_with_subject(&auth.token, now)
+        .await
+    else {
         return false;
     };
-    let Ok(rec) = state.users.get_by_username(&session.user).await else {
-        return false;
+    let session = verified.session;
+    let rec = match verified.subject {
+        crate::store::SessionUserLookup::Loaded(r) => r,
+        crate::store::SessionUserLookup::NotLoaded => {
+            let Ok(r) = state.users.get_by_username(&session.user).await else {
+                return false;
+            };
+            r.as_ref().map(crate::store::SessionSubjectRow::from)
+        }
     };
     let bound = session.bound_user_id();
     let Some(subject) = resolve_active_subject(
