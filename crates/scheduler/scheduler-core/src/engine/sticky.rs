@@ -15,6 +15,21 @@ use scheduler_proto::{
 use std::collections::BTreeMap;
 
 impl SchedulerEngine {
+    pub(super) fn index_session_alias(
+        &self,
+        key: &ScopedSessionKey,
+        stick: &affinity::SessionStick,
+    ) {
+        if let Some(raw) = &stick.raw_session_id {
+            let alias = ScopedSessionKey {
+                session_id: raw.clone(),
+                ..key.clone()
+            };
+            self.session_aliases
+                .insert(alias, (key.clone(), stick.expires_at_ms));
+        }
+    }
+
     // Call after releasing the node lock. A concurrent successful turn may already
     // have replaced the victim, so check both the serving VM and current seat.
     pub(super) fn revoke_idle_start(&self, node: &NodeKey, key: &ScopedSessionKey) {

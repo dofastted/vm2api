@@ -142,20 +142,60 @@ impl SchedulerEngine {
             &req.api_key_scope.api_key_id,
             parent,
         );
-        // Every child lease stores the final root. A running child keeps that root
-        // online even after its own parent's HTTP turn ends.
+        // Before commit only the lease can link the caller's raw ID to a derived ID.
         if let Some(lease) = self.leases.iter().find(|lease| {
             !lease.is_ephemeral_probe
                 && lease.expires_at_ms > now
-                && (lease.session_key == key || lease.parent_session_key.as_ref() == Some(&key))
+                && (lease.session_key == key
+                    || lease.parent_session_key.as_ref() == Some(&key)
+                    || (lease.raw_session_id.as_ref() == Some(&key.session_id)
+                        && lease.session_key.pool_id == key.pool_id
+                        && lease.session_key.model_family == key.model_family
+                        && lease.session_key.api_key_id == key.api_key_id))
         }) {
-            let root = lease.parent_session_key.as_ref().unwrap_or(&key);
+            let root = lease
+                .parent_session_key
+                .as_ref()
+                .unwrap_or(&lease.session_key);
             return (root.session_id != req.session_id).then(|| root.clone());
         }
-        let retained = self.session_sticks.get(&key).is_some_and(|stick| {
+        // A completed child can be named by either ID. Recheck the binding so a
+        // stale alias cannot outlive a reset or point to a different caller.
+        let derived = self
+            .session_aliases
+            .get(&key)
+            .filter(|v| v.1 > now)
+            .map(|v| v.0.clone());
+        let child = derived.as_ref().unwrap_or(&key);
+        let root_id = self.session_sticks.get(child).and_then(|stick| {
+            if stick.expires_at_ms <= now
+                || (child != &key && stick.raw_session_id.as_ref() != Some(&key.session_id))
+            {
+                return None;
+            }
+            stick
+                .root_session_id
+                .clone()
+                .or_else(|| stick.is_primary.then(|| child.session_id.clone()))
+        })?;
+        if root_id == req.session_id {
+            return None;
+        }
+        let root = ScopedSessionKey {
+            session_id: root_id,
+            ..key
+        };
+        if self.leases.iter().any(|lease| {
+            !lease.is_ephemeral_probe
+                && lease.expires_at_ms > now
+                && (lease.session_key == root || lease.parent_session_key.as_ref() == Some(&root))
+        }) {
+            return Some(root);
+        }
+        let retained = self.session_sticks.get(&root).is_some_and(|stick| {
             pool.session_sticky_enabled && stick.is_primary && stick.expires_at_ms > now
         });
-        retained.then_some(key)
+        retained.then_some(root)
     }
 
     async fn acquire_inner(

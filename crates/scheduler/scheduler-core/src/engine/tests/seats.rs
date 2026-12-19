@@ -63,6 +63,70 @@ async fn nonexistent_or_foreign_parent_cannot_share_a_seat() {
 }
 
 #[tokio::test]
+async fn grandchildren_follow_raw_or_finished_child() {
+    let p = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let c = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let g = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    for (derived, finish) in [(true, false), (false, true), (true, true)] {
+        for limit in [3, 1] {
+            let engine = SchedulerEngine::new(EngineOptions::default());
+            engine.bootstrap(boot(limit));
+            let root = engine.acquire(request("A", p, None)).await.unwrap();
+            engine.commit(scheduler_proto::CommitRequest {
+                lease_id: root.lease_id,
+            });
+            let sid = if derived {
+                "b1927721-6a8d-4f8c-aab6-dde718785598"
+            } else {
+                c
+            };
+            let mut input = serde_json::to_value(request("A", sid, Some(p))).unwrap();
+            if derived {
+                input["raw_session_id"] = c.into();
+            }
+            let child = engine
+                .acquire(serde_json::from_value(input).unwrap())
+                .await
+                .unwrap();
+            engine.commit(scheduler_proto::CommitRequest {
+                lease_id: child.lease_id.clone(),
+            });
+            if finish {
+                engine.release(ReleaseRequest {
+                    lease_id: child.lease_id,
+                    outcome: ReleaseOutcome::Ok,
+                    ..Default::default()
+                });
+            }
+            engine.acquire(request("A", g, Some(c))).await.unwrap();
+            let live = &engine.live_snapshot().nodes[0];
+            assert_eq!(live.online_sessions, Some(1));
+            assert_eq!(
+                live.sessions
+                    .iter()
+                    .map(|s| s.subagents_running)
+                    .sum::<u32>(),
+                if finish { 1 } else { 2 }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn finished_codex_child_cannot_bypass_root_limit() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    let mut cfg = codex_boot(3);
+    cfg.config_snapshot.nodes[0]
+        .capacity
+        .max_subagents_per_session = Some(1);
+    engine.bootstrap(cfg);
+    engine.acquire(codex_request("P", None)).await.unwrap();
+    turn(&engine, codex_request("C", Some("P")), ReleaseOutcome::Ok).await;
+    engine.acquire(codex_request("D", Some("P"))).await.unwrap();
+    assert!(engine.acquire(codex_request("G", Some("C"))).await.is_err());
+}
+
+#[tokio::test]
 async fn grandchildren_charge_the_original_root() {
     for limit in [3, 1] {
         let engine = SchedulerEngine::new(EngineOptions::default());

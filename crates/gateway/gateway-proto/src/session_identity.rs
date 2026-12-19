@@ -2782,6 +2782,35 @@ mod tests {
     }
 
     #[test]
+    fn cc_raw_child_and_derived_id_share_the_declared_parent() {
+        let raw = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let parent = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let mut headers = HeaderMap::new();
+        headers.insert("x-claude-code-session-id", HeaderValue::from_static(raw));
+        let body = json!({
+            "model":"claude-sonnet-4-6",
+            "system":"x-anthropic-billing-header: cc_version=2.1.345.abc; cc_entrypoint=local-agent; cc_is_subagent=true;",
+            "metadata":{"user_id":{"session_id":raw,"parent_session_id":parent}},
+            "tools":[{"name":"Read"}],
+            "messages":[{"role":"user","content":"Compare the two example documents in detail."}]
+        });
+        let result = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "child",
+            pool_id: "p",
+            api_key_id: "A",
+            machine_id: None,
+            explicit_metadata_session_id: raw,
+            explicit_parent_session_id: Some(parent),
+            headers: &headers,
+            body_json: &body,
+        });
+        assert!(!result.is_ephemeral_probe);
+        assert_eq!(result.audit_session_id.as_deref(), Some(raw));
+        assert_eq!(result.parent_session_id.as_deref(), Some(parent));
+        assert_eq!(result.session_id, "b1927721-6a8d-4f8c-aab6-dde718785598");
+    }
+
+    #[test]
     fn derived_child_preserves_explicit_parent_and_rejects_self_parent() {
         let headers = HeaderMap::new();
         let body = json!({"model":"claude-sonnet-4-6", "system":"x-anthropic-billing-header: cc_version=2.1.337; cc_is_subagent=true;",

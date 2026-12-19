@@ -37,6 +37,10 @@ pub struct StickyBindingDto {
     pub stand_in_node: Option<NodeKey>,
     #[serde(default = "default_true")]
     pub is_primary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_session_id: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_session_id: Option<CompactString>,
     /// Legacy bindings omit this field. Zero means no successful idle transition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_since_ms: Option<u64>,
@@ -453,6 +457,9 @@ pub struct AcquireRequest {
     #[serde(default)]
     pub machine_id: Option<CompactString>,
     pub session_id: CompactString,
+    /// Original caller ID of a verified child with a derived scheduling ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_session_id: Option<CompactString>,
     /// Optional previous v1 derived session ID for read-only sticky lookup fallback
     /// during rolling upgrades from v1 to v2 session derivation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -545,6 +552,7 @@ impl Default for AcquireRequest {
             protocol: CompactString::default(),
             machine_id: None,
             session_id: CompactString::default(),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,

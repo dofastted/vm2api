@@ -9,6 +9,8 @@ fn sample_sticky(id: &str, node: &str, generation: u64) -> StickyBindingDto {
     StickyBindingDto {
         stand_in_node: None,
         is_primary: true,
+        raw_session_id: None,
+        root_session_id: None,
         idle_since_ms: None,
         held_until_ms: None,
         api_key_id: Default::default(),
@@ -361,6 +363,7 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("s_hyd"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,

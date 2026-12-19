@@ -35,6 +35,7 @@ pub struct ActiveLease {
     /// `(resolved_pool_id, model_family, session_id)` used for `active_sessions` & `session_sticks`.
     pub session_key: ScopedSessionKey,
     /// Origin of `session_key.session_id` (e.g. `explicit`, `derived_multi_turn`, `generated_random`).
+    pub raw_session_id: Option<CompactString>,
     pub session_id_source: Option<CompactString>,
     /// Optional parent session key `(resolved_pool_id, model_family, parent_session_id)`.
     pub parent_session_key: Option<ScopedSessionKey>,

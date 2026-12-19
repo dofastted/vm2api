@@ -748,6 +748,7 @@ impl SchedulerEngine {
                             hold_ms,
                         );
                     }
+                    self.index_session_alias(&key, &stick);
                     self.session_sticks.insert(key, stick);
                     sticky_loaded += 1;
                 }

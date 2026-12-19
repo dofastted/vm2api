@@ -132,6 +132,7 @@ impl SchedulerEngine {
             node_type: slot.node_type,
             node_id: slot.node_id.clone(),
             session_key: slot.session_key,
+            raw_session_id: req.raw_session_id.clone(),
             session_id_source: req.session_id_source.clone(),
             parent_session_key: slot.parent_session_key,
             machine_id: req.machine_id.clone(),
@@ -375,6 +376,8 @@ impl SchedulerEngine {
                             .entry(s_key.clone())
                             .or_insert_with(|| SessionStick {
                                 is_primary: lease_snapshot.parent_session_key.is_none(),
+                                raw_session_id: None,
+                                root_session_id: None,
                                 idle_since_ms: Some(0),
                                 held_until_ms: None,
                                 pinned_node: lease_snapshot.node_key.clone(),
@@ -391,6 +394,12 @@ impl SchedulerEngine {
                                 model_gate_hint: None,
                             });
                     entry.is_primary = lease_snapshot.parent_session_key.is_none();
+                    entry.raw_session_id = lease_snapshot.raw_session_id.clone();
+                    entry.root_session_id = lease_snapshot
+                        .parent_session_key
+                        .as_ref()
+                        .map(|root| root.session_id.clone());
+                    self.index_session_alias(&s_key, &entry);
                     entry.idle_since_ms = Some(0);
                     entry.held_until_ms = None;
                     let prev_stand_in = entry.stand_in_node.clone();

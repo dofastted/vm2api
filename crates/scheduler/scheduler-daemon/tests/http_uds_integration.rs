@@ -100,6 +100,7 @@ fn make_acquire(req_id: &str, sid: &str, mid: Option<&str>) -> AcquireRequest {
         protocol: CompactString::const_new("anthropic"),
         machine_id: mid.map(CompactString::from),
         session_id: CompactString::from(sid),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("caller")),
         parent_session_id: None,
@@ -488,6 +489,8 @@ async fn bootstrap_accepts_sticky_payload_larger_than_axum_default_2mib() {
         .map(|i| StickyBindingDto {
             stand_in_node: None,
             is_primary: true,
+            raw_session_id: None,
+            root_session_id: None,
             idle_since_ms: None,
             held_until_ms: None,
             api_key_id: Default::default(),
@@ -1746,6 +1749,8 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
         stickies.push(StickyBindingDto {
             stand_in_node: None,
             is_primary: true,
+            raw_session_id: None,
+            root_session_id: None,
             idle_since_ms: None,
             held_until_ms: None,
             api_key_id: Default::default(),
@@ -1767,6 +1772,8 @@ fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
         stickies.push(StickyBindingDto {
             stand_in_node: None,
             is_primary: true,
+            raw_session_id: None,
+            root_session_id: None,
             idle_since_ms: None,
             held_until_ms: None,
             api_key_id: Default::default(),

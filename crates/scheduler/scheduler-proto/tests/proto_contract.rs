@@ -335,6 +335,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("550e8400-e29b-41d4-a716-446655440000"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
