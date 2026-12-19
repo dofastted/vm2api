@@ -1136,23 +1136,31 @@ export function VirtualizedLogsTable({
     resetRef.current()
   }, [filtersKey])
 
+  const commitFirstPage = useCallback(
+    (targetKey: UsageLogsBatchQueryKey, snapshot: UsageLogsBatchResult) => {
+      if (!queryClient) return
+      // 取消在途翻页请求，防止旧 fetchNextPage 按旧首页快照覆盖刚合并的最新日志。
+      if (queryClient.getQueryState(targetKey)?.fetchStatus === 'fetching') {
+        void queryClient.cancelQueries({ queryKey: targetKey, exact: true })
+      }
+      queryClient.setQueryData(targetKey, (prev) =>
+        mergeFirstUsageLogsPage(prev, snapshot)
+      )
+    },
+    [queryClient]
+  )
+
   const applyPendingNewLogs = useCallback(
     (shouldScrollTop: boolean) => {
       const pending = pendingNewLogsRef.current
       pendingNewLogsRef.current = null
       setPendingNewLogs((prev) => (prev ? null : prev))
-      if (
-        pending &&
-        queryClient &&
-        pending.filtersKey === filtersKeyRef.current
-      ) {
-        queryClient.setQueryData(queryKeyRef.current, (prev) =>
-          mergeFirstUsageLogsPage(prev, pending.snapshot)
-        )
+      if (pending && pending.filtersKey === filtersKeyRef.current) {
+        commitFirstPage(queryKeyRef.current, pending.snapshot)
       }
       if (shouldScrollTop) scrollToTop()
     },
-    [queryClient, scrollToTop]
+    [commitFirstPage, scrollToTop]
   )
 
   useEffect(() => {
@@ -1275,9 +1283,7 @@ export function VirtualizedLogsTable({
         (isProbe ? scrolledDownRef.current : !scrolledDownRef.current),
       onPage: (freshFirstPage, targetKey) => {
         if (!isProbe) {
-          queryClient.setQueryData(targetKey, (prev) =>
-            mergeFirstUsageLogsPage(prev, freshFirstPage)
-          )
+          commitFirstPage(targetKey, freshFirstPage)
           return
         }
         const count = collectTopUnseenKeys(
