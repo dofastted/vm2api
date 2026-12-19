@@ -42,7 +42,7 @@ use scheduler_proto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -974,7 +974,7 @@ struct PgTopologyReads {
     gemini_prefs_res: Result<Option<Value>, String>,
     cred_health_setting_res: Result<Option<Value>, String>,
     daily_used_res: Result<HashMap<String, u32>, String>,
-    cluster_nodes_res: Result<HashMap<String, String>, String>,
+    cluster_nodes_res: Result<HashSet<String>, String>,
 }
 
 struct ValidatedPgTopologyReads {
@@ -989,7 +989,13 @@ struct ValidatedPgTopologyReads {
     gemini_prefs: Option<Value>,
     cred_health_setting: Option<Value>,
     daily_sessions_used: HashMap<String, u32>,
-    cluster_node_statuses: HashMap<String, String>,
+    cluster_node_ids: HashSet<String>,
+}
+
+struct PgGatherError {
+    failed_query: &'static str,
+    error: String,
+    now_u64: u64,
 }
 
 impl PgTopologyReads {
@@ -1023,7 +1029,7 @@ impl PgTopologyReads {
             cred_health_setting: cred_health_setting_res
                 .map_err(|e| ("credential_health_policy", e))?,
             daily_sessions_used: daily_used_res.map_err(|e| ("daily_sessions_used", e))?,
-            cluster_node_statuses: cluster_nodes_res.map_err(|e| ("cluster_node_statuses", e))?,
+            cluster_node_ids: cluster_nodes_res.map_err(|e| ("cluster_node_ids", e))?,
         })
     }
 }
@@ -1072,7 +1078,7 @@ impl TopologyDataPort for StoreTopologyDataPort {
             s.load_setting_json("gemini_slot_prefs"),
             s.load_setting_json("credential_health_policy"),
             s.load_topology_daily_sessions_used(day_key),
-            s.load_topology_cluster_node_statuses(),
+            s.load_topology_cluster_node_ids(),
         );
         PgTopologyReads {
             pools_res: pools_res.map_err(|e| e.to_string()),
@@ -1109,7 +1115,7 @@ struct GatheredTopology {
     daily_sessions_used: HashMap<String, u32>,
     daily_gate_enabled: bool,
     codex_daily_gate_enabled: bool,
-    cluster_node_statuses: HashMap<String, String>,
+    cluster_node_ids: HashSet<String>,
     gemini_retry: Option<(u64, u64)>,
 }
 
@@ -1563,7 +1569,7 @@ impl RustTopologyController {
         &self,
         config_version: u64,
         gemini_policy: GeminiFetchPolicy,
-    ) -> Result<GatheredTopology, (&'static str, u64)> {
+    ) -> Result<GatheredTopology, PgGatherError> {
         let now_u64 = current_epoch_ms();
         let now_instant = tokio::time::Instant::now();
         let now_f64 = now_u64 as f64;
@@ -1655,18 +1661,17 @@ impl RustTopologyController {
         };
 
         // Fail closed on ANY PG topology query error (including `daily_sessions_used` and
-        // `cluster_node_statuses`) so we never synthesize `daily_sessions_used = Some(0)` over an
+        // `cluster_node_ids`) so we never synthesize `daily_sessions_used = Some(0)` over an
         // existing baseline, clear offline cluster node status, re-own Gemini envs to
         // `__platform__`, or re-enable `schedulable:false` envs.
         let pg = match pg_reads.try_into_validated() {
             Ok(pg) => pg,
-            Err((failed_query, err)) => {
-                debug!(
-                    error = %err,
+            Err((failed_query, error)) => {
+                return Err(PgGatherError {
                     failed_query,
-                    "rust topology: PG metadata query failed"
-                );
-                return Err((failed_query, now_u64));
+                    error,
+                    now_u64,
+                });
             }
         };
 
@@ -1710,7 +1715,7 @@ impl RustTopologyController {
             }
         }
         let daily_sessions_used = pg.daily_sessions_used;
-        let cluster_node_statuses = pg.cluster_node_statuses;
+        let cluster_node_ids = pg.cluster_node_ids;
 
         // Collect engine live 7d resets for auto-tier fallback (in-process, zero IPC).
         let live_snap = self.inner.engine.live_snapshot();
@@ -1774,7 +1779,7 @@ impl RustTopologyController {
             daily_sessions_used,
             daily_gate_enabled,
             codex_daily_gate_enabled,
-            cluster_node_statuses,
+            cluster_node_ids,
             gemini_retry,
         })
     }
@@ -1786,7 +1791,12 @@ impl RustTopologyController {
             .mark_dirty(now_ms, self.inner.config_retry_min_ms);
     }
 
-    fn data_path_for(&self, vm: &Value, node_statuses: &HashMap<String, String>) -> DataPath {
+    /// Fallback `DataPath` when live in-memory `ClusterManager` (`live_sources.cluster`) is not
+    /// attached yet: PG `cluster_nodes` stores static node registrations (no `status` column), so
+    /// unregistered/removed nodes are treated as `Offline` while registered nodes resolve to
+    /// `Direct` or `Ssh`. Once `live_sources` is attached, live SSH/Direct/Offline reachability is
+    /// owned by `ClusterManager::slot_data_path`.
+    fn data_path_for(&self, vm: &Value, registered_nodes: &HashSet<String>) -> DataPath {
         let Some(node_id) = vm
             .get("node_id")
             .and_then(Value::as_str)
@@ -1795,10 +1805,7 @@ impl RustTopologyController {
         else {
             return DataPath::Local;
         };
-        if node_statuses
-            .get(node_id)
-            .is_some_and(|st| st == "offline" || st == "dead" || st == "disabled")
-        {
+        if !registered_nodes.contains(node_id) {
             return DataPath::Offline;
         }
         if self.inner.direct_dialer.get_link(node_id).is_some() {
@@ -1883,7 +1890,7 @@ impl RustTopologyController {
                             }
                             dp => dp,
                         },
-                        None => self.data_path_for(raw, &gathered.cluster_node_statuses),
+                        None => self.data_path_for(raw, &gathered.cluster_node_ids),
                     };
                     SlotGate {
                         raw: raw.clone(),
@@ -1997,13 +2004,14 @@ impl RustTopologyController {
             .saturating_add(1);
         let gathered = match self.gather(next_ver, gemini_policy).await {
             Ok(g) => g,
-            Err((failed_query, now_u64)) => {
+            Err(err) => {
                 warn!(
                     reason,
-                    failed_query,
+                    failed_query = err.failed_query,
+                    error = %err.error,
                     "rust topology: PG metadata query failed; aborting snapshot rebuild fail-closed and scheduling config retry"
                 );
-                self.mark_config_dirty(now_u64);
+                self.mark_config_dirty(err.now_u64);
                 return false;
             }
         };
@@ -2113,12 +2121,13 @@ impl RustTopologyController {
             .unwrap_or(0);
         let gathered = match self.gather(last_ver, GeminiFetchPolicy::Normal).await {
             Ok(g) => g,
-            Err((failed_query, now_u64)) => {
+            Err(err) => {
                 warn!(
-                    failed_query,
+                    failed_query = err.failed_query,
+                    error = %err.error,
                     "rust topology: PG metadata query failed during tick; preserving live snapshot and scheduling config retry"
                 );
-                self.mark_config_dirty(now_u64);
+                self.mark_config_dirty(err.now_u64);
                 return;
             }
         };
@@ -4987,7 +4996,7 @@ mod tests {
         pools_res: Result<Vec<Value>, String>,
         proxies_res: Result<Vec<Value>, String>,
         daily_used_res: Result<HashMap<String, u32>, String>,
-        cluster_nodes_res: Result<HashMap<String, String>, String>,
+        cluster_nodes_res: Result<HashSet<String>, String>,
         gemini_fetch: GeminiHostListFetch,
         gemini_delay: Duration,
         gemini_fetch_count: usize,
@@ -5012,7 +5021,7 @@ mod tests {
                     "url": "socks5://127.0.0.1:1080"
                 })]),
                 daily_used_res: Ok(HashMap::new()),
-                cluster_nodes_res: Ok(HashMap::new()),
+                cluster_nodes_res: Ok(HashSet::new()),
                 gemini_fetch: GeminiHostListFetch::Loaded(GeminiHostListView {
                     environments: envs,
                     payload_mode_subscription: false,
@@ -5512,7 +5521,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn round15_cluster_node_statuses_err_preserves_offline_and_recovers() {
+    async fn round15_cluster_node_ids_err_preserves_offline_and_recovers() {
         let tmp = std::env::temp_dir().join(format!(
             "kin-topo-r15-cluster-{}-{}",
             std::process::id(),
@@ -5536,10 +5545,9 @@ mod tests {
         )
         .unwrap();
 
-        let mut offline_nodes = HashMap::new();
-        offline_nodes.insert("node-remote-1".to_owned(), "offline".to_owned());
         let mut st = MockTopologyState::healthy_with(Vec::new(), Vec::new(), None);
-        st.cluster_nodes_res = Ok(offline_nodes);
+        // `node-remote-1` is not registered in PG `cluster_nodes` -> offline when no ClusterManager attached.
+        st.cluster_nodes_res = Ok(HashSet::new());
         let port = Arc::new(MockTopologyPort {
             state: Mutex::new(st),
         });
@@ -5553,13 +5561,13 @@ mod tests {
                 .map(|n| (n.schedulable, n.unschedulable_reason.map(|s| s.to_string())))
         };
 
-        // 1. Initial sync marks remote slot on offline cluster node as `node_offline`.
+        // 1. Initial sync marks remote slot on unregistered cluster node as `node_offline`.
         assert!(ctrl.sync_topology("startup").await);
         let ver1 = engine.config_snapshot().config_version();
         assert_eq!(
             remote_gate(&engine),
             Some((false, Some("node_offline".to_owned()))),
-            "remote slot on offline cluster node must start unschedulable (node_offline)"
+            "remote slot on unregistered cluster node must start unschedulable (node_offline)"
         );
 
         // 2. `cluster_nodes_res` fails on both direct sync and tick -> MUST fail closed:
@@ -5584,10 +5592,10 @@ mod tests {
             "tick() on cluster_nodes_res Err must preserve offline remote node status"
         );
 
-        // 3. Recovery with `node-remote-1 = online` clears dirty via config retry and applies cleanly.
-        let mut online_nodes = HashMap::new();
-        online_nodes.insert("node-remote-1".to_owned(), "online".to_owned());
-        port.state.lock().cluster_nodes_res = Ok(online_nodes);
+        // 3. Recovery with `node-remote-1` registered clears dirty via config retry and applies cleanly.
+        let mut registered = HashSet::new();
+        registered.insert("node-remote-1".to_owned());
+        port.state.lock().cluster_nodes_res = Ok(registered);
         tokio::time::sleep(Duration::from_millis(30)).await;
         ctrl.tick().await;
         assert!(!ctrl.inner.config_retry.lock().dirty);
@@ -5595,9 +5603,247 @@ mod tests {
         assert_eq!(
             remote_gate(&engine),
             Some((true, None)),
-            "recovery after cluster_nodes_res Err must apply online remote node status"
+            "recovery after cluster_nodes_res Err must apply registered remote node status"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn real_pg18_topology_load_pg_all_12_queries_succeed_and_sync() {
+        let Some(base_url) = ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!(
+                "skipping real_pg18_topology_load_pg_all_12_queries_succeed_and_sync: TEST_PG_URL / VM2API_TEST_PG_URL unset"
+            );
+            return;
+        };
+
+        let schema = format!("topo_pg18_{}_{}", std::process::id(), current_epoch_ms());
+        let tmp = std::env::temp_dir().join(format!("kin-topo-pg18-{schema}"));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        std::fs::write(tmp.join("routing.json"), b"{}").unwrap();
+        std::fs::write(
+            tmp.join("vms").join("vm-pg18.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": "vm-pg18",
+                "name": "vm-pg18",
+                "platform": "claude",
+                "status": "running",
+                "enabled": true,
+                "node_id": "node-pg18-1",
+                "proxy_cli_enabled": true,
+                "proxy": { "id": "px-pg18-1", "url": "socks5://127.0.0.1:1080", "enabled": true },
+                "claude": { "account_uuid": "acct-pg18-1" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let admin = gateway_store::build_pg_pool(&base_url, 2).expect("build admin pg pool");
+        admin
+            .get()
+            .await
+            .expect("connect admin pg")
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create isolated schema");
+
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+
+        let body_res: Result<(), String> = async {
+            let store_cfg = gateway_store::StoreConfig {
+                db_driver: DbBackend::Postgres,
+                database_url: Some(url.clone()),
+                pg_pool_max: 4,
+                project_root: tmp.clone(),
+                routing_file: tmp.join("routing.json"),
+                ..gateway_store::StoreConfig::default()
+            };
+            let opts = vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            };
+            let applied = vm2_store::migrations::apply_migrations(&store_cfg, &opts)
+                .await
+                .map_err(|e| format!("apply_migrations failed: {e}"))?;
+            if !applied.iter().any(|f| f.starts_with("039_")) {
+                return Err(format!(
+                    "expected 039_* migration in applied set, got {applied:?}"
+                ));
+            }
+
+            // Seed real rows into EVERY table queried by the 12 `StoreTopologyDataPort::load_pg` queries.
+            let seed_pool = gateway_store::build_pg_pool(&url, 2)
+                .map_err(|e| format!("seed pool failed: {e}"))?;
+            let c = seed_pool
+                .get()
+                .await
+                .map_err(|e| format!("seed client failed: {e}"))?;
+            c.batch_execute(
+                r#"
+                INSERT INTO scheduler_pools (id, slug, name, enabled, created_at, updated_at)
+                VALUES ('pool-pg18-1', 'pool-pg18', 'PG18 Pool', 1, '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z');
+                INSERT INTO scheduler_pool_members (pool_id, node_type, node_id, enabled, created_at, updated_at)
+                VALUES ('pool-pg18-1', 'claude_vm', 'vm-pg18', 1, '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z');
+
+                INSERT INTO accounts (id, vm_id, email, name, platform, status, updated_at)
+                VALUES ('acct-pg18-1', 'vm-pg18', 'pg18@example.com', 'PG18 Acc', 'claude', 'active', '2026-12-19T00:00:00Z');
+                INSERT INTO account_runtime (account_id, vm_id, status, updated_at)
+                VALUES ('acct-pg18-1', 'vm-pg18', 'active', '2026-12-19T00:00:00Z');
+
+                INSERT INTO api_endpoints (id, name, base_url, created_at, updated_at)
+                VALUES ('ep-pg18-1', 'PG18 Endpoint', 'https://api.example.com', '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z');
+                INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, created_at)
+                VALUES ('epk-pg18-1', 'ep-pg18-1', 'sk-test-placeholder', '2026-12-19T00:00:00Z');
+                INSERT INTO api_endpoint_models (id, endpoint_id, sort, upstream_name, alias)
+                VALUES ('epm-pg18-1', 'ep-pg18-1', 1, 'claude-sonnet-4-5', 'claude-sonnet-4-5');
+
+                INSERT INTO codex_slot_runtime (vm_id, email, plan_type, used_5h_pct, updated_at)
+                VALUES ('vm-codex-pg18', 'codex@example.com', 'pro', 12.5, '2026-12-19T00:00:00Z');
+
+                INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at)
+                VALUES ('gem-pg18-1', 'owner-pg18-1', '2026-12-19T00:00:00Z');
+
+                INSERT INTO proxies (id, protocol, host, port, status, enabled, name, created_at)
+                VALUES ('px-pg18-1', 'socks5', '127.0.0.1', 1080, 'ok', 1, 'PG18 Proxy', '2026-12-19T00:00:00Z');
+
+                INSERT INTO settings (key, value, updated_at) VALUES
+                  ('risk_audit_policy', '{"enabled":true}', '2026-12-19T00:00:00Z'),
+                  ('proxy_pool_config', '{"ipv6_enabled":false}', '2026-12-19T00:00:00Z'),
+                  ('gemini_slot_prefs', '{"gem-pg18-1":{"schedulable":false}}', '2026-12-19T00:00:00Z'),
+                  ('credential_health_policy', '{"mode":"shadow"}', '2026-12-19T00:00:00Z');
+
+                INSERT INTO vm_daily_session_creations (platform, account_key, day_key, session_id, vm_id, created_at) VALUES
+                  ('anthropic', 'acct-pg18-1', '2026-12-19', 'sess-a-1', 'vm-pg18', 1766102400000),
+                  ('anthropic', 'acct-pg18-1', '2026-12-19', 'sess-a-2', 'vm-pg18', 1766102401000),
+                  ('openai', 'codex-acct-1', '2026-12-19', 'sess-o-1', 'vm-codex-pg18', 1766102402000);
+
+                INSERT INTO cluster_nodes (id, label, host, port, username, auth_type, host_key_alg, host_key_sha256, created_at, updated_at)
+                VALUES ('node-pg18-1', 'PG18 Node', '10.0.0.10', 22, 'root', 'key', 'ssh-ed25519', 'SHA256:test', '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z');
+                "#,
+            )
+            .await
+            .map_err(|e| format!("seed SQL failed: {e}"))?;
+            drop(c);
+            seed_pool.close();
+
+            let gw = Arc::new(
+                GatewayStore::open(&store_cfg)
+                    .await
+                    .map_err(|e| format!("GatewayStore::open failed: {e}"))?,
+            );
+            let port = Arc::new(StoreTopologyDataPort {
+                store: Arc::clone(&gw),
+            });
+
+            // 1. Assert ALL 12 PG queries succeed (`Ok`) against real PG18 schema `001..039`.
+            let reads = port.load_pg("2026-12-19").await;
+            let validated = reads
+                .try_into_validated()
+                .map_err(|(q, err)| format!("PG query `{q}` failed on real PG18: {err}"))?;
+            if validated.db_pools.len() != 1 {
+                return Err(format!("expected 1 db_pool, got {}", validated.db_pools.len()));
+            }
+            if validated.account_snaps.len() != 1 {
+                return Err(format!(
+                    "expected 1 account_snap, got {}",
+                    validated.account_snaps.len()
+                ));
+            }
+            if validated.api_endpoints.len() != 1 {
+                return Err(format!(
+                    "expected 1 api_endpoint, got {}",
+                    validated.api_endpoints.len()
+                ));
+            }
+            if !validated.codex_runtime.contains_key("vm-codex-pg18") {
+                return Err("missing codex_runtime for vm-codex-pg18".into());
+            }
+            if validated.gemini_owners != vec![("gem-pg18-1".to_owned(), "owner-pg18-1".to_owned())]
+            {
+                return Err(format!("unexpected gemini_owners: {:?}", validated.gemini_owners));
+            }
+            if validated.proxies.len() != 1 {
+                return Err(format!("expected 1 proxy, got {}", validated.proxies.len()));
+            }
+            if validated.risk_audit_policy.is_none()
+                || validated.proxy_cfg.is_none()
+                || validated.gemini_prefs.is_none()
+                || validated.cred_health_setting.is_none()
+            {
+                return Err("one or more of the 4 settings queries returned None".into());
+            }
+            if validated.daily_sessions_used.get("acct-pg18-1") != Some(&2)
+                || validated.daily_sessions_used.get("codex-acct-1") != Some(&1)
+            {
+                return Err(format!(
+                    "unexpected daily_sessions_used: {:?}",
+                    validated.daily_sessions_used
+                ));
+            }
+            if !validated.cluster_node_ids.contains("node-pg18-1") {
+                return Err(format!(
+                    "missing node-pg18-1 in cluster_node_ids: {:?}",
+                    validated.cluster_node_ids
+                ));
+            }
+
+            // 2. Run a full `RustTopologyController::sync_topology("startup")` over real `StoreTopologyDataPort`
+            //    and confirm it publishes an authoritative `ConfigSnapshot` containing `claude_vm:vm-pg18`!
+            let engine = Arc::new(SchedulerEngine::new(
+                scheduler_core::EngineOptions::default(),
+            ));
+            let ctrl = RustTopologyController::with_data_port(
+                tmp.clone(),
+                tmp.join("data"),
+                DataplanePlatforms::default(),
+                Arc::clone(&engine),
+                port,
+                Arc::new(ClusterDirectDialer::new()),
+                None,
+                20,
+            );
+            if !ctrl.sync_topology("startup").await {
+                return Err("RustTopologyController::sync_topology(startup) returned false on real PG18".into());
+            }
+            let snap = engine.config_snapshot();
+            if !snap
+                .raw
+                .nodes
+                .iter()
+                .any(|n| n.node_key.as_str() == "claude_vm:vm-pg18")
+            {
+                return Err(format!(
+                    "expected claude_vm:vm-pg18 in synced snapshot, got {:?}",
+                    snap.raw
+                        .nodes
+                        .iter()
+                        .map(|n| n.node_key.as_str())
+                        .collect::<Vec<_>>()
+                ));
+            }
+            drop(ctrl);
+            drop(gw);
+            Ok(())
+        }
+        .await;
+
+        // Always clean up isolated temporary schema and temp dir before asserting (`LEFTOVER_SCHEMAS=0`).
+        if let Ok(c) = admin.get().await {
+            let _ = c
+                .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+                .await;
+        }
+        admin.close();
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        body_res.expect("real PG18 12-query topology load & sync must succeed");
     }
 }
