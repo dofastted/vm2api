@@ -1035,113 +1035,48 @@ impl SlotPrefs {
 
     /// `get(envId)`.
     pub fn get(&self, env_id: &str) -> Value {
-        let mut m = Map::new();
         if env_id.is_empty() {
-            m.insert("schedulable".into(), Value::Bool(true));
-            for k in [
-                "schedule_level",
-                "weight",
-                "display_name",
-                "slot_code",
-                "slot_seq",
-                "telemetry_enabled",
-                "unschedulable",
-                "auto_stop",
-                "subscription_expires_at",
-                "subscription_expires_account",
-            ] {
-                m.insert(k.into(), Value::Null);
-            }
-            return Value::Object(m);
+            return empty_raw();
         }
-        let raw = self.prune_expired(env_id);
-        m.insert(
-            "schedulable".into(),
-            Value::Bool(raw.get("schedulable") != Some(&Value::Bool(false))),
-        );
-        for k in [
-            "schedule_level",
-            "weight",
-            "display_name",
-            "slot_code",
-            "slot_seq",
-        ] {
-            m.insert(k.into(), or_null(&raw, k));
-        }
-        m.insert(
-            "telemetry_enabled".into(),
-            match raw.get("telemetry_enabled") {
-                Some(Value::Bool(b)) => Value::Bool(*b),
-                _ => Value::Null,
-            },
-        );
-        for k in [
-            "unschedulable",
-            "auto_stop",
-            "subscription_expires_at",
-            "subscription_expires_account",
-        ] {
-            m.insert(k.into(), or_null(&raw, k));
-        }
-        Value::Object(m)
+        format_raw(&self.prune_expired(env_id))
     }
 
     /// `resolved(envId)`.
     pub fn resolved(&self, env_id: &str) -> Value {
-        let raw = self.get(env_id);
-        let global = self.get_config();
-        let u = raw.get("unschedulable").filter(|v| !v.is_null());
-        let uf = |k: &str| u.and_then(|u| u.get(k)).cloned().unwrap_or(Value::Null);
-        let level = raw["schedule_level"].clone();
-        let mut m = Map::new();
-        m.insert("schedulable".into(), raw["schedulable"].clone());
-        m.insert(
-            "schedule_level".into(),
-            if level.is_null() {
-                Value::from(DEFAULT_GEMINI_SCHEDULE_LEVEL)
+        format_resolved(&self.get(env_id), &self.get_config())
+    }
+
+    /// `snapshot()`: the prefs map and global config read once for a batch projection (the
+    /// inventory poll), pruning transient marks the way per-id [`SlotPrefs::get`] does.
+    pub fn snapshot(&self) -> PrefsSnapshot {
+        // Read-only: transient marks are pruned on this copy only. Writing the whole map back
+        // here would race a concurrent `patch` of another environment (read-modify-write of the
+        // one settings key) and persist the stale copy over it. The per-id `get` and the write
+        // paths still prune persistently.
+        let mut store = self.read_all();
+        let now = self.now();
+        let ids: Vec<String> = store.keys().cloned().collect();
+        for id in ids {
+            let had_transient = store
+                .get(&id)
+                .and_then(|r| object(Some(r)))
+                .is_some_and(|r| transient_mark(r.get("unschedulable")));
+            if !had_transient {
+                continue;
+            }
+            let mut entry = sanitize_entry(store.get(&id), now);
+            entry.shift_remove("unschedulable");
+            if entry.is_empty() {
+                store.shift_remove(&id);
             } else {
-                level.clone()
-            },
-        );
-        m.insert(
-            "schedule_level_mode".into(),
-            Value::from(if level.is_null() { "auto" } else { "manual" }),
-        );
-        m.insert(
-            "weight".into(),
-            if raw["weight"].is_null() {
-                Value::from(DEFAULT_GEMINI_WEIGHT)
-            } else {
-                raw["weight"].clone()
-            },
-        );
-        for k in ["display_name", "slot_code", "slot_seq", "telemetry_enabled"] {
-            m.insert(k.into(), raw[k].clone());
+                store.insert(id, Value::Object(entry));
+            }
         }
-        m.insert(
-            "effective_telemetry_enabled".into(),
-            Value::Bool(resolve_effective_telemetry(
-                raw["telemetry_enabled"].as_bool(),
-                Some(&global),
-            )),
-        );
-        m.insert("unschedulable".into(), raw["unschedulable"].clone());
-        m.insert("unschedulable_reason".into(), uf("reason"));
-        m.insert("unschedulable_detail".into(), uf("detail"));
-        m.insert("unschedulable_at".into(), uf("at"));
-        m.insert("unschedulable_pause_until".into(), uf("pause_until"));
-        m.insert(
-            "unschedulable_upstream_reason".into(),
-            uf("upstream_reason"),
-        );
-        m.insert("unschedulable_validation_url".into(), uf("validation_url"));
-        m.insert("unschedulable_appeal_url".into(), uf("appeal_url"));
-        m.insert("auto_stop".into(), raw["auto_stop"].clone());
-        m.insert(
-            "subscription_expires_at".into(),
-            raw["subscription_expires_at"].clone(),
-        );
-        Value::Object(m)
+        PrefsSnapshot {
+            store,
+            global: self.get_config(),
+            now,
+        }
     }
 
     /// `patch(envId, update)`: `update` keys present = `Object.hasOwn(update, key)`.
@@ -1411,6 +1346,141 @@ impl SlotPrefs {
     }
 }
 
+/// One read of [`SlotPrefs`] (`slotPrefs.snapshot()`): `get` / `resolved` without re-reading
+/// the settings row per environment.
+pub struct PrefsSnapshot {
+    store: Map<String, Value>,
+    global: Value,
+    now: i64,
+}
+
+impl PrefsSnapshot {
+    pub fn get_config(&self) -> &Value {
+        &self.global
+    }
+
+    pub fn get(&self, env_id: &str) -> Value {
+        if env_id.is_empty() {
+            return empty_raw();
+        }
+        format_raw(&sanitize_entry(self.store.get(env_id), self.now))
+    }
+
+    pub fn resolved(&self, env_id: &str) -> Value {
+        format_resolved(&self.get(env_id), &self.global)
+    }
+}
+
+fn empty_raw() -> Value {
+    let mut m = Map::new();
+    m.insert("schedulable".into(), Value::Bool(true));
+    for k in [
+        "schedule_level",
+        "weight",
+        "display_name",
+        "slot_code",
+        "slot_seq",
+        "telemetry_enabled",
+        "unschedulable",
+        "auto_stop",
+        "subscription_expires_at",
+        "subscription_expires_account",
+    ] {
+        m.insert(k.into(), Value::Null);
+    }
+    Value::Object(m)
+}
+
+/// `formatRawEntry(entry)`.
+fn format_raw(raw: &Map<String, Value>) -> Value {
+    let mut m = Map::new();
+    m.insert(
+        "schedulable".into(),
+        Value::Bool(raw.get("schedulable") != Some(&Value::Bool(false))),
+    );
+    for k in [
+        "schedule_level",
+        "weight",
+        "display_name",
+        "slot_code",
+        "slot_seq",
+    ] {
+        m.insert(k.into(), or_null(raw, k));
+    }
+    m.insert(
+        "telemetry_enabled".into(),
+        match raw.get("telemetry_enabled") {
+            Some(Value::Bool(b)) => Value::Bool(*b),
+            _ => Value::Null,
+        },
+    );
+    for k in [
+        "unschedulable",
+        "auto_stop",
+        "subscription_expires_at",
+        "subscription_expires_account",
+    ] {
+        m.insert(k.into(), or_null(raw, k));
+    }
+    Value::Object(m)
+}
+
+/// `formatResolvedEntry(raw, globalConfig)`.
+fn format_resolved(raw: &Value, global: &Value) -> Value {
+    let u = raw.get("unschedulable").filter(|v| !v.is_null());
+    let uf = |k: &str| u.and_then(|u| u.get(k)).cloned().unwrap_or(Value::Null);
+    let level = raw["schedule_level"].clone();
+    let mut m = Map::new();
+    m.insert("schedulable".into(), raw["schedulable"].clone());
+    m.insert(
+        "schedule_level".into(),
+        if level.is_null() {
+            Value::from(DEFAULT_GEMINI_SCHEDULE_LEVEL)
+        } else {
+            level.clone()
+        },
+    );
+    m.insert(
+        "schedule_level_mode".into(),
+        Value::from(if level.is_null() { "auto" } else { "manual" }),
+    );
+    m.insert(
+        "weight".into(),
+        if raw["weight"].is_null() {
+            Value::from(DEFAULT_GEMINI_WEIGHT)
+        } else {
+            raw["weight"].clone()
+        },
+    );
+    for k in ["display_name", "slot_code", "slot_seq", "telemetry_enabled"] {
+        m.insert(k.into(), raw[k].clone());
+    }
+    m.insert(
+        "effective_telemetry_enabled".into(),
+        Value::Bool(resolve_effective_telemetry(
+            raw["telemetry_enabled"].as_bool(),
+            Some(global),
+        )),
+    );
+    m.insert("unschedulable".into(), raw["unschedulable"].clone());
+    m.insert("unschedulable_reason".into(), uf("reason"));
+    m.insert("unschedulable_detail".into(), uf("detail"));
+    m.insert("unschedulable_at".into(), uf("at"));
+    m.insert("unschedulable_pause_until".into(), uf("pause_until"));
+    m.insert(
+        "unschedulable_upstream_reason".into(),
+        uf("upstream_reason"),
+    );
+    m.insert("unschedulable_validation_url".into(), uf("validation_url"));
+    m.insert("unschedulable_appeal_url".into(), uf("appeal_url"));
+    m.insert("auto_stop".into(), raw["auto_stop"].clone());
+    m.insert(
+        "subscription_expires_at".into(),
+        raw["subscription_expires_at"].clone(),
+    );
+    Value::Object(m)
+}
+
 /// `mergeGeminiSlotPrefsIntoEnvs(environments, slotPrefs)` (slot-prefs.mjs:483).
 pub fn merge_slot_prefs_into_envs(envs: &[Value], prefs: &SlotPrefs) -> Vec<Value> {
     if envs.is_empty() {
@@ -1447,4 +1517,79 @@ pub fn merge_slot_prefs_into_envs(envs: &[Value], prefs: &SlotPrefs) -> Vec<Valu
             Value::Object(m)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use serde_json::json;
+
+    type OnReadHook = Box<dyn Fn(&Kv) + Send + Sync>;
+
+    /// A settings table that counts writes and can inject a concurrent PATCH mid-read.
+    #[derive(Default)]
+    struct Kv {
+        map: Mutex<Map<String, Value>>,
+        writes: std::sync::atomic::AtomicUsize,
+        on_read: Mutex<Option<OnReadHook>>,
+    }
+
+    impl SettingsKv for Kv {
+        fn get(&self, key: &str) -> Option<Value> {
+            let v = self.map.lock().get(key).cloned();
+            if key == GEMINI_SLOT_PREFS_KEY {
+                let hook = self.on_read.lock().take();
+                if let Some(hook) = hook {
+                    hook(self);
+                }
+            }
+            v
+        }
+        fn set(&self, key: &str, value: &Value) {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.map.lock().insert(key.to_owned(), value.clone());
+        }
+    }
+
+    #[test]
+    fn a_snapshot_prunes_transient_marks_in_memory_and_never_writes_back() {
+        let kv = Arc::new(Kv::default());
+        kv.map.lock().insert(
+            GEMINI_SLOT_PREFS_KEY.into(),
+            json!({
+                "env-a": { "unschedulable": { "reason": "upstream_502", "detail": "x" } },
+                "env-b": { "display_name": "B" },
+            }),
+        );
+        let prefs = Arc::new(SlotPrefs::new(
+            Some(kv.clone() as Arc<dyn SettingsKv>),
+            Arc::new(|| 1_000),
+        ));
+        let snap = prefs.snapshot();
+        // The transient mark is gone from what the poll projects ...
+        assert!(
+            snap.get("env-a")["unschedulable"].is_null(),
+            "{}",
+            snap.get("env-a")
+        );
+        // ... and nothing was persisted by the read.
+        assert_eq!(kv.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Simulate a concurrent PATCH on env-b landing right after snapshot() reads the old
+        // settings map (which still holds env-a's transient mark). Because snapshot() never writes
+        // back the whole map, the concurrent PATCH is preserved.
+        let prefs_for_hook = prefs.clone();
+        *kv.on_read.lock() = Some(Box::new(move |_| {
+            let mut update = Map::new();
+            update.insert("schedulable".into(), Value::Bool(false));
+            update.insert("display_name".into(), Value::from("B-renamed"));
+            prefs_for_hook.patch("env-b", &update).expect("patch");
+        }));
+        let _ = prefs.snapshot();
+        let stored = kv.get(GEMINI_SLOT_PREFS_KEY).unwrap();
+        assert_eq!(stored["env-b"]["schedulable"], false, "{stored}");
+        assert_eq!(stored["env-b"]["display_name"], "B-renamed", "{stored}");
+        assert_eq!(kv.writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

@@ -4,18 +4,31 @@
 
 use super::{GeminiPanel, PANEL_PATH};
 use crate::answer::{PRIVATE_NO_CACHE, PanelAnswer};
+use crate::collab::{ProxyPoolView, SlotReadBatch};
 use crate::envview::{EnvViewInput, environment_view, inventory_proxy_url, sha256_hex};
 use crate::error::PanelError;
 use crate::etag::{compute_etag, derive_etag, matches_etag};
 use crate::inventory::{inventory_key_of, normalize_owner_id};
-use crate::jsv::{empty, truthy};
+use crate::jsv::{empty, trim, truthy};
+use crate::prefs::PrefsSnapshot;
 use crate::request::PanelRequest;
 use crate::view::{gemini_usage_view, index_billing};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
+use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
+
+/// A rendered environment view is reused across loads only while younger than this: views also
+/// depend on the clock (auto-stop countdown, quota resets, lifecycle active time).
+const VIEW_REUSE_MAX_AGE_MS: i64 = 10_000;
+/// A whole inventory load slower than this is logged at `warn`.
+const INVENTORY_SLOW_MS: u128 = 300;
+/// Floor of the stale-while-revalidate window: the panel polls every 5 s, so a 4 s window made
+/// every poll a synchronous miss.
+const INVENTORY_STALE_FLOOR_MS: i64 = 15_000;
 
 const PAYLOAD_STATES: &[&str] = &[
     "installed",
@@ -47,15 +60,140 @@ const OAUTH_ISSUES: &[&str] = &[
 pub struct BillingIndex {
     pub by_env: Vec<(String, Value)>,
     pub lifetime: Vec<(String, Value)>,
+    by_env_at: HashMap<String, usize>,
+    lifetime_at: HashMap<String, usize>,
 }
 
 impl BillingIndex {
-    pub fn get(&self, env_id: &str) -> Option<&Value> {
-        self.by_env
-            .iter()
-            .find(|(k, _)| k == env_id)
-            .map(|(_, v)| v)
+    pub fn new(by_env: Vec<(String, Value)>, lifetime: Vec<(String, Value)>) -> Self {
+        let at = |rows: &[(String, Value)]| {
+            let mut m = HashMap::with_capacity(rows.len());
+            for (i, (k, _)) in rows.iter().enumerate() {
+                m.entry(k.clone()).or_insert(i);
+            }
+            m
+        };
+        Self {
+            by_env_at: at(&by_env),
+            lifetime_at: at(&lifetime),
+            by_env,
+            lifetime,
+        }
     }
+
+    pub fn get(&self, env_id: &str) -> Option<&Value> {
+        self.by_env_at.get(env_id).map(|&i| &self.by_env[i].1)
+    }
+
+    fn lifetime_of(&self, key: &str) -> Option<&Value> {
+        self.lifetime_at.get(key).map(|&i| &self.lifetime[i].1)
+    }
+}
+
+/// One request's view of the proxy pool (`createInventoryProxyLookup`): each owner's list and
+/// each proxy's credentials are read once instead of per environment (and twice per row: once
+/// for the overlay digest, once for the view).
+type ProxyRowsByOwner = HashMap<Option<String>, Arc<HashMap<String, Value>>>;
+
+struct ProxySnapshot {
+    inner: Arc<dyn ProxyPoolView>,
+    rows: Mutex<ProxyRowsByOwner>,
+    auth: Mutex<HashMap<String, Option<Value>>>,
+}
+
+impl ProxySnapshot {
+    fn new(inner: Arc<dyn ProxyPoolView>) -> Self {
+        Self {
+            inner,
+            rows: Mutex::new(HashMap::new()),
+            auth: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl ProxyPoolView for ProxySnapshot {
+    fn proxies(&self, owner: Option<&str>) -> Vec<Value> {
+        self.inner.proxies(owner)
+    }
+
+    fn proxy_row(&self, owner: Option<&str>, id: &str) -> Option<Value> {
+        let key = owner.map(str::to_owned);
+        let cached = self.rows.lock().get(&key).cloned();
+        let rows = match cached {
+            Some(r) => r,
+            None => {
+                let mut m = HashMap::new();
+                for p in self.inner.proxies(owner) {
+                    if let Some(pid) = p.get("id").and_then(Value::as_str).map(str::to_owned) {
+                        m.entry(pid).or_insert(p);
+                    }
+                }
+                let m = Arc::new(m);
+                self.rows.lock().insert(key, m.clone());
+                m
+            }
+        };
+        rows.get(id).cloned()
+    }
+
+    fn with_auth(&self, id: &str) -> Option<Value> {
+        if let Some(v) = self.auth.lock().get(id) {
+            return v.clone();
+        }
+        let v = self.inner.with_auth(id);
+        self.auth.lock().insert(id.to_owned(), v.clone());
+        v
+    }
+
+    fn bind_limit_gemini(&self) -> Option<f64> {
+        self.inner.bind_limit_gemini()
+    }
+
+    fn label_of(&self, id: &str) -> Option<Option<String>> {
+        self.inner.label_of(id)
+    }
+}
+
+/// Everything one inventory request reads from its collaborators, read once for all
+/// environments (`prefsSnap`, `supplierById`, `proxyLookup`, `liveNodesByKey` and the
+/// prefetched slot identities / lifecycles).
+pub(crate) struct InvCtx {
+    now: i64,
+    prefs: PrefsSnapshot,
+    /// `None` = no supplier store.
+    suppliers: Option<HashMap<String, Value>>,
+    runtime: HashMap<String, Value>,
+    proxies: Option<ProxySnapshot>,
+    slots: Option<Arc<SlotReadBatch>>,
+}
+
+fn env_ids_of(raw_envs: &Value) -> Vec<String> {
+    raw_envs
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| e.get("id").filter(|v| truthy(v)))
+        .map(crate::jsv::to_js_string)
+        .collect()
+}
+
+/// The overlay stamp of a live node without its countdowns: `cooldown_left_ms` moves every
+/// millisecond while a node cools down (the absolute `cooldown_until_ms` stays put), so stamping
+/// it re-rendered the inventory and changed its ETag on every poll. Views never render it; when a
+/// cooldown ends `in_cooldown` / the restriction change and the row re-renders.
+fn stamp_live_node(mut live: Value) -> Value {
+    if let Value::Object(m) = &mut live {
+        m.remove("cooldown_left_ms");
+        if let Some(Value::Array(list)) = m.get_mut("model_cooldowns") {
+            for e in list.iter_mut() {
+                if let Value::Object(e) = e {
+                    e.remove("cooldown_left_ms");
+                }
+            }
+        }
+    }
+    live
 }
 
 /// Options of `toEnvView(value, opts)`; unset = `toEnvView`'s own default.
@@ -71,6 +209,8 @@ pub struct ToEnvOpts<'a> {
     pub credential_lifecycle: Option<Value>,
     pub credential_aggregate: Option<Value>,
     pub credential_history: Option<Value>,
+    /// The inventory request's snapshot (`None` = read each collaborator for this view).
+    pub ctx: Option<&'a InvCtx>,
 }
 
 /// One cached inventory projection (`inventoryCache` entry).
@@ -79,10 +219,14 @@ pub struct InvEntry {
     raw_view: Arc<Value>,
     subscription: Option<Value>,
     billing: Arc<BillingIndex>,
+    slots: Option<Arc<SlotReadBatch>>,
     overlay_stamp: String,
     overlay_global: String,
     overlay_rows: HashMap<String, String>,
     views_by_id: HashMap<String, Value>,
+    /// Per environment: fingerprint of the view's non-overlay inputs (raw row, billing, slot
+    /// identity, lifecycle, archive) and when the view was rendered.
+    row_keys: HashMap<String, (String, i64)>,
     pub body: Value,
     pub etag: String,
 }
@@ -95,14 +239,17 @@ pub(crate) struct InvState {
     inflight: Option<SharedLoad>,
     refresh_bg: bool,
     pub(crate) epoch: u64,
+    /// `lastProjectedEntry`: views a fresh load may reuse row by row.
+    last: Option<Arc<InvEntry>>,
 }
 
 impl InvState {
-    /// `invalidateInventoryCache`.
+    /// `invalidateInventoryCache`: a write renders every row again on the next load.
     pub(crate) fn invalidate(&mut self) {
         self.epoch += 1;
         self.cache = None;
         self.inflight = None;
+        self.last = None;
     }
 }
 
@@ -135,6 +282,45 @@ pub fn send_cached_json(
     answer
 }
 
+/// True when a previously rendered view row must be re-projected at `ctx.now` even if its
+/// non-overlay inputs and overlay stamp match (aged past [`VIEW_REUSE_MAX_AGE_MS`], pending
+/// `auto_stop` countdown ticked, or `quota_status` passed `reset_at` / 1h freshness).
+fn row_needs_reproject(kept: &Value, id: &str, rendered: i64, ctx: &InvCtx) -> bool {
+    if ctx.now - rendered > VIEW_REUSE_MAX_AGE_MS {
+        return true;
+    }
+    if kept
+        .get("auto_stop")
+        .and_then(|a| a.get("state"))
+        .and_then(Value::as_str)
+        == Some("pending")
+    {
+        let fresh =
+            crate::prefs::summarize_auto_stop(ctx.prefs.resolved(id).get("auto_stop"), ctx.now);
+        if kept.get("auto_stop") != Some(&fresh) {
+            return true;
+        }
+    }
+    if let Some(q) = kept.get("quota_status") {
+        if q.get("reset_at")
+            .and_then(Value::as_str)
+            .and_then(crate::jsv::date_parse)
+            .is_some_and(|ms| ms <= ctx.now as f64)
+        {
+            return true;
+        }
+        if q.get("snapshot_state").and_then(Value::as_str) == Some("fresh")
+            && q.get("checked_at")
+                .and_then(Value::as_str)
+                .and_then(crate::jsv::date_parse)
+                .is_some_and(|ms| ctx.now as f64 - ms > 3_600_000.0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl GeminiPanel {
     /// `envOwnerOf(envId)`.
     pub(crate) fn env_owner_of(&self, env_id: &str) -> Option<String> {
@@ -148,6 +334,22 @@ impl GeminiPanel {
             .map(|s| s.get(env_id).unwrap_or(Value::Null))
     }
 
+    /// One snapshot of every per-environment collaborator for an inventory request.
+    pub(crate) fn inventory_ctx(
+        &self,
+        env_ids: &[String],
+        slots: Option<Arc<SlotReadBatch>>,
+    ) -> InvCtx {
+        InvCtx {
+            now: self.now(),
+            prefs: self.deps.prefs.snapshot(),
+            suppliers: self.deps.supplier_tags.as_ref().map(|s| s.map()),
+            runtime: self.deps.scheduler.environment_restrictions(env_ids),
+            proxies: self.deps.proxy_pool.clone().map(ProxySnapshot::new),
+            slots,
+        }
+    }
+
     /// `toEnvView(value, opts)`.
     pub(crate) fn to_env_view(
         &self,
@@ -155,41 +357,64 @@ impl GeminiPanel {
         opts: ToEnvOpts<'_>,
     ) -> Result<Value, PanelError> {
         let id = value.get("id").and_then(Value::as_str).unwrap_or("");
-        let runtime = self.deps.scheduler.environment_restriction(id);
+        let ctx = opts.ctx;
+        let runtime = match ctx.and_then(|c| c.runtime.get(id)) {
+            Some(r) => r.clone(),
+            None => self.deps.scheduler.environment_restriction(id),
+        };
         let rf = |k: &str| runtime.get(k).cloned().unwrap_or(Value::Null);
         let truthy_or_null = |v: Value| if truthy(&v) { v } else { Value::Null };
-        let supplier_tag = match opts.supplier_tag {
-            Some(t) => self
+        let supplier_tag = match (opts.supplier_tag, ctx.and_then(|c| c.suppliers.as_ref())) {
+            (Some(t), _) => self
                 .deps
                 .supplier_tags
                 .as_ref()
                 .map(|_| t.unwrap_or(Value::Null)),
-            None => self.supplier_of(id),
+            (None, Some(map)) => Some(map.get(trim(id)).cloned().unwrap_or(Value::Null)),
+            (None, None) => self.supplier_of(id),
         };
-        let slot_identity = self.deps.slot_sync.slot_identity(id);
+        let now = ctx.map_or_else(|| self.now(), |c| c.now);
+        let batch = ctx.and_then(|c| c.slots.as_deref());
+        let slot_identity = match batch {
+            Some(b) => b.identities.get(id).cloned(),
+            None => self.deps.slot_sync.slot_identity(id),
+        };
         let credential_lifecycle = match opts.credential_lifecycle {
             Some(v) => Some(v),
             None if self.deps.slot_sync.has_lifecycle() => Some(
-                self.deps
-                    .slot_sync
-                    .lifecycle_summary(id)
-                    .unwrap_or(Value::Null),
+                match batch {
+                    Some(b) => b.lifecycle_summary(id, now),
+                    None => self.deps.slot_sync.lifecycle_summary(id),
+                }
+                .unwrap_or(Value::Null),
             ),
             None => None,
         };
-        let prefs = &self.deps.prefs;
-        let mut pref = prefs.resolved(id);
+        let (stored, mut pref, global) = match ctx {
+            Some(c) => (
+                c.prefs.get(id),
+                c.prefs.resolved(id),
+                c.prefs.get_config().clone(),
+            ),
+            None => {
+                let prefs = &self.deps.prefs;
+                (prefs.get(id), prefs.resolved(id), prefs.get_config())
+            }
+        };
         if let Value::Object(m) = &mut pref {
             m.insert(
                 "subscription_expires_account".into(),
-                prefs.get(id)["subscription_expires_account"].clone(),
+                stored["subscription_expires_account"].clone(),
             );
         }
         let owner = match opts.owner_user_id {
             Some(o) => o,
             None => self.env_owner_of(id),
         };
-        let pool = self.deps.proxy_pool.as_deref();
+        let pool: Option<&dyn ProxyPoolView> = match ctx.and_then(|c| c.proxies.as_ref()) {
+            Some(p) => Some(p),
+            None => self.deps.proxy_pool.as_deref(),
+        };
         let input = EnvViewInput {
             id: opts.id,
             proxy_id: opts.proxy_id,
@@ -200,9 +425,9 @@ impl GeminiPanel {
             usage: opts.usage,
             inflight: self.deps.scheduler.inflight_of(id),
             scheduler: Some(self.deps.scheduler.as_ref()),
-            now_ms: self.now(),
+            now_ms: now,
             slot_pref: Some(pref),
-            global_config: Some(prefs.get_config()),
+            global_config: Some(global),
             restriction: rf("restriction"),
             circuit: rf("circuit"),
             live_unschedulable: truthy_or_null(rf("liveUnschedulable")),
@@ -226,32 +451,40 @@ impl GeminiPanel {
         };
         let stats = b.billing_stats(bypass).await;
         let (by_env, lifetime) = index_billing(stats.as_ref(), env_ids);
-        BillingIndex { by_env, lifetime }
+        BillingIndex::new(by_env, lifetime)
     }
 
-    fn compute_overlay(&self, raw_envs: &Value) -> Overlay {
-        let global = Value::Bool(
-            self.deps.prefs.get_config()["telemetry_enabled"]
-                .as_bool()
-                .unwrap_or(false),
-        );
+    fn compute_overlay(&self, raw_envs: &Value, ctx: &InvCtx) -> Overlay {
+        let global = Value::Array(vec![
+            Value::Bool(
+                ctx.prefs.get_config()["telemetry_enabled"]
+                    .as_bool()
+                    .unwrap_or(false),
+            ),
+            Value::Bool(self.deps.scheduler.reset_priority()),
+        ]);
         let mut items = vec![global.clone()];
         let mut rows = HashMap::new();
+        let pool: Option<&dyn ProxyPoolView> = ctx.proxies.as_ref().map(|p| p as _);
         for raw in raw_envs.as_array().map(Vec::as_slice).unwrap_or_default() {
             let Some(id) = raw.get("id").filter(|v| truthy(v)) else {
                 continue;
             };
             let id = crate::jsv::to_js_string(id);
             let owner = normalize_owner_id(self.env_owner_of(&id).as_deref());
-            let supplier = self
-                .deps
-                .supplier_tags
+            let supplier = ctx
+                .suppliers
                 .as_ref()
-                .and_then(|s| s.get(&id))
+                .and_then(|s| s.get(trim(&id)).cloned())
                 .unwrap_or(Value::Null);
-            let runtime = self.deps.scheduler.environment_restriction(&id);
-            let rf = |k: &str| runtime.get(k).cloned().unwrap_or(Value::Null);
-            let proxy_digest = self.deps.proxy_pool.as_deref().and_then(|pool| {
+            let runtime = ctx.runtime.get(&id);
+            let rf = |k: &str| {
+                runtime
+                    .and_then(|r| r.get(k))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
+            let proxy_digest = pool.and_then(|pool| {
                 inventory_proxy_url(
                     Some(pool),
                     raw.get("proxy_id").and_then(Value::as_str).unwrap_or(""),
@@ -264,12 +497,12 @@ impl GeminiPanel {
                 supplier,
                 proxy_digest.map_or(Value::Null, |u| Value::from(sha256_hex(&u))),
                 self.deps.scheduler.inflight_of(&id).unwrap_or(Value::Null),
-                self.deps.prefs.resolved(&id),
-                self.deps.prefs.get(&id)["subscription_expires_account"].clone(),
+                ctx.prefs.resolved(&id),
+                ctx.prefs.get(&id)["subscription_expires_account"].clone(),
                 rf("restriction"),
                 rf("circuit"),
                 rf("liveUnschedulable"),
-                rf("liveNode"),
+                stamp_live_node(rf("liveNode")),
             ]);
             rows.insert(id, row.to_string());
             items.push(row);
@@ -281,6 +514,36 @@ impl GeminiPanel {
         }
     }
 
+    /// The non-overlay inputs of one environment's view (`rawRowKeys` + `billingRowKeys`).
+    fn row_key(&self, value: &Value, id: &str, billing: &BillingIndex, ctx: &InvCtx) -> String {
+        let batch = ctx.slots.as_deref();
+        let lifecycle = batch.and_then(|b| b.lifecycles.get(id));
+        let archive_key = lifecycle
+            .and_then(|l| l.get("credential_key"))
+            .filter(|v| truthy(v))
+            .map(crate::jsv::to_js_string);
+        let archive: Vec<Value> = [
+            Some(id.to_owned()),
+            archive_key,
+            Some(format!("gemini:slot:{id}")),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|k| billing.lifetime_of(&k).cloned().unwrap_or(Value::Null))
+        .collect();
+        Value::Array(vec![
+            value.clone(),
+            billing.get(id).cloned().unwrap_or(Value::Null),
+            batch
+                .and_then(|b| b.identities.get(id).cloned())
+                .unwrap_or(Value::Null),
+            lifecycle.cloned().unwrap_or(Value::Null),
+            Value::Array(archive),
+        ])
+        .to_string()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn project_entry(
         &self,
         at: i64,
@@ -288,31 +551,38 @@ impl GeminiPanel {
         subscription: Option<Value>,
         billing: Arc<BillingIndex>,
         overlay: Overlay,
+        ctx: &InvCtx,
         previous: Option<&InvEntry>,
     ) -> Result<InvEntry, PanelError> {
         let envs = raw_view
             .get("environments")
             .and_then(Value::as_array)
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
-        self.deps.slot_sync.sync_for_read(&envs, true);
-        let reuse = previous.filter(|p| {
-            Arc::ptr_eq(&p.raw_view, &raw_view)
-                && Arc::ptr_eq(&p.billing, &billing)
-                && p.overlay_global == overlay.global
-        });
+        self.deps.slot_sync.sync_for_read(envs, true);
+        // Views are reused row by row across reprojections and fresh `list` responses alike:
+        // adding one account renders that account only instead of all 50+.
+        let reuse = previous.filter(|p| p.overlay_global == overlay.global);
         let mut views_by_id = HashMap::new();
+        let mut row_keys = HashMap::new();
         let mut env_views = Vec::with_capacity(envs.len());
-        for value in &envs {
+        for value in envs {
             let id = value
                 .get("id")
                 .filter(|v| truthy(v))
                 .map(crate::jsv::to_js_string);
-            if let (Some(r), Some(id)) = (reuse, id.as_deref())
+            let key = id
+                .as_deref()
+                .map(|id| self.row_key(value, id, &billing, ctx));
+            if let (Some(r), Some(id), Some(key)) = (reuse, id.as_deref(), key.as_deref())
                 && let Some(kept) = r.views_by_id.get(id)
                 && r.overlay_rows.get(id) == overlay.rows.get(id)
+                && let Some((prev_key, rendered)) = r.row_keys.get(id)
+                && prev_key == key
+                && !row_needs_reproject(kept, id, *rendered, ctx)
             {
                 views_by_id.insert(id.to_owned(), kept.clone());
+                row_keys.insert(id.to_owned(), (prev_key.clone(), *rendered));
                 env_views.push(kept.clone());
                 continue;
             }
@@ -323,11 +593,13 @@ impl GeminiPanel {
                     with_proxy_ready: true,
                     usage: gemini_usage_view(billing.get(&env_id)),
                     lifetime: Some(&billing.lifetime),
+                    ctx: Some(ctx),
                     ..ToEnvOpts::default()
                 },
             )?;
-            if let Some(id) = id {
-                views_by_id.insert(id, view.clone());
+            if let (Some(id), Some(key)) = (id, key) {
+                views_by_id.insert(id.clone(), view.clone());
+                row_keys.insert(id, (key, ctx.now));
             }
             env_views.push(view);
         }
@@ -376,10 +648,12 @@ impl GeminiPanel {
             raw_view,
             subscription,
             billing,
+            slots: ctx.slots.clone(),
             overlay_stamp: overlay.stamp,
             overlay_global: overlay.global,
             overlay_rows: overlay.rows,
             views_by_id,
+            row_keys,
             body,
             etag,
         })
@@ -391,7 +665,11 @@ impl GeminiPanel {
 
     fn stale_ms(&self) -> i64 {
         let swr = self.swr_ms();
-        if swr > 0 { (swr * 2).max(4_000) } else { 0 }
+        if swr > 0 {
+            (swr * 2).max(INVENTORY_STALE_FLOOR_MS)
+        } else {
+            0
+        }
     }
 
     /// `loadBaseInventory(forceRefresh)`.
@@ -399,6 +677,7 @@ impl GeminiPanel {
         self: Arc<Self>,
         force_refresh: bool,
     ) -> Result<Arc<InvEntry>, PanelError> {
+        let started = Instant::now();
         let load_epoch = self.inv.lock().epoch;
         let crag = self.deps.crag.clone();
         if let Some(sub) = crag.as_ref().filter(|s| s.has_sync_pending()) {
@@ -422,6 +701,7 @@ impl GeminiPanel {
                 }
             }
         }
+        let host_list_ms = started.elapsed().as_millis();
         let env_ids: Vec<String> = view["environments"]
             .as_array()
             .map(|l| {
@@ -434,7 +714,9 @@ impl GeminiPanel {
                     .collect()
             })
             .unwrap_or_default();
-        let (subscription, billing) = futures_util::future::join(
+        let live_ids = env_ids_of(&view["environments"]);
+        let billing_started = Instant::now();
+        let (subscription, billing, slots) = futures_util::future::join3(
             async {
                 match crag.as_ref() {
                     Some(sub) => sub.status(false).await.ok(),
@@ -442,21 +724,63 @@ impl GeminiPanel {
                 }
             },
             self.billing_index(force_refresh, &env_ids),
+            self.deps.slot_sync.read_batch(&live_ids),
         )
         .await;
+        let billing_ms = billing_started.elapsed().as_millis();
+        let pg_queries = slots.as_ref().map_or(0, |b| b.queries);
         let billing = Arc::new(billing);
-        let overlay = self.compute_overlay(&view["environments"]);
+        let overlay_started = Instant::now();
+        let ctx = self.inventory_ctx(&live_ids, slots.map(Arc::new));
+        let overlay = self.compute_overlay(&view["environments"], &ctx);
+        let overlay_ms = overlay_started.elapsed().as_millis();
+        let previous = if force_refresh {
+            None
+        } else {
+            self.inv.lock().last.clone()
+        };
+        let project_started = Instant::now();
         let entry = Arc::new(self.project_entry(
-            self.now(),
+            ctx.now,
             Arc::new(view),
             subscription,
             billing,
             overlay,
-            None,
+            &ctx,
+            previous.as_deref(),
         )?);
+        let project_ms = project_started.elapsed().as_millis();
+        let total_ms = started.elapsed().as_millis();
+        let envs = live_ids.len();
+        if total_ms >= INVENTORY_SLOW_MS {
+            tracing::warn!(
+                envs,
+                total_ms,
+                host_list_ms,
+                billing_ms,
+                overlay_ms,
+                project_ms,
+                pg_queries,
+                "[gemini] slow inventory load"
+            );
+        } else {
+            tracing::debug!(
+                envs,
+                total_ms,
+                host_list_ms,
+                billing_ms,
+                overlay_ms,
+                project_ms,
+                pg_queries,
+                "[gemini] inventory load"
+            );
+        }
         let mut st = self.inv.lock();
-        if self.swr_ms() > 0 && load_epoch == st.epoch {
-            st.cache = Some(entry.clone());
+        if load_epoch == st.epoch {
+            st.last = Some(entry.clone());
+            if self.swr_ms() > 0 {
+                st.cache = Some(entry.clone());
+            }
         }
         Ok(entry)
     }
@@ -536,19 +860,28 @@ impl GeminiPanel {
             (entry, if bypass { "bypass" } else { "miss" })
         };
         if cache_status == "hit" || cache_status == "stale" {
-            let current = self.compute_overlay(&base.raw_view["environments"]);
-            if current.stamp != base.overlay_stamp {
+            let ids = env_ids_of(&base.raw_view["environments"]);
+            let ctx = self.inventory_ctx(&ids, base.slots.clone());
+            let current = self.compute_overlay(&base.raw_view["environments"], &ctx);
+            let any_row_expired = base.row_keys.iter().any(|(id, (_, rendered))| {
+                base.views_by_id
+                    .get(id)
+                    .is_some_and(|kept| row_needs_reproject(kept, id, *rendered, &ctx))
+            });
+            if current.stamp != base.overlay_stamp || any_row_expired {
                 let re = Arc::new(self.project_entry(
                     base.at,
                     base.raw_view.clone(),
                     base.subscription.clone(),
                     base.billing.clone(),
                     current,
+                    &ctx,
                     Some(&base),
                 )?);
                 let mut st = self.inv.lock();
                 if st.cache.as_ref().is_some_and(|c| Arc::ptr_eq(c, &base)) {
                     st.cache = Some(re.clone());
+                    st.last = Some(re.clone());
                 }
                 drop(st);
                 base = re;
@@ -556,6 +889,10 @@ impl GeminiPanel {
         }
         let full = base.body["data"].clone();
         let (inventory, body, etag) = if filter_owner.is_some() || filter_supplier.is_some() {
+            let suppliers = filter_supplier
+                .as_ref()
+                .and(self.deps.supplier_tags.as_ref())
+                .map(|t| t.map());
             let envs = full["environments"].as_array().cloned().unwrap_or_default();
             let visible: Vec<Value> = envs
                 .into_iter()
@@ -565,16 +902,10 @@ impl GeminiPanel {
                         .as_ref()
                         .is_none_or(|o| self.env_owner_of(id).as_ref() == Some(o))
                         && filter_supplier.as_ref().is_none_or(|s| {
-                            self.deps
-                                .supplier_tags
+                            suppliers
                                 .as_ref()
-                                .and_then(|t| t.get(id))
-                                .and_then(|t| {
-                                    t.get("supplier_id")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned)
-                                })
-                                .as_deref()
+                                .and_then(|t| t.get(trim(id)))
+                                .and_then(|t| t.get("supplier_id").and_then(Value::as_str))
                                 == Some(s.as_str())
                         })
                 })
@@ -637,4 +968,384 @@ impl GeminiPanel {
 
 pub(super) fn is_inventory(req: &PanelRequest) -> bool {
     req.method == "GET" && req.path == PANEL_PATH
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collab::{SchedulerView, SlotSync};
+    use crate::panel::GeminiPanelDeps;
+    use async_trait::async_trait;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    const ENVS: usize = 60;
+    const PROXIES: usize = 100;
+
+    fn env_id(i: usize) -> String {
+        format!("gemini-{i:024x}")
+    }
+
+    struct Host;
+
+    #[async_trait]
+    impl crate::host_api::HostApi for Host {
+        async fn call(&self, op: &str, _payload: Value) -> Result<Value, PanelError> {
+            assert_eq!(op, "list");
+            let envs: Vec<Value> = (0..ENVS)
+                .map(|i| {
+                    json!({
+                        "id": env_id(i),
+                        "name": format!("g-{i:02}"),
+                        "proxy_id": format!("px-{}", i % PROXIES),
+                        "auth_state": "authorized",
+                        "auth_method": "oauth",
+                        "models_discovered": true,
+                        "account": { "email": format!("g{i}@example.com") },
+                    })
+                })
+                .collect();
+            Ok(json!({ "environments": envs, "payload_state": "installed" }))
+        }
+    }
+
+    struct NoMaint;
+
+    #[async_trait]
+    impl crate::panel::MaintenanceApi for NoMaint {
+        async fn call(
+            &self,
+            _op: crate::gemini_host::maintenance::MaintenanceOp,
+            _body: Value,
+        ) -> Result<Value, crate::gemini_host::error::GeminiError> {
+            Ok(json!({}))
+        }
+    }
+
+    #[derive(Default)]
+    struct Pool {
+        lists: AtomicUsize,
+        auths: AtomicUsize,
+    }
+
+    impl ProxyPoolView for Pool {
+        fn proxies(&self, owner: Option<&str>) -> Vec<Value> {
+            self.lists.fetch_add(1, Ordering::Relaxed);
+            if owner.is_some() {
+                return Vec::new();
+            }
+            (0..PROXIES)
+                .map(|i| json!({ "id": format!("px-{i}"), "enabled": true, "status": "ok" }))
+                .collect()
+        }
+        fn with_auth(&self, id: &str) -> Option<Value> {
+            self.auths.fetch_add(1, Ordering::Relaxed);
+            Some(json!({ "url": format!("socks5h://198.51.100.7:{}", 1000 + id.len()) }))
+        }
+    }
+
+    /// One cooling node whose `cooldown_left_ms` follows the clock (as `live_snapshot` does).
+    struct Sched {
+        clock: Arc<AtomicI64>,
+        snapshots: AtomicUsize,
+        single: AtomicUsize,
+    }
+
+    impl Sched {
+        fn restriction(&self, id: &str) -> Value {
+            let now = self.clock.load(Ordering::Relaxed);
+            let until = 1_800_000_000_000_i64;
+            if id != env_id(0) || now >= until {
+                return json!({ "restriction": null, "circuit": null, "liveNode": null });
+            }
+            json!({
+                "restriction": { "reason": "cooldown", "text": "冷却中", "until": until },
+                "circuit": null,
+                "liveUnschedulable": null,
+                "liveNode": {
+                    "source": "rust-live",
+                    "in_cooldown": true,
+                    "cooldown_until_ms": until,
+                    "cooldown_left_ms": until - now,
+                    "model_cooldowns": [{
+                        "model_scope": "gemini-3-pro",
+                        "reason": "rate_limited",
+                        "cooldown_until_ms": until,
+                        "cooldown_left_ms": until - now,
+                    }],
+                },
+            })
+        }
+    }
+
+    #[async_trait]
+    impl SchedulerView for Sched {
+        fn environment_restriction(&self, env_id: &str) -> Value {
+            self.single.fetch_add(1, Ordering::Relaxed);
+            self.restriction(env_id)
+        }
+        fn environment_restrictions(&self, env_ids: &[String]) -> HashMap<String, Value> {
+            self.snapshots.fetch_add(1, Ordering::Relaxed);
+            env_ids
+                .iter()
+                .map(|id| (id.clone(), self.restriction(id)))
+                .collect()
+        }
+    }
+
+    #[derive(Default)]
+    struct Slots {
+        batches: AtomicUsize,
+        single: AtomicUsize,
+    }
+
+    impl SlotSync for Slots {
+        fn read_batch<'a>(
+            &'a self,
+            env_ids: &'a [String],
+        ) -> futures_util::future::BoxFuture<'a, Option<SlotReadBatch>> {
+            self.batches.fetch_add(1, Ordering::Relaxed);
+            let identities = env_ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    (
+                        id.clone(),
+                        json!({ "slot_code": format!("g-{i:02}"), "slot_seq": i + 1 }),
+                    )
+                })
+                .collect();
+            Box::pin(async move {
+                Some(SlotReadBatch {
+                    identities,
+                    lifecycles: HashMap::new(),
+                    format_lifecycle: |_, _| None,
+                    queries: 2,
+                })
+            })
+        }
+        fn slot_identity(&self, _env_id: &str) -> Option<Value> {
+            self.single.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        fn has_lifecycle(&self) -> bool {
+            true
+        }
+        fn lifecycle_summary(&self, _env_id: &str) -> Option<Value> {
+            self.single.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    struct Fixture {
+        panel: Arc<GeminiPanel>,
+        clock: Arc<AtomicI64>,
+        sched: Arc<Sched>,
+        slots: Arc<Slots>,
+        pool: Arc<Pool>,
+    }
+
+    fn fixture() -> Fixture {
+        let clock = Arc::new(AtomicI64::new(1_790_000_000_000));
+        let sched = Arc::new(Sched {
+            clock: clock.clone(),
+            snapshots: AtomicUsize::new(0),
+            single: AtomicUsize::new(0),
+        });
+        let slots = Arc::new(Slots::default());
+        let pool = Arc::new(Pool::default());
+        let mut deps = GeminiPanelDeps::new(Arc::new(Host), Arc::new(NoMaint));
+        let c = clock.clone();
+        deps.clock = Arc::new(move || c.load(Ordering::Relaxed));
+        deps.scheduler = sched.clone();
+        deps.slot_sync = slots.clone();
+        deps.proxy_pool = Some(pool.clone());
+        Fixture {
+            panel: Arc::new(GeminiPanel::new(deps)),
+            clock,
+            sched,
+            slots,
+            pool,
+        }
+    }
+
+    async fn get(p: &Arc<GeminiPanel>) -> PanelAnswer {
+        let ans = p
+            .inventory(&PanelRequest::new("GET", PANEL_PATH))
+            .await
+            .expect("inventory");
+        assert_eq!(ans.status, 200, "{:?}", ans.body);
+        ans
+    }
+
+    #[tokio::test]
+    async fn inventory_reads_each_collaborator_once_per_request_not_per_environment() {
+        let f = fixture();
+        let ans = get(&f.panel).await;
+        let envs = ans.body.as_ref().unwrap()["data"]["environments"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(envs, ENVS);
+        // One live snapshot, one slot batch, and no per-row fallbacks.
+        assert_eq!(f.sched.snapshots.load(Ordering::Relaxed), 1);
+        assert_eq!(f.sched.single.load(Ordering::Relaxed), 0);
+        assert_eq!(f.slots.batches.load(Ordering::Relaxed), 1);
+        assert_eq!(f.slots.single.load(Ordering::Relaxed), 0);
+        // The proxy list is read once per owner and each proxy's credentials once, although the
+        // overlay digest and the view both resolve every environment's proxy.
+        assert_eq!(f.pool.lists.load(Ordering::Relaxed), 1);
+        assert_eq!(f.pool.auths.load(Ordering::Relaxed), ENVS.min(PROXIES));
+        let first = &ans.body.as_ref().unwrap()["data"]["environments"][1];
+        assert_eq!(first["slot_code"], json!("g-01"), "{first}");
+        assert_eq!(first["proxy_ready"], json!(true), "{first}");
+    }
+
+    #[tokio::test]
+    async fn a_cooldown_countdown_alone_keeps_the_cached_inventory_and_its_etag() {
+        let f = fixture();
+        let a = get(&f.panel).await;
+        assert_eq!(a.header("X-Snapshot-Cache"), Some("miss"));
+        let cached = f.panel.inv.lock().cache.clone().unwrap();
+        // 1.5 s later only `cooldown_left_ms` moved: the cached projection is served as is (no
+        // re-render of the cooling rows), with the same ETag.
+        f.clock.fetch_add(1_500, Ordering::Relaxed);
+        let b = get(&f.panel).await;
+        assert_eq!(b.header("X-Snapshot-Cache"), Some("hit"));
+        assert_eq!(a.header("ETag"), b.header("ETag"));
+        let still = f.panel.inv.lock().cache.clone().unwrap();
+        assert!(
+            Arc::ptr_eq(&cached, &still),
+            "countdown alone re-projected the inventory"
+        );
+        // The cooldown ending (restriction gone) still re-renders the row.
+        f.clock.store(1_800_000_000_001, Ordering::Relaxed);
+        let c = get(&f.panel).await;
+        assert_ne!(a.header("ETag"), c.header("ETag"));
+    }
+
+    #[tokio::test]
+    async fn the_panel_poll_interval_is_served_from_the_stale_window() {
+        let f = fixture();
+        get(&f.panel).await;
+        // The panel polls every 5 s: past the 2 s fresh window the cached inventory is served
+        // stale (refreshed in the background) instead of a synchronous reload.
+        f.clock.fetch_add(5_000, Ordering::Relaxed);
+        let b = get(&f.panel).await;
+        assert_eq!(b.header("X-Snapshot-Cache"), Some("stale"));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_load_reuses_unchanged_rows_and_rerenders_once_they_age_out() {
+        let f = fixture();
+        let a = get(&f.panel).await;
+        let first = f.panel.inv.lock().last.clone().unwrap();
+        // Force a fresh load (write invalidation keeps no rows; a background refresh does).
+        f.clock.fetch_add(1_000, Ordering::Relaxed);
+        let b = f.panel.clone().load_base_inventory(false).await.unwrap();
+        let reused = b
+            .row_keys
+            .values()
+            .filter(|(_, at)| *at == first.at)
+            .count();
+        assert_eq!(reused, ENVS, "unchanged rows keep their render time");
+        assert_eq!(a.header("ETag").unwrap(), b.etag);
+        f.clock.fetch_add(VIEW_REUSE_MAX_AGE_MS, Ordering::Relaxed);
+        let c = f.panel.clone().load_base_inventory(false).await.unwrap();
+        assert!(c.row_keys.values().all(|(_, at)| *at > first.at));
+    }
+
+    #[tokio::test]
+    async fn refresh_bypass_skips_old_row_reuse() {
+        let f = fixture();
+        let _ = get(&f.panel).await;
+        let first_at = f.panel.inv.lock().last.clone().unwrap().at;
+        // 1s later a forced refresh (`refresh=1`) must NOT reuse rows rendered at `first_at`.
+        f.clock.fetch_add(1_000, Ordering::Relaxed);
+        let req = PanelRequest::new("GET", &format!("{PANEL_PATH}?refresh=1"));
+        let ans = f.panel.inventory(&req).await.expect("refresh");
+        assert_eq!(ans.header("X-Snapshot-Cache"), Some("bypass"));
+        let entry = f.panel.inv.lock().last.clone().unwrap();
+        assert!(
+            entry.row_keys.values().all(|(_, at)| *at > first_at),
+            "bypass must re-render every row rather than reusing prior rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn hit_reprojects_pending_auto_stop_and_aged_rows_even_when_stamp_matches() {
+        let f = fixture();
+        // Set a pending auto_stop on env-1 whose due_at is 30s in the future.
+        let start = f.clock.load(Ordering::Relaxed);
+        let due_iso = crate::jsv::iso((start + 30_000) as f64).unwrap();
+        let mut patch = Map::new();
+        patch.insert(
+            "auto_stop".into(),
+            json!({
+                "state": "pending",
+                "reason": "quota_exhausted",
+                "detected_at": crate::jsv::iso(start as f64).unwrap(),
+                "due_at": due_iso,
+            }),
+        );
+        f.panel
+            .deps
+            .prefs
+            .patch(&env_id(1), &patch)
+            .expect("patch auto_stop");
+        let a = get(&f.panel).await;
+        let rem_a =
+            a.body.as_ref().unwrap()["data"]["environments"][1]["auto_stop"]["remaining_sec"]
+                .as_i64()
+                .unwrap();
+        assert_eq!(rem_a, 30);
+
+        // 1.5s later: still within SWR fresh window (2s) and overlay stamp is identical,
+        // yet remaining_sec ticked down from 30 -> 29, so the hit must re-project that row.
+        f.clock.fetch_add(1_500, Ordering::Relaxed);
+        let b = get(&f.panel).await;
+        assert_eq!(b.header("X-Snapshot-Cache"), Some("hit"));
+        let rem_b =
+            b.body.as_ref().unwrap()["data"]["environments"][1]["auto_stop"]["remaining_sec"]
+                .as_i64()
+                .unwrap();
+        assert_eq!(
+            rem_b, 29,
+            "pending auto_stop remaining_sec must not freeze on hit"
+        );
+
+        // Carry-over reuse age test: at t + 8s do a background load that reuses env-2 (rendered at start),
+        // then at t + 11s hit the cache (3s after base.at, so stale window): env-2 is >10s old and
+        // must re-project even though overlay_stamp is unchanged.
+        f.clock.store(start + 8_000, Ordering::Relaxed);
+        let mid = f.panel.clone().load_base_inventory(false).await.unwrap();
+        assert_eq!(mid.row_keys.get(&env_id(2)).unwrap().1, start);
+        f.clock
+            .store(start + VIEW_REUSE_MAX_AGE_MS + 1_000, Ordering::Relaxed);
+        let _ = get(&f.panel).await;
+        let after = f.panel.inv.lock().cache.clone().unwrap();
+        assert!(
+            after.row_keys.get(&env_id(2)).unwrap().1 > start,
+            "aged row (> VIEW_REUSE_MAX_AGE_MS) must re-project on cache hit/stale"
+        );
+    }
+
+    #[test]
+    fn stamp_live_node_drops_only_the_countdowns() {
+        let live = json!({
+            "in_cooldown": true,
+            "cooldown_until_ms": 9,
+            "cooldown_left_ms": 3,
+            "model_cooldowns": [{ "model_scope": "m", "cooldown_until_ms": 9, "cooldown_left_ms": 3 }],
+        });
+        assert_eq!(
+            stamp_live_node(live),
+            json!({
+                "in_cooldown": true,
+                "cooldown_until_ms": 9,
+                "model_cooldowns": [{ "model_scope": "m", "cooldown_until_ms": 9 }],
+            })
+        );
+        assert_eq!(stamp_live_node(Value::Null), Value::Null);
+    }
 }

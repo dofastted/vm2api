@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { lazy, Suspense, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   RefusalDeviceBlock,
@@ -9,15 +9,7 @@ import type {
   UsageLogRow,
   UsageLogsBatchResult,
 } from '@/types/panel-usage-logs'
-import {
-  Check,
-  Copy,
-  Fingerprint,
-  Search,
-  ShieldBan,
-  ShieldOff,
-  X,
-} from 'lucide-react'
+import { Fingerprint, Search, ShieldBan, ShieldOff, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { fmtExpiresAt } from '@/lib/format'
@@ -25,41 +17,53 @@ import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { EmptyNotice, Group, ToggleItem, ToggleList } from './blocks'
+import {
+  COARSE_TARGET_CLASS,
+  CopyIconButton,
+  EmptyNotice,
+  Group,
+  handleRovingRadioKeyDown,
+  LoadError,
+  LoadingPulse,
+  RISK_TAB_TRIGGER_CLASS,
+  ToggleItem,
+  ToggleList,
+  TrashButton,
+} from './blocks'
 import { refusalGuardsQueryOptions } from './queries'
-import { RiskPolicyForm } from './risk-policy-form'
 import { formatBanReasonLabel, formatDurationMinutes } from './upstream-400'
 
-function CopyIdButton({ value, label }: { value: string; label: string }) {
-  const [copied, setCopied] = useState(false)
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(value)
-      setCopied(true)
-      toast.success(`已复制${label}`)
-      window.setTimeout(() => setCopied(false), 1500)
-    } catch {
-      toast.error('复制失败')
-    }
-  }
+const LazyRiskPolicyForm = lazy(() =>
+  import('./risk-policy-form').then((m) => ({ default: m.RiskPolicyForm }))
+)
+
+type GuardConfirm = {
+  title: string
+  desc: string
+  confirmText: string
+  path: string
+  body?: Record<string, unknown>
+  toastText: string
+}
+
+function matchesNeedle(
+  values: Array<string | null | undefined>,
+  needle: string
+) {
   return (
-    <button
-      type='button'
-      aria-label={`复制${label}`}
-      title={`复制${label}`}
-      onClick={handleCopy}
-      className='inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
-    >
-      {copied ? (
-        <Check
-          className='size-3.5 text-[var(--status-ok)]'
-          aria-hidden='true'
-        />
-      ) : (
-        <Copy className='size-3' aria-hidden='true' />
-      )}
-    </button>
+    !needle ||
+    values.some((v) =>
+      String(v || '')
+        .toLowerCase()
+        .includes(needle)
+    )
   )
 }
 
@@ -80,6 +84,16 @@ export function RefusalSettings({
 }) {
   const qc = useQueryClient()
   const q = useQuery(refusalGuardsQueryOptions())
+  const similarityGroupRef = useRef<HTMLDivElement>(null)
+  const focusSimilarity = (val: number) => {
+    const idx = SIMILARITY_CHOICES.indexOf(
+      val as (typeof SIMILARITY_CHOICES)[number]
+    )
+    if (idx < 0) return
+    similarityGroupRef.current
+      ?.querySelectorAll<HTMLButtonElement>('[role="radio"]')
+      ?.[idx]?.focus()
+  }
 
   const save = useMutation({
     mutationFn: (patch: Partial<RefusalGuardConfig>) =>
@@ -91,13 +105,26 @@ export function RefusalSettings({
       toast.success(section === 'jev' ? '已保存降级策略' : '已保存前置策略')
       qc.setQueryData(refusalGuardsQueryOptions().queryKey, data)
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: (error: Error, patch) => {
+      toast.error(error.message)
+      if (
+        patch.similarity != null &&
+        similarityGroupRef.current?.contains(document.activeElement)
+      ) {
+        const reverted = q.data?.similarity ?? 90
+        queueMicrotask(() => focusSimilarity(reverted))
+      }
+    },
   })
 
-  if (q.error) return <SettingsError error={q.error} />
-  if (!q.data) return <SettingsLoading />
+  if (q.error) return <LoadError error={q.error} />
+  if (!q.data) return <LoadingPulse />
   const data = q.data
   const similarity = data.similarity ?? 90
+  const activeSimilarity =
+    save.isPending && save.variables?.similarity != null
+      ? save.variables.similarity
+      : similarity
   const sessionBlockLabel = formatDurationMinutes(
     data.risk_audit?.session_block_minutes
   )
@@ -110,82 +137,101 @@ export function RefusalSettings({
           hint='上游策略拒答回填为指纹。重复命中返回不可重试的 400；相似匹配只比较用户正文。开关立即生效。'
         >
           <ToggleList>
-            <ToggleItem
-              label='封锁拒答会话'
-              desc={`同时控制上游拒答永久封锁、上游 400 ${sessionBlockLabel}封锁与 JEV 会话封锁；关闭后不再拦截已封锁会话，不受下面拒答缓存总开关影响。`}
-            >
-              <Switch
-                checked={data.session_block_enabled !== false}
-                disabled={save.isPending}
-                onCheckedChange={(session_block_enabled) =>
-                  save.mutate({ session_block_enabled })
-                }
-              />
-            </ToggleItem>
-            <ToggleItem
-              label='Google 429 会话封禁'
-              desc={`默认关闭（不拦截 Google 请求）。开启后 Google/Gemini 上游 429 触发止损并封锁该会话 ${sessionBlockLabel}。`}
-            >
-              <Switch
-                checked={data.gemini_429_block_enabled === true}
-                disabled={
-                  save.isPending || data.session_block_enabled === false
-                }
-                onCheckedChange={(gemini_429_block_enabled) =>
-                  save.mutate({ gemini_429_block_enabled })
-                }
-              />
-            </ToggleItem>
-            <ToggleItem
-              label='拦截重复拒答'
-              desc='REFUSAL_GUARD=0 时不使用拒答缓存'
-            >
-              <Switch
-                checked={data.enabled}
-                disabled={save.isPending}
-                onCheckedChange={(enabled) => save.mutate({ enabled })}
-              />
-            </ToggleItem>
-            <ToggleItem label='近似拦截' desc='不含共享 system'>
-              <Switch
-                checked={data.similarity_enabled !== false}
-                disabled={save.isPending || !data.enabled}
-                onCheckedChange={(similarity_enabled) =>
-                  save.mutate({ similarity_enabled })
-                }
-              />
-            </ToggleItem>
-            <ToggleItem
-              label='启用分级封禁'
-              desc='设备／机器按违规次数升级；违规会话永久阻止。'
-            >
-              <Switch
-                checked={data.device_block_enabled !== false}
-                disabled={save.isPending || !data.enabled}
-                onCheckedChange={(device_block_enabled) =>
-                  save.mutate({ device_block_enabled })
-                }
-              />
-            </ToggleItem>
+            {(
+              [
+                [
+                  '封锁拒答会话',
+                  `同时控制上游拒答永久封锁、上游 400 ${sessionBlockLabel}封锁与 JEV 会话封锁；关闭后不再拦截已封锁会话，不受下面拒答缓存总开关影响。`,
+                  data.session_block_enabled !== false,
+                  false,
+                  (session_block_enabled: boolean) =>
+                    save.mutate({ session_block_enabled }),
+                ],
+                [
+                  'Google 429 会话封禁',
+                  `默认关闭（不拦截 Google 请求）。开启后 Google/Gemini 上游 429 触发止损并封锁该会话 ${sessionBlockLabel}。`,
+                  data.gemini_429_block_enabled === true,
+                  data.session_block_enabled === false,
+                  (gemini_429_block_enabled: boolean) =>
+                    save.mutate({ gemini_429_block_enabled }),
+                ],
+                [
+                  '拦截重复拒答',
+                  'REFUSAL_GUARD=0 时不使用拒答缓存',
+                  data.enabled,
+                  false,
+                  (enabled: boolean) => save.mutate({ enabled }),
+                ],
+                [
+                  '近似拦截',
+                  '不含共享 system',
+                  data.similarity_enabled !== false,
+                  !data.enabled,
+                  (similarity_enabled: boolean) =>
+                    save.mutate({ similarity_enabled }),
+                ],
+                [
+                  '启用分级封禁',
+                  '设备／机器按违规次数升级；违规会话永久阻止。',
+                  data.device_block_enabled !== false,
+                  !data.enabled,
+                  (device_block_enabled: boolean) =>
+                    save.mutate({ device_block_enabled }),
+                ],
+              ] as const
+            ).map(([label, desc, checked, extraDisabled, onChange]) => (
+              <ToggleItem key={label} label={label} desc={desc}>
+                <Switch
+                  checked={checked}
+                  disabled={save.isPending || extraDisabled}
+                  onCheckedChange={onChange}
+                />
+              </ToggleItem>
+            ))}
             <ToggleItem label='相似度' desc='越高越不容易误伤'>
               <div
+                ref={similarityGroupRef}
                 role='radiogroup'
                 aria-label='相似度'
+                aria-busy={
+                  save.isPending && save.variables?.similarity != null
+                    ? true
+                    : undefined
+                }
                 className='flex rounded-lg bg-muted p-0.5'
               >
-                {SIMILARITY_CHOICES.map((choice) => (
+                {SIMILARITY_CHOICES.map((choice, index) => (
                   <button
                     key={choice}
                     type='button'
                     role='radio'
-                    aria-checked={similarity === choice}
+                    aria-checked={activeSimilarity === choice}
+                    aria-disabled={save.isPending || undefined}
+                    tabIndex={activeSimilarity === choice ? 0 : -1}
                     disabled={
-                      save.isPending ||
-                      !data.enabled ||
-                      data.similarity_enabled === false
+                      !data.enabled || data.similarity_enabled === false
                     }
-                    onClick={() => save.mutate({ similarity: choice })}
-                    className='cursor-pointer rounded-md px-2 py-1 text-xs text-muted-foreground tabular-nums transition-colors duration-200 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 aria-checked:bg-background aria-checked:text-foreground aria-checked:shadow-sm'
+                    onClick={() => {
+                      if (!save.isPending) save.mutate({ similarity: choice })
+                    }}
+                    onKeyDown={(e) =>
+                      handleRovingRadioKeyDown(
+                        e,
+                        SIMILARITY_CHOICES.length,
+                        index,
+                        (next) => {
+                          if (!save.isPending) {
+                            save.mutate({
+                              similarity: SIMILARITY_CHOICES[next],
+                            })
+                          }
+                        }
+                      )
+                    }
+                    className={cn(
+                      'min-h-6 cursor-pointer rounded-md px-2 py-1 text-xs text-muted-foreground tabular-nums transition-colors duration-200 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 aria-checked:bg-background aria-checked:text-foreground aria-checked:shadow-sm',
+                      COARSE_TARGET_CLASS
+                    )}
                   >
                     {choice}%
                   </button>
@@ -195,32 +241,17 @@ export function RefusalSettings({
           </ToggleList>
         </Group>
       )}
-      <RiskPolicyForm
-        key={JSON.stringify(data.risk_audit)}
-        section={section}
-        value={data.risk_audit}
-        pending={save.isPending}
-        onDirtyChange={onDirtyChange}
-        onSave={(risk_audit) => save.mutate({ risk_audit })}
-      />
+      <Suspense fallback={<LoadingPulse />}>
+        <LazyRiskPolicyForm
+          key={JSON.stringify(data.risk_audit)}
+          section={section}
+          value={data.risk_audit}
+          pending={save.isPending}
+          onDirtyChange={onDirtyChange}
+          onSave={(risk_audit) => save.mutate({ risk_audit })}
+        />
+      </Suspense>
     </div>
-  )
-}
-
-function SettingsError({ error }: { error: Error }) {
-  return (
-    <p className='p-4 text-sm text-destructive' role='alert'>
-      {error.message}
-    </p>
-  )
-}
-
-function SettingsLoading() {
-  return (
-    <div
-      className='h-40 animate-pulse bg-muted/40 motion-reduce:animate-none'
-      aria-busy='true'
-    />
   )
 }
 
@@ -236,12 +267,7 @@ export function RefusalRecords({
   )
   const [query, setQuery] = useState('')
   const [activeOnly, setActiveOnly] = useState(false)
-  const [clearOpen, setClearOpen] = useState(false)
-  const [clearDevicesOpen, setClearDevicesOpen] = useState(false)
-  const [clearSessionsOpen, setClearSessionsOpen] = useState(false)
-  const [deleteFp, setDeleteFp] = useState<string | null>(null)
-  const [unblockId, setUnblockId] = useState<string | null>(null)
-  const [unblockSessionId, setUnblockSessionId] = useState<string | null>(null)
+  const [confirm, setConfirm] = useState<GuardConfirm | null>(null)
 
   const source = useMutation({
     mutationFn: async (
@@ -266,14 +292,15 @@ export function RefusalRecords({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  const remove = useMutation({
-    mutationFn: (fingerprint: string) =>
-      api<RefusalGuardConfig>(`/api/panel/refusal-guards/${fingerprint}`, {
+  const guardAction = useMutation({
+    mutationFn: (action: GuardConfirm) =>
+      api<RefusalGuardConfig>(action.path, {
         method: 'DELETE',
+        body: action.body ? JSON.stringify(action.body) : undefined,
       }),
-    onSuccess: async () => {
-      toast.success('已删除指纹')
-      setDeleteFp(null)
+    onSuccess: async (_, action) => {
+      toast.success(action.toastText)
+      setConfirm(null)
       await qc.invalidateQueries({
         queryKey: refusalGuardsQueryOptions().queryKey,
       })
@@ -281,140 +308,38 @@ export function RefusalRecords({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  const clear = useMutation({
-    mutationFn: () =>
-      api<RefusalGuardConfig>('/api/panel/refusal-guards', {
-        method: 'DELETE',
-        body: JSON.stringify({ confirm: true }),
-      }),
-    onSuccess: async () => {
-      toast.success('已清空拒答缓存')
-      setClearOpen(false)
-      await qc.invalidateQueries({
-        queryKey: refusalGuardsQueryOptions().queryKey,
-      })
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-
-  const unblock = useMutation({
-    mutationFn: (target: {
-      deviceId: string
-      subjectKind?: RefusalDeviceBlock['subject_kind']
-    }) =>
-      api<RefusalGuardConfig>('/api/panel/refusal-device-blocks', {
-        method: 'DELETE',
-        body: JSON.stringify({ device_id: target.deviceId }),
-      }),
-    onSuccess: async (_, target) => {
-      toast.success(
-        target.subjectKind === 'session' ? '已解除会话封禁' : '已解除设备封禁'
-      )
-      setUnblockId(null)
-      await qc.invalidateQueries({
-        queryKey: refusalGuardsQueryOptions().queryKey,
-      })
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-
-  const clearDevices = useMutation({
-    mutationFn: () =>
-      api<RefusalGuardConfig>('/api/panel/refusal-device-blocks', {
-        method: 'DELETE',
-        body: JSON.stringify({ confirm: true }),
-      }),
-    onSuccess: async () => {
-      toast.success('已清空全部设备与根会话封禁')
-      setClearDevicesOpen(false)
-      await qc.invalidateQueries({
-        queryKey: refusalGuardsQueryOptions().queryKey,
-      })
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-
-  const unblockSession = useMutation({
-    mutationFn: (sessionId: string) =>
-      api<RefusalGuardConfig>('/api/panel/refusal-session-blocks', {
-        method: 'DELETE',
-        body: JSON.stringify({ session_id: sessionId }),
-      }),
-    onSuccess: async () => {
-      toast.success('已解除会话封禁')
-      setUnblockSessionId(null)
-      await qc.invalidateQueries({
-        queryKey: refusalGuardsQueryOptions().queryKey,
-      })
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-
-  const clearSessions = useMutation({
-    mutationFn: () =>
-      api<RefusalGuardConfig>('/api/panel/refusal-session-blocks', {
-        method: 'DELETE',
-        body: JSON.stringify({ confirm: true }),
-      }),
-    onSuccess: async () => {
-      toast.success('已清空根会话封禁')
-      setClearSessionsOpen(false)
-      await qc.invalidateQueries({
-        queryKey: refusalGuardsQueryOptions().queryKey,
-      })
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-
-  if (q.error) return <SettingsError error={q.error} />
-  if (!q.data) return <SettingsLoading />
+  if (q.error) return <LoadError error={q.error} />
+  if (!q.data) return <LoadingPulse />
   const data = q.data
   const devices = data.devices ?? []
   const deviceCount = data.device_count ?? devices.length
   const sessions = data.sessions ?? []
   const sessionCount = data.session_count ?? sessions.length
-  const deleting = data.items.find((item) => item.fingerprint === deleteFp)
-  const unblocking = devices.find((item) => item.device_id === unblockId)
   const nowMs = Date.now()
   const needle = query.trim().toLowerCase()
   const isDeviceActive = (item: RefusalDeviceBlock) =>
     !item.expires_at || Date.parse(item.expires_at) > nowMs
   const activeDeviceCount = devices.filter(isDeviceActive).length
-  const filteredDevices = devices.filter((item) => {
-    if (activeOnly && !isDeviceActive(item)) return false
-    if (!needle) return true
-    return [
-      item.identity_value,
-      item.device_id,
-      item.session_id,
-      item.reason,
-    ].some((v) =>
-      String(v || '')
-        .toLowerCase()
-        .includes(needle)
+  const filteredDevices = devices.filter(
+    (item) =>
+      (!activeOnly || isDeviceActive(item)) &&
+      matchesNeedle(
+        [item.identity_value, item.device_id, item.session_id, item.reason],
+        needle
+      )
+  )
+  const filteredSessions = sessions.filter((item) =>
+    matchesNeedle(
+      [item.session_id, item.reason, item.preview, item.model],
+      needle
     )
-  })
-  const filteredSessions = sessions.filter((item) => {
-    if (!needle) return true
-    return [item.session_id, item.reason, item.preview, item.model].some((v) =>
-      String(v || '')
-        .toLowerCase()
-        .includes(needle)
+  )
+  const filteredItems = data.items.filter((item) =>
+    matchesNeedle(
+      [item.fingerprint, item.preview, item.error_message, item.model],
+      needle
     )
-  })
-  const filteredItems = data.items.filter((item) => {
-    if (!needle) return true
-    return [
-      item.fingerprint,
-      item.preview,
-      item.error_message,
-      item.model,
-    ].some((v) =>
-      String(v || '')
-        .toLowerCase()
-        .includes(needle)
-    )
-  })
+  )
 
   const recordTabs = [
     {
@@ -438,41 +363,31 @@ export function RefusalRecords({
   ]
 
   return (
-    <div className='space-y-4 p-4'>
+    <Tabs
+      value={tab}
+      onValueChange={(next) =>
+        setTab(next as 'devices' | 'sessions' | 'fingerprints')
+      }
+      className='space-y-4 p-4'
+    >
       <div className='flex flex-wrap items-center justify-between gap-3'>
-        <div
-          role='tablist'
+        <TabsList
           aria-label='封禁与拒答分类'
-          className='flex flex-wrap items-center gap-1 rounded-lg border bg-muted/40 p-1'
+          className='h-auto flex-wrap justify-start gap-1 rounded-lg border bg-muted/40 p-1'
         >
-          {recordTabs.map(({ id, label, count, icon: Icon }) => {
-            const active = tab === id
-            return (
-              <button
-                key={id}
-                type='button'
-                role='tab'
-                aria-selected={active}
-                onClick={() => setTab(id)}
-                className={cn(
-                  'inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
-                  active
-                    ? 'border-select-border bg-select-surface font-medium text-foreground'
-                    : 'border-transparent text-muted-foreground hover:bg-background/70 hover:text-foreground'
-                )}
-              >
-                <Icon className='size-3.5 shrink-0' aria-hidden='true' />
-                <span>{label}</span>
-                <span className='py-0.2 rounded bg-muted px-1.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
-                  {count}
-                </span>
-              </button>
-            )
-          })}
-        </div>
+          {recordTabs.map(({ id, label, count, icon: Icon }) => (
+            <TabsTrigger key={id} value={id} className={RISK_TAB_TRIGGER_CLASS}>
+              <Icon className='size-3.5 shrink-0' aria-hidden='true' />
+              <span>{label}</span>
+              <span className='py-0.2 rounded bg-muted px-1.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
+                {count}
+              </span>
+            </TabsTrigger>
+          ))}
+        </TabsList>
 
         <div className='flex flex-wrap items-center gap-2'>
-          <div className='relative w-56 sm:w-64'>
+          <search className='relative w-56 sm:w-64'>
             <Search
               aria-hidden='true'
               className='pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground'
@@ -482,19 +397,27 @@ export function RefusalRecords({
               onChange={(e) => setQuery(e.target.value)}
               placeholder='搜索设备、会话、原因或正文…'
               aria-label='搜索封禁与拒答记录'
-              className='h-8 pr-7 pl-8 text-xs'
+              className='h-8 pr-8 pl-8 text-xs'
             />
             {query ? (
-              <button
-                type='button'
-                aria-label='清空搜索'
-                onClick={() => setQuery('')}
-                className='absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer rounded p-0.5 text-muted-foreground hover:text-foreground'
-              >
-                <X className='size-3.5' aria-hidden='true' />
-              </button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type='button'
+                    aria-label='清空搜索'
+                    onClick={() => setQuery('')}
+                    className={cn(
+                      'absolute top-1/2 right-1.5 inline-flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                      COARSE_TARGET_CLASS
+                    )}
+                  >
+                    <X className='size-3.5' aria-hidden='true' />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>清空搜索</TooltipContent>
+              </Tooltip>
             ) : null}
-          </div>
+          </search>
           {tab === 'devices' ? (
             <>
               <button
@@ -515,42 +438,69 @@ export function RefusalRecords({
               </button>
               <Button
                 size='sm'
-                variant='outline'
+                variant='destructive-outline'
                 className='h-8 cursor-pointer text-xs'
-                disabled={!deviceCount || clearDevices.isPending}
-                onClick={() => setClearDevicesOpen(true)}
+                disabled={!deviceCount || guardAction.isPending}
+                onClick={() =>
+                  setConfirm({
+                    title: '解除全部设备与会话封禁',
+                    desc: '将同时清空全部设备与根会话封禁，解除后对应设备和会话可以再次请求。拒答指纹仍在，相同或近似正文仍会被拦。',
+                    confirmText: '解除全部封禁',
+                    path: '/api/panel/refusal-device-blocks',
+                    body: { confirm: true },
+                    toastText: '已清空全部设备与根会话封禁',
+                  })
+                }
               >
-                全部解除
+                <ShieldOff aria-hidden='true' />
+                解除全部封禁
               </Button>
             </>
           ) : null}
           {tab === 'sessions' ? (
             <Button
               size='sm'
-              variant='outline'
+              variant='destructive-outline'
               className='h-8 cursor-pointer text-xs'
-              disabled={!sessionCount || clearSessions.isPending}
-              onClick={() => setClearSessionsOpen(true)}
+              disabled={!sessionCount || guardAction.isPending}
+              onClick={() =>
+                setConfirm({
+                  title: '解除全部根会话封禁',
+                  desc: '解除后所有被永久封锁的会话可以再次转发。',
+                  confirmText: '解除全部会话',
+                  path: '/api/panel/refusal-session-blocks',
+                  body: { confirm: true },
+                  toastText: '已清空根会话封禁',
+                })
+              }
             >
-              全部解除
+              <ShieldOff aria-hidden='true' />
+              解除全部会话
             </Button>
           ) : null}
           {tab === 'fingerprints' ? (
-            <Button
-              size='sm'
-              variant='outline'
-              className='h-8 cursor-pointer text-xs'
-              disabled={!data.count || clear.isPending}
-              onClick={() => setClearOpen(true)}
+            <TrashButton
+              className='h-8 text-xs'
+              disabled={!data.count || guardAction.isPending}
+              onClick={() =>
+                setConfirm({
+                  title: '清空拒答缓存',
+                  desc: '清空后同样请求会再次转发到上游。已封禁的设备与会话不会一起解除。',
+                  confirmText: '清空全部指纹',
+                  path: '/api/panel/refusal-guards',
+                  body: { confirm: true },
+                  toastText: '已清空拒答缓存',
+                })
+              }
             >
-              清空指纹
-            </Button>
+              清空全部指纹
+            </TrashButton>
           ) : null}
         </div>
       </div>
 
-      {tab === 'devices' ? (
-        filteredDevices.length ? (
+      <TabsContent value='devices' className='mt-0'>
+        {filteredDevices.length ? (
           <ul className='max-h-96 divide-y divide-[var(--hairline)] overflow-y-auto rounded-xl border'>
             {filteredDevices.map((item) => {
               const expired =
@@ -585,7 +535,7 @@ export function RefusalRecords({
                       <code className='font-mono break-all text-foreground'>
                         {displayId}
                       </code>
-                      <CopyIdButton
+                      <CopyIconButton
                         value={displayId}
                         label={
                           item.subject_kind === 'session'
@@ -610,47 +560,46 @@ export function RefusalRecords({
                       </p>
                     ) : null}
                   </div>
-                  <div className='flex shrink-0 items-center gap-1.5'>
-                    {item.source_request_id ? (
-                      <Button
-                        size='sm'
-                        variant='outline'
-                        className='h-7 cursor-pointer px-2.5 text-xs'
-                        disabled={source.isPending}
-                        onClick={() => source.mutate(item)}
-                      >
-                        原始日志
-                      </Button>
-                    ) : null}
-                    <Button
-                      size='sm'
-                      variant='ghost'
-                      className='h-7 cursor-pointer px-2.5 text-xs text-destructive hover:text-destructive'
-                      onClick={() => setUnblockId(item.device_id)}
-                    >
-                      解除
-                    </Button>
-                  </div>
+                  <RecordActions
+                    hasSource={Boolean(item.source_request_id)}
+                    sourceDisabled={source.isPending}
+                    unblockLabel={`解除 ${displayId} 封禁`}
+                    onSource={() => source.mutate(item)}
+                    onUnblock={() =>
+                      setConfirm({
+                        title:
+                          item.subject_kind === 'session'
+                            ? '解除这个会话封禁'
+                            : '解除这个设备封禁',
+                        desc: `解除后 ${displayId} 的新请求不再因此封禁记录被拦。`,
+                        confirmText: '解除封禁',
+                        path: '/api/panel/refusal-device-blocks',
+                        body: { device_id: item.device_id },
+                        toastText:
+                          item.subject_kind === 'session'
+                            ? '已解除会话封禁'
+                            : '已解除设备封禁',
+                      })
+                    }
+                  />
                 </li>
               )
             })}
           </ul>
         ) : (
-          <div className='rounded-xl border'>
-            <EmptyNotice
-              icon={ShieldBan}
-              message={
-                query || activeOnly
-                  ? '没有符合当前筛选条件的设备或会话封禁记录。'
-                  : '当前没有设备或会话封禁记录。'
-              }
-            />
-          </div>
-        )
-      ) : null}
+          <EmptyBox
+            icon={ShieldBan}
+            message={
+              query || activeOnly
+                ? '没有符合当前筛选条件的设备或会话封禁记录。'
+                : '当前没有设备或会话封禁记录。'
+            }
+          />
+        )}
+      </TabsContent>
 
-      {tab === 'sessions' ? (
-        filteredSessions.length ? (
+      <TabsContent value='sessions' className='mt-0'>
+        {filteredSessions.length ? (
           <ul className='max-h-96 divide-y divide-[var(--hairline)] overflow-y-auto rounded-xl border'>
             {filteredSessions.map((item) => (
               <li
@@ -665,7 +614,7 @@ export function RefusalRecords({
                     <code className='font-mono break-all text-foreground'>
                       {item.session_id}
                     </code>
-                    <CopyIdButton value={item.session_id} label='会话 ID' />
+                    <CopyIconButton value={item.session_id} label='会话 ID' />
                   </div>
                   {item.preview ? (
                     <p
@@ -681,46 +630,39 @@ export function RefusalRecords({
                     {item.hit_count} 次 · {fmtExpiresAt(item.last_seen_at)}
                   </p>
                 </div>
-                <div className='flex shrink-0 items-center gap-1.5'>
-                  {item.source_request_id ? (
-                    <Button
-                      size='sm'
-                      variant='outline'
-                      className='h-7 cursor-pointer px-2.5 text-xs'
-                      disabled={source.isPending}
-                      onClick={() => source.mutate(item)}
-                    >
-                      原始日志
-                    </Button>
-                  ) : null}
-                  <Button
-                    size='sm'
-                    variant='ghost'
-                    className='h-7 cursor-pointer px-2.5 text-xs text-destructive hover:text-destructive'
-                    onClick={() => setUnblockSessionId(item.session_id)}
-                  >
-                    解除
-                  </Button>
-                </div>
+                <RecordActions
+                  hasSource={Boolean(item.source_request_id)}
+                  sourceDisabled={source.isPending}
+                  unblockLabel={`解除会话 ${item.session_id} 封禁`}
+                  onSource={() => source.mutate(item)}
+                  onUnblock={() =>
+                    setConfirm({
+                      title: '解除这个根会话封禁',
+                      desc: `解除后会话 ${item.session_id}（及其子 Agent）可再次转发。`,
+                      confirmText: '解除封禁',
+                      path: '/api/panel/refusal-session-blocks',
+                      body: { session_id: item.session_id },
+                      toastText: '已解除会话封禁',
+                    })
+                  }
+                />
               </li>
             ))}
           </ul>
         ) : (
-          <div className='rounded-xl border'>
-            <EmptyNotice
-              icon={ShieldOff}
-              message={
-                query
-                  ? '没有匹配该关键字的封禁会话。'
-                  : '当前没有被永久封锁的根会话。'
-              }
-            />
-          </div>
-        )
-      ) : null}
+          <EmptyBox
+            icon={ShieldOff}
+            message={
+              query
+                ? '没有匹配该关键字的封禁会话。'
+                : '当前没有被永久封锁的根会话。'
+            }
+          />
+        )}
+      </TabsContent>
 
-      {tab === 'fingerprints' ? (
-        filteredItems.length ? (
+      <TabsContent value='fingerprints' className='mt-0'>
+        {filteredItems.length ? (
           <ul className='max-h-96 divide-y divide-[var(--hairline)] overflow-y-auto rounded-xl border'>
             {filteredItems.map((item) => (
               <li
@@ -747,114 +689,102 @@ export function RefusalRecords({
                     {item.hit_count} 次 · {fmtExpiresAt(item.last_seen_at)}
                   </p>
                 </div>
-                <Button
-                  size='sm'
-                  variant='ghost'
-                  className='h-7 shrink-0 cursor-pointer px-2.5 text-xs text-destructive hover:text-destructive'
-                  onClick={() => setDeleteFp(item.fingerprint)}
+                <TrashButton
+                  className='h-7 shrink-0 px-2.5 text-xs'
+                  aria-label={`删除指纹 ${shortFp(item.fingerprint)}`}
+                  onClick={() =>
+                    setConfirm({
+                      title: '删除这条指纹',
+                      desc: `删除后「${item.preview || shortFp(item.fingerprint)}」会再次打上游。`,
+                      confirmText: '删除指纹',
+                      path: `/api/panel/refusal-guards/${item.fingerprint}`,
+                      toastText: '已删除指纹',
+                    })
+                  }
                 >
-                  删除
-                </Button>
+                  删除指纹
+                </TrashButton>
               </li>
             ))}
           </ul>
         ) : (
-          <div className='rounded-xl border'>
-            <EmptyNotice
-              icon={Fingerprint}
-              message={
-                query ? '没有匹配的拒答指纹。' : '还没有上游拒答指纹记录。'
-              }
-            />
-          </div>
-        )
+          <EmptyBox
+            icon={Fingerprint}
+            message={
+              query ? '没有匹配的拒答指纹。' : '还没有上游拒答指纹记录。'
+            }
+          />
+        )}
+      </TabsContent>
+      <ConfirmDialog
+        open={confirm !== null}
+        onOpenChange={(open) => {
+          if (!open && !guardAction.isPending) setConfirm(null)
+        }}
+        title={confirm?.title || ''}
+        desc={confirm?.desc || ''}
+        confirmText={confirm?.confirmText || '确认'}
+        cancelBtnText='取消'
+        destructive
+        isLoading={guardAction.isPending}
+        handleConfirm={() => {
+          if (confirm) guardAction.mutate(confirm)
+        }}
+      />
+    </Tabs>
+  )
+}
+
+function EmptyBox({
+  icon,
+  message,
+}: {
+  icon: typeof ShieldBan
+  message: string
+}) {
+  return (
+    <div className='rounded-xl border'>
+      <EmptyNotice icon={icon} message={message} />
+    </div>
+  )
+}
+
+function RecordActions({
+  hasSource,
+  sourceDisabled,
+  unblockLabel,
+  onSource,
+  onUnblock,
+}: {
+  hasSource: boolean
+  sourceDisabled: boolean
+  unblockLabel: string
+  onSource: () => void
+  onUnblock: () => void
+}) {
+  return (
+    <div className='flex shrink-0 items-center gap-1.5'>
+      {hasSource ? (
+        <Button
+          size='sm'
+          variant='outline'
+          className='h-7 cursor-pointer px-2.5 text-xs'
+          disabled={sourceDisabled}
+          onClick={onSource}
+        >
+          原始日志
+        </Button>
       ) : null}
-      <ConfirmDialog
-        open={clearOpen}
-        onOpenChange={setClearOpen}
-        title='清空拒答缓存'
-        desc='清空后同样请求会再次转发到上游。已封禁的设备与会话不会一起解除。'
-        confirmText='清空'
-        cancelBtnText='取消'
-        destructive
-        isLoading={clear.isPending}
-        handleConfirm={() => clear.mutate()}
-      />
-      <ConfirmDialog
-        open={clearDevicesOpen}
-        onOpenChange={setClearDevicesOpen}
-        title='解除全部设备与会话封禁'
-        desc='将同时清空全部设备与根会话封禁，解除后对应设备和会话可以再次请求。拒答指纹仍在，相同或近似正文仍会被拦。'
-        confirmText='全部解除'
-        cancelBtnText='取消'
-        destructive
-        isLoading={clearDevices.isPending}
-        handleConfirm={() => clearDevices.mutate()}
-      />
-      <ConfirmDialog
-        open={!!deleteFp}
-        onOpenChange={(open) => {
-          if (!open) setDeleteFp(null)
-        }}
-        title='删除这条指纹'
-        desc={`删除后「${deleting?.preview || shortFp(deleteFp || '')}」会再次打上游。`}
-        confirmText='删除'
-        cancelBtnText='取消'
-        destructive
-        isLoading={remove.isPending}
-        handleConfirm={() => {
-          if (deleteFp) remove.mutate(deleteFp)
-        }}
-      />
-      <ConfirmDialog
-        open={!!unblockId}
-        onOpenChange={(open) => {
-          if (!open) setUnblockId(null)
-        }}
-        title={
-          unblocking?.subject_kind === 'session'
-            ? '解除这个会话封禁'
-            : '解除这个设备封禁'
-        }
-        desc={`解除后 ${unblocking?.identity_value || unblockId || ''} 的新请求不再因此封禁记录被拦。`}
-        confirmText='解除'
-        cancelBtnText='取消'
-        destructive
-        isLoading={unblock.isPending}
-        handleConfirm={() => {
-          if (unblockId)
-            unblock.mutate({
-              deviceId: unblockId,
-              subjectKind: unblocking?.subject_kind,
-            })
-        }}
-      />
-      <ConfirmDialog
-        open={!!unblockSessionId}
-        onOpenChange={(open) => {
-          if (!open) setUnblockSessionId(null)
-        }}
-        title='解除这个根会话封禁'
-        desc={`解除后会话 ${unblockSessionId || ''}（及其子 Agent）可再次转发。`}
-        confirmText='解除'
-        cancelBtnText='取消'
-        destructive
-        isLoading={unblockSession.isPending}
-        handleConfirm={() => {
-          if (unblockSessionId) unblockSession.mutate(unblockSessionId)
-        }}
-      />
-      <ConfirmDialog
-        open={clearSessionsOpen}
-        onOpenChange={setClearSessionsOpen}
-        title='解除全部根会话封禁'
-        desc='解除后所有被永久封锁的会话可以再次转发。'
-        confirmText='全部解除'
-        cancelBtnText='取消'
-        destructive
-        isLoading={clearSessions.isPending}
-        handleConfirm={() => clearSessions.mutate()}
-      />
+      <Button
+        size='sm'
+        variant='destructive-outline'
+        className='h-7 cursor-pointer px-2.5 text-xs'
+        aria-label={unblockLabel}
+        onClick={onUnblock}
+      >
+        <ShieldOff aria-hidden='true' />
+        解除封禁
+      </Button>
     </div>
   )
 }

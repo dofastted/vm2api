@@ -6,15 +6,22 @@ import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { useServerDraft } from '@/hooks/use-server-draft'
-import { Button } from '@/components/ui/button'
 import {
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
 import { Textarea } from '@/components/ui/textarea'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { SaveBar } from '@/features/settings/save-bar'
-import { Group } from './blocks'
+import {
+  COARSE_TARGET_CLASS,
+  Group,
+  linesOf,
+  LoadError,
+  LoadingPulse,
+  ResetButton,
+} from './blocks'
 import { type AccountScope, scopeConfigured, scopeMatches } from './model'
 import { jevInterceptQueryOptions } from './queries'
 
@@ -28,13 +35,6 @@ function draftOf(data: JevInterceptConfig): Draft {
     account_platform_plans: data.account_platform_plans || [],
     account_ids: (data.account_ids || []).join('\n'),
   }
-}
-
-function linesOf(text: string) {
-  return text
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
 }
 
 function scopeOf(draft: Draft): AccountScope {
@@ -72,7 +72,8 @@ function Chip({
       aria-pressed={active}
       onClick={onToggle}
       className={cn(
-        'flex cursor-pointer items-baseline gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition-colors duration-150',
+        'flex min-h-6 cursor-pointer items-baseline gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+        COARSE_TARGET_CLASS,
         active
           ? 'border-select-border bg-select-surface text-foreground'
           : 'border-border bg-card text-muted-foreground hover:border-select-border/60 hover:text-foreground'
@@ -97,6 +98,7 @@ export function AccountScopeSettings({
   const q = useQuery(jevInterceptQueryOptions())
   const [draft, setDraft] = useServerDraft(q.data, draftOf, scopeDiffers)
   const [open, setOpen] = useState(false)
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
 
   const saved = q.data ? draftOf(q.data) : null
   const current = draft ? scopeOf(draft) : null
@@ -124,19 +126,8 @@ export function AccountScopeSettings({
     onError: (error: Error) => toast.error(error.message),
   })
 
-  if (q.error) {
-    return (
-      <p
-        className='rounded-xl border px-4 py-3 text-sm text-destructive'
-        role='alert'
-      >
-        {(q.error as Error).message}
-      </p>
-    )
-  }
-  if (!draft || !current) {
-    return <div className='h-12 animate-pulse rounded-xl bg-muted/40' />
-  }
+  if (q.error) return <LoadError error={q.error} />
+  if (!draft || !current) return <LoadingPulse className='h-12 rounded-xl' />
 
   const inventory = q.data?.account_scope
   const accounts = inventory?.accounts || []
@@ -202,17 +193,11 @@ export function AccountScopeSettings({
           hint='数字是当前槽位数。同一套餐的不同写法合成一档，例如 Team 和 Business Premium 都是 Business。'
           action={
             draft.account_platform_plans.length ? (
-              <Button
-                type='button'
-                size='sm'
-                variant='ghost'
-                className='cursor-pointer text-xs'
-                onClick={() =>
-                  setDraft({ ...draft, account_platform_plans: [] })
-                }
-              >
-                清空
-              </Button>
+              <ResetButton
+                label='清空套餐选择'
+                className='text-xs'
+                onClick={() => setClearConfirmOpen(true)}
+              />
             ) : undefined
           }
         >
@@ -269,6 +254,20 @@ export function AccountScopeSettings({
           />
         ) : null}
       </CollapsibleContent>
+      <ConfirmDialog
+        open={clearConfirmOpen}
+        onOpenChange={setClearConfirmOpen}
+        title='清空所有套餐选择？'
+        desc='将取消当前勾选的平台与套餐范围（保存后生效）。'
+        confirmText='清空套餐选择'
+        cancelBtnText='取消'
+        destructive
+        isLoading={false}
+        handleConfirm={() => {
+          setDraft({ ...draft, account_platform_plans: [] })
+          setClearConfirmOpen(false)
+        }}
+      />
     </Collapsible>
   )
 }

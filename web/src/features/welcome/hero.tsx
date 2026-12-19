@@ -52,7 +52,7 @@ export function WelcomeHero({
           </div>
 
           <h1
-            className='welcome-fade-up text-[clamp(2.25rem,4.5vw,3.25rem)] leading-[1.15] font-bold tracking-tight'
+            className='welcome-fade-up text-[clamp(2.25rem,4.5vw,3.25rem)] leading-[1.15] font-bold tracking-tight text-balance'
             style={{ animationDelay: '60ms' }}
           >
             把订阅号池

@@ -710,7 +710,9 @@ pub fn compute_model_mismatch(requested: &str, upstream: &str) -> Option<i32> {
     }
     let norm = |m: &str| {
         let last = m.split('/').rfind(|s| !s.is_empty()).unwrap_or(m);
-        strip_1m_suffix(last).to_ascii_lowercase()
+        gateway_proto::normalize_claude_dotted_model_alias(strip_1m_suffix(last))
+            .as_ref()
+            .to_ascii_lowercase()
     };
     let norm_req = norm(req_trim);
     let norm_up = norm(up_trim);
@@ -1040,6 +1042,22 @@ mod tests {
         assert_eq!(
             compute_model_mismatch("claude-opus-5-5[1m]", "claude-opus-5-5"),
             Some(0)
+        );
+        assert_eq!(
+            compute_model_mismatch("claude-opus-5.5", "claude-opus-5-5"),
+            Some(0)
+        );
+        assert_eq!(
+            compute_model_mismatch("claude-opus-5.5[1m]", "claude-opus-5-5"),
+            Some(0)
+        );
+        assert_eq!(
+            compute_model_mismatch("claude-sonnet-4.6", "claude-sonnet-4-6"),
+            Some(0)
+        );
+        assert_eq!(
+            compute_model_mismatch("claude-opus-5.5", "claude-sonnet-5-5"),
+            Some(1)
         );
         assert_eq!(
             compute_model_mismatch("claude-opus-5-5", "claude-sonnet-5-5"),

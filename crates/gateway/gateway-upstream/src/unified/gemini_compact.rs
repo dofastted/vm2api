@@ -85,18 +85,17 @@ pub(super) fn trim_compact_flat_draft(draft: &mut AttemptDraft, pass: u8) -> boo
     };
 
     // 1. Shed non-leading mid-turn reminders & cap leading system directives
-    {
-        let dirs = draft.directives_mut();
-        dirs.retain(|d| matches!(d.position, DirectivePos::Leading));
-        for d in dirs.iter_mut() {
-            if d.text.len() > sys_cap {
-                d.text = compact_truncate_utf8_keep_head_tail(&d.text, sys_cap);
-            }
+    let mut kept_leading = false;
+    draft.retain_directives_mut(|dir| {
+        if dir.position != DirectivePos::Leading || (pass >= 2 && kept_leading) {
+            return false;
         }
-        if pass >= 2 && dirs.len() > 1 {
-            dirs.truncate(1);
+        kept_leading = true;
+        if dir.text.len() > sys_cap {
+            dir.text = compact_truncate_utf8_keep_head_tail(&dir.text, sys_cap);
         }
-    }
+        true
+    });
 
     // 2. Drop older middle items (keeping opening item 0 + trailing `keep_tail_items`),
     //    inserting a compact omission marker so the summarizer knows middle turns were elided.

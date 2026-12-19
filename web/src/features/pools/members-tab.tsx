@@ -59,10 +59,8 @@ import {
 } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
-import {
-  geminiInventoryOptions,
-  type GeminiEnvironment,
-} from '@/features/import/gemini-environments'
+import type { GeminiEnvironment } from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { replacePoolMembers, unrestSchedulerNode } from './api'
 import { WeightTierBadge } from './pool-badges'

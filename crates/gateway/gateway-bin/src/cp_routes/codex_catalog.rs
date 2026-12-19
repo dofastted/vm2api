@@ -131,78 +131,9 @@ fn seed_gpt_entry(
 }
 
 /// 1:1 port of `legacy/node/src/lib/protocol/image-tool-models.mjs` (`IMAGE_TOOL_MODELS`).
-#[derive(Clone, Copy, Debug)]
-pub struct ImageToolModelSpec {
-    pub id: &'static str,
-    pub display_name: &'static str,
-    pub snapshots: &'static [&'static str],
-    pub upstream_default: bool,
-    pub sort: i64,
-}
-
-pub const IMAGE_TOOL_MODELS: &[ImageToolModelSpec] = &[
-    ImageToolModelSpec {
-        id: "gpt-image-2.6-flare",
-        display_name: "GPT Image 2.6 Flare",
-        snapshots: &[],
-        upstream_default: true,
-        sort: 10,
-    },
-    ImageToolModelSpec {
-        id: "gpt-image-2.6-sunburst",
-        display_name: "GPT Image 2.6 Sunburst",
-        snapshots: &[],
-        upstream_default: false,
-        sort: 20,
-    },
-    ImageToolModelSpec {
-        id: "gpt-image-2.5-flare",
-        display_name: "GPT Image 2.5 Flare",
-        snapshots: &["gpt-image-2.5-flare-2026-09-08"],
-        upstream_default: false,
-        sort: 30,
-    },
-    ImageToolModelSpec {
-        id: "gpt-image-2.5-sunburst",
-        display_name: "GPT Image 2.5 Sunburst",
-        snapshots: &["gpt-image-2.5-sunburst-2026-09-08"],
-        upstream_default: false,
-        sort: 40,
-    },
-    ImageToolModelSpec {
-        id: "gpt-image-2",
-        display_name: "GPT Image 2",
-        snapshots: &["gpt-image-2-2026-04-21"],
-        upstream_default: false,
-        sort: 50,
-    },
-];
-
-/// Canonical id for a known image model or one of its snapshots; `None` otherwise.
-/// Mirrors `canonicalImageToolModel` in `legacy/node/src/lib/protocol/image-tool-models.mjs`.
-pub fn canonical_image_tool_model(id: &str) -> Option<&'static str> {
-    let trimmed = id.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let bare = trimmed
-        .split('/')
-        .rfind(|s| !s.is_empty())
-        .unwrap_or(trimmed);
-    let lower = bare.to_ascii_lowercase();
-    for spec in IMAGE_TOOL_MODELS {
-        if spec.id == lower || spec.snapshots.iter().any(|s| *s == lower) {
-            return Some(spec.id);
-        }
-    }
-    None
-}
-
-fn extract_image_tool_enabled(row: &Value) -> Option<bool> {
-    row.get("enabled")
-        .and_then(Value::as_bool)
-        .or_else(|| row.as_bool())
-}
+pub use gateway_ir::{
+    IMAGE_TOOL_MODELS, ImageToolModelSpec, canonical_image_tool_model, extract_image_tool_enabled,
+};
 
 /// Normalize `image_tools` to known `IMAGE_TOOL_MODELS` keys only.
 /// Mirrors `normalizeImageTools` in `legacy/node/src/lib/protocol/gpt-model-policy.mjs`:
@@ -827,6 +758,7 @@ async fn sync_codex(
                     &cp,
                     vm_id,
                     vm,
+                    &access,
                     &refresh_tok,
                     proxy_url.as_deref(),
                     user_agent.as_deref(),

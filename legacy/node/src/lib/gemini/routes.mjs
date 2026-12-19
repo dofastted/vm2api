@@ -4174,6 +4174,39 @@ export function createGeminiPanelHandler({
     }
     return { restriction: null, circuit: null, liveUnschedulable: null, modelCooldowns, liveNode: live }
   }
+  // Overlay stamp of a live node without its countdowns: `cooldown_left_ms` moves every
+  // millisecond while a node cools down (the absolute `cooldown_until_ms` stays put), so stamping it
+  // re-rendered the whole inventory and changed its ETag on every poll.
+  const stampLiveNode = (live) => {
+    if (!live || typeof live !== 'object') return live
+    const { cooldown_left_ms: _left, model_cooldowns: mcs, ...rest } = live
+    return {
+      ...rest,
+      model_cooldowns: Array.isArray(mcs)
+        ? mcs.map((m) => {
+            if (!m || typeof m !== 'object') return m
+            const { cooldown_left_ms: _l, ...kept } = m
+            return kept
+          })
+        : mcs,
+    }
+  }
+  // Recompute dynamic `cooldown_left_ms` from absolute `cooldown_until_ms` at `nowMs` so reused
+  // views / cache hits never return frozen model countdowns to the frontend.
+  const refreshModelCooldowns = (mcs, nowMs) => {
+    if (!Array.isArray(mcs) || mcs.length === 0) return mcs
+    let changed = false
+    const next = mcs.map((m) => {
+      if (!m || typeof m !== 'object') return m
+      const until = Number(m.cooldown_until_ms)
+      if (!Number.isFinite(until) || until <= 0) return m
+      const left = Math.max(0, Math.round(until - nowMs))
+      if (m.cooldown_left_ms === left) return m
+      changed = true
+      return { ...m, cooldown_left_ms: left }
+    })
+    return changed ? next : mcs
+  }
   const liveInflightOf = (envId, liveNode = null) => {
     const nodeInf = geminiScheduler?.inflightOf ? geminiScheduler.inflightOf(envId) : null
     return resolveLiveInflight(nodeInf, null, liveNode)
@@ -4871,7 +4904,7 @@ export function createGeminiPanelHandler({
               runtimeState?.restriction ?? null,
               runtimeState?.circuit ?? null,
               runtimeState?.liveUnschedulable ?? null,
-              runtimeState?.liveNode ?? null,
+              stampLiveNode(runtimeState?.liveNode ?? null),
             ]
             items.push(row)
             rows.set(id, JSON.stringify(row))
@@ -4935,8 +4968,10 @@ export function createGeminiPanelHandler({
               (sameRawRef || prev.rawRowKeys?.get(id) === rawKey) &&
               prev.billingRowKeys?.get(id) === billingKey
             if (canReuse) {
-              viewsById.set(id, kept)
-              return kept
+              const nextMcs = refreshModelCooldowns(kept.model_cooldowns, at)
+              const reused = nextMcs === kept.model_cooldowns ? kept : { ...kept, model_cooldowns: nextMcs }
+              viewsById.set(id, reused)
+              return reused
             }
             const runtimeState = id ? overlay.runtimeById?.get(id) : undefined
             const view = toEnvView(value, {
@@ -5030,7 +5065,7 @@ export function createGeminiPanelHandler({
             slotIdentityById,
             lifecycleById,
             liveNodesByKey,
-            previous: lastProjectedEntry,
+            previous: forceRefresh ? null : lastProjectedEntry,
           })
           if (resolvedInventorySwrMs > 0 && loadEpoch === inventoryEpoch) inventoryCache = entry
           return entry
@@ -5112,6 +5147,21 @@ export function createGeminiPanelHandler({
           inventory = { ...fullInventory, environments: visibleEnvs }
           responseBody = { ok: true, data: inventory }
           responseEtag = deriveEtag(baseEntry.etag, 'f', [filterOwner || '', filterSupplier || ''])
+        }
+        if (cacheStatus === 'hit' || cacheStatus === 'stale') {
+          const responseNow = now()
+          let refreshedAnyCooldown = false
+          const refreshedEnvs = inventory.environments.map((env) => {
+            const nextMcs = refreshModelCooldowns(env?.model_cooldowns, responseNow)
+            if (nextMcs === env?.model_cooldowns) return env
+            refreshedAnyCooldown = true
+            return { ...env, model_cooldowns: nextMcs }
+          })
+          if (refreshedAnyCooldown) {
+            inventory = { ...inventory, environments: refreshedEnvs }
+            responseBody = { ok: true, data: inventory }
+            responseEtag = computeEtag(responseBody)
+          }
         }
         lastGoodInventory.set(inventoryKeyOf(req), { at: now(), inventory })
         return sendCachedJson(req, res, 200, responseBody, { etag: responseEtag, cacheStatus })

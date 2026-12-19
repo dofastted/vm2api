@@ -303,6 +303,10 @@ describe('ErrorCollectionPanel default collapsed behavior', () => {
     expect(html).toContain('aria-expanded="true"')
     expect(html).toContain('rate_limit_exceeded')
     expect(html).toContain('upstream overloaded')
+    expect(html).toContain('<table')
+    expect(html).toContain('<th scope="col"')
+    expect(html).toContain('role="region"')
+    expect(html).not.toContain('role="button"')
   })
 
   it('respects explicit defaultOpen prop over localStorage', () => {

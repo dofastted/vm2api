@@ -1,4 +1,6 @@
+import type { ReactNode } from 'react'
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
+import { RefreshCw } from 'lucide-react'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Fold } from './blocks'
@@ -117,9 +119,10 @@ export function JevUsagePanel({
           <Button
             size='sm'
             variant='outline'
-            disabled={query.isFetching}
+            loading={query.isFetching}
             onClick={() => void client.resetQueries({ queryKey: QUERY_KEY })}
           >
+            <RefreshCw aria-hidden='true' />
             刷新用量
           </Button>
         </div>
@@ -144,62 +147,58 @@ export function JevUsagePanel({
                 TypeSafe
                 暂不提供余额接口）；未返回费用的请求不计入估算，状态仅反映最近请求。
               </p>
-              <div className='overflow-x-auto'>
-                <table className='w-full min-w-[680px] text-left text-xs'>
-                  <thead>
-                    <tr className='border-b'>
-                      <th className='p-2'>Key / 脱敏标识</th>
-                      <th className='p-2'>已消耗估算 · USD</th>
-                      <th className='p-2'>请求状态</th>
-                      <th className='p-2'>调用 / 成功</th>
-                      <th className='p-2'>费用未知</th>
-                      <th className='p-2'>最近请求 · 北京</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {summary.keys.map((key) => (
-                      <tr key={key.number} className='border-b'>
-                        <td className='p-2'>
-                          Key {key.number}
-                          <br />
-                          <span className='font-mono'>{key.masked_key}</span>
-                        </td>
-                        <td className='p-2'>
-                          {key.requests === 0
-                            ? '暂无记录'
-                            : usageMoney(
-                                key.unknown_cost_requests === key.requests
-                                  ? null
-                                  : key.estimated_cost_nano_usd
-                              )}
-                        </td>
-                        <td className='p-2'>
-                          {jevKeyStatusTone(key.status, key).text}
-                          {key.last_http_status
-                            ? ` · ${key.last_http_status}`
-                            : ''}
-                          {key.retired &&
-                          key.status !== 'paused' &&
-                          key.status !== 'cooling'
-                            ? '（已暂停轮询）'
-                            : ''}
-                        </td>
-                        <td className='p-2'>
-                          {tokens(key.requests)} / {tokens(key.successful)}
-                        </td>
-                        <td className='p-2'>
-                          {tokens(key.unknown_cost_requests)} 次
-                        </td>
-                        <td className='p-2'>
-                          {key.last_request_at
-                            ? time(key.last_request_at)
-                            : '暂无记录'}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <UsageTable
+                ariaLabel='当前 Key 估算费用表'
+                caption='当前 Key 已消耗估算费用'
+                cols={[
+                  'Key / 脱敏标识',
+                  '已消耗估算 · USD',
+                  '请求状态',
+                  '调用 / 成功',
+                  '费用未知',
+                  '最近请求 · 北京',
+                ]}
+                className='overflow-x-auto'
+              >
+                {summary.keys.map((key) => (
+                  <tr key={key.number} className='border-b'>
+                    <td className='p-2'>
+                      Key {key.number}
+                      <br />
+                      <span className='font-mono'>{key.masked_key}</span>
+                    </td>
+                    <td className='p-2'>
+                      {key.requests === 0
+                        ? '暂无记录'
+                        : usageMoney(
+                            key.unknown_cost_requests === key.requests
+                              ? null
+                              : key.estimated_cost_nano_usd
+                          )}
+                    </td>
+                    <td className='p-2'>
+                      {jevKeyStatusTone(key.status, key).text}
+                      {key.last_http_status ? ` · ${key.last_http_status}` : ''}
+                      {key.retired &&
+                      key.status !== 'paused' &&
+                      key.status !== 'cooling'
+                        ? '（已暂停轮询）'
+                        : ''}
+                    </td>
+                    <td className='p-2'>
+                      {tokens(key.requests)} / {tokens(key.successful)}
+                    </td>
+                    <td className='p-2'>
+                      {tokens(key.unknown_cost_requests)} 次
+                    </td>
+                    <td className='p-2'>
+                      {key.last_request_at
+                        ? time(key.last_request_at)
+                        : '暂无记录'}
+                    </td>
+                  </tr>
+                ))}
+              </UsageTable>
               {summary.keys.length === 0 && (
                 <p className='text-xs text-muted-foreground'>
                   当前未配置 Key。
@@ -248,64 +247,62 @@ export function JevUsagePanel({
                 次记录存储异常，统计可能不完整。
               </p>
             )}
-            <div className='max-h-96 overflow-auto'>
-              <table className='w-full min-w-[680px] text-left text-xs'>
-                <thead>
-                  <tr className='border-b'>
-                    <th className='p-2'>时间 · 北京</th>
-                    <th className='p-2'>Key 脱敏标识</th>
-                    <th className='p-2'>模型</th>
-                    <th className='p-2'>结果</th>
-                    <th className='p-2'>输入 / 输出</th>
-                    <th className='p-2'>估算 USD</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((row) => (
-                    <tr
-                      key={row.id}
-                      className='border-b'
-                      title={
-                        row.request_id ? `请求 ${row.request_id}` : undefined
-                      }
-                    >
-                      <td className='p-2 whitespace-nowrap'>
-                        {time(row.created_at)}
-                      </td>
-                      <td className='p-2 font-mono'>
-                        {row.key_fingerprint
-                          ? keyLabels.has(row.key_fingerprint)
-                            ? keyLabels.get(row.key_fingerprint)
-                            : '已移除的 Key'
-                          : '无密钥'}
-                      </td>
-                      <td className='p-2'>{row.model || '未返回'}</td>
-                      <td className='p-2'>
-                        {row.http_status ?? '网络失败'} ·{' '}
-                        {row.outcome === 'max_tokens_exceeded'
-                          ? '上下文超限'
-                          : row.outcome === 'success'
-                            ? '完成'
-                            : '未完成'}
-                        <br />
-                        {row.duration_ms} ms
-                      </td>
-                      <td className='p-2 whitespace-nowrap'>
-                        {tokens(row.input_tokens)} / {tokens(row.output_tokens)}
-                      </td>
-                      <td className='p-2'>
-                        {usageMoney(row.estimated_cost_nano_usd)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              {!rows.length && (
-                <p className='py-5 text-sm text-muted-foreground'>
-                  目前没有已保存的实际调用记录；这不代表启用前没有使用。
-                </p>
-              )}
-            </div>
+            <UsageTable
+              ariaLabel='JEV 实际调用明细表'
+              caption='JEV 实际调用明细'
+              cols={[
+                '时间 · 北京',
+                'Key 脱敏标识',
+                '模型',
+                '结果',
+                '输入 / 输出',
+                '估算 USD',
+              ]}
+              className='max-h-96 overflow-auto'
+              footer={
+                !rows.length ? (
+                  <p className='py-5 text-sm text-muted-foreground'>
+                    目前没有已保存的实际调用记录；这不代表启用前没有使用。
+                  </p>
+                ) : null
+              }
+            >
+              {rows.map((row) => (
+                <tr
+                  key={row.id}
+                  className='border-b'
+                  title={row.request_id ? `请求 ${row.request_id}` : undefined}
+                >
+                  <td className='p-2 whitespace-nowrap'>
+                    {time(row.created_at)}
+                  </td>
+                  <td className='p-2 font-mono'>
+                    {row.key_fingerprint
+                      ? keyLabels.has(row.key_fingerprint)
+                        ? keyLabels.get(row.key_fingerprint)
+                        : '已移除的 Key'
+                      : '无密钥'}
+                  </td>
+                  <td className='p-2'>{row.model || '未返回'}</td>
+                  <td className='p-2'>
+                    {row.http_status ?? '网络失败'} ·{' '}
+                    {row.outcome === 'max_tokens_exceeded'
+                      ? '上下文超限'
+                      : row.outcome === 'success'
+                        ? '完成'
+                        : '未完成'}
+                    <br />
+                    {row.duration_ms} ms
+                  </td>
+                  <td className='p-2 whitespace-nowrap'>
+                    {tokens(row.input_tokens)} / {tokens(row.output_tokens)}
+                  </td>
+                  <td className='p-2'>
+                    {usageMoney(row.estimated_cost_nano_usd)}
+                  </td>
+                </tr>
+              ))}
+            </UsageTable>
             <p className='text-xs text-muted-foreground'>
               明细按 30 天保留策略有界清理，累计汇总保留。只保存 Key
               指纹，不保存密钥、客户正文或模型响应正文；进程结束前尚未完成或未落盘的调用无法恢复。
@@ -324,5 +321,45 @@ export function JevUsagePanel({
         )}
       </div>
     </Fold>
+  )
+}
+
+function UsageTable({
+  ariaLabel,
+  caption,
+  cols,
+  className,
+  footer,
+  children,
+}: {
+  ariaLabel: string
+  caption: string
+  cols: string[]
+  className: string
+  footer?: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <div
+      tabIndex={0}
+      role='region'
+      aria-label={ariaLabel}
+      className={`${className} focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none`}
+    >
+      <table className='w-full min-w-[680px] text-left text-xs'>
+        <caption className='sr-only'>{caption}</caption>
+        <thead>
+          <tr className='border-b'>
+            {cols.map((col) => (
+              <th key={col} scope='col' className='p-2'>
+                {col}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>{children}</tbody>
+      </table>
+      {footer}
+    </div>
   )
 }

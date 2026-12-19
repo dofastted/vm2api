@@ -1,4 +1,4 @@
-import { queryOptions } from '@tanstack/react-query'
+import { keepPreviousData, queryOptions } from '@tanstack/react-query'
 import type {
   BackupConfigPayload,
   BackupsPayload,
@@ -91,6 +91,7 @@ export function notifyEfficiencyQueryOptions(
       api<NotifyEfficiencyPayload>(
         `/api/panel/notify/efficiency?range=${encodeURIComponent(range)}`
       ),
+    placeholderData: keepPreviousData,
   })
 }
 
@@ -103,17 +104,21 @@ export function notifyDeliveriesQueryOptions(
     cursor?: string
   } = {}
 ) {
-  const qs = new URLSearchParams()
-  if (params.decision) qs.set('decision', params.decision)
-  if (params.category) qs.set('category', params.category)
-  if (params.channel) qs.set('channel', params.channel)
-  if (params.limit) qs.set('limit', String(params.limit))
-  if (params.cursor) qs.set('cursor', params.cursor)
-  const suffix = qs.toString() ? `?${qs.toString()}` : ''
   return queryOptions({
     queryKey: ['panel', 'notify', 'deliveries', params] as const,
-    queryFn: () =>
-      api<NotifyDeliveriesPayload>(`/api/panel/notify/deliveries${suffix}`),
+    queryFn: () => {
+      const qs = new URLSearchParams()
+      if (params.decision) qs.set('decision', params.decision)
+      if (params.category) qs.set('category', params.category)
+      if (params.channel) qs.set('channel', params.channel)
+      if (params.limit) qs.set('limit', String(params.limit))
+      if (params.cursor) qs.set('cursor', params.cursor)
+      const suffix = qs.toString() ? `?${qs.toString()}` : ''
+      return api<NotifyDeliveriesPayload>(
+        `/api/panel/notify/deliveries${suffix}`
+      )
+    },
+    placeholderData: keepPreviousData,
   })
 }
 

@@ -780,6 +780,9 @@ async fn run_patch(
             p.set("sessionSlots", val);
             p.set("sessionSlotsOverride", ov);
         });
+        if let Some(r) = rt {
+            r.scheduler_changed();
+        }
     }
     if has_primary || has_sub {
         let (pv, sv) = (
@@ -826,6 +829,9 @@ async fn run_patch(
                 );
             }
         });
+        if let Some(r) = rt {
+            r.scheduler_changed();
+        }
     }
     if has(&b, "prompt_mask_override") {
         let raw_pmo = b.get("prompt_mask_override");
@@ -934,6 +940,9 @@ async fn run_patch(
                 p.set("priority", from_serde(&l));
             }
         });
+        if let Some(r) = rt {
+            r.scheduler_changed();
+        }
     }
     if let Some(h) = hours {
         policy_patch(lc, id, |p| {
@@ -943,6 +952,9 @@ async fn run_patch(
                 p.set("active_hours", from_serde(&h));
             }
         });
+        if let Some(r) = rt {
+            r.scheduler_changed();
+        }
     }
     if has_tz {
         if let Some(ts) = timezone_sync.as_mut() {
@@ -986,6 +998,9 @@ async fn run_patch(
                     ts.insert("restart_recommended_for_tz".into(), json!(true));
                 }
             }
+            if let Some(r) = rt {
+                r.scheduler_changed();
+            }
         }
     } else if follow_tz {
         if let Some(r) = rt {
@@ -1012,6 +1027,7 @@ async fn run_patch(
                     {
                         m.insert("restart_recommended_for_tz".into(), json!(true));
                     }
+                    r.scheduler_changed();
                 }
                 timezone_sync = Some(m);
             }
@@ -1027,6 +1043,11 @@ async fn run_patch(
         }
         if let Err(e) = lc.run(id, SlotCmd::Patch { body: sub }).await {
             return step_error(&e);
+        }
+        if has_weight {
+            if let Some(r) = rt {
+                r.scheduler_changed();
+            }
         }
     }
     if let Some(exp) = parsed_expiry {
@@ -1327,9 +1348,20 @@ fn validate_afo(
                 "schedulable must be a boolean",
             ));
         };
+        let refresh_err = if super::summary::is_codex_vm_val(cur) {
+            super::js::or(&[
+                cur.get("refresh_error"),
+                path_v(cur, &["codex", "refresh_error"]),
+            ])
+        } else {
+            super::js::or(&[
+                path_v(cur, &["claude", "refresh_error"]),
+                cur.get("refresh_error"),
+            ])
+        };
         let blob = format!(
             "{} {}",
-            string_or_empty(path_v(cur, &["claude", "refresh_error"])),
+            string_or_empty(refresh_err),
             string_or_empty(cur.get("schedule_disabled_reason"))
         );
         if *on && CREDENTIAL_FAILURE.is_match(&blob) {

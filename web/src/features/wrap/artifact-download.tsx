@@ -17,7 +17,7 @@ import { api, isApiError } from '@/lib/api'
 import { apiBase, sessionToken } from '@/lib/session'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import {
   compareGeminiVersions,
   GEMINI_INSTALL_COMMAND,
@@ -117,7 +117,7 @@ export function useArtifactAccess(enabled = true) {
     queryKey: ARTIFACT_ACCESS_QUERY_KEY,
     queryFn: () => api<Access>('/api/panel/artifacts'),
     enabled,
-    staleTime: 0,
+    staleTime: 30_000,
     refetchInterval: enabled ? 30_000 : false,
     retry: false,
   })
@@ -486,7 +486,7 @@ export function ArtifactDownload({
                 选择版本（Cloudflare R2 专线）
                 <select
                   aria-label={`${productLabel} 下载版本`}
-                  className='h-9 max-w-full rounded-md border bg-background px-2.5 text-sm text-foreground'
+                  className='h-11 max-w-full rounded-md border bg-background px-2.5 text-sm text-foreground'
                   value={effectiveTag}
                   disabled={catalog.isPending || releases.length === 0}
                   onChange={(event) => {
@@ -523,7 +523,7 @@ export function ArtifactDownload({
                     <Button
                       type='button'
                       variant='default'
-                      size='sm'
+                      className='min-h-11'
                       disabled={
                         !effectiveTag ||
                         isDowngrade ||
@@ -545,7 +545,7 @@ export function ArtifactDownload({
                   <Button
                     type='button'
                     variant={canInstallToSystem ? 'outline' : 'default'}
-                    size='sm'
+                    className='min-h-11'
                     disabled={!effectiveTag || Boolean(pendingMode)}
                     loading={pendingMode === 'package'}
                     onClick={() => void downloadGeminiPackage()}
@@ -561,7 +561,7 @@ export function ArtifactDownload({
                   <Button
                     type='button'
                     variant='default'
-                    size='sm'
+                    className='min-h-11'
                     disabled={!effectiveTag || Boolean(pendingMode)}
                     loading={pendingMode === 'single'}
                     onClick={() => void downloadCragDirect()}
@@ -570,7 +570,12 @@ export function ArtifactDownload({
                     CF R2 专线直接下载
                   </Button>
                   {githubCragUrl ? (
-                    <Button type='button' variant='outline' size='sm' asChild>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      className='min-h-11'
+                      asChild
+                    >
                       <a href={githubCragUrl} target='_blank' rel='noreferrer'>
                         <ExternalLink aria-hidden='true' className='size-3.5' />
                         GitHub 渠道下载
@@ -608,7 +613,7 @@ export function ArtifactDownload({
             >
               <Loader2
                 aria-hidden='true'
-                className='size-3.5 shrink-0 animate-spin text-primary'
+                className='size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-none'
               />
               <span>
                 正在从 Cloudflare R2 下载并安装到系统：
@@ -659,7 +664,7 @@ export function ArtifactDownload({
                   type='button'
                   size='sm'
                   variant='outline'
-                  className='h-7 shrink-0 px-2 text-xs'
+                  className='min-h-11 shrink-0 px-3 text-xs'
                   onClick={() => void copyText(GEMINI_INSTALL_COMMAND)}
                 >
                   {copiedText === GEMINI_INSTALL_COMMAND ? (
@@ -682,7 +687,7 @@ export function ArtifactDownload({
                 type='button'
                 size='sm'
                 variant='ghost'
-                className='h-7 px-2'
+                className='min-h-11 px-3'
                 onClick={() => void catalog.refetch()}
               >
                 <RefreshCw aria-hidden='true' className='size-3.5' />
@@ -738,7 +743,7 @@ export function ArtifactDownload({
               type='button'
               size='sm'
               variant='outline'
-              className='h-7 px-2 text-xs'
+              className='min-h-11 px-3 text-xs'
               onClick={() => void copyText(visibleSingle.url)}
             >
               {copiedText === visibleSingle.url ? (
@@ -794,7 +799,8 @@ export function ArtifactDownload({
               type='button'
               size='sm'
               variant='ghost'
-              disabled={catalog.isFetching}
+              className='min-h-11'
+              loading={catalog.isFetching}
               onClick={() => {
                 void access.refetch()
                 void catalog.refetch()

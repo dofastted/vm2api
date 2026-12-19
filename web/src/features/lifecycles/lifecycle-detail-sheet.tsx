@@ -173,7 +173,7 @@ export function LifecycleDetailSheet({
                 asChild
               >
                 <Link to='/vm/$id' params={{ id: vmRouteId }}>
-                  <ExternalLink className='size-3.5' />
+                  <ExternalLink aria-hidden='true' className='size-3.5' />
                   前往槽位详情
                 </Link>
               </Button>
@@ -185,7 +185,7 @@ export function LifecycleDetailSheet({
                 asChild
               >
                 <Link to='/import' search={{ tab: 'gemini' }}>
-                  <ExternalLink className='size-3.5' />
+                  <ExternalLink aria-hidden='true' className='size-3.5' />
                   前往 Gemini 环境
                 </Link>
               </Button>
@@ -215,8 +215,8 @@ export function LifecycleDetailSheet({
 
             {eventsQuery.isLoading ? (
               <div className='space-y-2'>
-                <div className='h-10 animate-pulse rounded bg-muted/60' />
-                <div className='h-10 animate-pulse rounded bg-muted/60' />
+                <div className='h-10 animate-pulse rounded bg-muted/60 motion-reduce:animate-none' />
+                <div className='h-10 animate-pulse rounded bg-muted/60 motion-reduce:animate-none' />
               </div>
             ) : eventsQuery.isError ? (
               <p className='text-xs text-[color:var(--status-bad)]'>

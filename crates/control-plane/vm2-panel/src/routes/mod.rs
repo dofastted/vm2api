@@ -17,6 +17,7 @@ pub mod keys;
 pub mod logs;
 pub mod misc;
 pub mod notify;
+pub mod plugins;
 pub mod pools;
 pub mod proxies;
 pub mod risk;
@@ -49,6 +50,7 @@ pub const GROUPS: &[(&str, &[RouteSpec])] = &[
     ("users", users::ROUTES),
     ("backups", backups::ROUTES),
     ("notify", notify::ROUTES),
+    ("plugins", plugins::ROUTES),
 ];
 
 /// Every route in the table.

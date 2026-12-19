@@ -335,6 +335,7 @@ pub fn build_cc_persona_mask_audit(
         official,
         uncached,
         cache_hide,
+        cache_read_only: false,
         overlay,
         tools: 0,
         wipe_cache: false,

@@ -11,7 +11,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
-  Trash2,
+  Unlink,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
@@ -193,6 +193,13 @@ export function PoolStickyTab({
   const [stickyKindFilter, setStickyKindFilter] = useState<
     'all' | 'machine' | 'session'
   >('all')
+  const overflowRadioRefs = useRef<Array<HTMLButtonElement | null>>([])
+
+  const selectOverflowPolicy = (val: SessionOverflowPolicy) => {
+    setOverflowPolicy(val)
+    if (val === 'spill_immediately') setBusyWaitMs(0)
+    else if (busyWaitMs === 0) setBusyWaitMs(3000)
+  }
 
   const dirty =
     machineEnabled !== baseline.machineEnabled ||
@@ -382,10 +389,14 @@ export function PoolStickyTab({
             />
           </div>
           <div className='space-y-1.5'>
-            <Label className='text-xs text-muted-foreground'>
+            <Label
+              htmlFor='pool-machine-sticky-ttl'
+              className='text-xs text-muted-foreground'
+            >
               设备粘性 TTL（默认 7 天，范围 1 分钟 ~ 30 天）
             </Label>
             <TtlDurationInput
+              id='pool-machine-sticky-ttl'
               seconds={machineTtl}
               minSeconds={MACHINE_TTL_MIN_SECONDS}
               maxSeconds={MACHINE_TTL_MAX_SECONDS}
@@ -399,10 +410,10 @@ export function PoolStickyTab({
             <Button
               type='button'
               size='sm'
-              variant='outline'
+              variant='destructive-outline'
               onClick={() => setResetConfirmOpen(true)}
             >
-              <RotateCcw className='size-3.5' />
+              <RotateCcw className='size-3.5' aria-hidden='true' />
               重置本池设备粘性
             </Button>
           </div>
@@ -426,10 +437,14 @@ export function PoolStickyTab({
             />
           </div>
           <div className='space-y-1.5'>
-            <Label className='text-xs text-muted-foreground'>
+            <Label
+              htmlFor='pool-session-sticky-ttl'
+              className='text-xs text-muted-foreground'
+            >
               会话粘性 TTL（默认 24 小时，范围 1 分钟 ~ 7 天）
             </Label>
             <TtlDurationInput
+              id='pool-session-sticky-ttl'
               seconds={sessionTtl}
               minSeconds={SESSION_TTL_MIN_SECONDS}
               maxSeconds={SESSION_TTL_MAX_SECONDS}
@@ -458,18 +473,37 @@ export function PoolStickyTab({
           aria-label='场景 C 溢出策略'
           className='grid gap-3 md:grid-cols-3'
         >
-          {OVERFLOW_OPTIONS.map((opt) => {
+          {OVERFLOW_OPTIONS.map((opt, idx) => {
             const active = overflowPolicy === opt.value
             return (
               <button
                 key={opt.value}
+                ref={(el) => {
+                  overflowRadioRefs.current[idx] = el
+                }}
                 type='button'
                 role='radio'
                 aria-checked={active}
-                onClick={() => {
-                  setOverflowPolicy(opt.value)
-                  if (opt.value === 'spill_immediately') setBusyWaitMs(0)
-                  else if (busyWaitMs === 0) setBusyWaitMs(3000)
+                tabIndex={active ? 0 : -1}
+                onClick={() => selectOverflowPolicy(opt.value)}
+                onKeyDown={(e) => {
+                  let nextIdx = -1
+                  if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+                    nextIdx = (idx + 1) % OVERFLOW_OPTIONS.length
+                  } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+                    nextIdx =
+                      (idx - 1 + OVERFLOW_OPTIONS.length) %
+                      OVERFLOW_OPTIONS.length
+                  } else if (e.key === 'Home') {
+                    nextIdx = 0
+                  } else if (e.key === 'End') {
+                    nextIdx = OVERFLOW_OPTIONS.length - 1
+                  }
+                  if (nextIdx >= 0) {
+                    e.preventDefault()
+                    selectOverflowPolicy(OVERFLOW_OPTIONS[nextIdx].value)
+                    overflowRadioRefs.current[nextIdx]?.focus()
+                  }
                 }}
                 className={cn(
                   'flex cursor-pointer flex-col gap-1.5 rounded-lg border p-3 text-left transition-colors',
@@ -828,7 +862,10 @@ export function PoolStickyTab({
                 setStickyKindFilter(v as 'all' | 'machine' | 'session')
               }
             >
-              <SelectTrigger className='h-8 w-28 text-xs'>
+              <SelectTrigger
+                aria-label='粘性维度筛选'
+                className='h-8 w-28 text-xs'
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -845,7 +882,12 @@ export function PoolStickyTab({
               disabled={stickyQ.isFetching}
             >
               <RefreshCw
-                className={cn('size-3.5', stickyQ.isFetching && 'animate-spin')}
+                aria-hidden='true'
+                className={cn(
+                  'size-3.5',
+                  stickyQ.isFetching &&
+                    'animate-spin motion-reduce:animate-none'
+                )}
               />
               刷新
             </Button>
@@ -860,7 +902,7 @@ export function PoolStickyTab({
             当前池无活跃粘性绑定记录
           </p>
         ) : (
-          <Table>
+          <Table aria-label='本池活跃粘性绑定'>
             <TableHeader>
               <TableRow>
                 <TableHead>维度</TableHead>
@@ -907,8 +949,8 @@ export function PoolStickyTab({
                   <TableCell className='text-right'>
                     <Button
                       size='sm'
-                      variant='ghost'
-                      className='h-7 px-2 text-xs text-destructive hover:text-destructive'
+                      variant='destructive-outline'
+                      aria-label={`解绑 ${item.scope_kind === 'machine' ? '设备' : '会话'}粘性 ${item.identity_id}`}
                       disabled={unbindMut.isPending}
                       onClick={() =>
                         setUnbindTarget({
@@ -921,7 +963,7 @@ export function PoolStickyTab({
                         })
                       }
                     >
-                      <Trash2 className='size-3.5' />
+                      <Unlink className='size-3.5' aria-hidden='true' />
                       解绑
                     </Button>
                   </TableCell>

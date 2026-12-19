@@ -1,7 +1,7 @@
 import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
 import { keyLimitsPayload, type KeyLimitsDraft } from './key-payload'
-import { keyVmSelection } from './key-vm-selection'
+import { keyVmSelection, vmsInScope } from './key-vm-selection'
 
 const draft: KeyLimitsDraft = {
   name: 'tenant-client',
@@ -110,5 +110,35 @@ describe('key VM selection after reassignment', () => {
       const ready = keyVmSelection(value, inventory, true)
       expect(ready.blocked).toBe(false)
     }
+  })
+
+  it('supports cross-platform VM selection for resource-tier group_type=all and admin owner filtering', () => {
+    const ownedInventory = [
+      { id: 'vm-04', platform: 'anthropic' },
+      { id: 'gpt-slot', platform: 'openai' },
+      { id: 'gpt-tenant', platform: 'openai', owner_user_id: 'u_alice' },
+    ] as Vm[]
+
+    const resourceAll: KeyLimitsDraft = {
+      ...draft,
+      category: 'oauth',
+      permission_tier: 'resource',
+      owner_id: '',
+      group_type: 'all',
+      allowed_vms: ['vm-04', 'gpt-slot', 'gpt-tenant'],
+    }
+    const adminSel = keyVmSelection(resourceAll, ownedInventory, true, {
+      isAdmin: true,
+    })
+    expect(adminSel.blocked).toBe(false)
+    expect(adminSel.draft.allowed_vms).toEqual(['vm-04', 'gpt-slot'])
+    expect(adminSel.removed).toEqual(['gpt-tenant'])
+
+    const tenantOpenAi = vmsInScope(ownedInventory, 'openai', {
+      permissionTier: 'tenant',
+      ownerId: 'u_alice',
+      filterByOwner: true,
+    })
+    expect(tenantOpenAi.map((v) => v.id)).toEqual(['gpt-tenant'])
   })
 })

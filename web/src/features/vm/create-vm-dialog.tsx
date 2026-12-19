@@ -1,3 +1,4 @@
+import type { RefObject } from 'react'
 import {
   Dialog,
   DialogContent,
@@ -15,15 +16,24 @@ export function CreateVmDialog({
   open,
   onOpenChange,
   nodeId,
+  returnFocusRef,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   /** 预选放在哪台机器（集群页「在这台机器上新建槽」）；空 = 本机。 */
   nodeId?: string
+  returnFocusRef?: RefObject<HTMLElement | null>
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='max-h-[90vh] overflow-y-auto sm:max-w-2xl'>
+      <DialogContent
+        className='max-h-[90vh] overflow-y-auto sm:max-w-2xl'
+        onCloseAutoFocus={(e) => {
+          if (!returnFocusRef?.current) return
+          e.preventDefault()
+          returnFocusRef.current.focus()
+        }}
+      >
         <DialogHeader>
           <DialogTitle>创建槽位</DialogTitle>
           <DialogDescription>
@@ -31,7 +41,7 @@ export function CreateVmDialog({
           </DialogDescription>
         </DialogHeader>
         {open ? (
-          <DialogBody nodeId={nodeId} onDone={() => onOpenChange(false)} />
+          <CreateVmBody nodeId={nodeId} onDone={() => onOpenChange(false)} />
         ) : null}
       </DialogContent>
     </Dialog>
@@ -39,7 +49,7 @@ export function CreateVmDialog({
 }
 
 // 每次打开都是新草稿：关闭即卸载，不残留上次的选择。
-function DialogBody({
+export function CreateVmBody({
   nodeId,
   onDone,
 }: {

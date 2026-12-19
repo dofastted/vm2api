@@ -79,6 +79,9 @@ pub struct Decision {
     pub reviewed_window: Option<JsString>,
     /// Which Node constructor made a block (`activeCooldownBlock` / `storedRefusalBlock`).
     pub shape: BlockShape,
+    /// Safety margin computed by `after_judge` (`min(score) - safety_threshold` when
+    /// `block_if_below`, or `safety_threshold - max(score)` for reverse scoring).
+    pub jev_margin: Option<f64>,
 }
 
 /// intercept-stats.mjs:86 `gateVerdict({ kind, by, keyword, rule })` over UTF-16 text (a matched

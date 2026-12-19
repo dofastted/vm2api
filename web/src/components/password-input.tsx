@@ -54,12 +54,17 @@ export function PasswordInput({
         size='icon'
         variant='ghost'
         disabled={disabled}
+        aria-pressed={showPassword}
         className='absolute inset-e-1 top-1/2 h-6 w-6 -translate-y-1/2 rounded-md text-muted-foreground'
         onClick={() => setShowPassword((prev) => !prev)}
       >
-        {showPassword ? <Eye size={18} /> : <EyeOff size={18} />}
+        {showPassword ? (
+          <Eye size={18} aria-hidden='true' />
+        ) : (
+          <EyeOff size={18} aria-hidden='true' />
+        )}
         <span className='sr-only'>
-          {showPassword ? 'Hide password' : 'Show password'}
+          {showPassword ? '隐藏密码' : '显示密码'}
         </span>
       </Button>
     </div>

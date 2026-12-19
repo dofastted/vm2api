@@ -4,6 +4,8 @@ import type { OpenAIQuotaPolicy } from '@/types/panel-vm'
 import { Clock3, Gauge, Info, MessageSquare, ServerCog } from 'lucide-react'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
   CONC_STEPS,
@@ -52,20 +54,22 @@ function OpenAIGates({
           onChange={(limit_7d) => onChange({ limit_7d })}
         />
       </div>
-      <label className='flex items-center gap-2 text-sm'>
-        <input
-          type='checkbox'
+      <div className='flex min-h-11 items-center gap-2'>
+        <Switch
+          id='openai-prefer-resume'
           checked={!!policy.new_session_ratio}
-          onChange={(event) =>
+          onCheckedChange={(checked) =>
             onChange({
-              new_session_ratio: event.target.checked
+              new_session_ratio: checked
                 ? Math.min(0.9, policy.limit_5h, policy.limit_7d)
                 : 0,
             })
           }
         />
-        临近闸线时优先续聊
-      </label>
+        <Label htmlFor='openai-prefer-resume' className='cursor-pointer'>
+          临近闸线时优先续聊
+        </Label>
+      </div>
       {policy.new_session_ratio ? (
         <RatioSetting
           id='openai-new-session'
@@ -208,7 +212,6 @@ export function OpenaiQuotaSection({
     Record<'gates' | 'concurrency' | 'rpm' | 'sessions', boolean>
   >
 }) {
-  const list = useQuery(vmsListQueryOptions(5000))
   const [draft, setDraft] = useState<OpenAIQuotaPolicy>(openaiPolicy(quota))
 
   const { dialog, openDialog, dialogProps } = useSettingsDialog<DialogKind>(
@@ -216,6 +219,9 @@ export function OpenaiQuotaSection({
     () => {
       setDraft(openaiPolicy(quota))
     }
+  )
+  const list = useQuery(
+    vmsListQueryOptions(dialog === 'details' ? 5000 : undefined)
   )
   const apply = () => {
     if (!dialog || dialog === 'details' || saving) return

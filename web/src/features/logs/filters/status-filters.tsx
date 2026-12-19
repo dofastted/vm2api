@@ -1,3 +1,4 @@
+import { useId } from 'react'
 import { ERROR_CLASS_IDS, ERROR_CLASS_META } from '@/lib/log-mute'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -40,10 +41,12 @@ export function StatusFilters({
       ? String(filters.statusCode)
       : ALL
 
+  const id = useId()
+
   return (
     <div className='grid gap-4 sm:grid-cols-2'>
       <div className='space-y-2'>
-        <Label>状态码</Label>
+        <Label htmlFor={`${id}-c`}>状态码</Label>
         <Select
           value={statusValue}
           onValueChange={(value) =>
@@ -57,7 +60,7 @@ export function StatusFilters({
             })
           }
         >
-          <SelectTrigger className='w-full'>
+          <SelectTrigger id={`${id}-c`} className='w-full'>
             <SelectValue placeholder='全部状态码' />
           </SelectTrigger>
           <SelectContent>
@@ -77,8 +80,9 @@ export function StatusFilters({
         </Select>
       </div>
       <div className='space-y-2'>
-        <Label>重试次数≥</Label>
+        <Label htmlFor={`${id}-r`}>重试次数≥</Label>
         <Input
+          id={`${id}-r`}
           type='number'
           min={0}
           inputMode='numeric'
@@ -94,7 +98,7 @@ export function StatusFilters({
         />
       </div>
       <div className='space-y-2'>
-        <Label>错误类</Label>
+        <Label htmlFor={`${id}-e`}>错误类</Label>
         <Select
           value={filters.errorClass ?? ALL}
           onValueChange={(value) =>
@@ -104,7 +108,7 @@ export function StatusFilters({
             })
           }
         >
-          <SelectTrigger className='w-full'>
+          <SelectTrigger id={`${id}-e`} className='w-full'>
             <SelectValue placeholder='全部类' />
           </SelectTrigger>
           <SelectContent>

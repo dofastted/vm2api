@@ -42,6 +42,25 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def verify_default_agy_pin():
+    source = REPO / "scripts/gemini_agy_patch.py"
+    spec = importlib.util.spec_from_file_location("gemini_agy_patch_test", source)
+    patcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(patcher)
+
+    assert patcher.AGY_DEFAULT_VERSION == "1.6.0"
+    pin = patcher.AGY_SUPPORTED["1.6.0"]
+    assert pin["version"] == "1.6.0"
+    assert pin["archive_size"] == 129748436
+    assert pin["archive_sha512"] == (
+        "213ec4765c6d34a570a65755ab67ffb3f64888be7481e2359873aaaa828a99bda23e8b982375a560d05026b52fa12a4750e791b129b78659a35a4fc0669ca843"
+    )
+    assert pin["binary_size"] == 366908392
+    assert pin["unpatched_sha256"] == "46f8a7a8ecf450c1beab8af0efc0de1093f910f87eb057f650952a74ded674df"
+    assert pin["patched_sha256"] == "46f8a7a8ecf450c1beab8af0efc0de1093f910f87eb057f650952a74ded674df"
+    assert patcher.pin_requires_patch(pin) is False
+
+
 def write_json(target, value):
     target.write_text(json.dumps(value, separators=(",", ":")), encoding="utf-8")
 
@@ -723,6 +742,7 @@ def main():
         )
     os.umask(0o077)
     sys.dont_write_bytecode = True
+    verify_default_agy_pin()
     with tempfile.TemporaryDirectory(prefix="gemini-maint-", dir="/opt") as temp:
         root = Path(temp)
         root.chmod(0o755)  # non-root credential tests need to reach the socket

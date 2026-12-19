@@ -39,6 +39,8 @@ const settingsTestState = vi.hoisted(() => ({
 }))
 
 const queryMockState = {
+  tab: 'logs',
+  isLoading: false,
   data: { logging: { mode: 'normal', retain_days: 7 } } as unknown,
 }
 
@@ -114,7 +116,9 @@ vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
 })
 
 vi.mock('@tanstack/react-router', () => ({
-  useParams: () => ({ tab: settingsTestState.tab }),
+  useParams: () => ({
+    tab: settingsTestState.enabled ? settingsTestState.tab : queryMockState.tab,
+  }),
   Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
 }))
 
@@ -143,7 +147,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
   }),
   useQuery: () => ({
     data: queryMockState.data,
-    isLoading: false,
+    isLoading: queryMockState.isLoading,
     isError: false,
     error: null,
   }),
@@ -153,14 +157,58 @@ vi.mock('@/features/settings/settings-nav', () => ({
   SettingsNav: () => <nav>设置导航</nav>,
 }))
 
+async function renderSettingsAfterLazy(node: React.ReactElement) {
+  return vi.waitFor(
+    () => {
+      const html = renderToStaticMarkup(node)
+      expect(html).not.toContain('data-slot="skeleton"')
+      return html
+    },
+    { timeout: 5000 }
+  )
+}
+
 describe('settings log boundary', () => {
-  it('describes retention settings separately from the request log page', () => {
-    const html = renderToStaticMarkup(<SettingsPage />)
+  it('describes retention settings separately from the request log page', async () => {
+    const html = await renderSettingsAfterLazy(<SettingsPage />)
 
     expect(html).toContain(
       '设置请求日志的记录模式、保留天数与 Debug 载荷上限。逐条记录在日志页查看。'
     )
     expect(html).toContain('日志保留')
+  })
+
+  it('does not block non-routing tabs like socks5 behind routing QueryGate', async () => {
+    queryMockState.tab = 'socks5'
+    queryMockState.isLoading = true
+    queryMockState.data = undefined
+    try {
+      const html = await renderSettingsAfterLazy(<SettingsPage />)
+      expect(html).toContain('bind_limit')
+      expect(html).not.toContain('data-slot="skeleton"')
+    } finally {
+      queryMockState.tab = 'logs'
+      queryMockState.isLoading = false
+      queryMockState.data = { logging: { mode: 'normal', retain_days: 7 } }
+    }
+  })
+
+  it('renders loading skeleton with status semantics while routing is loading', () => {
+    queryMockState.tab = 'sticky'
+    queryMockState.isLoading = true
+    queryMockState.data = undefined
+    try {
+      const html = renderToStaticMarkup(<SettingsPage />)
+      expect(html).toContain('role="status"')
+      expect(html).toContain('aria-busy="true"')
+      expect(html).toContain('data-slot="skeleton"')
+      expect(html).not.toContain('<input')
+      expect(html).not.toContain('role="switch"')
+    } finally {
+      queryMockState.tab = 'logs'
+      queryMockState.isLoading = false
+      queryMockState.data = { logging: { mode: 'normal', retain_days: 7 } }
+    }
   })
 })
 
@@ -262,7 +310,7 @@ describe('SettingsPage Cmd/Ctrl+S stepper settlement', () => {
     queryMockState.data = { logging: { mode: 'normal', retain_days: 7 } }
   })
 
-  it('settles and clamps out-of-range StepperSetting draft synchronously on Cmd+S', () => {
+  it('settles and clamps out-of-range StepperSetting draft synchronously on Cmd+S', async () => {
     const keyListeners = new Set<(e: KeyboardEvent) => void>()
     vi.stubGlobal('window', {
       addEventListener: (type: string, fn: (e: KeyboardEvent) => void) => {
@@ -294,8 +342,12 @@ describe('SettingsPage Cmd/Ctrl+S stepper settlement', () => {
       return { html, cleanups }
     }
 
-    // 首次渲染并挂载：hydration + StepperSetting committer + keydown 监听器
-    renderPage()
+    // 首次渲染并挂载：等待懒加载 ProtocolPane 就绪，并完成 hydration + StepperSetting committer + keydown 监听器
+    await vi.waitFor(() => {
+      const { html, cleanups: warmCleanups } = renderPage()
+      for (const c of warmCleanups) c()
+      expect(html).not.toContain('data-slot="skeleton"')
+    })
     const { cleanups } = renderPage()
 
     const ttlInput = settingsTestState.inputs.find(
@@ -330,7 +382,7 @@ describe('SettingsPage Cmd/Ctrl+S stepper settlement', () => {
     for (const c of cleanups) c()
   })
 
-  it('passes pendingCards.gemini to GeminiConfigPane and shows 待保存 when gemini strategy draft is dirty', () => {
+  it('passes pendingCards.gemini to GeminiConfigPane and shows 待保存 when gemini strategy draft is dirty', async () => {
     vi.stubGlobal('window', {
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
@@ -365,7 +417,11 @@ describe('SettingsPage Cmd/Ctrl+S stepper settlement', () => {
       return html.slice(start, end)
     }
 
-    renderPage()
+    await vi.waitFor(() => {
+      const { html, cleanups: warmCleanups } = renderPage()
+      for (const c of warmCleanups) c()
+      expect(html).not.toContain('data-slot="skeleton"')
+    })
     const clean = renderPage()
     expect(clean.html).toContain('调度策略与粘性会话')
     expect(strategySectionSlice(clean.html)).not.toContain('待保存')
@@ -391,6 +447,8 @@ describe('SettingsPage Cmd/Ctrl+S stepper settlement', () => {
 
     const reverted = renderPage()
     expect(strategySectionSlice(reverted.html)).not.toContain('待保存')
+    for (const c of clean.cleanups) c()
+    for (const c of dirty.cleanups) c()
     for (const c of reverted.cleanups) c()
   })
 })

@@ -129,11 +129,13 @@ function UpdateNotice({ version }: { version?: string }) {
   const { data: latest } = useQuery({
     queryKey: ['github-latest-release'],
     queryFn: () => fetchLatestRelease(REPO_URL),
+    meta: { silent: true },
     enabled: Boolean(version),
     staleTime: RELEASE_CHECK_INTERVAL_MS,
     refetchInterval: RELEASE_CHECK_INTERVAL_MS,
     refetchIntervalInBackground: true,
     refetchOnWindowFocus: false,
+    refetchOnMount: false,
     retry: false,
   })
   if (!latest || !hasNewerRelease(version, latest, dismissed)) return null

@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { cn } from '@/lib/utils'
 import { Card } from '@/components/ui/card'
 
@@ -12,11 +13,11 @@ export function PanelCard({
   className,
   children,
 }: {
-  title: string
-  meta?: React.ReactNode
-  action?: React.ReactNode
+  title: ReactNode
+  meta?: ReactNode
+  action?: ReactNode
   className?: string
-  children: React.ReactNode
+  children: ReactNode
 }) {
   return (
     <Card className={cn('gap-0 overflow-hidden py-0 shadow-none', className)}>

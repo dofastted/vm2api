@@ -2,11 +2,7 @@ import { ShieldCheck, Signature } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
-import {
-  cragDropForeignThinkingFromCompat,
-  cragDropForeignThinkingToCompat,
-} from './protocol-authority'
-import { ChipGroup, PaneSection } from './scheduler-controls'
+import { PaneSection } from './scheduler-controls'
 
 const policies = [
   {
@@ -58,7 +54,6 @@ export function ThinkingSignaturesPane({
   const anthropicKeep = compat.preserve_thinking_signatures === true
   const googleKeep = compat.craggemini_preserve_thought_signatures === true
   const repairEnabled = failover.signature_repair === true
-  const dropForeignMode = cragDropForeignThinkingFromCompat(compat)
 
   const previewRows = [
     { protocol: 'Anthropic', field: 'signature', keep: anthropicKeep },
@@ -94,7 +89,6 @@ export function ThinkingSignaturesPane({
         })}
 
         <div
-          aria-live='polite'
           data-testid='thinking-signature-live-preview'
           className='space-y-3 rounded-lg border bg-muted/30 p-3'
         >
@@ -109,12 +103,23 @@ export function ThinkingSignaturesPane({
 
           <div className='overflow-x-auto'>
             <table className='w-full text-left text-xs'>
+              <caption className='sr-only'>
+                当前设置下各协议思考签名状态示范
+              </caption>
               <thead>
                 <tr className='border-b text-[11px] text-muted-foreground'>
-                  <th className='pr-3 pb-1.5 font-medium'>协议</th>
-                  <th className='pr-3 pb-1.5 font-medium'>第 2 轮入站</th>
-                  <th className='pr-3 pb-1.5 font-medium'>切槽重试</th>
-                  <th className='pb-1.5 font-medium'>模型回传</th>
+                  <th scope='col' className='pr-3 pb-1.5 font-medium'>
+                    协议
+                  </th>
+                  <th scope='col' className='pr-3 pb-1.5 font-medium'>
+                    第 2 轮入站
+                  </th>
+                  <th scope='col' className='pr-3 pb-1.5 font-medium'>
+                    切槽重试
+                  </th>
+                  <th scope='col' className='pb-1.5 font-medium'>
+                    模型回传
+                  </th>
                 </tr>
               </thead>
               <tbody className='divide-y'>
@@ -147,7 +152,10 @@ export function ThinkingSignaturesPane({
             </table>
           </div>
 
-          <div className='space-y-1 border-t pt-2 text-[11px] leading-5 text-muted-foreground'>
+          <div
+            aria-live='polite'
+            className='space-y-1 border-t pt-2 text-[11px] leading-5 text-muted-foreground'
+          >
             <p>
               示范（多轮对话第 2 轮带入上轮签名）：发给上游时 Anthropic{' '}
               <span className='font-medium text-foreground'>
@@ -173,8 +181,8 @@ export function ThinkingSignaturesPane({
 
       <PaneSection
         icon={ShieldCheck}
-        title='异常修复与旧版兼容'
-        desc='签名报错自动补救，以及旧版 Node 兼容项。'
+        title='异常修复'
+        desc='签名报错自动补救。'
       >
         <SettingRow
           label='思考签名自动修复'
@@ -186,34 +194,6 @@ export function ThinkingSignaturesPane({
             checked={repairEnabled}
             onCheckedChange={(enabled) =>
               onFailoverChange?.({ signature_repair: enabled })
-            }
-          />
-        </SettingRow>
-        <SettingRow
-          label='旧版 Node：CRAG 丢弃外来 thinking'
-          desc={
-            dropForeignMode === 'all'
-              ? '全部：非本账号签发的思考块全丢。'
-              : dropForeignMode === 'foreign_only'
-                ? '仅他账号：只丢其他账号签发的思考块。'
-                : '关：旧版不额外过滤（Rust 网关看上方开关）。'
-          }
-        >
-          <ChipGroup
-            label='旧版 Node：CRAG 丢弃外来 thinking'
-            value={dropForeignMode}
-            options={[
-              ['off', '关'],
-              ['foreign_only', '仅他账号'],
-              ['all', '全部'],
-            ]}
-            onChange={(mode) =>
-              onChange({
-                ...compat,
-                crag_drop_foreign_thinking: cragDropForeignThinkingToCompat(
-                  mode as 'off' | 'foreign_only' | 'all'
-                ),
-              })
             }
           />
         </SettingRow>

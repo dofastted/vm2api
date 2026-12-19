@@ -171,7 +171,8 @@ impl QuotaFeedSource for RuntimeQuotaSource {
     }
 }
 
-/// The production sink: `event: quota` on the pool stream + VM list cache invalidation.
+/// The production sink: `event: quota` on the pool stream + VM list marked stale (the pool stream
+/// already pushes the new windows; the list refreshes in the background on the next read).
 pub struct PanelQuotaSink {
     pub panel: vm2_panel::PanelState,
 }
@@ -179,7 +180,7 @@ pub struct PanelQuotaSink {
 impl QuotaFeedSink for PanelQuotaSink {
     fn publish(&self, changes: &Map<String, Value>) {
         if let Some(slots) = &self.panel.0.slots {
-            slots.list_cache.invalidate();
+            slots.list_cache.mark_stale();
         }
         self.panel.0.pool_stream.push_quota(changes);
     }

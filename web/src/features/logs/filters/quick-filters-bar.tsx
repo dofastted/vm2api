@@ -130,8 +130,11 @@ export function QuickFiltersBar({
           })}
         </div>
       ))}
-      <div className='relative w-full min-w-0 basis-full sm:ml-auto sm:w-auto sm:max-w-[320px] sm:min-w-[220px] sm:flex-1 sm:basis-auto'>
-        <Search className='pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground' />
+      <search className='relative w-full min-w-0 basis-full sm:ml-auto sm:w-auto sm:max-w-[320px] sm:min-w-[220px] sm:flex-1 sm:basis-auto'>
+        <Search
+          className='pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground'
+          aria-hidden='true'
+        />
         <Input
           type='search'
           value={searchTerm}
@@ -146,7 +149,7 @@ export function QuickFiltersBar({
           }}
           placeholder='搜索路径 / request_id / 错误码 / 报错信息'
           aria-label='全文搜索日志'
-          className='h-9 pr-7 pl-8 text-xs sm:h-8'
+          className='h-9 pr-8 pl-8 text-xs sm:h-8'
         />
         {searchTerm ? (
           <button
@@ -156,12 +159,12 @@ export function QuickFiltersBar({
               setSearchTerm('')
               onChange({ ...filters, q: undefined })
             }}
-            className='absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer text-muted-foreground hover:text-foreground'
+            className='absolute top-1/2 right-1 inline-flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:-inset-2.5'
           >
-            <X className='h-3.5 w-3.5' />
+            <X className='h-3.5 w-3.5' aria-hidden='true' />
           </button>
         ) : null}
-      </div>
+      </search>
     </div>
   )
 }

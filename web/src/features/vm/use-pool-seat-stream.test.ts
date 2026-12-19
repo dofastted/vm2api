@@ -8,6 +8,8 @@ import {
   mergeProxyVm,
   mergeSeatVm,
   parseSseFrames,
+  patchDashboardVms,
+  patchVmList,
   isLiveSeatQueryKey,
 } from './use-pool-seat-stream'
 
@@ -30,6 +32,10 @@ describe('seat stream frames', () => {
 
   it('recognizes the caches the seat stream writes', () => {
     expect(isLiveSeatQueryKey(['panel', 'vms'])).toBe(true)
+    expect(isLiveSeatQueryKey(['panel', 'gemini-environments'])).toBe(true)
+    expect(isLiveSeatQueryKey(['panel', 'gemini-environments', 'extra'])).toBe(
+      false
+    )
     expect(isLiveSeatQueryKey(['panel', 'dashboard'])).toBe(true)
     expect(isLiveSeatQueryKey(['panel', 'dashboard', 'extra'])).toBe(true)
     expect(isLiveSeatQueryKey(['panel', 'vm', 'vm-1'])).toBe(true)
@@ -407,4 +413,291 @@ it('merges live gemini_seats SSE updates onto GeminiEnvironment and preserves id
   expect(updated.restricted).toBe(true)
   expect(updated.restrict_reasons).toEqual(['seats_full'])
   expect(mergeGeminiEnvironmentSeat(updated, frame)).toBe(updated)
+})
+
+it('propagates Codex session items, live rpm, and auto weight_tier (for Codex and Gemini) without overriding manual mode', () => {
+  const codexAuto = {
+    id: 'vm-cx',
+    platform: 'openai',
+    seats_max: null,
+    seats_used: null,
+    seat_sessions: null,
+    schedule_level: 1,
+    schedule_level_mode: 'auto',
+    inflight: 0,
+    rpm: 0,
+    session_active: 0,
+    sessions: { active: 0, max: 6, items: [] },
+  } as Vm
+  const codexManual = {
+    ...codexAuto,
+    id: 'vm-cx-man',
+    schedule_level: 9,
+    schedule_level_mode: 'manual',
+  } as Vm
+  const snap: PoolSeatSnapshot = {
+    seats: {},
+    codex_seats: {
+      'vm-cx': {
+        seats_used: 2,
+        seats_max: 6,
+        queue_depth: 1,
+        inflight: 1,
+        rpm: 14,
+        weight_tier: 5,
+        sessions: [
+          { index: 1, session_id: 's-active', state: 'active', inflight: 1 },
+          { index: 2, session_id: 's-held', state: 'held', inflight: 0 },
+        ],
+      },
+      'vm-cx-man': {
+        seats_used: 1,
+        seats_max: 6,
+        queue_depth: 0,
+        inflight: 1,
+        rpm: 4,
+        weight_tier: 3,
+      },
+    },
+    gemini_seats: {
+      'gem-1': {
+        seats_used: 1,
+        seats_max: 10,
+        queue_depth: 2,
+        inflight: 1,
+        active_sessions: 3,
+        rpm: 9,
+        weight_tier: 6,
+      },
+    },
+    global_queue_depth: 0,
+    queue_max: 50,
+    ts: 20,
+  }
+  const nextAuto = mergeSeatVm(codexAuto, snap)
+  expect(nextAuto.schedule_level).toBe(5)
+  expect(nextAuto.rpm).toBe(14)
+  expect(nextAuto.inflight).toBe(1)
+  expect(nextAuto.session_active).toBe(2)
+  expect(nextAuto.sessions?.items).toHaveLength(2)
+  expect(nextAuto.seats_max).toBeNull()
+
+  const nextManual = mergeSeatVm(codexManual, snap)
+  expect(nextManual.schedule_level).toBe(9)
+
+  const gemAuto = {
+    id: 'gem-1',
+    name: 'Gem 1',
+    proxy_id: 'px-1',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    runtime_ready: true,
+    billing_ready: true,
+    kernel_version: '0.6.14',
+    schedule_level: 5,
+    schedule_level_mode: 'auto',
+    inflight: 0,
+    created_at: null,
+    updated_at: null,
+    models: [],
+    account: null,
+  } as GeminiEnvironment
+  const nextGem = mergeGeminiEnvironmentSeat(gemAuto, snap)
+  expect(nextGem.schedule_level).toBe(6)
+  expect(nextGem.queue_depth).toBe(2)
+  expect(nextGem.active_sessions).toBe(3)
+  expect(nextGem.rpm).toBe(9)
+
+  const gemManual = {
+    ...gemAuto,
+    schedule_level: 8,
+    schedule_level_mode: 'manual' as const,
+  }
+  expect(mergeGeminiEnvironmentSeat(gemManual, snap).schedule_level).toBe(8)
+})
+
+it('zeros stale Gemini live counts when gemini_seats frame omits the environment id', () => {
+  const activeGem = {
+    id: 'gem-omit',
+    name: 'Gem Omit',
+    proxy_id: 'px-1',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    runtime_ready: true,
+    billing_ready: true,
+    kernel_version: '0.6.14',
+    effective_max_concurrency: 4,
+    schedule_level: 6,
+    schedule_level_mode: 'auto',
+    inflight: 3,
+    queue_depth: 2,
+    rpm: 11,
+    active_sessions: 4,
+    created_at: null,
+    updated_at: null,
+    models: [],
+    account: null,
+  } as GeminiEnvironment
+
+  // Frame without gemini_seats map leaves the row untouched.
+  const noMapFrame: PoolSeatSnapshot = {
+    seats: {},
+    global_queue_depth: 0,
+    queue_max: 50,
+    ts: 30,
+  }
+  expect(mergeGeminiEnvironmentSeat(activeGem, noMapFrame)).toBe(activeGem)
+
+  // Present gemini_seats frame omitting gem-omit clears stale live counts while preserving cap/tier.
+  const omittedFrame: PoolSeatSnapshot = {
+    seats: {},
+    gemini_seats: {
+      'other-gem': { seats_used: 1, seats_max: 4, queue_depth: 0, inflight: 1 },
+    },
+    global_queue_depth: 0,
+    queue_max: 50,
+    ts: 31,
+  }
+  const cleared = mergeGeminiEnvironmentSeat(activeGem, omittedFrame)
+  expect(cleared.inflight).toBe(0)
+  expect(cleared.queue_depth).toBe(0)
+  expect(cleared.rpm).toBe(0)
+  expect(cleared.active_sessions).toBe(0)
+  expect(cleared.effective_max_concurrency).toBe(4)
+  expect(cleared.schedule_level).toBe(6)
+  // Second omitted frame preserves object identity.
+  expect(mergeGeminiEnvironmentSeat(cleared, omittedFrame)).toBe(cleared)
+})
+
+describe('patchVmList & patchDashboardVms reference stability', () => {
+  it('returns the exact previous list and dashboard objects when an SSE frame changes nothing', () => {
+    const vms = Array.from({ length: 80 }, (_, idx) => ({
+      id: `vm-${idx + 1}`,
+      seats_max: 4,
+      seats_used: 1,
+      queue_depth: 0,
+      inflight: 1,
+      schedule_rank: idx,
+      schedule_rank_reason: 'eligible',
+      seat_sessions: [],
+    })) as Vm[]
+    const seats: PoolSeatSnapshot['seats'] = Object.fromEntries(
+      vms.map((vm, idx) => [
+        vm.id,
+        {
+          seats_used: 1,
+          seats_max: 4,
+          queue_depth: 0,
+          inflight: 1,
+          schedule_rank: idx,
+          schedule_rank_reason: 'eligible',
+          sessions: [],
+        },
+      ])
+    )
+    const mainPools = {
+      anthropic: {
+        main_pool: 'anthropic' as const,
+        pool_id: 'pool-a',
+        strategy: 'balanced' as const,
+        available_count: 80,
+        unrestricted_count: 80,
+        restricted_count: 0,
+        unavailable_count: 0,
+        queue_depth: 0,
+        queue_max: 50,
+      },
+    }
+    const prevList = {
+      items: vms,
+      pool_queue: { global_queue_depth: 0, queue_max: 50 },
+      main_pools: mainPools,
+    }
+    const prevDashboard = { vms }
+    const sameFrame: PoolSeatSnapshot = {
+      seats,
+      global_queue_depth: 0,
+      queue_max: 50,
+      main_pools: {
+        anthropic: { ...mainPools.anthropic },
+      },
+      ts: 100,
+    }
+
+    const nextList = patchVmList(
+      prevList,
+      (vm) => mergeSeatVm(vm, sameFrame),
+      sameFrame
+    )
+    const nextDashboard = patchDashboardVms(prevDashboard, (vm) =>
+      mergeSeatVm(vm, sameFrame)
+    )
+
+    expect(nextList).toBe(prevList)
+    expect(nextList?.items).toBe(prevList.items)
+    expect(nextDashboard).toBe(prevDashboard)
+  })
+
+  it('replaces only changed VM items while keeping unchanged item references intact', () => {
+    const vm1 = {
+      id: 'vm-1',
+      seats_max: 4,
+      seats_used: 1,
+      queue_depth: 0,
+      inflight: 1,
+      schedule_rank: 0,
+      schedule_rank_reason: 'eligible',
+      seat_sessions: [],
+    } as Vm
+    const vm2 = {
+      id: 'vm-2',
+      seats_max: 4,
+      seats_used: 0,
+      queue_depth: 0,
+      inflight: 0,
+      schedule_rank: 1,
+      schedule_rank_reason: 'eligible',
+      seat_sessions: [],
+    } as Vm
+    const prevList = {
+      items: [vm1, vm2],
+      pool_queue: { global_queue_depth: 0, queue_max: 50 },
+    }
+    const changedFrame: PoolSeatSnapshot = {
+      seats: {
+        'vm-1': {
+          seats_used: 1,
+          seats_max: 4,
+          queue_depth: 0,
+          inflight: 1,
+          schedule_rank: 0,
+          schedule_rank_reason: 'eligible',
+          sessions: [],
+        },
+        'vm-2': {
+          seats_used: 2,
+          seats_max: 4,
+          queue_depth: 1,
+          inflight: 2,
+          schedule_rank: 1,
+          schedule_rank_reason: 'eligible',
+          sessions: [],
+        },
+      },
+      global_queue_depth: 0,
+      queue_max: 50,
+      ts: 101,
+    }
+
+    const nextList = patchVmList(
+      prevList,
+      (vm) => mergeSeatVm(vm, changedFrame),
+      changedFrame
+    )
+    expect(nextList).not.toBe(prevList)
+    expect(nextList?.items[0]).toBe(vm1)
+    expect(nextList?.items[1]).not.toBe(vm2)
+    expect(nextList?.items[1].seats_used).toBe(2)
+    expect(nextList?.pool_queue).toBe(prevList.pool_queue)
+  })
 })

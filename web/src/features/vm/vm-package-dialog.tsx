@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { copyText } from '@/lib/clipboard'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -56,7 +57,9 @@ export function VmPackageButton({
       >
         完整虚拟机信息
       </Button>
-      <VmPackageDialog vmId={vmId} open={open} onOpenChange={setOpen} />
+      {open ? (
+        <VmPackageDialog vmId={vmId} open={open} onOpenChange={setOpen} />
+      ) : null}
     </>
   )
 }
@@ -75,6 +78,7 @@ export function VmPackageDialog({
   const isGemini = kind === 'gemini'
   const qc = useQueryClient()
   const fileRef = useRef<HTMLInputElement>(null)
+  const errorId = useId()
   const [text, setText] = useState('')
   const [parseError, setParseError] = useState('')
   const queryKey = [
@@ -162,7 +166,13 @@ export function VmPackageDialog({
           <div className='grid gap-4 lg:grid-cols-[16rem_minmax(0,1fr)]'>
             <div className='rounded-xl border bg-card p-4'>
               {parseError ? (
-                <p className='text-xs text-destructive'>{parseError}</p>
+                <p
+                  id={errorId}
+                  role='alert'
+                  className='text-xs text-destructive'
+                >
+                  {parseError}
+                </p>
               ) : (
                 <PackageFacts text={text} className='sm:grid-cols-1' />
               )}
@@ -174,6 +184,8 @@ export function VmPackageDialog({
                 value={text}
                 readOnly={isGemini}
                 disabled={busy}
+                aria-invalid={!!parseError || undefined}
+                aria-describedby={parseError ? errorId : undefined}
                 aria-label={isGemini ? 'Gemini 环境包 JSON' : '虚拟机包 JSON'}
                 onChange={(e) => {
                   if (isGemini) return
@@ -229,12 +241,11 @@ export function VmPackageDialog({
               size='sm'
               variant='ghost'
               disabled={!text || busy}
-              onClick={() => {
-                navigator.clipboard
-                  .writeText(text)
-                  .then(() => toast.success('已复制到剪贴板'))
-                  .catch(() => toast.error('复制失败'))
-              }}
+              onClick={() =>
+                void copyText(text).then((ok) =>
+                  ok ? toast.success('已复制到剪贴板') : toast.error('复制失败')
+                )
+              }
             >
               复制
             </Button>
@@ -249,8 +260,13 @@ export function VmPackageDialog({
               {isGemini ? '关闭' : '取消'}
             </Button>
             {!isGemini ? (
-              <Button size='sm' disabled={!text || busy} onClick={submit}>
-                {busy ? '覆写中…' : '覆写此槽'}
+              <Button
+                size='sm'
+                disabled={!text}
+                loading={busy}
+                onClick={submit}
+              >
+                覆写此槽
               </Button>
             ) : null}
           </div>

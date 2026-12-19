@@ -1,3 +1,4 @@
+import { useId, useRef } from 'react'
 import type { PolicyPrice } from '@/types/panel-pricing'
 import { BadgeDollarSign, Gauge, SlidersHorizontal } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -12,8 +13,10 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DialogTrigger,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import {
   Select,
   SelectContent,
@@ -84,6 +87,8 @@ export function ModelRow({
   onParam,
   onPass1m,
 }: Props) {
+  const uid = useId()
+  const configBtnRef = useRef<HTMLButtonElement>(null)
   const on = model.enabled !== false
   const win = contextWindowLabel(model)
   const caps = model.capabilities || {}
@@ -144,21 +149,11 @@ export function ModelRow({
     >
       <div
         className={cn(
-          'group rounded-xl border border-border/70 bg-card p-3 text-sm shadow-sm transition-[border-color,box-shadow,transform,background-color] duration-200 hover:-translate-y-0.5 hover:border-primary/35 hover:bg-muted/15 hover:shadow-md',
+          'group rounded-xl border border-border/70 bg-card p-3 text-sm shadow-sm transition-[border-color,box-shadow,transform,background-color] duration-200 hover:-translate-y-0.5 hover:border-primary/35 hover:bg-muted/15 hover:shadow-md motion-reduce:transition-none motion-reduce:hover:translate-y-0',
           !on && 'opacity-65'
         )}
       >
-        <div
-          role='button'
-          tabIndex={0}
-          className='grid gap-3 outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 sm:grid-cols-[minmax(0,1fr)_auto]'
-          onClick={onToggleOpen}
-          onKeyDown={(event) => {
-            if (event.key !== 'Enter' && event.key !== ' ') return
-            event.preventDefault()
-            onToggleOpen()
-          }}
-        >
+        <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]'>
           <div className='min-w-0 space-y-3'>
             <div className='flex items-start gap-3'>
               <div className='mt-0.5 grid size-9 shrink-0 place-items-center rounded-lg bg-muted/70 ring-1 ring-border/60'>
@@ -259,26 +254,44 @@ export function ModelRow({
           </div>
 
           <div className='flex items-center justify-between gap-3 sm:w-32 sm:flex-col sm:items-end'>
-            <div
-              className='flex items-center gap-2 rounded-lg border border-border/60 bg-background/70 px-2 py-1.5'
-              onClick={(event) => event.stopPropagation()}
+            <Label
+              htmlFor={`${uid}-card-enabled`}
+              className='flex min-h-6 cursor-pointer items-center gap-2 rounded-lg border border-border/60 bg-background/70 px-2 py-1.5 text-xs font-normal text-muted-foreground pointer-coarse:min-h-11'
             >
               <Checkbox
+                id={`${uid}-card-enabled`}
                 checked={on}
                 onCheckedChange={(value) => onToggleEnabled(value === true)}
                 aria-label={`启用 ${displayName}`}
               />
-              <span className='text-xs text-muted-foreground'>启用</span>
-            </div>
-            <Button size='sm' variant='outline' className='gap-1.5'>
-              <SlidersHorizontal className='size-3.5' />
-              配置
-            </Button>
+              <span>启用</span>
+            </Label>
+            <DialogTrigger asChild>
+              <Button
+                ref={configBtnRef}
+                type='button'
+                size='sm'
+                variant='outline'
+                className='gap-1.5'
+                aria-label={`配置 ${displayName}`}
+              >
+                <SlidersHorizontal className='size-3.5' aria-hidden='true' />
+                配置
+              </Button>
+            </DialogTrigger>
           </div>
         </div>
       </div>
 
-      <DialogContent className='max-h-[min(92svh,760px)] overflow-y-auto sm:max-w-3xl'>
+      <DialogContent
+        className='max-h-[min(92svh,760px)] overflow-y-auto sm:max-w-3xl'
+        onCloseAutoFocus={(e) => {
+          if (configBtnRef.current?.isConnected) {
+            e.preventDefault()
+            configBtnRef.current.focus()
+          }
+        }}
+      >
         <DialogHeader className='gap-3'>
           <div className='flex items-start gap-3'>
             <div className='grid size-11 shrink-0 place-items-center rounded-xl bg-muted ring-1 ring-border/70'>
@@ -306,9 +319,10 @@ export function ModelRow({
               title={claude || google ? '模型覆写' : '目录'}
               icon={<SlidersHorizontal className='size-4' />}
             >
-              <EditorRow label='对外启用'>
+              <EditorRow label='对外启用' htmlFor={`${uid}-dialog-enabled`}>
                 <div className='flex items-center gap-2'>
                   <Checkbox
+                    id={`${uid}-dialog-enabled`}
                     checked={on}
                     onCheckedChange={(value) => onToggleEnabled(value === true)}
                     aria-label='对外启用'
@@ -320,8 +334,12 @@ export function ModelRow({
               </EditorRow>
               {claude ? (
                 <>
-                  <EditorRow label='配置的上下文窗口'>
+                  <EditorRow
+                    label='配置的上下文窗口'
+                    htmlFor={`${uid}-context-window`}
+                  >
                     <NumberInput
+                      id={`${uid}-context-window`}
                       value={Number(caps.context_window || 0)}
                       onChange={(value) =>
                         onModel((rec) => {
@@ -335,10 +353,14 @@ export function ModelRow({
                     <span className='text-xs text-muted-foreground'>token</span>
                   </EditorRow>
                   <div className='space-y-2'>
-                    <span className='text-xs font-medium text-muted-foreground'>
+                    <Label
+                      htmlFor={`${uid}-aliases`}
+                      className='text-xs font-medium text-muted-foreground'
+                    >
                       别名
-                    </span>
+                    </Label>
                     <Textarea
+                      id={`${uid}-aliases`}
                       className='min-h-24 font-mono text-xs'
                       value={(model.aliases || []).join('\n')}
                       placeholder='每行一个别名，例如 claude-haiku-5-5-private'
@@ -353,10 +375,14 @@ export function ModelRow({
               ) : google ? (
                 <div className='space-y-3'>
                   <div className='space-y-2'>
-                    <span className='text-xs font-medium text-muted-foreground'>
+                    <Label
+                      htmlFor={`${uid}-google-aliases`}
+                      className='text-xs font-medium text-muted-foreground'
+                    >
                       别名
-                    </span>
+                    </Label>
                     <Textarea
+                      id={`${uid}-google-aliases`}
                       className='min-h-20 font-mono text-xs'
                       value={(model.aliases || []).join('\n')}
                       placeholder='每行一个别名，例如 nano-banana-2'
@@ -383,9 +409,10 @@ export function ModelRow({
                     整流，因此这里没有参数可调。别名请用上方的「模型映射」。
                   </p>
                   {fast ? (
-                    <EditorRow label='Fast 别名'>
+                    <EditorRow label='Fast 别名' htmlFor={`${uid}-fast-alias`}>
                       <div className='flex min-w-0 flex-wrap items-center gap-2'>
                         <Checkbox
+                          id={`${uid}-fast-alias`}
                           checked={fast.enabled}
                           disabled={!fast.available}
                           onCheckedChange={(value) =>
@@ -413,32 +440,47 @@ export function ModelRow({
 
             {claude ? (
               <Panel title='模型参数' icon={<Gauge className='size-4' />}>
-                <EditorRow label='默认 max_tokens'>
+                <EditorRow
+                  label='默认 max_tokens'
+                  htmlFor={`${uid}-max-tokens-default`}
+                >
                   <NumberInput
+                    id={`${uid}-max-tokens-default`}
                     value={params.max_tokens_default ?? 8192}
                     onChange={(value) => onParam('max_tokens_default', value)}
                   />
                 </EditorRow>
-                <EditorRow label='max_tokens 上限'>
+                <EditorRow
+                  label='max_tokens 上限'
+                  htmlFor={`${uid}-max-tokens-cap`}
+                >
                   <NumberInput
+                    id={`${uid}-max-tokens-cap`}
                     value={params.max_tokens_cap ?? 64000}
                     onChange={(value) => onParam('max_tokens_cap', value)}
                   />
                 </EditorRow>
-                <EditorRow label='fallback budget'>
+                <EditorRow
+                  label='fallback budget'
+                  htmlFor={`${uid}-fallback-budget`}
+                >
                   <NumberInput
+                    id={`${uid}-fallback-budget`}
                     value={fallback}
                     onChange={(value) =>
                       onParam('thinking_fallback_budget', value)
                     }
                   />
                 </EditorRow>
-                <EditorRow label='adaptive'>
+                <EditorRow label='adaptive' htmlFor={`${uid}-on-adaptive`}>
                   <Select
                     value={params.on_adaptive || 'passthrough'}
                     onValueChange={(value) => onParam('on_adaptive', value)}
                   >
-                    <SelectTrigger className='h-8 w-full sm:w-[220px]'>
+                    <SelectTrigger
+                      id={`${uid}-on-adaptive`}
+                      className='h-8 w-full sm:w-[220px]'
+                    >
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -450,12 +492,15 @@ export function ModelRow({
                     </SelectContent>
                   </Select>
                 </EditorRow>
-                <EditorRow label='enabled'>
+                <EditorRow label='enabled' htmlFor={`${uid}-on-enabled`}>
                   <Select
                     value={onEnabled}
                     onValueChange={(value) => onParam('on_enabled', value)}
                   >
-                    <SelectTrigger className='h-8 w-full sm:w-[220px]'>
+                    <SelectTrigger
+                      id={`${uid}-on-enabled`}
+                      className='h-8 w-full sm:w-[220px]'
+                    >
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -464,13 +509,19 @@ export function ModelRow({
                     </SelectContent>
                   </Select>
                 </EditorRow>
-                <EditorRow label='缺省 effort'>
+                <EditorRow
+                  label='缺省 effort'
+                  htmlFor={`${uid}-default-effort`}
+                >
                   <Select
                     value={params.default_effort || 'high'}
                     onValueChange={(value) => onParam('default_effort', value)}
                     disabled={!caps.supports_effort}
                   >
-                    <SelectTrigger className='h-8 w-full sm:w-[220px]'>
+                    <SelectTrigger
+                      id={`${uid}-default-effort`}
+                      className='h-8 w-full sm:w-[220px]'
+                    >
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -492,25 +543,39 @@ export function ModelRow({
               </Panel>
             ) : google ? (
               <Panel title='模型参数' icon={<Gauge className='size-4' />}>
-                <EditorRow label='默认 max_tokens'>
+                <EditorRow
+                  label='默认 max_tokens'
+                  htmlFor={`${uid}-g-max-tokens-default`}
+                >
                   <NumberInput
+                    id={`${uid}-g-max-tokens-default`}
                     value={googleMaxTokensDefault}
                     onChange={(value) => onParam('max_tokens_default', value)}
                   />
                 </EditorRow>
-                <EditorRow label='max_tokens 上限'>
+                <EditorRow
+                  label='max_tokens 上限'
+                  htmlFor={`${uid}-g-max-tokens-cap`}
+                >
                   <NumberInput
+                    id={`${uid}-g-max-tokens-cap`}
                     value={googleMaxTokensCap}
                     onChange={(value) => onParam('max_tokens_cap', value)}
                   />
                 </EditorRow>
-                <EditorRow label='缺省思考等级'>
+                <EditorRow
+                  label='缺省思考等级'
+                  htmlFor={`${uid}-g-default-effort`}
+                >
                   <Select
                     value={googleSupportsEffort ? googleDefaultEffort : 'off'}
                     onValueChange={(value) => onParam('default_effort', value)}
                     disabled={!googleSupportsEffort}
                   >
-                    <SelectTrigger className='h-8 w-full sm:w-[220px]'>
+                    <SelectTrigger
+                      id={`${uid}-g-default-effort`}
+                      className='h-8 w-full sm:w-[220px]'
+                    >
                       <SelectValue>
                         {!googleSupportsEffort || googleDefaultEffort === 'off'
                           ? '关闭 (off)'
@@ -567,6 +632,8 @@ export function ModelRow({
                   }}
                 >
                   <SelectTrigger
+                    id={`${uid}-pass-1m`}
+                    aria-label='官方 1M beta 策略'
                     className={cn('h-9 w-full', inheritHit && 'text-primary')}
                     title={
                       inheritHit
@@ -686,19 +753,39 @@ export function ModelRow({
 }
 
 function NumberInput({
+  id,
   value,
   onChange,
 }: {
+  id?: string
   value: number
   onChange: (value: number) => void
 }) {
   return (
     <Input
+      id={id}
       className='field-count h-8 w-full sm:w-[150px]'
       type='number'
       min={0}
-      value={value}
-      onChange={(event) => onChange(Number(event.target.value) || 0)}
+      defaultValue={String(value)}
+      onChange={(event) => {
+        const next = event.target.value
+        if (next.trim() === '') return
+        const parsed = Number(next)
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          onChange(parsed)
+        }
+      }}
+      onBlur={(event) => {
+        const raw = event.currentTarget.value
+        const parsed = Number(raw)
+        const clamped =
+          raw.trim() === '' || !Number.isFinite(parsed) || parsed < 0
+            ? 0
+            : parsed
+        event.currentTarget.value = String(clamped)
+        if (clamped !== value) onChange(clamped)
+      }}
     />
   )
 }

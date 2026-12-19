@@ -1237,12 +1237,73 @@ pub struct BillingDelta {
     pub force_sync_flush: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RiskDynamicRuleRecord {
+    pub rule_id: String,
+    pub category: String,
+    pub source_kind: String,
+    pub status: String,
+    #[serde(default)]
+    pub phrases: Vec<String>,
+    #[serde(default)]
+    pub phrases_json: String,
+    pub confidence: f64,
+    pub distinct_principals: i32,
+    #[serde(default)]
+    pub principal_hashes_json: String,
+    pub source_request_id: Option<String>,
+    pub upstream_error_preview: Option<String>,
+    pub sample_preview: Option<String>,
+    pub hit_count: i64,
+    pub shadow_hit_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub promoted_at: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+impl RiskDynamicRuleRecord {
+    pub fn parse_phrases_json(raw: &str) -> Vec<String> {
+        serde_json::from_str::<Vec<String>>(raw)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UpsertDynamicRuleInput {
+    pub rule_id: String,
+    pub category: String,
+    pub source_kind: String,
+    pub status: String,
+    #[serde(default)]
+    pub phrases: Vec<String>,
+    pub confidence: f64,
+    #[serde(default)]
+    pub principal_hash: Option<String>,
+    #[serde(default)]
+    pub source_request_id: Option<String>,
+    #[serde(default)]
+    pub upstream_error_preview: Option<String>,
+    #[serde(default)]
+    pub sample_preview: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub now_ms: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RefusalPolicySnapshot {
     pub settings: BTreeMap<String, serde_json::Value>,
     pub refusal_guards: Vec<serde_json::Value>,
     pub distill_rules: Vec<serde_json::Value>,
     pub jev_config: serde_json::Value,
+    #[serde(default)]
+    pub dynamic_rules: Vec<RiskDynamicRuleRecord>,
     pub loaded_at_ms: u64,
 }
 
