@@ -1782,7 +1782,8 @@ impl FailoverRunner {
                                     vm_id: Some(logged_vm_id.clone()),
                                     account_id: Some(slot_ctx.account_id.to_string()),
                                     final_account_id: Some(slot_ctx.account_id.to_string()),
-                                    usage_account_id: Some(logged_usage_account_id.clone()),
+                                    usage_account_id: (!logged_usage_account_id.is_empty())
+                                        .then(|| logged_usage_account_id.clone()),
                                     attempt_count: Some(attempt_idx as i32),
                                     via: Some(via_str.to_owned()),
                                     upstream_type: None,

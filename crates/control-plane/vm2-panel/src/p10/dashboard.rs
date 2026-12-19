@@ -400,9 +400,13 @@ pub fn lookup_billing<'a>(
     x: &Value,
 ) -> Option<&'a Value> {
     let s = |k: &str| x.get(k).filter(|v| truthy(v)).map(to_js_string);
+    let codex_org = is_codex_vm(x)
+        .then(|| s("org_uuid").map(|v| format!("id:{v}")))
+        .flatten();
     let keys: Vec<String> = [
         s("account_id").map(|v| format!("id:{v}")),
         s("account_uuid").map(|v| format!("id:{v}")),
+        codex_org,
         s("vm_id").map(|v| format!("vm:{v}")),
         s("id").map(|v| format!("vm:{v}")),
         s("id").map(|v| format!("id:{v}")),
@@ -571,13 +575,13 @@ fn account_windows(d: &P10Deps, snap: &Value, listed: &[Value]) -> Vec<Value> {
         ));
     }
     for vm in listed {
-        let k1 = key_of(
-            vm.get("account_uuid")
-                .filter(|v| truthy(v))
-                .or(vm.get("id")),
-            vm.get("id"),
-        );
-        let k2 = key_of(vm.get("account_uuid"), vm.get("id"));
+        let vm_acct = vm.get("account_uuid").filter(|v| truthy(v)).or_else(|| {
+            is_codex_vm(vm)
+                .then(|| vm.get("org_uuid").filter(|v| truthy(v)))
+                .flatten()
+        });
+        let k1 = key_of(vm_acct.or(vm.get("id")), vm.get("id"));
+        let k2 = key_of(vm_acct, vm.get("id"));
         if seen.contains(&k1) || seen.contains(&k2) {
             continue;
         }
@@ -586,7 +590,7 @@ fn account_windows(d: &P10Deps, snap: &Value, listed: &[Value]) -> Vec<Value> {
         let aid = acc
             .and_then(|a| a.get("account_id"))
             .filter(|v| truthy(v))
-            .or_else(|| vm.get("account_uuid").filter(|v| truthy(v)))
+            .or(vm_acct)
             .or_else(|| vm.get("id"))
             .cloned()
             .unwrap_or(Value::Null);
