@@ -54,6 +54,7 @@ use axum::Router;
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use gateway_store::FleetSnapshotStore;
 use reqwest::Client as ReqwestClient;
 use scheduler_core::SchedulerEngine;
 use serde_json::{Value, json};
@@ -525,8 +526,26 @@ impl ControlPlaneRuntime {
         let retention = Arc::new(Retention::new(&env_map, vm2_store.clone(), &cfg.data_dir));
         retention.set_config(&RetentionConfig::logging_patch(routing_doc.get("logging")));
         {
-            let u = Arc::clone(&usage_deps);
+            let runtime = Arc::clone(&wired.store.runtime_view);
+            let active = Arc::clone(&retention);
+            usage_deps.log_limits.get_or_init(|| {
+                Box::new(move || {
+                    let cfg = active.config();
+                    vm2_panel::usage::LogLimits {
+                        retain_days: cfg.retain_days,
+                        debug_retain_days: cfg.debug_retain_days,
+                        max_mb: cfg.max_mb,
+                        debug_body_chars: gateway_store::resolve_debug_body_chars(
+                            runtime.routing().raw.get("logging"),
+                        ),
+                    }
+                })
+            });
+            let usage = Arc::downgrade(&usage_deps);
             *retention.on_cleaned.write() = Some(Arc::new(move |res: &Value| {
+                let Some(u) = usage.upgrade() else {
+                    return;
+                };
                 if res.get("usage_logs").and_then(Value::as_i64).unwrap_or(0) > 0 {
                     for ns in vm2_panel::aggregator::INVALIDATE_NAMESPACES {
                         u.cache.invalidate_namespace(ns);

@@ -94,11 +94,22 @@ fn iso_strict(v: &str) -> Option<String> {
 /// `requestLog.snapshot()` (backend fixed to PostgreSQL; no JSONL mirror).
 pub async fn snapshot(d: &UsageDeps) -> Value {
     let total_rows = d.total_rows().await;
+    let limits = d
+        .log_limits
+        .get()
+        .map(|read| read())
+        .unwrap_or_else(|| crate::usage::LogLimits {
+            retain_days: 7.0,
+            debug_retain_days: 3.0,
+            max_mb: 2048.0,
+            debug_body_chars: gateway_store::resolve_debug_body_chars(None),
+        });
     json!({
         "mode": d.mode(),
-        "retain_days": 7,
-        "debug_retain_days": 3,
-        "max_mb": 2048,
+        "retain_days": number_value(limits.retain_days),
+        "debug_retain_days": number_value(limits.debug_retain_days),
+        "max_mb": number_value(limits.max_mb),
+        "debug_body_chars": limits.debug_body_chars,
         "muted_error_classes": d.muted(),
         "recent_normal": 0,
         "backend": "postgres",
