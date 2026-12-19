@@ -630,10 +630,18 @@ impl FailoverRunner {
         });
         let api_model_override = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
             ep_rec.as_ref().map(|ep| {
-                CompactString::from(
-                    self.api_direct_client()
-                        .select_upstream_model(ep, facts.requested_model.as_str()),
-                )
+                let selected = self
+                    .api_direct_client()
+                    .select_upstream_model(ep, facts.requested_model.as_str());
+                let normalized = if target_channel
+                    == TargetChannel::ApiDirect(WireProtocol::Anthropic)
+                    && super::resolve_upstream_pool(ep, facts.requested_model.as_str()).is_empty()
+                {
+                    gateway_proto::normalize_claude_dotted_model_alias(&selected).into_owned()
+                } else {
+                    selected
+                };
+                CompactString::from(normalized)
             })
         } else {
             None
@@ -839,7 +847,7 @@ impl FailoverRunner {
         let now_ms = self.engine().now_ms();
         let mut model_gated_node_keys = collect_model_gated_nodes_for_request(
             self.fleet_store().as_ref(),
-            acq.facts.requested_model.as_str(),
+            acq.sched_model,
             acq.pinned_node_key,
             acq.model_family,
             now_ms,

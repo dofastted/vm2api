@@ -1747,14 +1747,18 @@ impl FailoverRunner {
         };
         let gap_canonical_model =
             resolve_google_ai_plan_model(facts.requested_model.as_str()).map(|(spec, _)| spec.id);
-        let sched_model = if model_family == ModelFamily::Openai {
-            effective_routing_model
+        let sched_model: std::borrow::Cow<'_, str> = if model_family == ModelFamily::Openai {
+            std::borrow::Cow::Borrowed(effective_routing_model)
+        } else if model_family == ModelFamily::Claude {
+            gateway_proto::normalize_claude_dotted_model_alias(facts.requested_model.as_str())
         } else if gemini_transport_override != Some(GeminiTransportOverride::CragGeminiOnly)
             || gap_canonical_model == Some("gemini-helium")
         {
-            gap_canonical_model.unwrap_or(facts.requested_model.as_str())
+            std::borrow::Cow::Borrowed(
+                gap_canonical_model.unwrap_or(facts.requested_model.as_str()),
+            )
         } else {
-            facts.requested_model.as_str()
+            std::borrow::Cow::Borrowed(facts.requested_model.as_str())
         };
 
         let scheduler_request_id = if model_family == ModelFamily::Gemini {
@@ -1920,7 +1924,7 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) gemini_quota_group: Option<CompactString>,
     pub(super) gemini_model_group: Option<CompactString>,
     pub(super) gap_canonical_model: Option<&'static str>,
-    pub(super) sched_model: &'a str,
+    pub(super) sched_model: std::borrow::Cow<'a, str>,
     pub(super) scheduler_request_id: CompactString,
     pub(super) turn_session: Option<String>,
 }

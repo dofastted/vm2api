@@ -618,14 +618,29 @@ pub(super) fn build_cc_thinking_value(
             budget_tokens,
             display,
         } => {
-            let mut obj = Map::new();
-            obj.insert("type".to_owned(), Value::String("between_tools".to_owned()));
-            if let Some(b) = budget_tokens {
-                let budget = (*b).max(1_024).min(max_tokens.saturating_sub(1).max(1_024));
-                obj.insert("budget_tokens".to_owned(), Value::from(budget));
+            // CC 2.1.337+ native wire traffic only accepts `adaptive` / `enabled` thinking
+            // (and pairs active thinking with `clear_thinking_20251015`, which Anthropic rejects
+            // alongside `between_tools`). Normalize `between_tools` to native `adaptive` on
+            // adaptive-capable models or `enabled` on older non-adaptive models.
+            if supports_adaptive_thinking(model_lower) {
+                let disp = display.as_deref().unwrap_or("updates");
+                return Some(json!({
+                    "type": "adaptive",
+                    "display": disp,
+                }));
             }
+            let budget = budget_tokens
+                .or_else(|| effort_hint.and_then(gateway_ir::effort_to_budget_tokens))
+                .unwrap_or(8_192)
+                .max(1_024)
+                .min(max_tokens.saturating_sub(1).max(1_024));
+            let mut obj = Map::new();
+            obj.insert("budget_tokens".to_owned(), Value::from(budget));
+            obj.insert("type".to_owned(), Value::String("enabled".to_owned()));
             if let Some(d) = display {
                 obj.insert("display".to_owned(), Value::String(d.to_string()));
+            } else if !legacy_haiku {
+                obj.insert("display".to_owned(), Value::String("updates".to_owned()));
             }
             Some(Value::Object(obj))
         }
@@ -864,6 +879,14 @@ pub(crate) fn append_sanitized_anthropic_server_tool(
     }
     for &rf in rejected_tool_fields {
         obj.remove(rf);
+    }
+    if srv_ty.starts_with("advisor_") {
+        if let Some(adv_model) = obj.get("model").and_then(Value::as_str).map(str::to_owned) {
+            let normalized = gateway_proto::normalize_claude_dotted_model_alias(&adv_model);
+            if normalized.as_ref() != adv_model {
+                obj.insert("model".to_owned(), Value::String(normalized.into_owned()));
+            }
+        }
     }
     out.push(Value::Object(obj));
 }
