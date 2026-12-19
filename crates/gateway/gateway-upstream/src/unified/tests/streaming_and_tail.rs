@@ -638,6 +638,92 @@ pub(super) async fn unified_subagent_parent_session_nonstreaming_compaction_advi
         .as_deref(),
         Some("22222222-2222-4222-8222-222222222222")
     );
+    // CC Desktop 3P JSON object & stringified `metadata.user_id` parent/root fields
+    assert_eq!(
+        extract_inbound_parent_session_id(
+            &HeaderMap::new(),
+            &json!({
+                "metadata": {
+                    "user_id": {
+                        "session_id": "child-1",
+                        "parent_session_id": "33333333-3333-4333-8333-333333333333"
+                    }
+                }
+            }),
+        )
+        .as_deref(),
+        Some("33333333-3333-4333-8333-333333333333")
+    );
+    assert_eq!(
+        extract_inbound_parent_session_id(
+            &HeaderMap::new(),
+            &json!({
+                "metadata": {
+                    "user_id": "{\"session_id\":\"child-2\",\"root_session_id\":\"44444444-4444-4444-8444-444444444444\"}"
+                }
+            }),
+        )
+        .as_deref(),
+        Some("44444444-4444-4444-8444-444444444444")
+    );
+    // Codex parent thread header and body/client_metadata fields
+    let mut codex_hdrs = HeaderMap::new();
+    codex_hdrs.insert(
+        "x-codex-parent-thread-id",
+        HeaderValue::from_static("thread-parent-1"),
+    );
+    assert_eq!(
+        extract_inbound_parent_session_id(&codex_hdrs, &json!({})).as_deref(),
+        Some("thread-parent-1")
+    );
+    assert_eq!(
+        extract_inbound_parent_session_id(
+            &HeaderMap::new(),
+            &json!({"client_metadata": {"x-codex-parent-thread-id": "thread-parent-2"}}),
+        )
+        .as_deref(),
+        Some("thread-parent-2")
+    );
+    assert_eq!(
+        extract_inbound_parent_session_id(
+            &HeaderMap::new(),
+            &json!({"parent_thread_id": "thread-parent-3"}),
+        )
+        .as_deref(),
+        Some("thread-parent-3")
+    );
+    // Explicit parent_session_id must win over child session_id even when cc_is_subagent=true.
+    let sub_body = json!({
+        "model": "claude-sonnet-4-6",
+        "system": "x-anthropic-billing-header: cc_version=2.1.345.abc; cc_entrypoint=local-agent; cc_is_subagent=true;",
+        "metadata": {
+            "user_id": {
+                "device_id": "1111111111111111111111111111111111111111111111111111111111111111",
+                "account_uuid": "",
+                "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "parent_session_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+            }
+        },
+        "messages": [{"role": "user", "content": "search the repo for auth bugs"}]
+    });
+    let explicit_parent = extract_inbound_parent_session_id(&HeaderMap::new(), &sub_body);
+    let sub_resolved = gateway_proto::session_identity::resolve_scheduler_session_identity(
+        &gateway_proto::session_identity::SessionIdentityInput {
+            request_id: "req-sub-explicit-parent",
+            pool_id: "__virtual_claude__",
+            api_key_id: "k1",
+            machine_id: None,
+            explicit_metadata_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            explicit_parent_session_id: explicit_parent.as_deref(),
+            headers: &HeaderMap::new(),
+            body_json: &sub_body,
+        },
+    );
+    assert_eq!(
+        sub_resolved.parent_session_id.as_deref(),
+        Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+        "explicit parent_session_id must not be overwritten with child session_id"
+    );
 
     // 2. Non-streaming JSON decoding preserves `compaction`, `server_tool_use`,
     //    `advisor_tool_result`, and `stop_reason: "compaction"`.

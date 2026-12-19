@@ -2114,12 +2114,17 @@ pub fn resolve_scheduler_session_identity_with_model(
         .or_else(|| extract_valid_previous_response_id(eff, outer));
 
     if let Some(root) = explicit_root {
+        let explicit_parent = input
+            .explicit_parent_session_id
+            .and_then(sanitize_explicit_session_id)
+            .filter(|p| *p != root.as_str())
+            .map(CompactString::from);
         if let Some(aid) = agent_id {
             return ResolvedSessionIdentity {
                 session_id: derive_agent_session_id(&root, &aid),
                 legacy_session_id: None,
                 audit_session_id,
-                parent_session_id: Some(root),
+                parent_session_id: explicit_parent.or(Some(root)),
                 session_id_source: Some(CompactString::const_new("subagent")),
                 generated: false,
                 is_ephemeral_probe,
@@ -2129,16 +2134,11 @@ pub fn resolve_scheduler_session_identity_with_model(
                 first_user_anchor,
             };
         }
-        let parent = input
-            .explicit_parent_session_id
-            .and_then(sanitize_explicit_session_id)
-            .filter(|p| *p != root.as_str())
-            .map(CompactString::from);
         return ResolvedSessionIdentity {
             session_id: root,
             legacy_session_id: None,
             audit_session_id,
-            parent_session_id: parent,
+            parent_session_id: explicit_parent,
             session_id_source: Some(CompactString::const_new("explicit")),
             generated: false,
             is_ephemeral_probe,

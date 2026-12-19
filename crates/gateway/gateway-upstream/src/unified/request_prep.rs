@@ -1361,10 +1361,27 @@ pub(super) fn extract_inbound_parent_session_id(
     headers: &HeaderMap,
     inbound_body_json: &Value,
 ) -> Option<CompactString> {
+    fn non_empty_str(v: &Value) -> Option<&str> {
+        v.as_str().map(str::trim).filter(|s| !s.is_empty())
+    }
+    fn first_field<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(non_empty_str))
+    }
+    const PARENT_KEYS: &[&str] = &[
+        "parent_session_id",
+        "parentSessionId",
+        "root_session_id",
+        "rootSessionId",
+        "x-codex-parent-thread-id",
+        "parent_thread_id",
+        "parentThreadId",
+    ];
     for hdr in [
         "x-claude-code-parent-session-id",
         "x-parent-session-id",
         "x-claude-code-root-session-id",
+        "x-codex-parent-thread-id",
     ] {
         if let Some(val) = headers
             .get(hdr)
@@ -1375,17 +1392,29 @@ pub(super) fn extract_inbound_parent_session_id(
             return Some(CompactString::from(val));
         }
     }
-    let from_body = inbound_body_json
-        .get("parent_session_id")
-        .or_else(|| {
-            inbound_body_json
-                .get("metadata")
-                .and_then(|m| m.get("parent_session_id"))
-        })
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    from_body.map(CompactString::from)
+    if let Some(val) = first_field(inbound_body_json, PARENT_KEYS) {
+        return Some(CompactString::from(val));
+    }
+    if let Some(meta) = inbound_body_json.get("metadata") {
+        if let Some(raw_uid) = meta.get("user_id") {
+            let parsed_uid = raw_uid
+                .as_str()
+                .map(str::trim)
+                .filter(|s| s.starts_with('{'))
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let uid_obj = parsed_uid.as_ref().unwrap_or(raw_uid);
+            if let Some(val) = first_field(uid_obj, PARENT_KEYS) {
+                return Some(CompactString::from(val));
+            }
+        }
+        if let Some(val) = first_field(meta, PARENT_KEYS) {
+            return Some(CompactString::from(val));
+        }
+    }
+    inbound_body_json
+        .get("client_metadata")
+        .and_then(|cm| first_field(cm, PARENT_KEYS))
+        .map(CompactString::from)
 }
 
 pub(super) fn normalize_cc_slot_preset(raw: Option<&str>) -> Option<&'static str> {
