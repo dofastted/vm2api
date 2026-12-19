@@ -609,6 +609,7 @@ export function LogsPage() {
             liveActive={live.liveActive}
             livePendingCount={live.pendingCount}
             liveScrolledPastHalfRow={live.scrolledPastHalfRow}
+            livePaginationError={live.paginationError}
             onLiveFlush={live.flush}
             onScrollElementChange={setMainScrollEl}
             onSnapshotReadyChange={setMainSnapshotReady}
@@ -655,6 +656,7 @@ export function LogsPage() {
             liveActive={live.liveActive}
             livePendingCount={live.pendingCount}
             liveScrolledPastHalfRow={live.scrolledPastHalfRow}
+            livePaginationError={live.paginationError}
             onLiveFlush={live.flush}
             onToggleLivePause={toggleLivePause}
             onScrollElementChange={setFullscreenScrollEl}

@@ -18,8 +18,11 @@ import type {
   UsageLogsSummary,
 } from '@/types/panel-usage-logs'
 import { api } from '@/lib/api'
+import { USAGE_LOGS_BATCH_SIZE, partitionFirstPageLogs } from './live-merge'
 import { isInFlightLog, logRowKey } from './log-display'
 import { usageLogFiltersQuery } from './search'
+
+export { USAGE_LOGS_BATCH_SIZE } from './live-merge'
 
 /** 滚动日志页全部查询的前缀：屏蔽集或手动刷新时，batch 重置回第 1 页、其余子查询失效。 */
 export const USAGE_LOGS_QUERY_KEY = ['panel', 'usage-logs'] as const
@@ -42,7 +45,6 @@ export function refreshUsageLogsQueries(qc: QueryClient) {
     }),
   ])
 }
-export const USAGE_LOGS_BATCH_SIZE = 50
 const MAX_MERGED_FIRST_PAGE_LOGS = USAGE_LOGS_BATCH_SIZE * 2
 
 export function fetchUsageLogsPage(
@@ -79,19 +81,28 @@ export function mergeFirstUsageLogsPage<TPageParam = UsageLogCursor | null>(
   prev: InfiniteData<UsageLogsBatchResult, TPageParam> | undefined,
   freshFirstPage: UsageLogsBatchResult
 ): InfiniteData<UsageLogsBatchResult, TPageParam> {
+  const partitionedFreshLogs = partitionFirstPageLogs(freshFirstPage.logs)
+  const normalizedFreshFirstPage =
+    partitionedFreshLogs === freshFirstPage.logs
+      ? freshFirstPage
+      : { ...freshFirstPage, logs: partitionedFreshLogs }
+
   if (!prev || prev.pages.length <= 1) {
     return {
-      pages: [freshFirstPage],
+      pages: [normalizedFreshFirstPage],
       pageParams: [null as TPageParam],
     }
   }
   // 后端错误类后过滤命中扫描上限返回空首页时，保留已加载页避免反复触发重扫。
-  if (freshFirstPage.logs.length === 0 && freshFirstPage.hasMore) {
+  if (
+    normalizedFreshFirstPage.logs.length === 0 &&
+    normalizedFreshFirstPage.hasMore
+  ) {
     return prev
   }
   const prevFirst = prev.pages[0]
   const freshKeys = new Set(
-    freshFirstPage.logs.map((row) => logRowKey(row)).filter(Boolean)
+    normalizedFreshFirstPage.logs.map((row) => logRowKey(row)).filter(Boolean)
   )
   const prevSettledTailKeys = new Set(
     [...prevFirst.logs, ...(prev.pages[1]?.logs ?? [])]
@@ -100,14 +111,14 @@ export function mergeFirstUsageLogsPage<TPageParam = UsageLogCursor | null>(
       .filter(Boolean)
   )
   const hadSettledInFirst = prevFirst.logs.some((row) => !isInFlightLog(row))
-  const hasOverlap = freshFirstPage.logs.some((row) => {
+  const hasOverlap = normalizedFreshFirstPage.logs.some((row) => {
     const key = logRowKey(row)
     return key !== '' && prevSettledTailKeys.has(key)
   })
   // 新日志超过一整页、首页已与后续缓存页断档时，直接重置为最新首页避免跳行/缺行。
   if (hadSettledInFirst && !hasOverlap) {
     return {
-      pages: [freshFirstPage],
+      pages: [normalizedFreshFirstPage],
       pageParams: [null as TPageParam],
     }
   }
@@ -117,10 +128,13 @@ export function mergeFirstUsageLogsPage<TPageParam = UsageLogCursor | null>(
     const key = logRowKey(row)
     return !key || !freshKeys.has(key)
   })
-  const mergedFirstLogs = [...freshFirstPage.logs, ...bumpedSettled]
+  const mergedFirstLogs = partitionFirstPageLogs([
+    ...normalizedFreshFirstPage.logs,
+    ...bumpedSettled,
+  ])
   if (mergedFirstLogs.length > MAX_MERGED_FIRST_PAGE_LOGS) {
     return {
-      pages: [freshFirstPage],
+      pages: [normalizedFreshFirstPage],
       pageParams: [null as TPageParam],
     }
   }

@@ -5,7 +5,9 @@ import type {
   UsageLogsBatchResult,
 } from '@/types/panel-usage-logs'
 import { isCommittedFailure, isInFlightLog, logRowKey } from './log-display'
-import { USAGE_LOGS_BATCH_SIZE } from './queries'
+
+/** 列表分页单批条数（与 queries.ts 共享，避免循环依赖）。 */
+export const USAGE_LOGS_BATCH_SIZE = 50
 
 /** 实时模式下最多保留的行数（优先整页裁剪，单页时以尾行游标锚定裁剪）。 */
 export const MAX_LIVE_ROWS = USAGE_LOGS_BATCH_SIZE * 10
@@ -31,6 +33,30 @@ export const HIDDEN_DISCONNECT_MS = 30_000
 export type LiveMergeOptions = {
   maxRows?: number
   allowTrim?: boolean
+  /** 需删除的行键（`req:<requestId>`、`id:<id>` 或裸 `requestId`）。 */
+  removeKeys?: readonly string[]
+}
+
+function normalizeRemovalKey(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (trimmed.startsWith('req:') || trimmed.startsWith('id:')) return trimmed
+  return `req:${trimmed}`
+}
+
+/** 从缓存所有页中立即移除全部在飞行（用于 snapshot_required 时防残留）。 */
+export function removeInFlightLogRows<TPageParam = UsageLogCursor | null>(
+  prev: InfiniteData<UsageLogsBatchResult, TPageParam> | undefined
+): InfiniteData<UsageLogsBatchResult, TPageParam> | undefined {
+  if (!prev || prev.pages.length === 0) return prev
+  let changed = false
+  const nextPages = prev.pages.map((page) => {
+    const filtered = page.logs.filter((row) => !isInFlightLog(row))
+    if (filtered.length === page.logs.length) return page
+    changed = true
+    return { ...page, logs: filtered }
+  })
+  return changed ? { ...prev, pages: nextPages } : prev
 }
 
 export type LiveSettleKind = 'settle' | 'warn' | 'fail'
@@ -163,6 +189,48 @@ function leadingInFlightCount(logs: readonly UsageLogRow[]): number {
   return idx
 }
 
+function isFirstPagePartitioned(logs: readonly UsageLogRow[]): boolean {
+  let seenSettled = false
+  for (let i = 0; i < logs.length; i++) {
+    const cur = logs[i]
+    const curInFlight = isInFlightLog(cur)
+    if (curInFlight) {
+      if (seenSettled) return false
+    } else {
+      seenSettled = true
+    }
+    if (i > 0) {
+      const prev = logs[i - 1]
+      const prevInFlight = isInFlightLog(prev)
+      if (prevInFlight === curInFlight && compareLogOrderDesc(prev, cur) < 0) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+/**
+ * 将首页按「在飞行（createdAt DESC, id DESC）」+「终态行（createdAt DESC, id DESC）」分区排序。
+ * 若已满足分区与降序前提，直接返回原数组引用。
+ */
+export function partitionFirstPageLogs(
+  logs: readonly UsageLogRow[]
+): UsageLogRow[] {
+  if (isFirstPagePartitioned(logs)) {
+    return logs as UsageLogRow[]
+  }
+  const inFlight: UsageLogRow[] = []
+  const settled: UsageLogRow[] = []
+  for (const row of logs) {
+    if (isInFlightLog(row)) inFlight.push(row)
+    else settled.push(row)
+  }
+  inFlight.sort((a, b) => compareLogOrderDesc(b, a))
+  settled.sort((a, b) => compareLogOrderDesc(b, a))
+  return [...inFlight, ...settled]
+}
+
 function findLastSettledRow(logs: readonly UsageLogRow[]): UsageLogRow | null {
   for (let i = logs.length - 1; i >= 0; i--) {
     if (!isInFlightLog(logs[i])) return logs[i]
@@ -238,10 +306,17 @@ export function applyLiveLogBatchWithMeta<TPageParam = UsageLogCursor | null>(
     return pages[pageIdx]
   }
 
+  // 若首页来自后端按时间优先返回的混合快照（在飞行与终态交错），先分区再建立索引与二分合并。
+  if (!isFirstPagePartitioned(prev.pages[0].logs)) {
+    const page0 = ensureMutablePage(0)
+    page0.logs = partitionFirstPageLogs(page0.logs)
+  }
+
   // 建立现有键位置索引。
   const keyLoc = new Map<string, { pageIdx: number; rowIdx: number }>()
-  for (let p = 0; p < prev.pages.length; p++) {
-    const logs = prev.pages[p].logs
+  const initialPages = getPages()
+  for (let p = 0; p < initialPages.length; p++) {
+    const logs = initialPages[p].logs
     for (let r = 0; r < logs.length; r++) {
       const key = logRowKey(logs[r])
       if (key && !keyLoc.has(key)) {
@@ -387,6 +462,23 @@ export function applyLiveLogBatchWithMeta<TPageParam = UsageLogCursor | null>(
     reindexPageFrom(targetPageIdx, insertIdx)
     if (recordEnter) {
       enteredKeys.push(key)
+    }
+  }
+
+  // 先处理显式移除键（仅移除本批未同时被新行覆盖的键），保留未改动页引用稳定。
+  const rawRemoveKeys = options?.removeKeys
+  if (rawRemoveKeys && rawRemoveKeys.length > 0) {
+    const seenRemovals = new Set<string>()
+    for (const rawKey of rawRemoveKeys) {
+      const key = normalizeRemovalKey(rawKey)
+      if (!key || seenRemovals.has(key) || incomingIndex.has(key)) continue
+      seenRemovals.add(key)
+      const loc = keyLoc.get(key)
+      if (!loc) continue
+      const targetPage = ensureMutablePage(loc.pageIdx)
+      targetPage.logs.splice(loc.rowIdx, 1)
+      keyLoc.delete(key)
+      reindexPageFrom(loc.pageIdx, loc.rowIdx)
     }
   }
 

@@ -2,6 +2,7 @@ import type { UsageLogFilters, UsageLogRow } from '@/types/panel-usage-logs'
 import { panelFetch } from '@/lib/api'
 import { hasSession } from '@/lib/session'
 import { parseSseFrames } from '@/features/vm/use-pool-seat-stream'
+import { logRowKey } from './log-display'
 import { usageLogsStreamQuery } from './queries'
 
 export type LiveLogsStatus = 'live' | 'reconnecting' | 'paused' | 'polling'
@@ -45,6 +46,11 @@ export type StartUsageLogsStreamOptions = {
    * 避免握手缓冲、暂停或并发翻页期间提前推进游标导致漏行。
    */
   onRows: (rows: UsageLogRow[], nextCursor?: string, ack?: () => void) => void
+  /**
+   * 收到 `event: remove`（如静音或筛选失配导致在飞行不可见）时按行键删除；
+   * 同样在消费方落盘后调用 `ack` 推进续传游标。
+   */
+  onRemove?: (keys: string[], nextCursor?: string, ack?: () => void) => void
   onStatus: (status: LiveLogsStatus, detail?: string) => void
   onSnapshotRequired: () => void
   /** 服务端写出 `: connected`（或首个有效流块到达）时触发，用于首连缓冲握手。 */
@@ -61,6 +67,77 @@ function hasConnectedComment(raw: string): boolean {
     if (/^:\s*connected(?:\s|$)/.test(line)) return true
   }
   return false
+}
+
+function extractRemoveKeysFromItem(item: unknown): string[] {
+  if (typeof item === 'string') {
+    const trimmed = item.trim()
+    return trimmed
+      ? [
+          trimmed.startsWith('req:') || trimmed.startsWith('id:')
+            ? trimmed
+            : `req:${trimmed}`,
+        ]
+      : []
+  }
+  if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+    return []
+  }
+  const rec = item as Record<string, unknown>
+  const out: string[] = []
+  const reqId =
+    typeof rec.request_id === 'string' && rec.request_id.trim()
+      ? rec.request_id.trim()
+      : typeof rec.requestId === 'string' && rec.requestId.trim()
+        ? rec.requestId.trim()
+        : ''
+  if (reqId) {
+    out.push(reqId.startsWith('req:') ? reqId : `req:${reqId}`)
+  }
+  const reqIds = Array.isArray(rec.request_ids)
+    ? rec.request_ids
+    : Array.isArray(rec.requestIds)
+      ? rec.requestIds
+      : null
+  if (reqIds) {
+    for (const entry of reqIds) {
+      if (typeof entry === 'string' && entry.trim()) {
+        const trimmed = entry.trim()
+        out.push(trimmed.startsWith('req:') ? trimmed : `req:${trimmed}`)
+      }
+    }
+  }
+  if (out.length === 0 && rec.id != null && String(rec.id).trim() !== '') {
+    const idStr = String(rec.id).trim()
+    out.push(idStr.startsWith('id:') ? idStr : `id:${idStr}`)
+  }
+  return out
+}
+
+function extractRemovalKeysFromFrameData(data: string): {
+  keys: string[]
+  fallbackCursor?: string
+} {
+  const parsed: unknown = JSON.parse(data)
+  if (Array.isArray(parsed)) {
+    const keys: string[] = []
+    for (const item of parsed) {
+      keys.push(...extractRemoveKeysFromItem(item))
+    }
+    return { keys }
+  }
+  if (typeof parsed === 'object' && parsed !== null) {
+    const record = parsed as Record<string, unknown>
+    const fallbackCursor =
+      typeof record.cursor === 'string' && record.cursor
+        ? record.cursor
+        : undefined
+    return {
+      keys: extractRemoveKeysFromItem(record),
+      fallbackCursor,
+    }
+  }
+  return { keys: extractRemoveKeysFromItem(parsed) }
 }
 
 function extractRowsFromFrameData(data: string): {
@@ -160,6 +237,10 @@ export function startUsageLogsStream(
     if (stopped || options.signal.aborted || !hasSession()) return
 
     const resumed = Boolean(cursor)
+    if (!resumed) {
+      // 无游标重连直接换代，确保上一代未提交的 ACK 无法把旧游标写回。
+      cursorEpoch += 1
+    }
     const path = usageLogsStreamQuery(options.filters, cursor || undefined)
     const attemptController = new AbortController()
     activeAttemptController = attemptController
@@ -279,6 +360,7 @@ export function startUsageLogsStream(
 
           let snapshotRequired = false
           const batchRows: UsageLogRow[] = []
+          const batchRemoveKeys = new Set<string>()
           let batchCursor: string | undefined
 
           for (const frame of parsed.frames) {
@@ -288,6 +370,28 @@ export function startUsageLogsStream(
             if (frame.event === 'snapshot_required') {
               snapshotRequired = true
               break
+            }
+            if (frame.event === 'remove') {
+              try {
+                const { keys, fallbackCursor } =
+                  extractRemovalKeysFromFrameData(frame.data)
+                const nextCursor = frame.id || fallbackCursor
+                if (nextCursor) {
+                  batchCursor = nextCursor
+                }
+                for (const key of keys) {
+                  batchRemoveKeys.add(key)
+                  // 同块内后到的 remove 覆盖先到的同键 log
+                  for (let i = batchRows.length - 1; i >= 0; i--) {
+                    if (logRowKey(batchRows[i]) === key) {
+                      batchRows.splice(i, 1)
+                    }
+                  }
+                }
+              } catch {
+                // 忽略单帧 JSON 损坏，维持长连接
+              }
+              continue
             }
             if (frame.event === 'log' || frame.event === 'message') {
               try {
@@ -299,6 +403,10 @@ export function startUsageLogsStream(
                   batchCursor = nextCursor
                 }
                 if (rows.length > 0) {
+                  for (const row of rows) {
+                    const key = logRowKey(row)
+                    if (key) batchRemoveKeys.delete(key)
+                  }
                   batchRows.push(...rows)
                 }
               } catch {
@@ -318,7 +426,7 @@ export function startUsageLogsStream(
             break
           }
 
-          if (batchRows.length > 0) {
+          if (batchRows.length > 0 || batchRemoveKeys.size > 0) {
             const ackEpoch = cursorEpoch
             const ackCursor = batchCursor
             const ack = () => {
@@ -332,7 +440,12 @@ export function startUsageLogsStream(
               }
               cursor = ackCursor
             }
-            options.onRows(batchRows, batchCursor, ack)
+            if (batchRemoveKeys.size > 0) {
+              options.onRemove?.(Array.from(batchRemoveKeys), batchCursor, ack)
+            }
+            if (batchRows.length > 0) {
+              options.onRows(batchRows, batchCursor, ack)
+            }
           }
         }
       }

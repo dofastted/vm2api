@@ -941,6 +941,7 @@ export function VirtualizedLogsTable({
   liveActive = false,
   livePendingCount = 0,
   liveScrolledPastHalfRow = false,
+  livePaginationError = null,
   onLiveFlush,
   onScrollElementChange,
   onSnapshotReadyChange,
@@ -964,6 +965,7 @@ export function VirtualizedLogsTable({
   liveActive?: boolean
   livePendingCount?: number
   liveScrolledPastHalfRow?: boolean
+  livePaginationError?: Error | null
   onLiveFlush?: () => void
   onScrollElementChange?: (el: HTMLDivElement | null) => void
   onSnapshotReadyChange?: (ready: boolean) => void
@@ -1017,7 +1019,12 @@ export function VirtualizedLogsTable({
     isPlaceholderData,
   } = query
   const snapshotReady = Boolean(data && !isPlaceholderData)
-  const fetchingAny = Boolean(isFetching || isFetchingNextPage)
+  const fetchingAny = Boolean(
+    isFetching ||
+    isFetchingNextPage ||
+    query.isPaused ||
+    (query.fetchStatus && query.fetchStatus !== 'idle')
+  )
   useEffect(() => {
     onSnapshotReadyChange?.(snapshotReady)
   }, [snapshotReady, onSnapshotReadyChange])
@@ -1027,6 +1034,16 @@ export function VirtualizedLogsTable({
   const allLogs = useMemo(
     () => dedupeUsageLogs(data?.pages.flatMap((page) => page.logs) ?? []),
     [data]
+  )
+  const paginationError = useMemo(
+    () =>
+      livePaginationError ??
+      (allLogs.length > 0 && query.error
+        ? query.error instanceof Error
+          ? query.error
+          : new Error(String(query.error))
+        : null),
+    [livePaginationError, allLogs.length, query.error]
   )
   const pages = data?.pages
   const pageCount = pages?.length ?? 0
@@ -1043,7 +1060,7 @@ export function VirtualizedLogsTable({
     resetScrollPosition,
   } = useVirtualizedInfiniteList({
     itemCount: allLogs.length,
-    hasNextPage,
+    hasNextPage: Boolean(hasNextPage && !paginationError),
     isFetchingNextPage,
     fetchNextPage,
     estimateSize: () => rowHeight,
@@ -1172,6 +1189,7 @@ export function VirtualizedLogsTable({
   useEffect(() => {
     if (
       !isPlaceholderData &&
+      !paginationError &&
       lastPageEmpty &&
       hasNextPage &&
       !isFetchingNextPage
@@ -1179,6 +1197,7 @@ export function VirtualizedLogsTable({
       void fetchNextPage()
   }, [
     isPlaceholderData,
+    paginationError,
     lastPageEmpty,
     hasNextPage,
     isFetchingNextPage,
@@ -1394,7 +1413,7 @@ export function VirtualizedLogsTable({
       </div>
     )
   }
-  if (query.error) {
+  if (query.error && allLogs.length === 0) {
     return (
       <div className='flex flex-col items-center justify-center gap-3 py-8 text-center'>
         <p className='text-sm text-destructive'>
@@ -1523,6 +1542,30 @@ export function VirtualizedLogsTable({
           ) : null}
         </div>
       )}
+      {paginationError ? (
+        <div
+          role='alert'
+          className='flex flex-wrap items-center justify-between gap-2 border-y border-destructive/20 bg-destructive/5 px-3 py-2 text-xs text-destructive'
+        >
+          <span>加载更多失败：{paginationError.message || '加载失败'}</span>
+          {typeof fetchNextPage === 'function' ||
+          typeof query.refetch === 'function' ? (
+            <Button
+              type='button'
+              variant='outline'
+              size='sm'
+              className='h-6 px-2 text-xs'
+              onClick={() =>
+                void (hasNextPage && typeof fetchNextPage === 'function'
+                  ? fetchNextPage()
+                  : query.refetch?.())
+              }
+            >
+              重试
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
       <div
         tabIndex={isMobile ? undefined : 0}
         role={isMobile ? undefined : 'region'}

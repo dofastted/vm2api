@@ -517,4 +517,55 @@ describe('live-stream SSE parsing and lifecycle', () => {
     ac.abort()
     stop()
   })
+
+  it('delivers event: remove frames with request_id to onRemove and advances cursor on ack (#4671 P1-5)', async () => {
+    vi.useFakeTimers()
+    const calls: string[] = []
+    const removed: Array<{ keys: string[]; cursor?: string }> = []
+    let ackFn: (() => void) | undefined
+
+    const fetcher = vi.fn(async (path: string) => {
+      calls.push(path)
+      if (calls.length === 1) {
+        const { stream } = createChunkStream(
+          [
+            ': connected\n\n',
+            'id: 8:10\nevent: remove\ndata: {"request_id":"req_muted_1"}\n\n',
+          ],
+          true
+        )
+        return new Response(stream, { status: 200 })
+      }
+      const { stream } = createChunkStream([': connected\n\n'], false)
+      return new Response(stream, { status: 200 })
+    })
+
+    const ac = new AbortController()
+    const stop = startUsageLogsStream({
+      filters: {},
+      signal: ac.signal,
+      fetcher,
+      random: () => 0.5,
+      onRows: () => {},
+      onRemove: (keys, cursor, ack) => {
+        removed.push({ keys, cursor })
+        ackFn = ack
+      },
+      onStatus: () => {},
+      onSnapshotRequired: () => {},
+    })
+
+    await flushMicrotasks()
+    expect(removed).toEqual([{ keys: ['req:req_muted_1'], cursor: '8:10' }])
+    expect(typeof ackFn).toBe('function')
+    ackFn?.()
+
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushMicrotasks()
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).toContain('after=8%3A10')
+
+    ac.abort()
+    stop()
+  })
 })

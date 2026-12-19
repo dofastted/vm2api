@@ -9,6 +9,7 @@ import {
   MAX_LIVE_ROWS,
   applyLiveLogBatch,
   applyLiveLogBatchWithMeta,
+  removeInFlightLogRows,
 } from './live-merge'
 
 function makeRow(overrides: Partial<UsageLogRow> = {}): UsageLogRow {
@@ -603,5 +604,154 @@ describe('applyLiveLogBatch', () => {
       createdAt: lastKept.createdAt,
       id: lastKept.id,
     })
+  })
+
+  it('partitions a time-first page 0 snapshot into in-flight DESC then settled DESC when SSE rows interleave (P1-1)', () => {
+    // Backend returns page 0 sorted time-first: settled and in-flight interleaved
+    const settledT10 = makeRow({
+      id: 'log_10',
+      requestId: 'req_10',
+      createdAt: '2026-12-19T10:00:10.000Z',
+      statusCode: 200,
+      inFlight: false,
+    })
+    const inFlightT08 = makeRow({
+      id: 'live_08',
+      requestId: 'req_08',
+      createdAt: '2026-12-19T10:00:08.000Z',
+      statusCode: null,
+      inFlight: true,
+      _live: { phase: 'streaming' },
+    })
+    const settledT06 = makeRow({
+      id: 'log_06',
+      requestId: 'req_06',
+      createdAt: '2026-12-19T10:00:06.000Z',
+      statusCode: 200,
+      inFlight: false,
+    })
+    const inFlightT04 = makeRow({
+      id: 'live_04',
+      requestId: 'req_04',
+      createdAt: '2026-12-19T10:00:04.000Z',
+      statusCode: null,
+      inFlight: true,
+      _live: { phase: 'routing' },
+    })
+    const settledT02 = makeRow({
+      id: 'log_02',
+      requestId: 'req_02',
+      createdAt: '2026-12-19T10:00:02.000Z',
+      statusCode: 200,
+      inFlight: false,
+    })
+
+    const prev = makeCache([
+      {
+        logs: [settledT10, inFlightT08, settledT06, inFlightT04, settledT02],
+        nextCursor: { createdAt: settledT02.createdAt, id: settledT02.id },
+        hasMore: true,
+      },
+    ])
+
+    // SSE delivers a new in-flight at T09, a new settled at T07, and an update to inFlightT04
+    const inFlightT09 = makeRow({
+      id: 'live_09',
+      requestId: 'req_09',
+      createdAt: '2026-12-19T10:00:09.000Z',
+      statusCode: null,
+      inFlight: true,
+      _live: { phase: 'streaming' },
+    })
+    const settledT07 = makeRow({
+      id: 'log_07',
+      requestId: 'req_07',
+      createdAt: '2026-12-19T10:00:07.000Z',
+      statusCode: 200,
+      inFlight: false,
+    })
+    const inFlightT04Updated = makeRow({
+      id: 'live_04',
+      requestId: 'req_04',
+      createdAt: '2026-12-19T10:00:04.000Z',
+      statusCode: null,
+      inFlight: true,
+      _live: { phase: 'streaming', ttft_ms: 120 },
+    })
+
+    const step1 = applyLiveLogBatch(prev, [
+      inFlightT09,
+      settledT07,
+      inFlightT04Updated,
+    ])!
+    expect(step1.pages[0].logs.map((r) => r.requestId)).toEqual([
+      'req_09',
+      'req_08',
+      'req_04',
+      'req_10',
+      'req_07',
+      'req_06',
+      'req_02',
+    ])
+    // All in-flight rows strictly precede all settled rows
+    expect(step1.pages[0].logs.map((r) => Boolean(r.inFlight))).toEqual([
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+    ])
+  })
+
+  it('removes rows matching removeKeys (request_id / row key) while preserving untouched pages (#4671 P1-5)', () => {
+    const inFlight = makeRow({
+      id: 'live_muted',
+      requestId: 'req_muted',
+      createdAt: '2026-12-19T10:00:10.000Z',
+      statusCode: null,
+      inFlight: true,
+      _live: { phase: 'streaming' },
+    })
+    const settled = makeRow({
+      id: 'log_keep',
+      requestId: 'req_keep',
+      createdAt: '2026-12-19T10:00:05.000Z',
+    })
+    const page2: UsageLogsBatchResult = {
+      logs: [
+        makeRow({
+          id: 'log_p2',
+          requestId: 'req_p2',
+          createdAt: '2026-12-19T10:00:01.000Z',
+        }),
+      ],
+      nextCursor: null,
+      hasMore: false,
+    }
+    const prev = makeCache([
+      {
+        logs: [inFlight, settled],
+        nextCursor: { createdAt: settled.createdAt, id: settled.id },
+        hasMore: true,
+      },
+      page2,
+    ])
+
+    const next = applyLiveLogBatch(prev, [], { removeKeys: ['req_muted'] })!
+    expect(next.pages[0].logs.map((r) => r.requestId)).toEqual(['req_keep'])
+    expect(next.pages[1]).toBe(page2)
+
+    // Removing a non-existent key returns the exact same reference
+    expect(applyLiveLogBatch(next, [], { removeKeys: ['req_missing'] })).toBe(
+      next
+    )
+
+    // removeInFlightLogRows clears all in-flight rows across pages while keeping settled rows intact
+    const cleared = removeInFlightLogRows(prev)!
+    expect(cleared.pages[0].logs.map((r) => r.requestId)).toEqual(['req_keep'])
+    expect(cleared.pages[1]).toBe(page2)
+    expect(removeInFlightLogRows(cleared)).toBe(cleared)
   })
 })

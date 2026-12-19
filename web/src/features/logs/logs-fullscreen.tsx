@@ -91,6 +91,7 @@ function LogsFullscreenBody({
   liveActive = false,
   livePendingCount = 0,
   liveScrolledPastHalfRow = false,
+  livePaginationError = null,
   onLiveFlush,
   onToggleLivePause,
   onScrollElementChange,
@@ -114,6 +115,7 @@ function LogsFullscreenBody({
   liveActive?: boolean
   livePendingCount?: number
   liveScrolledPastHalfRow?: boolean
+  livePaginationError?: Error | null
   onLiveFlush?: () => void
   onToggleLivePause?: () => void
   onScrollElementChange?: (el: HTMLDivElement | null) => void
@@ -268,6 +270,7 @@ function LogsFullscreenBody({
           liveActive={liveActive}
           livePendingCount={livePendingCount}
           liveScrolledPastHalfRow={liveScrolledPastHalfRow}
+          livePaginationError={livePaginationError}
           onLiveFlush={onLiveFlush}
           onScrollElementChange={onScrollElementChange}
           onSnapshotReadyChange={onSnapshotReadyChange}
@@ -303,6 +306,7 @@ export function LogsFullscreen({
   liveActive?: boolean
   livePendingCount?: number
   liveScrolledPastHalfRow?: boolean
+  livePaginationError?: Error | null
   onLiveFlush?: () => void
   onToggleLivePause?: () => void
   onScrollElementChange?: (el: HTMLDivElement | null) => void

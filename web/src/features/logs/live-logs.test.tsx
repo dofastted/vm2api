@@ -730,6 +730,37 @@ describe('polling guards, multi-page anti-amplification, and summary decoupling'
     expect(errorHtml).toContain('网络超时')
     expect(errorHtml).toContain('重试')
 
+    // P2-2: pagination error while rows exist (including SSE rows) keeps rows visible AND shows pagination error + retry
+    const sseRow = makeLogRow({
+      id: 'log_sse_1',
+      requestId: 'req_sse_1',
+      model: 'claude-sonnet-4-6',
+    })
+    mockState.infiniteResult = {
+      data: {
+        pages: [{ logs: [sseRow], nextCursor: null, hasMore: true }],
+      },
+      error: null,
+      isLoading: false,
+      hasNextPage: true,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+      refetch: () => {},
+    }
+    const paginationErrorHtml = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled
+        liveStatus='live'
+        liveActive
+        livePaginationError={new Error('第 2 页加载失败')}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(paginationErrorHtml).toContain('第 2 页加载失败')
+    expect(paginationErrorHtml).toContain('重试')
+    expect(paginationErrorHtml).toContain('claude-sonnet-4-6')
+
     mockState.infiniteResult = {
       data: {
         pages: [{ logs: [makeLogRow()], nextCursor: null, hasMore: false }],
