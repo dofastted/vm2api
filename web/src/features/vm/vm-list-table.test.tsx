@@ -3951,14 +3951,6 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
       useQuery: () => ({ data: undefined }),
       useMutation: () => ({ mutate: vi.fn(), isPending: false }),
     }))
-    vi.doMock('./vm-actions-context', () => ({
-      useVmActions: () => ({
-        openDetail: vi.fn(),
-        openSupplierTag: vi.fn(),
-        openSubscriptionExpiry: vi.fn(),
-      }),
-    }))
-
     const openDetail = vi.fn()
     vi.doMock('./vm-actions-context', () => ({
       useVmActions: () => ({
