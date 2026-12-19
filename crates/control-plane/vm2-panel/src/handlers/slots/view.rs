@@ -3326,7 +3326,8 @@ mod codex_computer_profile_tests {
         assert_eq!(out["inflight"], json!(1));
         assert_eq!(out["session_active"], json!(2));
         assert_eq!(out["sessions"]["active"], json!(2));
-        assert_eq!(out["sessions"]["max"], json!(6));
+        // The pool's two primary seats bind before the six total seats.
+        assert_eq!(out["sessions"]["max"], json!(2));
         assert_eq!(out["sessions"]["items"].as_array().unwrap().len(), 2);
         assert_eq!(out["sessions"]["items"][0]["state"], json!("active"));
         assert_eq!(out["sessions"]["items"][1]["state"], json!("held"));
