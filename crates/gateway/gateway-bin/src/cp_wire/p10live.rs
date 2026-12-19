@@ -496,6 +496,9 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     .filter(|v| *v > 0.0)
     .reduce(f64::min)
     .or_else(|| {
+        if default_main_pool == "openai" {
+            return None;
+        }
         [
             num0(node.get("effective_max_concurrency")),
             num0(node.get("max_concurrency")),

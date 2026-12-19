@@ -1847,6 +1847,11 @@ pub fn enrich_vm_with(
         0.0
     };
     let codex_limit = (codex_session_cap > 0.0).then_some(codex_session_cap);
+    let codex_session_cap = [codex_limit, lim_primary]
+        .into_iter()
+        .flatten()
+        .reduce(f64::min)
+        .unwrap_or(0.0);
     let lim_primary = lim_primary.or(codex_limit);
     let inh_primary = inh_primary.or(codex_limit);
     let codex_active = number_or0(coalesce(&[
@@ -3126,6 +3131,19 @@ mod codex_computer_profile_tests {
             enrich_vm(&claude, &i, "admin", 0.0)["computer_profile"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn codex_session_denominator_uses_tighter_positive_limit() {
+        for (total, primary, expected) in [(0, 1, 1), (4, 2, 2), (2, 4, 2)] {
+            let vm = json!({"id":"vm-c1","platform":"openai","codex":{},"policy":{
+                "maxSessions":total,"sessionsOverride":true,
+                "maxPrimarySessions":primary,"maxPrimarySessionsOverride":true
+            }});
+            let out = enrich_vm(&vm, &ListInputs::default(), "admin", 0.0);
+            assert_eq!(out["sessions"]["max"], json!(expected));
+            assert_eq!(out["session_max"], json!(expected));
+        }
     }
 
     #[test]

@@ -227,6 +227,7 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
     const nextRank = live?.schedule_rank ?? null
     const nextRankReason = live?.schedule_rank_reason ?? null
     const nextSessionActive = live?.seats_used ?? 0
+    const nextSessionMax = live?.seats_max ?? vm.sessions?.max ?? vm.session_max
     const nextSessionItems =
       live?.sessions !== undefined
         ? live.sessions
@@ -248,11 +249,10 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
         ? live.weight_tier
         : vm.schedule_level
     const nextSessions =
-      vm.sessions || nextSessionItems !== undefined
+      vm.sessions || nextSessionItems !== undefined || nextSessionMax !== undefined
         ? {
-            ...(vm.sessions ?? {
-              max: Number(vm.session_max ?? vm.max_sessions ?? 0) || 0,
-            }),
+            ...vm.sessions,
+            max: nextSessionMax ?? (Number(vm.max_sessions) || 0),
             active: nextSessionActive,
             ...(nextSessionItems !== undefined
               ? { items: nextSessionItems }
@@ -263,6 +263,7 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
       nextSessions === undefined
         ? vm.sessions === undefined
         : vm.sessions?.active === nextSessionActive &&
+          vm.sessions?.max === nextSessions.max &&
           sameSessions(vm.sessions?.items, nextSessions.items)
     if (
       vm.inflight === nextInflight &&
@@ -270,6 +271,7 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
       vm.schedule_rank === nextRank &&
       vm.schedule_rank_reason === nextRankReason &&
       vm.session_active === nextSessionActive &&
+      vm.session_max === nextSessionMax &&
       vm.online_sessions === live?.online_sessions &&
       vm.held_sessions === live?.held_sessions &&
       vm.rpm === nextRpm &&
@@ -292,6 +294,7 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
       schedule_rank: nextRank,
       schedule_rank_reason: nextRankReason,
       session_active: nextSessionActive,
+      session_max: nextSessionMax,
       online_sessions: live?.online_sessions,
       held_sessions: live?.held_sessions,
       ...(nextRpm !== undefined ? { rpm: nextRpm } : {}),
