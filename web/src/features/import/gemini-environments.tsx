@@ -311,7 +311,10 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   max_concurrency?: number
   effective_max_concurrency?: number
   active_slots?: number
+  active_sessions?: number
   inflight?: number
+  queue_depth?: number
+  rpm?: number
   usage?: GeminiEnvironmentUsage | null
   lifetime_usage?: { cost: number; tokens: number; requests?: number } | null
   credential_lifecycle?: CredentialLifecycleSummary | null

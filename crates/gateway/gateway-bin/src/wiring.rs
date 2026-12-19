@@ -1691,6 +1691,10 @@ const CODEX_PER_SLOT_ROTATION_COALESCE_MS: u64 = 15_000;
 
 pub type CodexRuntimeTopologyTrigger = Arc<dyn Fn(&[&str]) + Send + Sync>;
 
+/// Cheap in-process invalidator for `vm2-panel`'s `slots.list_cache` when Codex write-behind
+/// persists updated quota/reset/cooldown state to `codex_slot_runtime`.
+pub type CodexRuntimeListCacheInvalidator = Arc<dyn Fn() + Send + Sync>;
+
 /// Control-plane consumer of passive Anthropic unified quota snapshots (#4016), attached once the
 /// in-process Rust control plane exists. Without it (Node control plane, or none) the snapshots
 /// only feed the scheduler engine, as before.
@@ -2037,6 +2041,7 @@ async fn flush_codex_runtime_batch(
     pending: &mut HashMap<String, CodexRuntimePersistEvent>,
     topology_resync_wake: Option<&Arc<Notify>>,
     topology_trigger_slot: &Arc<OnceLock<CodexRuntimeTopologyTrigger>>,
+    list_cache_invalidator_slot: &Arc<OnceLock<CodexRuntimeListCacheInvalidator>>,
     last_topo_notify: &mut Option<tokio::time::Instant>,
 ) {
     if pending.is_empty() {
@@ -2079,6 +2084,9 @@ async fn flush_codex_runtime_batch(
     }
 
     if persisted_any {
+        if let Some(invalidate) = list_cache_invalidator_slot.get() {
+            invalidate();
+        }
         let now = tokio::time::Instant::now();
         if should_trigger_codex_runtime_topology_resync(*last_topo_notify, now, batch_critical) {
             *last_topo_notify = Some(now);
@@ -2102,6 +2110,7 @@ pub(crate) struct CodexPerSlotRefresher {
     project_root: PathBuf,
     runtime_view: Arc<dyn FleetSnapshotStore>,
     vm2_store: Option<vm2_store::Store>,
+    list_cache_invalidator: Arc<OnceLock<CodexRuntimeListCacheInvalidator>>,
     token_url: String,
     locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     recent_rotations: DashMap<String, (String, u64)>,
@@ -2117,10 +2126,19 @@ impl CodexPerSlotRefresher {
             project_root,
             runtime_view,
             vm2_store,
+            list_cache_invalidator: Arc::new(OnceLock::new()),
             token_url: CODEX_OAUTH_TOKEN_URL.to_owned(),
             locks: DashMap::new(),
             recent_rotations: DashMap::new(),
         }
+    }
+
+    pub(crate) fn with_list_cache_invalidator(
+        mut self,
+        slot: Arc<OnceLock<CodexRuntimeListCacheInvalidator>>,
+    ) -> Self {
+        self.list_cache_invalidator = slot;
+        self
     }
 
     #[cfg(test)]
@@ -2346,6 +2364,7 @@ impl CodexPerSlotRefresher {
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
             if let Some(ref store) = self.vm2_store {
                 let store = store.clone();
+                let inv_slot = Arc::clone(&self.list_cache_invalidator);
                 let vm_id_owned = vm_id.to_owned();
                 let reason_owned = reason.to_string();
                 tokio::spawn(async move {
@@ -2366,6 +2385,9 @@ impl CodexPerSlotRefresher {
                         }
                         if let Ok(committed) = repo.upsert(&rec).await {
                             committed.publish(store.cache().as_ref());
+                            if let Some(invalidate) = inv_slot.get() {
+                                invalidate();
+                            }
                         }
                     }
                 });
@@ -2468,6 +2490,7 @@ impl CodexPerSlotRefresher {
         // Best-effort async clear of stale `refresh_error` in PG `codex_slot_runtime`.
         if let Some(ref store) = self.vm2_store {
             let store = store.clone();
+            let inv_slot = Arc::clone(&self.list_cache_invalidator);
             let vm_id_owned = vm_id.to_owned();
             tokio::spawn(async move {
                 let repo = store.codex_slot_runtime();
@@ -2481,6 +2504,9 @@ impl CodexPerSlotRefresher {
                         }
                         if let Ok(committed) = repo.upsert(&rec).await {
                             committed.publish(store.cache().as_ref());
+                            if let Some(invalidate) = inv_slot.get() {
+                                invalidate();
+                            }
                         }
                     }
                 }
@@ -2509,6 +2535,7 @@ pub struct WiredGatewayRuntime {
     topology_resync_wake: Option<Arc<Notify>>,
     codex_runtime_topology_trigger: Arc<OnceLock<CodexRuntimeTopologyTrigger>>,
     anthropic_quota_sink: Arc<OnceLock<AnthropicQuotaSink>>,
+    codex_runtime_list_cache_invalidator: Arc<OnceLock<CodexRuntimeListCacheInvalidator>>,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
     task_names: Vec<&'static str>,
@@ -2651,13 +2678,18 @@ impl WiredGatewayRuntime {
         let (codex_runtime_tx, mut codex_runtime_rx) =
             tokio::sync::mpsc::channel::<CodexRuntimePersistEvent>(CODEX_RUNTIME_QUEUE_CAPACITY);
         let codex_runtime_persist_hook = build_codex_runtime_persist_hook(codex_runtime_tx);
-        let codex_per_slot_refresher = Arc::new(CodexPerSlotRefresher::new(
-            cfg.project_root.clone(),
-            store.runtime_view.clone(),
-            Some(codex_vm2_store.clone()),
-        ));
         let codex_runtime_topology_trigger: Arc<OnceLock<CodexRuntimeTopologyTrigger>> =
             Arc::new(OnceLock::new());
+        let codex_runtime_list_cache_invalidator: Arc<OnceLock<CodexRuntimeListCacheInvalidator>> =
+            Arc::new(OnceLock::new());
+        let codex_per_slot_refresher = Arc::new(
+            CodexPerSlotRefresher::new(
+                cfg.project_root.clone(),
+                store.runtime_view.clone(),
+                Some(codex_vm2_store.clone()),
+            )
+            .with_list_cache_invalidator(Arc::clone(&codex_runtime_list_cache_invalidator)),
+        );
         let (anthropic_quota_tx, mut anthropic_quota_rx) = tokio::sync::mpsc::channel::<
             AnthropicQuotaPersistEvent,
         >(ANTHROPIC_QUOTA_QUEUE_CAPACITY);
@@ -2863,6 +2895,7 @@ impl WiredGatewayRuntime {
             let vm2_store_bg = codex_vm2_store.clone();
             let topo_wake_bg = topology_resync_wake.clone();
             let topo_trigger_bg = Arc::clone(&codex_runtime_topology_trigger);
+            let list_cache_inv_bg = Arc::clone(&codex_runtime_list_cache_invalidator);
             let mut rx = shutdown_tx.subscribe();
             let handle = tokio::spawn(async move {
                 let mut pending: HashMap<String, CodexRuntimePersistEvent> = HashMap::new();
@@ -2888,6 +2921,7 @@ impl WiredGatewayRuntime {
                                     &mut pending,
                                     topo_wake_bg.as_ref(),
                                     &topo_trigger_bg,
+                                    &list_cache_inv_bg,
                                     &mut last_topo_notify,
                                 ).await;
                                 break;
@@ -2900,6 +2934,7 @@ impl WiredGatewayRuntime {
                                     &mut pending,
                                     topo_wake_bg.as_ref(),
                                     &topo_trigger_bg,
+                                    &list_cache_inv_bg,
                                     &mut last_topo_notify,
                                 ).await;
                                 break;
@@ -2924,6 +2959,7 @@ impl WiredGatewayRuntime {
                                     &mut pending,
                                     topo_wake_bg.as_ref(),
                                     &topo_trigger_bg,
+                                    &list_cache_inv_bg,
                                     &mut last_topo_notify,
                                 ).await;
                             }
@@ -2935,6 +2971,7 @@ impl WiredGatewayRuntime {
                                     &mut pending,
                                     topo_wake_bg.as_ref(),
                                     &topo_trigger_bg,
+                                    &list_cache_inv_bg,
                                     &mut last_topo_notify,
                                 ).await;
                             }
@@ -3137,6 +3174,7 @@ impl WiredGatewayRuntime {
             topology_resync_wake,
             codex_runtime_topology_trigger,
             anthropic_quota_sink,
+            codex_runtime_list_cache_invalidator,
             shutdown_tx,
             bg_tasks,
             task_names,
@@ -3194,6 +3232,15 @@ impl WiredGatewayRuntime {
     /// Attach the control-plane consumer of passive Anthropic quota snapshots (#4016).
     pub fn attach_anthropic_quota_sink(&self, sink: AnthropicQuotaSink) {
         let _ = self.anthropic_quota_sink.set(sink);
+    }
+
+    /// Attach the panel `slots.list_cache` invalidator invoked whenever Codex write-behind
+    /// persists `codex_slot_runtime` updates (including within the topology resync throttle).
+    pub fn attach_codex_runtime_list_cache_invalidator(
+        &self,
+        invalidator: CodexRuntimeListCacheInvalidator,
+    ) {
+        let _ = self.codex_runtime_list_cache_invalidator.set(invalidator);
     }
 
     /// Manually flush scheduler persistence deltas and sideband observability buffers immediately.

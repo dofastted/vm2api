@@ -77,6 +77,7 @@ import {
   vmCredDead,
   vmManuallyOff,
   vmRequestingCount,
+  vmSessionOccupancy,
   warmupPhaseLabel,
 } from '@/lib/vm-status'
 import {
@@ -923,6 +924,7 @@ type RowData = {
   win: Partial<Record<WindowKey, WindowReadout>>
   custom: WindowReadout[]
   today: number
+  hasSeats: boolean
   seatsUsed: number | null
   seatsMax: number | null
   queue: number | null
@@ -939,6 +941,7 @@ function rowData(vm: Vm, accounts?: UsageAccountRow[], now = 0): RowData {
   const windows = vmWindows(vm, now)
   for (const w of windows) win[w.key] = w
   const h = healthSummary(vm.health_24h)
+  const occ = vmSessionOccupancy(vm)
   return {
     vm,
     health: h.pct,
@@ -947,9 +950,9 @@ function rowData(vm: Vm, accounts?: UsageAccountRow[], now = 0): RowData {
     win,
     custom: windows.filter((w) => !['5h', '7d', 'fable'].includes(w.key)),
     today: vmTodayStats(vm, accounts).req,
-    seatsUsed:
-      vm.gemini && vm.seats_used == null ? null : Number(vm.seats_used) || 0,
-    seatsMax: vm.seats_max == null ? null : Number(vm.seats_max),
+    hasSeats: occ !== null,
+    seatsUsed: occ ? occ.used : null,
+    seatsMax: occ ? occ.max : null,
     queue:
       vm.gemini && vm.queue_depth == null ? null : Number(vm.queue_depth) || 0,
     inflight: vm.gemini && vm.inflight == null ? null : vmRequestingCount(vm),
@@ -978,8 +981,11 @@ const SORT_VALUE: Record<SortKey, (r: RowData) => number | null> = {
   '7d': (r) => r.win['7d']?.pct ?? null,
   fable: (r) => r.win.fable?.pct ?? null,
   today: (r) => r.today,
-  seats: (r) =>
-    r.seatsMax && r.seatsUsed != null ? r.seatsUsed / r.seatsMax : null,
+  seats: (r) => {
+    if (!r.hasSeats || r.seatsUsed == null) return null
+    if (r.seatsMax && r.seatsMax > 0) return r.seatsUsed / r.seatsMax
+    return r.seatsUsed / 1000
+  },
   queue: (r) => r.queue,
   inflight: (r) => r.inflight,
   spend: (r) => r.spend,
@@ -1164,19 +1170,20 @@ const COLS: Col[] = [
     sort: 'seats',
     num: true,
     cell: (r) =>
-      r.seatsMax == null ? (
+      !r.hasSeats ? (
         <span className={TERT}>—</span>
       ) : (
         <span
           className={cn(
             r.seatsUsed != null &&
+              r.seatsMax != null &&
               r.seatsUsed >= r.seatsMax &&
               r.seatsMax > 0 &&
               'font-semibold text-[color:var(--status-warn)]'
           )}
           title={seatTitle(r.vm)}
         >
-          {r.seatsUsed ?? '—'}/{r.seatsMax}
+          {r.seatsUsed ?? '—'}/{r.seatsMax ?? '不限'}
         </span>
       ),
   },
@@ -1201,14 +1208,22 @@ const COLS: Col[] = [
     label: '请求中',
     sort: 'inflight',
     num: true,
-    cell: (r) =>
-      r.inflight == null ? (
+    cell: (r) => {
+      const cap = Number(r.vm.max_concurrency) || 0
+      const tip =
+        r.inflight == null
+          ? undefined
+          : `当前执行中请求 ${r.inflight}/${cap > 0 ? cap : '不限'}`
+      return r.inflight == null ? (
         <span className={TERT}>—</span>
       ) : r.inflight ? (
-        r.inflight
+        <span title={tip}>{r.inflight}</span>
       ) : (
-        <span className={TERT}>0</span>
-      ),
+        <span className={TERT} title={tip}>
+          0
+        </span>
+      )
+    },
   },
   {
     id: 'spend',
@@ -1572,6 +1587,8 @@ type Agg = {
   spend: number
   used: number
   cap: number
+  cappedUsed: number
+  unlimitedSeats: number
   queue: number
   unknownQueue: number
   unknownSeats: number
@@ -1594,6 +1611,8 @@ function aggregate(rows: RowData[], accounts?: UsageAccountRow[]): Agg {
     ).cost,
     used: 0,
     cap: 0,
+    cappedUsed: 0,
+    unlimitedSeats: 0,
     queue: 0,
     unknownQueue: 0,
     unknownSeats: 0,
@@ -1608,10 +1627,15 @@ function aggregate(rows: RowData[], accounts?: UsageAccountRow[]): Agg {
     a.req += r.hReq
     a.today += r.today
     a.used += r.seatsUsed ?? 0
-    a.cap += r.seatsMax ?? 0
+    if (r.hasSeats && r.seatsMax != null && r.seatsMax > 0) {
+      a.cap += r.seatsMax
+      a.cappedUsed += r.seatsUsed ?? 0
+    } else if (r.hasSeats && r.seatsMax == null) {
+      a.unlimitedSeats++
+    }
     a.queue += r.queue ?? 0
     if (r.queue == null) a.unknownQueue++
-    if (r.seatsUsed == null) a.unknownSeats++
+    if ((r.hasSeats || r.vm.gemini) && r.seatsUsed == null) a.unknownSeats++
     if (r.queue) a.queued++
     a.by[zoneOf(r.vm)]++
     if (isRestrictedSchedule(r.vm)) a.restricted++
@@ -1741,15 +1765,21 @@ function SummaryBar({
         v={
           <>
             {a.unknownSeats ? '—' : a.used}
-            <span className='text-muted-foreground'>/{a.cap}</span>
+            <span className='text-muted-foreground'>
+              /{a.unlimitedSeats > 0 ? '不限' : a.cap}
+            </span>
           </>
         }
         x={
           a.unknownSeats
             ? `${a.unknownSeats} 台未上报`
-            : a.cap
-              ? `${Math.round((a.used / a.cap) * 100)}%`
-              : ''
+            : a.unlimitedSeats > 0
+              ? a.cap > 0
+                ? `限额 ${a.cappedUsed}/${a.cap} · ${a.unlimitedSeats} 台不限`
+                : `${a.unlimitedSeats} 台不限`
+              : a.cap
+                ? `${Math.round((a.used / a.cap) * 100)}%`
+                : ''
         }
       />
       <Kpi
@@ -2589,10 +2619,19 @@ export function VmTable({
                           {sec.agg.spend ? fmtUsd(sec.agg.spend, 2) : '—'}
                         </b>
                       </span>
-                      <span>
+                      <span
+                        title={
+                          sec.agg.unlimitedSeats > 0
+                            ? sec.agg.cap > 0
+                              ? `有上限实例 ${sec.agg.cappedUsed}/${sec.agg.cap} · ${sec.agg.unlimitedSeats} 台不限上限`
+                              : `${sec.agg.unlimitedSeats} 台不限上限`
+                            : undefined
+                        }
+                      >
                         会话占位{' '}
                         <b className='font-mono text-foreground'>
-                          {sec.agg.used}/{sec.agg.cap}
+                          {sec.agg.unknownSeats ? '—' : sec.agg.used}/
+                          {sec.agg.unlimitedSeats > 0 ? '不限' : sec.agg.cap}
                         </b>
                       </span>
                       {isCol ? (

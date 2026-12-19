@@ -513,11 +513,16 @@ pub(crate) fn seed_scheduler_from_codex_slots(
         }
         // `codex.usage` only stands in for a missing `codex.extra`: its snapshot is rebuilt from
         // the merged extra under one `updated_at`, so a window carried over from an older reading
-        // would look as new as the reading that carried it.
+        // would look as new as the reading that carried it. Backfill SQL-only runtime window
+        // columns (`reset_7d_at`, `used_7d_pct`, `reset_5h_at`, `used_5h_pct`) only when they fill
+        // missing windows on `extra`.
+        let runtime_extra = runtime
+            .as_ref()
+            .map(|rt| Value::Object(vm2_schedcfg::codex::backfill_codex_runtime_extra(rt, None)));
         let sources: Vec<&Value> = [
             non_empty(codex.and_then(|c| c.get("extra")))
                 .or_else(|| non_empty(codex.and_then(|c| c.get("usage")))),
-            non_empty(runtime.as_ref().and_then(|rt| rt.get("extra"))),
+            non_empty(runtime_extra.as_ref()),
         ]
         .into_iter()
         .flatten()
@@ -1976,6 +1981,39 @@ mod tests {
         let node = live_node(&engine);
         assert_eq!(node.quota_util_5h_pct, 100.0);
         assert!(gate_reached(&engine));
+    }
+
+    #[test]
+    fn restart_seed_accepts_sql_only_codex_slot_runtime_window_columns() {
+        let (engine, _clock) = boot_codex_engine_with_clock();
+        let now = engine.now_ms();
+        let reset_7d_ms = now + 2 * 86_400_000 + 12 * 3_600_000;
+        let reset_7d_iso = vm2_core::jscompat_local::time::iso_millis(reset_7d_ms as f64).unwrap();
+        let sampled_iso =
+            vm2_core::jscompat_local::time::iso_millis((now - 30_000) as f64).unwrap();
+        let vm = json!({
+            "id": "vm-test",
+            "platform": "openai",
+            "status": "running",
+            "schedulable": true,
+            "codex": { "chatgpt_account_id": "acct-sql-seed" }
+        });
+        let row = json!({
+            "vm_id": "vm-test",
+            "extra": {
+                "codex_primary_reset_at": null,
+                "codex_secondary_reset_at": null
+            },
+            "used_7d_pct": 44.0,
+            "reset_7d_at": reset_7d_iso,
+            "usage_updated_at": sampled_iso
+        });
+
+        let seeded = seed_scheduler_from_codex_slots(&engine, [(vm, Some(row))], now as i64);
+        assert_eq!(seeded, 1);
+        let node = live_node(&engine);
+        assert_eq!(node.quota_util_7d_pct, 44.0);
+        assert_eq!(node.quota_reset_7d_at_ms, Some(reset_7d_ms));
     }
 
     /// Two probes answer in reverse order: the older answer's vm.json write is skipped, so the

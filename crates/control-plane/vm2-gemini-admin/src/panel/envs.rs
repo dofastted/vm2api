@@ -230,11 +230,14 @@ impl GeminiPanel {
     }
 
     fn compute_overlay(&self, raw_envs: &Value) -> Overlay {
-        let global = Value::Bool(
-            self.deps.prefs.get_config()["telemetry_enabled"]
-                .as_bool()
-                .unwrap_or(false),
-        );
+        let global = Value::Array(vec![
+            Value::Bool(
+                self.deps.prefs.get_config()["telemetry_enabled"]
+                    .as_bool()
+                    .unwrap_or(false),
+            ),
+            Value::Bool(self.deps.scheduler.reset_priority()),
+        ]);
         let mut items = vec![global.clone()];
         let mut rows = HashMap::new();
         for raw in raw_envs.as_array().map(Vec::as_slice).unwrap_or_default() {

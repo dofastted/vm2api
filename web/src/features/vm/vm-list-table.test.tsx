@@ -3624,4 +3624,235 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(heatHtml).toContain('data-openai-degradation="normal"')
     expect(heatHtml.match(/data-openai-degradation=/g)?.length).toBe(2)
   })
+
+  it('displays OpenAI session occupancy separately from live inflight request count across table, heatmap, and scheduling panel', () => {
+    const cappedCodex: Vm = {
+      id: 'vm-cx-occ-1',
+      name: 'codex-1',
+      platform: 'openai',
+      has_token: true,
+      schedulable: true,
+      schedule_level: 5,
+      schedule_level_mode: 'auto',
+      seats_used: null,
+      seats_max: null,
+      seat_sessions: null,
+      inflight: 1,
+      max_concurrency: 4,
+      queue_depth: 1,
+      session_active: 2,
+      session_max: 6,
+      sessions: {
+        active: 2,
+        max: 6,
+        idle_min: 5,
+        items: [
+          {
+            index: 1,
+            session_id: 'sess-codex-live-0001',
+            state: 'active',
+            inflight: 1,
+          },
+          {
+            index: 2,
+            session_id: 'sess-codex-held-0002',
+            state: 'held',
+            inflight: 0,
+          },
+        ],
+      },
+    }
+    const uncappedCodex: Vm = {
+      id: 'vm-cx-occ-2',
+      name: 'codex-2',
+      platform: 'openai',
+      has_token: true,
+      schedulable: true,
+      seats_used: null,
+      seats_max: null,
+      seat_sessions: null,
+      inflight: 3,
+      max_concurrency: 4,
+      session_active: 2,
+      session_max: 0,
+      sessions: { active: 2, max: 0 },
+    }
+
+    const tableHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmTable vms={[cappedCodex, uncappedCodex]} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(tableHtml).toContain('2/6')
+    expect(tableHtml).toContain('2/不限')
+    expect(tableHtml).toContain('会话占用 2/6 · 请求中 1/4')
+    expect(tableHtml).toContain('当前执行中请求 3/4')
+
+    const heatHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmHeatmapMatrix vms={[cappedCodex, uncappedCodex]} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(heatHtml).toContain('<span>席</span>')
+    expect(heatHtml).toContain('>2/6</b>')
+    expect(heatHtml).toContain('>2/∞</b>')
+
+    const schedHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmSchedulingBlock vm={cappedCodex} />
+      </QueryClientProvider>
+    )
+    expect(schedHtml).toContain('会话占用')
+    expect(schedHtml).toContain('2/6')
+    expect(schedHtml).toContain('sess-cod…0001')
+    expect(schedHtml).toContain('sess-cod…0002')
+
+    const rackHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmRack vms={[cappedCodex, uncappedCodex]} filter='all' size='m' />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(rackHtml).toContain('在途')
+    expect(rackHtml).toContain('会话 2/6')
+    expect(rackHtml).toContain('会话 2/不限')
+    expect(rackHtml).toContain('排队 1')
+
+    const cardHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmDetailCard vm={cappedCodex} onOpenChange={() => {}} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(cardHtml).toContain('请求中 1')
+    expect(cardHtml).toContain('会话占用 2/6')
+    expect(cardHtml).toContain('排队 1')
+
+    // Compact rack unit (`size="s"`) renders crisp `会话 X/∞` inside overflow-guarded VmSeats.
+    const compactRackHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmRack vms={[cappedCodex, uncappedCodex]} filter='all' size='s' />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(compactRackHtml).toContain('会话 2/6')
+    expect(compactRackHtml).toContain('会话 2/∞')
+    expect(compactRackHtml).toContain('overflow-hidden')
+  })
+
+  it('aggregates unlimited OpenAI max_sessions without rendering used/0 in table and group summaries', () => {
+    const unlimitedA: Vm = {
+      id: 'vm-cx-unl-1',
+      name: 'codex-unl-1',
+      platform: 'openai',
+      has_token: true,
+      schedulable: true,
+      seats_used: null,
+      seats_max: null,
+      seat_sessions: null,
+      inflight: 1,
+      max_concurrency: 4,
+      session_active: 3,
+      session_max: 0,
+      sessions: { active: 3, max: 0 },
+    }
+    const cappedB: Vm = {
+      id: 'vm-cl-cap-1',
+      name: 'claude-cap-1',
+      platform: 'anthropic',
+      has_token: true,
+      schedulable: true,
+      seats_used: 2,
+      seats_max: 6,
+      seat_sessions: [],
+      inflight: 1,
+      max_concurrency: 6,
+    }
+
+    // Pure unlimited OpenAI rows must show `3/不限` (never `3/0`) in SummaryBar and group header.
+    const pureUnlimitedHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmTable vms={[unlimitedA]} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(pureUnlimitedHtml).toContain(
+      '>3<span class="text-muted-foreground">/不限</span>'
+    )
+    expect(pureUnlimitedHtml).toContain('1 台不限')
+    expect(pureUnlimitedHtml).not.toContain('/0<')
+    expect(pureUnlimitedHtml).not.toContain('3/0')
+
+    // Mixed capped + unlimited rows show `5/不限` with capped subtext `限额 2/6 · 1 台不限`
+    // and never divide total used by partial cap.
+    const mixedHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmTable vms={[unlimitedA, cappedB]} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(mixedHtml).toContain(
+      '>5<span class="text-muted-foreground">/不限</span>'
+    )
+    expect(mixedHtml).toContain('限额 2/6 · 1 台不限')
+    expect(mixedHtml).not.toContain('83%')
+
+    // Group headers (grouped by status/zone when mixed or explicitly grouped) also avoid `used/0`.
+    const groupedHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmTable
+            vms={[
+              unlimitedA,
+              {
+                ...unlimitedA,
+                id: 'vm-cx-unl-2',
+                schedulable: false,
+                session_active: 1,
+                sessions: { active: 1, max: 0 },
+              },
+            ]}
+          />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(groupedHtml).toContain('3/不限')
+    expect(groupedHtml).toContain('1/不限')
+    expect(groupedHtml).not.toContain('3/0')
+    expect(groupedHtml).not.toContain('1/0')
+
+    // Non-seat Claude rows (`seats_max: null`) must NOT trigger `unknownSeats` / `台未上报`.
+    const noSeatClaude: Vm = {
+      id: 'vm-cl-stopped',
+      name: 'claude-stopped',
+      platform: 'anthropic',
+      has_token: true,
+      schedulable: false,
+      seats_used: null,
+      seats_max: null,
+      seat_sessions: null,
+      inflight: 0,
+    }
+    const mixedWithNoSeatHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmTable vms={[cappedB, noSeatClaude]} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(mixedWithNoSeatHtml).toContain(
+      '>2<span class="text-muted-foreground">/6</span>'
+    )
+    expect(mixedWithNoSeatHtml).toContain('33%')
+    expect(mixedWithNoSeatHtml).not.toContain('台未上报')
+  })
 })

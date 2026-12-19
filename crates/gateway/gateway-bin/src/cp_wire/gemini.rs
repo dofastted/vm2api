@@ -377,6 +377,7 @@ impl OwnersStore for PgOwners {
 pub struct DispatchSchedulerView {
     pub engine: Arc<SchedulerEngine>,
     pub on_resync: ResyncCallback,
+    pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
 }
 
 fn extract_verdict_lock_fields(
@@ -491,7 +492,12 @@ pub fn environment_restriction_of(node: Option<&LiveNodeSnapshot>, now: u64) -> 
         "in_flight": n.in_flight,
         "max_concurrency": n.max_concurrency,
         "effective_max_concurrency": n.effective_max_concurrency,
+        "active_sessions": n.active_sessions,
         "max_sessions": n.max_sessions,
+        "session_queue_depth": n.session_queue_depth,
+        "recent_rpm": n.recent_rpm,
+        "weight_tier": n.weight_tier,
+        "quota_reset_7d_at_ms": n.quota_reset_7d_at_ms.filter(|v| *v > 0),
         "sessions": serde_json::to_value(&n.sessions).unwrap_or(json!([])),
         "health_verdict": n.health_verdict.clone(),
         "health_mode": n.health_mode.map(|m| serde_json::to_value(m).unwrap_or(Value::Null)),
@@ -673,6 +679,10 @@ impl SchedulerView for DispatchSchedulerView {
 
     async fn sync_config_now(&self, reason: &str) {
         (self.on_resync)(reason);
+    }
+
+    fn reset_priority(&self) -> bool {
+        (self.routing)().pointer("/pool/reset_priority") != Some(&Value::Bool(false))
     }
 }
 
@@ -1559,6 +1569,7 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     deps.scheduler = Arc::new(DispatchSchedulerView {
         engine: Arc::clone(&i.engine),
         on_resync: Arc::clone(&i.on_resync),
+        routing: Arc::clone(&i.routing),
     });
     deps.slot_sync = Arc::new(GeminiSlotSync {
         store: i.store.clone(),
@@ -2356,6 +2367,7 @@ mod tests {
             max_primary_sessions: 0,
             sessions: Vec::new(),
             session_queue_depth: 0,
+            recent_rpm: 0,
             weight_tier: 5,
             sub_weight: 0,
             quota_util_5h_pct: 0.0,
@@ -2498,6 +2510,7 @@ mod tests {
         let view = DispatchSchedulerView {
             engine: engine.clone(),
             on_resync: Arc::new(|_| {}),
+            routing: Arc::new(|| json!({})),
         };
         let response = engine.observe_health(scheduler_proto::HealthObserveRequest {
             node_key: "gemini_env:replaced".into(),

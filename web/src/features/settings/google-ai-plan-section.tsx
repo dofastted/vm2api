@@ -83,6 +83,7 @@ export type GoogleAiPlanStandaloneEnv = {
   proxy_configured: boolean
   schedulable: boolean
   schedule_level: number
+  schedule_level_mode?: 'auto' | 'manual'
   weight: number
   standalone: true
   transport_mode: GoogleAiPlanTransportMode

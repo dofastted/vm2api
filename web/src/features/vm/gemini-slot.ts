@@ -383,6 +383,17 @@ export function geminiSlot(
         }
       : {}),
     ...(activeSlots != null ? { inflight: activeSlots } : {}),
+    ...(typeof environment.queue_depth === 'number' &&
+    Number.isFinite(environment.queue_depth)
+      ? { queue_depth: environment.queue_depth }
+      : {}),
+    ...(typeof environment.rpm === 'number' && Number.isFinite(environment.rpm)
+      ? { rpm: environment.rpm }
+      : {}),
+    ...(typeof environment.active_sessions === 'number' &&
+    Number.isFinite(environment.active_sessions)
+      ? { session_active: environment.active_sessions }
+      : {}),
     ...(usage
       ? {
           today_cost: usage.today_cost,

@@ -195,11 +195,20 @@ pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) 
         .filter(|v| crate::js::truthy(Some(v)))
         .cloned()
         .unwrap_or(Value::Null);
-    // The slot's own ChatGPT account, for the node's `account_session_key`: the merged runtime
-    // row overrides it when it carries one, and a row without it (a passive frame created the
-    // row) must not leave the node keyless.
+    // The slot's own ChatGPT account (plus any persisted `extra`/`usage` fallback for slots
+    // without a `codex_slot_runtime` row yet): the merged runtime row overrides it when present.
+    let mut codex_meta = Map::new();
     if !org.is_null() {
-        m.insert("codex".into(), json!({ "chatgpt_account_id": org.clone() }));
+        codex_meta.insert("chatgpt_account_id".into(), org.clone());
+    }
+    if let Some(extra) = crate::js::prop(codex_obj, "extra").filter(|v| v.is_object()) {
+        codex_meta.insert("extra".into(), extra.clone());
+    }
+    if let Some(usage) = crate::js::prop(codex_obj, "usage").filter(|v| v.is_object()) {
+        codex_meta.insert("usage".into(), usage.clone());
+    }
+    if !codex_meta.is_empty() {
+        m.insert("codex".into(), Value::Object(codex_meta));
     }
     m.insert("codex_kernel".into(), Value::Bool(true));
     m.insert("email".into(), email);
@@ -350,11 +359,14 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         if id.is_empty() {
             continue;
         }
-        gemini_turn_bindings.insert(
-            claude::format_node_key("gemini_env", &id),
-            gemini::gemini_turn_binding(env),
-        );
-        if let Some(out) = gemini::build_gemini_node(env, i, &gctx, allowlist_of(&id)) {
+        let key = claude::format_node_key("gemini_env", &id);
+        gemini_turn_bindings.insert(key.clone(), gemini::gemini_turn_binding(env));
+        let live_reset = input
+            .live_reset_7d_ms
+            .get(&key)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        if let Some(out) = gemini::build_gemini_node(env, i, &gctx, allowlist_of(&id), live_reset) {
             if let Some(p) = out.auto_tier_part {
                 auto_parts.push(p);
             }

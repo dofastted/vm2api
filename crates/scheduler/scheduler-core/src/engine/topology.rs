@@ -384,7 +384,9 @@ impl SchedulerEngine {
                         && prev.nodes.iter().zip(nodes.iter()).all(|(a, b)| {
                             a.node_key == b.node_key
                                 && a.enabled == b.enabled
+                                && a.weight_tier_mode == b.weight_tier_mode
                                 && a.weight_tier == b.weight_tier
+                                && a.auto_weight_tier == b.auto_weight_tier
                                 && a.sub_weight == b.sub_weight
                                 && a.supported_models == b.supported_models
                                 && a.capacity.max_concurrency == b.capacity.max_concurrency
@@ -698,6 +700,22 @@ impl SchedulerEngine {
                         stick.last_seen_ms,
                         stick.expires_at_ms,
                     );
+                    if binding.node_type == NodeType::CodexVm {
+                        let held_until = stick
+                            .last_seen_ms
+                            .saturating_add(crate::node_state::CODEX_RECENT_SESSION_WINDOW_MS)
+                            .min(stick.expires_at_ms);
+                        if held_until > now {
+                            let active_node =
+                                stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node);
+                            self.record_node_codex_recent_session(
+                                active_node,
+                                &binding.identity_id,
+                                held_until,
+                                now,
+                            );
+                        }
+                    }
                     let snap_cur = self.config.load();
                     let hold_ttl_ms = snap_cur
                         .get_pool(&binding.pool_id)
