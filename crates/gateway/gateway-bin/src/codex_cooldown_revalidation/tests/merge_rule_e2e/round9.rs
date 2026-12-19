@@ -1,5 +1,152 @@
 use super::*;
+use gateway_upstream::FailoverRunner;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[test]
+fn same_account_new_grant_drops_late_stream() {
+    let mut vm = codex_vm_with_account("fake-b");
+    vm["codex"]["_token_version"] = json!(1);
+    let (engine, _) = boot_standby(&vm, None, CLOCK_T0);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut tap = stream_tap(&engine, &tx);
+    assert_eq!(
+        engine
+            .config_snapshot()
+            .codex_grant(NODE_KEY)
+            .unwrap()
+            .version,
+        Some(1)
+    );
+    vm["codex"]["_token_version"] = json!(3);
+    assert!(
+        engine
+            .sync_config(scheduler_proto::ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot: boot_standby(&vm, None, CLOCK_T0)
+                    .0
+                    .config_snapshot()
+                    .raw
+                    .clone(),
+            })
+            .applied
+    );
+    stream_frame(
+        &mut tap,
+        json!({"primary":{"window_minutes":300,"used_percent":100}}),
+    );
+    assert!(drain(&mut rx).is_empty());
+    assert!(!gate_reached(&engine));
+}
+
+fn switch_slot(engine: &SchedulerEngine, vm: &Value, saved: &Value) {
+    let previous = engine.config_snapshot();
+    let next = boot_standby(vm, Some(saved), CLOCK_T0).0;
+    assert!(
+        engine
+            .sync_config(scheduler_proto::ConfigSyncRequest {
+                config_version: previous.config_version() + 1,
+                config_snapshot: next.config_snapshot().raw.clone(),
+            })
+            .applied
+    );
+    crate::wiring::seed_newly_configured_codex_slots(
+        engine,
+        &previous,
+        &engine.config_snapshot(),
+        &HashMap::from([("vm-test".into(), vm.clone())]),
+        &HashMap::from([("vm-test".into(), saved.clone())]),
+        RuntimeRows::Loaded,
+        CLOCK_T0 as i64,
+    );
+    assert!(gate_reached(engine));
+}
+
+async fn switched_response(ordinary: bool) {
+    let pg = fresh_database(CLOCK_T0 + 1000).await;
+    let vm = codex_vm_with_account("fake-b");
+    let (leader, _) = boot_standby(&vm, None, CLOCK_T0);
+    let (engine, clock) = boot_standby(&codex_vm_with_account("fake-a"), None, CLOCK_T0);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(3);
+    let mut row = None;
+    let frame = |pct| json!({"primary":{"window_minutes":300,"used_percent":pct}});
+    stream_frame(&mut stream_tap(&leader, &tx), frame(100));
+    flush_test_frames(&leader, pg.as_ref(), &mut row, drain(&mut rx)).await;
+    let saved = committed(pg.as_ref(), &mut row).await;
+    let selected = engine.config_snapshot().get_node(NODE_KEY).unwrap().clone();
+    let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
+    let send = crate::wiring::build_codex_runtime_persist_hook(tx.clone());
+    if ordinary {
+        switch_slot(&engine, &vm, &saved);
+        clock.set(CLOCK_T0 + 1000);
+        FailoverRunner::apply_codex_response_on(
+            &engine,
+            Some(&send),
+            selected.node_key,
+            ("vm-test", &grant),
+            http::StatusCode::OK,
+            &header_map(&[
+                ("x-codex-primary-window-minutes", "300"),
+                ("x-codex-primary-used-percent", "30"),
+            ]),
+            None,
+        );
+    } else {
+        let (entered, paused) = std::sync::mpsc::channel();
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let wait = release.clone();
+        let mut first = FailoverRunner::codex_rate_limit_tap_on(
+            engine.clone(),
+            Some(Arc::new(move |ev| {
+                entered.send(()).unwrap();
+                wait.wait();
+                send(ev);
+            })),
+            selected.node_key,
+            "vm-test",
+            grant,
+        )
+        .0;
+        let mut second = stream_tap(&engine, &tx);
+        std::thread::scope(|scope| {
+            scope.spawn(move || stream_frame(&mut first, frame(50)));
+            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (ready, started) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                ready.send(()).unwrap();
+                stream_frame(&mut second, frame(30));
+            });
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            switch_slot(&engine, &vm, &saved);
+            release.wait();
+        });
+    }
+    let events = drain(&mut rx);
+    assert_eq!(events.len(), usize::from(!ordinary));
+    if !events.is_empty() {
+        flush_test_frames(&engine, pg.as_ref(), &mut row, events).await;
+    }
+    let saved = committed(pg.as_ref(), &mut row).await;
+    assert_eq!(
+        (
+            windows(&engine).0,
+            windows(&boot_standby(&vm, Some(&saved), CLOCK_T0 + 1000).0).0
+        ),
+        (100.0, 100.0)
+    );
+}
+
+#[tokio::test]
+async fn extra4703_ordinary() {
+    let _guard = PG_SLOT.lock().await;
+    switched_response(true).await;
+}
+
+#[tokio::test]
+async fn extra4703_owner_lock() {
+    let _guard = PG_SLOT.lock().await;
+    switched_response(false).await;
+}
 
 #[derive(Debug)]
 struct StepClock(AtomicU64);

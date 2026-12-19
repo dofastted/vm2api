@@ -2054,8 +2054,11 @@ impl FailoverRunner {
                 // (`codex.rate_limits`), not in per-turn response headers. Observe the body for
                 // every Codex attempt, whichever transport or response path consumes it.
                 if target_channel == TargetChannel::CodexOAuth {
-                    let (tap, frame_quota) =
-                        self.codex_rate_limit_tap(node.node_key.clone(), node.node_id.as_str());
+                    let (tap, frame_quota) = self.codex_rate_limit_tap(
+                        node.node_key.clone(),
+                        node.node_id.as_str(),
+                        node.codex_grant.clone(),
+                    );
                     up_stream = up_stream.with_codex_rate_limit_tap(tap);
                     if let Some((guard, _)) = active_lease.as_mut() {
                         guard.set_frame_quota(Some(frame_quota));
@@ -2184,14 +2187,15 @@ impl FailoverRunner {
                         }
                     }
                     let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
-                    if target_channel == TargetChannel::CodexOAuth {
+                    let codex_quota = if target_channel == TargetChannel::CodexOAuth {
                         self.apply_codex_response(
                             node.node_key.clone(),
                             node.node_id.as_str(),
+                            &node.codex_grant,
                             up_status,
                             &up_headers,
                             Some(&err_text),
-                        );
+                        )
                     } else {
                         let _ = apply_upstream_response_telemetry(
                             self.engine(),
@@ -2200,7 +2204,8 @@ impl FailoverRunner {
                             &up_headers,
                             Some(&err_text),
                         );
-                    }
+                        None
+                    };
                     if matches!(
                         target_channel,
                         TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
@@ -2899,11 +2904,15 @@ impl FailoverRunner {
                         }
                     }
 
-                    let non_2xx_quota_headers = to_scheduler_quota_headers_with_context(
-                        &up_headers,
-                        Some(&err_text),
-                        self.engine().now_ms(),
-                    );
+                    let non_2xx_quota_headers = if target_channel == TargetChannel::CodexOAuth {
+                        codex_quota
+                    } else {
+                        to_scheduler_quota_headers_with_context(
+                            &up_headers,
+                            Some(&err_text),
+                            self.engine().now_ms(),
+                        )
+                    };
                     let is_individual_quota = is_gemini_individual_quota_text(&err_text)
                         || is_gemini_individual_quota_text(&canonical.message)
                         || (is_gemini_channel && class.error_class == ErrorClass::QuotaExhausted);
@@ -3048,14 +3057,15 @@ impl FailoverRunner {
                     return Ok(UnifiedExecutionOutcome::Immediate(resp));
                 }
 
-                if target_channel == TargetChannel::CodexOAuth {
+                let codex_quota = if target_channel == TargetChannel::CodexOAuth {
                     self.apply_codex_response(
                         node.node_key.clone(),
                         node.node_id.as_str(),
+                        &node.codex_grant,
                         up_status,
                         &up_headers,
                         None,
-                    );
+                    )
                 } else {
                     let _ = apply_upstream_response_telemetry(
                         self.engine(),
@@ -3064,7 +3074,8 @@ impl FailoverRunner {
                         &up_headers,
                         None,
                     );
-                }
+                    None
+                };
                 if matches!(
                     target_channel,
                     TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
@@ -3077,7 +3088,11 @@ impl FailoverRunner {
                         hop_started_ms,
                     );
                 }
-                let quota_hdrs = to_scheduler_quota_headers(&up_headers);
+                let quota_hdrs = if target_channel == TargetChannel::CodexOAuth {
+                    codex_quota
+                } else {
+                    to_scheduler_quota_headers(&up_headers)
+                };
 
                 let content_type_lower = up_headers
                     .get(CONTENT_TYPE)

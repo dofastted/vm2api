@@ -54,6 +54,7 @@ fn reverse_queue(
         })),
         NodeKey::from(NODE_KEY),
         "vm-test",
+        engine.config_snapshot().codex_grant(NODE_KEY).unwrap(),
     )
     .0;
     let mut second = stream_tap(engine, &tx);

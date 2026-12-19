@@ -1784,7 +1784,25 @@ impl NodeRuntimeState {
         now_ms: u64,
         account: Option<&CompactString>,
     ) -> bool {
+        self.apply_telemetry_checked(upd, control_plane_only, source, now_ms, account, || true)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn apply_telemetry_checked(
+        &self,
+        upd: &NodeTelemetryUpdate,
+        control_plane_only: bool,
+        source: TelemetrySource,
+        now_ms: u64,
+        account: Option<&CompactString>,
+        still_current: impl FnOnce() -> bool,
+    ) -> Option<bool> {
         let mut st = self.inner.lock();
+        // A slot can be reassigned while a response waits for this lock. Validate
+        // against the live snapshot here, before changing any admission fields.
+        if !still_current() {
+            return None;
+        }
         let official = upd.quota_official_probe == Some(true);
         let codex = upd.node_key.as_str().starts_with("codex_vm:");
         let dataplane = source == TelemetrySource::DataPlane && account.is_some();
@@ -1961,7 +1979,7 @@ impl NodeRuntimeState {
             }
         }
         st.sync_fast(&self.fast);
-        freer
+        Some(freer)
     }
 
     pub fn set_cfg_max_concurrency(&self, max_concurrency: u32) {

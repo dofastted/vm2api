@@ -360,19 +360,16 @@ pub(super) async fn execute_codex_account_op_with_failover(
                     } else {
                         Some(raw_text.as_str())
                     };
-                    dp.failover.apply_codex_response(
+                    let quota = dp.failover.apply_codex_response(
                         node.node_key.clone(),
                         &vm_id,
+                        &node.codex_grant,
                         resp.status,
                         &resp.headers,
                         body_opt,
                     );
                     let qh = if !resp.status.is_success() {
-                        gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
-                            &resp.headers,
-                            Some(&raw_text),
-                            dp.engine.now_ms(),
-                        )
+                        quota
                     } else {
                         None
                     };

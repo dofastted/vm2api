@@ -1737,6 +1737,8 @@ pub(crate) fn seed_newly_configured_codex_slots(
         if previous
             .get_node(&key)
             .is_some_and(|old| old.account_session_key == node.account_session_key)
+            && previous.raw.codex_grant_versions.get(key.as_str())
+                == current.raw.codex_grant_versions.get(key.as_str())
         {
             return None;
         }
@@ -2008,6 +2010,7 @@ fn current_codex_frame(engine: &SchedulerEngine, ev: &CodexRuntimePersistEvent) 
         .and_then(|node| node.account_session_key.as_deref())
         .and_then(scheduler_proto::codex_quota::quota_account);
     passive_account(ev) == current
+        && ev.grant_version == snapshot.raw.codex_grant_versions.get(key.as_str()).copied()
 }
 
 fn queue_codex_event(
@@ -2021,6 +2024,7 @@ fn queue_codex_event(
     // The new owner wins even on a millisecond tie with the previous owner's queued frame.
     if let Some(held) = pending.get_mut(ev.vm_id.as_str())
         && passive_account(held) == passive_account(&ev)
+        && held.grant_version == ev.grant_version
     {
         merge_codex_runtime_event(held, ev);
         return;
@@ -4396,6 +4400,7 @@ mod tests {
             account_key: CompactString::default(),
             carried: [false; 5],
             passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: now_ms,
             extra_patch: {
                 let mut m = Map::new();
@@ -4415,6 +4420,7 @@ mod tests {
             account_key: CompactString::default(),
             carried: [false; 5],
             passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: now_ms + 500,
             extra_patch: {
                 let mut m = Map::new();
@@ -4634,6 +4640,7 @@ mod tests {
             account_key: CompactString::default(),
             carried: [false; 5],
             passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: t_new,
             extra_patch: {
                 let mut m = Map::new();
@@ -4663,6 +4670,7 @@ mod tests {
             account_key: CompactString::default(),
             carried: [false; 5],
             passive_gens: [0; 5],
+            grant_version: None,
             observed_at_ms: t_old,
             extra_patch: {
                 let mut m = Map::new();

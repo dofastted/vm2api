@@ -430,6 +430,7 @@ impl CodexFileOwnershipRegistry {
 /// Ownership and routing binding for an active Codex Realtime `call_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodexRealtimeCallBinding {
+    pub grant: scheduler_proto::CodexGrant,
     pub api_key_id: CompactString,
     pub node_key: NodeKey,
     pub node_id: CompactString,
@@ -492,6 +493,7 @@ impl CodexRealtimeCallRegistry {
         account_ref: CompactString,
         env_generation: u64,
         binding_generation: Option<u64>,
+        grant: scheduler_proto::CodexGrant,
     ) -> Option<u64> {
         if !is_valid_realtime_call_id(call_id) {
             return None;
@@ -513,6 +515,7 @@ impl CodexRealtimeCallRegistry {
             call_id.to_owned(),
             StoredRealtimeCall {
                 binding: CodexRealtimeCallBinding {
+                    grant,
                     api_key_id,
                     node_key,
                     node_id,

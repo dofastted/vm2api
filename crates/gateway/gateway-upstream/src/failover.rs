@@ -476,31 +476,58 @@ impl FailoverRunner {
         &self,
         node_key: NodeKey,
         vm_id: &str,
+        grant: &scheduler_proto::CodexGrant,
         status: StatusCode,
         headers: &HeaderMap,
         body_snippet: Option<&str>,
-    ) {
-        let _order = codex_quota_order_lock(vm_id);
-        let now_ms = self.engine.now_ms();
-        let before = self.engine.codex_quota_origins(node_key.as_str()).0;
-        let _ = crate::quota_headers::apply_response_at(
+    ) -> Option<scheduler_proto::QuotaHeaders> {
+        Self::apply_codex_response_on(
             &self.engine,
+            self.codex_runtime_persist_hook.as_ref(),
+            node_key,
+            (vm_id, grant),
+            status,
+            headers,
+            body_snippet,
+        )
+    }
+
+    pub fn apply_codex_response_on(
+        engine: &SchedulerEngine,
+        hook: Option<&CodexRuntimePersistHook>,
+        node_key: NodeKey,
+        request: (&str, &scheduler_proto::CodexGrant),
+        status: StatusCode,
+        headers: &HeaderMap,
+        body_snippet: Option<&str>,
+    ) -> Option<scheduler_proto::QuotaHeaders> {
+        let (vm_id, grant) = request;
+        let _order = codex_quota_order_lock(vm_id);
+        let now_ms = engine.now_ms();
+        let before = engine.codex_quota_origins(node_key.as_str()).0;
+        let result = crate::quota_headers::apply_response_at(
+            engine,
             node_key.clone(),
             status,
             headers,
             body_snippet,
-            Some(now_ms),
+            Some((now_ms, grant)),
         );
-        let Some(ref hook) = self.codex_runtime_persist_hook else {
-            return;
-        };
-        if let Some(mut ev) =
-            extract_codex_runtime_persist_event(vm_id, status, headers, body_snippet, now_ms)
+        if result.is_some_and(|batch| batch.updated == 0)
+            || engine.config_snapshot().codex_grant(&node_key).as_ref() != Some(grant)
         {
-            ev.account_key = codex_node_account_key(&self.engine, vm_id);
-            ev.passive_gens = frame_gens(&self.engine, node_key.as_str(), before);
+            return None;
+        }
+        if let Some(hook) = hook
+            && let Some(mut ev) =
+                extract_codex_runtime_persist_event(vm_id, status, headers, body_snippet, now_ms)
+        {
+            ev.account_key = grant.account_key.clone();
+            ev.grant_version = grant.version;
+            ev.passive_gens = frame_gens(engine, node_key.as_str(), before);
             hook(ev);
         }
+        to_scheduler_quota_headers_with_context(headers, body_snippet, now_ms)
     }
 
     /// Build the passive in-stream rate-limit observer for one Codex attempt (#4496).
@@ -513,12 +540,14 @@ impl FailoverRunner {
         &self,
         node_key: NodeKey,
         vm_id: &str,
+        grant: scheduler_proto::CodexGrant,
     ) -> (CodexRateLimitTap, FrameQuotaCell) {
         Self::codex_rate_limit_tap_on(
             Arc::clone(&self.engine),
             self.codex_runtime_persist_hook.clone(),
             node_key,
             vm_id,
+            grant,
         )
     }
 
@@ -528,30 +557,32 @@ impl FailoverRunner {
         hook: Option<CodexRuntimePersistHook>,
         node_key: NodeKey,
         vm_id: &str,
+        grant: scheduler_proto::CodexGrant,
     ) -> (CodexRateLimitTap, FrameQuotaCell) {
         let cell: FrameQuotaCell = Arc::default();
         let vm_id = vm_id.to_owned();
         let sink = Arc::clone(&cell);
-        let account = codex_node_account_key(&engine, &vm_id);
         // Per field (`QuotaField` order): when the stream last sampled it.
         let mut sampled = [None; 5];
         let clock = engine.clone();
         let tap = CodexRateLimitTap::with_delta(
             Box::new(move || clock.now_ms()),
             Box::new(move |headers, merged, now_ms| {
-                if account != codex_node_account_key(&engine, &vm_id) {
-                    return;
-                }
                 let _order = codex_quota_order_lock(&vm_id);
                 let before = engine.codex_quota_origins(node_key.as_str()).0;
-                let _ = crate::quota_headers::apply_response_at(
+                let result = crate::quota_headers::apply_response_at(
                     &engine,
                     node_key.clone(),
                     StatusCode::OK,
                     headers,
                     None,
-                    Some(now_ms),
+                    Some((now_ms, &grant)),
                 );
+                if result.is_some_and(|batch| batch.updated == 0)
+                    || engine.config_snapshot().codex_grant(&node_key).as_ref() != Some(&grant)
+                {
+                    return;
+                }
                 if let Some(hook) = hook.as_ref()
                     && let Some(mut ev) = extract_codex_runtime_persist_event(
                         &vm_id,
@@ -595,7 +626,8 @@ impl FailoverRunner {
                     if let (Some(c), Some(at)) = (&mut ev.credits, sampled[2]) {
                         c.fetched_at_ms = at;
                     }
-                    ev.account_key = account.clone();
+                    ev.account_key = grant.account_key.clone();
+                    ev.grant_version = grant.version;
                     hook(ev);
                 }
                 let quota = to_scheduler_quota_headers_with_context(merged, None, now_ms);
@@ -1133,15 +1165,6 @@ fn frame_gens(engine: &SchedulerEngine, node_key: &str, before: u64) -> [u64; 5]
         })
 }
 
-/// Account a passive reading of this response belongs to.
-fn codex_node_account_key(engine: &SchedulerEngine, vm_id: &str) -> CompactString {
-    engine
-        .config_snapshot()
-        .get_node(&format!("codex_vm:{vm_id}"))
-        .and_then(|n| n.account_session_key.clone())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod keep_session_home_tests {
     use super::*;
@@ -1158,6 +1181,7 @@ mod keep_session_home_tests {
             lease_id: CompactString::const_new("lease-stub"),
             lease_ttl_ms: 120_000,
             selected_node: SelectedNodeInfo {
+                codex_grant: Default::default(),
                 node_key: NodeKey::from("claude_vm:vm1"),
                 node_type: NodeType::ClaudeVm,
                 node_id: CompactString::const_new("vm1"),

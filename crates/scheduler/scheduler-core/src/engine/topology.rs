@@ -1013,7 +1013,7 @@ impl SchedulerEngine {
         source: TelemetrySource,
         req: TelemetryBatchRequest,
     ) -> TelemetryBatchResponse {
-        self.update_telemetry_from_at(source, req, self.now_ms())
+        self.update_telemetry_from_at(source, req, self.now_ms(), None)
     }
 
     /// Passive Codex readings use the ingress clock for parsing, admission and persistence.
@@ -1022,6 +1022,7 @@ impl SchedulerEngine {
         source: TelemetrySource,
         req: TelemetryBatchRequest,
         now: u64,
+        grant: Option<&scheduler_proto::CodexGrant>,
     ) -> TelemetryBatchResponse {
         let snap = self.config.load();
         let daily_tz = snap
@@ -1087,13 +1088,22 @@ impl SchedulerEngine {
                 let st = rt.inner.lock();
                 admission::is_node_state_hard_unavailable(&st, node_cfg, now)
             };
-            let mut became_freer = rt.apply_telemetry_scoped_synced_at(
+            let Some(mut became_freer) = rt.apply_telemetry_checked(
                 effective_upd,
                 control_plane_only,
                 source,
                 now,
                 node_cfg.and_then(|node| node.account_session_key.as_ref()),
-            );
+                || {
+                    grant.is_none_or(|expected| {
+                        snap.codex_grant(&upd.node_key).as_ref() == Some(expected)
+                            && self.config.load().codex_grant(&upd.node_key).as_ref()
+                                == Some(expected)
+                    })
+                },
+            ) else {
+                continue;
+            };
             if health_mode == CredentialHealthMode::Enforce
                 && (source == TelemetrySource::ControlPlane || gemini_full)
             {

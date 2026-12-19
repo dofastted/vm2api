@@ -1512,6 +1512,7 @@ fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq_safet
             CompactString::const_new("vm-a"),
             3,
             Some(11),
+            Default::default(),
         )
         .unwrap();
     assert_eq!(
@@ -1532,6 +1533,7 @@ fn codex_file_and_realtime_registries_enforce_tenant_isolation_ttl_and_seq_safet
             CompactString::const_new("vm-b"),
             4,
             Some(12),
+            Default::default(),
         )
         .unwrap();
     assert!(!rt_reg.remove_if_seq("rtc_same", seq1));

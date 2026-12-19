@@ -19,6 +19,7 @@ pub(super) fn stream_tap(
         Some(crate::wiring::build_codex_runtime_persist_hook(tx.clone())),
         NodeKey::from(NODE_KEY),
         "vm-test",
+        engine.config_snapshot().codex_grant(NODE_KEY).unwrap(),
     )
     .0
 }
