@@ -187,16 +187,23 @@ function installFakeDom() {
   }
 }
 
+function findAllNodes(
+  root: FakeDomNode,
+  predicate: (node: FakeDomNode) => boolean
+): FakeDomNode[] {
+  const result: FakeDomNode[] = []
+  if (predicate(root)) result.push(root)
+  for (const child of root.childNodes) {
+    result.push(...findAllNodes(child, predicate))
+  }
+  return result
+}
+
 function findNode(
   root: FakeDomNode,
   predicate: (node: FakeDomNode) => boolean
 ): FakeDomNode | null {
-  if (predicate(root)) return root
-  for (const child of root.childNodes) {
-    const found = findNode(child, predicate)
-    if (found) return found
-  }
-  return null
+  return findAllNodes(root, predicate)[0] ?? null
 }
 
 let cleanupDom: (() => void) | null = null
@@ -306,6 +313,8 @@ describe('vendor icon files', () => {
 
     const StubMistral: VendorIconComponent = ({ className }) =>
       createElement('svg', { className, 'data-vendor-svg': 'mistral' })
+    const StubSpark: VendorIconComponent = ({ className }) =>
+      createElement('svg', { className, 'data-vendor-svg': 'iflytek' })
     const StubGrok: VendorIconComponent = ({ className }) =>
       createElement('svg', { className, 'data-vendor-svg': 'grok' })
 
@@ -314,6 +323,13 @@ describe('vendor icon files', () => {
       () =>
         new Promise<{ default: VendorIconComponent }>((resolve) => {
           resolveMistral = resolve
+        })
+    )
+    let resolveSpark!: (mod: { default: VendorIconComponent }) => void
+    const sparkLoader: VendorIconLoader = vi.fn(
+      () =>
+        new Promise<{ default: VendorIconComponent }>((resolve) => {
+          resolveSpark = resolve
         })
     )
     const grokLoader: VendorIconLoader = vi.fn(async () => ({
@@ -331,6 +347,15 @@ describe('vendor icon files', () => {
           icon: null,
           iconLoader: mistralLoader,
           lazyIcon: getLazyVendorIcon(mistralLoader),
+          iconFile: iconFileForVendor(vendor),
+        }
+      }
+      if (vendor === 'iflytek') {
+        return {
+          vendor,
+          icon: null,
+          iconLoader: sparkLoader,
+          lazyIcon: getLazyVendorIcon(sparkLoader),
           iconFile: iconFileForVendor(vendor),
         }
       }
@@ -358,6 +383,31 @@ describe('vendor icon files', () => {
     const container = dom.doc.createElement('div')
     const root = createRoot(container as unknown as HTMLElement)
 
+    // 同一挂载实例从占位切换到最终图标：校验自定义尺寸与最终图标对应关系
+    await act(async () => {
+      root.render(
+        createElement(ModelVendorIcon, {
+          modelId: 'sparkdesk-v4',
+          className: 'size-8',
+        })
+      )
+    })
+    const sparkBefore = findNode(container, (n) => n.tagName === 'SPAN')
+    expect(sparkBefore?.textContent).toBe('I')
+    expect(sparkBefore?.attributes.class).toContain('size-8')
+    expect(findNode(container, (n) => n.tagName === 'SVG')).toBeNull()
+
+    await act(async () => {
+      resolveSpark({ default: StubSpark })
+    })
+    const sparkAfter = findNode(
+      container,
+      (n) => n.attributes['data-vendor-svg'] === 'iflytek'
+    )
+    expect(sparkAfter).not.toBeNull()
+    expect(sparkAfter?.attributes.class).toContain('size-8')
+    expect(findNode(container, (n) => n.tagName === 'SPAN')).toBeNull()
+
     // 并发渲染多行同一模型：只触发一次动态导入，且加载前使用 monogram 占位（不额外发 SVG 请求）
     await act(async () => {
       root.render(
@@ -377,16 +427,25 @@ describe('vendor icon files', () => {
     })
     expect(mistralLoader).toHaveBeenCalledTimes(1)
     expect(findNode(container, (n) => n.tagName === 'IMG')).toBeNull()
+    const mistralPlaceholders = findAllNodes(
+      container,
+      (n) => n.tagName === 'SPAN'
+    )
+    expect(mistralPlaceholders).toHaveLength(2)
+    expect(mistralPlaceholders[0]?.textContent).toBe('M')
+    expect(mistralPlaceholders[0]?.attributes.class).toContain('size-5')
+    expect(mistralPlaceholders[1]?.attributes.class).toContain('size-6')
 
     await act(async () => {
       resolveMistral({ default: StubMistral })
     })
-    const mistralSvg = findNode(
+    const mistralSvgs = findAllNodes(
       container,
       (n) => n.attributes['data-vendor-svg'] === 'mistral'
     )
-    expect(mistralSvg).not.toBeNull()
-    expect(mistralSvg?.attributes.class).toContain('size-5')
+    expect(mistralSvgs).toHaveLength(2)
+    expect(mistralSvgs[0]?.attributes.class).toContain('size-5')
+    expect(mistralSvgs[1]?.attributes.class).toContain('size-6')
 
     // 失败后回退到 StaticVendorIcon，静态图片也失败时转为固定尺寸 monogram
     await act(async () => {
