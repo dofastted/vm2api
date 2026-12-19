@@ -2547,7 +2547,22 @@ pub fn apply_upstream_response_telemetry(
     headers: &HeaderMap,
     body_snippet: Option<&str>,
 ) -> Option<TelemetryBatchResponse> {
-    apply_response_at(engine, node_key, status, headers, body_snippet, None)
+    if node_key.starts_with("codex_vm:") {
+        return None;
+    }
+    apply_response_at(
+        engine,
+        node_key,
+        status,
+        headers,
+        body_snippet,
+        ResponseSample::Other,
+    )
+}
+
+pub(crate) enum ResponseSample<'a> {
+    Other,
+    Codex(u64, &'a scheduler_proto::CodexGrant),
 }
 
 pub(crate) fn apply_response_at(
@@ -2556,10 +2571,12 @@ pub(crate) fn apply_response_at(
     status: StatusCode,
     headers: &HeaderMap,
     body_snippet: Option<&str>,
-    sample: Option<(u64, &scheduler_proto::CodexGrant)>,
+    sample: ResponseSample<'_>,
 ) -> Option<TelemetryBatchResponse> {
-    let sampled_ms = sample.map(|(at, _)| at);
-    let now_ms = sampled_ms.unwrap_or_else(|| engine.now_ms());
+    let now_ms = match sample {
+        ResponseSample::Other => engine.now_ms(),
+        ResponseSample::Codex(at, _) => at,
+    };
     let signals = parse_passive_upstream_signals(status, headers, body_snippet, now_ms);
 
     let util_5h = signals.quota.quota_util_5h_pct.or(if signals.rejected_5h {
@@ -2675,15 +2692,17 @@ pub(crate) fn apply_response_at(
         ..Default::default()
     };
 
-    Some(engine.update_telemetry_from_at(
-        TelemetrySource::DataPlane,
-        TelemetryBatchRequest {
-            source: TelemetrySource::DataPlane,
-            nodes: vec![upd],
-        },
-        sampled_ms.unwrap_or_else(|| engine.now_ms()),
-        sample.map(|(_, grant)| grant),
-    ))
+    let source = TelemetrySource::DataPlane;
+    let req = TelemetryBatchRequest {
+        source,
+        nodes: vec![upd],
+    };
+    Some(match sample {
+        ResponseSample::Other => engine.update_telemetry_from(source, req),
+        ResponseSample::Codex(at, grant) => {
+            engine.update_telemetry_from_at(source, req, at, Some(grant))
+        }
+    })
 }
 
 #[cfg(test)]

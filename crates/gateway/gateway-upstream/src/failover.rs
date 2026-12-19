@@ -512,7 +512,7 @@ impl FailoverRunner {
             status,
             headers,
             body_snippet,
-            Some((now_ms, grant)),
+            crate::quota_headers::ResponseSample::Codex(now_ms, grant),
         );
         if result.is_some_and(|batch| batch.updated == 0)
             || engine.config_snapshot().codex_grant(&node_key).as_ref() != Some(grant)
@@ -578,7 +578,7 @@ impl FailoverRunner {
                     StatusCode::OK,
                     headers,
                     None,
-                    Some((now_ms, &grant)),
+                    crate::quota_headers::ResponseSample::Codex(now_ms, &grant),
                 );
                 if result.is_some_and(|batch| batch.updated == 0)
                     || engine.config_snapshot().codex_grant(&node_key).as_ref() != Some(&grant)

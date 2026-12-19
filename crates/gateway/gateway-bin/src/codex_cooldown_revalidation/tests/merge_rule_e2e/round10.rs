@@ -78,3 +78,44 @@ async fn obs_release() {
 async fn obs_release_switch() {
     release_after_frame(true).await;
 }
+
+#[tokio::test]
+async fn obs_stream_image() {
+    let _guard = PG_SLOT.lock().await;
+    let pg = fresh_database(CLOCK_T0 + 1).await;
+    let b = codex_vm_with_account("fake-b");
+    let (engine, clock) = boot_standby(&codex_vm_with_account("fake-a"), None, CLOCK_T0);
+    let leader = boot_standby(&b, None, CLOCK_T0).0;
+    let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
+    let saved = write_five(&leader, pg.as_ref(), &mut None, 100).await;
+    switch_slot(&engine, &b, &saved);
+    clock.set(CLOCK_T0 + 1);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let hook = crate::wiring::build_codex_runtime_persist_hook(tx);
+    for status in [http::StatusCode::BAD_REQUEST, http::StatusCode::OK] {
+        assert!(
+            FailoverRunner::apply_codex_response_on(
+                &engine,
+                Some(&hook),
+                NODE_KEY.into(),
+                ("vm-test", &grant),
+                status,
+                &opening(),
+                status.is_client_error().then_some("{}")
+            )
+            .is_none()
+        );
+    }
+    assert!(drain(&mut rx).is_empty());
+    gateway_upstream::quota_headers::apply_upstream_response_telemetry(
+        &engine,
+        NODE_KEY.into(),
+        http::StatusCode::BAD_REQUEST,
+        &opening(),
+        Some("{}"),
+    );
+    assert_eq!(windows(&engine).0, 100.0);
+    assert!(gate_reached(
+        &boot_standby(&b, Some(&saved), CLOCK_T0 + 1).0
+    ));
+}

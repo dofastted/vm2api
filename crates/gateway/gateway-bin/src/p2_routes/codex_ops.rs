@@ -826,7 +826,18 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
 
         match dispatch_res {
             Ok(mut resp) => {
+                let observe = |body| {
+                    dp.failover.apply_codex_response(
+                        node.node_key.clone(),
+                        &vm_id,
+                        &node.codex_grant,
+                        resp.status,
+                        &resp.headers,
+                        body,
+                    )
+                };
                 if resp.status.is_success() {
+                    observe(None);
                     return Ok(CodexImageStreamStart {
                         status: resp.status,
                         headers: resp.headers,
@@ -846,18 +857,7 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
                 .and_then(Result::ok)
                 .unwrap_or_default();
                 let raw_text = String::from_utf8_lossy(&raw).into_owned();
-                let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
-                    &dp.engine,
-                    node.node_key.clone(),
-                    resp.status,
-                    &resp.headers,
-                    Some(&raw_text),
-                );
-                let qh = gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
-                    &resp.headers,
-                    Some(&raw_text),
-                    dp.engine.now_ms(),
-                );
+                let qh = observe(Some(&raw_text));
                 let can_failover = is_failoverable_action_status(resp.status)
                     && gateway_upstream::quota_headers::should_failover_header_or_body(
                         &resp.headers,
