@@ -398,6 +398,15 @@ pub struct CodexSlotRuntimeRepo {
     store: Store,
 }
 
+// FOR UPDATE cannot lock a missing row. Both paths that can create it must take this lock first.
+async fn lock_slot(tx: &deadpool_postgres::Transaction<'_>, id: &str) -> Result<()> {
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtext('codex_slot_runtime'), hashtext($1))",
+        &[&id],
+    ).await?;
+    Ok(())
+}
+
 impl CodexSlotRuntimeRepo {
     pub fn new(store: Store) -> Self {
         Self { store }
@@ -480,13 +489,7 @@ impl CodexSlotRuntimeRepo {
         }
         let mut c = self.store.db().write().await?;
         let tx = c.transaction().await?;
-        // FOR UPDATE cannot lock a missing row. Serialize the first probe and first passive
-        // write as well, so the second transaction reads the fields the first one inserted.
-        tx.query_one(
-            "SELECT pg_advisory_xact_lock(hashtext('codex_slot_runtime'), hashtext($1))",
-            &[&id],
-        )
-        .await?;
+        lock_slot(&tx, id).await?;
         let row = tx
             .query_opt(
                 "SELECT vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type, \
@@ -551,10 +554,13 @@ impl CodexSlotRuntimeRepo {
             return Ok(Committed::new(false, super::Invalidation::none()));
         }
         let at_val = resolve_refresh_error_at_iso(at_iso, || self.store.now_iso());
-        let c = self.store.db().write().await?;
-        let n = c
+        let mut c = self.store.db().write().await?;
+        let tx = c.transaction().await?;
+        lock_slot(&tx, id).await?;
+        let n = tx
             .execute(SET_REFRESH_ERROR_SQL, &[&id, &err_code, &at_val, &account])
             .await?;
+        tx.commit().await?;
         Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
     }
 
