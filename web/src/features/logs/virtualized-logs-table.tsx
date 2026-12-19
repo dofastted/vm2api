@@ -87,10 +87,16 @@ import {
 import { RelativeTime } from './relative-time'
 
 const SCROLL_TOP_THRESHOLD = 500
-const TOP_REVEAL_THRESHOLD = 16
 const TIME_MODE_STORAGE_KEY = 'kin.logs.time-mode'
 const MAX_ENTER_ANIMATION_ROWS = 20
 const ENTER_ANIMATION_CLEANUP_MS = 220
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    !!window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+  )
+}
 
 type PendingNewLogsTuple = readonly [
   snapshot: UsageLogsBatchResult,
@@ -1105,8 +1111,8 @@ export function VirtualizedLogsTable({
       UsageLogsBatchResult | undefined,
       Set<string>,
       Set<string> | null,
-      string[],
-      number,
+      boolean,
+      null,
       Set<string>,
       Set<ReturnType<typeof setTimeout>>,
       UsageLogFilters,
@@ -1120,8 +1126,8 @@ export function VirtualizedLogsTable({
       currentFirstPage,
       new Set(),
       null,
-      [],
-      -1,
+      false,
+      null,
       new Set(),
       new Set(),
       filters,
@@ -1159,22 +1165,9 @@ export function VirtualizedLogsTable({
 
   const onBodyScroll = () => {
     handleScroll()
-    const s = stateRef.current
-    const y = parentRef.current?.scrollTop ?? 0
-    const down = y > SCROLL_TOP_THRESHOLD
+    const down = (parentRef.current?.scrollTop ?? 0) > SCROLL_TOP_THRESHOLD
     scrolledDownRef.current = down
     if (down) cancelQueryIf(true)
-    if (s[6] >= 0) {
-      const rev = y <= TOP_REVEAL_THRESHOLD
-      if (rev || y > s[6] + 12) {
-        s[6] = -1
-        const batch = s[5].splice(0)
-        if (rev) triggerEnter(batch)
-        else if (batch.length) setEnteringKeys((p) => new Set(p))
-      } else {
-        s[6] = y
-      }
-    }
   }
 
   const commitFirstPage = (snap: UsageLogsBatchResult) => {
@@ -1200,8 +1193,7 @@ export function VirtualizedLogsTable({
     ) {
       return
     }
-    const y = parentRef.current?.scrollTop ?? 0
-    if (parentRef.current && y > TOP_REVEAL_THRESHOLD) stateRef.current[6] = y
+    if (goTop) stateRef.current[5] = true
     commitFirstPage(p[0])
   }
 
@@ -1220,19 +1212,14 @@ export function VirtualizedLogsTable({
     []
   )
 
+  const reduceMotion = prefersReducedMotion()
   const yNow = parentRef.current?.scrollTop ?? 0
-  const topMode =
-    stateRef.current[6] >= 0 && parentRef.current && yNow > TOP_REVEAL_THRESHOLD
-      ? 1
-      : (
-            parentRef.current
-              ? yNow <= Math.max(TOP_REVEAL_THRESHOLD, rowHeight)
-              : !showScrollToTop
-          )
-        ? 2
-        : 0
+  const shouldAnimateTop =
+    !reduceMotion &&
+    (stateRef.current[5] ||
+      (parentRef.current ? yNow <= rowHeight : !showScrollToTop))
   const renderTop =
-    topMode > 0 &&
+    shouldAnimateTop &&
     stateRef.current[4] &&
     stateRef.current[1] === filtersKey &&
     !query.isLoading &&
@@ -1249,8 +1236,7 @@ export function VirtualizedLogsTable({
     if (s[1] !== filtersKey || query.isLoading) {
       s[8].forEach(clearTimeout)
       s[8].clear()
-      s[5] = []
-      s[6] = -1
+      s[5] = false
       s[7].clear()
       setEnteringKeys((p) => (p.size ? new Set() : p))
       s[0] += 1
@@ -1273,12 +1259,8 @@ export function VirtualizedLogsTable({
       const k = logRowKey(r)
       if (k) seen.add(k)
     }
+    s[5] = false
     if (!renderTop.length) return
-    if (topMode === 1) {
-      s[5] = [...renderTop, ...s[5]].slice(0, MAX_ENTER_ANIMATION_ROWS)
-      return
-    }
-    s[6] = -1
     triggerEnter(renderTop)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
@@ -1700,15 +1682,10 @@ export function VirtualizedLogsTable({
                   }
                   const realRowKey = logRowKey(row)
                   const rowKey = realRowKey || `row-${virtualRow.index}`
-                  const inTop =
-                    realRowKey !== '' && renderTop.includes(realRowKey)
-                  const isWaitingEnter =
-                    (realRowKey !== '' &&
-                      stateRef.current[5].includes(realRowKey)) ||
-                    (topMode === 1 && inTop)
                   const isEntering =
-                    (realRowKey !== '' && enteringKeys.has(realRowKey)) ||
-                    (topMode === 2 && inTop)
+                    realRowKey !== '' &&
+                    (enteringKeys.has(realRowKey) ||
+                      renderTop.includes(realRowKey))
                   const inFlight = isInFlightLog(row)
                   const committedFail = isCommittedFailure(
                     row.statusCode,
@@ -1746,7 +1723,6 @@ export function VirtualizedLogsTable({
                         }
                         className={cn(
                           'logs-text-body relative flex h-full w-full cursor-pointer items-center border-b transition-colors outline-none focus-within:bg-accent/50',
-                          isWaitingEnter && 'opacity-0',
                           isEntering && 'animate-log-row-enter',
                           inFlight && 'bg-sky-50/40 dark:bg-sky-950/20',
                           isFatalError && 'bg-[color:var(--status-bad-bg)]/35',

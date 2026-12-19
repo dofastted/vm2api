@@ -2655,7 +2655,7 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
     unmountTableHarness(harness)
   })
 
-  it('defers enter animation until scrollTop reaches top and uses auto scroll behavior when prefers-reduced-motion matches', async () => {
+  it('keeps rows visible at any scroll stop without opacity-0 waiting, uses auto scroll and skips enter animation under prefers-reduced-motion', async () => {
     setupBrowserTimersStub()
     // 1. 真实 useVirtualizedInfiniteList hook 校验 prefers-reduced-motion -> auto / smooth。
     const { useVirtualizedInfiniteList } = await vi.importActual<
@@ -2708,7 +2708,7 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
       behavior: 'smooth',
     })
 
-    // 2. VirtualizedLogsTable 回顶延迟动画：scrollTop > 16 先隐身等待，到 <= 16 再启动动画与 220ms 计时。
+    // 2. 手动滚到 340px 停住（跨过 500px 阈值）：合并后立即可见，无 opacity-0 等待态。
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
@@ -2745,11 +2745,92 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
 
     mockState.parentEl = { scrollTop: 900 }
     mockState.showScrollToTop = true
-    vi.spyOn(apiModule, 'api').mockResolvedValue({
+    const apiSpy = vi.spyOn(apiModule, 'api').mockResolvedValue({
       logs: [new1, oldRow],
       nextCursor: null,
       hasMore: false,
     })
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+
+    mockState.parentEl = { scrollTop: 340 }
+    mockState.showScrollToTop = false
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    syncCache()
+    const at340 = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    const rowAt340 = findAllElements(
+      at340.tree,
+      (el) => el.props['data-logs-row'] === ''
+    )[0]
+    expect(String(rowAt340.props.className)).not.toContain('opacity-0')
+    expect(rowAt340.props['data-log-entering']).toBeUndefined()
+
+    // 3. 滚下后直接停在 40px（<= rowHeight）：只播放 180ms 入场动画并在 220ms 后清理，绝不卡透明。
+    const new2 = makeLogRow({ id: 'log_n2', requestId: 'req_n2' })
+    apiSpy.mockResolvedValue({
+      logs: [new2, new1, oldRow],
+      nextCursor: null,
+      hasMore: false,
+    })
+    mockState.parentEl = { scrollTop: 900 }
+    mockState.showScrollToTop = true
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+
+    mockState.parentEl = { scrollTop: 40 }
+    mockState.showScrollToTop = false
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    syncCache()
+    const at40 = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    const rowAt40 = findAllElements(
+      at40.tree,
+      (el) => el.props['data-logs-row'] === ''
+    )[0]
+    expect(String(rowAt40.props.className)).not.toContain('opacity-0')
+    expect(rowAt40.props['data-log-entering']).toBe('true')
+    expect(String(rowAt40.props.className)).toContain('animate-log-row-enter')
+
+    vi.advanceTimersByTime(220)
+    const expired40 = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    expect(expired40.html).not.toContain('data-log-entering="true"')
+
+    // 4. 点击提示条回顶中途停在 340px 同样只播一次入场、不卡透明。
+    const new3 = makeLogRow({ id: 'log_n3', requestId: 'req_n3' })
+    apiSpy.mockResolvedValue({
+      logs: [new3, new2, new1, oldRow],
+      nextCursor: null,
+      hasMore: false,
+    })
+    mockState.parentEl = { scrollTop: 900 }
+    mockState.showScrollToTop = true
     stepTable(
       harness,
       { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
@@ -2768,52 +2849,62 @@ describe('logs waterfall entrance animation and scrolled-down new-logs banner', 
     )!
     ;(bannerBtn.props.onClick as () => void)()
 
-    // 平滑滚动途中（scrollTop=340）：新行保持 opacity-0，未启动 animate-log-row-enter，580ms 也不过期。
     mockState.parentEl = { scrollTop: 340 }
     syncCache()
-    const midScroll = stepTable(
+    const midBannerScroll = stepTable(
       harness,
       { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
       qc
     )
-    const firstRowMid = findAllElements(
-      midScroll.tree,
+    const rowMidBanner = findAllElements(
+      midBannerScroll.tree,
       (el) => el.props['data-logs-row'] === ''
     )[0]
-    expect(String(firstRowMid.props.className)).toContain('opacity-0')
-    expect(firstRowMid.props['data-log-entering']).toBeUndefined()
+    expect(String(rowMidBanner.props.className)).not.toContain('opacity-0')
+    expect(rowMidBanner.props['data-log-entering']).toBe('true')
+    vi.advanceTimersByTime(220)
 
-    vi.advanceTimersByTime(580)
-    const scroller = findElement(
-      midScroll.tree,
-      (el) => typeof el.props.onScroll === 'function'
-    )!
-    mockState.parentEl.scrollTop = 10
+    // 5. prefers-reduced-motion: reduce 下立即显现（无 opacity-0、无 animate-log-row-enter）。
+    reduceMotion = true
+    const new4 = makeLogRow({ id: 'log_n4', requestId: 'req_n4' })
+    apiSpy.mockResolvedValue({
+      logs: [new4, new3, new2, new1, oldRow],
+      nextCursor: null,
+      hasMore: false,
+    })
+    mockState.parentEl = { scrollTop: 900 }
+    mockState.showScrollToTop = true
+    stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+
+    mockState.parentEl = { scrollTop: 40 }
     mockState.showScrollToTop = false
-    ;(scroller.props.onScroll as () => void)()
-
-    const atTop = stepTable(
+    stepTable(
       harness,
       { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
       qc
     )
-    const firstRowTop = findAllElements(
-      atTop.tree,
+    syncCache()
+    const reducedAt40 = stepTable(
+      harness,
+      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
+      qc
+    )
+    const rowReduced = findAllElements(
+      reducedAt40.tree,
       (el) => el.props['data-logs-row'] === ''
     )[0]
-    expect(firstRowTop.props['data-log-entering']).toBe('true')
-    expect(String(firstRowTop.props.className)).toContain(
+    expect(String(rowReduced.props.className)).not.toContain('opacity-0')
+    expect(String(rowReduced.props.className)).not.toContain(
       'animate-log-row-enter'
     )
-    expect(String(firstRowTop.props.className)).not.toContain('opacity-0')
+    expect(rowReduced.props['data-log-entering']).toBeUndefined()
 
-    vi.advanceTimersByTime(220)
-    const expired = stepTable(
-      harness,
-      { filters: {}, autoRefreshEnabled: true, onOpenDetail: () => {} },
-      qc
-    )
-    expect(expired.html).not.toContain('data-log-entering="true"')
+    apiSpy.mockRestore()
     unmountTableHarness(harness)
   })
 
