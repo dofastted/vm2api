@@ -939,7 +939,26 @@ impl SchedulerEngine {
             self.process_due_cooldown_wakeups();
         }
         let now = self.now_ms();
-        let mut cur_pool = if !is_downgraded && !req.is_ephemeral_probe {
+        // Resolve the same cross-pool parent as the lease before admitting or queuing
+        // any candidate. Walk the authorized chain from its root when bound.
+        let parent_home = req
+            .parent_session_id
+            .as_deref()
+            .filter(|id| {
+                !id.is_empty()
+                    && req.model_family == ModelFamily::Openai
+                    && req.is_tool_continuation
+            })
+            .and_then(|id| {
+                let key = ScopedSessionKey::for_api_key(
+                    &start_pool.id,
+                    req.model_family,
+                    &req.api_key_scope.api_key_id,
+                    id,
+                );
+                self.resolve_parent_node_key(Some(&key), &req.origin_pool_id, now)
+            });
+        let mut cur_pool = if !is_downgraded && !req.is_ephemeral_probe && parent_home.is_none() {
             affinity::locate_existing_session_pool(
                 snap,
                 start_pool,
@@ -1023,10 +1042,14 @@ impl SchedulerEngine {
             } else {
                 None
             };
-            let continuing_node = own_continuing_node
+            let continuing_node = parent_home
                 .clone()
+                .or_else(|| own_continuing_node.clone())
                 .or_else(|| parent_stick.as_ref().map(|s| s.pinned_node.clone()));
-            let bound_audio = admission::bound_audio_home(req, continuing_node.as_ref()).is_some();
+            let bound_here = admission::bound_continuation_home(req, continuing_node.as_ref())
+                .is_some_and(|home| {
+                    parent_home.is_none() || cur_pool.members.iter().any(|m| m.node_key == *home)
+                });
 
             let eff_recovery_wait_ms = if !dry_run && !req.no_queue && cur_pool.queue_wait_ms > 0 {
                 cur_pool.recovery_wait_ms
@@ -2151,7 +2174,7 @@ impl SchedulerEngine {
 
             // Stage 4: Pool-level ordered fallback chain (max depth 3, cycle-safe, auth + prompt guard)
             let mut advanced_fallback = false;
-            if let Some(next_id) = cur_pool.fallback_pool_id.as_ref().filter(|_| !bound_audio) {
+            if let Some(next_id) = cur_pool.fallback_pool_id.as_ref().filter(|_| !bound_here) {
                 if !is_downgraded && visited_pools.len() < 3 && !visited_pools.contains(next_id) {
                     if let Ok(next_pool) = snap.resolve_authorized_pool(next_id, &req.api_key_scope)
                     {

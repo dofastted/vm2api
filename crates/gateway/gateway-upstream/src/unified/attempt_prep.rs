@@ -45,7 +45,7 @@ pub(super) struct AcquireRequestBuildCtx<'a> {
     pub(super) jev_downgrade_pool_id: Option<&'a PoolId>,
     pub(super) panel_diagnostics: bool,
     pub(super) pinned_node_key: Option<&'a NodeKey>,
-    pub(super) active_file_pin: Option<&'a NodeKey>,
+    pub(super) codex_slot_pin: Option<&'a NodeKey>,
     pub(super) sched_model: &'a str,
     pub(super) gap_canonical_model: Option<&'static str>,
     pub(super) gap_client: Option<&'a Arc<crate::google_ai_plan::GoogleAiPlanClient>>,
@@ -575,10 +575,11 @@ impl FailoverRunner {
             && direct_continuation_binding
                 .as_ref()
                 .is_some_and(|b| b.account_id != *account_id);
-        let sticky_switched = acquired
-            .prior_node_key
-            .as_ref()
-            .is_some_and(|pk| pk != node.node_key)
+        let mut prior_node = acquired.prior_node_key.as_ref();
+        if target_channel == TargetChannel::CodexOAuth {
+            prior_node = prior_node.or(acquired.parent_node_key.as_ref());
+        }
+        let sticky_switched = prior_node.is_some_and(|pk| pk != node.node_key)
             || acquired.stood_in
             || attempt_idx > 1
             || continuation_account_changed;
@@ -715,6 +716,7 @@ impl FailoverRunner {
         &self,
         parsed_inbound: &ParsedInbound,
         headers: &HeaderMap,
+        codex_owner: Option<&super::session_stores::CodexResponseOwner>,
         materialize_images_cfg: bool,
         deadline: Instant,
         eff_deadline_ms: u64,
@@ -722,7 +724,14 @@ impl FailoverRunner {
         let mut parsed = parsed_inbound
             .parse_owned(headers)
             .map_err(Step2NormalizeAbort::ParseError)?;
-        self.previous_responses().expand_and_finalize(&mut parsed);
+        // The admission queue can outlive a cache entry. Verify ownership on
+        // the exact snapshot we expand, including a miss followed by a fill.
+        if !self
+            .previous_responses()
+            .expand_if(&mut parsed, |owner| owner == codex_owner)
+        {
+            parsed.after_parse();
+        }
         if parsed.facts.has_remote_images && materialize_images_cfg {
             let mat_rem = deadline.saturating_duration_since(Instant::now());
             if mat_rem.is_zero() {
@@ -815,11 +824,11 @@ impl FailoverRunner {
             )
         };
         if acq.pinned_node_key.is_none() {
-            if let Some(file_nk) = acq.active_file_pin {
+            if let Some(owner) = acq.codex_slot_pin {
                 if allowed_node_keys.is_empty() {
-                    allowed_node_keys.push(file_nk.clone());
-                } else if allowed_node_keys.contains(file_nk) {
-                    allowed_node_keys.retain(|nk| nk == file_nk);
+                    allowed_node_keys.push(owner.clone());
+                } else if allowed_node_keys.contains(owner) {
+                    allowed_node_keys.retain(|nk| nk == owner);
                 } else {
                     allowed_node_keys = vec![CompactString::const_new(
                         gateway_store::NO_ELIGIBLE_NODE_SENTINEL,

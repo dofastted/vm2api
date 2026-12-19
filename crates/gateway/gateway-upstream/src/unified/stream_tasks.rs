@@ -1741,7 +1741,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             );
             let full_namespaced_tools =
                 collect_response_namespaced_tools(&stream_namespaced_tools, &collected);
-            prev_store.record_turn(
+            prev_store.record_turn_with_owner(
                 gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
                 base_dirs,
                 full_items,
@@ -1750,6 +1750,13 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 stream_custom_tool_names,
                 full_namespaced_tools,
                 scheduler_session_clone.as_deref().map(CompactString::from),
+                (target_channel == TargetChannel::CodexOAuth).then(|| {
+                    super::session_stores::CodexResponseOwner::new(
+                        &ctx_clone.api_key.id,
+                        &slot_id_str,
+                        &acct_id_str,
+                    )
+                }),
             );
         }
     }
