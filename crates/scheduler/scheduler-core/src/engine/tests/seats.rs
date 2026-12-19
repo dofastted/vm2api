@@ -1,5 +1,21 @@
 use super::*;
 
+#[tokio::test]
+async fn legacy_live_round_trip_preserves_total_without_inventing_split() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(boot(1));
+    engine.acquire(request("A", "P", None)).await.unwrap();
+    let mut row = serde_json::to_value(&engine.live_snapshot().nodes[0]).unwrap();
+    for field in ["online_sessions", "held_sessions"] {
+        row.as_object_mut().unwrap().remove(field);
+    }
+    let decoded: scheduler_proto::LiveNodeSnapshot = serde_json::from_value(row).unwrap();
+    let output = serde_json::to_value(decoded).unwrap();
+    assert_eq!(output["active_sessions"], 1);
+    assert!(output.get("online_sessions").is_none());
+    assert!(output.get("held_sessions").is_none());
+}
+
 fn boot(limit: u32) -> BootstrapRequest {
     let key = "claude_vm:A";
     BootstrapRequest {
@@ -41,7 +57,7 @@ async fn nonexistent_or_foreign_parent_cannot_share_a_seat() {
     );
     assert!(engine.acquire(request("B", "C", Some("R1"))).await.is_err());
     let node = &engine.live_snapshot().nodes[0];
-    assert_eq!((node.online_sessions, node.in_flight), (1, 1));
+    assert_eq!((node.online_sessions.unwrap(), node.in_flight), (1, 1));
     assert!(node.sessions[0].is_primary);
     assert_eq!(node.sessions[0].subagents_running, 0);
 }
@@ -60,7 +76,7 @@ async fn grandchildren_charge_the_original_root() {
         engine.acquire(request("A", "C", Some("P"))).await.unwrap();
         engine.acquire(request("A", "G", Some("C"))).await.unwrap();
         let node = &engine.live_snapshot().nodes[0];
-        assert_eq!((node.online_sessions, node.in_flight), (1, 3));
+        assert_eq!((node.online_sessions.unwrap(), node.in_flight), (1, 3));
         let root = node.sessions.iter().find(|s| s.is_primary).unwrap();
         assert_eq!((root.session_id.as_str(), root.subagents_running), ("P", 2));
     }
@@ -104,9 +120,11 @@ async fn same_name_callers_drain_and_restart_independently() {
         engine.bootstrap(boot(3));
         turn(&engine, request("A", "P", None), ReleaseOutcome::Ok).await;
         turn(&engine, request("B", "P", None), outcome).await;
-        assert_eq!(engine.live_snapshot().nodes[0].held_sessions, held);
+        assert_eq!(engine.live_snapshot().nodes[0].held_sessions.unwrap(), held);
         assert_eq!(
-            restart(&engine, boot(3)).live_snapshot().nodes[0].held_sessions,
+            restart(&engine, boot(3)).live_snapshot().nodes[0]
+                .held_sessions
+                .unwrap(),
             held
         );
     }
@@ -119,7 +137,7 @@ async fn overloaded_turn_unbinds_only_its_caller() {
     for (caller, sid) in [("A", "Q"), ("A", "P"), ("B", "P")] {
         turn(&engine, request(caller, sid, None), ReleaseOutcome::Ok).await;
     }
-    assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 3);
+    assert_eq!(engine.live_snapshot().nodes[0].held_sessions.unwrap(), 3);
     let mut req = request("B", "P", None);
     req.request_id = "overload".into();
     let lease = engine.acquire(req).await.unwrap();
@@ -130,9 +148,11 @@ async fn overloaded_turn_unbinds_only_its_caller() {
         error_class: Some(scheduler_proto::ErrorClass::Overloaded529),
         ..Default::default()
     });
-    assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 2);
+    assert_eq!(engine.live_snapshot().nodes[0].held_sessions.unwrap(), 2);
     assert_eq!(
-        restart(&engine, boot(3)).live_snapshot().nodes[0].held_sessions,
+        restart(&engine, boot(3)).live_snapshot().nodes[0]
+            .held_sessions
+            .unwrap(),
         2
     );
 }
@@ -159,7 +179,7 @@ async fn evicted_seat_stays_revoked_and_restore_trims_to_capacity() {
             ..boot(1)
         });
         let node = &next.live_snapshot().nodes[0];
-        assert_eq!(node.held_sessions, 1);
+        assert_eq!(node.held_sessions.unwrap(), 1);
         assert_eq!(node.sessions[0].session_id, "Q");
     }
 }
@@ -198,9 +218,11 @@ async fn last_abort_clears_idle_start_before_commit_and_after_overlap() {
             outcome: ReleaseOutcome::Aborted,
             ..Default::default()
         });
-        assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 0);
+        assert_eq!(engine.live_snapshot().nodes[0].held_sessions.unwrap(), 0);
         assert_eq!(
-            restart(&engine, boot(1)).live_snapshot().nodes[0].held_sessions,
+            restart(&engine, boot(1)).live_snapshot().nodes[0]
+                .held_sessions
+                .unwrap(),
             0
         );
     }
@@ -223,10 +245,12 @@ async fn disabled_then_restored_window_does_not_revive_a_seat() {
                 })
                 .applied
         );
-        assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 0);
+        assert_eq!(engine.live_snapshot().nodes[0].held_sessions.unwrap(), 0);
     }
     assert_eq!(
-        restart(&engine, boot(1)).live_snapshot().nodes[0].held_sessions,
+        restart(&engine, boot(1)).live_snapshot().nodes[0]
+            .held_sessions
+            .unwrap(),
         0
     );
 }
@@ -254,6 +278,7 @@ fn holds(engine: &SchedulerEngine) -> [u32; 2] {
             .find(|node| node.node_id == id)
             .unwrap()
             .held_sessions
+            .unwrap()
     })
 }
 
@@ -329,7 +354,7 @@ async fn heartbeat_keeps_long_stream_and_idle_ttl_starts_at_success() {
             outcome: ReleaseOutcome::Ok,
             ..Default::default()
         });
-        assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 1);
+        assert_eq!(engine.live_snapshot().nodes[0].held_sessions.unwrap(), 1);
         clock.advance_ms(800);
         cfg.active_sticky_bindings = engine
             .drain_persistence(DrainRequest::default())
@@ -339,10 +364,10 @@ async fn heartbeat_keeps_long_stream_and_idle_ttl_starts_at_success() {
         assert_eq!(row.expires_at_ms - row.idle_since_ms.unwrap(), ttl * 1000);
         let restored = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
         restored.bootstrap(cfg);
-        assert_eq!(restored.live_snapshot().nodes[0].held_sessions, 1);
+        assert_eq!(restored.live_snapshot().nodes[0].held_sessions.unwrap(), 1);
         clock.advance_ms(ttl.min(30) * 1000 - 800);
         restored.reap_expired();
-        assert_eq!(restored.live_snapshot().nodes[0].held_sessions, 0);
+        assert_eq!(restored.live_snapshot().nodes[0].held_sessions.unwrap(), 0);
     }
 }
 
@@ -384,7 +409,7 @@ async fn release_waits_for_commit_to_publish_sticky() {
                 .released
         );
     });
-    assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 1);
+    assert_eq!(engine.live_snapshot().nodes[0].held_sessions.unwrap(), 1);
 }
 
 #[tokio::test]
@@ -405,13 +430,16 @@ async fn unscoped_legacy_rows_never_create_a_primary_seat() {
     cfg.active_sticky_bindings.push(legacy);
     let engine = SchedulerEngine::new(EngineOptions::default());
     engine.bootstrap(cfg);
-    assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 0);
+    assert_eq!(engine.live_snapshot().nodes[0].held_sessions.unwrap(), 0);
     let lease = engine.acquire(request("A", "P", None)).await.unwrap();
     engine.commit(scheduler_proto::CommitRequest {
         lease_id: lease.lease_id.clone(),
     });
     let live = &engine.live_snapshot().nodes[0];
-    assert_eq!((live.online_sessions, live.held_sessions), (1, 0));
+    assert_eq!(
+        (live.online_sessions.unwrap(), live.held_sessions.unwrap()),
+        (1, 0)
+    );
     engine.release(ReleaseRequest {
         lease_id: lease.lease_id,
         outcome: ReleaseOutcome::Ok,
@@ -420,8 +448,8 @@ async fn unscoped_legacy_rows_never_create_a_primary_seat() {
     let live = &engine.live_snapshot().nodes[0];
     assert_eq!(
         (
-            live.online_sessions,
-            live.held_sessions,
+            live.online_sessions.unwrap(),
+            live.held_sessions.unwrap(),
             live.sessions.len()
         ),
         (0, 1, 1)
@@ -495,11 +523,14 @@ async fn codex_unlimited_window_counts_and_expires_300_sessions() {
     }
     eprintln!("300 Codex turns: {:?}", started.elapsed());
     let node = &engine.live_snapshot().nodes[0];
-    assert_eq!((node.online_sessions, node.held_sessions), (0, 300));
+    assert_eq!(
+        (node.online_sessions.unwrap(), node.held_sessions.unwrap()),
+        (0, 300)
+    );
     clock.advance_ms(299_750);
     engine.reap_expired();
-    assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 249);
+    assert_eq!(engine.live_snapshot().nodes[0].held_sessions.unwrap(), 249);
     clock.advance_ms(250);
     engine.reap_expired();
-    assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 0);
+    assert_eq!(engine.live_snapshot().nodes[0].held_sessions.unwrap(), 0);
 }

@@ -1194,7 +1194,7 @@ async fn self_parent_is_primary_and_queue_depth_tracks_cancelled_children() {
         config_version: 2,
         config_snapshot,
     });
-    assert_eq!(engine.live_snapshot().nodes[0].held_sessions, 0);
+    assert_eq!(engine.live_snapshot().nodes[0].held_sessions.unwrap(), 0);
 }
 
 #[tokio::test]

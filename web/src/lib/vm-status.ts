@@ -381,7 +381,14 @@ export function vmSessionOccupancy(vm: Vm): VmSessionOccupancy | null {
 }
 
 export function sessionBreakdown(vm: Vm): string {
-  if (vm.online_sessions == null || vm.held_sessions == null) return ''
+  const total = vmSessionOccupancy(vm)?.used
+  if (
+    vm.online_sessions == null ||
+    vm.held_sessions == null ||
+    (total && vm.online_sessions === 0 && vm.held_sessions === 0)
+  ) {
+    return total == null ? '' : `占用 ${total}`
+  }
   return `在线 ${vm.online_sessions} · 保留中 ${vm.held_sessions}`
 }
 

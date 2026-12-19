@@ -944,10 +944,10 @@ pub struct LiveNodeSnapshot {
     pub kernel_busy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_ready_slots: Option<u32>,
-    #[serde(default)]
-    pub online_sessions: u32,
-    #[serde(default)]
-    pub held_sessions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_sessions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_sessions: Option<u32>,
     pub active_sessions: u32,
     pub max_sessions: u32,
     pub active_primary_sessions: u32,

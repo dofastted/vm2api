@@ -27,6 +27,7 @@ import {
   restrictionCopy,
   scheduleStateLabel,
   seatTitle,
+  sessionBreakdown,
   vmRequestingCount,
   vmSessionOccupancy,
   vmCircuit,
@@ -1492,6 +1493,13 @@ describe('saturation-split multi-reason badge priority: slot-level causes win', 
 })
 
 describe('vmSessionOccupancy & seatTitle for OpenAI / Claude / Gemini', () => {
+  it('falls back to the legacy total when a live node omits the split', () => {
+    const vm: Vm = { id: 'old', platform: 'anthropic', seats_used: 1, seats_max: 3 }
+    expect(sessionBreakdown(vm)).toBe('占用 1')
+    expect(sessionBreakdown({ ...vm, online_sessions: 0, held_sessions: 0 })).toBe('占用 1')
+    expect(sessionBreakdown({ ...vm, online_sessions: 0, held_sessions: 1 })).toBe('在线 0 · 保留中 1')
+  })
+
   it('separates OpenAI session occupancy from live inflight request count (capped and uncapped)', () => {
     const cappedCodex: Vm = {
       id: 'vm-c1',
