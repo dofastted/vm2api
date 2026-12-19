@@ -4,7 +4,7 @@
 //! [`merge_codex_reading`]; the restart / promotion seed reads them with [`codex_reading_fields`].
 //!
 //! Stored layout written by the merge (window by length, each with its own time):
-//! - `codex_primary_*` = the 5h window, `codex_secondary_*` = the 7d window, explicit
+//! - `codex_primary_*` and `codex_secondary_*` carry explicit
 //!   `codex_<role>_window_minutes`; the normalized `codex_5h_*` / `codex_7d_*` copies;
 //! - `codex_5h_sampled_at` / `codex_7d_sampled_at`: each window's own sample time (epoch ms);
 //! - `codex_usage_updated_at`: the newest window time (what Node and the usage view read);
@@ -70,7 +70,7 @@ pub fn codex_reading_fields(
 }
 
 /// Whether `extra` files a window of a length other than 5h / 7d under a role.
-fn has_custom_window(extra: &Map<String, Value>) -> bool {
+pub fn has_custom_window(extra: &Map<String, Value>) -> bool {
     ["primary", "secondary"].iter().any(|role| {
         extra
             .get(&format!("codex_{role}_window_minutes"))
@@ -78,6 +78,18 @@ fn has_custom_window(extra: &Map<String, Value>) -> bool {
             .and_then(|m| codex_window_id_from_minutes(Some(m)))
             .is_some_and(|id| id != "5h" && id != "7d")
     })
+}
+
+/// Preserve the upstream role layout when a complete pair explicitly reports 7d first.
+pub fn weekly_first(extra: &Map<String, Value>) -> bool {
+    extra
+        .get("codex_primary_window_minutes")
+        .and_then(Value::as_i64)
+        == QuotaField::Window7d.window_minutes()
+        && extra
+            .get("codex_secondary_window_minutes")
+            .and_then(Value::as_i64)
+            == QuotaField::Window5h.window_minutes()
 }
 
 /// A key of the window data the merge rewrites (role or normalized window fields, a window's own
@@ -148,7 +160,7 @@ pub fn merge_codex_reading(
                 extra.insert(k.clone(), v.clone());
             }
         }
-        write_windows(&mut extra, &merged, applied);
+        write_windows(&mut extra, &merged, applied, weekly_first(patch));
     }
     if let Some(a) = &merged.account {
         extra.insert(ACCOUNT_KEY.into(), json!(a));
@@ -182,12 +194,15 @@ pub(crate) fn write_windows(
     extra: &mut Map<String, Value>,
     merged: &QuotaFields<FieldValue>,
     applied: Applied,
+    reversed: bool,
 ) {
     let mut newest: Option<u64> = None;
-    for (f, role) in [
-        (QuotaField::Window5h, "primary"),
-        (QuotaField::Window7d, "secondary"),
-    ] {
+    let roles = if reversed {
+        ["secondary", "primary"]
+    } else {
+        ["primary", "secondary"]
+    };
+    for (f, role) in QuotaField::WINDOWS.into_iter().zip(roles) {
         let id = f.id();
         let minutes = f.window_minutes().expect("a window");
         let w = match merged.get(f) {

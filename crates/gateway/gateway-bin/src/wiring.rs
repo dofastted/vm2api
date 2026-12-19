@@ -1771,17 +1771,26 @@ fn passive_credits_from_value(
 fn passive_window_patch(ev: &CodexRuntimePersistEvent) -> Map<String, Value> {
     let mut patch = ev.extra_patch.clone();
     patch.remove("codex_limited_until");
-    let custom = ["primary", "secondary"].iter().any(|role| {
-        patch
-            .get(&format!("codex_{role}_window_minutes"))
-            .and_then(Value::as_f64)
-            .and_then(|m| vm2_schedcfg::codex::codex_window_id_from_minutes(Some(m)))
-            .is_some_and(|id| id != "5h" && id != "7d")
-    });
-    if custom {
+    if let Some(account) = passive_account(ev) {
+        patch.insert(
+            vm2_schedcfg::codex_quota_record::ACCOUNT_KEY.into(),
+            Value::String(account.to_owned()),
+        );
+    }
+    // A previously coalesced batch already carries canonical windows with independent clocks.
+    // Rebuilding from the typed columns would advance both clocks to the last frame.
+    if patch.contains_key("codex_5h_sampled_at") || patch.contains_key("codex_7d_sampled_at") {
         return patch;
     }
-    patch.retain(|k, _| !vm2_schedcfg::codex_quota_record::is_window_key(k));
+    if vm2_schedcfg::codex_quota_record::has_custom_window(&patch)
+        || vm2_schedcfg::codex_quota_record::weekly_first(&patch)
+    {
+        return patch;
+    }
+    patch.retain(|k, _| {
+        k == vm2_schedcfg::codex_quota_record::ACCOUNT_KEY
+            || !vm2_schedcfg::codex_quota_record::is_window_key(k)
+    });
     let at = ev
         .extra_patch
         .get("codex_usage_updated_at")
@@ -1796,8 +1805,14 @@ fn passive_window_patch(ev: &CodexRuntimePersistEvent) -> Map<String, Value> {
             continue;
         }
         any = true;
-        patch.insert(format!("codex_{role}_used_percent"), serde_json::json!(used));
-        patch.insert(format!("codex_{role}_window_minutes"), serde_json::json!(minutes));
+        patch.insert(
+            format!("codex_{role}_used_percent"),
+            serde_json::json!(used),
+        );
+        patch.insert(
+            format!("codex_{role}_window_minutes"),
+            serde_json::json!(minutes),
+        );
         patch.insert(
             format!("codex_{role}_reset_at"),
             reset.map_or(Value::Null, |ms| {
@@ -1838,24 +1853,39 @@ pub(crate) fn merge_codex_runtime_event(
     target: &mut CodexRuntimePersistEvent,
     incoming: CodexRuntimePersistEvent,
 ) {
-    let target_newer = target.observed_at_ms > incoming.observed_at_ms;
+    let clock = target.observed_at_ms.max(incoming.observed_at_ms);
+    let keep_metadata = !scheduler_proto::codex_quota::incoming_wins(
+        Some(incoming.observed_at_ms),
+        Some(target.observed_at_ms),
+        clock,
+    );
+    if matches!((passive_account(target), passive_account(&incoming)), (Some(a),Some(b)) if a != b)
+    {
+        if !keep_metadata {
+            *target = incoming;
+        }
+        return;
+    }
     let carries_limited_key = target.extra_patch.contains_key("codex_limited_until")
         || incoming.extra_patch.contains_key("codex_limited_until");
     let account = passive_account(&incoming)
         .or_else(|| passive_account(target))
         .map(str::to_owned);
-    let clock = target.observed_at_ms.max(incoming.observed_at_ms);
     let held = Value::Object(passive_window_patch(target));
     let merged = vm2_schedcfg::codex_quota_record::merge_codex_reading(
         Some(&held),
         target.credits.as_ref().map(passive_credits_value).as_ref(),
         &passive_window_patch(&incoming),
-        incoming.credits.as_ref().map(passive_credits_value).as_ref(),
+        incoming
+            .credits
+            .as_ref()
+            .map(passive_credits_value)
+            .as_ref(),
         account.as_deref(),
         clock,
     );
     let mut patch = merged.extra;
-    if target_newer {
+    if keep_metadata {
         // The earlier-observed event's other keys do not replace the later one's.
         for (k, v) in &target.extra_patch {
             if !incoming.extra_patch.contains_key(k)
@@ -1967,19 +1997,17 @@ pub(crate) fn apply_codex_runtime_event_to_record(
     }
 
     // The write-behind queue can drain after a newer explicit refresh committed: 5h, 7d and
-    // credits each land only when sampled at or after the row's value, under the one merge rule
+    // credits each land only when sampled after the row's value, under the one merge rule
     // (#4649 review round 4). A window is identified by its length, not its role; a field the
     // frame lacks keeps the row's; a frame of another account drops the row's fields first.
-    let existing_window_ms = vm2_schedcfg::codex_quota_record::codex_reading_fields(
-        Some(&rec.extra),
-        None,
-    )
-    .fields
-    .iter()
-    .take(2)
-    .filter_map(|f| f.as_ref().and_then(|f| f.at))
-    .max()
-    .map(|ms| ms as i64);
+    let existing_window_ms =
+        vm2_schedcfg::codex_quota_record::codex_reading_fields(Some(&rec.extra), None)
+            .fields
+            .iter()
+            .take(2)
+            .filter_map(|f| f.as_ref().and_then(|f| f.at))
+            .map(|at| scheduler_proto::codex_quota::held_rank(at, writer_now_ms))
+            .max();
     let prev_spendable = credits_value_is_spendable(rec.credits.as_ref());
     let patch = passive_window_patch(ev);
     let merged = vm2_schedcfg::codex_quota_record::merge_codex_reading(
@@ -2010,7 +2038,11 @@ pub(crate) fn apply_codex_runtime_event_to_record(
             .and_then(vm2_store::jscompat_local::parse_date_ms)
     });
     let apply_limited = incoming_limited_ms.is_some()
-        && existing_window_ms.is_none_or(|existing_ms| ev.observed_at_ms as i64 >= existing_ms);
+        && scheduler_proto::codex_quota::incoming_wins(
+            Some(ev.observed_at_ms),
+            existing_window_ms,
+            writer_now_ms,
+        );
     if apply_limited && let Some(ms_i64) = incoming_limited_ms {
         let existing_limited_ms = rec.limited_until_ms.or_else(|| {
             rec.extra
@@ -2047,15 +2079,18 @@ pub(crate) fn apply_codex_runtime_event_to_record(
         return (rec, false);
     }
 
-    let observed_iso = vm2_store::jscompat_local::iso_from_ms(ev.observed_at_ms as i64);
+    let observed =
+        scheduler_proto::codex_quota::clamp_sample_time(ev.observed_at_ms, writer_now_ms);
+    let observed_iso = vm2_store::jscompat_local::iso_from_ms(observed as i64);
     let existing_usage_ms = rec
         .usage_updated_at
         .as_deref()
-        .and_then(vm2_store::jscompat_local::parse_date_ms);
-    if existing_usage_ms.is_none_or(|existing_ms| ev.observed_at_ms as i64 >= existing_ms) {
+        .and_then(scheduler_proto::codex_quota::parse_sample_time_str);
+    if scheduler_proto::codex_quota::incoming_wins(Some(observed), existing_usage_ms, writer_now_ms)
+    {
         rec.usage_updated_at = Some(observed_iso.clone());
     }
-    // Ensure `updated_at >= existing.updated_at` so `WHERE updated_at <= EXCLUDED.updated_at` never drops our write.
+    // Keep the row's modification watermark monotonic independently of quota sample times.
     if rec.updated_at.as_str() < observed_iso.as_str() {
         rec.updated_at = observed_iso;
     }
@@ -3986,7 +4021,8 @@ mod tests {
             updated_at: "2030-01-01T00:00:00.000Z".into(),
             ..Default::default()
         };
-        let (row, critical) = apply_codex_runtime_event_to_record(Some(existing), &pending, WRITER_NOW);
+        let (row, critical) =
+            apply_codex_runtime_event_to_record(Some(existing), &pending, WRITER_NOW);
         assert!(
             critical,
             "clearing stale refresh_error must mark batch critical"
@@ -4005,8 +4041,18 @@ mod tests {
         );
         let observed = vm2_store::jscompat_local::iso_from_ms((t0 + 200) as i64);
         assert_eq!(row.usage_updated_at.as_deref(), Some(observed.as_str()));
-        // The row stores each window by its length (#4649 review round 4: 5h under `primary`
-        // with 300 minutes, 7d under `secondary`), whatever role the frame used.
+        assert_eq!(
+            row.extra["codex_secondary_used_percent"],
+            serde_json::json!(22.0)
+        );
+        assert_eq!(
+            row.extra["codex_secondary_window_minutes"],
+            serde_json::json!(300)
+        );
+        assert_eq!(
+            row.extra["codex_primary_used_percent"],
+            serde_json::json!(41.0)
+        );
         let window = |id: &str| {
             vm2_schedcfg::codex::codex_window_reading(&row.extra, id).and_then(|w| w.used_percent)
         };
@@ -4219,7 +4265,8 @@ mod tests {
             updated_at: "2020-01-01T00:00:00.000Z".into(),
             ..Default::default()
         };
-        let (merged, credits_changed) = apply_codex_runtime_event_to_record(Some(existing), &ev1, WRITER_NOW);
+        let (merged, credits_changed) =
+            apply_codex_runtime_event_to_record(Some(existing), &ev1, WRITER_NOW);
         assert!(credits_changed);
         assert_eq!(merged.chatgpt_account_id.as_deref(), Some("acct_keep_me"));
         assert_eq!(merged.email.as_deref(), Some("owner@example.com"));
@@ -4527,8 +4574,11 @@ mod tests {
             t_stale,
         )
         .unwrap();
-        let (after_stale, critical_stale) =
-            apply_codex_runtime_event_to_record(Some(committed_refresh.clone()), &stale_ev, WRITER_NOW);
+        let (after_stale, critical_stale) = apply_codex_runtime_event_to_record(
+            Some(committed_refresh.clone()),
+            &stale_ev,
+            WRITER_NOW,
+        );
         assert!(!critical_stale);
         assert_eq!(after_stale.used_5h_pct, Some(40.0));
         assert_eq!(
@@ -4555,7 +4605,8 @@ mod tests {
             t_429,
         )
         .unwrap();
-        let (after_429, _) = apply_codex_runtime_event_to_record(Some(after_stale), &only_429, WRITER_NOW);
+        let (after_429, _) =
+            apply_codex_runtime_event_to_record(Some(after_stale), &only_429, WRITER_NOW);
         assert_eq!(after_429.used_5h_pct, Some(40.0));
         assert!(after_429.limited_until_ms.is_some());
         assert!(after_429.extra.get("codex_limited_until").is_some());

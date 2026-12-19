@@ -579,7 +579,7 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
     if let Some(account) = &picked.account {
         merged_extra.insert(codex_quota_record::ACCOUNT_KEY.into(), json!(account));
     }
-    codex_quota_record::write_windows(&mut merged_extra, &picked, [false; 3]);
+    codex_quota_record::write_windows(&mut merged_extra, &picked, [false; 3], false);
     if !is_nullish(prop(r, "limited_until_ms")) && !truthy(merged_extra.get("codex_limited_until"))
     {
         js_set(
