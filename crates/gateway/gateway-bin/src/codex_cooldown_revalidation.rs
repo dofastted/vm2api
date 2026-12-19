@@ -347,6 +347,8 @@ fn quota_telemetry_from_sample(
         codex_credits_balance: credits
             .as_ref()
             .map(|c| c.balance.as_deref().map(CompactString::from)),
+        // The credits are ordered by their own fetch time, not the windows' (#4635 review P1-1).
+        codex_credits_sampled_at_ms: credits.as_ref().map(|c| c.fetched_at_ms),
         quota_official_probe: Some(true),
         quota_sampled_at_ms: sample
             .updated_at_ms
@@ -410,55 +412,88 @@ pub(crate) fn push_persisted_quota_reading(
     )
 }
 
-/// One persisted Codex reading: the built usage view, its credits and when its windows were
-/// sampled (`None`: no window reading, or no sample time).
-struct PersistedReading {
-    usage: Value,
-    credits: Option<Value>,
-    window_sampled_ms: Option<i64>,
+/// The newest dated reading of window `id` (`"5h"` / `"7d"`) among a slot's persisted readings
+/// (`None` when none of them carries that window with a sample time). A tie keeps the earlier
+/// source.
+fn newest_window(sources: &[&Value], id: &str) -> Option<vm2_schedcfg::codex::CodexWindowReading> {
+    let mut best: Option<vm2_schedcfg::codex::CodexWindowReading> = None;
+    for source in sources {
+        let Some(w) = vm2_schedcfg::codex::codex_window_reading(source, id)
+            .filter(|w| w.sampled_ms.is_some_and(|ms| ms > 0))
+        else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|b| w.sampled_ms > b.sampled_ms) {
+            best = Some(w);
+        }
+    }
+    best
 }
 
-impl PersistedReading {
-    /// The time the scheduler orders this reading by: its windows' sample time, or for a
-    /// credits-only reading the credits' own fetch time. `None`: nothing in it can be dated.
-    fn sampled_at_ms(&self) -> Option<i64> {
-        self.window_sampled_ms.or_else(|| {
-            self.credits
-                .as_ref()
-                .and_then(|c| to_ms(c.get("fetched_at")))
-                .filter(|ms| *ms > 0)
-        })
+/// The newest credits reading by its own `fetched_at` (`None` when none can be dated). A tie
+/// keeps the earlier source.
+fn newest_credits<'a>(
+    sources: impl IntoIterator<Item = Option<&'a Value>>,
+) -> Option<(&'a Value, i64)> {
+    let mut best: Option<(&Value, i64)> = None;
+    for credits in sources.into_iter().flatten().filter(|c| c.is_object()) {
+        let Some(at) = to_ms(credits.get("fetched_at")).filter(|ms| *ms > 0) else {
+            continue;
+        };
+        if best.is_none_or(|(_, b)| at > b) {
+            best = Some((credits, at));
+        }
+    }
+    best
+}
+
+/// A probe sample carrying only the given standard windows, filed under their canonical roles
+/// (`primary` = 5h, `secondary` = 7d) and dated by their own sample time (the caller groups
+/// windows that share one).
+fn window_sample(windows: &[(&str, &vm2_schedcfg::codex::CodexWindowReading)]) -> QuotaSample {
+    let mut snapshot = serde_json::Map::new();
+    let mut sampled_ms = None;
+    for (id, w) in windows {
+        let (role, minutes) = if *id == "5h" {
+            ("primary", 300)
+        } else {
+            ("secondary", 10080)
+        };
+        snapshot.insert(format!("{role}_used_percent"), json!(w.used_percent));
+        snapshot.insert(format!("{role}_window_minutes"), json!(minutes));
+        snapshot.insert(format!("{role}_reset_at"), w.reset_at.clone());
+        snapshot.insert(
+            format!("{role}_reset_after_seconds"),
+            json!(w.reset_after_seconds),
+        );
+        sampled_ms = w.sampled_ms;
+    }
+    snapshot.insert("updated_at".into(), json!(sampled_ms));
+    QuotaSample {
+        snapshot: Some(Value::Object(snapshot)),
+        quota: None,
+        credits: None,
+        updated_at_ms: sampled_ms,
     }
 }
 
-/// The reading an `extra` map (vm.json `codex.extra` or a runtime row's `extra`) describes,
-/// rebuilt with the shared usage view so both sources are judged the same way.
-fn persisted_reading(
-    extra: Option<&Value>,
-    credits: Option<&Value>,
-    now_ms: i64,
-) -> Option<PersistedReading> {
-    let extra = extra.filter(|e| e.as_object().is_some_and(|m| !m.is_empty()))?;
-    let usage = vm2_schedcfg::codex::build_codex_usage_view(Some(extra), now_ms as f64);
-    let window_sampled_ms =
-        vm2_schedcfg::codex::codex_window_reading_sampled_ms(extra, now_ms as f64);
-    Some(PersistedReading {
-        usage,
-        credits: credits.filter(|c| c.is_object()).cloned(),
-        window_sampled_ms,
-    })
-}
-
 /// Restart / promotion: re-enter each Codex slot's persisted quota reading into the scheduler.
-/// While the Rust dataplane owns Codex the control-plane telemetry omits dynamic quota, so
-/// without this seed every Codex node boots at 0% until live traffic or a new probe. vm.json
-/// (`codex.extra`, falling back to the built `codex.usage`) and the `codex_slot_runtime` row are
-/// both candidates and the newer sample wins: either write can fail after the other. `slots`
-/// yields `(vm record, runtime row)`; returns how many nodes accepted a reading.
+/// While the Rust dataplane owns Codex the control-plane telemetry omits dynamic Codex quota, so
+/// without this seed every Codex node boots at 0% until live traffic or a new probe.
+///
+/// vm.json (`codex.extra`, `codex.usage`) and the `codex_slot_runtime` row are both candidates
+/// (either write can fail after the other, and the data plane's write-behind only updates the
+/// row), picked field by field (#4635 review P1-1 / P1-3): each standard window from the reading
+/// that sampled it last, the credits by their own `fetched_at`. Each is pushed with its own
+/// sample time, so the node orders it against traffic a deferred seed lands after. A field that
+/// cannot be dated is not seeded: stamped "now", it would outrank that traffic. The row's
+/// `usage_updated_at` is not a window time: the data plane advances it on every event, a 429 that
+/// only left `codex_limited_until` included. `slots` yields `(vm record, runtime row)`; returns
+/// how many nodes accepted a reading.
 pub(crate) fn seed_scheduler_from_codex_slots(
     engine: &SchedulerEngine,
     slots: impl IntoIterator<Item = (Value, Option<Value>)>,
-    now_ms: i64,
+    _now_ms: i64,
 ) -> usize {
     let mut seeded = 0;
     for (vm, runtime) in slots {
@@ -473,47 +508,52 @@ pub(crate) fn seed_scheduler_from_codex_slots(
             continue;
         };
         let codex = vm.get("codex");
-        let from_vm = persisted_reading(
-            codex.and_then(|c| c.get("extra")),
-            codex.and_then(|c| c.get("credits")),
-            now_ms,
-        )
-        .or_else(|| {
-            let usage = codex
-                .and_then(|c| c.get("usage"))
-                .filter(|u| u.is_object())?;
-            let snapshot = usage.get("snapshot").filter(|s| s.is_object())?;
-            persisted_reading(Some(snapshot), codex.and_then(|c| c.get("credits")), now_ms)
-        });
-        // The row's `usage_updated_at` is not a window time: the data plane advances it on every
-        // event, a 429 that only left `codex_limited_until` included.
-        let from_runtime = runtime
-            .as_ref()
-            .and_then(|rt| persisted_reading(rt.get("extra"), rt.get("credits"), now_ms));
-        // Only a reading with dated windows can be the newer one (`None` sorts first).
-        let reading = match (from_vm, from_runtime) {
-            (Some(v), Some(r)) => {
-                if r.window_sampled_ms > v.window_sampled_ms {
-                    r
-                } else {
-                    v
+        fn non_empty(v: Option<&Value>) -> Option<&Value> {
+            v.filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        }
+        // `codex.usage` only stands in for a missing `codex.extra`: its snapshot is rebuilt from
+        // the merged extra under one `updated_at`, so a window carried over from an older reading
+        // would look as new as the reading that carried it.
+        let sources: Vec<&Value> = [
+            non_empty(codex.and_then(|c| c.get("extra")))
+                .or_else(|| non_empty(codex.and_then(|c| c.get("usage")))),
+            non_empty(runtime.as_ref().and_then(|rt| rt.get("extra"))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let w5 = newest_window(&sources, "5h");
+        let w7 = newest_window(&sources, "7d");
+        let mut samples = Vec::new();
+        match (&w5, &w7) {
+            (Some(a), Some(b)) if a.sampled_ms == b.sampled_ms => {
+                samples.push(window_sample(&[("5h", a), ("7d", b)]));
+            }
+            _ => {
+                for (id, w) in [("5h", &w5), ("7d", &w7)] {
+                    if let Some(w) = w {
+                        samples.push(window_sample(&[(id, w)]));
+                    }
                 }
             }
-            (Some(one), None) | (None, Some(one)) => one,
-            (None, None) => continue,
-        };
-        // A reading that cannot be dated is not seeded: stamped "now", it would outrank the
-        // traffic a deferred seed can land after.
-        let Some(sampled_at_ms) = reading.sampled_at_ms() else {
-            continue;
-        };
-        if push_persisted_quota_reading(
-            engine,
-            vm_id,
-            &reading.usage,
-            reading.credits.as_ref(),
-            sampled_at_ms,
-        ) {
+        }
+        if let Some((credits, fetched_at_ms)) = newest_credits([
+            codex.and_then(|c| c.get("credits")),
+            runtime.as_ref().and_then(|rt| rt.get("credits")),
+        ]) {
+            samples.push(QuotaSample {
+                snapshot: None,
+                quota: None,
+                credits: Some(credits.clone()),
+                updated_at_ms: Some(fetched_at_ms),
+            });
+        }
+        let node_key = NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}"));
+        let mut accepted = false;
+        for sample in &samples {
+            accepted |= push_fresh_quota_sample(engine, node_key.clone(), sample);
+        }
+        if accepted {
             seeded += 1;
         }
     }
