@@ -286,7 +286,8 @@ impl RoutingRuntime {
             "quota": quota,
             "concurrency": or_obj(g("concurrency")),
             "tiers": config::normalize_tiers(g("tiers")),
-            "logging": or_obj(g("logging")),
+            "logging": config::present_logging(g("logging").unwrap_or(&Value::Null)),
+            "debug_body_chars_fallback": gateway_store::resolve_debug_body_chars(None),
             "pool": vm2_core::routing::normalize::normalize_pool_routing(g("pool")),
             "batch_group": vm2_core::routing::normalize::merge_batch_group_config(g("batch_group")),
             "failover": or_obj(g("failover")),
@@ -1278,6 +1279,40 @@ fn present_inference(inf: Js<'_>) -> Value {
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    #[tokio::test]
+    async fn debug_body_chars_round_trips_independently_of_retention() {
+        let path =
+            std::env::temp_dir().join(format!("vm2-debug-chars-{}.json", std::process::id()));
+        let rt = RoutingRuntime::new(
+            path.clone(),
+            json!({"logging":{"max_mb":128}}),
+            Arc::new(NoRoutingHooks),
+        );
+        rt.put(json!({"logging":{"debug_body_chars":500_000}}))
+            .await
+            .unwrap();
+        let stored = std::fs::read(&path).unwrap();
+        for invalid in [json!(999), json!(500_001), json!(1234.5), json!("50000")] {
+            let err = rt
+                .put(json!({"logging":{"debug_body_chars":invalid}}))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, 400);
+            assert_eq!(err.body["error"]["code"], "invalid_logging_config");
+            assert_eq!(std::fs::read(&path).unwrap(), stored);
+        }
+        let reloaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+        let logging = &reloaded.view().await["data"]["logging"];
+        assert_eq!(logging["debug_body_chars"], 500_000);
+        assert_eq!(logging["max_mb"].as_f64(), Some(128.0));
+        reloaded
+            .put(json!({"logging":{"debug_body_chars":null}}))
+            .await
+            .unwrap();
+        assert!(reloaded.view().await["data"]["logging"]["debug_body_chars"].is_null());
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn account_cap_round_trips_and_invalid_updates_leave_routing_untouched() {

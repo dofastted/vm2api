@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import {
@@ -11,6 +12,8 @@ import {
 import { SettingRow } from '@/components/setting-row'
 import { settleInt, typingInt } from './int-input'
 import {
+  DEBUG_BODY_CHARS_MAX,
+  DEBUG_BODY_CHARS_MIN,
   LOGGING_MAX_MB_MAX,
   LOGGING_MAX_MB_MIN,
   LOGGING_RETAIN_DAYS_MAX,
@@ -24,6 +27,7 @@ const DEFAULT_MAX_MB = 2048
 
 type LogsPaneProps = {
   value: Record<string, unknown>
+  debugCharsFallback?: number
   onChange: (next: Record<string, unknown>) => void
 }
 
@@ -94,8 +98,15 @@ function BoundedLogIntInput({
   )
 }
 
-export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
+export function LogsPane({
+  value: logging,
+  debugCharsFallback = 200_000,
+  onChange,
+}: LogsPaneProps) {
   const validation = validateLoggingDraft(logging)
+  const chars = logging.debug_body_chars ?? null
+  const setChars = (debug_body_chars: number | null) =>
+    onChange({ ...logging, debug_body_chars })
   return (
     <Card>
       <CardHeader>
@@ -182,6 +193,60 @@ export function LogsPane({ value: logging, onChange }: LogsPaneProps) {
             </p>
           ) : null}
         </div>
+        <SettingRow
+          label='单条 Debug 字符上限'
+          htmlFor='logs-debug-body-chars'
+          desc='入站请求体、出站请求体和响应体各自保留前 1000–500000 个字符。留空使用 KIN_REQUEST_LOG_DEBUG_CHARS（默认 20 万）。保存后对新请求生效，整条记录仍受数据库字节上限约束（默认 4 MiB）。'
+        >
+          <div className='flex w-56 flex-col gap-2'>
+            <Input
+              id='logs-debug-body-chars'
+              type='number'
+              inputMode='numeric'
+              min={DEBUG_BODY_CHARS_MIN}
+              max={DEBUG_BODY_CHARS_MAX}
+              placeholder={`自动（${debugCharsFallback}）`}
+              value={chars == null ? '' : String(chars)}
+              aria-invalid={!!validation.debugBodyCharsError}
+              aria-describedby={
+                validation.debugBodyCharsError ? 'logs-chars-error' : undefined
+              }
+              onChange={({ currentTarget }) =>
+                setChars(
+                  currentTarget.value === ''
+                    ? null
+                    : currentTarget.valueAsNumber
+                )
+              }
+            />
+            <div className='flex justify-between gap-1'>
+              {[null, 50_000, 100_000, 200_000, DEBUG_BODY_CHARS_MAX].map(
+                (preset) => (
+                  <Button
+                    key={preset ?? 'auto'}
+                    type='button'
+                    size='sm'
+                    className='px-1.5 text-xs'
+                    variant={chars === preset ? 'default' : 'outline'}
+                    aria-pressed={chars === preset}
+                    onClick={() => setChars(preset)}
+                  >
+                    {preset === null ? '自动' : `${preset / 10000} 万`}
+                  </Button>
+                )
+              )}
+            </div>
+            {validation.debugBodyCharsError && (
+              <p
+                id='logs-chars-error'
+                aria-live='polite'
+                className='text-xs text-destructive'
+              >
+                {validation.debugBodyCharsError}
+              </p>
+            )}
+          </div>
+        </SettingRow>
         <div className='space-y-1 py-3'>
           <SettingRow
             label='Debug 载荷上限 (MiB)'

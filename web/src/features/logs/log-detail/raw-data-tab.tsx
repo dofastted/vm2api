@@ -52,7 +52,7 @@ function sections(item: RequestLogItem): Section[] {
       value: item.outbound_body,
       note:
         item.outbound_body_source === 'cli_final'
-          ? `CLI fetch 前的请求体${item.outbound_body_truncated ? '，已截到前 10000 token' : ''}`
+          ? `CLI fetch 前的请求体${item.outbound_body_truncated ? '，已截断' : ''}`
           : undefined,
     },
     {

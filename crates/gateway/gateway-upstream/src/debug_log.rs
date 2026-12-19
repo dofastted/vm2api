@@ -8,9 +8,7 @@ use http::HeaderMap;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
-/// Default maximum character count per captured inbound/outbound/response body
-/// (`KIN_REQUEST_LOG_DEBUG_CHARS`, matching `request-log.mjs:665`).
-pub const DEFAULT_MAX_DEBUG_BODY_CHARS: usize = 200_000;
+pub use gateway_store::DEFAULT_MAX_DEBUG_BODY_CHARS;
 
 const SNAP_MAX_STRING: usize = 80;
 const SNAP_MAX_ARRAY: usize = 24;
@@ -60,7 +58,7 @@ pub struct ResolvedRequestLog {
     /// operator's configured `debug` mode may enable them — NEVER caller
     /// `x-kin-debug: 1` or `x-kin-log: debug` headers alone.
     pub capture_outbound: bool,
-    /// Character/byte cap for individual inbound/outbound/response body previews.
+    /// Unicode scalar cap for each inbound/outbound/response body preview.
     pub max_debug_body_chars: usize,
 }
 
@@ -138,9 +136,10 @@ pub fn resolve_request_log_with_env(
                 .map(|_| RequestLogMode::Debug)
         });
     let mode = header_override.unwrap_or(configured);
-    let max_debug_body_chars = env_max_debug_chars
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_MAX_DEBUG_BODY_CHARS);
+    let max_debug_body_chars = gateway_store::resolve_debug_body_chars_with_env(
+        routing.raw.get("logging"),
+        env_max_debug_chars,
+    );
     ResolvedRequestLog {
         mode,
         capture_outbound: configured == RequestLogMode::Debug && mode == RequestLogMode::Debug,
@@ -706,23 +705,29 @@ pub struct DebugResponseCapture {
     buf: Vec<u8>,
     pub bytes: usize,
     pub truncated: bool,
-    max_bytes: usize,
+    max_chars: usize,
 }
 
 impl DebugResponseCapture {
-    pub fn new(status: u16, headers: &HeaderMap, max_bytes: usize) -> Self {
+    /// Chunks can split a scalar. Bound the raw tap by worst-case UTF-8 width, then
+    /// enforce the exact character limit on the redacted preview at finalization.
+    pub fn byte_budget(max_chars: usize) -> usize {
+        max_chars.saturating_mul(4)
+    }
+
+    pub fn new(status: u16, headers: &HeaderMap, max_chars: usize) -> Self {
         Self {
             status,
             headers: redact_header_map(headers),
             buf: Vec::new(),
             bytes: 0,
             truncated: false,
-            max_bytes,
+            max_chars,
         }
     }
 
-    pub fn from_bytes(status: u16, headers: &HeaderMap, body: &[u8], max_bytes: usize) -> Self {
-        let mut cap = Self::new(status, headers, max_bytes);
+    pub fn from_bytes(status: u16, headers: &HeaderMap, body: &[u8], max_chars: usize) -> Self {
+        let mut cap = Self::new(status, headers, max_chars);
         cap.push_bytes(body);
         cap
     }
@@ -731,15 +736,15 @@ impl DebugResponseCapture {
         status: u16,
         headers: &HeaderMap,
         captured: CapturedSseResponse,
+        max_chars: usize,
     ) -> Self {
-        let bytes_len = captured.body.len();
         Self {
             status,
             headers: redact_header_map(headers),
             buf: captured.body.into_bytes(),
             bytes: captured.bytes,
             truncated: captured.truncated,
-            max_bytes: bytes_len,
+            max_chars,
         }
     }
 
@@ -751,7 +756,7 @@ impl DebugResponseCapture {
         if self.truncated {
             return;
         }
-        let room = self.max_bytes.saturating_sub(self.buf.len());
+        let room = Self::byte_budget(self.max_chars).saturating_sub(self.buf.len());
         if chunk.len() <= room {
             self.buf.extend_from_slice(chunk);
         } else {
@@ -763,21 +768,18 @@ impl DebugResponseCapture {
     }
 
     pub fn into_json(self) -> Value {
-        let mut valid_len = self.buf.len();
-        while valid_len > 0 && std::str::from_utf8(&self.buf[..valid_len]).is_err() {
-            if self.buf.len().saturating_sub(valid_len) >= 4 {
-                break;
+        let raw_text = match std::str::from_utf8(&self.buf) {
+            Ok(text) => std::borrow::Cow::Borrowed(text),
+            Err(err) if err.error_len().is_none() => {
+                String::from_utf8_lossy(&self.buf[..err.valid_up_to()])
             }
-            valid_len -= 1;
-        }
-        let raw_text =
-            if valid_len == self.buf.len() || std::str::from_utf8(&self.buf[..valid_len]).is_ok() {
-                String::from_utf8_lossy(&self.buf[..valid_len]).into_owned()
-            } else {
-                String::from_utf8_lossy(&self.buf).into_owned()
-            };
-        let redacted = redact_secrets_str(&raw_text);
-        let body = if !self.truncated {
+            Err(_) => String::from_utf8_lossy(&self.buf),
+        };
+        let mut redacted = redact_secrets_str(&raw_text);
+        let preview_len = truncate_chars(&redacted, self.max_chars).len();
+        let truncated = self.truncated || preview_len < redacted.len();
+        redacted.truncate(preview_len);
+        let body = if !truncated {
             serde_json::from_str::<Value>(&redacted).unwrap_or(Value::String(redacted))
         } else {
             Value::String(redacted)
@@ -787,7 +789,7 @@ impl DebugResponseCapture {
             "headers": if self.headers.is_empty() { Value::Null } else { Value::Object(self.headers) },
             "body": body,
             "bytes": self.bytes,
-            "truncated": self.truncated,
+            "truncated": truncated,
         })
     }
 }
@@ -969,6 +971,61 @@ mod tests {
             loaded_at_ms: 0,
             raw,
         }
+    }
+
+    #[test]
+    fn debug_body_chars_follow_live_routing_for_all_three_bodies() {
+        let headers = HeaderMap::new();
+        let mut routing = routing_with_mode(Some("debug"), 1);
+        let resolve =
+            |r: &RoutingSnapshot, env| resolve_request_log_with_env(r, &headers, None, env);
+        assert_eq!(resolve(&routing, None).max_debug_body_chars, 200_000);
+        assert_eq!(
+            resolve(&routing, Some("100000")).max_debug_body_chars,
+            100_000
+        );
+        assert_eq!(
+            resolve(&routing, Some("9999999")).max_debug_body_chars,
+            500_000
+        );
+        routing.raw["logging"]["debug_body_chars"] = json!(50_000.0);
+        assert_eq!(
+            resolve(&routing, Some("100000")).max_debug_body_chars,
+            50_000
+        );
+        routing.version += 1;
+        routing.raw["logging"]["debug_body_chars"] = json!(1000);
+        let log_cfg = resolve(&routing, Some("100000"));
+        let prefix = format!("{}🦀", "中".repeat(999));
+        let text = format!("{prefix}more");
+        let body = json!({"text":text});
+        let mut response = DebugResponseCapture::new(200, &headers, log_cfg.max_debug_body_chars);
+        let (first, rest) = text.as_bytes().split_at(prefix.len() - 1);
+        response.push_bytes(first);
+        response.push_bytes(rest);
+        let row = build_request_debug_row(
+            &UsageLogRow::default(),
+            DebugRecordInput {
+                log_cfg,
+                inbound_headers: &headers,
+                inbound_body: Some(&body),
+                outbound: Some(DebugOutboundCapture {
+                    body: Some(body.clone()),
+                    ..Default::default()
+                }),
+                response: Some(response),
+                hop_meta: None,
+            },
+        );
+        let saved: Value = serde_json::from_str(&row.record_json).unwrap();
+        let inbound = &saved["inbound_body"];
+        assert_eq!(inbound, &saved["outbound_body"]);
+        assert_eq!(inbound["_truncated"], true);
+        assert_eq!(inbound["_chars"], body.to_string().chars().count());
+        assert_eq!(inbound["preview"].as_str().unwrap().chars().count(), 1000);
+        assert_eq!(saved["response"]["body"], prefix);
+        assert_eq!(saved["response"]["bytes"], text.len());
+        assert_eq!(saved["response"]["truncated"], true);
     }
 
     #[test]
