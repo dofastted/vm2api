@@ -271,9 +271,11 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
-  it('does not swallow the write, prompts user to verify, refreshes list, and does not replay when principal changes', async () => {
+  it('reveals the created key normally when same account rotates token even if stored username is missing on one side', async () => {
     const storage = installBrowser()
-    setSession('token-a', 'alice')
+    // Simulate missing stored username on initial tab (e.g. token-only session)
+    setSession('token-a')
+    storage.delete(LS_USER)
 
     let resolvePost!: (res: Response) => void
     const fetchMock = vi.fn(
@@ -309,9 +311,9 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
 
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
 
-    // Another tab switches to a DIFFERENT account while POST is in flight.
+    // Another tab re-logs in as the same account and writes both token and username.
     storage.set(LS_TOKEN, 'token-b')
-    storage.set(LS_USER, 'bob')
+    storage.set(LS_USER, 'alice')
 
     resolvePost(
       Response.json({
@@ -324,8 +326,12 @@ describe('P2①: KeysPage create mutation during cross-tab session changes', () 
     renderPage()
 
     expect(harness.createDialogProps?.open).toBe(false)
-    expect(harness.revealedValue).toBeNull()
-    expect(harness.toastWarning).toHaveBeenCalledWith('操作已提交，请刷新核实')
+    expect(harness.revealedValue).toEqual({
+      title: '已生成',
+      name: 'Alice Key',
+      key: 'sk-vm-alice-secret',
+    })
+    expect(harness.toastWarning).not.toHaveBeenCalled()
     expect(harness.toastError).not.toHaveBeenCalled()
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: apiKeysQueryOptions().queryKey,

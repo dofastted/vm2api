@@ -15,7 +15,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, isSessionPrincipalChangedError } from '@/lib/api'
+import { api } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
 import { fmtNum } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -153,16 +153,6 @@ export function KeysPage() {
       qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
     ])
 
-  const handleWriteError = (error: Error, closeDialog?: () => void) => {
-    if (isSessionPrincipalChangedError(error)) {
-      closeDialog?.()
-      toast.warning(error.message)
-      void refresh()
-      return
-    }
-    toast.error(error.message)
-  }
-
   const create = useMutation({
     mutationFn: (draft: KeyLimitsDraft) => {
       const body = keyLimitsPayload(draft, 'create', { isAdmin })
@@ -181,8 +171,7 @@ export function KeysPage() {
       }
       await refresh()
     },
-    onError: (error: Error) =>
-      handleWriteError(error, () => setCreateOpen(false)),
+    onError: (error: Error) => toast.error(error.message),
   })
 
   const edit = useMutation({
@@ -196,7 +185,7 @@ export function KeysPage() {
       setEditId('')
       await refresh()
     },
-    onError: (error: Error) => handleWriteError(error, () => setEditId('')),
+    onError: (error: Error) => toast.error(error.message),
   })
 
   const toggle = useMutation({
@@ -209,7 +198,7 @@ export function KeysPage() {
       toast.success(vars.enable ? '已启用' : '已停用')
       await refresh()
     },
-    onError: (error: Error) => handleWriteError(error),
+    onError: (error: Error) => toast.error(error.message),
     onSettled: (_d, _e, vars) => setRowFlag(setBusyIds, vars.id, false),
   })
 
@@ -223,7 +212,7 @@ export function KeysPage() {
       setResetId('')
       await refresh()
     },
-    onError: (error: Error) => handleWriteError(error, () => setResetId('')),
+    onError: (error: Error) => toast.error(error.message),
     onSettled: (_d, _e, id) => setRowFlag(setBusyIds, id, false),
   })
 
@@ -232,7 +221,7 @@ export function KeysPage() {
       api<unknown>(`/api/panel/api-keys/${encodeURIComponent(id)}/reveal`, {
         method: 'POST',
       }),
-    onError: (error: Error) => handleWriteError(error),
+    onError: (error: Error) => toast.error(error.message),
   })
 
   const rotate = useMutation({
@@ -247,7 +236,7 @@ export function KeysPage() {
       else toast.success('已换新')
       await refresh()
     },
-    onError: (error: Error) => handleWriteError(error, () => setRotateId('')),
+    onError: (error: Error) => toast.error(error.message),
     onSettled: (_d, _e, id) => setRowFlag(setBusyIds, id, false),
   })
 
@@ -261,7 +250,7 @@ export function KeysPage() {
       setDelId('')
       await refresh()
     },
-    onError: (error: Error) => handleWriteError(error, () => setDelId('')),
+    onError: (error: Error) => toast.error(error.message),
     onSettled: (_d, _e, id) => setRowFlag(setBusyIds, id, false),
   })
 

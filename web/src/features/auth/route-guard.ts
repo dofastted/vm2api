@@ -3,18 +3,14 @@ import { redirect, type ParsedLocation } from '@tanstack/react-router'
 import { canOpenPath } from '@/config/nav'
 import type { MeResponse } from '@/types/panel-auth'
 import { toast } from 'sonner'
-import { ApiError, isSessionChangedError } from '@/lib/api'
-import { hasSession } from '@/lib/session'
+import { ApiError } from '@/lib/api'
+import { sessionToken } from '@/lib/session'
 import { homePathFor } from '@/components/layout/data/sidebar-data'
 import { meQueryOptions } from './queries'
 
 // Welcome, the sidebar logo and the error pages all link here as the console
 // entry, so roles without 总览 are sent to their own home without a warning.
 const CONSOLE_ENTRY = '/overview'
-
-function isRecoverableSessionInterrupt(error: unknown): boolean {
-  return isSessionChangedError(error) || isCancelledError(error)
-}
 
 function redirectToLogin(location: Pick<ParsedLocation, 'pathname' | 'href'>) {
   return redirect({ to: '/login', search: { redirect: location.href } })
@@ -25,17 +21,21 @@ async function resolveCurrentMe(
   location: Pick<ParsedLocation, 'pathname' | 'href'>
 ): Promise<MeResponse> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    const requestToken = sessionToken()
     try {
       return await queryClient.ensureQueryData(meQueryOptions())
     } catch (error) {
-      // panelFetch already cleared the expired session on 401.
+      const currentToken = sessionToken()
       if (error instanceof ApiError && error.status === 401) {
-        throw redirectToLogin(location)
-      }
-      if (isRecoverableSessionInterrupt(error)) {
-        if (!hasSession()) {
+        if (!currentToken || currentToken === requestToken) {
           throw redirectToLogin(location)
         }
+        if (attempt === 0) {
+          queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
+          continue
+        }
+      } else if (isCancelledError(error)) {
+        if (!currentToken) throw redirectToLogin(location)
         if (attempt === 0) {
           queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
           continue

@@ -12,61 +12,12 @@ import type {
   VmActiveHours,
   VmQuotaOverride,
 } from '@/types/panel-vm'
-import * as panelSession from '@/lib/session'
 import {
   apiBase,
   expirePanelSession,
   hasSession,
   sessionToken,
 } from '@/lib/session'
-
-function readSessionStamp(): string {
-  let epoch: number | string = ''
-  try {
-    if (typeof panelSession.sessionEpoch === 'function') {
-      epoch = panelSession.sessionEpoch()
-    }
-  } catch {
-    // Partial test mocks of `@/lib/session` only stub token/base helpers.
-  }
-  return `${epoch}:${sessionToken()}`
-}
-
-function readSessionPrincipal(): string {
-  try {
-    if (typeof panelSession.storedUser === 'function') {
-      return panelSession.storedUser().trim()
-    }
-  } catch {
-    // Partial test mocks of `@/lib/session` only stub token/base helpers.
-  }
-  return ''
-}
-
-function isReadMethod(method?: string): boolean {
-  const normalized = (method || 'GET').toUpperCase()
-  return normalized === 'GET' || normalized === 'HEAD'
-}
-
-function hasSessionPrincipalChanged(beforePrincipal: string): boolean {
-  if (!hasSession()) return true
-  return readSessionPrincipal() !== beforePrincipal
-}
-
-export const SESSION_PRINCIPAL_CHANGED_CODE = 'session_principal_changed'
-export const SESSION_PRINCIPAL_CHANGED_WRITE_MESSAGE = '操作已提交，请刷新核实'
-
-export function isSessionChangedError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false
-  const rec = error as { name?: unknown; message?: unknown }
-  return rec.name === 'AbortError' && rec.message === 'Session changed'
-}
-
-export function isSessionPrincipalChangedError(error: unknown): boolean {
-  return (
-    error instanceof ApiError && error.code === SESSION_PRINCIPAL_CHANGED_CODE
-  )
-}
 
 export type PanelErrorMetadata = {
   type?: string
@@ -152,9 +103,8 @@ function buildRequestHeaders(
   return headers
 }
 
-function authHeaders(): Record<string, string> {
+function authHeaders(token = sessionToken()): Record<string, string> {
   const headers: Record<string, string> = {}
-  const token = sessionToken()
   if (token) headers.Authorization = `Bearer ${token}`
   return headers
 }
@@ -221,36 +171,28 @@ function isPanelApiPath(path: string): boolean {
   return path.startsWith('/api/panel/') && path !== '/api/panel/login'
 }
 
-async function fetchPanelWithStamp(
-  path: string,
-  opts: RequestInit = {}
-): Promise<{
-  res: Response
-  staleSession: boolean
-  stamp: string
-  principal: string
-}> {
-  const url = `${apiBase() || ''}${path}`
-  const stamp = readSessionStamp()
-  const principal = readSessionPrincipal()
-  const res = await fetch(url, {
-    ...opts,
-    credentials: 'include',
-    headers: buildRequestHeaders(authHeaders(), opts.headers, opts.body),
-  })
-  const panelPath = isPanelApiPath(path)
-  const staleSession = panelPath && readSessionStamp() !== stamp
-  if (res.status === 401 && panelPath && !staleSession) {
-    expirePanelSession()
-  }
-  return { res, staleSession, stamp, principal }
-}
-
 export async function panelFetch(
   path: string,
   opts: RequestInit = {}
 ): Promise<Response> {
-  const { res } = await fetchPanelWithStamp(path, opts)
+  const url = `${apiBase() || ''}${path}`
+  const requestToken = sessionToken()
+  const res = await fetch(url, {
+    ...opts,
+    credentials: 'include',
+    headers: buildRequestHeaders(
+      authHeaders(requestToken),
+      opts.headers,
+      opts.body
+    ),
+  })
+  if (
+    res.status === 401 &&
+    isPanelApiPath(path) &&
+    sessionToken() === requestToken
+  ) {
+    expirePanelSession()
+  }
   return res
 }
 
@@ -259,15 +201,9 @@ export async function api<T = unknown>(
   opts: RequestInit = {}
 ): Promise<T> {
   if (!hasSession()) throw new ApiError('未登录', 401)
-  const { res, staleSession, stamp, principal } = await fetchPanelWithStamp(
-    path,
-    opts
-  )
+  const res = await panelFetch(path, opts)
   const json = (await res.json().catch(() => ({}))) as Json
   if (res.status === 401) {
-    if (staleSession) {
-      throw new DOMException('Session changed', 'AbortError')
-    }
     throw apiErrorFrom(json, res.status, '登录已过期')
   }
   if (!res.ok) {
@@ -277,18 +213,7 @@ export async function api<T = unknown>(
       transportFailure(res.status, res.statusText)
     )
   }
-  const data = unwrapEnvelope(json, res.status) as T
-  const sessionChanged =
-    staleSession || (isPanelApiPath(path) && readSessionStamp() !== stamp)
-  if (sessionChanged && hasSessionPrincipalChanged(principal)) {
-    if (isReadMethod(opts.method)) {
-      throw new DOMException('Session changed', 'AbortError')
-    }
-    throw new ApiError(SESSION_PRINCIPAL_CHANGED_WRITE_MESSAGE, res.status, {
-      code: SESSION_PRINCIPAL_CHANGED_CODE,
-    })
-  }
-  return data
+  return unwrapEnvelope(json, res.status) as T
 }
 
 export async function cragDeviceApi<T>(path: string, opts: RequestInit = {}) {

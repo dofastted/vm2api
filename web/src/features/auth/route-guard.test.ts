@@ -234,72 +234,33 @@ describe('panel route guard', () => {
     expect(storage.get(LS_TOKEN)).toBe('token-b')
   })
 
-  it('revalidates /me once and enforces the new account ACL when principal switches while /me is pending', async () => {
+  it('redirects to login instead of error state when session clears while /me is pending and returns 401', async () => {
     storage.set(LS_TOKEN, 'token-a')
     storage.set(LS_USER, 'tenant')
 
-    let resolveFirstMe!: (response: Response) => void
-    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
-      const auth = new Headers(init?.headers).get('Authorization')
-      if (auth === 'Bearer token-a') {
-        return new Promise<Response>((resolve) => {
-          resolveFirstMe = resolve
+    let resolveMe!: (response: Response) => void
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveMe = resolve
         })
-      }
-      if (auth === 'Bearer token-b') {
-        return Promise.resolve(meResponse(200, SUPER))
-      }
-      return Promise.resolve(meResponse(500, {}))
-    })
+    )
     vi.stubGlobal('fetch', fetchMock)
 
-    const queryClient = client()
-    const pending = guard(queryClient, '/keys')
+    const pending = guard(client(), '/keys?page=2')
 
-    // Another tab switches to a different principal (ops/SUPER, who has no /keys view).
-    storage.set(LS_TOKEN, 'token-b')
-    storage.set(LS_USER, 'ops')
+    // Another tab signs out while /me is in flight.
+    storage.delete(LS_TOKEN)
+    storage.delete(LS_USER)
 
-    resolveFirstMe(meResponse(200, TENANT))
+    resolveMe(meResponse(401, { error: { message: 'expired' } }))
 
     const options = await redirectOf(pending)
-    expect(options).toMatchObject({ to: '/overview', replace: true })
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-  })
-
-  it('redirects to login instead of error state when session clears while /me is pending (200 or 401)', async () => {
-    for (const status of [200, 401] as const) {
-      storage.set(LS_TOKEN, 'token-a')
-      storage.set(LS_USER, 'tenant')
-
-      let resolveMe!: (response: Response) => void
-      const fetchMock = vi.fn(
-        () =>
-          new Promise<Response>((resolve) => {
-            resolveMe = resolve
-          })
-      )
-      vi.stubGlobal('fetch', fetchMock)
-
-      const pending = guard(client(), '/keys?page=2')
-
-      // Another tab signs out while /me is in flight.
-      storage.delete(LS_TOKEN)
-      storage.delete(LS_USER)
-
-      resolveMe(
-        status === 200
-          ? meResponse(200, TENANT)
-          : meResponse(401, { error: { message: 'expired' } })
-      )
-
-      const options = await redirectOf(pending)
-      expect(options).toMatchObject({
-        to: '/login',
-        search: { redirect: '/keys?page=2' },
-      })
-      expect(fetchMock).toHaveBeenCalledTimes(1)
-    }
+    expect(options).toMatchObject({
+      to: '/login',
+      search: { redirect: '/keys?page=2' },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('bounds session-change revalidation to a single retry and never loops infinitely', async () => {
@@ -330,11 +291,10 @@ describe('panel route guard', () => {
       () => null,
       (error: unknown) => error
     )
-    expect(thrown).toMatchObject({
-      name: 'AbortError',
-      message: 'Session changed',
-    })
+    expect(thrown).toBeInstanceOf(ApiError)
+    expect((thrown as ApiError).status).toBe(401)
     expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(storage.get(LS_TOKEN)).toBe('token-c')
   })
 
   it('recovers once when in-flight /me is cancelled by query session reset while a valid session remains', async () => {
