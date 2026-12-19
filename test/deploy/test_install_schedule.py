@@ -566,6 +566,54 @@ docker() {
             self.assertEqual(res_fail.returncode, 1)
             self.assertNotIn("已更新到", res_fail.stdout)
 
+    def test_fetch_release_files_and_sync_crag_protocol_spec_align_to_21348(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mock = r'''
+fetch_file() {
+  local tag="$1" rel="$2" dest="$3"
+  if [ "$rel" = "config/claude-code-spec.json" ]; then
+    printf '{"schema_version":1,"claude_version":"2.1.348","spec_revision":"2026-12-19.2"}\n' > "$dest"
+  else
+    printf 'upstream %s %s\n' "$tag" "$rel" > "$dest"
+  fi
+}
+'''
+            res_fetch = run_installer(
+                'INSTALL_DIR="$TEST_ROOT"; HOST_ARCH=amd64; fetch_release_files v2.0.234',
+                mock=mock,
+                extra_env={"TEST_ROOT": str(root)},
+            )
+            self.assertEqual(res_fetch.returncode, 0, res_fetch.stderr)
+            self.assertTrue((root / "config" / "claude-code-spec.json").is_file())
+
+            # 1. Fresh install writes Tier-2 protocol-spec.json at 2.1.348.
+            res_fresh = run_installer(
+                'INSTALL_DIR="$TEST_ROOT"; sync_crag_protocol_spec',
+                extra_env={"TEST_ROOT": str(root)},
+            )
+            self.assertEqual(res_fresh.returncode, 0, res_fresh.stderr)
+            proto_spec = root / "share" / "crag" / "kernels" / "v2" / "protocol-spec.json"
+            self.assertIn('"2.1.348"', proto_spec.read_text())
+
+            # 2. Upgrade overwrites a stale 2.1.337 Tier-2 protocol-spec.json with 2.1.348.
+            proto_spec.write_text('{"schema_version":1,"claude_version":"2.1.337"}\n')
+            res_upgrade = run_installer(
+                'INSTALL_DIR="$TEST_ROOT"; sync_crag_protocol_spec',
+                extra_env={"TEST_ROOT": str(root)},
+            )
+            self.assertEqual(res_upgrade.returncode, 0, res_upgrade.stderr)
+            self.assertIn('"2.1.348"', proto_spec.read_text())
+
+            # 3. Monotonic guard: a strictly newer cloud spec (2.1.360) is never downgraded.
+            proto_spec.write_text('{"schema_version":1,"claude_version":"2.1.360"}\n')
+            res_keep = run_installer(
+                'INSTALL_DIR="$TEST_ROOT"; sync_crag_protocol_spec',
+                extra_env={"TEST_ROOT": str(root)},
+            )
+            self.assertEqual(res_keep.returncode, 0, res_keep.stderr)
+            self.assertIn('"2.1.360"', proto_spec.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

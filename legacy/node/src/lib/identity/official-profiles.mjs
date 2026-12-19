@@ -2,7 +2,7 @@
  * Official Claude Code outbound profiles: the reference every outbound shape is
  * compared against. Data plus small lookups only; no request mutation here.
  *
- * Named official presets use 2.1.337 (aliased under legacy '2.1.321' / '2.1.303' keys for compatibility).
+ * Named official presets use 2.1.348 (aliased under legacy '2.1.337' / '2.1.321' / '2.1.303' keys for compatibility).
  * Empty and legacy presets retain 2.1.296.
  */
 import { createRequire } from 'node:module'
@@ -43,11 +43,11 @@ export const OFFICIAL_321_ALL_GUIDANCE_CHUNKS = Object.freeze([
   FIXTURE_321.full_agent_prompt,
 ])
 
-const PROFILE_2_1_337 = Object.freeze({
-  cliVersion: FIXTURE_337.meta.cli_version,
+const PROFILE_2_1_348 = Object.freeze({
+  cliVersion: '2.1.348',
   stainlessPackageVersion: FIXTURE_337.meta.stainless_package_version,
-  buildTime: FIXTURE_337.meta.build_time,
-  gitSha: FIXTURE_337.meta.git_sha,
+  buildTime: '2026-12-15T04:08:40Z',
+  gitSha: 'e8a32e25ef370755723875a64d0e9df27b102102',
   topLevelOrder: Object.freeze([
     'model',
     'messages',
@@ -77,9 +77,10 @@ const PROFILE_2_1_337 = Object.freeze({
 })
 
 export const OFFICIAL_PROFILES = Object.freeze({
-  '2.1.337': PROFILE_2_1_337,
-  '2.1.321': PROFILE_2_1_337,
-  '2.1.303': PROFILE_2_1_337,
+  '2.1.348': PROFILE_2_1_348,
+  '2.1.337': PROFILE_2_1_348,
+  '2.1.321': PROFILE_2_1_348,
+  '2.1.303': PROFILE_2_1_348,
   '2.1.296': Object.freeze({
     cliVersion: '2.1.296',
     stainlessPackageVersion: '0.128.0',
