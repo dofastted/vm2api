@@ -8,9 +8,37 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { runFetchPayload } from '../../../../scripts/fetch-payload.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
 const execFileAsync = promisify(execFile)
+
+test('CRAG ARM64 resolves only its pinned archive and flat files from the component release', async (t) => {
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-arm64-'))
+  t.after(() => fs.rmSync(dest, { recursive: true, force: true }))
+  const manifest = path.join(dest, 'payload.json')
+  const args = ['--manifest', manifest, '--dest', dest, '--skip-os', '--crag-arch', 'arm64']
+  const doc = JSON.parse(fs.readFileSync(path.join(root, 'deploy/payload.json')))
+  doc.files = doc.files.filter((f) => f.asset.startsWith('crag-v2-') && f.asset.includes('amd64'))
+  fs.writeFileSync(manifest, JSON.stringify(doc))
+  const seen = []
+  const fetchImpl = async (url) => {
+    seen.push(url)
+    return new Response('test')
+  }
+  await assert.rejects(runFetchPayload(args, { fetchImpl }), /crag-v2-licensed-arm64/)
+  assert.equal(seen.length, 0)
+  const arm = doc.files.map((file) => ({
+    path: file.path.replace('amd64', 'arm64'),
+    asset: file.asset.replace('amd64', 'arm64'),
+    size: 4,
+    sha256: crypto.createHash('sha256').update('test').digest('hex'),
+  }))
+  doc.files.push(...arm)
+  fs.writeFileSync(manifest, JSON.stringify(doc))
+  await runFetchPayload(args, { fetchImpl })
+  assert.deepEqual(seen, arm.map((f) => `https://github.com/${doc.repo}/releases/download/${doc.crag_release}/${f.asset}`))
+})
 
 test('installation payload verifies and stages without cc-node', (t) => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'deploy/payload.json'), 'utf8'))

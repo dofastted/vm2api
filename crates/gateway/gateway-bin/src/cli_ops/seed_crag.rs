@@ -15,8 +15,7 @@ use uuid::Uuid;
 use vm2_crag::fsx::resolve;
 use vm2_crag::kernel_catalog::CRAG_PINNED_RELEASES;
 use vm2_crag::package::{
-    DigestCache, PackageEnv, VerifyOpts, docker_platform_arch, normalize_crag_arch,
-    resolve_manifest_claude_path, verify_crag_v2_tree,
+    DigestCache, PackageEnv, VerifyOpts, resolve_manifest_claude_path, verify_crag_v2_tree,
 };
 use vm2_crag::shared_store::{
     StoreSyncOptions, StoreSyncOutcome, shared_store_crag_would_change, sync_shared_store_crag,
@@ -24,7 +23,6 @@ use vm2_crag::shared_store::{
 use vm2_panel::handlers::release::{compare_semver, normalize_version};
 
 const MAX_CACHED_RELEASES: usize = 6;
-const CRAG_V2_RELEASE_ASSET: &str = "crag-v2-linux-amd64.tar.gz";
 
 pub fn run(args: &[String]) -> i32 {
     let raw_root = args
@@ -46,7 +44,11 @@ pub fn run(args: &[String]) -> i32 {
     let root = resolve(Path::new(&raw_root));
     let image_root = resolve(Path::new(&raw_image_root));
 
-    match seed_crag_factory(&root, &image_root, &crag_v2_arch()) {
+    match seed_crag_factory(
+        &root,
+        &image_root,
+        &PackageEnv::from_process(root.clone()).target_arch(),
+    ) {
         Ok(result) => {
             println!("{result}");
             0
@@ -56,15 +58,6 @@ pub fn run(args: &[String]) -> i32 {
             1
         }
     }
-}
-
-fn crag_v2_arch() -> String {
-    let ddp = std::env::var("DOCKER_DEFAULT_PLATFORM").unwrap_or_default();
-    let slot_arch = docker_platform_arch(&ddp);
-    if !slot_arch.is_empty() {
-        return slot_arch;
-    }
-    normalize_crag_arch(std::env::consts::ARCH)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -301,7 +294,10 @@ fn infer_image_release(
         obj.insert("tag".into(), Value::String(format!("v{version}")));
         obj.insert("version".into(), Value::String(version));
     }
-    obj.insert("asset".into(), Value::String(CRAG_V2_RELEASE_ASSET.into()));
+    obj.insert(
+        "asset".into(),
+        json!(format!("crag-v2-licensed-{arch}.tar.gz")),
+    );
     if !payload_tag.is_empty() {
         obj.insert("payload_tag".into(), Value::String(payload_tag));
     }
@@ -502,7 +498,7 @@ fn non_empty_opt(s: &str) -> Option<String> {
 // Main `seedCragFactory(root, imageRoot, { arch })` entry
 
 pub fn seed_crag_factory(root: &Path, image_root: &Path, arch: &str) -> Result<Value, String> {
-    if arch != "amd64" {
+    if !matches!(arch, "amd64" | "arm64") {
         return Ok(json!({
             "ok": true,
             "seeded": false,
@@ -530,6 +526,16 @@ pub fn seed_crag_factory(root: &Path, image_root: &Path, arch: &str) -> Result<V
     let destination = base.join(arch);
     let image_pkg = image_root.join("kernels/v2").join(arch);
     let pointer = read_pointer(&base, arch);
+    if arch == "arm64" && !image_pkg.exists() {
+        if !destination.exists() && !pointer.exists {
+            eprintln!(
+                "CRAG: missing crag-v2-licensed-arm64.tar.gz; select a release with a native Linux ARM64 package in /wrap"
+            );
+        }
+        return Ok(
+            json!({"ok":true, "seeded":false, "changed":false, "reason":"image_package_missing"}),
+        );
+    }
     let digests = DigestCache::default();
 
     if !destination.exists() && !pointer.exists {

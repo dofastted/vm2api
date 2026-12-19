@@ -380,12 +380,14 @@ pub fn materialize_crag_v2(
             if arch != "amd64" && env.package_root("amd64").ok().flatten().is_some() {
                 return fail(
                     "crag_v2_arch_mismatch",
-                    format!("CRAG v2 arch amd64 does not match {arch}"),
+                    format!(
+                        "CRAG v2 arch amd64 does not match {arch}. Select crag-v2-licensed-{arch}.tar.gz in /wrap"
+                    ),
                 );
             }
             return fail(
                 "crag_v2_package_missing",
-                "CRAG v2 package missing (share/crag/kernels/v2/<arch> or KIN_CRAG_V2_ROOT)",
+                format!("CRAG v2 package missing. Select crag-v2-licensed-{arch}.tar.gz in /wrap"),
             );
         }
         Ok(Some(s)) => s,

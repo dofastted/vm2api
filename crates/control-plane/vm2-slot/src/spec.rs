@@ -42,10 +42,9 @@ use crate::kind::{
     str_or_empty, trimmed,
 };
 use crate::naming::{
-    CRAG_HOST_MOUNT, container_name, crag_subscription_public_dir, display_name,
-    guest_machine_id_path, image_for_kernel, is_local_egress_proxy, is_shared_mode_vm,
-    kvm_image_for_kernel, os_spec, pinned_kvm_image, slot_guest_bin_dir, slot_network_for_vm,
-    slot_paths,
+    CRAG_HOST_MOUNT, container_name, crag_subscription_public_dir, display_name, docker_slot_image,
+    guest_machine_id_path, is_local_egress_proxy, is_shared_mode_vm, kvm_image_for_kernel, os_spec,
+    pinned_kvm_image, slot_guest_bin_dir, slot_network_for_vm, slot_paths,
 };
 use crate::owner::{runtime_user, socks_uid_for};
 
@@ -802,7 +801,7 @@ pub fn start_image(vm: &JsValue, env: &SlotEnv) -> ImageChoice {
     let image = if crate::kind::is_kvm_runtime(vm) {
         kvm_image_for_kernel(&kernel, env)
     } else {
-        image_for_kernel(&kernel, env)
+        docker_slot_image(vm, &JsValue::Null, env)
     };
     ImageChoice {
         image,
@@ -1108,6 +1107,12 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     }
     a.push(RunArg::CapDrop("ALL".into()));
     a.extend(label_args(&id, &kernel, false));
+    if crate::naming::native_arm_crag(vm, routing) {
+        a.push(RunArg::Label {
+            key: "kin.vm.platform".into(),
+            value: "linux/arm64".into(),
+        });
+    }
     if is_codex_vm(vm) {
         a.push(RunArg::Label {
             key: "kin.vm.role".into(),

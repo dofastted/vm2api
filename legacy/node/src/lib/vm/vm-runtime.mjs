@@ -202,15 +202,25 @@ export function kernelForIndex(i) {
   return pool[(Number(i) - 1) % pool.length]
 }
 
+function dockerGuestImage(kernel, nativeCrag) {
+  return nativeCrag ? `${imageForKernel(kernel)}-arm64` : imageForKernel(kernel)
+}
+
+function guestPlatform(nativeCrag) {
+  if (nativeCrag) return ['--platform', 'linux/arm64']
+  return process.platform === 'linux' && process.arch === 'arm64' ? ['--platform', 'linux/amd64'] : []
+}
+
 /**
  * Runner tags are mutable: re-pull before creating a container so runner fixes reach
  * hosts that cached an older tag. Unreachable registry falls back to the local image,
  * then to the in-repo Dockerfile.
  */
-export async function ensureSlotImage(kernel, { run = shAsync, projectRoot, runtime } = {}) {
+export async function ensureSlotImage(kernel, { run = shAsync, projectRoot, runtime, nativeCrag = false } = {}) {
   const kvm = runtime === 'kvm' || runtime === RUNTIME_KVM
-  const image = kvm ? kvmImageForKernel(kernel) : imageForKernel(kernel)
-  if ((await run(['docker', 'pull', image], { timeout: 300_000 })).ok) return { ok: true, action: 'pulled', image }
+  const platform = guestPlatform(nativeCrag)
+  const image = kvm ? kvmImageForKernel(kernel) : dockerGuestImage(kernel, nativeCrag)
+  if ((await run(['docker', 'pull', ...platform, image], { timeout: 300_000 })).ok) return { ok: true, action: 'pulled', image }
   if ((await run(['docker', 'image', 'inspect', image], { timeout: 10_000 })).ok)
     return { ok: true, action: 'present', image }
   if (kvm) {
@@ -219,7 +229,7 @@ export async function ensureSlotImage(kernel, { run = shAsync, projectRoot, runt
       return { ok: false, error: `guest image ${image} not available and no build context at ${dir}` }
     }
     const cloud = (OS_CATALOG[kernel] || OS_CATALOG['ubuntu-24.04']).kvm?.cloud_image || ''
-    const built = await run(['docker', 'build', '-t', image, '--build-arg', `CLOUD_IMAGE_URL=${cloud}`, dir], {
+    const built = await run(['docker', 'build', ...platform, '-t', image, '--build-arg', `CLOUD_IMAGE_URL=${cloud}`, dir], {
       timeout: 900_000,
     })
     if (!built.ok) return { ok: false, error: built.stderr || `docker build ${image} failed` }
@@ -229,7 +239,7 @@ export async function ensureSlotImage(kernel, { run = shAsync, projectRoot, runt
   if (!fs.existsSync(path.join(dir, 'Dockerfile'))) {
     return { ok: false, error: `guest image ${image} not available and no build context at ${dir}` }
   }
-  const built = await run(['docker', 'build', '-t', image, dir], { timeout: 900_000 })
+  const built = await run(['docker', 'build', ...platform, '-t', image, dir], { timeout: 900_000 })
   if (!built.ok) return { ok: false, error: built.stderr || `docker build ${image} failed` }
   return { ok: true, action: 'built', image }
 }
@@ -385,7 +395,8 @@ export function slotContainerImageMismatch(existing, vm, { run = sh } = {}) {
   const kvm = isKvmRuntime(vm)
   if (kvm && /^sha256:[a-f0-9]{64}$/.test(String(vm.machine?.kvm_image_id || ''))) return false
   const kernel = vm.kernel && OS_CATALOG[vm.kernel] ? vm.kernel : 'ubuntu-24.04'
-  const targetImage = kvm ? kvmImageForKernel(kernel) : imageForKernel(kernel)
+  const nativeCrag = process.platform === 'linux' && process.arch === 'arm64' && !vm.node_id && resolveKernelDataplane(vm) === 'crag'
+  const targetImage = kvm ? kvmImageForKernel(kernel) : dockerGuestImage(kernel, nativeCrag)
   const targetImageId = resolveLocalImageId(targetImage, { run })
   return !!(targetImageId && existing.imageId && existing.imageId !== targetImageId)
 }
@@ -2008,7 +2019,11 @@ async function startVmRuntimeAdmitted(
     kvm && !vm.node_id && /^sha256:[a-f0-9]{64}$/.test(String(vm.machine?.kvm_image_id || ''))
       ? vm.machine.kvm_image_id
       : null
-  const image = pinnedKvmImage || (kvm ? kvmImageForKernel(kernel) : imageForKernel(kernel))
+  const nativeCrag = !kvm && !vm.node_id && dataplane === 'crag' && process.platform === 'linux' && process.arch === 'arm64'
+  if (nativeCrag && kernel === 'archlinux') {
+    return { ok: false, code: 'slot_image_missing', error: 'Arch Linux 缺少 ARM64 镜像，请选择 Debian 或 Ubuntu' }
+  }
+  const image = pinnedKvmImage || (kvm ? kvmImageForKernel(kernel) : dockerGuestImage(kernel, nativeCrag))
   const home = path.join(projectRoot, 'vms', vm.id, 'cli-home')
   fs.mkdirSync(home, { recursive: true })
   try {
@@ -2039,6 +2054,7 @@ async function startVmRuntimeAdmitted(
   const paths = workerPaths(projectRoot, vm.id, vm)
   let replace =
     recreate ||
+    (nativeCrag && existing && existing.image !== image) ||
     existing?.restarting ||
     (existing?.running && !slotKernelAlive(existing, paths, vm)) ||
     codexContainerStale(existing, vm) ||
@@ -2189,7 +2205,7 @@ async function startVmRuntimeAdmitted(
     if (!sh(['docker', 'image', 'inspect', pinnedKvmImage], { timeout: 15_000 }).ok)
       return { ok: false, code: 'kvm_pinned_image_missing', error: '槽位锁定的基础镜像不存在' }
   } else {
-    const img = await ensureSlotImage(kernel, { projectRoot, runtime: runtimeKind(vm) })
+    const img = await ensureSlotImage(kernel, { projectRoot, runtime: runtimeKind(vm), nativeCrag })
     if (!img.ok) return img
   }
 
@@ -2277,6 +2293,7 @@ async function startVmRuntimeAdmitted(
     args = [
       'docker',
       'run',
+      ...guestPlatform(nativeCrag),
       '-d',
       '--name',
       name,

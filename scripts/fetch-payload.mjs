@@ -11,6 +11,7 @@
  *   node scripts/fetch-payload.mjs --check [--crag-debian13 [--if-pinned] | --skip-os]
  *   node scripts/fetch-payload.mjs --stage DIR [--crag-debian13 [--if-pinned] | --skip-os]
  *   node scripts/fetch-payload.mjs --pin TAG
+ *   node scripts/fetch-payload.mjs --pin-crag-arm64 STAGE1_OUTPUT_DIR
  *   node scripts/fetch-payload.mjs --pin-crag-debian13 TAG
  *   node scripts/fetch-payload.mjs --pin-crag-debian13-custom-kernel TAG
  *
@@ -174,6 +175,63 @@ function matches(buf, file) {
   return buf !== null && buf.length === file.size && sha256(buf) === file.sha256
 }
 
+function pinArmCrag(manifest, dir) {
+  const prefix = 'crag-v2-arm64-'
+  const version = manifest.crag_release?.match(/-crag-(6\.\d+\.\d+)$/)?.[1]
+  if (!version) throw new Error('Set crag_release to the matching CRAG 6.x release first')
+  const checksums = new Map(fs.readFileSync(path.join(dir, 'SHA256SUMS-arm64'), 'utf8').trim().split('\n')
+    .map((line) => line.split('  ').reverse()))
+  const tree = 'share/crag/kernels/v2/arm64/'
+  const archive = 'crag-v2-licensed-arm64.tar.gz'
+  function pin(asset, target) {
+    const bytes = fs.readFileSync(path.join(dir, asset))
+    const digest = sha256(bytes)
+    if (!bytes.length || checksums.get(asset) !== digest) throw new Error(`SHA256SUMS-arm64 mismatch: ${asset}`)
+    return { path: target, asset, size: bytes.length, sha256: digest }
+  }
+  const metadata = pin(`${prefix}v${version}-manifest.json`, `${tree}manifest.json`)
+  const pkg = JSON.parse(fs.readFileSync(path.join(dir, metadata.asset), 'utf8'))
+  if (pkg.family !== 'crag' || pkg.version !== 'v2' || pkg.kernel_generation !== 6 ||
+      pkg.arch !== 'arm64' || pkg.target !== 'aarch64-unknown-linux-gnu' || pkg.elf?.machine !== 183 ||
+      pkg.software_version !== version || pkg.runtime !== 'native' || pkg.encrypted !== true ||
+      pkg.officialClaude?.elf?.machine !== 183 || !pkg.officialClaude.bundled ||
+      !/^\d+\.\d+\.\d+$/.test(pkg.officialClaude.version) ||
+      pkg.officialClaude.path !== `claude-code-${pkg.officialClaude.version}/claude` ||
+      pkg.officialClaude.sha256 !== pkg.sha256[pkg.officialClaude.path] ||
+      pkg.payload.ciphertext_sha256 !== pkg.sha256['crag-v2.payload.enc'] ||
+      pkg.authorization.public_key_id !== manifest.crag_authorization.issuer_public_key_id ||
+      pkg.payload.key_id !== manifest.crag_authorization.payload_key_id) {
+    throw new Error('CRAG ARM64 manifest does not match the Linux release or issuer')
+  }
+  const members = ['crag-v2', 'crag-v2.payload.enc', 'LICENSES.txt', 'crag-license-public.pem',
+    'kernel.json.example', 'unpack-note.md', pkg.officialClaude.path, `claude-code-${pkg.officialClaude.version}/LICENSE.md`]
+  if (Object.keys(pkg.sha256).length !== members.length) throw new Error('Unexpected CRAG package members')
+  const pins = members.map((member) => {
+    const revision = ['crag-v2', 'crag-v2.payload.enc'].includes(member) ? `v${version}-` : ''
+    const file = pin(`${prefix}${revision}${member.replace('/', '-')}`, tree + member)
+    if (file.sha256 !== pkg.sha256[member]) throw new Error(`CRAG manifest mismatch: ${member}`)
+    return file
+  })
+  manifest.files = manifest.files.filter((f) => !f.path.startsWith(tree) && f.asset !== archive)
+  manifest.files.push(...pins, metadata, pin(archive, `dist/${archive}`))
+}
+
+function cragFiles(files, arch, optional) {
+  if (!['amd64', 'arm64', 'all'].includes(arch)) throw new Error(`Unsupported CRAG architecture: ${arch}`)
+  if (arch === 'all') return files
+  const selected = files.filter((file) => {
+    const target = /^share\/crag\/kernels\/v2\/(amd64|arm64)\//.exec(file.path)?.[1] ||
+      /^dist\/crag-v2-licensed-(amd64|arm64)\.tar\.gz$/.exec(file.path)?.[1]
+    return !target || target === arch
+  })
+  if (arch === 'arm64' && !selected.some((f) => f.asset === 'crag-v2-licensed-arm64.tar.gz')) {
+    const message = 'Missing crag-v2-licensed-arm64.tar.gz. Select a CRAG release with a native Linux ARM64 package.'
+    if (!optional || selected.some((f) => f.path.startsWith('share/crag/kernels/v2/arm64/'))) throw new Error(message)
+    console.warn(message)
+  }
+  return selected
+}
+
 export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl = globalThis.fetch } = {}) {
   const { values: opts } = parseArgs({
     args: argv,
@@ -183,6 +241,8 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
       check: { type: 'boolean', default: false },
       stage: { type: 'string' },
       pin: { type: 'string' },
+      'crag-arch': { type: 'string' },
+      'pin-crag-arm64': { type: 'string' },
       'pin-crag-debian13': { type: 'string' },
       'pin-crag-debian13-custom-kernel': { type: 'string' },
       'crag-debian13': { type: 'boolean', default: false },
@@ -192,6 +252,11 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
   })
 
   const manifest = JSON.parse(fs.readFileSync(opts.manifest, 'utf8'))
+  if (opts['pin-crag-arm64']) {
+    pinArmCrag(manifest, opts['pin-crag-arm64'])
+    fs.writeFileSync(opts.manifest, `${JSON.stringify(manifest, null, 2)}\n`)
+    return
+  }
   const pinCragDebian13 = opts['pin-crag-debian13']
   const pinCragCustomKernel = opts['pin-crag-debian13-custom-kernel']
   const onlyCragDebian13 = opts['crag-debian13'] === true
@@ -262,10 +327,11 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
     }
     throw new Error('crag_debian13_release is not pinned in payload manifest')
   }
-  const coreFiles = (manifest.files || []).map((file) => ({
+  const arch = opts['crag-arch'] || (process.platform === 'linux' && process.arch === 'arm64' ? 'arm64' : 'amd64')
+  const coreFiles = cragFiles(manifest.files || [], onlyCragDebian13 || opts.pin ? 'all' : arch, opts['if-pinned']).map((file) => ({
     ...file,
     release:
-      file.path.startsWith('share/crag/') || file.path === 'dist/crag-v2-licensed-amd64.tar.gz'
+      file.path.startsWith('share/crag/') || /^dist\/crag-v2-licensed-(amd64|arm64)\.tar\.gz$/.test(file.path)
         ? manifest.crag_release || manifest.release
         : manifest.release,
     mode: 0o755,

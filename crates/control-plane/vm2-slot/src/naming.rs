@@ -262,9 +262,24 @@ pub fn slot_start_image(vm: &JsValue, env: &SlotEnv) -> String {
         if is_kvm_runtime(vm) {
             kvm_image_for_kernel(&kernel, env)
         } else {
-            image_for_kernel(&kernel, env)
+            docker_slot_image(vm, &JsValue::Null, env)
         }
     })
+}
+
+pub fn native_arm_crag(vm: &JsValue, routing: &JsValue) -> bool {
+    cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && !vm.get("node_id").is_some_and(JsValue::truthy)
+        && !is_kvm_runtime(vm)
+        && crate::engine::resolve_kernel_dataplane(vm, routing) == Some("crag")
+}
+
+pub fn docker_slot_image(vm: &JsValue, routing: &JsValue, env: &SlotEnv) -> String {
+    let mut image = image_for_kernel(&str_or_empty(vm.get("kernel")), env);
+    if native_arm_crag(vm, routing) {
+        image.push_str("-arm64");
+    }
+    image
 }
 
 /// `slotContainerImageMismatch` decision given the resolved ids (callers:

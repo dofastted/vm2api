@@ -17,6 +17,7 @@ import path from 'node:path'
 import { kernelBinPath } from '../transport/rust-kernel-supervisor.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
+import { cragIssuerPin } from '../admin/artifact-grant.mjs'
 import { nativeCliForVm, NATIVE_CLI_FILES } from './native-cli.mjs'
 import {
   CRAG_CLAUDE_DIR_RE,
@@ -111,6 +112,7 @@ export function cragV2Arch({
   platform = process.platform,
   dockerDefaultPlatform = process.env.DOCKER_DEFAULT_PLATFORM,
 } = {}) {
+  if (platform === 'linux' && normalizeCragArch(arch) === 'arm64') return 'arm64'
   const slotArch = dockerPlatformArch(dockerDefaultPlatform, platform)
   if (slotArch) return slotArch
   return normalizeCragArch(arch)
@@ -157,6 +159,10 @@ export function cragSlotArch(projectRoot, vm, options = {}) {
   if (!vm) return cragTargetArch(projectRoot, options)
   if (vm.node_platform === 'darwin') return 'darwin'
   const explicit = normalizeCragArch(vm.runtime?.arch || vm.node_arch || vm.arch)
+  if ((options.platform ?? process.platform) === 'linux' && normalizeCragArch(options.arch ?? process.arch) === 'arm64') {
+    if (clusterDockerSlot(vm) || isKvmRuntime(vm)) return explicit || 'amd64'
+    return 'arm64'
+  }
   if (explicit) return explicit
   const platformArch = dockerPlatformArch(options.dockerDefaultPlatform, options.platform)
   if (platformArch) return platformArch
@@ -170,6 +176,9 @@ export function cragSlotArch(projectRoot, vm, options = {}) {
 
 /** Runtime architecture targeted by this installation's CRAG cache/pull operations. */
 export function cragTargetArch(projectRoot = '', options = {}) {
+  if ((options.platform ?? process.platform) === 'linux' && normalizeCragArch(options.arch ?? process.arch) === 'arm64') {
+    return 'arm64'
+  }
   const platformArch = dockerPlatformArch(options.dockerDefaultPlatform, options.platform)
   if (platformArch) return platformArch
   const hostArch = normalizeCragArch(options.arch ?? process.arch)
@@ -255,9 +264,7 @@ export function matchesCragIssuer(projectRoot, issuerId, pem, arch = cragTargetA
   }
   try {
     const release = JSON.parse(fs.readFileSync(path.join(projectRoot, 'deploy/payload.json'), 'utf8'))
-    const relative = `share/crag/kernels/v2/${arch}/crag-license-public.pem`
-    const pins = release.files.filter((file) => file?.path === relative)
-    return pins.length === 1 && pins[0].sha256 === crypto.createHash('sha256').update(pem).digest('hex')
+    return cragIssuerPin(release, arch) === crypto.createHash('sha256').update(pem).digest('hex')
   } catch {
     return false
   }
@@ -515,6 +522,12 @@ export function verifyCragV2Tree(
       code: 'crag_v2_arch_mismatch',
       error: `CRAG v2 arch ${manifest.arch} does not match ${targetArch}`,
     }
+  }
+  if (
+    targetArch === 'arm64' && manifest.kernel_generation === 6 &&
+    (manifest.target !== 'aarch64-unknown-linux-gnu' || manifest.elf?.machine !== 183 || manifest.officialClaude?.elf?.machine !== 183)
+  ) {
+    return { ok: false, code: 'crag_v2_arch_mismatch', error: 'CRAG 6 requires Linux ARM64 binaries' }
   }
   if (manifest.encrypted !== true || manifest.runtime !== 'native' || manifest.entrypoint !== CRAG_V2_ENTRY) {
     return {
@@ -1792,7 +1805,7 @@ function missingCragPackageResult(projectRoot, slotArch) {
         return {
           ok: false,
           code: 'crag_v2_arch_mismatch',
-          error: `CRAG v2 arch amd64 does not match ${slotArch}`,
+          error: `CRAG v2 arch amd64 does not match ${slotArch}. Select crag-v2-licensed-${slotArch}.tar.gz in /wrap`,
         }
       }
     } catch {}
@@ -1800,7 +1813,7 @@ function missingCragPackageResult(projectRoot, slotArch) {
   return {
     ok: false,
     code: 'crag_v2_package_missing',
-    error: 'CRAG v2 package missing (share/crag/kernels/v2/<arch> or KIN_CRAG_V2_ROOT)',
+    error: `CRAG v2 package missing. Select crag-v2-licensed-${slotArch}.tar.gz in /wrap`,
   }
 }
 

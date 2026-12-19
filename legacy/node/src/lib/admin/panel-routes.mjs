@@ -5505,7 +5505,7 @@ export function createPanelHandler(ctx) {
           panel.ok({
             vm: normalizeVmConfig(ctx.routingConfig?.vm),
             kvm,
-            crag_supported: process.platform === 'linux' && cragTargetArch(cfg.paths.project) === 'amd64',
+            crag_supported: process.platform === 'linux' && ['amd64', 'arm64'].includes(cragTargetArch(cfg.paths.project)),
             crag_debian13_kvm_ready: Boolean(kvm?.ok && hasCragDebian13ErofsAssets(cfg.paths.project)),
             ...afoBackendModeStore.getView(),
           }),
@@ -9132,7 +9132,7 @@ export function createPanelHandler(ctx) {
         const placementPolicy = normalizeAutoPlacement(ctx.routingConfig?.cluster?.auto_placement)
         const wanted = requestedPlacement(body, placementPolicy)
         const exitPinsHost = typeof body.proxy_id === 'string' && isLocalEgressId(body.proxy_id.trim())
-        const localCragSupported = process.platform === 'linux' && cragTargetArch(cfg.paths.project) === 'amd64'
+        const localCragSupported = process.platform === 'linux' && ['amd64', 'arm64'].includes(cragTargetArch(cfg.paths.project))
         const cragCapableNodes = new Set()
         if (
           !hostCodexCreate &&
@@ -9222,7 +9222,7 @@ export function createPanelHandler(ctx) {
         }
         const cragSupported = nodeId ? cragCapableNodes.has(nodeId) : localCragSupported
         if (selectedCrag && !cragSupported) return unsupportedCrag()
-        const preinstallBoth = !codexCreate && cragSupported
+        const preinstallBoth = !codexCreate && cragSupported && (Boolean(nodeId) || selectedCrag || process.arch !== 'arm64')
         // An explicit exit (e.g. local egress for a node: that VPS's own route) replaces auto-allocation.
         let pickedProxyId = typeof body.proxy_id === 'string' ? body.proxy_id.trim() : ''
         if (pickedProxyId && isLocalEgressId(pickedProxyId)) {

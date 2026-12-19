@@ -26,7 +26,15 @@ pub const DEFAULT_ARTIFACT_BROKER_URL: &str = "https://dl.vm2api.org";
 pub const DEFAULT_GEMINI_AUTHORITY_URL: &str = "https://www.vm2api.org/gemini";
 
 pub const PRODUCTS: &[&str] = &["crag", "craggemini"];
-pub const CRAG_REQUIRED_ASSETS: &[&str] = &["crag-v2-licensed-amd64.tar.gz"];
+pub const CRAG_REQUIRED_ASSETS: &[&str] = &[crate::release_kernel::CRAG_V2_RELEASE_ASSET];
+
+fn artifact_arch(product: &str) -> &'static str {
+    if product == "crag" && crate::release_kernel::NATIVE_ARM64 {
+        "linux-arm64"
+    } else {
+        "linux-amd64"
+    }
+}
 pub const CRAG_OPTIONAL_ASSETS: &[&str] = &["manifest.json"];
 pub const CRAGGEMINI_REQUIRED_ASSETS: &[&str] = &[
     "craggemini",
@@ -119,7 +127,7 @@ pub fn is_valid_product(product: &str) -> bool {
 
 pub fn is_valid_asset(product: &str, asset: &str) -> bool {
     match product {
-        "crag" => asset == "crag-v2-licensed-amd64.tar.gz" || asset == "manifest.json",
+        "crag" => asset == crate::release_kernel::CRAG_V2_RELEASE_ASSET || asset == "manifest.json",
         "craggemini" => CRAGGEMINI_REQUIRED_ASSETS.contains(&asset),
         _ => false,
     }
@@ -201,23 +209,16 @@ pub fn read_artifact_issuer(
     }
 
     let pem_sha = if product == "crag" {
+        let (key, arch) = if crate::release_kernel::NATIVE_ARM64 {
+            ("cragDefaultLinuxArm64", "arm64")
+        } else {
+            ("cragDefaultLinuxAmd64", "amd64")
+        };
         descriptor
-            .get("cragDefaultLinuxAmd64")
+            .get(key)
             .and_then(|v| v.get("issuer_public_key_sha256"))
             .and_then(Value::as_str)
-            .or_else(|| {
-                descriptor
-                    .get("files")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| {
-                        arr.iter().find(|f| {
-                            f.get("path").and_then(Value::as_str)
-                                == Some("share/crag/kernels/v2/amd64/crag-license-public.pem")
-                        })
-                    })
-                    .and_then(|f| f.get("sha256"))
-                    .and_then(Value::as_str)
-            })
+            .or_else(|| crate::package::issuer_pin(&descriptor, arch))
     } else {
         descriptor
             .get("geminiPublicKeyPin")
@@ -347,7 +348,7 @@ pub fn validate_artifact_grant_response(
     if v != 1
         || c_product != product
         || c_host != host_id
-        || c_arch != "linux-amd64"
+        || c_arch != artifact_arch(product)
         || !jti_ok
         || iat < 0
         || iat > now_s + 30
@@ -588,7 +589,7 @@ pub async fn get_purchased_artifact_broker(
         "artifact-grant",
         &host_id,
         Some(&cred),
-        json!({ "arch": "linux-amd64" }),
+        json!({ "arch": artifact_arch(product) }),
     )
     .await
     {
@@ -737,8 +738,10 @@ pub async fn list_purchased_artifact_releases(
     let broker = get_purchased_artifact_broker(project_root, data_dir, product, None).await?;
     let fetch = NodeFetch;
     let url = format!(
-        "{}/v1/catalog?product={}&arch=linux-amd64",
-        broker.broker_url, product
+        "{}/v1/catalog?product={}&arch={}",
+        broker.broker_url,
+        product,
+        artifact_arch(product)
     );
     let resp = fetch
         .fetch(FetchRequest {
@@ -803,7 +806,7 @@ pub async fn list_purchased_artifact_releases(
 
     Ok(json!({
         "product": product,
-        "arch": "linux-amd64",
+        "arch": artifact_arch(product),
         "broker_url": broker.broker_url,
         "releases": releases,
     }))
@@ -838,7 +841,7 @@ async fn presign_with_broker(
     }
     let body = serde_json::to_vec(&json!({
         "product": product,
-        "arch": "linux-amd64",
+        "arch": artifact_arch(product),
         "tag": tag,
         "asset": asset,
         "ttl_seconds": ttl,
@@ -962,7 +965,7 @@ pub async fn create_purchased_artifact_bundle_links(
         .unwrap_or(Value::Null);
     Ok(json!({
         "product": product,
-        "arch": "linux-amd64",
+        "arch": artifact_arch(product),
         "tag": tag,
         "expires_at": expires_at,
         "files": files,
@@ -1132,8 +1135,12 @@ async fn download_broker_asset(
     max_bytes: usize,
 ) -> Result<Vec<u8>, ArtifactError> {
     let url = format!(
-        "{}/v1/download/{}/linux-amd64/{}/{}",
-        broker.broker_url, product, tag, asset
+        "{}/v1/download/{}/{}/{}/{}",
+        broker.broker_url,
+        product,
+        artifact_arch(product),
+        tag,
+        asset
     );
     let resp = fetch
         .fetch(FetchRequest {
