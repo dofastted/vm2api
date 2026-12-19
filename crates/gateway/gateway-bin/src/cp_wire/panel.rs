@@ -858,6 +858,13 @@ impl vm2_panel::services::ManagedKeyAuth for DataPlaneManagedKeys {
             return ManagedKeyOutcome::Invalid;
         }
         match self.0.auth.authenticate_api_key(raw).await {
+            Ok(Some(key)) if key.key_mode == gateway_store::KeyMode::ImageOnly => {
+                ManagedKeyOutcome::Rejected {
+                    status: http::StatusCode::FORBIDDEN,
+                    body: serde_json::json!({"ok":false,"error":{"code":"image_only_key_forbidden","message":"Panel access denied"}}),
+                    headers: Vec::new(),
+                }
+            }
             Ok(Some(_)) => ManagedKeyOutcome::Valid,
             Ok(None) | Err(_) => ManagedKeyOutcome::Invalid,
         }

@@ -829,7 +829,7 @@ impl GatewayCache {
                 if self.neg_l1.remove(k).is_some() {
                     removed += 1;
                 }
-                if let Some(hash) = k.strip_prefix("apikey:auth:") {
+                if let Some(hash) = k.strip_prefix(crate::auth::APIKEY_AUTH_PREFIX) {
                     if self.neg_l1.remove(hash).is_some() {
                         removed += 1;
                     }
@@ -1518,7 +1518,7 @@ impl GatewayCache {
         total_bumps = total_bumps.wrapping_add(1);
         self.l1.remove(key);
         self.neg_l1.remove(key);
-        if let Some(hash) = key.strip_prefix("apikey:auth:") {
+        if let Some(hash) = key.strip_prefix(crate::auth::APIKEY_AUTH_PREFIX) {
             self.neg_l1.remove(hash);
         }
         let cleared = self
@@ -2601,7 +2601,7 @@ impl GatewayCache {
     {
         self.delete_l1(key);
         self.delete_neg_cached(key);
-        if let Some(hash) = key.strip_prefix("apikey:auth:") {
+        if let Some(hash) = key.strip_prefix(crate::auth::APIKEY_AUTH_PREFIX) {
             self.delete_neg_cached(hash);
         }
         let seq_before = self
@@ -2690,7 +2690,7 @@ impl GatewayCache {
             self.l1.remove(key);
         }
         self.delete_neg_cached(key);
-        if let Some(hash) = key.strip_prefix("apikey:auth:") {
+        if let Some(hash) = key.strip_prefix(crate::auth::APIKEY_AUTH_PREFIX) {
             self.delete_neg_cached(hash);
         }
         self.invalidations.fetch_add(1, Ordering::Relaxed);
@@ -2790,7 +2790,7 @@ impl GatewayCache {
                 for k in &keys {
                     removed += usize::from(self.l1.remove(k).is_some());
                     removed += usize::from(self.neg_l1.remove(k).is_some());
-                    if let Some(hash) = k.strip_prefix("apikey:auth:") {
+                    if let Some(hash) = k.strip_prefix(crate::auth::APIKEY_AUTH_PREFIX) {
                         removed += usize::from(self.neg_l1.remove(hash).is_some());
                     }
                     removed += self.mark_key_invalidation_pending_locked(k, &[]);

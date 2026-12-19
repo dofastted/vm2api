@@ -1,4 +1,7 @@
-use super::{GatewayDataPlane, localized_error_response};
+use super::{
+    GatewayDataPlane, KeyOperation, authorize_key_operation, image_forbidden,
+    localized_error_response,
+};
 use crate::handover::HandoverCoordinator;
 use axum::http::Uri;
 use axum::http::header::{self, HeaderValue};
@@ -375,6 +378,7 @@ pub(crate) async fn authenticate_and_gate_quota(
         consume_rpm,
         None,
         None,
+        KeyOperation::Other,
     )
     .await
 }
@@ -400,6 +404,7 @@ pub(crate) async fn authenticate_and_gate_quota_bounded(
         consume_rpm,
         Some((handover, deadline, timeout_msg)),
         None,
+        KeyOperation::Other,
     )
     .await
 }
@@ -414,6 +419,7 @@ pub(super) async fn authenticate_and_gate_quota_inner(
     consume_rpm: bool,
     bound: Option<(&Arc<HandoverCoordinator>, tokio::time::Instant, String)>,
     pre_verified_api_key: Option<ApiKeyAuthRecord>,
+    operation: KeyOperation,
 ) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
     if let Some((_, deadline, timeout_msg)) = &bound {
         if tokio::time::Instant::now() >= *deadline {
@@ -489,6 +495,9 @@ pub(super) async fn authenticate_and_gate_quota_inner(
         }
     };
 
+    if !authorize_key_operation(&api_key, operation) {
+        return Err(image_forbidden());
+    }
     if let Some(limiter) = rate_limiter {
         if let Err(retry_after) = limiter.check_authenticated(&api_key) {
             let mut resp = localized_error_response(

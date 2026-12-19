@@ -342,6 +342,10 @@ fn public_key_view(rec: &Value, reveal: bool, data: &PanelData) -> Map<String, V
         "device_id_trust".into(),
         json!(normalize_device_id_trust_view(get(rec, "device_id_trust"))),
     );
+    o.insert(
+        "key_mode".into(),
+        json!(rec["key_mode"].as_str().unwrap_or("standard")),
+    );
     o
 }
 
@@ -473,6 +477,38 @@ fn forbidden(code: &str, message: &str) -> Response {
     json(
         StatusCode::FORBIDDEN,
         &json!({ "ok": false, "error": { "code": code, "message": message } }),
+    )
+}
+
+fn image_key_issuance_blocked(input: &Value) -> bool {
+    input.get("key_mode").is_some_and(|v| v != "standard")
+        || input.get("image_billing").is_some_and(|v| !v.is_null())
+}
+
+#[test]
+fn image_mode_is_preserved_on_read_and_blocked_on_write() {
+    let legacy = json!({"id":"legacy", "key":"redacted"});
+    let mut record = rec_from_json(&legacy).unwrap();
+    assert_eq!(record.key_mode, "standard");
+    assert!(!image_key_issuance_blocked(&legacy));
+    assert!(!image_key_issuance_blocked(&rec_json(&record)));
+    record.key_mode = "image_only".to_owned();
+    record.image_billing = Some(json!({"mode":"per_image"}));
+    let image = rec_json(&record);
+    assert!(image_key_issuance_blocked(&image));
+    assert_eq!(rec_from_json(&image).unwrap(), record);
+    assert!(image_key_issuance_blocked(
+        &json!({"key_mode":"image_only"})
+    ));
+    assert_eq!(image_key_not_ready().status(), StatusCode::CONFLICT);
+}
+
+fn image_key_not_ready() -> Response {
+    json(
+        StatusCode::CONFLICT,
+        &json!({"ok":false, "error":{
+            "code":"image_key_issuance_not_ready", "message":"生图专属密钥暂未开放签发或修改"
+        }}),
     )
 }
 
@@ -1293,6 +1329,7 @@ async fn create_record(
         "api_endpoint_id": if category == "api" || category == "all" { or_default(input, "api_endpoint_id", Value::Null) } else { Value::Null },
         "allowed_models": json_text(&allowed_models),
         "device_id_trust": device_id_trust,
+        "key_mode": "standard",
         "pool_binding_mode": "legacy_scope",
     });
     let repo = data.store.api_keys();
@@ -1360,6 +1397,9 @@ async fn create_key(
     let body = read_json_body(body, API_KEY_BODY_MAX)
         .await
         .unwrap_or_else(|_| json!({}));
+    if image_key_issuance_blocked(&body) {
+        return image_key_not_ready();
+    }
     let ident = auth.identity();
     let admin = ident.role.as_str() == "admin";
     let gt = get(&body, "group_type");
@@ -1855,6 +1895,9 @@ async fn update_key(
     let body = read_json_body(body, API_KEY_BODY_MAX)
         .await
         .unwrap_or_else(|_| json!({}));
+    if image_key_issuance_blocked(&body) || current["key_mode"] == "image_only" {
+        return image_key_not_ready();
+    }
     let ident = auth.identity();
     let admin = ident.role.as_str() == "admin";
     if !admin
