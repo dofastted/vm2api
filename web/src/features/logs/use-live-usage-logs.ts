@@ -35,8 +35,6 @@ const MOBILE_SCROLL_IDLE_MS = 300
 const DEFAULT_SNAPSHOT_TIMEOUT_MS = 30_000
 /** 累计非 confirmed-live 超过 45s 后进入轮询降级，同时保留后台退避 SSE 探针。 */
 const NON_LIVE_POLLING_THRESHOLD_MS = 45_000
-/** 建连并完成当前代次快照/续传同步后，持续稳定该时长才确认 confirmed-live 并清零累计非 live 时长。 */
-const LIVE_CONFIRM_STABLE_MS = 1_500
 
 export type UseLiveUsageLogsOptions = {
   filters: UsageLogFilters
@@ -199,6 +197,7 @@ export function useLiveUsageLogs(
   const [hasSelection, setHasSelection] = useState(false)
   const [hiddenDisconnected, setHiddenDisconnected] = useState(false)
   const [nonLiveFallback, setNonLiveFallback] = useState(false)
+  const [streamConfirmed, setStreamConfirmed] = useState(false)
   const [, setKeyDataRevision] = useState(0)
   const [streamResetSeq, setStreamResetSeq] = useState(0)
   const [paginationError, setPaginationError] = useState<Error | null>(null)
@@ -244,9 +243,16 @@ export function useLiveUsageLogs(
   hiddenDisconnectedRef.current = hiddenDisconnected
   const nonLiveFallbackRef = useRef(nonLiveFallback)
   nonLiveFallbackRef.current = nonLiveFallback
+  const streamConfirmedRef = useRef(streamConfirmed)
+  streamConfirmedRef.current = streamConfirmed
+  const awaitingStreamConfirmRef = useRef(false)
+  const fallbackPollInFlightRef = useRef(false)
+  const hadKeyDataRef = useRef(hasCurrentKeyData)
+  if (hasCurrentKeyData) {
+    hadKeyDataRef.current = true
+  }
   const unconfirmedSinceRef = useRef<number | null>(null)
   const nonLiveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const confirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const unmountedRef = useRef(false)
   const isOwnCacheWriteRef = useRef(false)
@@ -311,20 +317,34 @@ export function useLiveUsageLogs(
 
   const getCacheEligibility = useCallback(() => {
     const state = qc.getQueryState?.(queryKeyRef.current)
+    const fetchStatus = state?.fetchStatus
     const isIdle =
-      state?.fetchStatus != null
-        ? state.fetchStatus === 'idle'
-        : !isFetchingRef.current
+      fetchStatus != null ? fetchStatus === 'idle' : !isFetchingRef.current
+    if (isIdle) {
+      fallbackPollInFlightRef.current = false
+    }
     if (typeof qc.getQueryData !== 'function') {
-      return { pageCount: 1, isIdle, eligible: isIdle }
+      return { pageCount: 1, isIdle, eligible: isIdle, isFallbackPoll: false }
     }
     const data = qc.getQueryData<
       InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
     >(queryKeyRef.current)
     const pageCount = data?.pages.length ?? 0
+    const isFallbackPoll =
+      !isIdle &&
+      fetchStatus === 'fetching' &&
+      pageCount <= 1 &&
+      !isForwardPaginationState(state) &&
+      (streamStatusRef.current === 'polling' ||
+        nonLiveFallbackRef.current ||
+        fallbackPollInFlightRef.current)
+    if (isFallbackPoll) {
+      fallbackPollInFlightRef.current = true
+    }
     return {
       pageCount,
       isIdle,
+      isFallbackPoll,
       eligible: pageCount === 1 && isIdle,
     }
   }, [qc])
@@ -477,6 +497,7 @@ export function useLiveUsageLogs(
   const runSnapshotRef = useRef<(gen: number, attempt: number) => void>(
     () => {}
   )
+  const scheduleFlushRef = useRef<() => void>(() => {})
 
   const startRecoveryToSinglePage = useCallback(
     (fromFlushButton: boolean) => {
@@ -519,7 +540,11 @@ export function useLiveUsageLogs(
       !snapshotReadyRef.current
     )
       return
-    const { isIdle, eligible } = getCacheEligibility()
+    const { isIdle, eligible, isFallbackPoll } = getCacheEligibility()
+    if (isFallbackPoll) {
+      // 降级轮询刷新单页与翻页隔离：保留游标、退避与在途 SSE 探针。
+      return
+    }
     if (!isIdle) {
       enterExitedLive()
       return
@@ -538,12 +563,26 @@ export function useLiveUsageLogs(
     }
     if (exitedLiveRef.current) {
       startRecoveryToSinglePage(false)
+      return
+    }
+    if (
+      !handshakeActiveRef.current &&
+      !pausedRef.current &&
+      (staleRef.current ||
+        bufferRowsRef.current.size > 0 ||
+        bufferRemovalsRef.current.size > 0)
+    ) {
+      scheduleFlushRef.current()
     }
   }, [enterExitedLive, getCacheEligibility, startRecoveryToSinglePage])
 
   const commitBufferToCache = useCallback((): boolean => {
     if (unmountedRef.current || handshakeActiveRef.current) return false
-    if (exitedLiveRef.current || !getCacheEligibility().eligible) {
+    const eligibility = getCacheEligibility()
+    if (exitedLiveRef.current || !eligibility.eligible) {
+      if (!exitedLiveRef.current && eligibility.isFallbackPoll) {
+        return false
+      }
       enterExitedLive()
       return false
     }
@@ -630,8 +669,6 @@ export function useLiveUsageLogs(
     triggerCursorlessRehandshake,
   ])
 
-  const scheduleFlushRef = useRef<() => void>(() => {})
-
   const scheduleBurstCheck = useCallback((windowMs: number) => {
     if (burstCheckTimerRef.current !== null) return
     burstCheckTimerRef.current = setTimeout(() => {
@@ -648,8 +685,11 @@ export function useLiveUsageLogs(
     ) {
       return
     }
-    if (!getCacheEligibility().eligible) {
-      enterExitedLive()
+    const eligibility = getCacheEligibility()
+    if (!eligibility.eligible) {
+      if (!eligibility.isFallbackPoll) {
+        enterExitedLive()
+      }
       return
     }
 
@@ -773,9 +813,14 @@ export function useLiveUsageLogs(
       if (unmountedRef.current || ops.length === 0) return
       if (overflowTimerRef.current !== null) return
 
+      if (streamStatusRef.current === 'live' && !streamConfirmedRef.current) {
+        streamConfirmedRef.current = true
+        setStreamConfirmed(true)
+      }
+
       if (!recoveringToSinglePageRef.current) {
-        const { eligible } = getCacheEligibility()
-        if (!eligible) {
+        const { eligible, isFallbackPoll } = getCacheEligibility()
+        if (!eligible && !isFallbackPoll) {
           enterExitedLive()
         }
       }
@@ -873,6 +918,7 @@ export function useLiveUsageLogs(
   syncEligibilityRef.current = syncEligibility
   const capturePaginationErrorRef = useRef(capturePaginationErrorIfForward)
   capturePaginationErrorRef.current = capturePaginationErrorIfForward
+  const handleExplicitResetRef = useRef<() => void>(() => {})
 
   // 监听 QueryCache 状态变化：维护实时资格（单页+idle）、当前 key 数据就绪态与分页错误状态。
   useEffect(() => {
@@ -902,6 +948,12 @@ export function useLiveUsageLogs(
           const nextHasData =
             typeof qc.getQueryData !== 'function' ||
             qc.getQueryData(queryKeyRef.current) !== undefined
+          const isExplicitReset =
+            ev.type === 'removed' || (hadKeyDataRef.current && !nextHasData)
+          hadKeyDataRef.current = nextHasData
+          if (isExplicitReset && !isOwnCacheWriteRef.current) {
+            handleExplicitResetRef.current()
+          }
           if (ev.type === 'removed') {
             updatePaginationError(null)
           } else if (ev.type === 'updated') {
@@ -1137,52 +1189,69 @@ export function useLiveUsageLogs(
 
   // 筛选条件变更时清代次、游标、缓冲与非 confirmed-live 累计计时。
   const lastFiltersKeyRef = useRef(filtersKey)
-  useEffect(() => {
-    if (lastFiltersKeyRef.current !== filtersKey) {
-      lastFiltersKeyRef.current = filtersKey
-      overflowStreakRef.current = 0
-      exitedLiveRef.current = false
-      recoveringToSinglePageRef.current = false
-      pendingRecoveryRef.current = false
-      setExitedLive(false)
-      updatePaginationError(null)
-      clearExitedCounts()
-      clearOverflowTimer()
-      if (nonLiveTimerRef.current !== null) {
-        clearTimeout(nonLiveTimerRef.current)
-        nonLiveTimerRef.current = null
-      }
-      if (confirmTimerRef.current !== null) {
-        clearTimeout(confirmTimerRef.current)
-        confirmTimerRef.current = null
-      }
-      unconfirmedSinceRef.current = null
-      if (nonLiveFallbackRef.current) {
-        nonLiveFallbackRef.current = false
-        setNonLiveFallback(false)
-      }
-      invalidateGeneration()
-      clearBuffers(true)
+  const resetNonLiveClock = useCallback(() => {
+    if (nonLiveTimerRef.current !== null) {
+      clearTimeout(nonLiveTimerRef.current)
+      nonLiveTimerRef.current = null
     }
+    unconfirmedSinceRef.current = null
+    if (nonLiveFallbackRef.current) {
+      nonLiveFallbackRef.current = false
+      setNonLiveFallback(false)
+    }
+  }, [])
+
+  const handleExplicitReset = useCallback(() => {
+    overflowStreakRef.current = 0
+    fallbackPollInFlightRef.current = false
+    exitedLiveRef.current = false
+    recoveringToSinglePageRef.current = false
+    pendingRecoveryRef.current = false
+    setExitedLive(false)
+    updatePaginationError(null)
+    clearExitedCounts()
+    clearOverflowTimer()
+    resetNonLiveClock()
+    awaitingStreamConfirmRef.current = false
+    if (streamConfirmedRef.current) {
+      streamConfirmedRef.current = false
+      setStreamConfirmed(false)
+    }
+    if (enabledRef.current) {
+      streamStatusRef.current = 'reconnecting'
+      setStreamStatus('reconnecting')
+    }
+    invalidateGeneration()
+    clearBuffers(true)
   }, [
-    filtersKey,
     clearBuffers,
     clearExitedCounts,
     clearOverflowTimer,
     invalidateGeneration,
+    resetNonLiveClock,
     updatePaginationError,
   ])
+  handleExplicitResetRef.current = handleExplicitReset
 
-  const syncedLive =
+  useEffect(() => {
+    if (lastFiltersKeyRef.current !== filtersKey) {
+      lastFiltersKeyRef.current = filtersKey
+      hadKeyDataRef.current = hasCurrentKeyData
+      handleExplicitReset()
+    }
+  }, [filtersKey, handleExplicitReset, hasCurrentKeyData])
+
+  const confirmedLive =
     enabled &&
     effectiveSnapshotReady &&
     !hiddenDisconnected &&
     streamStatus === 'live' &&
+    streamConfirmed &&
     !handshakePending &&
     !handshakeFailed
 
   // 累计非 confirmed-live 时长超 45s 后进入轮询降级，后台探针继续；
-  // 仅当当前代次已连接且完成快照/续传并持续稳定后，才确认 confirmed-live 并退出轮询。
+  // 仅当当前代次已完成快照（新鲜连接）且收到有效数据/回放或健康心跳后，才确认 confirmed-live 并退出轮询。
   useEffect(() => {
     const clearNonLiveTimer = () => {
       if (nonLiveTimerRef.current !== null) {
@@ -1190,44 +1259,17 @@ export function useLiveUsageLogs(
         nonLiveTimerRef.current = null
       }
     }
-    const clearConfirmTimer = () => {
-      if (confirmTimerRef.current !== null) {
-        clearTimeout(confirmTimerRef.current)
-        confirmTimerRef.current = null
-      }
-    }
 
     if (!enabled || hiddenDisconnected) {
-      clearNonLiveTimer()
-      clearConfirmTimer()
-      unconfirmedSinceRef.current = null
-      if (nonLiveFallbackRef.current) {
-        nonLiveFallbackRef.current = false
-        setNonLiveFallback(false)
-      }
+      resetNonLiveClock()
       return
     }
 
-    if (syncedLive) {
-      clearNonLiveTimer()
-      if (unconfirmedSinceRef.current === null && !nonLiveFallbackRef.current) {
-        return
-      }
-      if (confirmTimerRef.current === null) {
-        confirmTimerRef.current = setTimeout(() => {
-          confirmTimerRef.current = null
-          if (unmountedRef.current) return
-          unconfirmedSinceRef.current = null
-          if (nonLiveFallbackRef.current) {
-            nonLiveFallbackRef.current = false
-            setNonLiveFallback(false)
-          }
-        }, LIVE_CONFIRM_STABLE_MS)
-      }
+    if (confirmedLive) {
+      resetNonLiveClock()
       return
     }
 
-    clearConfirmTimer()
     const now = Date.now()
     if (unconfirmedSinceRef.current === null) {
       unconfirmedSinceRef.current = now
@@ -1251,7 +1293,14 @@ export function useLiveUsageLogs(
       nonLiveFallbackRef.current = true
       setNonLiveFallback(true)
     }, remaining)
-  }, [enabled, hiddenDisconnected, syncedLive, filtersKey])
+  }, [
+    enabled,
+    hiddenDisconnected,
+    confirmedLive,
+    effectiveSnapshotReady,
+    filtersKey,
+    resetNonLiveClock,
+  ])
 
   const handleIncomingOpsRef = useRef(handleIncomingOps)
   handleIncomingOpsRef.current = handleIncomingOps
@@ -1291,10 +1340,6 @@ export function useLiveUsageLogs(
       if (nonLiveTimerRef.current !== null) {
         clearTimeout(nonLiveTimerRef.current)
         nonLiveTimerRef.current = null
-      }
-      if (confirmTimerRef.current !== null) {
-        clearTimeout(confirmTimerRef.current)
-        confirmTimerRef.current = null
       }
     }
   }, [])
@@ -1384,9 +1429,11 @@ export function useLiveUsageLogs(
             scheduleRetry()
             return
           }
+          const eligibility = getCacheEligibilityRef.current()
           if (
             !recoveringToSinglePageRef.current &&
-            !getCacheEligibilityRef.current().eligible
+            !eligibility.eligible &&
+            !eligibility.isFallbackPoll
           ) {
             enterExitedLiveRef.current()
             return
@@ -1523,21 +1570,35 @@ export function useLiveUsageLogs(
       }
       if (!enabled) {
         overflowStreakRef.current = 0
+        awaitingStreamConfirmRef.current = false
+        if (streamConfirmedRef.current) {
+          streamConfirmedRef.current = false
+          setStreamConfirmed(false)
+        }
         streamStatusRef.current = 'polling'
         setStreamStatus('polling')
         clearBuffersRef.current(true)
       } else if (streamStatusRef.current === 'live') {
+        awaitingStreamConfirmRef.current = false
+        if (streamConfirmedRef.current) {
+          streamConfirmedRef.current = false
+          setStreamConfirmed(false)
+        }
         streamStatusRef.current = 'reconnecting'
         setStreamStatus('reconnecting')
       }
       return
     }
 
-    if (
-      !recoveringToSinglePageRef.current &&
-      !getCacheEligibilityRef.current().eligible
-    ) {
-      enterExitedLiveRef.current()
+    {
+      const eligibility = getCacheEligibilityRef.current()
+      if (
+        !recoveringToSinglePageRef.current &&
+        !eligibility.eligible &&
+        !eligibility.isFallbackPoll
+      ) {
+        enterExitedLiveRef.current()
+      }
     }
 
     const controller = new AbortController()
@@ -1556,6 +1617,21 @@ export function useLiveUsageLogs(
             : nextStatus
         streamStatusRef.current = effectiveStatus
         setStreamStatus(effectiveStatus)
+        if (effectiveStatus === 'live') {
+          if (
+            (reason === 'heartbeat' || !awaitingStreamConfirmRef.current) &&
+            !streamConfirmedRef.current
+          ) {
+            streamConfirmedRef.current = true
+            setStreamConfirmed(true)
+          }
+        } else {
+          awaitingStreamConfirmRef.current = false
+          if (streamConfirmedRef.current) {
+            streamConfirmedRef.current = false
+            setStreamConfirmed(false)
+          }
+        }
         if (
           effectiveStatus === 'polling' &&
           recoveringToSinglePageRef.current &&
@@ -1566,12 +1642,21 @@ export function useLiveUsageLogs(
         }
       },
       onConnected: ({ resumed }) => {
-        if (controller.signal.aborted || unmountedRef.current || resumed) return
-        if (!recoveringToSinglePageRef.current) {
-          if (!getCacheEligibilityRef.current().eligible) {
-            enterExitedLiveRef.current()
-            return
-          }
+        if (controller.signal.aborted || unmountedRef.current) return
+        awaitingStreamConfirmRef.current = true
+        if (streamConfirmedRef.current) {
+          streamConfirmedRef.current = false
+          setStreamConfirmed(false)
+        }
+        if (resumed) return
+        const eligibility = getCacheEligibilityRef.current()
+        if (
+          !recoveringToSinglePageRef.current &&
+          !eligibility.eligible &&
+          !eligibility.isFallbackPoll
+        ) {
+          enterExitedLiveRef.current()
+          return
         }
         invalidateGenerationRef.current()
         clearBuffersRef.current(true)

@@ -63,6 +63,14 @@ function hasConnectedComment(raw: string): boolean {
   return false
 }
 
+function hasHeartbeatComment(raw: string): boolean {
+  const lines = raw.replace(/\r\n/g, '\n').split('\n')
+  for (const line of lines) {
+    if (/^:\s*(?:ping|heartbeat)(?:\s|$)/.test(line)) return true
+  }
+  return false
+}
+
 function extractLogRemoveKey(data: string): string | null {
   const parsed: unknown = JSON.parse(data)
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
@@ -179,7 +187,7 @@ export function startUsageLogsStream(
 
     let fatal = false
     let retryOverrideMs: number | null = null
-    let receivedFrame = false
+    let streamProven = false
     let connectedNotified = false
     let localReader: ReadableStreamDefaultReader<Uint8Array> | null = null
 
@@ -261,12 +269,20 @@ export function startUsageLogsStream(
       const notifyConnectedAndLive = () => {
         if (connectedNotified) return
         connectedNotified = true
-        receivedFrame = true
-        consecutiveFailures = 0
         downgradedToPolling = false
         explicitFallback = false
         options.onConnected?.({ resumed })
         options.onStatus('live')
+      }
+
+      const markStreamProven = (emitHeartbeatStatus: boolean) => {
+        streamProven = true
+        consecutiveFailures = 0
+        downgradedToPolling = false
+        explicitFallback = false
+        if (emitHeartbeatStatus) {
+          options.onStatus('live', 'heartbeat')
+        }
       }
 
       for (;;) {
@@ -278,7 +294,8 @@ export function startUsageLogsStream(
         if (done) break
 
         if (value && value.byteLength > 0) {
-          buffer += decoder.decode(value, { stream: true })
+          const rawChunk = decoder.decode(value, { stream: true })
+          buffer += rawChunk
 
           if (!connectedNotified && hasConnectedComment(buffer)) {
             notifyConnectedAndLive()
@@ -290,14 +307,27 @@ export function startUsageLogsStream(
           const hasSubstantiveFrame = parsed.frames.some(
             (frame) => frame.event !== 'heartbeat' && frame.event !== 'ping'
           )
-          if (hasSubstantiveFrame) {
-            receivedFrame = true
-            consecutiveFailures = 0
-            downgradedToPolling = false
-            explicitFallback = false
-            if (!connectedNotified) {
-              notifyConnectedAndLive()
-            }
+          const hasDataFrame = parsed.frames.some(
+            (frame) =>
+              frame.event === 'log' ||
+              frame.event === 'message' ||
+              frame.event === 'log_remove'
+          )
+          const hasHeartbeatFrame = parsed.frames.some(
+            (frame) => frame.event === 'heartbeat' || frame.event === 'ping'
+          )
+
+          if (hasSubstantiveFrame && !connectedNotified) {
+            notifyConnectedAndLive()
+          }
+
+          if (hasDataFrame) {
+            markStreamProven(false)
+          } else if (
+            connectedNotified &&
+            (hasHeartbeatFrame || hasHeartbeatComment(rawChunk))
+          ) {
+            markStreamProven(true)
           }
 
           // 仅在收到 : connected 或真实事件帧建立连接后，后续心跳/数据字节才续期 40s 看门狗；
@@ -399,7 +429,7 @@ export function startUsageLogsStream(
       }
 
       if (retryOverrideMs === null && !stopped && !options.signal.aborted) {
-        if (receivedFrame) {
+        if (streamProven) {
           consecutiveFailures = 0
         } else {
           consecutiveFailures++
@@ -418,7 +448,7 @@ export function startUsageLogsStream(
       }
     } catch {
       if (!stopped && !options.signal.aborted) {
-        if (receivedFrame) {
+        if (streamProven) {
           consecutiveFailures = 0
         } else {
           consecutiveFailures++

@@ -624,4 +624,72 @@ describe('live-stream SSE parsing and lifecycle', () => {
     ac.abort()
     stop()
   })
+
+  it('preserves exponential backoff across unconfirmed : connected EOFs and resets after post-connected heartbeat', async () => {
+    vi.useFakeTimers()
+    let attempt = 0
+    const statusCalls: Array<[string, string | undefined]> = []
+
+    const fetcher = vi.fn(async () => {
+      attempt++
+      if (attempt <= 3) {
+        const s = createChunkStream([': connected\n\n'], false)
+        setTimeout(() => s.close(), 1600)
+        return new Response(s.stream, { status: 200 })
+      }
+      if (attempt === 4) {
+        const s = createChunkStream([': connected\n\n'], false)
+        setTimeout(() => s.push(': ping\n\n'), 15_000)
+        setTimeout(() => s.close(), 16_000)
+        return new Response(s.stream, { status: 200 })
+      }
+      const { stream } = createChunkStream([': connected\n\n'], false)
+      return new Response(stream, { status: 200 })
+    })
+
+    const ac = new AbortController()
+    const stop = startUsageLogsStream({
+      filters: {},
+      signal: ac.signal,
+      fetcher,
+      random: () => 0.5,
+      onRows: () => {},
+      onStatus: (status, detail) => statusCalls.push([status, detail]),
+      onSnapshotRequired: () => {},
+    })
+
+    await flushMicrotasks()
+    expect(attempt).toBe(1)
+
+    // Attempt 1 closes at 1.6s without data/heartbeat -> backoff 1s
+    await vi.advanceTimersByTimeAsync(1600 + 1000)
+    await flushMicrotasks()
+    expect(attempt).toBe(2)
+
+    // Attempt 2 closes at +1.6s -> backoff MUST escalate to 2s (not reset to 1s)
+    await vi.advanceTimersByTimeAsync(1600 + 1999)
+    expect(attempt).toBe(2)
+    await vi.advanceTimersByTimeAsync(1)
+    await flushMicrotasks()
+    expect(attempt).toBe(3)
+
+    // Attempt 3 closes at +1.6s -> backoff MUST escalate to 4s
+    await vi.advanceTimersByTimeAsync(1600 + 3999)
+    expect(attempt).toBe(3)
+    await vi.advanceTimersByTimeAsync(1)
+    await flushMicrotasks()
+    expect(attempt).toBe(4)
+
+    // Attempt 4 receives post-connected : ping at 15s -> emits ('live', 'heartbeat') and resets backoff to 1s
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushMicrotasks()
+    expect(statusCalls).toContainEqual(['live', 'heartbeat'])
+
+    await vi.advanceTimersByTimeAsync(1000 + 1000)
+    await flushMicrotasks()
+    expect(attempt).toBe(5)
+
+    ac.abort()
+    stop()
+  })
 })
