@@ -25,9 +25,10 @@ pub struct SessionStick {
     pub expires_at_ms: u64,
     pub hits: u64,
     pub generation: u64,
-    /// Stand-in node remembered across turns while `keep_pin_on_model_gate`
-    /// keeps the session's home pin untouched.
+    /// Current serving VM when it differs from the home pin.
     pub stand_in_node: Option<NodeKey>,
+    /// Routing preference on a later model gate. Never owns a seat.
+    pub model_gate_hint: Option<NodeKey>,
 }
 
 impl SessionStick {
@@ -45,7 +46,7 @@ impl SessionStick {
             node_type: self.node_type,
             node_id: self.node_id.clone(),
             machine_id: self.machine_id.clone(),
-            stood_in: self.stood_in,
+            stood_in: self.stood_in || self.stand_in_node.is_some(),
             bound_at_ms: self.bound_at_ms,
             last_seen_ms: self.last_seen_ms,
             expires_at_ms: self.expires_at_ms,
@@ -62,13 +63,14 @@ impl SessionStick {
             node_type: dto.node_type,
             node_id: dto.node_id.clone(),
             machine_id: dto.machine_id.clone(),
-            stood_in: dto.stood_in,
+            stood_in: dto.stood_in && dto.stand_in_node.is_none(),
             bound_at_ms: dto.bound_at_ms,
             last_seen_ms: dto.last_seen_ms,
             expires_at_ms: dto.expires_at_ms,
             hits: dto.hits,
             generation: dto.generation.max(1),
             stand_in_node: dto.stand_in_node.clone(),
+            model_gate_hint: None,
         }
     }
 }

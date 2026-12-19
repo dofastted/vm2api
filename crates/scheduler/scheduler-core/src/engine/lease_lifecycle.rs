@@ -382,6 +382,7 @@ impl SchedulerEngine {
                                 hits: 0,
                                 generation: lease_snapshot.target_generation.max(1),
                                 stand_in_node: None,
+                                model_gate_hint: None,
                             });
                     entry.is_primary = lease_snapshot.parent_session_key.is_none();
                     entry.idle_since_ms = Some(0);
@@ -392,16 +393,20 @@ impl SchedulerEngine {
                             entry.pinned_node = lease_snapshot.node_key.clone();
                             entry.node_type = lease_snapshot.node_type;
                             entry.node_id = lease_snapshot.node_id.clone();
+                            entry.model_gate_hint = None;
                         }
                         entry.generation = lease_snapshot
                             .target_generation
                             .max(entry.generation)
                             .max(1);
                         entry.machine_id = lease_snapshot.machine_id.clone();
+                        entry.stood_in = lease_snapshot.stood_in;
                     }
                     entry.stand_in_node = (entry.pinned_node != lease_snapshot.node_key)
                         .then(|| lease_snapshot.node_key.clone());
-                    entry.stood_in = entry.stand_in_node.is_some();
+                    if entry.stand_in_node.is_some() {
+                        entry.model_gate_hint = entry.stand_in_node.clone();
+                    }
                     entry.last_seen_ms = now;
                     entry.expires_at_ms = now.saturating_add(sess_ttl_ms);
                     entry.hits = entry.hits.saturating_add(1);

@@ -1766,6 +1766,12 @@ impl SchedulerEngine {
                                 if let Some(cand) = stick
                                     .stand_in_node
                                     .as_ref()
+                                    .or_else(|| {
+                                        stick
+                                            .model_gate_hint
+                                            .as_ref()
+                                            .filter(|_| req.keep_pin_on_model_gate)
+                                    })
                                     .and_then(|sn| admitted.iter().find(|c| c.node_key == *sn))
                                 {
                                     if let Some(slot) = self.try_reserve_candidate(
