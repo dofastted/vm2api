@@ -52,6 +52,29 @@ pub(crate) fn store_failed(e: &vm2_store::StoreError) -> Response {
     crate::response::internal_error()
 }
 
+/// Explicit SSE handshake degradation when a session filter's alias set exceeds the per-connection
+/// SSE budget. Returns HTTP 503 (`Retry-After: 60`) with `code: "session_filter_too_large"` so
+/// the panel frontend (#4669) switches cleanly to list polling with a 60s re-probe interval instead
+/// of entering a 1s HTTP 409 retry loop.
+fn session_filter_too_large_503() -> Response {
+    let mut res = json(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &json!({
+            "ok": false,
+            "code": "session_filter_too_large",
+            "error": {
+                "code": "session_filter_too_large",
+                "message": "session filter alias set exceeds live stream budget; fall back to polling",
+            },
+        }),
+    );
+    res.headers_mut().insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from_static("60"),
+    );
+    res
+}
+
 /// `GET /api/panel/usage-logs` (panel-routes.mjs:4797-4809).
 async fn usage_logs(
     State(state): State<PanelState>,
@@ -191,23 +214,13 @@ async fn usage_logs_stream(
                 tracing::warn!(
                     max_entries = alias_max_entries,
                     max_bytes = alias_max_bytes,
-                    "usage-logs SSE initial session alias cap exceeded; returning snapshot_required"
+                    "usage-logs SSE initial session alias cap exceeded; degrading to 503 polling"
                 );
                 d.log_stream
                     .metrics()
                     .session_alias_overflows
                     .fetch_add(1, Ordering::Relaxed);
-                d.log_stream
-                    .metrics()
-                    .conflict_409
-                    .fetch_add(1, Ordering::Relaxed);
-                let snap = crate::sse::SnapshotRequired {
-                    message: "session alias limit exceeded during stream initialization".to_owned(),
-                    current_epoch: d.log_stream.current_epoch(),
-                    oldest_seq: 0,
-                    latest_seq: 0,
-                };
-                return json(StatusCode::CONFLICT, &snapshot_required_409_body(&snap));
+                return session_filter_too_large_503();
             }
             Err(e) => return store_failed(&e),
         }
@@ -339,23 +352,13 @@ async fn usage_logs_stream(
                     bytes,
                     max_entries,
                     max_bytes,
-                    "usage-logs SSE replay session alias cap exceeded; returning snapshot_required"
+                    "usage-logs SSE replay session alias cap exceeded; degrading to 503 polling"
                 );
                 d.log_stream
                     .metrics()
                     .session_alias_overflows
                     .fetch_add(1, Ordering::Relaxed);
-                d.log_stream
-                    .metrics()
-                    .conflict_409
-                    .fetch_add(1, Ordering::Relaxed);
-                let snap = crate::sse::SnapshotRequired {
-                    message: "session alias limit exceeded during replay".to_owned(),
-                    current_epoch: d.log_stream.current_epoch(),
-                    oldest_seq: 0,
-                    latest_seq: 0,
-                };
-                return json(StatusCode::CONFLICT, &snapshot_required_409_body(&snap));
+                return session_filter_too_large_503();
             }
         }
     }
@@ -5317,8 +5320,9 @@ mod stream_tests {
             "byte cap must trigger snapshot_required well before entry cap (logs={byte_logs_before_overflow})"
         );
 
-        // 4. Initial PG load exceeding entry cap returns HTTP 409 snapshot_required on SSE,
-        //    while list_batch remains completely unaffected.
+        // 4. Initial PG load exceeding entry cap degrades cleanly with HTTP 503
+        //    (`session_filter_too_large` + `Retry-After: 60`) so the frontend falls back to
+        //    polling instead of looping on 409, while list_batch remains unaffected.
         c.batch_execute(
             "INSERT INTO usage_logs (id, request_id, created_at, user_id, session_id, outbound_session_id, status, path, model)
              SELECT 'pg-row-' || g, 'pg-req-' || g, '2026-12-19T12:10:00.000Z', 'u-a', 'pg-alias-' || g, 'direct-pg-full', 200, '/v1/messages', 'claude-sonnet-4-6'
@@ -5336,17 +5340,25 @@ mod stream_tests {
         .await;
         assert_eq!(
             res_pg_ovf.status(),
-            StatusCode::CONFLICT,
-            "SSE initial PG alias load exceeding cap must fail closed with HTTP 409 snapshot_required"
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SSE initial PG alias load exceeding cap must degrade with HTTP 503 session_filter_too_large"
         );
-        let body_409 = res_pg_ovf
+        assert_eq!(
+            res_pg_ovf
+                .headers()
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("60")
+        );
+        let body_503 = res_pg_ovf
             .into_body()
             .collect()
             .await
-            .expect("collect 409")
+            .expect("collect 503")
             .to_bytes();
-        let v_409: Value = serde_json::from_slice(&body_409).expect("json 409");
-        assert_eq!(v_409, json!({ "ok": false, "code": "snapshot_required" }));
+        let v_503: Value = serde_json::from_slice(&body_503).expect("json 503");
+        assert_eq!(v_503["ok"], false);
+        assert_eq!(v_503["code"], "session_filter_too_large");
 
         let mut list_fl = serde_json::Map::new();
         list_fl.insert("owner_user_id".into(), json!("u-a"));
@@ -5531,6 +5543,517 @@ mod stream_tests {
             .expect("epoch2 replay frame");
         assert_eq!(f_last.event.as_deref(), Some("log"));
         assert_eq!(f_last.id.as_deref(), Some(last_cursor.as_str()));
+    }
+
+    #[tokio::test]
+    async fn r5_p1_persistent_session_alias_overflow_degrades_to_503_and_recovers_to_live() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+
+        let schema = format!(
+            "usage_logs_r5_p1_{}_{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        );
+        let (admin_client, admin_conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect pg");
+        tokio::spawn(async move {
+            let _ = admin_conn.await;
+        });
+        admin_client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(scoped_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run migrations");
+
+        let pool = gateway_store::build_pg_pool(&scoped_url, 4).expect("pg pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let c = pool.get().await.expect("conn");
+        c.batch_execute(
+            "INSERT INTO users (id, email, username, password_hash, role, status, created_at, updated_at) VALUES
+                ('u-a', 'alice@example.com', 'alice', 'h', 'user', 'active', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z'),
+                ('u-b', 'bob@example.com',   'bob',   'h', 'user', 'active', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z');
+             INSERT INTO usage_logs (id, request_id, created_at, user_id, session_id, outbound_session_id, status, path, model)
+             SELECT 'pg-row-' || g, 'pg-req-' || g, '2026-12-19T12:10:00.000Z', 'u-a', 'pg-alias-' || g, 'direct-r5', 200, '/v1/messages', 'claude-sonnet-4-6'
+             FROM generate_series(1, 1025) AS g;
+             INSERT INTO usage_logs (id, request_id, created_at, user_id, session_id, outbound_session_id, status, path, model)
+             SELECT 'pg-long-' || g, 'pg-lreq-' || g, '2026-12-19T12:11:00.000Z', 'u-a', 'long-' || g || '-' || repeat('x', 320), 'direct-r5-bytes', 200, '/v1/messages', 'claude-sonnet-4-6'
+             FROM generate_series(1, 700) AS g;",
+        )
+        .await
+        .expect("seed pg");
+
+        let users = Arc::new(MemoryUsers::new());
+        users.upsert(PanelUserRecord {
+            id: "u-a".to_owned(),
+            username: "alice".to_owned(),
+            password_hash: crate::password::hash_password("pass-a"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        users.upsert(PanelUserRecord {
+            id: "u-b".to_owned(),
+            username: "bob".to_owned(),
+            password_hash: crate::password::hash_password("pass-b"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("VM2API_API_KEY", "test-master-key"),
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+        ]));
+        let usage = Arc::new(UsageDeps::with_stream_config(
+            store,
+            UsageLogStreamConfig::default(),
+        ));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            users,
+            Arc::new(MemorySessions::new()),
+        )
+        .usage(Arc::clone(&usage))
+        .build();
+        let now = state.now();
+        let tok_a = state
+            .sessions
+            .create(
+                "alice",
+                None,
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-a")),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await;
+        let epoch = usage.log_stream.current_epoch();
+
+        // 1. Persistent 1,025 aliases: with/without cursor and narrowed filters MUST return HTTP 503
+        //    (explicit degrade to polling with Retry-After: 60), NEVER a 409 retry loop.
+        for path in [
+            "/api/panel/usage-logs/stream?session_id=direct-r5".to_owned(),
+            format!("/api/panel/usage-logs/stream?session_id=direct-r5&after={epoch}:0"),
+            "/api/panel/usage-logs/stream?session_id=direct-r5&model=claude-sonnet-4-6".to_owned(),
+            "/api/panel/usage-logs/stream?session_id=direct-r5&request_id=pg-req-1".to_owned(),
+        ] {
+            let res = open_stream(&state, &path, Some(&tok_a), None).await;
+            assert_eq!(
+                res.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "persistent alias overflow on {path} must return 503 (not 409 loop)"
+            );
+            assert_eq!(
+                res.headers()
+                    .get(http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("60"),
+                "503 degrade response must set Retry-After: 60"
+            );
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["ok"], false);
+            assert_eq!(body["code"], "session_filter_too_large");
+            assert_eq!(body["error"]["code"], "session_filter_too_large");
+        }
+        assert_eq!(
+            usage
+                .log_stream
+                .metrics()
+                .conflict_409
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "503 polling degrade must not increment conflict_409"
+        );
+
+        // 2. Long alias IDs exceeding 256 KiB byte budget (700 < 1,024 entries) also return 503.
+        let res_bytes = open_stream(
+            &state,
+            "/api/panel/usage-logs/stream?session_id=direct-r5-bytes",
+            Some(&tok_a),
+            None,
+        )
+        .await;
+        assert_eq!(
+            res_bytes.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "long alias IDs exceeding byte cap must return 503 session_filter_too_large"
+        );
+        let bytes_body: Value =
+            serde_json::from_slice(&res_bytes.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(bytes_body["code"], "session_filter_too_large");
+
+        // List API remains completely unaffected while SSE is degraded.
+        let mut list_fl = serde_json::Map::new();
+        list_fl.insert("owner_user_id".into(), json!("u-a"));
+        list_fl.insert("session_id".into(), json!("direct-r5"));
+        list_fl.insert("limit".into(), json!(10));
+        let page = super::list_batch(&usage, &list_fl)
+            .await
+            .expect("list_batch");
+        assert_eq!(page["logs"].as_array().map(Vec::len), Some(10));
+
+        // 3. Recovery: once aliases drop back to 1,024, handshake returns 200 and live SSE works
+        //    with full tenant isolation.
+        c.execute("DELETE FROM usage_logs WHERE id = 'pg-row-1025'", &[])
+            .await
+            .expect("delete 1025th alias");
+        let res_rec = open_stream(
+            &state,
+            "/api/panel/usage-logs/stream?session_id=direct-r5",
+            Some(&tok_a),
+            None,
+        )
+        .await;
+        assert_eq!(
+            res_rec.status(),
+            StatusCode::OK,
+            "once PG aliases return within 1,024, SSE handshake must recover to 200 live"
+        );
+        let mut body_rec = res_rec.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_rec).await.unwrap().raw,
+            ": connected\n\n"
+        );
+
+        let names = logview::Names::default();
+        for (req_id, uid) in [("req-r5-foreign", "u-b"), ("req-r5-own", "u-a")] {
+            let raw = crate::live_logs::normalize_live_raw_entry(
+                &json!({
+                    "request_id": req_id,
+                    "user_id": uid,
+                    "owner_user_id": uid,
+                    "session_id": "pg-alias-1",
+                    "created_at": "2026-12-19T12:15:00.000Z",
+                    "path": "/v1/messages",
+                    "model": "claude-sonnet-4-6",
+                    "in_flight": true,
+                }),
+                now + 50,
+            );
+            let proj = crate::live_logs::live_entry_to_row(&raw, &names, now + 50, &raw);
+            usage
+                .log_stream
+                .publish_event(
+                    req_id.to_owned(),
+                    true,
+                    now + 50,
+                    format!("live_{req_id}"),
+                    raw,
+                    None,
+                    &proj,
+                    now + 50,
+                    PublishSource::Inflight,
+                )
+                .expect("publish");
+        }
+        let frame = read_sse_frame(&mut body_rec)
+            .await
+            .expect("recovered live frame");
+        assert_eq!(frame.event.as_deref(), Some("log"));
+        let row: Value = serde_json::from_str(frame.data.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            row["requestId"], "req-r5-own",
+            "recovered live SSE must match u-a alias and block u-b foreign row"
+        );
+
+        let _ = admin_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn r5_p2_dirty_whitespace_aliases_do_not_truncate_valid_aliases_before_limit() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+
+        let schema = format!(
+            "usage_logs_r5_p2_{}_{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        );
+        let (admin_client, admin_conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect pg");
+        tokio::spawn(async move {
+            let _ = admin_conn.await;
+        });
+        admin_client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(scoped_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run migrations");
+
+        let pool = gateway_store::build_pg_pool(&scoped_url, 4).expect("pg pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let c = pool.get().await.expect("conn");
+        // Seed 2,100 distinct dirty aliases containing vertical tab (\x0b), form feed (\x0c),
+        // NBSP (\u00A0), ideographic space (\u3000), and whitespace-padded '第三方', PLUS 900
+        // valid aliases for u-a under outbound_session_id = 'direct-dirty'.
+        c.batch_execute(
+            "INSERT INTO users (id, email, username, password_hash, role, status, created_at, updated_at) VALUES
+                ('u-a', 'alice@example.com', 'alice', 'h', 'user', 'active', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z'),
+                ('u-b', 'bob@example.com',   'bob',   'h', 'user', 'active', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z');
+             INSERT INTO usage_logs (id, request_id, created_at, user_id, session_id, outbound_session_id, status, path, model)
+             SELECT
+                'dirty-' || g,
+                'req-dirty-' || g,
+                '2026-12-19T12:00:00.000Z',
+                'u-a',
+                CASE (g % 4)
+                    WHEN 0 THEN repeat(chr(11), (g / 4) + 1)
+                    WHEN 1 THEN repeat(chr(12), (g / 4) + 1)
+                    WHEN 2 THEN chr(11) || repeat(' ', (g / 4) + 1) || '第三方' || chr(12)
+                    ELSE repeat(chr(160), (g / 4) + 1) || chr(12288)
+                END,
+                'direct-dirty',
+                200,
+                '/v1/messages',
+                'claude-sonnet-4-6'
+             FROM generate_series(1, 2100) AS g;
+             INSERT INTO usage_logs (id, request_id, created_at, user_id, session_id, outbound_session_id, status, path, model)
+             SELECT
+                'valid-' || g,
+                'req-valid-' || g,
+                '2026-12-19T12:05:00.000Z',
+                'u-a',
+                'valid-alias-' || g,
+                'direct-dirty',
+                200,
+                '/v1/messages',
+                'claude-sonnet-4-6'
+             FROM generate_series(1, 900) AS g;",
+        )
+        .await
+        .expect("seed 2100 dirty + 900 valid aliases");
+
+        let users = Arc::new(MemoryUsers::new());
+        users.upsert(PanelUserRecord {
+            id: "u-a".to_owned(),
+            username: "alice".to_owned(),
+            password_hash: crate::password::hash_password("pass-a"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        users.upsert(PanelUserRecord {
+            id: "u-b".to_owned(),
+            username: "bob".to_owned(),
+            password_hash: crate::password::hash_password("pass-b"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("VM2API_API_KEY", "test-master-key"),
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+        ]));
+        let usage = Arc::new(UsageDeps::with_stream_config(
+            store,
+            UsageLogStreamConfig::default(),
+        ));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            users,
+            Arc::new(MemorySessions::new()),
+        )
+        .usage(Arc::clone(&usage))
+        .build();
+        let now = state.now();
+        let tok_a = state
+            .sessions
+            .create(
+                "alice",
+                None,
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-a")),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await;
+
+        let res = open_stream(
+            &state,
+            "/api/panel/usage-logs/stream?session_id=direct-dirty",
+            Some(&tok_a),
+            None,
+        )
+        .await;
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "900 valid aliases + 2100 dirty whitespace aliases must open 200 OK"
+        );
+        let mut body = res.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body).await.unwrap().raw,
+            ": connected\n\n"
+        );
+
+        let names = logview::Names::default();
+        // Publish 100 live events for u-a referencing valid aliases 801..=900 (plus 1 foreign u-b event).
+        let raw_foreign = crate::live_logs::normalize_live_raw_entry(
+            &json!({
+                "request_id": "req-live-foreign",
+                "user_id": "u-b",
+                "owner_user_id": "u-b",
+                "session_id": "valid-alias-801",
+                "created_at": "2026-12-19T12:10:00.000Z",
+                "path": "/v1/messages",
+                "model": "claude-sonnet-4-6",
+                "in_flight": true,
+            }),
+            now + 1,
+        );
+        let proj_foreign =
+            crate::live_logs::live_entry_to_row(&raw_foreign, &names, now + 1, &raw_foreign);
+        usage
+            .log_stream
+            .publish_event(
+                "req-live-foreign".to_owned(),
+                true,
+                now + 1,
+                "live_req-live-foreign".to_owned(),
+                raw_foreign,
+                None,
+                &proj_foreign,
+                now + 1,
+                PublishSource::Inflight,
+            )
+            .expect("publish foreign");
+
+        for i in 801..=900usize {
+            let req_id = format!("req-live-{i}");
+            let raw = crate::live_logs::normalize_live_raw_entry(
+                &json!({
+                    "request_id": req_id,
+                    "user_id": "u-a",
+                    "owner_user_id": "u-a",
+                    "session_id": format!("valid-alias-{i}"),
+                    "created_at": "2026-12-19T12:10:01.000Z",
+                    "path": "/v1/messages",
+                    "model": "claude-sonnet-4-6",
+                    "in_flight": true,
+                }),
+                now + i as i64,
+            );
+            let proj = crate::live_logs::live_entry_to_row(&raw, &names, now + i as i64, &raw);
+            usage
+                .log_stream
+                .publish_event(
+                    req_id.clone(),
+                    true,
+                    now + i as i64,
+                    format!("live_{req_id}"),
+                    raw,
+                    None,
+                    &proj,
+                    now + i as i64,
+                    PublishSource::Inflight,
+                )
+                .expect("publish valid live");
+        }
+
+        let mut got = Vec::with_capacity(100);
+        while got.len() < 100 {
+            let Some(frame) = tokio::time::timeout(Duration::from_millis(500), body.frame())
+                .await
+                .ok()
+                .flatten()
+            else {
+                break;
+            };
+            let bytes = frame.expect("ok frame").into_data().expect("data");
+            let raw = std::str::from_utf8(&bytes).unwrap();
+            if raw.contains("event: snapshot_required") {
+                panic!("unexpected snapshot_required when only 900 valid aliases exist");
+            }
+            if let Some(data_line) = raw.lines().find_map(|l| l.strip_prefix("data: ")) {
+                let row: Value = serde_json::from_str(data_line).unwrap();
+                got.push(row["requestId"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(
+            got.len(),
+            100,
+            "tenant live SSE must receive all 100 matching rows without LIMIT truncation by dirty whitespace aliases"
+        );
+        assert!(
+            !got.iter().any(|id| id == "req-live-foreign"),
+            "foreign tenant row must never leak"
+        );
+
+        let _ = admin_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
     }
 }
 

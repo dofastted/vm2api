@@ -140,6 +140,11 @@ fn session_filter_ids(v: &Value) -> Vec<String> {
 // Never join two users through a shared VM, even on an administrator's page.
 const SESSION_SCOPE_SQL: &str = "COALESCE('u:' || NULLIF(user_id, ''), 'k:' || NULLIF(api_key_id, ''), 'v:' || NULLIF(vm_owner_user_id, ''), 'platform')";
 
+/// Complete set of all 25 Unicode `White_Space` scalar values trimmed by Rust `str::trim()`,
+/// bound as `$2` in PostgreSQL `BTRIM(col, $2)` so SQL pre-`LIMIT` filtering and Rust
+/// `alias.trim()` have identical whitespace semantics across ASCII (`\v`, `\f`, etc.) and Unicode.
+const RUST_TRIM_WHITESPACE: &str = "\u{0009}\u{000A}\u{000B}\u{000C}\u{000D}\u{0020}\u{0085}\u{00A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}";
+
 fn session_scope(row: &Value) -> String {
     for (field, prefix) in [
         ("user_id", "u"),
@@ -1283,8 +1288,10 @@ impl UsageLogsView {
 
     /// Bounded variant of [`Self::resolve_sessions`] for long-lived SSE connections.
     /// Limits PG result rows to `max_entries + 1` distinct `(scope, side, alias)` entries and
-    /// enforces both `max_entries` and `max_bytes`. Returns `Ok(None)` on overflow so the SSE
-    /// path can fail closed with `snapshot_required` without impacting list API semantics.
+    /// enforces both `max_entries` and `max_bytes`. Uses the exact Unicode `White_Space` set
+    /// matching Rust's `str::trim()` before `LIMIT` so dirty whitespace aliases can never
+    /// consume `LIMIT` slots and truncate valid aliases. Returns `Ok(None)` on overflow so the
+    /// SSE path can degrade cleanly without impacting list API semantics.
     pub async fn resolve_sessions_bounded(
         &self,
         fl: &Filters,
@@ -1296,6 +1303,7 @@ impl UsageLogsView {
             return Ok(Some(sessions));
         }
         let direct_ids: Vec<String> = sessions.direct.iter().cloned().collect();
+        let ws = RUST_TRIM_WHITESPACE;
         let owner = fl
             .get("owner_user_id")
             .filter(|v| truthy(v))
@@ -1305,13 +1313,13 @@ impl UsageLogsView {
         let (owner_pred, limit_param, params): (String, &str, Vec<&(dyn ToSql + Sync)>) = if owner
             .is_empty()
         {
-            (String::new(), "$2", vec![&direct_ids, &limit])
+            (String::new(), "$3", vec![&direct_ids, &ws, &limit])
         } else {
             (
-                    "(user_id = $2 OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = $2 AND deleted_at IS NULL) OR vm_owner_user_id = $2) AND "
+                    "(user_id = $3 OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = $3 AND deleted_at IS NULL) OR vm_owner_user_id = $3) AND "
                         .to_owned(),
-                    "$3",
-                    vec![&direct_ids, &owner, &limit],
+                    "$4",
+                    vec![&direct_ids, &ws, &owner, &limit],
                 )
         };
         let sql = format!(
@@ -1321,16 +1329,16 @@ impl UsageLogsView {
                 WHERE {owner_pred}outbound_session_id = ANY($1::text[]) \
                   AND session_id IS NOT NULL AND outbound_session_id IS NOT NULL \
                   AND session_id <> outbound_session_id \
-                  AND BTRIM(session_id, E' \\t\\r\\n') NOT IN ('', '第三方') \
-                  AND BTRIM(outbound_session_id, E' \\t\\r\\n') NOT IN ('', '第三方') \
+                  AND BTRIM(session_id, $2) NOT IN ('', '第三方') \
+                  AND BTRIM(outbound_session_id, $2) NOT IN ('', '第三方') \
                 UNION \
                 SELECT {SESSION_SCOPE_SQL} AS scope, 'o'::text AS side, outbound_session_id AS alias \
                 FROM usage_logs \
                 WHERE {owner_pred}session_id = ANY($1::text[]) \
                   AND session_id IS NOT NULL AND outbound_session_id IS NOT NULL \
                   AND session_id <> outbound_session_id \
-                  AND BTRIM(session_id, E' \\t\\r\\n') NOT IN ('', '第三方') \
-                  AND BTRIM(outbound_session_id, E' \\t\\r\\n') NOT IN ('', '第三方') \
+                  AND BTRIM(session_id, $2) NOT IN ('', '第三方') \
+                  AND BTRIM(outbound_session_id, $2) NOT IN ('', '第三方') \
             ) AS s \
             LIMIT {limit_param}"
         );
@@ -2069,5 +2077,17 @@ mod tests {
         }
         assert_eq!(list_filter.alias_entry_count(), 20);
         assert!(list_filter.matches(&serde_json::json!({ "user_id": "u1", "session_id": "c-19" })));
+    }
+
+    #[test]
+    fn r5_p2_rust_trim_whitespace_matches_char_is_whitespace_exhaustively() {
+        for c in '\0'..=char::MAX {
+            assert_eq!(
+                c.is_whitespace(),
+                RUST_TRIM_WHITESPACE.contains(c),
+                "mismatch for U+{:04X}",
+                c as u32
+            );
+        }
     }
 }
