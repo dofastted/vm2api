@@ -850,7 +850,7 @@ fn seed_tie_keeps_unflushed_local_passive() {
 
 /// The panel's 5h / 7d percentages for `vm` (vm.json merged with `persisted`) with the node's
 /// live passive samples overlaid, as the slot list shows them.
-fn panel_windows(
+pub(super) fn panel_windows(
     engine: &SchedulerEngine,
     vm: &Value,
     persisted: Option<&Value>,
