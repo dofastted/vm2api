@@ -914,6 +914,35 @@ describe('P2-13: LogsPane MiB labeling and retention/size validation', () => {
     expect(buildRoutingSavePayload(draft, { logging }).body).toEqual({
       logging: draft.logging,
     })
+    const onChange = vi.fn()
+    const tree = LogsPane({ value: draft.logging, onChange })
+    type InputProps = {
+      id?: string
+      type?: string
+      children?: ReactNode
+      onChange?: (event: { currentTarget: { value: string } }) => void
+    }
+    function findInput(node: ReactNode): InputProps | undefined {
+      if (Array.isArray(node)) return node.map(findInput).find(Boolean)
+      if (!isValidElement<InputProps>(node)) return
+      if (node.props.id === 'logs-debug-body-chars') return node.props
+      return findInput(node.props.children)
+    }
+    const input = findInput(tree)
+    expect(input?.type).toBe('text')
+    input?.onChange?.({ currentTarget: { value: '1e' } })
+    const invalid = { logging: onChange.mock.calls[0][0] }
+    const { changedSections } = buildRoutingSavePayload(invalid, draft)
+    expect(computeSettingsBlockedReason(invalid, changedSections)).toContain(
+      '单条 Debug 字符上限'
+    )
+    expect(
+      renderToStaticMarkup(
+        <LogsPane value={invalid.logging} onChange={onChange} />
+      )
+    ).toContain('id="logs-chars-error"')
+    input?.onChange?.({ currentTarget: { value: '' } })
+    expect(onChange).toHaveBeenLastCalledWith(logging)
   })
 
   it('validates retain_days, debug_retain_days <= retain_days, and max_mb <= 102400', () => {

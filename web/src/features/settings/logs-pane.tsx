@@ -13,7 +13,6 @@ import { SettingRow } from '@/components/setting-row'
 import { settleInt, typingInt } from './int-input'
 import {
   DEBUG_BODY_CHARS_MAX,
-  DEBUG_BODY_CHARS_MIN,
   LOGGING_MAX_MB_MAX,
   LOGGING_MAX_MB_MIN,
   LOGGING_RETAIN_DAYS_MAX,
@@ -105,7 +104,7 @@ export function LogsPane({
 }: LogsPaneProps) {
   const validation = validateLoggingDraft(logging)
   const chars = logging.debug_body_chars ?? null
-  const setChars = (debug_body_chars: number | null) =>
+  const setChars = (debug_body_chars: number | string | null) =>
     onChange({ ...logging, debug_body_chars })
   return (
     <Card>
@@ -201,23 +200,28 @@ export function LogsPane({
           <div className='flex w-56 flex-col gap-2'>
             <Input
               id='logs-debug-body-chars'
-              type='number'
+              type='text'
               inputMode='numeric'
-              min={DEBUG_BODY_CHARS_MIN}
-              max={DEBUG_BODY_CHARS_MAX}
               placeholder={`自动（${debugCharsFallback}）`}
               value={chars == null ? '' : String(chars)}
               aria-invalid={!!validation.debugBodyCharsError}
               aria-describedby={
                 validation.debugBodyCharsError ? 'logs-chars-error' : undefined
               }
-              onChange={({ currentTarget }) =>
+              onChange={({ currentTarget }) => {
+                // Number inputs expose incomplete values like "1e" as an empty string.
+                const raw = currentTarget.value
+                if (raw === '') {
+                  setChars(null)
+                  return
+                }
+                const parsed = Number(raw)
                 setChars(
-                  currentTarget.value === ''
-                    ? null
-                    : currentTarget.valueAsNumber
+                  /^\d+$/.test(raw) && Number.isSafeInteger(parsed)
+                    ? parsed
+                    : raw
                 )
-              }
+              }}
             />
             <div className='flex justify-between gap-1'>
               {[null, 50_000, 100_000, 200_000, DEBUG_BODY_CHARS_MAX].map(
