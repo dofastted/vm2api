@@ -119,3 +119,78 @@ async fn obs_stream_image() {
         &boot_standby(&b, Some(&saved), CLOCK_T0 + 1).0
     ));
 }
+
+#[derive(Debug)]
+struct PausedClock {
+    t: u64,
+    armed: std::sync::atomic::AtomicBool,
+    sampled: std::sync::mpsc::Sender<()>,
+    resume: std::sync::Barrier,
+}
+impl scheduler_core::Clock for PausedClock {
+    fn now_ms(&self) -> u64 {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.sampled.send(()).unwrap();
+            self.resume.wait();
+            self.t
+        } else {
+            self.t + 1
+        }
+    }
+}
+
+async fn raced_frames(pg: Option<&vm2_store::Store>, t: u64) {
+    let vm = codex_vm_with_account("fake-a");
+    let (sampled, ready) = std::sync::mpsc::channel();
+    let clock = Arc::new(PausedClock {
+        t,
+        armed: false.into(),
+        sampled,
+        resume: std::sync::Barrier::new(2),
+    });
+    let engine = Arc::new(SchedulerEngine::with_clock(
+        Default::default(),
+        clock.clone(),
+    ));
+    engine.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
+    engine.bootstrap(scheduler_proto::BootstrapRequest {
+        controller_epoch: "fake-race".into(),
+        role: scheduler_proto::Role::Leader,
+        config_version: Some(1),
+        config_snapshot: boot_standby(&vm, None, t).0.config_snapshot().raw.clone(),
+        ..Default::default()
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let mut first = stream_tap(&engine, &tx);
+    let mut second = stream_tap(&engine, &tx);
+    let frame = |pct| json!({"primary":{"window_minutes":300,"used_percent":pct}});
+    clock.armed.store(true, Ordering::SeqCst);
+    std::thread::scope(|s| {
+        s.spawn(move || stream_frame(&mut first, frame(30)));
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (sent, done) = std::sync::mpsc::channel();
+        s.spawn(move || {
+            stream_frame(&mut second, frame(100));
+            sent.send(()).unwrap();
+        });
+        // A serialized second reader cannot return until the first clock is released.
+        let completed = done.recv_timeout(Duration::from_millis(100)).is_ok();
+        clock.resume.wait();
+        if !completed {
+            done.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    });
+    let mut row = None;
+    for event in drain(&mut rx) {
+        flush_test_frames(&engine, pg, &mut row, vec![event]).await;
+    }
+    let saved = committed(pg, &mut row).await;
+    assert_eq!(windows(&engine).0, 100.0);
+    assert!(gate_reached(&boot_standby(&vm, Some(&saved), t + 1).0));
+}
+
+#[tokio::test]
+async fn obs_race() {
+    let _guard = PG_SLOT.lock().await;
+    raced_frames(fresh_database(CLOCK_T0 + 1).await.as_ref(), CLOCK_T0).await;
+}

@@ -338,22 +338,26 @@ pub struct CodexRateLimitTap {
     framer: Option<Utf8SseFrameDecoder>,
     merged: CodexRateLimitSnapshot,
     on_update: FrameCallback,
+    order: Option<&'static parking_lot::Mutex<()>>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl CodexRateLimitTap {
     pub fn new(mut on_update: CodexRateLimitCallback) -> Self {
         Self::with_delta(
+            None,
             Box::new(scheduler_core::now_ms),
             Box::new(move |_, merged, _| on_update(merged)),
         )
     }
 
     pub(crate) fn with_delta(
+        order: Option<&'static parking_lot::Mutex<()>>,
         clock: Box<dyn Fn() -> u64 + Send + Sync>,
         on_update: FrameCallback,
     ) -> Self {
         Self {
+            order,
             clock,
             framer: Some(Utf8SseFrameDecoder::new(MAX_TAP_FRAME_BYTES)),
             merged: CodexRateLimitSnapshot::default(),
@@ -402,6 +406,8 @@ impl CodexRateLimitTap {
         };
         // A relative reset belongs to this frame, even when a later partial frame
         // carries the window forward. Freeze it before building either view.
+        // The sample clock and the synchronous observer must see the same slot order.
+        let _order = self.order.map(|order| order.lock());
         let now_ms = (self.clock)();
         for window in [&mut snapshot.primary, &mut snapshot.secondary]
             .into_iter()

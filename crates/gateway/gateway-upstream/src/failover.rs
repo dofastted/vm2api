@@ -503,7 +503,7 @@ impl FailoverRunner {
         body_snippet: Option<&str>,
     ) -> Option<scheduler_proto::QuotaHeaders> {
         let (vm_id, grant) = request;
-        let _order = codex_quota_order_lock(vm_id);
+        let _order = codex_quota_order_lock(vm_id).lock();
         let now_ms = engine.now_ms();
         let before = engine.codex_quota_origins(node_key.as_str()).0;
         let result = crate::quota_headers::apply_response_at(
@@ -568,9 +568,9 @@ impl FailoverRunner {
         let mut generations = [0; 5];
         let clock = engine.clone();
         let tap = CodexRateLimitTap::with_delta(
+            Some(codex_quota_order_lock(&vm_id)),
             Box::new(move || clock.now_ms()),
             Box::new(move |headers, merged, now_ms| {
-                let _order = codex_quota_order_lock(&vm_id);
                 let before = engine.codex_quota_origins(node_key.as_str()).0;
                 let result = crate::quota_headers::apply_response_at(
                     &engine,
@@ -1150,10 +1150,10 @@ static CODEX_QUOTA_ORDER: [parking_lot::Mutex<()>; CODEX_QUOTA_ORDER_STRIPES] =
 /// handed to the write-behind queue under it, so the node and the queue (and through it PG)
 /// order two readings of the same millisecond the same way (#4680 review P1-2). Neither step
 /// blocks: the node update is in memory and the queue send is `try_send`.
-fn codex_quota_order_lock(vm_id: &str) -> parking_lot::MutexGuard<'static, ()> {
+fn codex_quota_order_lock(vm_id: &str) -> &'static parking_lot::Mutex<()> {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
     let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(vm_id.trim());
-    CODEX_QUOTA_ORDER[(hash % CODEX_QUOTA_ORDER_STRIPES as u64) as usize].lock()
+    &CODEX_QUOTA_ORDER[(hash % CODEX_QUOTA_ORDER_STRIPES as u64) as usize]
 }
 
 /// Per field, the node's passive frame counter value of a frame applied after the counter read
