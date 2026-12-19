@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useSearch } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -30,9 +30,16 @@ export function ImportPage() {
       : requested || 'onboard'
   const activeTab = tab === 'gemini' && meResolved && !isAdmin ? 'onboard' : tab
   const onboardActive = activeTab === 'onboard'
+  const [onboardVisited, setOnboardVisited] = useState(onboardActive)
+  useEffect(() => {
+    if (onboardActive && !onboardVisited) {
+      setOnboardVisited(true)
+    }
+  }, [onboardActive, onboardVisited])
+  const onboardMounted = onboardVisited || onboardActive
   const dash = useQuery({
     ...dashboardQueryOptions(),
-    enabled: onboardActive,
+    enabled: onboardMounted,
   })
   return (
     <PageHeader
@@ -41,7 +48,10 @@ export function ImportPage() {
     >
       <Tabs
         value={activeTab}
-        onValueChange={(nextTab) => setSelected({ requested, tab: nextTab })}
+        onValueChange={(nextTab) => {
+          if (nextTab === 'onboard') setOnboardVisited(true)
+          setSelected({ requested, tab: nextTab })
+        }}
         className='max-w-6xl gap-6'
       >
         <TabsList>
@@ -49,8 +59,14 @@ export function ImportPage() {
           <TabsTrigger value='package'>导入 JSON 包</TabsTrigger>
           {isAdmin ? <TabsTrigger value='gemini'>Gemini</TabsTrigger> : null}
         </TabsList>
-        <TabsContent value='onboard'>
-          {onboardActive ? (
+        {/* 粘性 forceMount：直达 /import?tab=gemini 时不挂载也不拉取 dashboard；
+            进入过「上线一台」后切走再切回保持原生授权终端与流程状态不断联（PR #3416）。 */}
+        <TabsContent
+          value='onboard'
+          forceMount={onboardMounted || undefined}
+          className='data-[state=inactive]:hidden'
+        >
+          {onboardMounted ? (
             <QueryGate
               loading={dash.isLoading}
               error={dash.error}

@@ -131,7 +131,7 @@ export function useElementScrollMargin(
   return margin
 }
 
-/** 根据容器宽度与卡片最小宽度推算响应式 CSS Grid 的实际列数，供按行虚拟化使用。 */
+/** 根据容器内容区宽度（扣除左右 padding）与卡片最小宽度推算响应式 CSS Grid 的实际列数，供按行虚拟化使用。 */
 export function useResponsiveGridColumns(
   ref: React.RefObject<HTMLElement | null>,
   minCardWidth: number,
@@ -147,9 +147,19 @@ export function useResponsiveGridColumns(
     const el = ref.current
     if (!el) return
     const sync = () => {
-      const w = el.clientWidth || el.getBoundingClientRect().width
-      if (w > 0) {
-        const next = calc(w)
+      const raw = el.clientWidth || el.getBoundingClientRect().width
+      if (raw > 0) {
+        const style =
+          typeof window !== 'undefined' &&
+          typeof window.getComputedStyle === 'function'
+            ? window.getComputedStyle(el)
+            : null
+        const padX = style
+          ? (parseFloat(style.paddingLeft) || 0) +
+            (parseFloat(style.paddingRight) || 0)
+          : 0
+        const contentWidth = raw - padX
+        const next = calc(contentWidth > 0 ? contentWidth : raw)
         setCols((prev) => (prev === next ? prev : next))
       }
     }

@@ -2095,7 +2095,7 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
       </QueryClientProvider>
     )
     expect(geminiHtml).toContain('Gemini 宿主环境')
-    expect(geminiHtml).not.toContain('选择或创建槽位')
+    expect(geminiHtml).not.toContain('将要创建')
     expect(dashboardQueries()).toHaveLength(1)
     expect(dashboardQueries()[0]?.enabled).toBe(false)
 
@@ -2112,19 +2112,82 @@ test('ImportPage on /import?tab=gemini does not fetch /api/panel/dashboard or mo
     expect(dashboardQueries()).toHaveLength(1)
     expect(dashboardQueries()[0]?.enabled).toBe(false)
 
-    // 3) Default onboard tab enables dashboard query
+    // 3) Default onboard tab enables dashboard query and latches sticky forceMount
     geminiHarness.queries = []
     routerSearch.tab = undefined
-    renderToStaticMarkup(
+    const onboardHtml = renderToStaticMarkup(
       <QueryClientProvider client={client}>
         <ImportPage />
       </QueryClientProvider>
     )
     expect(dashboardQueries().length).toBeGreaterThanOrEqual(1)
     expect(dashboardQueries()[0]?.enabled).toBe(true)
+    expect(onboardHtml).toContain('上线一台')
+
+    // 4) Switching away from onboard -> gemini preserves mounted OnboardFlow (PR #3416)
+    geminiHarness.hooks = { values: [], cursor: 0 }
+    geminiHarness.queries = []
+    routerSearch.tab = undefined
+    client.setQueryData(['panel', 'dashboard'], { vms: [] })
+    const renderSticky = () => {
+      geminiHarness.hooks!.cursor = 0
+      return renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ImportPage />
+        </QueryClientProvider>
+      )
+    }
+    const firstOnboardHtml = renderSticky()
+    expect(firstOnboardHtml).toContain('将要创建')
+    // Simulate user switching tab from onboard -> gemini (selected state is hook slot 0, onboardVisited is hook slot 1)
+    geminiHarness.hooks.values[0] = { requested: undefined, tab: 'gemini' }
+    geminiHarness.queries = []
+    const switchedToGeminiHtml = renderSticky()
+    // OnboardFlow remains forceMounted inside the hidden inactive tab panel while Gemini tab renders
+    expect(switchedToGeminiHtml).toContain('Gemini 宿主环境')
+    expect(switchedToGeminiHtml).toContain('将要创建')
+    expect(switchedToGeminiHtml).toContain('data-[state=inactive]:hidden')
+    expect(dashboardQueries()[0]?.enabled).toBe(true)
   } finally {
+    geminiHarness.hooks = null
     routerSearch.tab = undefined
     geminiHarness.queries = []
+    client.clear()
+  }
+})
+
+test('importGeminiProxyText handles cached panel/proxies payload with undefined proxies field', async () => {
+  const client = new QueryClient()
+  client.setQueryData(proxiesQueryOptions().queryKey, { error: 'stale' })
+  const newProxy = {
+    id: 'px-new-safe',
+    label: 'New',
+    host: '203.0.113.10',
+    port: 1080,
+    enabled: true,
+    kind: 'socks5',
+    address_family: 4,
+    status: 'ok',
+  }
+  const apiSpy = vi.spyOn(apiModule, 'api').mockImplementation((path) => {
+    if (path === '/api/panel/proxies/import') {
+      return Promise.resolve({ added: 1, items: [newProxy] }) as never
+    }
+    return Promise.reject(new Error('pool refresh unavailable')) as never
+  })
+  try {
+    const result = await importGeminiProxyText({
+      client,
+      text: 'socks5://203.0.113.10:1080',
+    })
+    expect(result.proxy.id).toBe('px-new-safe')
+    expect(
+      client.getQueryData<{ proxies?: Array<{ id: string }> }>(
+        geminiProxyOptions.queryKey
+      )?.proxies
+    ).toEqual([newProxy])
+  } finally {
+    apiSpy.mockRestore()
     client.clear()
   }
 })

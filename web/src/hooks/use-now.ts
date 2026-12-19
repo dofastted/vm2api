@@ -19,12 +19,15 @@ function subscribeSharedClock(intervalMs: number, listener: () => void) {
     clockBuckets.set(intervalMs, bucket)
   }
   bucket.listeners.add(listener)
+  const current = Date.now()
   if (bucket.timer === null) {
-    bucket.now = Date.now()
+    bucket.now = current
     bucket.timer = setInterval(() => {
       bucket!.now = Date.now()
       for (const fn of bucket!.listeners) fn()
     }, intervalMs)
+  } else if (current - bucket.now >= intervalMs / 2) {
+    bucket.now = current
   }
   return () => {
     bucket!.listeners.delete(listener)
@@ -51,9 +54,11 @@ const NOOP_UNSUBSCRIBE = () => {}
  */
 export function useNow(intervalMs = 30_000, enabled = true): number {
   const initialNowRef = useRef<number | null>(null)
-  if (initialNowRef.current === null) {
+  const prevEnabledRef = useRef(enabled)
+  if (initialNowRef.current === null || (enabled && !prevEnabledRef.current)) {
     initialNowRef.current = Date.now()
   }
+  prevEnabledRef.current = enabled
   const subscribe = useCallback(
     (onStoreChange: () => void) =>
       enabled

@@ -2282,6 +2282,49 @@ describe('VM destructive action confirmations', () => {
         for (const unsub of unsubscribers) unsub()
         expect(clearIntervalSpy).toHaveBeenCalledTimes(1)
         expect(freshNow.activeSharedClockCount()).toBe(0)
+
+        // 3) Re-enabling from false -> true refreshes initialNowRef, and joining a stale bucket refreshes bucket.now
+        const stateSlots: Array<{ current: unknown }> = []
+        let refCursor = 0
+        vi.resetModules()
+        vi.doMock('react', () => ({
+          ...actualReact,
+          useRef: <T,>(init: T) => {
+            const idx = refCursor++
+            if (idx >= stateSlots.length) stateSlots[idx] = { current: init }
+            return stateSlots[idx] as { current: T }
+          },
+          useCallback: <T,>(fn: T) => fn,
+          useSyncExternalStore: (
+            subscribe: (cb: () => void) => () => void,
+            getSnapshot: () => number
+          ) => {
+            subSpies.push(subscribe)
+            return getSnapshot()
+          },
+        }))
+        const reenableNow = await import('@/hooks/use-now')
+        subSpies.length = 0
+        refCursor = 0
+        const tDisabled = reenableNow.useNow(30_000, false)
+        vi.advanceTimersByTime(20_000)
+        refCursor = 0
+        const tReenabled = reenableNow.useNow(30_000, true)
+        expect(tReenabled).toBe(tDisabled + 20_000)
+
+        // First subscriber starts bucket at T0; second joins at T0 + 20s (>= 15s = intervalMs/2) -> bucket refreshes
+        const unsubA = subSpies[subSpies.length - 1](() => {})
+        vi.advanceTimersByTime(20_000)
+        const joinSubIdx = subSpies.length
+        refCursor = 100
+        reenableNow.useNow(30_000, true)
+        const unsubB = subSpies[joinSubIdx](() => {})
+        refCursor = 100
+        const joinedSnapshot = reenableNow.useNow(30_000, true)
+        expect(joinedSnapshot).toBe(tReenabled + 20_000)
+        unsubA()
+        unsubB()
+        expect(reenableNow.activeSharedClockCount()).toBe(0)
       } finally {
         vi.resetModules()
         vi.doUnmock('react')

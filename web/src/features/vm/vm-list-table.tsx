@@ -2533,6 +2533,7 @@ export function VmTable({
   const rowBaseHeight = coarse ? 48 : isOps ? 32 : 38
   const zoomScale = zoom / 100 || 1
   const rowVirtualizer = useWindowVirtualizer({
+    enabled: shouldVirtualize,
     count: shouldVirtualize ? flatItems.length : 0,
     estimateSize: (index) => {
       const item = flatItems[index]
@@ -2540,11 +2541,23 @@ export function VmTable({
       if (item.kind === 'group') return 33 * zoomScale
       return (expanded.has(item.row.vm.id) ? 340 : rowBaseHeight) * zoomScale
     },
+    measureElement: (el) => {
+      const rectHeight = el.getBoundingClientRect().height
+      if (rectHeight > 0) return Math.round(rectHeight)
+      return Math.round((el as HTMLElement).offsetHeight * zoomScale)
+    },
     getItemKey: (index) => flatItems[index]?.key ?? index,
     overscan: 8,
     scrollMargin,
     initialRect: DEFAULT_VIRTUAL_WINDOW_RECT,
   })
+  const rowVirtualizerRef = useRef(rowVirtualizer)
+  rowVirtualizerRef.current = rowVirtualizer
+  useEffect(() => {
+    if (shouldVirtualize) {
+      rowVirtualizerRef.current.measure()
+    }
+  }, [shouldVirtualize, zoomScale])
   const virtualItems = shouldVirtualize ? rowVirtualizer.getVirtualItems() : []
   const topPad =
     shouldVirtualize && virtualItems.length > 0
@@ -2558,6 +2571,9 @@ export function VmTable({
             (virtualItems[virtualItems.length - 1].end - scrollMargin)
         )
       : 0
+  // spacer 位于带 CSS `zoom: zoomScale` 的表格容器内，按 `zoomScale` 反除避免二次缩放。
+  const topSpacerHeight = topPad / zoomScale
+  const bottomSpacerHeight = bottomPad / zoomScale
   const gridTemplate = buildVmTableGridTemplate(
     Boolean(selection),
     firstColWidth,
@@ -2880,12 +2896,12 @@ export function VmTable({
               <span className='sr-only'>操作</span>
             </div>
           </div>
-          {topPad > 0 ? (
+          {topSpacerHeight > 0 ? (
             <div
               aria-hidden='true'
               data-virtual-spacer='top'
               className='col-span-full'
-              style={{ height: `${topPad}px` }}
+              style={{ height: `${topSpacerHeight}px` }}
             />
           ) : null}
           {(shouldVirtualize
@@ -3023,12 +3039,12 @@ export function VmTable({
               />
             )
           })}
-          {bottomPad > 0 ? (
+          {bottomSpacerHeight > 0 ? (
             <div
               aria-hidden='true'
               data-virtual-spacer='bottom'
               className='col-span-full'
-              style={{ height: `${bottomPad}px` }}
+              style={{ height: `${bottomSpacerHeight}px` }}
             />
           ) : null}
         </div>

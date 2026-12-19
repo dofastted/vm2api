@@ -572,11 +572,11 @@ export async function importGeminiProxyText({
     const resolved = pool.find((p) => p.id === addedItem.id) ?? addedItem
     if (!pool.some((p) => p.id === resolved.id)) {
       client.setQueryData<{
-        proxies: GeminiProxy[]
+        proxies?: GeminiProxy[]
         config?: { bind_limit_gemini?: number | null }
       }>(geminiProxyOptions.queryKey, (current) =>
         current
-          ? { ...current, proxies: [...current.proxies, resolved] }
+          ? { ...current, proxies: [...(current.proxies ?? []), resolved] }
           : { proxies: [resolved] }
       )
     }

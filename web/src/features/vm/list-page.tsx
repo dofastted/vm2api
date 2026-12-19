@@ -25,6 +25,7 @@ import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
+import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -80,7 +81,12 @@ import {
   type VmDeleteResult,
 } from '@/features/vm/delete-vm'
 import { FleetPulse } from '@/features/vm/fleet-pulse'
-import { buildProxyMap, geminiSlot } from '@/features/vm/gemini-slot'
+import {
+  buildProxyMap,
+  geminiSlot,
+  geminiSlotExpiryEpoch,
+  hasGeminiPendingExpiry,
+} from '@/features/vm/gemini-slot'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
@@ -485,6 +491,15 @@ export function VmListPage() {
   const geminiHostKey = geminiInventory
     ? `${geminiInventory.available ? 1 : 0}|${geminiInventory.payload_issue ?? ''}|${geminiInventory.payload_state ?? ''}|${geminiInventory.release_activated ?? ''}|${geminiInventory.oauth_runtime_issue ?? ''}`
     : ''
+  const geminiHasPendingExpiry = useMemo(
+    () =>
+      Boolean(
+        geminiInventory?.available &&
+        hasGeminiPendingExpiry(geminiInventory.environments)
+      ),
+    [geminiInventory]
+  )
+  const geminiClockNow = useNow(60_000, geminiHasPendingExpiry)
   const geminiSlotCacheRef = useRef<
     Map<
       string,
@@ -492,6 +507,7 @@ export function VmListPage() {
         env: GeminiEnvironment
         proxy: VmProxySnap | undefined
         hostKey: string
+        expiryEpoch: number
         slot: Vm
       }
     >
@@ -508,33 +524,42 @@ export function VmListPage() {
         env: GeminiEnvironment
         proxy: VmProxySnap | undefined
         hostKey: string
+        expiryEpoch: number
         slot: Vm
       }
     >()
     const geminiSlots = geminiInventory.environments.map((environment) => {
       const proxy = proxyById.get(environment.proxy_id)
+      const expiryEpoch = geminiSlotExpiryEpoch(environment, geminiClockNow)
       const cached = prevCache.get(environment.id)
       if (
         cached &&
         cached.env === environment &&
         cached.proxy === proxy &&
-        cached.hostKey === geminiHostKey
+        cached.hostKey === geminiHostKey &&
+        cached.expiryEpoch === expiryEpoch
       ) {
         nextCache.set(environment.id, cached)
         return cached.slot
       }
-      const slot = geminiSlot(environment, geminiInventory, proxyById)
+      const slot = geminiSlot(
+        environment,
+        geminiInventory,
+        proxyById,
+        geminiClockNow
+      )
       nextCache.set(environment.id, {
         env: environment,
         proxy,
         hostKey: geminiHostKey,
+        expiryEpoch,
         slot,
       })
       return slot
     })
     geminiSlotCacheRef.current = nextCache
     return [...vms, ...geminiSlots]
-  }, [vms, geminiInventory, proxyById, geminiHostKey])
+  }, [vms, geminiInventory, proxyById, geminiHostKey, geminiClockNow])
   const slotPoolsCacheRef = useRef<
     Map<string, { raw: Vm; pools: PoolBriefRef[] | undefined; out: Vm }>
   >(new Map())

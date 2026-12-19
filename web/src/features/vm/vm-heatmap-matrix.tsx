@@ -904,92 +904,128 @@ function HeatmapSectionGrid({
   }, [shouldVirtualize, items, expanded, cols])
 
   const rowVirtualizer = useWindowVirtualizer({
+    enabled: shouldVirtualize,
     count: shouldVirtualize ? visualRows.length : 0,
     estimateSize: (idx) => {
       const row = visualRows[idx]
       return row && row.length === 1 && expanded.has(row[0].vm.id) ? 420 : 126
     },
+    gap: 6,
     overscan: 3,
     scrollMargin,
     initialRect: DEFAULT_VIRTUAL_WINDOW_RECT,
   })
+  const rowVirtualizerRef = useRef(rowVirtualizer)
+  rowVirtualizerRef.current = rowVirtualizer
+  useEffect(() => {
+    if (shouldVirtualize) {
+      rowVirtualizerRef.current.measure()
+    }
+  }, [shouldVirtualize, cols, expanded])
 
-  const virtualRows = shouldVirtualize ? rowVirtualizer.getVirtualItems() : []
+  const renderCardItem = (m: CardMetrics) => {
+    const open = expanded.has(m.vm.id)
+    const selected = selectedIds?.has(m.vm.id) ?? false
+    const detailId = `vm-heat-detail-${m.vm.id}`
+    return (
+      <div
+        key={m.vm.id}
+        role='listitem'
+        className={
+          open
+            ? shouldVirtualize
+              ? 'grid gap-y-1.5'
+              : 'col-span-full grid grid-cols-subgrid gap-y-1.5'
+            : 'min-w-0'
+        }
+      >
+        <HeatCard
+          m={m}
+          now={now}
+          open={open}
+          selected={selected}
+          showSlotCode={showSlotCode}
+          onToggleSelect={onToggleSelect}
+          onToggle={onToggle}
+          onOpenDetail={onOpenDetail}
+          onCardKeyDown={onCardKeyDown}
+        />
+        {open ? (
+          <div className='col-span-full overflow-hidden rounded-[6px] border border-border bg-[color:var(--ops-drawer-bg)]'>
+            <VmRowDetail
+              id={detailId}
+              vm={m.vm}
+              accounts={accounts}
+              now={now}
+              theme='ops'
+              onOpenDetail={() => onOpenDetail(m.vm)}
+            />
+          </div>
+        ) : null}
+      </div>
+    )
+  }
+
+  if (!shouldVirtualize) {
+    return (
+      <div
+        ref={containerRef}
+        role='list'
+        aria-label='槽位热力卡片矩阵'
+        className='grid grid-flow-row-dense grid-cols-[repeat(auto-fill,minmax(min(100%,340px),1fr))] gap-1.5'
+      >
+        {items.map(renderCardItem)}
+      </div>
+    )
+  }
+
+  const virtualRows = rowVirtualizer.getVirtualItems()
   const topPad =
-    shouldVirtualize && virtualRows.length > 0
+    virtualRows.length > 0
       ? Math.max(0, virtualRows[0].start - scrollMargin)
       : 0
   const bottomPad =
-    shouldVirtualize && virtualRows.length > 0
+    virtualRows.length > 0
       ? Math.max(
           0,
           rowVirtualizer.getTotalSize() -
             (virtualRows[virtualRows.length - 1].end - scrollMargin)
         )
       : 0
-  const visibleItems = shouldVirtualize
-    ? virtualRows.flatMap((vr) => visualRows[vr.index] ?? [])
-    : items
 
   return (
     <div
       ref={containerRef}
-      data-virtualized={shouldVirtualize ? 'true' : undefined}
-      style={
-        shouldVirtualize
-          ? {
-              paddingTop: `${topPad}px`,
-              paddingBottom: `${bottomPad}px`,
-            }
-          : undefined
-      }
+      data-virtualized='true'
+      role='list'
+      aria-label='槽位热力卡片矩阵'
+      className='flex flex-col gap-1.5'
+      style={{
+        paddingTop: `${topPad}px`,
+        paddingBottom: `${bottomPad}px`,
+      }}
     >
-      <div
-        role='list'
-        aria-label='槽位热力卡片矩阵'
-        className='grid grid-flow-row-dense grid-cols-[repeat(auto-fill,minmax(min(100%,340px),1fr))] gap-1.5'
-      >
-        {visibleItems.map((m) => {
-          const open = expanded.has(m.vm.id)
-          const selected = selectedIds?.has(m.vm.id) ?? false
-          const detailId = `vm-heat-detail-${m.vm.id}`
-          return (
-            <div
-              key={m.vm.id}
-              role='listitem'
-              className={
-                open
-                  ? 'col-span-full grid grid-cols-subgrid gap-y-1.5'
-                  : 'min-w-0'
-              }
-            >
-              <HeatCard
-                m={m}
-                now={now}
-                open={open}
-                selected={selected}
-                showSlotCode={showSlotCode}
-                onToggleSelect={onToggleSelect}
-                onToggle={onToggle}
-                onOpenDetail={onOpenDetail}
-                onCardKeyDown={onCardKeyDown}
-              />
-              {open ? (
-                <div className='col-span-full overflow-hidden rounded-[6px] border border-border bg-[color:var(--ops-drawer-bg)]'>
-                  <VmRowDetail
-                    id={detailId}
-                    vm={m.vm}
-                    accounts={accounts}
-                    now={now}
-                    theme='ops'
-                    onOpenDetail={() => onOpenDetail(m.vm)}
-                  />
-                </div>
-              ) : null}
-            </div>
-          )
-        })}
-      </div>
+      {virtualRows.map((vr) => {
+        const rowItems = visualRows[vr.index] ?? []
+        const isExpandedRow =
+          rowItems.length === 1 && expanded.has(rowItems[0].vm.id)
+        return (
+          <div
+            key={vr.key}
+            ref={rowVirtualizer.measureElement}
+            data-index={vr.index}
+            data-virtual-row={vr.index}
+            className='grid gap-1.5'
+            style={{
+              gridTemplateColumns: isExpandedRow
+                ? 'minmax(0, 1fr)'
+                : `repeat(${cols}, minmax(0, 1fr))`,
+            }}
+          >
+            {rowItems.map(renderCardItem)}
+          </div>
+        )
+      })}
     </div>
   )
 }

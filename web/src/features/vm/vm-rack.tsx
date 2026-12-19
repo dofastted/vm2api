@@ -1,4 +1,4 @@
-import { useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { Plus, Server } from 'lucide-react'
@@ -80,79 +80,104 @@ function RackZoneGrid({
   const scrollMargin = useElementScrollMargin(containerRef, shouldVirtualize)
   const rowCount = Math.ceil(zoneVms.length / cols)
   const rowVirtualizer = useWindowVirtualizer({
+    enabled: shouldVirtualize,
     count: shouldVirtualize ? rowCount : 0,
     estimateSize: () => BLADE_ROW_HEIGHT_PX[size],
+    gap: 8,
     overscan: 3,
     scrollMargin,
     initialRect: DEFAULT_VIRTUAL_WINDOW_RECT,
   })
-  const virtualRows = shouldVirtualize ? rowVirtualizer.getVirtualItems() : []
+  const rowVirtualizerRef = useRef(rowVirtualizer)
+  rowVirtualizerRef.current = rowVirtualizer
+  useEffect(() => {
+    if (shouldVirtualize) {
+      rowVirtualizerRef.current.measure()
+    }
+  }, [shouldVirtualize, cols, size])
+
+  const renderCard = (vm: Vm) =>
+    size === 's' ? (
+      <VmUnit
+        key={vm.id}
+        vm={vm}
+        accounts={accounts}
+        now={now}
+        showSlotCode={showSlotCode}
+        theme={theme}
+        selected={selectedIds?.has(vm.id)}
+        onToggleSelect={onToggleSelect}
+      />
+    ) : (
+      <VmBlade
+        key={vm.id}
+        vm={vm}
+        accounts={accounts}
+        size={size}
+        now={now}
+        showSlotCode={showSlotCode}
+        theme={theme}
+        selected={selectedIds?.has(vm.id)}
+        onToggleSelect={onToggleSelect}
+      />
+    )
+
+  if (!shouldVirtualize) {
+    return (
+      <div
+        ref={containerRef}
+        className='grid gap-2 p-2 sm:px-3 sm:pt-2.5 sm:pb-3'
+        style={{
+          gridTemplateColumns: `repeat(auto-fill, minmax(min(100%, ${BLADE_MIN[size]}), 1fr))`,
+        }}
+      >
+        {zoneVms.map(renderCard)}
+      </div>
+    )
+  }
+
+  const virtualRows = rowVirtualizer.getVirtualItems()
   const topPad =
-    shouldVirtualize && virtualRows.length > 0
+    virtualRows.length > 0
       ? Math.max(0, virtualRows[0].start - scrollMargin)
       : 0
   const bottomPad =
-    shouldVirtualize && virtualRows.length > 0
+    virtualRows.length > 0
       ? Math.max(
           0,
           rowVirtualizer.getTotalSize() -
             (virtualRows[virtualRows.length - 1].end - scrollMargin)
         )
       : 0
-  const visibleVms = shouldVirtualize
-    ? virtualRows.length > 0
-      ? zoneVms.slice(
-          virtualRows[0].index * cols,
-          (virtualRows[virtualRows.length - 1].index + 1) * cols
-        )
-      : []
-    : zoneVms
 
   return (
-    <div
-      ref={containerRef}
-      data-virtualized={shouldVirtualize ? 'true' : undefined}
-      style={
-        shouldVirtualize
-          ? {
-              paddingTop: `${topPad}px`,
-              paddingBottom: `${bottomPad}px`,
-            }
-          : undefined
-      }
-    >
+    <div className='p-2 sm:px-3 sm:pt-2.5 sm:pb-3'>
       <div
-        className='grid gap-2 p-2 sm:px-3 sm:pt-2.5 sm:pb-3'
+        ref={containerRef}
+        data-virtualized='true'
+        className='flex flex-col gap-2'
         style={{
-          gridTemplateColumns: `repeat(auto-fill, minmax(min(100%, ${BLADE_MIN[size]}), 1fr))`,
+          paddingTop: `${topPad}px`,
+          paddingBottom: `${bottomPad}px`,
         }}
       >
-        {visibleVms.map((vm) =>
-          size === 's' ? (
-            <VmUnit
-              key={vm.id}
-              vm={vm}
-              accounts={accounts}
-              now={now}
-              showSlotCode={showSlotCode}
-              theme={theme}
-              selected={selectedIds?.has(vm.id)}
-              onToggleSelect={onToggleSelect}
-            />
-          ) : (
-            <VmBlade
-              key={vm.id}
-              vm={vm}
-              accounts={accounts}
-              size={size}
-              now={now}
-              showSlotCode={showSlotCode}
-              theme={theme}
-              selected={selectedIds?.has(vm.id)}
-              onToggleSelect={onToggleSelect}
-            />
+        {virtualRows.map((vr) => {
+          const rowVms = zoneVms.slice(vr.index * cols, (vr.index + 1) * cols)
+          return (
+            <div
+              key={vr.key}
+              ref={rowVirtualizer.measureElement}
+              data-index={vr.index}
+              data-virtual-row={vr.index}
+              className='grid gap-2'
+              style={{
+                gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+              }}
+            >
+              {rowVms.map(renderCard)}
+            </div>
           )
-        )}
+        })}
       </div>
     </div>
   )
