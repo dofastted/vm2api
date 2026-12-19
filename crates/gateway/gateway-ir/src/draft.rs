@@ -1201,6 +1201,11 @@ pub struct AttemptDraft {
     /// or automatic cross-OS derivation `<effective_work_root>/<project_slug>`).
     pub caller_cwd_virtualized: bool,
     pub id_map: AttemptIdMap,
+    /// Post-WAF gateway-injected operator system prompt texts (global
+    /// `craggemini_system_prompt` + pool `override` / `append`) recorded by the Gemini
+    /// pre-sanitizer for response masking and usage deduction audits. Internal audit state:
+    /// never serialized onto any upstream wire, `transport_envelope`, or `extra_fields`.
+    pub gateway_injected_system_texts: Vec<String>,
 }
 
 impl AttemptDraft {
@@ -1222,6 +1227,7 @@ impl AttemptDraft {
             caller_cwd_resolved: false,
             caller_cwd_virtualized: false,
             id_map: AttemptIdMap::new(),
+            gateway_injected_system_texts: Vec::new(),
         }
     }
 

@@ -354,13 +354,6 @@ pub(super) fn compute_pool_operator_directive_mask(
         .map(str::to_owned);
 
     let Some(pt) = pool_text else {
-        if mode == "override" {
-            for (idx, d) in draft.directives().iter().enumerate() {
-                if d.position == DirectivePos::Leading {
-                    mask[idx] = true;
-                }
-            }
-        }
         return mask;
     };
 

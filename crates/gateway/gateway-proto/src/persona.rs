@@ -677,7 +677,9 @@ impl PersonaResponseMaskConfig {
             if is_caller_text(raw) {
                 continue;
             }
-            if raw.chars().count() >= 12 {
+            // Literal-only masks receive verified operator text, including short CJK rules.
+            // The CC billing/identity heuristic retains its minimum matching length.
+            if !include_billing_regex || raw.chars().count() >= 12 {
                 target_set.insert(raw.to_owned());
             }
             for para in raw.split("\n\n") {
@@ -895,8 +897,11 @@ impl PersonaTextStreamMasker {
         }
 
         let mut remaining = buf[pos..].to_owned();
-        if !final_flush && remaining.len() > MAX_STREAM_MASK_HOLD {
-            let mut cut = remaining.len() - MAX_STREAM_MASK_HOLD;
+        // The configured length is in characters, so a legitimate multibyte target
+        // can span more than the default byte limit. Targets are longest first.
+        let hold = MAX_STREAM_MASK_HOLD.max(self.cfg.targets.first().map_or(0, String::len));
+        if !final_flush && remaining.len() > hold {
+            let mut cut = remaining.len() - hold;
             while cut < remaining.len() && !remaining.is_char_boundary(cut) {
                 cut += 1;
             }
@@ -1041,6 +1046,25 @@ mod tests {
         assert!(hide_persona_usage_in_place(&mut with_thoughts, &cfg));
         assert_eq!(with_thoughts["input_tokens"], 380);
         assert_eq!(with_thoughts["total_tokens"], 530);
+    }
+
+    #[test]
+    fn literal_mask_handles_short_and_multibyte_prompts_split_across_frames() {
+        let long = "测".repeat(24_000);
+        let cfg = PersonaResponseMaskConfig::build(
+            &["简短提示词".into(), long.clone()],
+            &HashSet::new(),
+            "",
+            false,
+        )
+        .unwrap();
+        let mut masker = PersonaTextStreamMasker::new(cfg);
+        assert_eq!(masker.push("before简短"), "before");
+        assert_eq!(masker.push("提示词"), "");
+        assert_eq!(masker.push(&long[..69_000]), "");
+        assert_eq!(masker.push(&long[69_000..]), "");
+        assert_eq!(masker.push("after"), "after");
+        assert_eq!(masker.flush(), "");
     }
 
     #[test]

@@ -41,8 +41,10 @@ import {
   cragGeminiSystemPlacementFromCompat,
   cragGeminiSystemPromptRulesFromCompat,
   cragGeminiSystemPromptTagFromCompat,
+  cragGeminiUsageMaskEnabled,
   createEmptyCragGeminiRule,
   isReservedCragGeminiSystemPromptTag,
+  setCragGeminiUsageMask,
   type CragGeminiInboundSystemMode,
   type CragGeminiPersona,
   type CragGeminiSystemPlacement,
@@ -140,6 +142,7 @@ type GoogleLayer = {
 
 function GooglePromptPreview({
   mode,
+  maskEnabled,
   globalPrompt,
   inboundMode,
   placement,
@@ -148,6 +151,7 @@ function GooglePromptPreview({
   customAgentProfile,
 }: {
   mode: CragGeminiPersona
+  maskEnabled: boolean
   globalPrompt: string
   inboundMode: CragGeminiInboundSystemMode
   placement: CragGeminiSystemPlacement
@@ -433,6 +437,9 @@ function GooglePromptPreview({
                     >
                       {layer.label}
                     </span>
+                    {maskEnabled && layer.id === 'google_global' ? (
+                      <Badge variant='secondary'>回包遮罩 · 扣除计费</Badge>
+                    ) : null}
                     <span className='font-mono text-[11px] text-muted-foreground'>
                       {layer.placement}
                     </span>
@@ -491,6 +498,7 @@ function GooglePromptPreview({
 
 export function CragGeminiPanel({
   compat,
+  server,
   onChange,
   wafConfig,
   wafCatalog,
@@ -498,6 +506,7 @@ export function CragGeminiPanel({
   onPreviewWaf,
 }: {
   compat: Compat
+  server?: Compat
   onChange: (next: Compat) => void
   wafConfig?: GeminiWafSanitizerConfig
   wafCatalog?: GeminiWafCatalog | null
@@ -507,6 +516,7 @@ export function CragGeminiPanel({
   ) => Promise<GeminiWafPreviewResponse>
 }) {
   const active = cragGeminiPersonaFromCompat(compat)
+  const maskEnabled = cragGeminiUsageMaskEnabled(compat, active)
   const isZero = active === 'zero'
   const globalPrompt = cragGeminiGlobalPromptFromCompat(compat)
   const inboundMode = cragGeminiInboundModeFromCompat(compat)
@@ -1307,8 +1317,31 @@ export function CragGeminiPanel({
                 </div>
               ) : null}
 
-              <div className='space-y-2 border-t border-border/60 pt-4 text-xs leading-5 text-muted-foreground'>
-                <p>系统会自动汇总各类系统指令并按上方模式发送。</p>
+              <div className='flex items-start gap-3 border-t border-border/60 pt-4'>
+                <div className='min-w-0 flex-1'>
+                  <label
+                    htmlFor={`google-usage-passthrough-${active}`}
+                    className='text-sm font-medium'
+                  >
+                    打开隐藏system提示词回传,同时扣除计费
+                  </label>
+                  <p
+                    id='google-usage-mask-hint'
+                    className='pt-0.5 text-xs leading-5 text-muted-foreground'
+                  >
+                    仅对当前档位生效。隐藏回包中网关注入的全局和账号池提示词，从用量和计费中扣除估算词元。调用方提示词按原用量计费。
+                  </p>
+                </div>
+                <Switch
+                  id={`google-usage-passthrough-${active}`}
+                  aria-describedby='google-usage-mask-hint'
+                  checked={maskEnabled}
+                  onCheckedChange={(enabled) =>
+                    onChange(
+                      setCragGeminiUsageMask(compat, active, enabled, server)
+                    )
+                  }
+                />
               </div>
             </div>
           </div>
@@ -1320,6 +1353,7 @@ export function CragGeminiPanel({
         >
           <GooglePromptPreview
             mode={active}
+            maskEnabled={maskEnabled}
             globalPrompt={globalPrompt}
             inboundMode={inboundMode}
             placement={placement}

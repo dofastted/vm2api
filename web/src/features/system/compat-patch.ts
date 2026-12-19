@@ -8,14 +8,18 @@ import {
   type AnthropicBrandSanitizerConfig,
 } from './anthropic-brand'
 import {
+  CRAGGEMINI_PERSONA_PRESETS,
+  GOOGLE_USAGE_MASK_FIELD,
   cragGeminiCustomAgentProfileFromCompat,
   cragGeminiInboundModeFromCompat,
   cragGeminiPersonaFromCompat,
   cragGeminiSystemPlacementFromCompat,
   cragGeminiSystemPromptRulesFromCompat,
   cragGeminiSystemPromptTagFromCompat,
+  cragGeminiUsageMaskEnabled,
   geminiWafConfigFromRouting,
   normalizeGeminiWafConfig,
+  setCragGeminiUsageMask,
   type GeminiWafSanitizerConfig,
 } from './google-prompt'
 import { anthropicPresetLabel } from './prompt-presentation'
@@ -58,7 +62,7 @@ export function systemPromptSaveToast(
 /**
  * 系统提示词页保存体：只发 `compatibility` 里改过的键。PUT /routing 按段合并、
  * compatibility 内再浅合并，整份回写会把别处（设置页、其它标签）改过的值回滚。
- * persona_preset / persona_inject 照旧每次都带，后端据此统一同步到各运行节点。
+ * 仅切换 Google 回包遮罩时跳过内核同步字段，其他保存照旧携带 persona_preset / persona_inject。
  */
 export function compatibilityPatch(
   draft: Compat,
@@ -126,6 +130,26 @@ export function compatibilityPatch(
   }
   delete full.crag_persona_preset
   const out: Compat = {}
+  if (GOOGLE_USAGE_MASK_FIELD in draft) {
+    const changes: Record<string, boolean> = {}
+    for (const key of CRAGGEMINI_PERSONA_PRESETS) {
+      const enabled = cragGeminiUsageMaskEnabled(draft, key)
+      if (enabled !== cragGeminiUsageMaskEnabled(server, key))
+        changes[key] = enabled
+    }
+    if (Object.keys(changes).length) {
+      out[GOOGLE_USAGE_MASK_FIELD] = changes
+      if (
+        Object.keys(draft).every(
+          (key) =>
+            key === GOOGLE_USAGE_MASK_FIELD || jsonEq(draft[key], server?.[key])
+        )
+      ) {
+        return { compatibility: out }
+      }
+    }
+    delete full[GOOGLE_USAGE_MASK_FIELD]
+  }
   for (const [key, value] of Object.entries(full)) {
     if (JSON.stringify(value) !== JSON.stringify(server?.[key]))
       out[key] = value
@@ -257,11 +281,22 @@ export function mergeRoutingDraftFromServer({
     const prevCompat = asRecord(prevDraft.compatibility)
     const nextCompat = asRecord(nextServer.compatibility)
     if (!prevCompat) return nextCompat
-    return mergeObjectKeys(
-      prevCompat,
-      asRecord(baseline.compatibility),
-      nextCompat
-    )
+    const baseCompat = asRecord(baseline.compatibility)
+    const merged = mergeObjectKeys(prevCompat, baseCompat, nextCompat)
+    // A save or background refresh can change the other preset independently.
+    let masks = nextCompat ?? {}
+    for (const preset of CRAGGEMINI_PERSONA_PRESETS) {
+      const enabled = cragGeminiUsageMaskEnabled(prevCompat, preset)
+      if (enabled !== cragGeminiUsageMaskEnabled(baseCompat, preset)) {
+        masks = setCragGeminiUsageMask(masks, preset, enabled, nextCompat)
+      }
+    }
+    if (GOOGLE_USAGE_MASK_FIELD in masks) {
+      merged[GOOGLE_USAGE_MASK_FIELD] = masks[GOOGLE_USAGE_MASK_FIELD]
+    } else {
+      delete merged[GOOGLE_USAGE_MASK_FIELD]
+    }
+    return merged
   })
 }
 

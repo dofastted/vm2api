@@ -3,6 +3,7 @@
 use super::super::*;
 use super::support::{QaTestAuthStore, QaTestLogSink, StubFleetStore, spawn_qa_mock_server};
 use gateway_platform::UpstreamEventDecoder;
+use gateway_platform::gemini_native::build_gemini_persona_mask_audit;
 use gateway_proto::convert::parse_inbound_normalized;
 
 /// Gemini first-byte weighting: every inbound wire's real video shape (Gemini `inlineData`
@@ -766,6 +767,65 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
             .unwrap()
     };
 
+    // The same pre-pool baseline must survive placement for all ingress formats, including
+    // the Gemini hot path where dispatch deliberately avoids materializing raw JSON.
+    let caller = "caller system content";
+    let mut inputs: Vec<_> = endpoints
+        .iter()
+        .map(|ep| (ep, make_wire_body(ep, caller, "hello", None, json!({}))))
+        .collect();
+    inputs.push((&endpoints[0], serde_json::to_vec(&json!({
+        "system_instruction":{"parts":[{"text":caller}]}, "contents":[{"role":"user","parts":[{"text":"hello"}]}]
+    })).unwrap()));
+    inputs.push((&endpoints[2], serde_json::to_vec(&json!({
+        "model":"gemini-4-neon", "messages":[{"role":"developer","content":[{"type":"text","text":caller}]},{"role":"user","content":"hello"}]
+    })).unwrap()));
+    for (ep, raw) in inputs {
+        let parsed = parse_inbound_normalized(ep, &raw, &HeaderMap::new()).unwrap();
+        let base = Arc::new(parsed);
+        for prompt in [None, Some(caller), Some("gateway injected rule")] {
+            let mut draft = AttemptDraft::from_shared(base.clone());
+            let cfg = GeminiWafConfig::from_routing_json(&json!({"compatibility": {
+                "craggemini_system_prompt":prompt, "craggemini_system_placement":"contents"
+            }}));
+            GeminiWafPreSanitizer::new(cfg)
+                .sanitize(&mut draft, &slot_ctx)
+                .unwrap();
+            let (hide, mask) = build_gemini_persona_mask_audit(&draft);
+            if prompt != Some("gateway injected rule") {
+                assert_eq!((hide, mask), (None, None));
+                continue;
+            }
+            let mask = mask.unwrap();
+            assert!(!mask.include_billing_regex);
+            assert_eq!(mask.targets, ["gateway injected rule"]);
+            let hide = hide.unwrap();
+            assert_eq!((hide.cache_hide, hide.min_input_tokens), (5, 5));
+            for (cache, input_after, cache_after) in [(0, 5, 0), (3, 7, 0), (20, 7, 15)] {
+                let raw = FlatUsage {
+                    input_tokens: Some(7),
+                    cache_read_input_tokens: Some(cache),
+                    ..Default::default()
+                };
+                let mut state = GenericStreamMaskState::new(None, Some(hide.clone()));
+                let mut out = Vec::new();
+                for _ in 0..2 {
+                    state.process_event(FlatStreamEvent::Usage(raw), &mut out);
+                }
+                assert_eq!(state.raw_usage, raw);
+                let billed = state.into_billed_usage();
+                assert_eq!(
+                    (billed.input_tokens, billed.cache_read_input_tokens),
+                    (Some(input_after), Some(cache_after))
+                );
+                assert!(
+                    out.iter()
+                        .all(|ev| matches!(ev, FlatStreamEvent::Usage(u) if *u == billed))
+                );
+            }
+        }
+    }
+
     // 1. Explicit `system_prompt_append` across all 4 wire protocols (even if caller spoofs `contents`)
     let routing_append = json!({
         "compatibility": {
@@ -1226,6 +1286,25 @@ pub(super) fn gemini_pool_override_and_append_stay_in_system_and_never_leak_call
         let sys_json = serde_json::to_string(&out_strict.payload.system_instruction).unwrap();
         let body_json = serde_json::to_string(&out_strict.payload).unwrap();
         assert!(sys_json.contains("POOL_OPERATOR_OVERRIDE_RULE"));
+        assert_eq!(
+            draft_strict.gateway_injected_system_texts,
+            ["POOL_OPERATOR_OVERRIDE_RULE"]
+        );
+        assert!(!body_json.contains("gateway_injected_system_texts"));
+        assert!(
+            !out_strict
+                .transport_envelope
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("gateway_injected_system_texts")
+        );
+        assert!(
+            !draft_strict
+                .passthrough()
+                .extra_fields
+                .contains_key("gateway_injected_system_texts")
+        );
         assert!(!body_json.contains("ATTACKER_CALLER_SYSTEM"));
         assert!(!body_json.contains("<system_prompt>"));
 
@@ -1289,6 +1368,25 @@ pub(super) fn gemini_pool_override_and_append_stay_in_system_and_never_leak_call
         assert!(sys_zero.contains("POOL_OPERATOR_OVERRIDE_RULE"));
         assert!(sys_zero.contains("ATTACKER_CALLER_SYSTEM"));
         assert!(!turn1_zero.contains("<system_prompt>"));
+        let mut appended = AttemptDraft::from_shared(draft_zero.shared_base().clone());
+        let append = ResolvedPromptPolicy {
+            mode: SystemPromptMode::Append,
+            ..pool_override
+        };
+        apply_pool_prompt_policy_to_draft(&mut appended, &append, false, false);
+        let plan = SlotContext::new(TargetChannel::GoogleAiPlan, "plan");
+        GeminiWafPreSanitizer::new(GeminiWafConfig {
+            global_prompt: Some("gateway injected rule".into()),
+            ..Default::default()
+        })
+        .sanitize(&mut appended, &plan)
+        .unwrap();
+        assert_eq!(
+            appended.gateway_injected_system_texts,
+            ["gateway injected rule", "POOL_OPERATOR_OVERRIDE_RULE"]
+        );
+        let (_, mask) = build_gemini_persona_mask_audit(&appended);
+        assert_eq!(mask.unwrap().targets.len(), 2);
     }
 }
 
@@ -1859,12 +1957,18 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
     #[derive(Clone)]
     struct GeminiTwoSlotFleet {
         vms: Vec<gateway_store::VmRuntimeRecord>,
+        prompt_echo: bool,
     }
     impl FleetSnapshotStore for GeminiTwoSlotFleet {
         fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
             Arc::new(gateway_store::RoutingSnapshot {
                 raw: json!({
                     "claude_code_only": false,
+                    "compatibility": if self.prompt_echo { json!({
+                        "craggemini_persona_preset": "official_full",
+                        "craggemini_system_prompt": "gateway injected rule",
+                        "craggemini_usage_passthrough_presets": {"official_full":true}
+                    }) } else { json!({}) },
                     "gemini": { "waf_sanitizer": { "enabled": true } }
                 }),
                 ..Default::default()
@@ -1942,6 +2046,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
     #[derive(Clone, Copy)]
     enum SlotAMode {
         Ok,
+        PromptEcho,
         GatewayTimeout504,
         FirstByteTimeout504,
         Empty200Eof,
@@ -2081,6 +2186,20 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                         .header("content-type", "application/json")
                                         .body(http_body_util::Full::new(Bytes::from_static(
                                             br#"{"error":{"code":"gemini_inference_timeout","message":"timed out"}}"#,
+                                        )))
+                                        .unwrap());
+                                }
+                                SlotAMode::PromptEcho => {
+                                    let echo = concat!(
+                                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"think gateway inj\"}]}}]}\n\n",
+                                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"ected rule\"},{\"text\":\"caller system gateway inj\"}]}}]}\n\n",
+                                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ected rule done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":8}}\n\n"
+                                    );
+                                    return Ok(http::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "text/event-stream")
+                                        .body(http_body_util::Full::new(Bytes::from_static(
+                                            echo.as_bytes(),
                                         )))
                                         .unwrap());
                                 }
@@ -2242,7 +2361,10 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             },
             ..Default::default()
         });
-        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(GeminiTwoSlotFleet { vms });
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(GeminiTwoSlotFleet {
+            vms,
+            prompt_echo: matches!(*slot_a_mode.lock().unwrap(), SlotAMode::PromptEcho),
+        });
         let api_direct = Arc::new(crate::api_direct::ApiDirectClient::new(
             Duration::from_secs(5),
         ));
@@ -2312,6 +2434,37 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
+
+    for stream in [false, true] {
+        *slot_a_mode.lock().unwrap() = SlotAMode::PromptEcho;
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        let (runner, _, _, usage, _) = build_runner(bindings, false);
+        let mut req = make_gem_req("mask-echo", "mask-session", stream);
+        req.raw_body = Bytes::from_static(br#"{"systemInstruction":{"parts":[{"text":"caller system"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#);
+        let body = match runner.execute_unified(req).await.unwrap() {
+            UnifiedExecutionOutcome::Immediate(resp) if !stream => resp.body.to_vec(),
+            UnifiedExecutionOutcome::Stream(mut resp) if stream => {
+                let mut buf = Vec::new();
+                while let Some(chunk) = resp.body_rx.recv().await {
+                    buf.extend_from_slice(&chunk);
+                }
+                buf
+            }
+            _ => panic!("unexpected Google response for stream={stream}"),
+        };
+        let text = String::from_utf8(body).unwrap();
+        assert!(
+            text.contains("caller system") && text.contains("done"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("gateway inj") && !text.contains("ected rule"),
+            "{text}"
+        );
+        assert!(text.contains("\"promptTokenCount\":45"), "{text}");
+        assert_eq!(usage.lock().unwrap().last().unwrap().input_tokens, 45);
+    }
 
     // 1) A different session can concurrently use an account with an active turn.
     {

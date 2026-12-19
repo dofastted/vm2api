@@ -1412,21 +1412,8 @@ pub(super) fn resolve_effective_prompt_mask_enabled(
     if is_official_cc || is_official_aux || effective_official_passthrough {
         return false;
     }
-    match prompt_policy.prompt_mask_mode {
-        PromptMaskMode::On => return true,
-        PromptMaskMode::Off => return false,
-        PromptMaskMode::Inherit => {}
-    }
-    if let Some(vm_override) = vm_rec
-        .and_then(|v| v.prompt_mask_override.as_deref())
-        .map(str::trim)
-    {
-        if vm_override.eq_ignore_ascii_case("on") {
-            return true;
-        }
-        if vm_override.eq_ignore_ascii_case("off") {
-            return false;
-        }
+    if let Some(enabled) = prompt_mask_override(prompt_policy, vm_rec) {
+        return enabled;
     }
     let preset_key = normalize_cc_slot_preset(resolved_persona_preset)
         .or_else(|| {
@@ -1451,6 +1438,48 @@ pub(super) fn resolve_effective_prompt_mask_enabled(
                 .flatten()
         })
         .unwrap_or(false)
+}
+
+fn prompt_mask_override(
+    policy: &ResolvedPromptPolicy,
+    vm: Option<&gateway_store::VmRuntimeRecord>,
+) -> Option<bool> {
+    match policy.prompt_mask_mode {
+        PromptMaskMode::On => Some(true),
+        PromptMaskMode::Off => Some(false),
+        PromptMaskMode::Inherit => match vm?.prompt_mask_override.as_deref()?.trim() {
+            value if value.eq_ignore_ascii_case("on") => Some(true),
+            value if value.eq_ignore_ascii_case("off") => Some(false),
+            _ => None,
+        },
+    }
+}
+
+pub(super) fn resolve_effective_gemini_prompt_mask_enabled(
+    slot: &SlotContext,
+    is_official_agy: bool,
+    policy: &ResolvedPromptPolicy,
+    vm: Option<&gateway_store::VmRuntimeRecord>,
+    routing: &Value,
+) -> bool {
+    if !matches!(
+        slot.channel,
+        TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan
+    ) || (is_official_agy && slot.official_passthrough)
+    {
+        return false;
+    }
+    if let Some(enabled) = prompt_mask_override(policy, vm) {
+        return enabled;
+    }
+    let compat = &routing["compatibility"];
+    // Existing conversations may have a frozen preset; the switches themselves are live.
+    let preset = normalize_frozen_gemini_preset(
+        slot.persona_preset
+            .as_deref()
+            .or_else(|| compat["craggemini_persona_preset"].as_str()),
+    );
+    compat["craggemini_usage_passthrough_presets"][preset.as_str()].as_bool() == Some(true)
 }
 
 /// Apply `PersonaHideConfig` deductions in-place on `FlatUsage` for unified logging & billing.
@@ -1578,7 +1607,10 @@ pub(super) fn resolve_slot_prompt_flags(
 ) -> (Option<CompactString>, bool, bool) {
     let pool_mode = prompt_policy.mode;
 
-    if target_channel == TargetChannel::GeminiCrag {
+    if matches!(
+        target_channel,
+        TargetChannel::GeminiCrag | TargetChannel::GoogleAiPlan
+    ) {
         let preset = match pool_mode {
             SystemPromptMode::ZeroInject | SystemPromptMode::Override => {
                 Some(CompactString::const_new("zero"))

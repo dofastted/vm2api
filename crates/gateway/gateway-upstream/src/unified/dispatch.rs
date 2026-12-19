@@ -194,6 +194,19 @@ impl FailoverRunner {
         ),
         GatewayError,
     > {
+        let gemini_prompt_audit = || {
+            if super::request_prep::resolve_effective_gemini_prompt_mask_enabled(
+                slot_ctx,
+                draft.facts().client_origin.is_agy_cli(),
+                prompt_policy,
+                vm_rec,
+                routing_raw,
+            ) {
+                gateway_platform::gemini_native::build_gemini_persona_mask_audit(draft)
+            } else {
+                (None, None)
+            }
+        };
         let inbound_val = if slot_ctx.channel == TargetChannel::GeminiCrag {
             None
         } else {
@@ -1036,6 +1049,7 @@ impl FailoverRunner {
                             .and_then(|v| v.to_str().ok())
                             .and_then(|s| session_id_for_log(Some(s)))
                     });
+                let (persona_hide, persona_mask) = gemini_prompt_audit();
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id,
@@ -1044,8 +1058,8 @@ impl FailoverRunner {
                     outbound_capture,
                     effective_cache_ttl: None,
                     outbound_max_tokens: None,
-                    persona_hide: None,
-                    persona_mask: None,
+                    persona_hide,
+                    persona_mask,
                     codex_interrupt_transport: None,
                 };
                 Ok((
@@ -1102,6 +1116,7 @@ impl FailoverRunner {
                     .await?;
                 let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())
                     .with_account_id(slot_ctx.account_id.clone());
+                let (persona_hide, persona_mask) = gemini_prompt_audit();
                 let attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id: session_id_for_log(fallback_session_seed),
@@ -1110,8 +1125,8 @@ impl FailoverRunner {
                     outbound_capture,
                     effective_cache_ttl: None,
                     outbound_max_tokens: None,
-                    persona_hide: None,
-                    persona_mask: None,
+                    persona_hide,
+                    persona_mask,
                     codex_interrupt_transport: None,
                 };
                 Ok((

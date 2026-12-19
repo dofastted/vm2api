@@ -15,6 +15,41 @@ import {
 } from './google-prompt'
 
 describe('system prompt save body', () => {
+  it('patches just the changed Google preset and preserves in-flight edits on refresh', () => {
+    const field = 'craggemini_usage_passthrough_presets'
+    const server = {
+      [field]: { zero: true },
+      usage_passthrough_presets: { zero: true },
+    }
+    const draft = { ...server, [field]: { zero: true, official_full: true } }
+    expect(compatibilityPatch(draft, server).compatibility).toEqual({
+      [field]: { official_full: true },
+    })
+    const nextServer = {
+      compatibility: { ...server, [field]: { official_full: true } },
+    }
+    const merged = mergeRoutingDraftFromServer({
+      prevDraft: {
+        compatibility: {
+          ...draft,
+          [field]: { zero: true, official_full: false },
+        },
+      },
+      submittedDraft: { compatibility: draft },
+      nextServer,
+    })
+    expect(merged).toEqual({
+      compatibility: { ...server, [field]: { official_full: false } },
+    })
+    expect(
+      mergeRoutingDraftFromServer({
+        prevDraft: { compatibility: draft },
+        submittedDraft: { compatibility: draft },
+        nextServer,
+      })
+    ).toEqual(nextServer)
+  })
+
   it('sends only compatibility, never other routing sections', () => {
     const body = compatibilityPatch({ persona_preset: 'zero' }, {})
     expect(Object.keys(body)).toEqual(['compatibility'])

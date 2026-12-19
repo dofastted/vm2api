@@ -67,6 +67,35 @@ function elements(
 }
 
 describe('Google system prompt panel', () => {
+  it.each(['official_full', 'zero'])(
+    'isolates the %s response and usage switch',
+    (preset) => {
+      const compat = {
+        craggemini_persona_preset: preset,
+        craggemini_system_prompt: 'shared operator policy',
+        usage_passthrough_presets: { zero: true, official_full: true },
+      }
+      const onChange = vi.fn()
+      const toggle = elements(CragGeminiPanel({ compat, onChange })).find(
+        (el) => el.props.id === `google-usage-passthrough-${preset}`
+      )
+      expect(toggle?.props.checked).toBe(false)
+      const change = toggle?.props.onCheckedChange as (checked: boolean) => void
+      change(true)
+      const next = onChange.mock.calls[0][0]
+      expect(next).toEqual({
+        ...compat,
+        craggemini_usage_passthrough_presets: { [preset]: true },
+      })
+      const html = renderToStaticMarkup(
+        <CragGeminiPanel compat={next} onChange={onChange} />
+      )
+      expect(html).toContain('打开隐藏system提示词回传,同时扣除计费')
+      expect(html.match(/回包遮罩 · 扣除计费/g)).toHaveLength(1)
+      expect(html).toContain('调用方提示词')
+    }
+  )
+
   it('omits the Google thoughtSignature toggle after moving it to Settings -> Thinking Signatures', () => {
     const toggle = elements(
       CragGeminiPanel({

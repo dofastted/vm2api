@@ -3516,6 +3516,66 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
     assert_eq!(lc_deltas[0].input_tokens, 1_000);
     assert!((lc_deltas[0].total_cost - row.total_cost.unwrap()).abs() < 1e-12);
 
+    // A Gemini prefix hit is already excluded from uncached input by the decoder.
+    let observed_google = FlatUsage {
+        input_tokens: Some(12),
+        cache_read_input_tokens: Some(30),
+        output_tokens: Some(4),
+        ..Default::default()
+    };
+    let google_hide = PersonaHideConfig {
+        cache_hide: 5,
+        ..Default::default()
+    };
+    let (delta, _) = enqueue_client_cancelled_usage_log(
+        None,
+        &log_sink_dyn,
+        None,
+        &ctx,
+        "gemini-2.5-pro",
+        Some("gemini-2.5-pro"),
+        true,
+        ResolvedRequestLog::default(),
+        Instant::now(),
+        Some("gemini-slot"),
+        Some("gemini-account"),
+        None,
+        None,
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        Some(CancelledUsageBilling {
+            auth_store: &auth_store_dyn,
+            price_catalog: &price_catalog,
+            inbound_json: None,
+            target_channel: TargetChannel::GeminiCrag,
+            observed_usage: Some(&observed_google),
+            extra_billing: None,
+            persona_hide: Some(&google_hide),
+            cache_ttl: None,
+            fast_mode: false,
+            service_tier: None,
+            upstream_service_tier: None,
+        }),
+    )
+    .expect("Google cancellation with observed usage bills once");
+    let google_rows = log_sink.take_usage_rows();
+    assert_eq!(google_rows.len(), 1);
+    let google = &google_rows[0];
+    assert_eq!(
+        (google.status, google.input_tokens, google.cache_read_tokens),
+        (Some(499), 12, 25)
+    );
+    assert_eq!((delta.tokens_in, delta.cache_read), (12, 25));
+    assert_eq!(observed_google.cache_read_input_tokens, Some(30));
+
     // 2. Disconnected BEFORE any upstream usage was observed -> 0/NULL, no billing delta.
     let empty_usage = FlatUsage::default();
     let pending_empty = enqueue_client_cancelled_usage_log(

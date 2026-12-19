@@ -327,6 +327,14 @@ Node 兼容入口收到上一轮带显式 ID 的多工具调用结果时，要�
   - Google AI Plan 与 Gemini API Key 直连完整下发上述字段。
 - **视频首包超时**：CRAGGemini 请求含视频（消息或工具结果附件）时，首包超时按配置值 ×2 计算，上限与流空闲超时上限相同（1 小时）；不含视频时仍用原配置（默认 180s）。
 
+### Google 账号通道的回包遮罩与计费
+
+`compatibility.craggemini_usage_passthrough_presets` 分别控制 `zero` 与 `official_full`，两档默认关闭。GeminiCrag 和 Google AI Plan 按成员、池、槽位、当前档位的顺序解析开关。Google 专属池历史上随直通策略固定写入的 `off` 按继承处理。官方 `agy_cli` 直通和 Gemini API 直连豁免。
+
+开启后，网关按 WAF 清洗后实际保留的全局提示词和池 `override` / `append` 正文，遮罩流式与非流式响应中的文字和思考内容。原始调用方指令在池策略和 WAF 之前留作比对，移到首条用户消息的调用方提示词仍受保护。无网关注入正文时沿用原响应与用量。
+
+扣减量按注入正文的 UTF-16 代码单元数除以 4.2 向下取整。冷轮从输入扣除，保留调用方系统提示词估算下限。命中隐式前缀缓存时优先从缓存读取量扣除，扣减上限为可用缓存量。对外用量、用户计费与 `usage_logs` 使用相同结果，客户端中断（499）按已观测用量结算。Rust 网关在扣减前保留原始用量用于流内核对，成功和 499 路径的 `request_attempts.usage_json` 沿用空值。
+
 ### Google 思考签名
 
 「设置 → 思考签名 → 保留 Google 思考签名」和「系统提示词 → Google → 保留思考签名（thoughtSignature）」共用 `routing.compatibility.craggemini_preserve_thought_signatures`，默认关闭。Rust 网关的 Google 账号清洗链路在入站、切槽重试和切槽后续轮次使用同一策略：关闭时移除历史思考、文本和函数调用上的 Gemini 签名；开启时保留真实签名，不按槽位归属过滤。兼容 `thought_signature`，不生成占位签名，不改工具参数中的同名业务字段。

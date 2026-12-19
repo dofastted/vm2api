@@ -35,14 +35,73 @@ use gateway_ir::{
     ReminderWrapper, SealedBlob, SlotContext, TargetChannel, ThinkingMode, ToolChoice, VendorProto,
     VendorSignature,
 };
+use gateway_proto::{PersonaHideConfig, PersonaResponseMaskConfig};
 use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static GEMINI_RESPONSE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The shared request is the pre-pool, pre-WAF parse of all inbound wire formats. It retains
+/// caller directives even when placement has since moved them to contents or stripped them.
+pub fn build_gemini_persona_mask_audit(
+    draft: &AttemptDraft,
+) -> (Option<PersonaHideConfig>, Option<PersonaResponseMaskConfig>) {
+    if draft.gateway_injected_system_texts.is_empty() {
+        return (None, None);
+    }
+    let mut caller_texts = HashSet::new();
+    let mut caller_chars = 0;
+    for dir in &draft.shared_base().directives {
+        caller_chars += dir.text.encode_utf16().count();
+        caller_texts.insert(dir.text.trim().to_owned());
+    }
+    let mut retained_caller_chars = 0;
+    for dir in draft.directives() {
+        if !draft
+            .gateway_injected_system_texts
+            .iter()
+            .any(|text| text == dir.text.trim())
+        {
+            retained_caller_chars += dir.text.encode_utf16().count();
+            caller_texts.insert(dir.text.trim().to_owned());
+        }
+    }
+    // The WAF reuses an identical leading directive for idempotence. Never charge a
+    // deduction or mask a caller copy when that happens.
+    let injected_texts: Vec<_> = draft
+        .gateway_injected_system_texts
+        .iter()
+        .filter(|text| {
+            !caller_texts
+                .iter()
+                .any(|caller| caller.contains(text.as_str()))
+        })
+        .cloned()
+        .collect();
+    let estimate = |chars: usize| {
+        (chars as f64 / crate::cc_native::PERSONA_HIDE_TOKEN_CHAR_DIVISOR).floor() as u64
+    };
+    let tokens = estimate(
+        injected_texts
+            .iter()
+            .map(|text| text.encode_utf16().count())
+            .sum(),
+    );
+    // Gemini implicitly caches the prefix. The shared deduction falls back to uncached
+    // input on cold turns and caps the deduction at the cache size on warm turns.
+    let hide = (tokens > 0).then(|| PersonaHideConfig {
+        official: tokens,
+        cache_hide: tokens,
+        min_input_tokens: estimate(caller_chars.max(retained_caller_chars)),
+        ..Default::default()
+    });
+    let mask = PersonaResponseMaskConfig::build(&injected_texts, &caller_texts, "", false);
+    (hide, mask)
+}
 
 /// Generates a unique opaque 22-char base64url Gemini `responseId` fallback
 /// (matching official Gemini `responseId` shape; never static `"msg_gemini"`).

@@ -379,35 +379,56 @@ impl IndexedSnapshot {
     }
 
     /// Resolve effective SystemPromptPolicy for `(pool, node)`.
-    /// OpenAI / Google pools and non-Anthropic nodes are strictly locked to `passthrough`.
+    /// Google accounts inherit their own response mask independently of prompt passthrough.
     pub fn resolve_prompt_policy(
         &self,
         pool: &PoolConfig,
         node: &BackendNodeConfig,
     ) -> ResolvedPromptPolicy {
+        let member_mask = || {
+            pool.members
+                .iter()
+                .find(|m| m.node_key == node.node_key)
+                .and_then(|m| m.prompt_mask_override)
+                .filter(|m| *m != PromptMaskMode::Inherit)
+        };
         if !node.is_anthropic_prompt_eligible()
             || matches!(
                 pool.provider_scope,
                 ProviderScope::Openai | ProviderScope::Google
             )
         {
+            let prompt_mask_mode = if node.node_type == scheduler_proto::NodeType::GeminiEnv
+                && node.provider == scheduler_proto::Provider::Google
+                && pool.provider_scope != ProviderScope::Openai
+            {
+                // Google-only pools have historically persisted a forced `off` alongside
+                // passthrough. It conveys no operator choice. Mixed pools have a real switch.
+                let pool_mask = match (
+                    pool.provider_scope,
+                    pool.system_prompt_mode,
+                    pool.prompt_mask_mode,
+                ) {
+                    (ProviderScope::Google, SystemPromptMode::Passthrough, PromptMaskMode::Off) => {
+                        PromptMaskMode::Inherit
+                    }
+                    (_, _, mode) => mode,
+                };
+                member_mask().unwrap_or(pool_mask)
+            } else {
+                PromptMaskMode::Off
+            };
             return ResolvedPromptPolicy {
                 mode: SystemPromptMode::Passthrough,
                 preset: None,
                 text: None,
                 client_system_policy: None,
-                prompt_mask_mode: PromptMaskMode::Off,
+                prompt_mask_mode,
                 source: PromptPolicySource::ProviderExempt,
             };
         }
 
-        let member_mask_override = pool
-            .members
-            .iter()
-            .find(|m| m.node_key == node.node_key)
-            .and_then(|m| m.prompt_mask_override)
-            .filter(|m| *m != PromptMaskMode::Inherit);
-        let resolved_mask = member_mask_override.unwrap_or(pool.prompt_mask_mode);
+        let resolved_mask = member_mask().unwrap_or(pool.prompt_mask_mode);
 
         if pool.system_prompt_mode == SystemPromptMode::InheritGlobal {
             let g = &self.raw.global_prompt_policy;
@@ -693,7 +714,38 @@ mod tests {
         assert_eq!(resolved_global.source, PromptPolicySource::Global);
         assert_eq!(resolved_global.prompt_mask_mode, PromptMaskMode::On);
 
-        // Non-Anthropic provider / scope -> ProviderExempt forces PromptMaskMode::Off.
+        let google = BackendNodeConfig {
+            node_type: NodeType::GeminiEnv,
+            provider: Provider::Google,
+            node_key: "gemini_env:google".into(),
+            ..anth_node.clone()
+        };
+        let mut google_pool = PoolConfig {
+            provider_scope: ProviderScope::Google,
+            system_prompt_mode: SystemPromptMode::Passthrough,
+            prompt_mask_mode: PromptMaskMode::Off,
+            ..Default::default()
+        };
+        let inherited = snap.resolve_prompt_policy(&google_pool, &google);
+        assert_eq!(inherited.prompt_mask_mode, PromptMaskMode::Inherit);
+        assert_eq!(inherited.mode, SystemPromptMode::Passthrough);
+        google_pool.prompt_mask_mode = PromptMaskMode::On;
+        assert_eq!(
+            snap.resolve_prompt_policy(&google_pool, &google)
+                .prompt_mask_mode,
+            PromptMaskMode::On
+        );
+        let mut member = pool_on.members[0].clone();
+        member.node_key = google.node_key.clone();
+        member.prompt_mask_override = Some(PromptMaskMode::Off);
+        google_pool.members.push(member);
+        assert_eq!(
+            snap.resolve_prompt_policy(&google_pool, &google)
+                .prompt_mask_mode,
+            PromptMaskMode::Off
+        );
+
+        // OpenAI is always exempt.
         let pool_openai = PoolConfig {
             id: CompactString::const_new("p-openai"),
             provider_scope: ProviderScope::Openai,
