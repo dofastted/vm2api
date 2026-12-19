@@ -23,7 +23,7 @@ use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 use crate::cp_wire::usage::Usage;
 use async_trait::async_trait;
 use gateway_risk::Vm2RiskEngine;
-use gateway_store::GatewayStore;
+use gateway_store::{FleetSnapshotStore, GatewayStore};
 use scheduler_core::SchedulerEngine;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -167,7 +167,8 @@ impl RoutingHooks for ProcessRoutingHooks {
         if let Some(d) = self.deps.get() {
             d.retention.set_config(cfg);
         }
-        self.gateway_store.runtime_view.refresh_files_now();
+        // Equal-length edits (e.g. 100000 → 200000) may share an mtime.
+        self.gateway_store.runtime_view.reload_routing_now();
     }
 
     fn failover(&self, _cfg: &Value) {
