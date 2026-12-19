@@ -91,6 +91,8 @@ export type UseLiveUsageLogsResult = {
   setPaused: (paused: boolean) => void
   /** 供表格与查询关掉轮询（SSE 健康连接且未握手失败时为 true）。 */
   liveActive: boolean
+  /** 仅在明确降级为轮询（如 /stream 404/不可用）或 SSE 未启用时为 true；建连/重连/握手重试期间恒为 false。 */
+  pollingFallback: boolean
   /** 仅记录 fetchNextPage 失败错误，不把首页 refetch 错误误判为分页错误。 */
   paginationError: Error | null
   /** 按实际失败的页执行重试：分页失败重拉下一页，首页失败重取首页。 */
@@ -176,7 +178,9 @@ export function useLiveUsageLogs(
 
   const qc = useQueryClient()
 
-  const [streamStatus, setStreamStatus] = useState<LiveLogsStatus>('polling')
+  const [streamStatus, setStreamStatus] = useState<LiveLogsStatus>(() =>
+    enabled ? 'reconnecting' : 'polling'
+  )
   const [handshakePending, setHandshakePending] = useState(false)
   const [handshakeFailed, setHandshakeFailed] = useState(false)
   const [exitedLive, setExitedLive] = useState(false)
@@ -1570,6 +1574,8 @@ export function useLiveUsageLogs(
     streamStatus === 'live' &&
     !handshakeFailed
 
+  const pollingFallback = !enabled || streamStatus === 'polling'
+
   let status: LiveLogsStatus
   if (!enabled) {
     status = 'polling'
@@ -1593,6 +1599,7 @@ export function useLiveUsageLogs(
     flush,
     setPaused,
     liveActive,
+    pollingFallback,
     paginationError,
     retryLogs,
   }

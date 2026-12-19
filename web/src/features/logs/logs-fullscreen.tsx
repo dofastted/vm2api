@@ -89,6 +89,7 @@ function LogsFullscreenBody({
   liveStatus,
   liveBursting = false,
   liveActive = false,
+  livePollingFallback,
   livePendingCount = 0,
   liveScrolledPastHalfRow = false,
   livePaginationError = null,
@@ -114,6 +115,7 @@ function LogsFullscreenBody({
   liveStatus?: LiveLogsStatus
   liveBursting?: boolean
   liveActive?: boolean
+  livePollingFallback?: boolean
   livePendingCount?: number
   liveScrolledPastHalfRow?: boolean
   livePaginationError?: Error | null
@@ -273,6 +275,7 @@ function LogsFullscreenBody({
           onOpenDetail={onOpenDetail}
           liveStatus={liveStatus}
           liveActive={liveActive}
+          livePollingFallback={livePollingFallback}
           livePendingCount={livePendingCount}
           liveScrolledPastHalfRow={liveScrolledPastHalfRow}
           livePaginationError={livePaginationError}
@@ -310,6 +313,7 @@ export function LogsFullscreen({
   liveStatus?: LiveLogsStatus
   liveBursting?: boolean
   liveActive?: boolean
+  livePollingFallback?: boolean
   livePendingCount?: number
   liveScrolledPastHalfRow?: boolean
   livePaginationError?: Error | null

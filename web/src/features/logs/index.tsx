@@ -607,6 +607,9 @@ export function LogsPage() {
             onOpenDetail={openDetail}
             liveStatus={isAutoRefresh ? live.status : undefined}
             liveActive={live.liveActive}
+            livePollingFallback={
+              isAutoRefresh ? live.pollingFallback : undefined
+            }
             livePendingCount={live.pendingCount}
             liveScrolledPastHalfRow={live.scrolledPastHalfRow}
             livePaginationError={live.paginationError}
@@ -655,6 +658,7 @@ export function LogsPage() {
             liveStatus={live.status}
             liveBursting={live.bursting}
             liveActive={live.liveActive}
+            livePollingFallback={live.pollingFallback}
             livePendingCount={live.pendingCount}
             liveScrolledPastHalfRow={live.scrolledPastHalfRow}
             livePaginationError={live.paginationError}

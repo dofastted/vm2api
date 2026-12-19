@@ -939,6 +939,7 @@ export function VirtualizedLogsTable({
   onOpenDetail,
   liveStatus,
   liveActive = false,
+  livePollingFallback,
   livePendingCount = 0,
   liveScrolledPastHalfRow = false,
   livePaginationError = null,
@@ -964,6 +965,7 @@ export function VirtualizedLogsTable({
   onOpenDetail: OpenDetail
   liveStatus?: LiveLogsStatus
   liveActive?: boolean
+  livePollingFallback?: boolean
   livePendingCount?: number
   liveScrolledPastHalfRow?: boolean
   livePaginationError?: Error | null
@@ -983,8 +985,13 @@ export function VirtualizedLogsTable({
   const rowHeight = isMobile ? rowHeights.mobile : rowHeights.desktop
   const tableRootRef = useRef<HTMLDivElement>(null)
   const scrolledDownRef = useRef(false)
-  const liveActiveRef = useRef(liveActive)
-  liveActiveRef.current = liveActive
+  // 周期 GET 仅在明确处于轮询降级（liveStatus === 'polling'）或未启用 SSE（liveStatus === undefined）时开启；
+  // SSE 建连/重连/握手重试期间（reconnecting/live/paused）一律隔离轮询。
+  const pollingFallback =
+    livePollingFallback ??
+    (!liveActive && (liveStatus === undefined || liveStatus === 'polling'))
+  const pollingFallbackRef = useRef(pollingFallback)
+  pollingFallbackRef.current = pollingFallback
   const [resizingCol, setResizingCol] = useState<LogsColumnId | null>(null)
   const resizeCleanupRef = useRef<(() => void) | null>(null)
   useEffect(() => {
@@ -1011,8 +1018,11 @@ export function VirtualizedLogsTable({
     filters,
     pollMs: autoRefreshIntervalMs,
     shouldPoll: () =>
-      autoRefreshEnabled && !scrolledDownRef.current && !liveActiveRef.current,
+      autoRefreshEnabled &&
+      !scrolledDownRef.current &&
+      pollingFallbackRef.current,
     liveActive,
+    pollingFallback,
   })
   const query = useInfiniteQuery(batchQueryOptions)
   const {
@@ -1262,13 +1272,12 @@ export function VirtualizedLogsTable({
   queryKeyRef.current = batchQueryOptions.queryKey
 
   // 已加载多页（pages.length > 1）但用户滚回顶部时，仅后台静默拉取第 1 页并原地合并，
-  // 彻底避免每次轮询串行重拉所有历史页造成 PG 查询放大。SSE 实时态下关闭本轮询。
+  // 彻底避免每次轮询串行重拉所有历史页造成 PG 查询放大。仅在明确轮询降级时运行。
   useEffect(() => {
     if (
       !queryClient ||
       !autoRefreshEnabled ||
-      liveActive ||
-      liveStatus === 'live' ||
+      !pollingFallback ||
       showScrollToTop ||
       pageCount <= 1 ||
       !(autoRefreshIntervalMs > 0)
@@ -1282,7 +1291,7 @@ export function VirtualizedLogsTable({
         cancelled ||
         refreshing ||
         scrolledDownRef.current ||
-        liveActiveRef.current
+        !pollingFallbackRef.current
       )
         return
       if (
@@ -1316,8 +1325,7 @@ export function VirtualizedLogsTable({
   }, [
     queryClient,
     autoRefreshEnabled,
-    liveActive,
-    liveStatus,
+    pollingFallback,
     showScrollToTop,
     pageCount,
     autoRefreshIntervalMs,
@@ -1464,18 +1472,22 @@ export function VirtualizedLogsTable({
       </div>
     )
   }
-  if (query.error && allLogs.length === 0) {
+  const emptyListError = livePaginationError ?? query.error
+  if (emptyListError && allLogs.length === 0) {
     return (
       <div className='flex flex-col items-center justify-center gap-3 py-8 text-center'>
         <p className='text-sm text-destructive'>
-          {query.error instanceof Error ? query.error.message : '加载失败'}
+          {emptyListError instanceof Error
+            ? emptyListError.message
+            : '加载失败'}
         </p>
-        {typeof query.refetch === 'function' ? (
+        {typeof fetchNextPage === 'function' ||
+        typeof refetch === 'function' ? (
           <Button
             type='button'
             variant='outline'
             size='sm'
-            onClick={() => void query.refetch()}
+            onClick={handleRetryLogs}
           >
             重试
           </Button>

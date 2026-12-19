@@ -244,6 +244,8 @@ export function startUsageLogsStream(
       const reader = res.body.getReader()
       localReader = reader
       attemptReader = reader
+      // 收到 200 响应头后重新开启 40s 首字节/无字节看门狗预算。
+      resetWatchdog()
       const decoder = new TextDecoder()
       let buffer = ''
 

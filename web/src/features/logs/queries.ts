@@ -47,21 +47,28 @@ export function refreshUsageLogsQueries(qc: QueryClient) {
 }
 const MAX_MERGED_FIRST_PAGE_LOGS = USAGE_LOGS_BATCH_SIZE * 2
 
-export function fetchUsageLogsPage(
+export async function fetchUsageLogsPage(
   filters: UsageLogFilters,
   pageParam: UsageLogCursor | null,
   signal?: AbortSignal
-) {
+): Promise<UsageLogsBatchResult> {
   const qs = usageLogFiltersQuery(filters)
   qs.set('limit', String(USAGE_LOGS_BATCH_SIZE))
   if (pageParam) {
     qs.set('cursor_created_at', pageParam.createdAt)
     qs.set('cursor_id', pageParam.id)
   }
-  return api<UsageLogsBatchResult>(
+  const result = await api<UsageLogsBatchResult>(
     `/api/panel/usage-logs?${qs}`,
     signal ? { signal } : undefined
   )
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
+  if (!result || typeof result !== 'object' || !Array.isArray(result.logs)) {
+    throw new Error('日志响应格式异常')
+  }
+  return result
 }
 
 /** 构造实时日志 SSE 端点路径：与列表共用筛选参数，不包含分页参数。 */
@@ -195,11 +202,14 @@ export function usageLogsBatchQueryOptions({
   pollMs,
   shouldPoll,
   liveActive = false,
+  pollingFallback,
 }: {
   filters: UsageLogFilters
   pollMs: number
   shouldPoll: () => boolean
   liveActive?: boolean
+  /** 明确降级为轮询时才开启周期 GET；传入后优先生效，隔离 SSE 建连/重连/握手重试。 */
+  pollingFallback?: boolean
 }) {
   return infiniteQueryOptions({
     queryKey: [...USAGE_LOGS_QUERY_KEY, 'batch', filters] as const,
@@ -213,7 +223,13 @@ export function usageLogsBatchQueryOptions({
     refetchOnWindowFocus: false,
     refetchIntervalInBackground: false,
     refetchInterval: (query) => {
-      if (liveActive || !shouldPoll() || query.state.fetchStatus !== 'idle') {
+      const pollingAllowed =
+        pollingFallback !== undefined ? pollingFallback : !liveActive
+      if (
+        !pollingAllowed ||
+        !shouldPoll() ||
+        query.state.fetchStatus !== 'idle'
+      ) {
         return false
       }
       const pageCount = query.state.data?.pages.length ?? 0
