@@ -647,14 +647,32 @@ impl SchedulerEngine {
     }
 
     /// Hydrate persisted sticky bindings, active penalties, and reset watermarks directly from
-    /// DB at gateway startup (without marking dirty in `DirtyDeltaRing` or overriding bootstrap
-    /// state, so a subsequent Node `/internal/v1/bootstrap` remains 100% compatible).
+    /// DB at gateway startup or under the promotion flock. A standby's complete
+    /// read supersedes its provisional routing state, even for an empty result.
     pub fn hydrate_persisted_state(
         &self,
         active_sticky_bindings: &[StickyBindingDto],
         active_penalties: &[NodePenaltyDto],
         sticky_reset_watermarks: &[StickyResetWatermarkDto],
     ) -> (usize, usize) {
+        if self.role() == scheduler_proto::Role::Standby {
+            self.session_sticks.clear();
+            self.session_aliases.clear();
+            self.session_latest_stick.clear();
+            self.machine_sticks.clear();
+            self.reset_watermarks.clear();
+            for node in self.nodes.iter() {
+                let mut state = node.inner.lock();
+                state.held_seats.clear();
+                state.rebuild_held_indexes();
+                state.recent_sessions.clear();
+                state.clear_codex_recent_sessions();
+                state.sync_fast(&node.fast);
+            }
+            // Only corrections computed from this final read may be flushed
+            // with the new writer epoch (e.g. a shorter configured window).
+            self.delta_ring.discard_standby_state();
+        }
         self.hydrate_persisted_state_at(
             active_sticky_bindings,
             active_penalties,

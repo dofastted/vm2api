@@ -29,8 +29,8 @@ pub const HANDOVER_RELEASE_DEADLINE: Duration = Duration::from_secs(17);
 pub const DEFAULT_ENTRYPOINT_BIN: &str = "/usr/local/bin/vm2api-entrypoint";
 
 /// Hydrate active sticky bindings, node penalties, reset watermarks, and 7-day daily session
-/// creations directly from PostgreSQL into `SchedulerEngine` without marking `DirtyDeltaRing`
-/// dirty. Used both at gateway startup and on blue-green `SIGUSR2` standby promotion after
+/// creations directly from PostgreSQL into `SchedulerEngine`.
+/// Used both at gateway startup and on blue-green `SIGUSR2` standby promotion after
 /// acquiring the exclusive data-dir `flock` (guaranteeing the outgoing leader's `SIGUSR1` flush
 /// has committed).
 pub async fn hydrate_scheduler_state_from_store(
@@ -78,20 +78,16 @@ pub async fn hydrate_scheduler_state_from_store(
             return Err(e);
         }
     };
-    let (s_cnt, p_cnt) = if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty()
-    {
-        let counts = engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
+    let (s_cnt, p_cnt) = engine.hydrate_persisted_state(&stickies, &penalties, &watermarks);
+    if !stickies.is_empty() || !penalties.is_empty() || !watermarks.is_empty() {
         info!(
             context,
-            sticky_loaded = counts.0,
-            penalties_loaded = counts.1,
+            sticky_loaded = s_cnt,
+            penalties_loaded = p_cnt,
             watermarks_loaded = watermarks.len(),
             "hydrated scheduler persisted state from DB"
         );
-        counts
-    } else {
-        (0, 0)
-    };
+    }
     let d_cnt = if !daily_creations.is_empty() {
         let count = engine.hydrate_daily_session_creations(&daily_creations, now_ms);
         info!(
@@ -1424,23 +1420,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// The promoted standby must pick up what the outgoing leader flushed to PostgreSQL. Uses a live PG when
-    /// `VM2API_TEST_PG_URL` / `TEST_PG_URL` is set (isolated schema, dropped afterwards), otherwise it is
-    /// skipped like the PG-backed tests in `wiring.rs`.
-    #[tokio::test]
-    async fn sigusr2_rehydrates_sticky_bindings_from_postgres_on_promotion() {
-        use compact_str::CompactString;
-        use gateway_store::{StoreDatabase, build_pg_pool};
-        use scheduler_proto::{ModelFamily, StickyQuery, StickyScopeKind};
-
-        let Some(base_pg) = std::env::var("VM2API_TEST_PG_URL")
+    async fn promotion_schema() -> Option<(String, String, String)> {
+        use gateway_store::build_pg_pool;
+        let base_pg = std::env::var("VM2API_TEST_PG_URL")
             .ok()
             .or_else(|| std::env::var("TEST_PG_URL").ok())
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        else {
-            return;
-        };
+            .filter(|s| !s.is_empty())?;
         let schema = format!(
             "t_handover_hydrate_{}_{}",
             std::process::id(),
@@ -1489,6 +1475,154 @@ mod tests {
 
         let sep = if base_pg.contains('?') { '&' } else { '?' };
         let url = format!("{base_pg}{sep}options=-csearch_path%3D{schema}");
+        Some((base_pg, schema, url))
+    }
+
+    #[tokio::test]
+    async fn sigusr2_replaces_startup_seats_and_deltas_with_final_pg_state() {
+        use gateway_store::{StoreDatabase, build_pg_pool};
+        use scheduler_proto::{
+            AcquireRequest, ApiKeyScope, BootstrapRequest, CommitRequest, ModelFamily,
+            ReleaseOutcome, ReleaseRequest,
+        };
+        let Some((base_pg, schema, url)) = promotion_schema().await else {
+            return;
+        };
+        let pool = build_pg_pool(&url, 4).unwrap();
+        let admin = build_pg_pool(&base_pg, 2).unwrap();
+        let client = pool.get().await.unwrap();
+        client
+            .batch_execute("DELETE FROM scheduler_sticky_bindings")
+            .await
+            .unwrap();
+        let store = || {
+            Arc::new(SchedulerPersistenceStore::new(StoreDatabase::Postgres(
+                pool.clone(),
+            )))
+        };
+        let start = |window, role| {
+            let engine = Arc::new(SchedulerEngine::new(
+                scheduler_core::EngineOptions::default(),
+            ));
+            let member = serde_json::json!({"node_key":"claude_vm:A","node_type":"claude_vm","node_id":"A","provider":"anthropic"});
+            engine.bootstrap(BootstrapRequest {
+                role, controller_epoch: "test-epoch".into(), config_version: Some(1),
+                config_snapshot: serde_json::from_value(serde_json::json!({
+                    "config_version": 1, "nodes":[member], "pools":[{"id":"p","members":[member],
+                    "session_sticky_enabled":true,"session_ttl_seconds":60,"unbound_idle_first_window_seconds":window}]
+                })).unwrap(), ..Default::default()
+            });
+            engine
+        };
+        let held = |e: &SchedulerEngine| e.live_snapshot().nodes[0].held_sessions.unwrap();
+        let mut results = Vec::new();
+        for (window, deleted) in [(30, false), (10, false), (10, true)] {
+            client
+                .batch_execute("TRUNCATE scheduler_seat_bindings, scheduler_seat_revisions")
+                .await
+                .unwrap();
+            let old = start(30, Role::Leader);
+            let writer = store();
+            let next = store();
+            let standby = start(window, Role::Standby);
+            for (id, outcome) in [
+                ("first", ReleaseOutcome::Ok),
+                ("second", ReleaseOutcome::Aborted),
+            ] {
+                let lease = old
+                    .acquire(AcquireRequest {
+                        request_id: id.into(),
+                        attempt_no: 1,
+                        controller_epoch: "test-epoch".into(),
+                        origin_pool_id: "p".into(),
+                        session_id: "P".into(),
+                        model: "claude-sonnet-4-6".into(),
+                        model_family: ModelFamily::Claude,
+                        protocol: "anthropic".into(),
+                        no_queue: true,
+                        api_key_scope: ApiKeyScope {
+                            api_key_id: "A".into(),
+                            allowed_pool_ids: vec!["p".into()],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                if outcome == ReleaseOutcome::Ok {
+                    assert!(
+                        old.commit(CommitRequest {
+                            lease_id: lease.lease_id.clone()
+                        })
+                        .committed
+                    );
+                }
+                old.release(ReleaseRequest {
+                    lease_id: lease.lease_id,
+                    outcome,
+                    ..Default::default()
+                });
+                assert!(drain_and_persist_scheduler_state(&old, Some(&writer), id).await > 0);
+                if id == "first" {
+                    hydrate_scheduler_state_from_store(&standby, &next, "startup")
+                        .await
+                        .unwrap();
+                    assert_eq!(held(&standby), 1);
+                }
+            }
+            assert_eq!(
+                next.load_active_sticky_bindings(0).await.unwrap()[0].idle_since_ms,
+                Some(0)
+            );
+            if deleted {
+                client
+                    .batch_execute("DELETE FROM scheduler_seat_bindings")
+                    .await
+                    .unwrap();
+            }
+            let dir = std::env::temp_dir().join(&schema);
+            std::fs::create_dir_all(&dir).unwrap();
+            let coord = HandoverCoordinator::with_options(
+                GatewayRole::Standby,
+                None,
+                dir.clone(),
+                true,
+                100,
+            );
+            assert!(
+                coord
+                    .handle_sigusr2_with_persistence(None, Some(&standby), Some(&next))
+                    .await
+            );
+            assert_eq!(standby.role(), Role::Leader);
+            let flushed =
+                drain_and_persist_scheduler_state(&standby, Some(&next), "promoted").await;
+            let cold = start(window, Role::Leader);
+            let (rows, _, _) = hydrate_scheduler_state_from_store(&cold, &next, "restart")
+                .await
+                .unwrap();
+            results.push((held(&standby), flushed, held(&cold), rows));
+            coord.unlock_bootstrap_fd().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        admin
+            .get()
+            .await
+            .unwrap()
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await
+            .unwrap();
+        assert_eq!(results, [(0, 0, 0, 1), (0, 0, 0, 1), (0, 0, 0, 0)]);
+    }
+
+    #[tokio::test]
+    async fn sigusr2_rehydrates_sticky_bindings_from_postgres_on_promotion() {
+        use compact_str::CompactString;
+        use gateway_store::{StoreDatabase, build_pg_pool};
+        use scheduler_proto::{ModelFamily, StickyQuery, StickyScopeKind};
+        let Some((base_pg, schema, url)) = promotion_schema().await else {
+            return;
+        };
         let pool = build_pg_pool(&url, 2).expect("isolated pg pool");
         let store = Arc::new(SchedulerPersistenceStore::new(StoreDatabase::Postgres(
             pool,

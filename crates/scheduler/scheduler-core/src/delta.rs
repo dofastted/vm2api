@@ -82,6 +82,17 @@ pub struct DirtyDeltaRing {
 }
 
 impl DirtyDeltaRing {
+    // A standby has no write authority. Keep the counters monotonic so even
+    // an ACK from a previous term cannot match the new leader's first batch.
+    pub(crate) fn discard_standby_state(&self) {
+        let mut state = self.inner.lock();
+        *state = DeltaState {
+            next_rev: state.next_rev,
+            next_batch_id: state.next_batch_id,
+            ..Default::default()
+        };
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
