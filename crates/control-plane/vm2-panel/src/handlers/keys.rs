@@ -28,7 +28,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get as get_route, patch, post};
 use hmac::{Hmac, Mac};
 use http::{HeaderValue, StatusCode, header};
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -813,27 +812,6 @@ fn matches_etag(inm: &str, etag: &str) -> bool {
     raw.split(',').any(|c| norm(c) == target)
 }
 
-/// One SWR entry of the dashboard cache (`getOrSetSWRWithMeta('panel', params, ...)`).
-#[derive(Clone)]
-struct SwrEntry {
-    value: Value,
-    etag: String,
-    ts: i64,
-}
-
-/// Process-local `dash:panel:` SWR cache for the key list (fresh 5 s, hard 15 s), dropped on any
-/// successful panel write that invalidates the `panel` namespace (every key mutation does).
-#[derive(Default)]
-pub struct KeyListCache {
-    entries: Mutex<HashMap<String, SwrEntry>>,
-}
-
-impl KeyListCache {
-    pub fn clear(&self) {
-        self.entries.lock().clear();
-    }
-}
-
 fn send_cached(meta: &RequestMeta, value: &Value, etag: &str, status: &str) -> Response {
     let inm = meta.headers.get("if-none-match").unwrap_or("");
     let mut res = if !inm.is_empty() && matches_etag(inm, etag) {
@@ -891,6 +869,22 @@ async fn list_keys(
         Ok(d) => d,
         Err(e) => return e.into_response(),
     };
+    list_keys_with_loader(data, &auth, &meta, |data, auth, filter_owner| async move {
+        build_key_list(&data, &auth, filter_owner.as_deref()).await
+    })
+    .await
+}
+
+async fn list_keys_with_loader<F, Fut>(
+    data: &PanelData,
+    auth: &AuthContext,
+    meta: &RequestMeta,
+    loader_fn: F,
+) -> Response
+where
+    F: Fn(PanelData, AuthContext, Option<String>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Value, NoData>> + Send + 'static,
+{
     let ident = auth.identity();
     let admin = ident.role.as_str() == "admin";
     let filter_owner = if admin {
@@ -903,53 +897,36 @@ async fn list_keys(
         None
     };
     let bypass = search_param(&meta.search, "refresh").as_deref() == Some("1");
-    let cache_key = stable_stringify(&json!({
-        "delegated": is_delegated(&auth),
+    let cache_params = json!({
+        "delegated": is_delegated(auth),
         "apiKeyKind": if auth.has_api_key_kind() { json!("master") } else { Value::Null },
         "role": ident.role.as_str(),
         "panelUserId": normalize_owner_id(auth.user_id.as_ref().map(|s| json!(s)).as_ref()),
         "filterOwner": filter_owner,
-    }));
-    let now = state.now();
-    if !bypass {
-        let hit = data.key_list_cache.entries.lock().get(&cache_key).cloned();
-        if let Some(e) = hit {
-            let age = (now - e.ts).max(0);
-            if age <= 5_000 {
-                return send_cached(&meta, &e.value, &e.etag, "hit");
-            }
-            if age <= 15_000 {
-                // Node refreshes in the background and serves the stale copy.
-                let fresh = build_key_list(data, &auth, filter_owner.as_deref()).await;
-                if let Ok(v) = &fresh {
-                    let etag = compute_etag(v);
-                    data.key_list_cache.entries.lock().insert(
-                        cache_key.clone(),
-                        SwrEntry {
-                            value: v.clone(),
-                            etag,
-                            ts: now,
-                        },
-                    );
-                }
-                return send_cached(&meta, &e.value, &e.etag, "stale");
-            }
-        }
+    });
+    let data_owned = data.clone();
+    let auth_owned = auth.clone();
+    let filter_owned = filter_owner.clone();
+    let loader_fn = std::sync::Arc::new(loader_fn);
+    let loader: crate::swr::Loader = std::sync::Arc::new(move || {
+        let data = data_owned.clone();
+        let auth = auth_owned.clone();
+        let filter_owner = filter_owned.clone();
+        let loader_fn = loader_fn.clone();
+        Box::pin(async move {
+            loader_fn(data, auth, filter_owner)
+                .await
+                .map_err(|_| "panel data unavailable".to_owned())
+        })
+    });
+    match data
+        .key_list_cache
+        .swr("panel", &cache_params, loader, 5_000, 15_000, bypass)
+        .await
+    {
+        Ok(entry) => send_cached(meta, &entry.value, &entry.etag, entry.cache_status),
+        Err(_) => NoData.into_response(),
     }
-    let value = match build_key_list(data, &auth, filter_owner.as_deref()).await {
-        Ok(v) => v,
-        Err(r) => return r.into_response(),
-    };
-    let etag = compute_etag(&value);
-    data.key_list_cache.entries.lock().insert(
-        cache_key,
-        SwrEntry {
-            value: value.clone(),
-            etag: etag.clone(),
-            ts: now,
-        },
-    );
-    send_cached(&meta, &value, &etag, if bypass { "bypass" } else { "miss" })
 }
 
 async fn build_key_list(
@@ -2178,4 +2155,432 @@ async fn update_inner(
         .map(Value::Object)
         .unwrap_or(Value::Null);
     Ok(json(StatusCode::OK, &json!({ "ok": true, "item": item })))
+}
+
+#[cfg(test)]
+mod p0_keys_cache_tests {
+    use super::*;
+    use crate::auth::{AuthContext, AuthKind};
+    use crate::node_headers::NodeHeaders;
+    use crate::services::{NoSlots, PanelData};
+    use http_body_util::BodyExt as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use vm2_store::time::ManualClock;
+
+    fn make_panel_data(clock: Arc<ManualClock>) -> PanelData {
+        let pool = gateway_store::build_pg_pool("postgres://localhost/unused", 2).expect("pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            clock,
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        PanelData::new(store, Arc::new(NoSlots))
+    }
+
+    fn session_auth(user: &str, role: &str, user_id: &str) -> AuthContext {
+        AuthContext {
+            kind: AuthKind::Session,
+            user: Some(user.to_owned()),
+            role: Some(role.to_owned()),
+            user_id: Some(user_id.to_owned()),
+            vm_create_quota: Some(0.0),
+            buyer_owner: None,
+            token: String::new(),
+        }
+    }
+
+    fn meta_with(search: &str, inm: Option<&str>) -> RequestMeta {
+        let mut pairs = Vec::new();
+        if let Some(etag) = inm {
+            pairs.push(("if-none-match", etag));
+        }
+        RequestMeta {
+            method: "GET".to_owned(),
+            path: "/api/panel/api-keys".to_owned(),
+            search: search.to_owned(),
+            raw_url: format!("/api/panel/api-keys{search}"),
+            headers: NodeHeaders::from_pairs(pairs),
+            remote_addr: Some("127.0.0.1".to_owned()),
+            encrypted: false,
+        }
+    }
+
+    async fn read_res(res: Response) -> (StatusCode, String, String, Value) {
+        let status = res.status();
+        let cache_status = res
+            .headers()
+            .get("x-snapshot-cache")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let etag = res
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, cache_status, etag, body)
+    }
+
+    fn key_payload(tag: &str) -> Value {
+        json!({ "ok": true, "total": 1, "active": 1, "keys": [{ "id": tag, "status": "active" }] })
+    }
+
+    #[tokio::test]
+    async fn p0_keys_stale_20_concurrent_returns_immediately_and_rebuilds_once() {
+        let clock = ManualClock::new(1_760_000_000_000);
+        let data = make_panel_data(clock.clone());
+        let auth = session_auth("alice", "user", "u1");
+        let meta = meta_with("", None);
+
+        // 1. Cold miss seeds V1 and checks ETag / 304 within fresh window.
+        let (st, cs, etag_v1, body) = read_res(
+            list_keys_with_loader(&data, &auth, &meta, |_, _, _| async {
+                Ok(key_payload("v1"))
+            })
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(cs, "miss");
+        assert_eq!(body["keys"][0]["id"], "v1");
+
+        clock.advance(2_000);
+        let meta_304 = meta_with("", Some(&etag_v1));
+        let (st_304, cs_304, etag_304, body_304) = read_res(
+            list_keys_with_loader(&data, &auth, &meta_304, |_, _, _| async {
+                panic!("fresh hit must not call loader");
+            })
+            .await,
+        )
+        .await;
+        assert_eq!(st_304, StatusCode::NOT_MODIFIED);
+        assert_eq!(cs_304, "hit");
+        assert_eq!(etag_304, etag_v1);
+        assert_eq!(body_304, Value::Null);
+
+        // 2. Advance into stale window (5s < age <= 15s) and block loader on `gate`.
+        clock.advance(6_000); // age = 8_000ms
+        let gate = Arc::new(Notify::new());
+        let started = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            let data_i = data.clone();
+            let auth_i = auth.clone();
+            let meta_i = meta.clone();
+            let gate_i = gate.clone();
+            let started_i = started.clone();
+            let calls_i = calls.clone();
+            set.spawn(async move {
+                list_keys_with_loader(&data_i, &auth_i, &meta_i, move |_, _, _| {
+                    let gate = gate_i.clone();
+                    let started = started_i.clone();
+                    let calls = calls_i.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        started.notify_waiters();
+                        gate.notified().await;
+                        Ok(key_payload("v2"))
+                    }
+                })
+                .await
+            });
+        }
+
+        // All 20 stale requests MUST return immediately while loader is still blocked.
+        let responses = tokio::time::timeout(Duration::from_millis(500), async {
+            let mut out = Vec::with_capacity(20);
+            while let Some(res) = set.join_next().await {
+                out.push(read_res(res.expect("task panic")).await);
+            }
+            out
+        })
+        .await
+        .expect("20 stale requests must return immediately without blocking on loader");
+
+        assert_eq!(responses.len(), 20);
+        for (st, cs, etag, body) in responses {
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(cs, "stale");
+            assert_eq!(etag, etag_v1);
+            assert_eq!(body["keys"][0]["id"], "v1");
+        }
+
+        // Give the single background task a chance to start and verify loader ran exactly once.
+        if calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::timeout(Duration::from_millis(500), started.notified())
+                .await
+                .expect("background rebuild must start");
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "20 concurrent stale requests must trigger exactly 1 background rebuild"
+        );
+
+        // Unblock background rebuild and verify cache advances to V2.
+        gate.notify_waiters();
+        for _ in 0..50 {
+            if data.key_list_cache.refreshing_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(data.key_list_cache.refreshing_count(), 0);
+        let (_, cs_next, _, body_next) = read_res(
+            list_keys_with_loader(&data, &auth, &meta, |_, _, _| async {
+                Ok(key_payload("unexpected"))
+            })
+            .await,
+        )
+        .await;
+        assert_eq!(cs_next, "hit");
+        assert_eq!(body_next["keys"][0]["id"], "v2");
+    }
+
+    #[tokio::test]
+    async fn p0_keys_stale_background_cannot_overwrite_mutation_bypass_or_other_user() {
+        let clock = ManualClock::new(1_760_000_000_000);
+        let data = make_panel_data(clock.clone());
+        let user_a = session_auth("alice", "user", "u-a");
+        let user_b = session_auth("bob", "user", "u-b");
+        let admin = session_auth("admin", "admin", "u-admin");
+        let delegated = AuthContext::integration();
+        let master = AuthContext::master();
+        let meta = meta_with("", None);
+        let meta_bypass = meta_with("?refresh=1", None);
+
+        // --- Subcase 1: post-mutation (写后) ---
+        let _ = list_keys_with_loader(&data, &user_a, &meta, |_, _, _| async {
+            Ok(key_payload("a-v1"))
+        })
+        .await;
+        clock.advance(8_000); // stale
+
+        let gate_mut = Arc::new(Notify::new());
+        let started_mut = Arc::new(Notify::new());
+        let finished_mut = Arc::new(Notify::new());
+        let (_, cs, _, body) = {
+            let g = gate_mut.clone();
+            let s = started_mut.clone();
+            let f = finished_mut.clone();
+            read_res(
+                tokio::time::timeout(
+                    Duration::from_millis(500),
+                    list_keys_with_loader(&data, &user_a, &meta, move |_, _, _| {
+                        let g = g.clone();
+                        let s = s.clone();
+                        let f = f.clone();
+                        async move {
+                            s.notify_one();
+                            g.notified().await;
+                            f.notify_one();
+                            Ok(key_payload("a-stale-old"))
+                        }
+                    }),
+                )
+                .await
+                .expect("stale request must not block"),
+            )
+            .await
+        };
+        assert_eq!(cs, "stale");
+        assert_eq!(body["keys"][0]["id"], "a-v1");
+        let _ = tokio::time::timeout(Duration::from_millis(500), started_mut.notified()).await;
+
+        // Mutation invalidates the `panel` namespace, then a fresh read loads a-v2.
+        data.key_list_cache.invalidate_namespace("panel");
+        let (_, cs_v2, _, body_v2) = read_res(
+            list_keys_with_loader(&data, &user_a, &meta, |_, _, _| async {
+                Ok(key_payload("a-v2-after-write"))
+            })
+            .await,
+        )
+        .await;
+        assert_eq!(cs_v2, "miss");
+        assert_eq!(body_v2["keys"][0]["id"], "a-v2-after-write");
+
+        // Now old background refresh finishes; it MUST NOT overwrite a-v2-after-write.
+        gate_mut.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_millis(500), finished_mut.notified()).await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let (_, cs_after, _, body_after) = read_res(
+            list_keys_with_loader(&data, &user_a, &meta, |_, _, _| async {
+                panic!("cached v2 should still be fresh");
+            })
+            .await,
+        )
+        .await;
+        assert_eq!(cs_after, "hit");
+        assert_eq!(
+            body_after["keys"][0]["id"], "a-v2-after-write",
+            "old background refresh must not overwrite post-mutation value"
+        );
+
+        // --- Subcase 2: post-bypass (强刷后 refresh=1) ---
+        clock.advance(8_000); // stale again
+        let gate_byp = Arc::new(Notify::new());
+        let started_byp = Arc::new(Notify::new());
+        let finished_byp = Arc::new(Notify::new());
+        let (_, cs_s2, _, _) = {
+            let g = gate_byp.clone();
+            let s = started_byp.clone();
+            let f = finished_byp.clone();
+            read_res(
+                tokio::time::timeout(
+                    Duration::from_millis(500),
+                    list_keys_with_loader(&data, &user_a, &meta, move |_, _, _| {
+                        let g = g.clone();
+                        let s = s.clone();
+                        let f = f.clone();
+                        async move {
+                            s.notify_one();
+                            g.notified().await;
+                            f.notify_one();
+                            Ok(key_payload("a-stale-before-bypass"))
+                        }
+                    }),
+                )
+                .await
+                .expect("stale request must not block"),
+            )
+            .await
+        };
+        assert_eq!(cs_s2, "stale");
+        let _ = tokio::time::timeout(Duration::from_millis(500), started_byp.notified()).await;
+
+        // Forced refresh (refresh=1) writes a-v3-bypass.
+        let (_, cs_byp, _, body_byp) = read_res(
+            list_keys_with_loader(&data, &user_a, &meta_bypass, |_, _, _| async {
+                Ok(key_payload("a-v3-bypass"))
+            })
+            .await,
+        )
+        .await;
+        assert_eq!(cs_byp, "bypass");
+        assert_eq!(body_byp["keys"][0]["id"], "a-v3-bypass");
+
+        // Unblock old background refresh; it MUST NOT overwrite a-v3-bypass.
+        gate_byp.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_millis(500), finished_byp.notified()).await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let (_, cs_post_byp, _, body_post_byp) = read_res(
+            list_keys_with_loader(&data, &user_a, &meta, |_, _, _| async {
+                panic!("bypassed v3 should still be fresh");
+            })
+            .await,
+        )
+        .await;
+        assert_eq!(cs_post_byp, "hit");
+        assert_eq!(
+            body_post_byp["keys"][0]["id"], "a-v3-bypass",
+            "old background refresh must not overwrite forced refresh=1 value"
+        );
+
+        // --- Subcase 3: switch user / role / delegated / master / owner_id isolation (切换用户) ---
+        clock.advance(8_000); // user_a becomes stale
+        let gate_usr = Arc::new(Notify::new());
+        let started_usr = Arc::new(Notify::new());
+        let finished_usr = Arc::new(Notify::new());
+        let _ = {
+            let g = gate_usr.clone();
+            let s = started_usr.clone();
+            let f = finished_usr.clone();
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                list_keys_with_loader(&data, &user_a, &meta, move |_, _, _| {
+                    let g = g.clone();
+                    let s = s.clone();
+                    let f = f.clone();
+                    async move {
+                        s.notify_one();
+                        g.notified().await;
+                        f.notify_one();
+                        Ok(key_payload("a-v4-stale"))
+                    }
+                }),
+            )
+            .await
+            .expect("stale request must not block")
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(500), started_usr.notified()).await;
+
+        // Switch to user_b, admin+owner_id, delegated, master -> all independent cache keys.
+        let (_, cs_b, _, body_b) = read_res(
+            list_keys_with_loader(&data, &user_b, &meta, |_, _, _| async {
+                Ok(key_payload("b-v1"))
+            })
+            .await,
+        )
+        .await;
+        assert_eq!(cs_b, "miss");
+        assert_eq!(body_b["keys"][0]["id"], "b-v1");
+
+        let meta_owner = meta_with("?owner_id=u-b", None);
+        let (_, cs_adm_f, _, body_adm_f) = read_res(
+            list_keys_with_loader(&data, &admin, &meta_owner, |_, _, f| async move {
+                assert_eq!(f.as_deref(), Some("u-b"));
+                Ok(key_payload("admin-filter-ub"))
+            })
+            .await,
+        )
+        .await;
+        assert_eq!(cs_adm_f, "miss");
+        assert_eq!(body_adm_f["keys"][0]["id"], "admin-filter-ub");
+
+        let (_, cs_del, _, body_del) = read_res(
+            list_keys_with_loader(&data, &delegated, &meta, |_, _, _| async {
+                Ok(key_payload("delegated-all"))
+            })
+            .await,
+        )
+        .await;
+        assert_eq!(cs_del, "miss");
+        assert_eq!(body_del["keys"][0]["id"], "delegated-all");
+
+        let (_, cs_mas, _, body_mas) = read_res(
+            list_keys_with_loader(&data, &master, &meta, |_, _, _| async {
+                Ok(key_payload("master-unowned"))
+            })
+            .await,
+        )
+        .await;
+        assert_eq!(cs_mas, "miss");
+        assert_eq!(body_mas["keys"][0]["id"], "master-unowned");
+
+        // Unblock user_a's background refresh; user_b and others must stay completely untouched.
+        gate_usr.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_millis(500), finished_usr.notified()).await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let (_, cs_b2, _, body_b2) = read_res(
+            list_keys_with_loader(&data, &user_b, &meta, |_, _, _| async {
+                panic!("user_b entry must stay cached and isolated");
+            })
+            .await,
+        )
+        .await;
+        assert_eq!(cs_b2, "hit");
+        assert_eq!(body_b2["keys"][0]["id"], "b-v1");
+    }
 }

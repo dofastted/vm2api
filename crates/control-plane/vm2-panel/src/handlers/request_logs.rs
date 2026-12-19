@@ -450,12 +450,11 @@ async fn list(
 
 // ------------------------------------------------------------------------------ detail / attempts
 
-/// `getRefusalEvidence(db, requestId)` → (summary, debug, attempts).
-async fn refusal_evidence(
-    d: &UsageDeps,
+/// `getRefusalEvidence(db, requestId)` → (summary, debug, attempts), reusing an already-checked-out client.
+async fn refusal_evidence_on_client(
+    c: &tokio_postgres::Client,
     id: &str,
 ) -> Result<Option<(Value, Value, Vec<Value>)>, String> {
-    let c = d.store.db().heavy().await.map_err(|e| e.to_string())?;
     let row = match c
         .query_opt(
             "SELECT summary_json, debug_json, attempts_json FROM refusal_evidence_logs WHERE request_id = $1",
@@ -489,8 +488,17 @@ async fn refusal_evidence(
     Ok(Some((obj(parse(0)), obj(parse(1)), attempts)))
 }
 
-/// `evidenceSummaryBelongsToOwner(db, summaryRow, owner)`.
-async fn evidence_belongs(d: &UsageDeps, s: &Value, owner: &str) -> bool {
+/// `getRefusalEvidence(db, requestId)` → (summary, debug, attempts).
+async fn refusal_evidence(
+    d: &UsageDeps,
+    id: &str,
+) -> Result<Option<(Value, Value, Vec<Value>)>, String> {
+    let c = d.store.db().heavy().await.map_err(|e| e.to_string())?;
+    refusal_evidence_on_client(&c, id).await
+}
+
+/// `evidenceSummaryBelongsToOwner(db, summaryRow, owner)`, reusing an already-checked-out client.
+async fn evidence_belongs_on_client(c: &tokio_postgres::Client, s: &Value, owner: &str) -> bool {
     if !s.is_object() {
         return false;
     }
@@ -507,19 +515,44 @@ async fn evidence_belongs(d: &UsageDeps, s: &Value, owner: &str) -> bool {
         return true;
     }
     if let Some(k) = s.get("api_key_id").filter(|v| truthy(v)) {
-        if let Ok(c) = d.store.db().heavy().await {
-            if let Ok(Some(_)) = c
-                .query_opt(
-                    "SELECT 1 AS ok FROM api_keys WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL LIMIT 1",
-                    &[&to_js_string(k), &owner],
-                )
-                .await
-            {
-                return true;
-            }
+        if let Ok(Some(_)) = c
+            .query_opt(
+                "SELECT 1 AS ok FROM api_keys WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL LIMIT 1",
+                &[&to_js_string(k), &owner],
+            )
+            .await
+        {
+            return true;
         }
     }
     false
+}
+
+/// `repo.belongsToOwner(requestId, owner)`, reusing an already-checked-out client.
+async fn belongs_to_owner_on_client(
+    c: &tokio_postgres::Client,
+    id: &str,
+    owner: &str,
+) -> Result<bool, String> {
+    if id.is_empty() {
+        return Ok(false);
+    }
+    let hit = c
+        .query_opt(
+            "SELECT 1 AS ok FROM usage_logs WHERE request_id = $1 AND (user_id = $2 OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = $2 AND deleted_at IS NULL) OR vm_owner_user_id = $2) LIMIT 1",
+            &[&id, &owner],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if hit.is_some() {
+        return Ok(true);
+    }
+    match refusal_evidence_on_client(c, id).await? {
+        Some((summary, _, _)) if !summary.is_null() => {
+            Ok(evidence_belongs_on_client(c, &summary, owner).await)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// `repo.belongsToOwner(requestId, owner)`.
@@ -528,23 +561,7 @@ async fn belongs_to_owner(d: &UsageDeps, id: &str, owner: &str) -> Result<bool, 
         return Ok(false);
     }
     let c = d.store.db().heavy().await.map_err(|e| e.to_string())?;
-    let hit = c
-        .query_opt(
-            "SELECT 1 AS ok FROM usage_logs WHERE request_id = $1 AND (user_id = $2 OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = $2 AND deleted_at IS NULL) OR vm_owner_user_id = $2) LIMIT 1",
-            &[&id, &owner],
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    drop(c);
-    if hit.is_some() {
-        return Ok(true);
-    }
-    match refusal_evidence(d, id).await? {
-        Some((summary, _, _)) if !summary.is_null() => {
-            Ok(evidence_belongs(d, &summary, owner).await)
-        }
-        _ => Ok(false),
-    }
+    belongs_to_owner_on_client(&c, id, owner).await
 }
 
 /// `requestLog.getDebug(requestId, { owner_user_id })`.
@@ -573,7 +590,7 @@ async fn get_debug(d: &UsageDeps, id: &str, owner: Option<&str>) -> Result<Optio
     }
     let mut evidence: Option<(Value, Value, Vec<Value>)> = None;
     if rec.is_none() {
-        evidence = refusal_evidence(d, id).await?;
+        evidence = refusal_evidence_on_client(&c, id).await?;
         if let Some((_, dbg, _)) = &evidence {
             if dbg.is_object() {
                 rec = Some(ec::enrich_log_row(dbg));
@@ -589,7 +606,7 @@ async fn get_debug(d: &UsageDeps, id: &str, owner: Option<&str>) -> Result<Optio
             rec = Some(from_row(&row_json(&r)));
         } else {
             if evidence.is_none() {
-                evidence = refusal_evidence(d, id).await?;
+                evidence = refusal_evidence_on_client(&c, id).await?;
             }
             if let Some((summary, _, _)) = &evidence {
                 if summary.is_object() {
@@ -598,10 +615,9 @@ async fn get_debug(d: &UsageDeps, id: &str, owner: Option<&str>) -> Result<Optio
             }
         }
     }
-    drop(c);
     let Some(rec) = rec else { return Ok(None) };
     if let Some(o) = owner.filter(|o| !o.is_empty()) {
-        if !belongs_to_owner(d, id, o).await? {
+        if !belongs_to_owner_on_client(&c, id, o).await? {
             return Ok(None);
         }
     }

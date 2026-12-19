@@ -628,8 +628,8 @@ impl UsageLogsView {
                 .map(|v| js_trim(&to_js_string(v)).to_string())
                 .filter(|s| !s.is_empty())
             {
-                if let Some((summary, attempts)) = self.refusal_evidence(&req).await? {
-                    if self.evidence_belongs(&summary, fl).await?
+                if let Some((summary, attempts)) = Self::refusal_evidence(&c, &req).await? {
+                    if Self::evidence_belongs(&c, &summary, fl).await?
                         && self.evidence_matches(&summary, fl)
                     {
                         let row = ec::enrich_log_row(&summary);
@@ -689,9 +689,11 @@ impl UsageLogsView {
         })
     }
 
-    /// `getRefusalEvidencePgAsync(requestId)` → `(summary, attempts)`.
-    async fn refusal_evidence(&self, request_id: &str) -> Result<Option<(Value, Vec<Value>)>> {
-        let c = self.store.db().heavy().await?;
+    /// `getRefusalEvidencePgAsync(requestId)` → `(summary, attempts)`, reusing the caller's PG client.
+    async fn refusal_evidence(
+        c: &tokio_postgres::Client,
+        request_id: &str,
+    ) -> Result<Option<(Value, Vec<Value>)>> {
         let Some(r) = c
             .query_opt(
                 "SELECT request_id, summary_json, attempts_json FROM refusal_evidence_logs WHERE request_id = $1",
@@ -717,7 +719,7 @@ impl UsageLogsView {
         Ok(Some((summary, attempts)))
     }
 
-    async fn evidence_belongs(&self, s: &Value, fl: &Filters) -> Result<bool> {
+    async fn evidence_belongs(c: &tokio_postgres::Client, s: &Value, fl: &Filters) -> Result<bool> {
         let owner = f(fl, "owner_user_id")
             .map(|v| js_trim(&to_js_string(v)).to_string())
             .unwrap_or_default();
@@ -733,7 +735,6 @@ impl UsageLogsView {
             return Ok(true);
         }
         if let Some(k) = s.get("api_key_id").filter(|v| truthy(v)) {
-            let c = self.store.db().hot().await?;
             return Ok(c
                 .query_opt(
                     "SELECT 1 AS ok FROM api_keys WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL LIMIT 1",
@@ -789,6 +790,9 @@ impl UsageLogsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::time::Clock as _;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn failed_only_pred_exempts_verified_and_legacy_short_circuit_finals() {
@@ -796,6 +800,143 @@ mod tests {
         assert!(pred.contains("final_state NOT IN ("));
         for s in ec::OK_FINAL_STATES {
             assert!(pred.contains(&format!("'{s}'")), "missing {s} in {pred}");
+        }
+    }
+
+    #[tokio::test]
+    async fn p0_usage_logs_view_refusal_evidence_and_owner_reuse_connection_under_pool_cap_4() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!(
+            "p0_ulv_conn_{}_{}",
+            std::process::id(),
+            crate::time::SystemClock.now_ms() % 1_000_000
+        );
+        let admin = gateway_store::build_pg_pool(&base_url, 2).expect("admin pool");
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!(r#"CREATE SCHEMA "{schema}""#))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let schema_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        crate::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(schema_url.clone()),
+                ..Default::default()
+            },
+            &crate::migrations::MigrateOptions {
+                source: crate::migrations::MigrationSource::Embedded,
+                lock_scope: crate::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("migrate");
+
+        let opts = gateway_store::PgPoolOptions {
+            max_size: 4,
+            wait_timeout: Duration::from_secs(2),
+            ..gateway_store::PgPoolOptions::default()
+        };
+        let pool = gateway_store::build_pg_pool_with_options(&schema_url, &opts).expect("pool");
+        let store = Store::new(
+            crate::pool::Db::from_pool(pool.clone()),
+            Arc::new(crate::time::SystemClock),
+            crate::config::CacheConfig {
+                disabled: true,
+                ..crate::config::CacheConfig::from_env()
+            },
+            crate::secure::SecretBox::new(None),
+        );
+
+        // Seed owner user + api_key + refusal_evidence_logs (no row in usage_logs so list_batch
+        // must take the refusal_evidence fallback and check api_keys ownership).
+        {
+            let c = pool.get().await.expect("seed conn");
+            c.execute(
+                "INSERT INTO users (id, email, username, password_hash, role, status)
+                 VALUES ('owner-1', 'owner1@test.local', 'owner1', 'hash', 'user', 'active')",
+                &[],
+            )
+            .await
+            .expect("seed user");
+            c.execute(
+                "INSERT INTO api_keys (id, name, key, key_hash, key_prefix, user_id, status, created_at)
+                 VALUES ('k1', 'owner-key', 'sk-test-k1', 'kh-1', 'sk-1', 'owner-1', 'active', '2026-12-19T00:00:00.000Z')",
+                &[],
+            )
+            .await
+            .expect("seed api_key");
+            let summary = serde_json::json!({
+                "id": "ul-ev-1",
+                "request_id": "req-ev-1",
+                "created_at": "2026-12-19T00:01:00.000Z",
+                "api_key_id": "k1",
+                "status": 400,
+                "upstream_status": 400,
+                "via": "refusal-guard",
+                "final_state": "refusal_guard",
+            })
+            .to_string();
+            let attempts = serde_json::json!([
+                { "request_id": "req-ev-1", "attempt_no": 1, "status": 400 }
+            ])
+            .to_string();
+            c.execute(
+                "INSERT INTO refusal_evidence_logs (request_id, summary_json, debug_json, attempts_json, created_at, updated_at)
+                 VALUES ('req-ev-1', $1, '{}', $2, '2026-12-19T00:01:00.000Z', '2026-12-19T00:01:00.000Z')",
+                &[&summary, &attempts],
+            )
+            .await
+            .expect("seed refusal evidence");
+        }
+
+        let view = Arc::new(UsageLogsView::new(store, None));
+        let mut fl = Filters::new();
+        fl.insert("request_id".into(), Value::String("req-ev-1".into()));
+        fl.insert("owner_user_id".into(), Value::String("owner-1".into()));
+
+        for concurrency in [4usize, 16usize] {
+            let mut set = tokio::task::JoinSet::new();
+            for _ in 0..concurrency {
+                let v = view.clone();
+                let fl_i = fl.clone();
+                set.spawn(async move { v.list_batch(&fl_i).await });
+            }
+            let mut ok_count = 0usize;
+            while let Some(joined) = set.join_next().await {
+                let page = joined
+                    .expect("task panic")
+                    .expect("list_batch must not deadlock or time out on nested pool borrow");
+                assert_eq!(page.rows.len(), 1);
+                assert_eq!(page.rows[0]["request_id"], "req-ev-1");
+                assert_eq!(page.attempts.len(), 1);
+                ok_count += 1;
+            }
+            assert_eq!(ok_count, concurrency);
+        }
+
+        // Wrong owner must still see 0 rows.
+        let mut wrong_fl = Filters::new();
+        wrong_fl.insert("request_id".into(), Value::String("req-ev-1".into()));
+        wrong_fl.insert("owner_user_id".into(), Value::String("other-owner".into()));
+        let wrong_page = view.list_batch(&wrong_fl).await.expect("wrong owner query");
+        assert!(wrong_page.rows.is_empty());
+
+        if let Ok(c) = admin.get().await {
+            let _ = c
+                .batch_execute(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+                .await;
         }
     }
 }
