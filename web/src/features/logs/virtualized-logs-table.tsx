@@ -1117,45 +1117,7 @@ export function VirtualizedLogsTable({
   const queryKeyRef = useRef(batchQueryOptions.queryKey)
   queryKeyRef.current = batchQueryOptions.queryKey
 
-  // 已加载多页（pages.length > 1）但用户滚回顶部时，仅后台静默拉取第 1 页并原地合并，
-  // 彻底避免每次轮询串行重拉所有历史页造成 PG 查询放大。
-  useEffect(() => {
-    if (
-      !queryClient ||
-      !autoRefreshEnabled ||
-      showScrollToTop ||
-      pageCount <= 1 ||
-      !(autoRefreshIntervalMs > 0)
-    ) {
-      return
-    }
-    return startUsageLogsHeadInterval({
-      queryClient,
-      queryKeyRef,
-      filtersRef,
-      intervalMs: autoRefreshIntervalMs,
-      shouldContinue: () => !scrolledDownRef.current,
-      onPage: (freshFirstPage, targetKey) => {
-        queryClient.setQueryData(targetKey, (prev) =>
-          mergeFirstUsageLogsPage(prev, freshFirstPage)
-        )
-      },
-    })
-  }, [
-    queryClient,
-    autoRefreshEnabled,
-    showScrollToTop,
-    pageCount,
-    autoRefreshIntervalMs,
-    filtersKey,
-  ])
-
-  const resetRef = useRef(resetScrollPosition)
-  resetRef.current = resetScrollPosition
-  useEffect(() => {
-    resetRef.current()
-  }, [filtersKey])
-
+  // 已加载多页且停在顶部时静默合并第 1 页；滚下浏览时按相同节拍探测顶部新日志并提示。
   const [pendingNewLogs, setPendingNewLogs] = useState<{
     snapshot: UsageLogsBatchResult
     count: number
@@ -1168,48 +1130,41 @@ export function VirtualizedLogsTable({
   const autoRefreshRef = useRef(autoRefreshEnabled)
   autoRefreshRef.current = autoRefreshEnabled
 
+  const resetRef = useRef(resetScrollPosition)
+  resetRef.current = resetScrollPosition
+  useEffect(() => {
+    resetRef.current()
+  }, [filtersKey])
+
   const applyPendingNewLogs = useCallback(
     (shouldScrollTop: boolean) => {
       const pending = pendingNewLogsRef.current
       pendingNewLogsRef.current = null
-      setPendingNewLogs(null)
+      setPendingNewLogs((prev) => (prev ? null : prev))
       if (
         pending &&
         queryClient &&
         pending.filtersKey === filtersKeyRef.current
       ) {
-        const targetKey = queryKeyRef.current
-        queryClient.setQueryData(targetKey, (prev) =>
+        queryClient.setQueryData(queryKeyRef.current, (prev) =>
           mergeFirstUsageLogsPage(prev, pending.snapshot)
         )
       }
-      if (shouldScrollTop) {
-        scrollToTop()
-      }
+      if (shouldScrollTop) scrollToTop()
     },
     [queryClient, scrollToTop]
   )
 
   useEffect(() => {
-    if (!autoRefreshEnabled) {
+    const pending = pendingNewLogsRef.current
+    if (!pending) return
+    if (!autoRefreshEnabled || pending.filtersKey !== filtersKey) {
       pendingNewLogsRef.current = null
-      setPendingNewLogs((prev) => (prev === null ? prev : null))
+      setPendingNewLogs((prev) => (prev ? null : prev))
       return
     }
-    if (!showScrollToTop && pendingNewLogsRef.current) {
-      if (pendingNewLogsRef.current.filtersKey === filtersKey) {
-        applyPendingNewLogs(false)
-      } else {
-        pendingNewLogsRef.current = null
-        setPendingNewLogs((prev) => (prev === null ? prev : null))
-      }
-    }
+    if (!showScrollToTop) applyPendingNewLogs(false)
   }, [showScrollToTop, autoRefreshEnabled, filtersKey, applyPendingNewLogs])
-
-  useEffect(() => {
-    pendingNewLogsRef.current = null
-    setPendingNewLogs((prev) => (prev === null ? prev : null))
-  }, [filtersKey])
 
   const [enteringKeys, setEnteringKeys] = useState<ReadonlySet<string>>(
     () => new Set()
@@ -1220,29 +1175,13 @@ export function VirtualizedLogsTable({
     keys: Set<string>
   }>({ filtersKey, initialized: false, keys: new Set() })
   const pendingEnterRef = useRef<string[]>([])
-  const enterFlushHandleRef = useRef<{
-    id: number | ReturnType<typeof setTimeout>
-    isTimeout: boolean
-  } | null>(null)
-  const cleanupTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set())
+  const animCancelsRef = useRef<Set<() => void>>(new Set())
+  const flushScheduledRef = useRef(false)
 
   const clearEnterAnimations = useCallback(() => {
-    const handle = enterFlushHandleRef.current
-    if (handle) {
-      if (handle.isTimeout) {
-        globalThis.clearTimeout(handle.id as ReturnType<typeof setTimeout>)
-      } else if (
-        typeof window !== 'undefined' &&
-        typeof window.cancelAnimationFrame === 'function'
-      ) {
-        window.cancelAnimationFrame(handle.id as number)
-      }
-      enterFlushHandleRef.current = null
-    }
-    for (const timer of cleanupTimersRef.current) {
-      globalThis.clearTimeout(timer)
-    }
-    cleanupTimersRef.current.clear()
+    for (const cancel of animCancelsRef.current) cancel()
+    animCancelsRef.current.clear()
+    flushScheduledRef.current = false
     pendingEnterRef.current = []
     setEnteringKeys((prev) => (prev.size === 0 ? prev : new Set()))
   }, [])
@@ -1251,90 +1190,65 @@ export function VirtualizedLogsTable({
 
   useEffect(() => {
     const baseline = seenBaselineRef.current
-    if (baseline.filtersKey !== filtersKey) {
+    if (baseline.filtersKey !== filtersKey || query.isLoading) {
       baseline.filtersKey = filtersKey
       baseline.initialized = false
       baseline.keys.clear()
       clearEnterAnimations()
-    }
-    if (query.isLoading) {
-      baseline.initialized = false
-      baseline.keys.clear()
-      clearEnterAnimations()
-      return
+      if (query.isLoading) return
     }
     if (isPlaceholderData || allLogs.length === 0) return
 
-    if (!baseline.initialized) {
-      for (const row of allLogs) {
-        const key = logRowKey(row)
-        if (key) baseline.keys.add(key)
-      }
-      baseline.initialized = true
-      return
-    }
-
-    const newTopKeys = collectTopUnseenKeys(allLogs, baseline.keys)
+    const newTopKeys = baseline.initialized
+      ? collectTopUnseenKeys(allLogs, baseline.keys)
+      : []
+    baseline.initialized = true
     for (const row of allLogs) {
       const key = logRowKey(row)
       if (key) baseline.keys.add(key)
     }
     if (newTopKeys.length === 0) return
 
-    const existing = new Set(newTopKeys)
-    pendingEnterRef.current = [
-      ...newTopKeys,
-      ...pendingEnterRef.current.filter((key) => !existing.has(key)),
-    ].slice(0, MAX_ENTER_ANIMATION_ROWS)
+    pendingEnterRef.current = Array.from(
+      new Set([...newTopKeys, ...pendingEnterRef.current])
+    ).slice(0, MAX_ENTER_ANIMATION_ROWS)
 
-    if (enterFlushHandleRef.current != null) return
+    if (flushScheduledRef.current) return
+    flushScheduledRef.current = true
 
+    let cancelFlush: () => void
     const flushBatch = () => {
-      enterFlushHandleRef.current = null
-      const batch = pendingEnterRef.current.slice(0, MAX_ENTER_ANIMATION_ROWS)
-      pendingEnterRef.current = []
+      animCancelsRef.current.delete(cancelFlush)
+      flushScheduledRef.current = false
+      const batch = pendingEnterRef.current.splice(0, MAX_ENTER_ANIMATION_ROWS)
+      pendingEnterRef.current.length = 0
       if (batch.length === 0) return
 
-      setEnteringKeys((prev) => {
-        const next = new Set(prev)
-        for (const key of batch) next.add(key)
-        return next
-      })
+      setEnteringKeys((prev) => new Set([...prev, ...batch]))
 
-      const batchSet = new Set(batch)
       const timer = globalThis.setTimeout(() => {
-        cleanupTimersRef.current.delete(timer)
+        animCancelsRef.current.delete(cancelTimer)
         setEnteringKeys((prev) => {
-          let changed = false
-          for (const key of batchSet) {
-            if (prev.has(key)) {
-              changed = true
-              break
-            }
-          }
-          if (!changed) return prev
           const next = new Set(prev)
-          for (const key of batchSet) next.delete(key)
-          return next
+          let changed = false
+          for (const key of batch) {
+            if (next.delete(key)) changed = true
+          }
+          return changed ? next : prev
         })
       }, ENTER_ANIMATION_CLEANUP_MS)
-      cleanupTimersRef.current.add(timer)
+      const cancelTimer = () => globalThis.clearTimeout(timer)
+      animCancelsRef.current.add(cancelTimer)
     }
 
-    if (
-      typeof window !== 'undefined' &&
-      typeof window.requestAnimationFrame === 'function'
-    ) {
-      enterFlushHandleRef.current = {
-        id: window.requestAnimationFrame(flushBatch),
-        isTimeout: false,
-      }
+    if (typeof window !== 'undefined' && window.requestAnimationFrame) {
+      const id = window.requestAnimationFrame(flushBatch)
+      cancelFlush = () => window.cancelAnimationFrame(id)
     } else {
-      enterFlushHandleRef.current = {
-        id: globalThis.setTimeout(flushBatch, 0),
-        isTimeout: true,
-      }
+      const id = globalThis.setTimeout(flushBatch, 0)
+      cancelFlush = () => globalThis.clearTimeout(id)
     }
+    animCancelsRef.current.add(cancelFlush)
   }, [
     filtersKey,
     query.isLoading,
@@ -1344,14 +1258,11 @@ export function VirtualizedLogsTable({
   ])
 
   useEffect(() => {
-    if (
-      !queryClient ||
-      !autoRefreshEnabled ||
-      !showScrollToTop ||
-      !(autoRefreshIntervalMs > 0)
-    ) {
+    if (!queryClient || !autoRefreshEnabled || !(autoRefreshIntervalMs > 0)) {
       return
     }
+    if (!showScrollToTop && pageCount <= 1) return
+    const isProbe = showScrollToTop
     const probeFiltersKey = filtersKey
     return startUsageLogsHeadInterval({
       queryClient,
@@ -1359,21 +1270,23 @@ export function VirtualizedLogsTable({
       filtersRef,
       intervalMs: autoRefreshIntervalMs,
       shouldContinue: () =>
-        scrolledDownRef.current &&
         autoRefreshRef.current &&
-        filtersKeyRef.current === probeFiltersKey,
-      onPage: (freshFirstPage) => {
+        filtersKeyRef.current === probeFiltersKey &&
+        (isProbe ? scrolledDownRef.current : !scrolledDownRef.current),
+      onPage: (freshFirstPage, targetKey) => {
+        if (!isProbe) {
+          queryClient.setQueryData(targetKey, (prev) =>
+            mergeFirstUsageLogsPage(prev, freshFirstPage)
+          )
+          return
+        }
         const count = collectTopUnseenKeys(
           freshFirstPage.logs,
           seenBaselineRef.current.keys
         ).length
         const next =
           count > 0
-            ? {
-                snapshot: freshFirstPage,
-                count,
-                filtersKey: probeFiltersKey,
-              }
+            ? { snapshot: freshFirstPage, count, filtersKey: probeFiltersKey }
             : null
         pendingNewLogsRef.current = next
         setPendingNewLogs(next)
@@ -1383,6 +1296,7 @@ export function VirtualizedLogsTable({
     queryClient,
     autoRefreshEnabled,
     showScrollToTop,
+    pageCount,
     autoRefreshIntervalMs,
     filtersKey,
   ])
@@ -1390,8 +1304,7 @@ export function VirtualizedLogsTable({
   const visiblePendingNewCount =
     showScrollToTop &&
     autoRefreshEnabled &&
-    pendingNewLogs &&
-    pendingNewLogs.filtersKey === filtersKey
+    pendingNewLogs?.filtersKey === filtersKey
       ? pendingNewLogs.count
       : 0
 
@@ -1615,7 +1528,7 @@ export function VirtualizedLogsTable({
               size='sm'
               data-new-logs-banner=''
               onClick={() => applyPendingNewLogs(true)}
-              className='animate-log-row-enter pointer-events-auto rounded-full border-primary/40 bg-card/95 text-xs shadow-md backdrop-blur-xs motion-reduce:animate-none'
+              className='animate-log-row-enter pointer-events-auto rounded-full border-primary/40 bg-card text-xs shadow-md motion-reduce:animate-none'
             >
               <ArrowUp
                 className='h-3.5 w-3.5 text-primary'
