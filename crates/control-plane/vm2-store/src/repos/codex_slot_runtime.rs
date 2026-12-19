@@ -239,7 +239,7 @@ ON CONFLICT (vm_id) DO UPDATE SET \
   updated_at = EXCLUDED.updated_at \
 WHERE codex_slot_runtime.updated_at <= EXCLUDED.updated_at";
 
-/// The `extra_json` key of a row's commit revision: every locked merge ([`CodexSlotRuntimeRepo::merge_with`])
+/// The `extra_json` key of a row's commit revision: each locked quota merge ([`CodexSlotRuntimeRepo::merge_with`])
 /// writes the revision it read plus one, so two committed readings of the same sample time are
 /// ordered (#4680 review P1-2 / P1-3). Same literal as
 /// `vm2_schedcfg::codex_quota_record::ROW_REVISION_KEY`.
@@ -254,6 +254,18 @@ pub fn row_revision(row: Option<&CodexSlotRuntimeRecord>) -> u64 {
 
 /// Stamp the revision a merge commits.
 pub fn set_row_revision(row: &mut CodexSlotRuntimeRecord, revision: u64) {
+    // A metadata-only row has no reading to order. Preserve its legacy extra verbatim,
+    // but never lose the high-water mark of a slot that already had a revision.
+    if revision == 1
+        && row.used_5h_pct.is_none()
+        && row.used_7d_pct.is_none()
+        && row.reset_5h_at.is_none()
+        && row.reset_7d_at.is_none()
+        && row.credits.is_none()
+        && row.usage_updated_at.is_none()
+    {
+        return;
+    }
     if !row.extra.is_object() {
         row.extra = Value::Object(Map::new());
     }
@@ -403,7 +415,8 @@ async fn lock_slot(tx: &deadpool_postgres::Transaction<'_>, id: &str) -> Result<
     tx.query_one(
         "SELECT pg_advisory_xact_lock(hashtext('codex_slot_runtime'), hashtext($1))",
         &[&id],
-    ).await?;
+    )
+    .await?;
     Ok(())
 }
 
@@ -508,7 +521,7 @@ impl CodexSlotRuntimeRepo {
             return Ok(Committed::new(None, super::Invalidation::none()));
         };
         next.vm_id = id.to_owned();
-        set_row_revision(&mut next, revision + 1);
+        set_row_revision(&mut next, revision.saturating_add(1));
         let saved = write_row(&tx, UPSERT_LOCKED_SQL, &next, || self.store.now_iso()).await?;
         tx.commit().await?;
         Ok(committed(Some(saved), &["codex_slot_runtime"]))

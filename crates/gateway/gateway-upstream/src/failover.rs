@@ -1119,7 +1119,9 @@ fn frame_gens(engine: &SchedulerEngine, node_key: &str, before: u64) -> [u64; 5]
         .codex_quota_origins(node_key)
         .1
         .map(|origin| match origin {
-            scheduler_proto::codex_quota::QuotaOrigin::Local(generation) if generation > before => generation,
+            scheduler_proto::codex_quota::QuotaOrigin::Local(generation) if generation > before => {
+                generation
+            }
             _ => 0,
         })
 }

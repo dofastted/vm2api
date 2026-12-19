@@ -558,8 +558,8 @@ pub(crate) fn apply_codex_samples(
     now: f64,
 ) {
     use scheduler_proto::codex_quota::{QuotaField, SampleOrder};
-    use vm2_schedcfg::codex_quota_record::{codex_reading_fields, stored_windows};
     use vm2_sched_helpers::dataplane::window;
+    use vm2_schedcfg::codex_quota_record::{codex_reading_fields, stored_windows};
     if samples.iter().all(Option::is_none) {
         return;
     }
@@ -567,7 +567,8 @@ pub(crate) fn apply_codex_samples(
     let stored = codex_reading_fields(stored_windows(&vm["codex"]), None);
     let legacy_time = window::parse_timestamp_ms(usage.get("updated_at"))
         .or_else(|| window::parse_timestamp_ms(usage["snapshot"].get("updated_at")))
-        .filter(|ms| *ms > 0.0).map(|ms| ms as u64);
+        .filter(|ms| *ms > 0.0)
+        .map(|ms| ms as u64);
     let rows = usage["windows"]
         .as_array()
         .map(Vec::as_slice)
@@ -581,10 +582,11 @@ pub(crate) fn apply_codex_samples(
     }
     let mut snapshot = json!({"primary_used_percent":null});
     let mut changed = false;
-    for (index, ((key, role, minutes), sample)) in [("5h", "secondary", 300), ("7d", "primary", 10080)]
-        .into_iter()
-        .zip(samples)
-        .enumerate()
+    for (index, ((key, role, minutes), sample)) in
+        [("5h", "secondary", 300), ("7d", "primary", 10080)]
+            .into_iter()
+            .zip(samples)
+            .enumerate()
     {
         let row = rows.iter().find(|w| w["id"] == key).unwrap_or(&Value::Null);
         let mut pct = row.get("used_percent").cloned().unwrap_or_else(|| {
@@ -605,7 +607,9 @@ pub(crate) fn apply_codex_samples(
                 && s.reset_ms.is_none_or(|ms| ms as f64 > now)
         }) {
             let wins = |field, value: &Value| {
-                let held = stored.get(field).and_then(|v| v.at)
+                let held = stored
+                    .get(field)
+                    .and_then(|v| v.at)
                     .or_else(|| legacy_time.filter(|_| !value.is_null()));
                 SampleOrder::PassiveFrame.accepts(Some(s.sampled_ms), held, now as u64)
             };

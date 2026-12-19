@@ -801,7 +801,9 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
     });
     let row_owner = chatgpt_account_key(prop(r, "chatgpt_account_id"));
     let projected_owner = owner.as_deref().or(row_owner.as_deref()).or_else(|| {
-        prop(r, "extra")?.get(codex_quota_record::ACCOUNT_KEY)?.as_str()
+        prop(r, "extra")?
+            .get(codex_quota_record::ACCOUNT_KEY)?
+            .as_str()
     });
     let own_error =
         codex_quota_record::refresh_error_owned(projected_owner, rt.get("extra"), r.is_some())

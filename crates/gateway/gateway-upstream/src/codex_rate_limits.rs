@@ -398,9 +398,7 @@ impl CodexRateLimitTap {
             (&mut delta.secondary, self.merged.secondary),
         ] {
             if let Some(w) = frame.as_mut() {
-                w.window_minutes = w
-                    .window_minutes
-                    .or(merged.and_then(|m| m.window_minutes));
+                w.window_minutes = w.window_minutes.or(merged.and_then(|m| m.window_minutes));
             }
         }
         (self.on_update)(&delta.to_headers(), &self.merged.to_headers());

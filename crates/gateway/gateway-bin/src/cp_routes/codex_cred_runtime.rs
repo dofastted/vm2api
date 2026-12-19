@@ -1307,7 +1307,13 @@ impl GatewaySlotCredRuntime {
     /// Persist Codex OAuth revocation onto `vm.json` (`persistCodexCredentialState` +
     /// `markCodexGrantDead`), report `grant_dead` to `SchedulerEngine`, and trigger topology
     /// resync so the revoked slot is removed from scheduling immediately.
-    fn mark_codex_grant_dead(&self, vm_id: &str, account: Option<String>, detail_msg: &str, upstream_status: Option<u16>) {
+    fn mark_codex_grant_dead(
+        &self,
+        vm_id: &str,
+        account: Option<String>,
+        detail_msg: &str,
+        upstream_status: Option<u16>,
+    ) {
         let now_ms = CpRoutesState::now_ms();
         let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms);
         let truncated = vm2_slot::schedule_state::js_slice_prefix(
@@ -1322,73 +1328,78 @@ impl GatewaySlotCredRuntime {
         let reap_cfg = vm2_oauth::revocation::normalize_dead_slot_reap_config(
             routing_cur.get("dead_slot_reap"),
         );
-        if !crate::cp_routes::vm_codex::patch_refresh_for_owner(&self.vm_store, vm_id, account.as_deref(), |rec| {
-            rec.set("refresh_error", JsValue::String("oauth_revoked".into()));
-            let mut codex = match rec.get("codex") {
-                Some(JsValue::Object(o)) => o.clone(),
-                _ => JsObject::new(),
-            };
-            codex.set("refresh_error", JsValue::String("oauth_revoked".into()));
-            codex.set("refresh_error_at", JsValue::String(now_iso.clone()));
-            rec.set("codex", JsValue::Object(codex));
+        if !crate::cp_routes::vm_codex::patch_refresh_for_owner(
+            &self.vm_store,
+            vm_id,
+            account.as_deref(),
+            |rec| {
+                rec.set("refresh_error", JsValue::String("oauth_revoked".into()));
+                let mut codex = match rec.get("codex") {
+                    Some(JsValue::Object(o)) => o.clone(),
+                    _ => JsObject::new(),
+                };
+                codex.set("refresh_error", JsValue::String("oauth_revoked".into()));
+                codex.set("refresh_error_at", JsValue::String(now_iso.clone()));
+                rec.set("codex", JsValue::Object(codex));
 
-            let already_unschedulable = rec
-                .get("unschedulable")
-                .and_then(|u| u.get("reason"))
-                .is_some_and(JsValue::truthy);
-            if !already_unschedulable {
-                let mut detail = JsObject::new();
-                detail.set("message", JsValue::String(truncated.clone()));
-                detail.set(
-                    "upstream",
-                    upstream_status
-                        .map(|s| JsValue::Number(s as f64))
-                        .unwrap_or(JsValue::Null),
-                );
-                let _ = vm2_slot::schedule_state::apply_unschedulable(
-                    rec,
-                    "oauth_revoked",
-                    Some(JsValue::Object(detail)),
-                    now_ms,
-                );
-                let status_lower = rec
-                    .get("status")
-                    .and_then(JsValue::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .unwrap_or_default();
-                if status_lower == "running" {
-                    rec.set("status", JsValue::String("paused".into()));
-                }
-                let final_status = rec
-                    .get("status")
-                    .and_then(JsValue::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .unwrap_or_default();
-                let is_hard_down = matches!(
-                    final_status.as_str(),
-                    "stopped" | "dead" | "error" | "disabled"
-                );
-                if reap_cfg.enabled && !is_hard_down {
-                    let existing_stop = rec.get("auto_stop").map(to_serde);
-                    let unsched_at = rec
-                        .get("unschedulable")
-                        .and_then(|u| u.get("at"))
-                        .map(to_serde);
-                    let detail_v = json!(truncated);
-                    if let Ok(next_stop) = vm2_oauth::revocation::apply_auto_stop_pending(
-                        existing_stop.as_ref(),
+                let already_unschedulable = rec
+                    .get("unschedulable")
+                    .and_then(|u| u.get("reason"))
+                    .is_some_and(JsValue::truthy);
+                if !already_unschedulable {
+                    let mut detail = JsObject::new();
+                    detail.set("message", JsValue::String(truncated.clone()));
+                    detail.set(
+                        "upstream",
+                        upstream_status
+                            .map(|s| JsValue::Number(s as f64))
+                            .unwrap_or(JsValue::Null),
+                    );
+                    let _ = vm2_slot::schedule_state::apply_unschedulable(
+                        rec,
                         "oauth_revoked",
-                        Some(&detail_v),
-                        reap_cfg.delay_sec,
-                        unsched_at.as_ref(),
+                        Some(JsValue::Object(detail)),
                         now_ms,
-                    ) {
-                        rec.set("auto_stop", from_serde(&next_stop));
+                    );
+                    let status_lower = rec
+                        .get("status")
+                        .and_then(JsValue::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if status_lower == "running" {
+                        rec.set("status", JsValue::String("paused".into()));
+                    }
+                    let final_status = rec
+                        .get("status")
+                        .and_then(JsValue::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let is_hard_down = matches!(
+                        final_status.as_str(),
+                        "stopped" | "dead" | "error" | "disabled"
+                    );
+                    if reap_cfg.enabled && !is_hard_down {
+                        let existing_stop = rec.get("auto_stop").map(to_serde);
+                        let unsched_at = rec
+                            .get("unschedulable")
+                            .and_then(|u| u.get("at"))
+                            .map(to_serde);
+                        let detail_v = json!(truncated);
+                        if let Ok(next_stop) = vm2_oauth::revocation::apply_auto_stop_pending(
+                            existing_stop.as_ref(),
+                            "oauth_revoked",
+                            Some(&detail_v),
+                            reap_cfg.delay_sec,
+                            unsched_at.as_ref(),
+                            now_ms,
+                        ) {
+                            rec.set("auto_stop", from_serde(&next_stop));
+                        }
                     }
                 }
-            }
-            rec.set("updated_at", JsValue::String(now_iso.clone()));
-        }) {
+                rec.set("updated_at", JsValue::String(now_iso.clone()));
+            },
+        ) {
             return;
         }
 
@@ -1496,7 +1507,9 @@ impl GatewaySlotCredRuntime {
             Ok(ack) => ack,
             Err(e) => {
                 tracing::warn!(vm_id = %vm_id, error = %e, "codex shared kernel refresh failed");
-                return Err(self.handle_shared_refresh_error(vm_id, account, &e.code, e.status, &e.message));
+                return Err(
+                    self.handle_shared_refresh_error(vm_id, account, &e.code, e.status, &e.message)
+                );
             }
         };
         let latest = read_codex_accounts(&self.project_root, vm_id)
@@ -2889,7 +2902,7 @@ pub(crate) fn egress_view_for_vm(vm: &Value) -> EgressView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cp_routes::codex_catalog::IMAGE_TOOL_MODELS;
 
@@ -3088,7 +3101,8 @@ mod tests {
     async fn build_test_runtime(
         routing_doc: Value,
     ) -> (PathBuf, Arc<GatewaySlotCredRuntime>, Arc<Notify>) {
-        build_runtime_with_database(routing_doc, "postgres://127.0.0.1:1/nonexistent".to_owned()).await
+        build_runtime_with_database(routing_doc, "postgres://127.0.0.1:1/nonexistent".to_owned())
+            .await
     }
 
     async fn build_runtime_with_database(
@@ -3577,24 +3591,41 @@ mod tests {
 
     #[tokio::test]
     async fn extra4680_grant_switch() {
+        grant_switch_schedule(1, "extra4680").await;
+    }
+
+    pub(crate) async fn grant_switch_schedule(seed: u64, context: &str) {
         let pg = std::env::var("QUOTA_TEST_DATABASE_URL").ok();
         let (dir, rt, _) = match pg {
             Some(url) => build_runtime_with_database(json!({}), url).await,
             None => build_test_runtime(json!({})).await,
         };
-        let id = "fake-grant-switch";
-        let vm = |account| json!({"id":id,"platform":"openai","status":"running",
-            "schedulable":true,"codex":{"chatgpt_account_id":account}});
-        seed_codex_vm(&rt, id, vm("fake-a"));
+        let id = &format!("fake-grant-switch-{seed}");
+        let vm = |account| {
+            json!({"id":id,"platform":"openai","status":"running",
+            "schedulable":true,"codex":{"chatgpt_account_id":account}})
+        };
+        let (a, b) = if seed % 2 == 1 {
+            ("fake-a", "fake-b")
+        } else {
+            ("fake-b", "fake-a")
+        };
+        seed_codex_vm(&rt, id, vm(a));
         let request = rt.vm_store.read(id).unwrap().unwrap();
         let account = crate::cp_routes::vm_codex::codex_record_account(&request);
         assert!(account.is_some());
-        seed_codex_vm(&rt, id, vm("fake-b"));
-        let err = rt.handle_shared_refresh_error(id, account, "reauth_required", 401, "fake grant revoked");
+        seed_codex_vm(&rt, id, vm(b));
+        let err = rt.handle_shared_refresh_error(
+            id,
+            account,
+            "reauth_required",
+            401,
+            "fake grant revoked",
+        );
         assert_eq!(err.code, "oauth_revoked");
         let after = to_serde(&JsValue::Object(rt.vm_store.read(id).unwrap().unwrap()));
         std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(after["status"], "running");
+        assert_eq!(after["status"], "running", "{context} grant switch");
         assert_eq!(after["schedulable"], true);
         assert!(after.get("refresh_error").is_none());
         assert!(after.get("unschedulable").is_none());

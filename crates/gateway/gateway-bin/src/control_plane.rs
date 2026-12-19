@@ -253,10 +253,16 @@ async fn seed_scheduler_codex_quota(
     // A failed read is not "no rows": vm.json then only fills gaps or replaces strictly older
     // values on the node (#4680 review P1-3).
     let (mut runtime, rows) = match store.load_topology_codex_runtime().await {
-        Ok(rows) => (Some(rows), crate::codex_cooldown_revalidation::RuntimeRows::Loaded),
+        Ok(rows) => (
+            Some(rows),
+            crate::codex_cooldown_revalidation::RuntimeRows::Loaded,
+        ),
         Err(e) => {
             warn!(error = %e, "[quota] codex_slot_runtime read failed; seeding from vm.json");
-            (None, crate::codex_cooldown_revalidation::RuntimeRows::Failed)
+            (
+                None,
+                crate::codex_cooldown_revalidation::RuntimeRows::Failed,
+            )
         }
     };
     let slots = scan_vm_records(vms_dir)

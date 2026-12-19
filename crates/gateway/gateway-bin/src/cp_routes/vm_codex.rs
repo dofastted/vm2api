@@ -1310,7 +1310,9 @@ fn patch_vm_quota_record(
                 codex.set("email", JsValue::String(v.to_owned()));
             }
             codex.set("reset_credits", from_serde(p.reset_credits));
-            let error_at = codex.get("refresh_error_at").or_else(|| rec.get("refresh_error_at"))
+            let error_at = codex
+                .get("refresh_error_at")
+                .or_else(|| rec.get("refresh_error_at"))
                 .and_then(JsValue::as_str)
                 .and_then(vm2_store::jscompat_local::parse_date_ms);
             if error_at.is_none_or(|at| at < p.sampled_at_ms.min(wall_now_ms)) {
@@ -1529,7 +1531,9 @@ fn probe_runtime_record(
     // After a switch the first quota and the already recorded error can have different owners.
     let keep_error = existing.filter(|row| {
         vm2_schedcfg::codex_quota_record::refresh_error_owned(
-            account.as_deref(), Some(&row.extra), same_account.is_some(),
+            account.as_deref(),
+            Some(&row.extra),
+            same_account.is_some(),
         ) && row.refresh_error_at.as_deref().unwrap_or(&row.updated_at) >= now_iso.as_str()
     });
     let usage_updated_at = same_account

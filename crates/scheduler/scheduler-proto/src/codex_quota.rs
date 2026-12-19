@@ -299,9 +299,19 @@ impl FutureClamp {
     pub fn from_record(value: &Value) -> Option<Self> {
         let raw = value.get("raw")?.as_u64()?;
         let clamped = value.get("clamped")?.as_u64()?;
-        let earlier = value.get("earlier").and_then(Value::as_array).into_iter().flatten()
-            .filter_map(Value::as_u64).filter(|at| *at > clamped && *at < raw).collect();
-        (raw > clamped && clamped > 0).then_some(Self { raw, clamped, earlier })
+        let earlier = value
+            .get("earlier")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .filter(|at| *at > clamped && *at < raw)
+            .collect();
+        (raw > clamped && clamped > 0).then_some(Self {
+            raw,
+            clamped,
+            earlier,
+        })
     }
 
     /// A promotion can race live traffic. Restore the highest producer stamp and keep
@@ -314,7 +324,8 @@ impl FutureClamp {
             }
             next.earlier.insert(old.raw);
             next.earlier.append(&mut old.earlier);
-            next.earlier.retain(|at| *at > next.clamped && *at < next.raw);
+            next.earlier
+                .retain(|at| *at > next.clamped && *at < next.raw);
         }
         *memo = Some(next);
     }
@@ -337,7 +348,11 @@ impl FutureClamp {
                     earlier.retain(|stamp| *stamp > now_ms);
                     earlier.insert(old.raw);
                 }
-                *memo = Some(FutureClamp {raw: at, clamped: now_ms, earlier});
+                *memo = Some(FutureClamp {
+                    raw: at,
+                    clamped: now_ms,
+                    earlier,
+                });
                 now_ms
             }
         }

@@ -2077,7 +2077,8 @@ pub(crate) fn apply_codex_runtime_event_to_record(
     vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord,
     bool,
 ) {
-    let (rec, changed, _) = apply_codex_runtime_event_to_record_applied(existing, ev, writer_now_ms);
+    let (rec, changed, _) =
+        apply_codex_runtime_event_to_record_applied(existing, ev, writer_now_ms);
     (rec, changed)
 }
 
@@ -4974,7 +4975,15 @@ mod tests {
         });
         let cur1 = engine.config_snapshot();
         assert_eq!(
-            seed_newly_configured_codex_slots(&engine, &prev0, &cur1, &raw, &runtime, crate::codex_cooldown_revalidation::RuntimeRows::Loaded, now as i64),
+            seed_newly_configured_codex_slots(
+                &engine,
+                &prev0,
+                &cur1,
+                &raw,
+                &runtime,
+                crate::codex_cooldown_revalidation::RuntimeRows::Loaded,
+                now as i64
+            ),
             1
         );
         assert!((live_5h("vm-1") - 75.0).abs() < 0.01);
@@ -5018,7 +5027,15 @@ mod tests {
         });
         let cur2 = engine.config_snapshot();
         assert_eq!(
-            seed_newly_configured_codex_slots(&engine, &prev1, &cur2, &raw, &runtime, crate::codex_cooldown_revalidation::RuntimeRows::Loaded, now2 as i64),
+            seed_newly_configured_codex_slots(
+                &engine,
+                &prev1,
+                &cur2,
+                &raw,
+                &runtime,
+                crate::codex_cooldown_revalidation::RuntimeRows::Loaded,
+                now2 as i64
+            ),
             1
         );
         assert!((live_5h("vm-1") - 91.0).abs() < 0.01);
@@ -5043,7 +5060,15 @@ mod tests {
             cur3.get_node("codex_vm:vm-1").unwrap().account_session_key
         );
         assert_eq!(
-            seed_newly_configured_codex_slots(&engine, &prev2, &cur3, &raw, &runtime, crate::codex_cooldown_revalidation::RuntimeRows::Loaded, now3 as i64),
+            seed_newly_configured_codex_slots(
+                &engine,
+                &prev2,
+                &cur3,
+                &raw,
+                &runtime,
+                crate::codex_cooldown_revalidation::RuntimeRows::Loaded,
+                now3 as i64
+            ),
             1
         );
         assert!((live_5h("vm-1") - 25.0).abs() < 0.01);

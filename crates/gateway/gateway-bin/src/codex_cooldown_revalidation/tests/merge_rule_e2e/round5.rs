@@ -140,7 +140,11 @@ pub(super) type Row = Option<CodexSlotRuntimeRecord>;
 
 // CI uses the existing in-memory row fixture. On PG the same closure receives the
 // locked row, and the assertions read the committed data through a fresh query.
-pub(super) async fn merge_row(pg: Option<&vm2_store::Store>, row: &mut Row, merge: impl FnOnce(Row) -> Row) {
+pub(super) async fn merge_row(
+    pg: Option<&vm2_store::Store>,
+    row: &mut Row,
+    merge: impl FnOnce(Row) -> Row,
+) {
     if let Some(store) = pg {
         let _ = store
             .codex_slot_runtime()
