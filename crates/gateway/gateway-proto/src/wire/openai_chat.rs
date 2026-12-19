@@ -20,12 +20,13 @@ use crate::wire::anthropic::{
     BoundedPreviewBuffers, av_media_from_reference, classify_file_attachment,
     detect_non_cc_client_origin, extract_header_session_key, guess_image_media_type,
     is_agy_cli_identity_text, is_prefill_fake_clearance_text, push_anthropic_text_segments,
-    push_bounded_tail, push_classified_directive, split_data_url, synth_prefixed_id,
+    push_bounded_tail, push_classified_directive, split_data_url,
 };
 use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::gemini::is_mock_thought_signature;
 use crate::wire::{
-    ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse, WireError,
+    ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
+    ResponseIds, WireError,
 };
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
@@ -1866,6 +1867,7 @@ struct OpenChatToolCall {
 
 #[derive(Debug, Default)]
 pub struct OpenAiChatStreamEncoder {
+    ids: ResponseIds,
     id: String,
     model: String,
     created: u64,
@@ -1888,8 +1890,7 @@ impl OpenAiChatStreamEncoder {
 
     fn effective_id(&mut self) -> String {
         if self.id.is_empty() {
-            let ts = self.created_ts();
-            self.id = synth_prefixed_id("chatcmpl-", &self.model, ts);
+            self.id = self.ids.synth("chatcmpl-", 0);
         }
         self.id.clone()
     }
@@ -1933,10 +1934,6 @@ impl OpenAiChatStreamEncoder {
         finish_reason: Option<&str>,
     ) {
         self.ensure_preamble(out);
-        if self.id.is_empty() {
-            let ts = self.created_ts();
-            self.id = synth_prefixed_id("chatcmpl-", &self.model, ts);
-        }
         let created = self.created_ts();
         #[derive(Serialize)]
         struct Choice<'a, D: Serialize> {
@@ -1985,7 +1982,7 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
             FlatStreamEvent::MessageStart {
                 message_id, model, ..
             } => {
-                if !message_id.is_empty() {
+                if !self.emitted_preamble && !message_id.trim().is_empty() {
                     self.id = message_id;
                 }
                 if !model.is_empty() {
@@ -2059,7 +2056,7 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
                 let chat_idx = self.next_tool_call_index;
                 self.next_tool_call_index += 1;
                 let id = if call_id.trim().is_empty() {
-                    synth_prefixed_id("call_", &name, u64::from(chat_idx))
+                    self.ids.synth("call_", chat_idx as usize)
                 } else {
                     call_id
                 };
@@ -2368,8 +2365,9 @@ impl ClientResponseRenderer for OpenAiChatResponseRenderer {
         &self,
         response: &CollectedFlatResponse,
     ) -> Result<RenderedClientResponse, WireError> {
-        let id = if response.message_id.is_empty() {
-            synth_prefixed_id("chatcmpl-", &response.model, response.blocks.len() as u64)
+        let ids = ResponseIds::default();
+        let id = if response.message_id.trim().is_empty() {
+            ids.synth("chatcmpl-", 0)
         } else {
             response.message_id.clone()
         };
@@ -2413,7 +2411,7 @@ impl ClientResponseRenderer for OpenAiChatResponseRenderer {
                         continue;
                     }
                     let cid = if call_id.trim().is_empty() {
-                        synth_prefixed_id("call_", name, idx as u64)
+                        ids.synth("call_", idx)
                     } else {
                         call_id.clone()
                     };
