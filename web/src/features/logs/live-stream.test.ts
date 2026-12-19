@@ -518,7 +518,7 @@ describe('live-stream SSE parsing and lifecycle', () => {
     stop()
   })
 
-  it('delivers event: remove frames with request_id to onRemove and advances cursor on ack (#4671 P1-5)', async () => {
+  it('delivers event: log_remove frames with requestId/request_id to onRemove and advances cursor on ack (#4671 P1-5)', async () => {
     vi.useFakeTimers()
     const calls: string[] = []
     const removed: Array<{ keys: string[]; cursor?: string }> = []
@@ -530,7 +530,7 @@ describe('live-stream SSE parsing and lifecycle', () => {
         const { stream } = createChunkStream(
           [
             ': connected\n\n',
-            'id: 8:10\nevent: remove\ndata: {"request_id":"req_muted_1"}\n\n',
+            'id: 8:10\nevent: log_remove\ndata: {"requestId":"req_muted_1","request_id":"req_muted_1"}\n\n',
           ],
           true
         )

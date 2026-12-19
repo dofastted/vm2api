@@ -173,7 +173,7 @@ describe('applyLiveLogBatch', () => {
     expect(result.enteredKeys).toEqual(['req:req_2'])
   })
 
-  it('binary-inserts an out-of-order row in descending createdAt order within loaded pages', () => {
+  it('binary-inserts an out-of-order row in descending createdAt order within page 0 and leaves multi-page cache untouched', () => {
     const r3 = makeRow({
       id: 'log_3',
       requestId: 'req_3',
@@ -189,7 +189,23 @@ describe('applyLiveLogBatch', () => {
       requestId: 'req_1',
       createdAt: '2026-12-19T10:00:10.000Z',
     })
-    const prev = makeCache([
+    const singlePage = makeCache([
+      {
+        logs: [r3, r1],
+        nextCursor: null,
+        hasMore: false,
+      },
+    ])
+    const nextSingle = applyLiveLogBatch(singlePage, [r2])!
+    expect(nextSingle.pages[0].logs.map((r) => r.requestId)).toEqual([
+      'req_3',
+      'req_2',
+      'req_1',
+    ])
+    expect(nextSingle.pages[0].logs[0]).toBe(r3)
+    expect(nextSingle.pages[0].logs[2]).toBe(r1)
+
+    const multiPage = makeCache([
       {
         logs: [r3, r2],
         nextCursor: { createdAt: r2.createdAt, id: r2.id },
@@ -197,21 +213,7 @@ describe('applyLiveLogBatch', () => {
       },
       { logs: [r1], nextCursor: null, hasMore: false },
     ])
-
-    const middle = makeRow({
-      id: 'log_mid',
-      requestId: 'req_mid',
-      createdAt: '2026-12-19T10:00:15.000Z',
-    })
-
-    const next = applyLiveLogBatch(prev, [middle])
-    const flat = next?.pages.flatMap((p) => p.logs) ?? []
-    expect(flat.map((r) => r.requestId)).toEqual([
-      'req_3',
-      'req_2',
-      'req_mid',
-      'req_1',
-    ])
+    expect(applyLiveLogBatch(multiPage, [r2])).toBe(multiPage)
   })
 
   it('discards incoming rows older than the last loaded row', () => {
@@ -260,129 +262,6 @@ describe('applyLiveLogBatch', () => {
     expect(result.data).toBe(prev)
     expect(result.enteredKeys).toEqual([])
     expect(result.settledKeys).toEqual([])
-  })
-
-  it('preserves object identity for untouched rows and untouched pages', () => {
-    const r3 = makeRow({
-      id: 'log_3',
-      requestId: 'req_3',
-      createdAt: '2026-12-19T10:00:30.000Z',
-    })
-    const r2 = makeRow({
-      id: 'log_2',
-      requestId: 'req_2',
-      createdAt: '2026-12-19T10:00:20.000Z',
-    })
-    const r1 = makeRow({
-      id: 'log_1',
-      requestId: 'req_1',
-      createdAt: '2026-12-19T10:00:10.000Z',
-    })
-    const page1: UsageLogsBatchResult = {
-      logs: [r3, r2],
-      nextCursor: { createdAt: r2.createdAt, id: r2.id },
-      hasMore: true,
-    }
-    const page2: UsageLogsBatchResult = {
-      logs: [r1],
-      nextCursor: null,
-      hasMore: false,
-    }
-    const prev = makeCache([page1, page2])
-
-    const r4 = makeRow({
-      id: 'log_4',
-      requestId: 'req_4',
-      createdAt: '2026-12-19T10:00:40.000Z',
-    })
-    const next = applyLiveLogBatch(prev, [r4])!
-    expect(next.pages[0].logs[0]).toBe(r4)
-    expect(next.pages[0].logs[1]).toBe(r3)
-    expect(next.pages[0].logs[2]).toBe(r2)
-    expect(next.pages[1]).toBe(page2)
-  })
-
-  it('drops whole trailing pages when total rows exceed MAX_LIVE_ROWS and sets hasMore=true on the new last page', () => {
-    expect(MAX_LIVE_ROWS).toBe(500)
-    const pages: UsageLogsBatchResult[] = []
-    for (let p = 0; p < 10; p++) {
-      const logs: UsageLogRow[] = []
-      for (let i = 0; i < 50; i++) {
-        const seq = 1000 - (p * 50 + i)
-        logs.push(
-          makeRow({
-            id: `log_${seq}`,
-            requestId: `req_${seq}`,
-            createdAt: new Date(
-              Date.UTC(2026, 11, 19, 10, 0, seq)
-            ).toISOString(),
-          })
-        )
-      }
-      const last = logs[logs.length - 1]
-      pages.push({
-        logs,
-        nextCursor: { createdAt: last.createdAt, id: last.id },
-        hasMore: p < 9,
-      })
-    }
-    const prev = makeCache(pages)
-
-    const fresh = makeRow({
-      id: 'log_2000',
-      requestId: 'req_2000',
-      createdAt: new Date(Date.UTC(2026, 11, 19, 11, 0, 0)).toISOString(),
-    })
-
-    const next = applyLiveLogBatch(prev, [fresh], { allowTrim: true })!
-    expect(next.pages.length).toBe(9)
-    expect(next.pages.length).toBe(next.pageParams.length)
-    expect(next.pages[next.pages.length - 1].hasMore).toBe(true)
-    const total = next.pages.reduce((sum, p) => sum + p.logs.length, 0)
-    expect(total).toBe(451)
-  })
-
-  it('does not trim trailing pages when allowTrim is false', () => {
-    const page1 = {
-      logs: Array.from({ length: 5 }, (_, i) =>
-        makeRow({
-          id: `log_${20 - i}`,
-          requestId: `req_${20 - i}`,
-          createdAt: new Date(
-            Date.UTC(2026, 11, 19, 10, 0, 20 - i)
-          ).toISOString(),
-        })
-      ),
-      nextCursor: { createdAt: '2026-12-19T10:00:16.000Z', id: 'log_16' },
-      hasMore: true,
-    }
-    const page2 = {
-      logs: Array.from({ length: 5 }, (_, i) =>
-        makeRow({
-          id: `log_${10 - i}`,
-          requestId: `req_${10 - i}`,
-          createdAt: new Date(
-            Date.UTC(2026, 11, 19, 10, 0, 10 - i)
-          ).toISOString(),
-        })
-      ),
-      nextCursor: null,
-      hasMore: false,
-    }
-    const prev = makeCache([page1, page2])
-    const fresh = makeRow({
-      id: 'log_99',
-      requestId: 'req_99',
-      createdAt: '2026-12-19T10:01:00.000Z',
-    })
-
-    const next = applyLiveLogBatch(prev, [fresh], {
-      maxRows: 8,
-      allowTrim: false,
-    })!
-    expect(next.pages.length).toBe(2)
-    expect(next.pages[0].logs.length).toBe(6)
-    expect(next.pages[1].logs.length).toBe(5)
   })
 
   it('returns undefined untouched when prev is undefined', () => {
@@ -705,7 +584,7 @@ describe('applyLiveLogBatch', () => {
     ])
   })
 
-  it('removes rows matching removeKeys (request_id / row key) while preserving untouched pages (#4671 P1-5)', () => {
+  it('removes rows matching removeKeys and clears in-flight rows on single-page cache (#4671 P1-5)', () => {
     const inFlight = makeRow({
       id: 'live_muted',
       requestId: 'req_muted',
@@ -719,39 +598,25 @@ describe('applyLiveLogBatch', () => {
       requestId: 'req_keep',
       createdAt: '2026-12-19T10:00:05.000Z',
     })
-    const page2: UsageLogsBatchResult = {
-      logs: [
-        makeRow({
-          id: 'log_p2',
-          requestId: 'req_p2',
-          createdAt: '2026-12-19T10:00:01.000Z',
-        }),
-      ],
-      nextCursor: null,
-      hasMore: false,
-    }
     const prev = makeCache([
       {
         logs: [inFlight, settled],
         nextCursor: { createdAt: settled.createdAt, id: settled.id },
         hasMore: true,
       },
-      page2,
     ])
 
     const next = applyLiveLogBatch(prev, [], { removeKeys: ['req_muted'] })!
     expect(next.pages[0].logs.map((r) => r.requestId)).toEqual(['req_keep'])
-    expect(next.pages[1]).toBe(page2)
 
     // Removing a non-existent key returns the exact same reference
     expect(applyLiveLogBatch(next, [], { removeKeys: ['req_missing'] })).toBe(
       next
     )
 
-    // removeInFlightLogRows clears all in-flight rows across pages while keeping settled rows intact
+    // removeInFlightLogRows clears all in-flight rows on page 0 while keeping settled rows intact
     const cleared = removeInFlightLogRows(prev)!
     expect(cleared.pages[0].logs.map((r) => r.requestId)).toEqual(['req_keep'])
-    expect(cleared.pages[1]).toBe(page2)
     expect(removeInFlightLogRows(cleared)).toBe(cleared)
   })
 })

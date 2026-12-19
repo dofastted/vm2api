@@ -1179,7 +1179,7 @@ describe('useLiveUsageLogs', () => {
     hook.unmount()
   })
 
-  it('caps handshake buffer and background hidden buffer at MAX_PAUSED_BUFFER instead of unbounded growth', async () => {
+  it('caps background hidden buffer at MAX_PAUSED_BUFFER and reloads page 1 on visibility restore', () => {
     const qc = makeFakeQueryClient([
       makeRow('log_base', '2026-12-19T10:00:00.000Z'),
     ])
@@ -1191,14 +1191,6 @@ describe('useLiveUsageLogs', () => {
       return () => {}
     })
 
-    const snapshotResolvers: Array<(page: UsageLogsBatchResult) => void> = []
-    const fetchSnapshot = vi.fn(
-      () =>
-        new Promise<UsageLogsBatchResult>((resolve) => {
-          snapshotResolvers.push(resolve)
-        })
-    )
-
     const hook = mountHook({
       filters: {},
       enabled: true,
@@ -1207,31 +1199,8 @@ describe('useLiveUsageLogs', () => {
       scrollRef: { current: el },
       detailOpen: false,
       startStream,
-      fetchSnapshot,
     })
 
-    // Part A: overflow during handshake triggers a fresh snapshot fetch
-    streamOpts.onConnected?.({ resumed: false })
-    expect(fetchSnapshot).toHaveBeenCalledTimes(1)
-
-    const overflowRows = Array.from({ length: MAX_PAUSED_BUFFER + 5 }, (_, i) =>
-      makeRow(
-        `hs_${i}`,
-        new Date(Date.UTC(2026, 11, 19, 10, 1, i)).toISOString()
-      )
-    )
-    streamOpts.onRows(overflowRows, '1:305')
-    expect(fetchSnapshot).toHaveBeenCalledTimes(2)
-
-    snapshotResolvers[1]({
-      logs: [makeRow('log_fresh_hs', '2026-12-19T10:10:00.000Z')],
-      nextCursor: null,
-      hasMore: false,
-    })
-    for (let i = 0; i < 6; i++) await Promise.resolve()
-    flushRaf()
-
-    // Part B: overflow while tab is hidden marks stale and reloads page 1 on visibility restore
     fakeDoc.visibilityState = 'hidden'
     fakeDoc.dispatch('visibilitychange')
 
@@ -1250,108 +1219,6 @@ describe('useLiveUsageLogs', () => {
     fakeDoc.dispatch('visibilitychange')
     flushRaf()
     expect(qc.resetQueries).toHaveBeenCalledTimes(1)
-    hook.unmount()
-  })
-
-  it('defers SSE commit and cursor ACK while pagination fetch is in flight, then merges onto paginated pages', () => {
-    const page1Row = makeRow('log_p1', '2026-12-19T10:00:10.000Z')
-    const page2Row = makeRow('log_p2', '2026-12-19T10:00:05.000Z')
-    let cache:
-      InfiniteData<UsageLogsBatchResult, UsageLogCursor | null> | undefined = {
-      pages: [
-        {
-          logs: [page1Row],
-          nextCursor: { createdAt: page1Row.createdAt, id: page1Row.id },
-          hasMore: true,
-        },
-      ],
-      pageParams: [null],
-    }
-    let fetchStatus: 'idle' | 'fetching' = 'fetching'
-    const cacheListeners = new Set<() => void>()
-
-    const setQueryData = vi.fn(
-      (
-        _key: readonly unknown[],
-        updater: (
-          prev:
-            | InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
-            | undefined
-        ) =>
-          InfiniteData<UsageLogsBatchResult, UsageLogCursor | null> | undefined
-      ) => {
-        cache = updater(cache)
-        return cache
-      }
-    )
-
-    harnessState.queryClient = {
-      setQueryData,
-      resetQueries: vi.fn(async () => {}),
-      invalidateQueries: vi.fn(async () => {}),
-      getQueryState: () => ({ fetchStatus }),
-      getQueryCache: () => ({
-        subscribe: (listener: () => void) => {
-          cacheListeners.add(listener)
-          return () => cacheListeners.delete(listener)
-        },
-      }),
-    } as unknown as QueryClient
-
-    const { el } = createFakeScrollEl()
-    let streamOpts!: StartUsageLogsStreamOptions
-    const startStream = vi.fn((opts: StartUsageLogsStreamOptions) => {
-      streamOpts = opts
-      opts.onStatus('live')
-      return () => {}
-    })
-
-    const hook = mountHook({
-      filters: {},
-      enabled: true,
-      snapshotReady: true,
-      queryKey: ['panel', 'usage-logs', 'batch', {}],
-      scrollRef: { current: el },
-      detailOpen: false,
-      startStream,
-    })
-
-    // SSE row arrives while fetchNextPage is in flight -> must defer write & ACK
-    const ack = vi.fn()
-    ;(
-      streamOpts.onRows as (
-        rows: UsageLogRow[],
-        cursor?: string,
-        ack?: () => void
-      ) => void
-    )([makeRow('log_sse', '2026-12-19T10:00:20.000Z')], '3:1', ack)
-    flushRaf()
-    vi.advanceTimersByTime(300)
-    flushRaf()
-
-    expect(setQueryData).not.toHaveBeenCalled()
-    expect(ack).not.toHaveBeenCalled()
-
-    // Pagination resolves, appends page 2, and query transitions to idle
-    cache = {
-      pages: [
-        cache.pages[0],
-        { logs: [page2Row], nextCursor: null, hasMore: false },
-      ],
-      pageParams: [null, { createdAt: page1Row.createdAt, id: page1Row.id }],
-    }
-    fetchStatus = 'idle'
-    for (const listener of cacheListeners) listener()
-    flushRaf()
-
-    expect(setQueryData).toHaveBeenCalledTimes(1)
-    expect(ack).toHaveBeenCalledTimes(1)
-    expect(cache.pages).toHaveLength(2)
-    expect(cache.pages[0].logs.map((r) => r.requestId)).toEqual([
-      'req_log_sse',
-      'req_log_p1',
-    ])
-    expect(cache.pages[1].logs.map((r) => r.requestId)).toEqual(['req_log_p2'])
     hook.unmount()
   })
 

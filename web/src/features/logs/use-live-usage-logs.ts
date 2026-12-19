@@ -14,6 +14,7 @@ import {
   MAX_PAUSED_BUFFER,
   MOBILE_BATCH_WINDOW_MS,
   applyLiveLogBatchWithMeta,
+  partitionFirstPageLogs,
   removeInFlightLogRows,
   shouldPreserveExistingLogRow,
   type LiveMergeMeta,
@@ -22,15 +23,16 @@ import {
   computeReconnectBackoffMs,
   startUsageLogsStream,
   type LiveLogsStatus,
+  type LiveStreamOp,
 } from './live-stream'
 import { logRowKey } from './log-display'
-import {
-  fetchUsageLogsPage,
-  mergeFirstUsageLogsPage,
-  refreshUsageLogsQueries,
-} from './queries'
+import { fetchUsageLogsPage, refreshUsageLogsQueries } from './queries'
 
 export type { LiveLogsStatus } from './live-stream'
+
+const DEFAULT_ROW_HEIGHT = 36
+const MOBILE_SCROLL_IDLE_MS = 300
+const DEFAULT_SNAPSHOT_TIMEOUT_MS = 30_000
 
 export type UseLiveUsageLogsOptions = {
   filters: UsageLogFilters
@@ -38,7 +40,7 @@ export type UseLiveUsageLogsOptions = {
   enabled: boolean
   /** 快照是否就绪（query.data && !query.isPlaceholderData）；未就绪不连接。 */
   snapshotReady: boolean
-  /** 列表分页/拉取是否进行中（配合 QueryClient.getQueryState 防止并发翻页覆盖 SSE 写入）。 */
+  /** 列表分页/拉取是否进行中（配合 QueryClient.getQueryState 判定 fetchStatus）。 */
   isFetching?: boolean
   /** 写入目标，= usageLogsBatchQueryOptions(...).queryKey。 */
   queryKey: readonly unknown[]
@@ -52,71 +54,43 @@ export type UseLiveUsageLogsOptions = {
   isMobile?: boolean
   /** 详情弹窗是否打开。 */
   detailOpen: boolean
+  /** 握手/暂停/活跃缓冲区不同行键上限，默认 300。 */
+  maxBufferedRows?: number
+  /** 单窗口不同行键超过该阈值进入高频熔断，默认 40。 */
+  burstThreshold?: number
+  /** 握手首屏快照 GET 超时时间（毫秒），默认 30_000。 */
+  snapshotTimeoutMs?: number
   /** 本批新入场或终态转换的行键回调（供表格直接写 DOM 属性，不触发 React 重渲）。 */
   onRowsApplied?: (meta: LiveMergeMeta) => void
   /** 可选注入流启动函数（便于单测）。 */
   startStream?: typeof startUsageLogsStream
   /** 可选注入首连快照拉取函数（便于单测）。 */
-  fetchSnapshot?: (filters: UsageLogFilters) => Promise<UsageLogsBatchResult>
+  fetchSnapshot?: (
+    filters: UsageLogFilters,
+    signal?: AbortSignal
+  ) => Promise<UsageLogsBatchResult>
 }
 
 export type UseLiveUsageLogsResult = {
   status: LiveLogsStatus
   /** 突发熔断中（status 仍为 live）。 */
   bursting: boolean
-  /** 暂停期间累积、尚未插入的条数。 */
+  /** 暂停或退出实时期间累积、尚未插入的条数。 */
   pendingCount: number
-  /** 缓冲超过 300 溢出，flush 时走重拉快照。 */
+  /** 暂停缓冲超过上限溢出，flush 时走重拉快照。 */
   stale: boolean
   /** 是否处于手动或自动暂停。 */
   paused: boolean
   /** 是否已向下滚动超过半行。 */
   scrolledPastHalfRow: boolean
-  /** 回顶 + flush 缓冲。由合并后的浮动按钮调用。 */
+  /** 回顶 + flush 缓冲（若已退出实时则重取首页并无游标重握手）。 */
   flush: () => void
   /** 用户手动暂停 / 恢复。 */
   setPaused: (paused: boolean) => void
   /** 供表格与查询关掉轮询（SSE 健康连接且握手完成时为 true）。 */
   liveActive: boolean
-  /** 翻页失败后即使 SSE 写入覆盖了 query.error，也单独保留供界面展示的分页错误。 */
+  /** 仅记录 fetchNextPage 失败错误，不把首页 refetch 错误误判为分页错误。 */
   paginationError: Error | null
-}
-
-type PendingAckEntry = {
-  cursor?: string
-  ack?: () => void
-  gen: number
-}
-
-const MOBILE_SCROLL_IDLE_MS = 300
-const DEFAULT_ROW_HEIGHT = 36
-const OVERFLOW_REHANDSHAKE_MIN_INTERVAL_MS = 1000
-const FALLBACK_ACK_KEY = '__latest__'
-
-function recordCompactedAck(
-  target: Map<string, PendingAckEntry>,
-  keys: readonly string[],
-  entry: PendingAckEntry
-): void {
-  if (keys.length === 0) {
-    target.delete(FALLBACK_ACK_KEY)
-    target.set(FALLBACK_ACK_KEY, entry)
-    return
-  }
-  for (const key of keys) {
-    target.delete(key)
-    target.set(key, entry)
-  }
-}
-
-function mergeCompactedAcks(
-  target: Map<string, PendingAckEntry>,
-  source: ReadonlyMap<string, PendingAckEntry>
-): void {
-  for (const [key, entry] of source) {
-    target.delete(key)
-    target.set(key, entry)
-  }
 }
 
 function isSelectionInside(container: Node | null): boolean {
@@ -144,12 +118,9 @@ function isElementFocusedWithin(el: HTMLDivElement): boolean {
 }
 
 function resetScrollTop(el: HTMLDivElement | null): void {
-  if (el) {
-    el.scrollTop = 0
-  }
+  if (el) el.scrollTop = 0
 }
 
-/** 按到达顺序写入同一个 Map，且保证终态（inFlight=false）不被进行中帧回退。 */
 function upsertRowPreservingTerminal(
   map: Map<string, UsageLogRow>,
   row: UsageLogRow
@@ -163,6 +134,14 @@ function upsertRowPreservingTerminal(
   if (existing) map.delete(key)
   map.set(key, row)
   return key
+}
+
+function isForwardPaginationState(state: unknown): boolean {
+  const fetchMeta = (
+    state as
+      { fetchMeta?: { fetchMore?: { direction?: string } } | null } | undefined
+  )?.fetchMeta
+  return fetchMeta?.fetchMore?.direction === 'forward'
 }
 
 export function useLiveUsageLogs(
@@ -179,6 +158,9 @@ export function useLiveUsageLogs(
     rowHeight = DEFAULT_ROW_HEIGHT,
     isMobile = false,
     detailOpen,
+    maxBufferedRows = MAX_PAUSED_BUFFER,
+    burstThreshold = BURST_THRESHOLD,
+    snapshotTimeoutMs = DEFAULT_SNAPSHOT_TIMEOUT_MS,
     onRowsApplied,
     startStream = startUsageLogsStream,
     fetchSnapshot,
@@ -188,6 +170,7 @@ export function useLiveUsageLogs(
 
   const [streamStatus, setStreamStatus] = useState<LiveLogsStatus>('polling')
   const [handshakePending, setHandshakePending] = useState(false)
+  const [exitedLive, setExitedLive] = useState(false)
   const [bursting, setBursting] = useState(false)
   const [pendingCount, setPendingCount] = useState(0)
   const [stale, setStale] = useState(false)
@@ -208,58 +191,62 @@ export function useLiveUsageLogs(
   queryKeyHashRef.current = queryKeyHash
   const filtersRef = useRef(filters)
   filtersRef.current = filters
+  const filtersKey = JSON.stringify(filters)
+
   const onRowsAppliedRef = useRef(onRowsApplied)
   onRowsAppliedRef.current = onRowsApplied
   const isMobileRef = useRef(isMobile)
   isMobileRef.current = isMobile
   const isFetchingRef = useRef(isFetching)
   isFetchingRef.current = isFetching
+  const maxBufferedRowsRef = useRef(maxBufferedRows)
+  maxBufferedRowsRef.current = maxBufferedRows
+  const burstThresholdRef = useRef(burstThreshold)
+  burstThresholdRef.current = burstThreshold
+  const snapshotTimeoutMsRef = useRef(snapshotTimeoutMs)
+  snapshotTimeoutMsRef.current = snapshotTimeoutMs
   const fetchSnapshotRef = useRef(fetchSnapshot)
   fetchSnapshotRef.current = fetchSnapshot
+  const startStreamRef = useRef(startStream)
+  startStreamRef.current = startStream
+  const streamStatusRef = useRef(streamStatus)
+  streamStatusRef.current = streamStatus
+  const enabledRef = useRef(enabled)
+  enabledRef.current = enabled
+  const snapshotReadyRef = useRef(snapshotReady)
+  snapshotReadyRef.current = snapshotReady
 
   const unmountedRef = useRef(false)
   const isOwnCacheWriteRef = useRef(false)
 
-  /** 仅在批次成功写入 query 缓存后由 ACK 推进的续传游标。 */
+  /** 代次与单一标量游标（规格 3 / 7）。 */
+  const generationRef = useRef(0)
   const cursorRef = useRef('')
 
-  /** 每次无游标握手/溢出重置递增的逻辑代次；ACK 与待合入批次仅针对当前代生效。 */
-  const liveGenerationRef = useRef(0)
+  /** 实时插入资格状态（规格 1 / 2 / 3）。 */
+  const exitedLiveRef = useRef(false)
+  const recoveringToSinglePageRef = useRef(false)
+  const exitedKeysRef = useRef<Set<string>>(new Set())
+  const exitedExtraCountRef = useRef(0)
 
-  /** 单一按到达顺序维护的未提交行队列（合并 pending 与 paused，避免跨暂停边界乱序覆盖）。 */
-  const bufferedRowsRef = useRef<Map<string, UsageLogRow>>(new Map())
-  /** 待删除的行键集合（来自 `event: remove`，与 `bufferedRowsRef` 同批次原子落盘）。 */
-  const bufferedRemovalsRef = useRef<Set<string>>(new Set())
-  /** 按行键压缩的待 ACK 映射：同键只保留最新游标，避免高频单键 ACK 无限积压。 */
-  const bufferedAcksRef = useRef<Map<string, PendingAckEntry>>(new Map())
-  const windowArrivalsRef = useRef<Set<string>>(new Set())
-
-  /** 握手期间的独立代次缓冲（每次握手分配新 generation，上限 MAX_PAUSED_BUFFER）。 */
-  const handshakeGenerationRef = useRef(0)
-  const handshakeAppliedGenRef = useRef(0)
-  const handshakeBufferingRef = useRef(false)
-  const handshakeInFlightRef = useRef(false)
-  const handshakeOverflowedRef = useRef(false)
-  const handshakeOverflowAttemptRef = useRef(0)
-  const handshakeBufferRef = useRef<Map<string, UsageLogRow>>(new Map())
-  const handshakeRemovalsRef = useRef<Set<string>>(new Set())
-  const handshakeAcksRef = useRef<Map<string, PendingAckEntry>>(new Map())
-  const handshakeRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+  /** 单一握手快照控制（规格 6）。 */
+  const handshakeActiveRef = useRef(false)
+  const snapshotAbortRef = useRef<AbortController | null>(null)
+  const snapshotTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const snapshotRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
   )
-  const deferredHandshakeRef = useRef<{
-    gen: number
-    page: UsageLogsBatchResult
-    scheduleOverflowFollowup?: () => void
-  } | null>(null)
 
-  /** 溢出后单飞限流重握手状态。 */
-  const overflowRehandshakeInFlightRef = useRef(false)
-  const overflowRehandshakeTimerRef = useRef<ReturnType<
-    typeof setTimeout
-  > | null>(null)
-  const lastOverflowRehandshakeAtRef = useRef(-Infinity)
+  /** 溢出单飞退避控制（规格 5）。 */
+  const overflowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const overflowStreakRef = useRef(0)
+
+  /** 统一未提交缓冲区（握手 / 暂停 / 合帧共用）。 */
+  const bufferRowsRef = useRef<Map<string, UsageLogRow>>(new Map())
+  const bufferRemovalsRef = useRef<Set<string>>(new Set())
+  const bufferLastIdRef = useRef('')
+  const bufferLastAckRef = useRef<(() => void) | null>(null)
+  const windowArrivalsRef = useRef<Set<string>>(new Set())
 
   const staleRef = useRef(false)
   const overflowCountRef = useRef(0)
@@ -288,14 +275,24 @@ export function useLiveUsageLogs(
   const pausedRef = useRef(isPaused)
   pausedRef.current = isPaused
 
-  const filtersKey = JSON.stringify(filters)
-
-  const isQueryFetching = useCallback(() => {
-    if (isFetchingRef.current) return true
+  const getCacheEligibility = useCallback(() => {
     const state = qc.getQueryState?.(queryKeyRef.current)
-    return Boolean(
-      state && state.fetchStatus != null && state.fetchStatus !== 'idle'
-    )
+    const isIdle =
+      state?.fetchStatus != null
+        ? state.fetchStatus === 'idle'
+        : !isFetchingRef.current
+    if (typeof qc.getQueryData !== 'function') {
+      return { pageCount: 1, isIdle, eligible: isIdle }
+    }
+    const data = qc.getQueryData<
+      InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+    >(queryKeyRef.current)
+    const pageCount = data?.pages.length ?? 0
+    return {
+      pageCount,
+      isIdle,
+      eligible: pageCount === 1 && isIdle,
+    }
   }, [qc])
 
   const clearScheduledFlush = useCallback(() => {
@@ -317,233 +314,254 @@ export function useLiveUsageLogs(
     }
   }, [])
 
-  const clearOverflowRehandshakeState = useCallback(() => {
-    if (overflowRehandshakeTimerRef.current !== null) {
-      clearTimeout(overflowRehandshakeTimerRef.current)
-      overflowRehandshakeTimerRef.current = null
+  const abortActiveSnapshot = useCallback(() => {
+    if (snapshotTimeoutRef.current !== null) {
+      clearTimeout(snapshotTimeoutRef.current)
+      snapshotTimeoutRef.current = null
     }
-    overflowRehandshakeInFlightRef.current = false
+    if (snapshotRetryTimerRef.current !== null) {
+      clearTimeout(snapshotRetryTimerRef.current)
+      snapshotRetryTimerRef.current = null
+    }
+    if (snapshotAbortRef.current) {
+      snapshotAbortRef.current.abort()
+      snapshotAbortRef.current = null
+    }
   }, [])
 
-  const clearHandshakeState = useCallback((invalidateGeneration: boolean) => {
-    if (invalidateGeneration) {
-      handshakeGenerationRef.current += 1
-      liveGenerationRef.current += 1
+  const clearOverflowTimer = useCallback(() => {
+    if (overflowTimerRef.current !== null) {
+      clearTimeout(overflowTimerRef.current)
+      overflowTimerRef.current = null
     }
-    if (handshakeRetryTimerRef.current !== null) {
-      clearTimeout(handshakeRetryTimerRef.current)
-      handshakeRetryTimerRef.current = null
-    }
-    handshakeBufferingRef.current = false
-    handshakeInFlightRef.current = false
-    handshakeOverflowedRef.current = false
-    handshakeOverflowAttemptRef.current = 0
-    handshakeBufferRef.current.clear()
-    handshakeRemovalsRef.current.clear()
-    handshakeAcksRef.current.clear()
-    deferredHandshakeRef.current = null
+  }, [])
+
+  const clearBuffers = useCallback(
+    (resetCount = true) => {
+      clearScheduledFlush()
+      bufferRowsRef.current.clear()
+      bufferRemovalsRef.current.clear()
+      bufferLastIdRef.current = ''
+      bufferLastAckRef.current = null
+      windowArrivalsRef.current.clear()
+      staleRef.current = false
+      overflowCountRef.current = 0
+      burstingRef.current = false
+      calmWindowsRef.current = 0
+      setStale(false)
+      setBursting(false)
+      if (resetCount) {
+        setPendingCount(0)
+      }
+    },
+    [clearScheduledFlush]
+  )
+
+  const clearExitedCounts = useCallback(() => {
+    exitedKeysRef.current.clear()
+    exitedExtraCountRef.current = 0
+  }, [])
+
+  const invalidateGeneration = useCallback(() => {
+    generationRef.current += 1
+    cursorRef.current = ''
+    abortActiveSnapshot()
+    handshakeActiveRef.current = false
     setHandshakePending(false)
-  }, [])
+  }, [abortActiveSnapshot])
 
-  const capturePaginationErrorBeforeCacheWrite = useCallback(() => {
-    const prevState = qc.getQueryState?.(queryKeyRef.current)
-    if (prevState?.error != null && prevState.data != null) {
+  const capturePaginationErrorIfForward = useCallback(() => {
+    const state = qc.getQueryState?.(queryKeyRef.current)
+    if (
+      state?.error != null &&
+      state.data != null &&
+      isForwardPaginationState(state)
+    ) {
       const err =
-        prevState.error instanceof Error
-          ? prevState.error
-          : new Error(String(prevState.error))
+        state.error instanceof Error
+          ? state.error
+          : new Error(String(state.error))
       setPaginationError(err)
     }
   }, [qc])
 
-  const acknowledgeEntries = useCallback(
-    (entries: Iterable<PendingAckEntry>) => {
-      const currentGen = liveGenerationRef.current
-      const calledAcks = new Set<() => void>()
-      let latestCursor: string | undefined
-      for (const entry of entries) {
-        if (entry.gen !== currentGen) continue
-        if (entry.cursor) latestCursor = entry.cursor
-        if (entry.ack && !calledAcks.has(entry.ack)) {
-          calledAcks.add(entry.ack)
-          entry.ack()
-        }
-      }
-      if (latestCursor) {
-        cursorRef.current = latestCursor
-      }
-    },
-    []
-  )
-
-  const commitRowsToCache = useCallback(
-    (
-      rows: readonly UsageLogRow[],
-      allowTrim: boolean,
-      acks: Iterable<PendingAckEntry>,
-      removeKeys?: readonly string[]
-    ): boolean => {
-      if (unmountedRef.current) return false
-      if (rows.length === 0 && (!removeKeys || removeKeys.length === 0)) {
-        return true
-      }
-      if (isQueryFetching()) return false
-
-      let applied = false
-      let needsSnapshotReset = false
-      let meta: LiveMergeMeta | null = null
-
-      capturePaginationErrorBeforeCacheWrite()
-      isOwnCacheWriteRef.current = true
-      try {
-        qc.setQueryData<
-          InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
-        >(queryKeyRef.current, (prev) => {
-          if (!prev || prev.pages.length === 0) {
-            return prev
-          }
-          applied = true
-          const result = applyLiveLogBatchWithMeta(prev, rows, {
-            allowTrim,
-            removeKeys,
-          })
-          if (result.needsSnapshotReset) {
-            needsSnapshotReset = true
-          }
-          if (result.enteredKeys.length > 0 || result.settledKeys.length > 0) {
-            meta = {
-              enteredKeys: result.enteredKeys,
-              settledKeys: result.settledKeys,
-            }
-          }
-          return result.data
-        })
-      } finally {
-        isOwnCacheWriteRef.current = false
-      }
-
-      if (!applied) return false
-
-      acknowledgeEntries(acks)
-
-      if (meta) {
-        onRowsAppliedRef.current?.(meta)
-      }
-      if (needsSnapshotReset) {
-        void refreshUsageLogsQueries(qc)
-      }
-      return true
-    },
-    [
-      acknowledgeEntries,
-      capturePaginationErrorBeforeCacheWrite,
-      isQueryFetching,
-      qc,
-    ]
-  )
-
-  const resetBuffersAndCounts = useCallback(() => {
-    clearScheduledFlush()
-    bufferedRowsRef.current.clear()
-    bufferedRemovalsRef.current.clear()
-    bufferedAcksRef.current.clear()
-    windowArrivalsRef.current.clear()
-    staleRef.current = false
-    overflowCountRef.current = 0
-    burstingRef.current = false
-    calmWindowsRef.current = 0
-    setStale(false)
-    setBursting(false)
-    setPendingCount(0)
-  }, [clearScheduledFlush])
-
-  const scheduleOverflowRehandshake = useCallback(() => {
-    cursorRef.current = ''
-    liveGenerationRef.current += 1
-    if (unmountedRef.current) return
-    if (
-      overflowRehandshakeInFlightRef.current ||
-      overflowRehandshakeTimerRef.current !== null ||
-      handshakeBufferingRef.current
-    ) {
-      return
-    }
-
-    const triggerNow = () => {
+  const triggerCursorlessRehandshake = useCallback(
+    (withOverflowBackoff: boolean) => {
       if (unmountedRef.current) return
-      lastOverflowRehandshakeAtRef.current = Date.now()
-      overflowStreakRef.current += 1
-      overflowRehandshakeInFlightRef.current = true
-      cursorRef.current = ''
-      liveGenerationRef.current += 1
-      resetBuffersAndCounts()
+      invalidateGeneration()
+      clearBuffers(true)
+      if (withOverflowBackoff) {
+        if (overflowTimerRef.current !== null) return
+        const streak = overflowStreakRef.current
+        overflowStreakRef.current = streak + 1
+        const delayMs = streak === 0 ? 0 : computeReconnectBackoffMs(streak - 1)
+        if (delayMs > 0) {
+          overflowTimerRef.current = setTimeout(() => {
+            overflowTimerRef.current = null
+            if (unmountedRef.current) return
+            setStreamResetSeq((n) => n + 1)
+          }, delayMs)
+          return
+        }
+      } else {
+        clearOverflowTimer()
+        overflowStreakRef.current = 0
+      }
       setStreamResetSeq((n) => n + 1)
-    }
+    },
+    [clearBuffers, clearOverflowTimer, invalidateGeneration]
+  )
 
-    const elapsed = Date.now() - lastOverflowRehandshakeAtRef.current
-    const throttleRemaining = Math.max(
-      0,
-      OVERFLOW_REHANDSHAKE_MIN_INTERVAL_MS - elapsed
+  const enterExitedLive = useCallback(() => {
+    recoveringToSinglePageRef.current = false
+    if (exitedLiveRef.current) return
+    exitedLiveRef.current = true
+    setExitedLive(true)
+    clearOverflowTimer()
+    overflowStreakRef.current = 0
+    invalidateGeneration()
+    clearBuffers(true)
+    clearExitedCounts()
+  }, [
+    clearBuffers,
+    clearExitedCounts,
+    clearOverflowTimer,
+    invalidateGeneration,
+  ])
+
+  const startRecoveryToSinglePage = useCallback(
+    (fromFlushButton: boolean) => {
+      exitedLiveRef.current = false
+      setExitedLive(false)
+      clearExitedCounts()
+      recoveringToSinglePageRef.current = fromFlushButton
+      clearOverflowTimer()
+      overflowStreakRef.current = 0
+      invalidateGeneration()
+      clearBuffers(true)
+      if (
+        enabledRef.current &&
+        snapshotReadyRef.current &&
+        streamStatusRef.current !== 'polling'
+      ) {
+        setStreamResetSeq((n) => n + 1)
+      }
+    },
+    [clearBuffers, clearExitedCounts, clearOverflowTimer, invalidateGeneration]
+  )
+
+  const syncEligibility = useCallback(() => {
+    if (
+      unmountedRef.current ||
+      !enabledRef.current ||
+      !snapshotReadyRef.current
     )
-    const backoffDelay =
-      overflowStreakRef.current > 0
-        ? computeReconnectBackoffMs(overflowStreakRef.current - 1)
-        : 0
-    const delayMs = Math.max(throttleRemaining, backoffDelay)
-
-    if (delayMs > 0) {
-      overflowRehandshakeTimerRef.current = setTimeout(() => {
-        overflowRehandshakeTimerRef.current = null
-        triggerNow()
-      }, delayMs)
+      return
+    const { isIdle, eligible } = getCacheEligibility()
+    if (!isIdle) {
+      enterExitedLive()
       return
     }
-
-    triggerNow()
-  }, [resetBuffersAndCounts])
-
-  const commitBufferedOrReload = useCallback(() => {
-    if (unmountedRef.current) return
-    // 分页/列表请求进行中（含离线 paused）时暂存批次，等请求归 idle 后再合并与 ACK，避免响应回写覆盖 SSE。
-    if (isQueryFetching()) {
+    if (recoveringToSinglePageRef.current) {
       return
     }
-    if (handshakeBufferingRef.current) {
+    if (!eligible) {
+      enterExitedLive()
       return
     }
+    if (exitedLiveRef.current) {
+      startRecoveryToSinglePage(false)
+    }
+  }, [enterExitedLive, getCacheEligibility, startRecoveryToSinglePage])
+
+  const commitBufferToCache = useCallback((): boolean => {
+    if (unmountedRef.current || handshakeActiveRef.current) return false
+    if (exitedLiveRef.current || !getCacheEligibility().eligible) {
+      enterExitedLive()
+      return false
+    }
+
     if (staleRef.current) {
       staleRef.current = false
       overflowCountRef.current = 0
-      bufferedRowsRef.current.clear()
-      bufferedRemovalsRef.current.clear()
-      bufferedAcksRef.current.clear()
-      windowArrivalsRef.current.clear()
-      setStale(false)
-      setPendingCount(0)
+      clearBuffers(true)
       void refreshUsageLogsQueries(qc)
-      scheduleOverflowRehandshake()
-      return
+      triggerCursorlessRehandshake(false)
+      return true
     }
+
     if (
-      bufferedRowsRef.current.size === 0 &&
-      bufferedRemovalsRef.current.size === 0
+      bufferRowsRef.current.size === 0 &&
+      bufferRemovalsRef.current.size === 0
     ) {
-      bufferedAcksRef.current.clear()
+      bufferLastIdRef.current = ''
+      bufferLastAckRef.current = null
       setPendingCount(0)
-      return
+      return true
     }
-    const batch = Array.from(bufferedRowsRef.current.values())
-    const removals = Array.from(bufferedRemovalsRef.current)
-    const acks = Array.from(bufferedAcksRef.current.values())
-    const committed = commitRowsToCache(batch, true, acks, removals)
-    if (committed) {
-      bufferedRowsRef.current.clear()
-      bufferedRemovalsRef.current.clear()
-      bufferedAcksRef.current.clear()
-      windowArrivalsRef.current.clear()
-      setPendingCount(0)
+
+    const rows = Array.from(bufferRowsRef.current.values())
+    const removals = Array.from(bufferRemovalsRef.current)
+    const nextCursor = bufferLastIdRef.current
+    const lastAck = bufferLastAckRef.current
+    const commitGen = generationRef.current
+
+    let applied = false
+    let needsSnapshotReset = false
+    let meta: LiveMergeMeta | null = null
+
+    capturePaginationErrorIfForward()
+    isOwnCacheWriteRef.current = true
+    try {
+      qc.setQueryData<
+        InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+      >(queryKeyRef.current, (prev) => {
+        if (!prev || prev.pages.length !== 1) return prev
+        applied = true
+        const result = applyLiveLogBatchWithMeta(prev, rows, {
+          allowTrim: true,
+          removeKeys: removals,
+        })
+        if (result.needsSnapshotReset) needsSnapshotReset = true
+        if (result.enteredKeys.length > 0 || result.settledKeys.length > 0) {
+          meta = {
+            enteredKeys: result.enteredKeys,
+            settledKeys: result.settledKeys,
+          }
+        }
+        return result.data
+      })
+    } finally {
+      isOwnCacheWriteRef.current = false
     }
-  }, [commitRowsToCache, isQueryFetching, qc, scheduleOverflowRehandshake])
+
+    if (!applied) return false
+
+    bufferRowsRef.current.clear()
+    bufferRemovalsRef.current.clear()
+    bufferLastIdRef.current = ''
+    bufferLastAckRef.current = null
+    windowArrivalsRef.current.clear()
+    setPendingCount(0)
+
+    if (generationRef.current === commitGen) {
+      if (nextCursor) cursorRef.current = nextCursor
+      lastAck?.()
+    }
+
+    if (meta) onRowsAppliedRef.current?.(meta)
+    if (needsSnapshotReset) {
+      void refreshUsageLogsQueries(qc)
+    }
+    return true
+  }, [
+    capturePaginationErrorIfForward,
+    clearBuffers,
+    enterExitedLive,
+    getCacheEligibility,
+    qc,
+    triggerCursorlessRehandshake,
+  ])
 
   const scheduleFlushRef = useRef<() => void>(() => {})
 
@@ -556,7 +574,18 @@ export function useLiveUsageLogs(
   }, [])
 
   const runFlushWindow = useCallback(() => {
-    if (unmountedRef.current || handshakeBufferingRef.current) return
+    if (
+      unmountedRef.current ||
+      handshakeActiveRef.current ||
+      exitedLiveRef.current
+    ) {
+      return
+    }
+    if (!getCacheEligibility().eligible) {
+      enterExitedLive()
+      return
+    }
+
     const windowMs = isMobileRef.current
       ? MOBILE_BATCH_WINDOW_MS
       : BATCH_WINDOW_MS
@@ -564,10 +593,8 @@ export function useLiveUsageLogs(
     if (pausedRef.current) {
       const count = staleRef.current
         ? overflowCountRef.current
-        : bufferedRowsRef.current.size
-      if (count > 0) {
-        setPendingCount(count)
-      }
+        : bufferRowsRef.current.size
+      if (count > 0) setPendingCount(count)
       return
     }
 
@@ -578,13 +605,8 @@ export function useLiveUsageLogs(
       return
     }
 
-    // 并发分页期间延后提交，等待 queryCache/isFetching 归 idle 后再合并与 ACK。
-    if (isQueryFetching()) {
-      return
-    }
-
     if (staleRef.current && !burstingRef.current) {
-      commitBufferedOrReload()
+      commitBufferToCache()
       return
     }
 
@@ -602,8 +624,8 @@ export function useLiveUsageLogs(
 
     const windowArrivalCount = windowArrivalsRef.current.size
     if (
-      bufferedRowsRef.current.size === 0 &&
-      bufferedRemovalsRef.current.size === 0 &&
+      bufferRowsRef.current.size === 0 &&
+      bufferRemovalsRef.current.size === 0 &&
       !staleRef.current &&
       !burstingRef.current
     ) {
@@ -613,14 +635,12 @@ export function useLiveUsageLogs(
     lastFlushAtRef.current = now
     windowArrivalsRef.current.clear()
 
-    if (windowArrivalCount > BURST_THRESHOLD) {
+    if (windowArrivalCount > burstThresholdRef.current) {
       burstingRef.current = true
       calmWindowsRef.current = 0
       setBursting(true)
       setPendingCount(
-        staleRef.current
-          ? overflowCountRef.current
-          : bufferedRowsRef.current.size
+        staleRef.current ? overflowCountRef.current : bufferRowsRef.current.size
       )
       scheduleBurstCheck(windowMs)
       return
@@ -632,15 +652,20 @@ export function useLiveUsageLogs(
         burstingRef.current = false
         calmWindowsRef.current = 0
         setBursting(false)
-        commitBufferedOrReload()
+        commitBufferToCache()
       } else {
         scheduleBurstCheck(windowMs)
       }
       return
     }
 
-    commitBufferedOrReload()
-  }, [commitBufferedOrReload, isQueryFetching, scheduleBurstCheck])
+    commitBufferToCache()
+  }, [
+    commitBufferToCache,
+    enterExitedLive,
+    getCacheEligibility,
+    scheduleBurstCheck,
+  ])
 
   const scheduleFlush = useCallback(() => {
     if (
@@ -658,72 +683,89 @@ export function useLiveUsageLogs(
   }, [runFlushWindow])
   scheduleFlushRef.current = scheduleFlush
 
-  const enqueueIncomingRows = useCallback(
-    (
-      rows: readonly UsageLogRow[],
-      ackSource?: PendingAckEntry | Map<string, PendingAckEntry>,
-      removeKeys?: readonly string[]
-    ) => {
-      if (
-        unmountedRef.current ||
-        (rows.length === 0 && (!removeKeys || removeKeys.length === 0))
-      ) {
+  const recordExitedOps = useCallback((ops: readonly LiveStreamOp[]) => {
+    const cap = maxBufferedRowsRef.current
+    for (const op of ops) {
+      if (op.kind === 'remove') {
+        exitedKeysRef.current.delete(op.key)
+      } else {
+        const key = logRowKey(op.row)
+        if (!key || exitedKeysRef.current.has(key)) continue
+        if (exitedKeysRef.current.size < cap) {
+          exitedKeysRef.current.add(key)
+        } else {
+          exitedExtraCountRef.current += 1
+        }
+      }
+    }
+    setPendingCount(exitedKeysRef.current.size + exitedExtraCountRef.current)
+  }, [])
+
+  const handleIncomingOps = useCallback(
+    (ops: readonly LiveStreamOp[], ack?: () => void) => {
+      if (unmountedRef.current || ops.length === 0) return
+      if (overflowTimerRef.current !== null) return
+
+      if (!recoveringToSinglePageRef.current) {
+        const { eligible } = getCacheEligibility()
+        if (!eligible) {
+          enterExitedLive()
+        }
+      }
+
+      if (exitedLiveRef.current) {
+        recordExitedOps(ops)
         return
       }
 
       if (staleRef.current) {
-        overflowCountRef.current += rows.length
+        let added = 0
+        for (const op of ops) {
+          if (op.kind === 'log') added += 1
+        }
+        overflowCountRef.current += added
         if (pausedRef.current || burstingRef.current) {
           setPendingCount(overflowCountRef.current)
         }
         return
       }
 
-      const touchedKeys: string[] = []
-      if (removeKeys && removeKeys.length > 0) {
-        for (const key of removeKeys) {
-          if (!key) continue
-          bufferedRowsRef.current.delete(key)
-          bufferedRemovalsRef.current.add(key)
-          touchedKeys.push(key)
-        }
-      }
-      for (const row of rows) {
-        const key = upsertRowPreservingTerminal(bufferedRowsRef.current, row)
-        if (key) {
-          bufferedRemovalsRef.current.delete(key)
-          touchedKeys.push(key)
-          windowArrivalsRef.current.add(key)
-        }
-      }
-
-      if (ackSource) {
-        if (ackSource instanceof Map) {
-          mergeCompactedAcks(bufferedAcksRef.current, ackSource)
+      for (const op of ops) {
+        if (op.id) bufferLastIdRef.current = op.id
+        if (op.kind === 'remove') {
+          bufferRowsRef.current.delete(op.key)
+          bufferRemovalsRef.current.add(op.key)
         } else {
-          recordCompactedAck(bufferedAcksRef.current, touchedKeys, ackSource)
+          const key = upsertRowPreservingTerminal(bufferRowsRef.current, op.row)
+          if (key) {
+            bufferRemovalsRef.current.delete(key)
+            if (!handshakeActiveRef.current) {
+              windowArrivalsRef.current.add(key)
+            }
+          }
         }
       }
+      if (ack) bufferLastAckRef.current = ack
 
-      // 无论暂停、高频还是后台隐藏，缓冲区都受 MAX_PAUSED_BUFFER 上限约束：
-      // - 暂停或后台隐藏时清游标并标 stale，恢复时重拉首页并单飞重握手；
-      // - 活跃前台溢出时立即清游标、单飞并限流发起无游标重握手，避免相同旧游标反复重放。
-      if (
-        bufferedRowsRef.current.size + bufferedRemovalsRef.current.size >
-        MAX_PAUSED_BUFFER
-      ) {
+      const bufferSize =
+        bufferRowsRef.current.size + bufferRemovalsRef.current.size
+      if (bufferSize > maxBufferedRowsRef.current) {
+        if (handshakeActiveRef.current) {
+          triggerCursorlessRehandshake(true)
+          return
+        }
         const isHidden =
           typeof document !== 'undefined' &&
           document.visibilityState === 'hidden'
         if (pausedRef.current || isHidden) {
           cursorRef.current = ''
-          liveGenerationRef.current += 1
+          generationRef.current += 1
           staleRef.current = true
-          overflowCountRef.current =
-            bufferedRowsRef.current.size + bufferedRemovalsRef.current.size
-          bufferedRowsRef.current.clear()
-          bufferedRemovalsRef.current.clear()
-          bufferedAcksRef.current.clear()
+          overflowCountRef.current = bufferSize
+          bufferRowsRef.current.clear()
+          bufferRemovalsRef.current.clear()
+          bufferLastIdRef.current = ''
+          bufferLastAckRef.current = null
           windowArrivalsRef.current.clear()
           setStale(true)
           if (pausedRef.current || burstingRef.current) {
@@ -731,13 +773,14 @@ export function useLiveUsageLogs(
           }
           return
         }
-        resetBuffersAndCounts()
-        scheduleOverflowRehandshake()
+        triggerCursorlessRehandshake(true)
         return
       }
 
+      if (handshakeActiveRef.current) return
+
       if (pausedRef.current || burstingRef.current) {
-        setPendingCount(bufferedRowsRef.current.size)
+        setPendingCount(bufferRowsRef.current.size)
         return
       }
 
@@ -750,92 +793,21 @@ export function useLiveUsageLogs(
 
       scheduleFlush()
     },
-    [resetBuffersAndCounts, scheduleFlush, scheduleOverflowRehandshake]
+    [
+      enterExitedLive,
+      getCacheEligibility,
+      recordExitedOps,
+      scheduleFlush,
+      triggerCursorlessRehandshake,
+    ]
   )
 
-  const finishHandshake = useCallback(
-    (
-      handshakeGen: number,
-      freshFirstPage: UsageLogsBatchResult,
-      scheduleOverflowFollowup?: () => void
-    ) => {
-      if (unmountedRef.current) return
-      const isCurrentGen = handshakeGenerationRef.current === handshakeGen
-      if (handshakeGen > handshakeAppliedGenRef.current) {
-        handshakeAppliedGenRef.current = handshakeGen
-        capturePaginationErrorBeforeCacheWrite()
-        isOwnCacheWriteRef.current = true
-        try {
-          qc.setQueryData<
-            InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
-          >(queryKeyRef.current, (prev) =>
-            mergeFirstUsageLogsPage(prev, freshFirstPage)
-          )
-        } finally {
-          isOwnCacheWriteRef.current = false
-        }
-      }
-      if (!isCurrentGen) return
-      deferredHandshakeRef.current = null
-      if (handshakeOverflowedRef.current) {
-        handshakeBufferRef.current.clear()
-        handshakeRemovalsRef.current.clear()
-        handshakeAcksRef.current.clear()
-        scheduleOverflowFollowup?.()
-        return
-      }
-      handshakeBufferingRef.current = false
-      handshakeInFlightRef.current = false
-      handshakeOverflowAttemptRef.current = 0
-      overflowRehandshakeInFlightRef.current = false
-      overflowStreakRef.current = 0
-      setHandshakePending(false)
-      const buffered = Array.from(handshakeBufferRef.current.values())
-      const removals = Array.from(handshakeRemovalsRef.current)
-      const acks = new Map(handshakeAcksRef.current)
-      handshakeBufferRef.current.clear()
-      handshakeRemovalsRef.current.clear()
-      handshakeAcksRef.current.clear()
-      if (buffered.length > 0 || removals.length > 0) {
-        enqueueIncomingRows(buffered, acks, removals)
-      }
-    },
-    [capturePaginationErrorBeforeCacheWrite, enqueueIncomingRows, qc]
-  )
+  const syncEligibilityRef = useRef(syncEligibility)
+  syncEligibilityRef.current = syncEligibility
+  const capturePaginationErrorRef = useRef(capturePaginationErrorIfForward)
+  capturePaginationErrorRef.current = capturePaginationErrorIfForward
 
-  const drainAfterQueryIdle = useCallback(() => {
-    if (unmountedRef.current || isQueryFetching()) return
-    if (deferredHandshakeRef.current) {
-      const { gen, page, scheduleOverflowFollowup } =
-        deferredHandshakeRef.current
-      finishHandshake(gen, page, scheduleOverflowFollowup)
-      return
-    }
-    if (
-      !handshakeBufferingRef.current &&
-      !pausedRef.current &&
-      (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-    ) {
-      if (burstingRef.current) {
-        if (burstCheckTimerRef.current === null) {
-          const windowMs = isMobileRef.current
-            ? MOBILE_BATCH_WINDOW_MS
-            : BATCH_WINDOW_MS
-          scheduleBurstCheck(windowMs)
-        }
-      } else if (
-        bufferedRowsRef.current.size > 0 ||
-        bufferedRemovalsRef.current.size > 0 ||
-        staleRef.current
-      ) {
-        scheduleFlush()
-      }
-    }
-  }, [finishHandshake, isQueryFetching, scheduleBurstCheck, scheduleFlush])
-
-  // 订阅 QueryCache 变化与外部 isFetching 状态：
-  // 1) 翻页请求归 idle 后立即合并暂存的 SSE 批次并 ACK（或重启被翻页中断的熔断冷却计时）；
-  // 2) 监听分页失败与重试结果，维护独立 paginationError。
+  // 监听 QueryCache 状态变化：维护实时资格（单页+idle）与分页错误状态。
   useEffect(() => {
     const cache = qc.getQueryCache?.()
     if (!cache || typeof cache.subscribe !== 'function') return
@@ -844,7 +816,7 @@ export function useLiveUsageLogs(
       const ev = event as
         | {
             type?: string
-            query?: { queryKey?: unknown }
+            query?: { queryKey?: unknown; state?: unknown }
             action?: { type?: string }
           }
         | undefined
@@ -869,41 +841,43 @@ export function useLiveUsageLogs(
             ) {
               setPaginationError(null)
             } else if (actionType === 'error') {
-              capturePaginationErrorBeforeCacheWrite()
+              const state =
+                ev.query.state ?? qc.getQueryState?.(queryKeyRef.current)
+              if (isForwardPaginationState(state)) {
+                capturePaginationErrorRef.current()
+              } else {
+                setPaginationError(null)
+              }
             }
+          }
+          if (!isOwnCacheWriteRef.current) {
+            syncEligibilityRef.current()
           }
         }
       }
-      drainAfterQueryIdle()
     })
-  }, [qc, capturePaginationErrorBeforeCacheWrite, drainAfterQueryIdle])
+  }, [qc])
 
-  const prevIsFetchingRef = useRef(isFetching)
   useEffect(() => {
-    const wasFetching = prevIsFetchingRef.current
-    prevIsFetchingRef.current = isFetching
-    if (wasFetching && !isFetching) {
-      drainAfterQueryIdle()
-    }
-  }, [isFetching, drainAfterQueryIdle])
+    syncEligibility()
+  }, [isFetching, syncEligibility])
 
-  // 暂停状态切换：进入暂停时同步待插入计数；恢复时若处于 bursting 则重启冷却计时，否则下一帧合入。
+  // 暂停状态切换。
   const prevPausedRef = useRef(isPaused)
   useEffect(() => {
     const wasPaused = prevPausedRef.current
     prevPausedRef.current = isPaused
+    if (exitedLiveRef.current) return
 
     if (!wasPaused && isPaused) {
       const count = staleRef.current
         ? overflowCountRef.current
-        : bufferedRowsRef.current.size
-      if (count > 0) {
-        setPendingCount(count)
-      }
+        : bufferRowsRef.current.size
+      if (count > 0) setPendingCount(count)
       return
     }
 
-    if (wasPaused && !isPaused) {
+    if (wasPaused && !isPaused && !handshakeActiveRef.current) {
       if (burstingRef.current) {
         calmWindowsRef.current = 0
         windowArrivalsRef.current.clear()
@@ -919,20 +893,25 @@ export function useLiveUsageLogs(
       }
       if (
         staleRef.current ||
-        bufferedRowsRef.current.size > 0 ||
-        bufferedRemovalsRef.current.size > 0
+        bufferRowsRef.current.size > 0 ||
+        bufferRemovalsRef.current.size > 0
       ) {
         const frame = requestAnimationFrame(() => {
-          if (!pausedRef.current && !burstingRef.current) {
-            commitBufferedOrReload()
+          if (
+            !unmountedRef.current &&
+            !pausedRef.current &&
+            !burstingRef.current &&
+            !exitedLiveRef.current
+          ) {
+            commitBufferToCache()
           }
         })
         return () => cancelAnimationFrame(frame)
       }
     }
-  }, [isPaused, commitBufferedOrReload, scheduleBurstCheck])
+  }, [isPaused, commitBufferToCache, scheduleBurstCheck])
 
-  // 绑定滚动、聚焦、悬停、文字选区监听；换绑容器时重新采样，避免取消宽限计时后标记残留导致永久暂停。
+  // 滚动、聚焦、悬停、文字选区监听。
   const activeScrollElRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     const el = scrollElement ?? scrollRef.current
@@ -948,8 +927,6 @@ export function useLiveUsageLogs(
     }
 
     const halfRow = rowHeight / 2
-
-    // 换绑容器时对所有容器态暂停标记重新采样。
     setScrolledPastHalfRow(el.scrollTop > halfRow)
     setMobileScrolling(false)
     setFocusWithin(isElementFocusedWithin(el))
@@ -969,15 +946,11 @@ export function useLiveUsageLogs(
         }, MOBILE_SCROLL_IDLE_MS)
       }
     }
-
     const onFocusIn = () => setFocusWithin(true)
     const onFocusOut = (event: FocusEvent) => {
       const nextTarget = event.relatedTarget as Node | null
-      if (!nextTarget || !el.contains(nextTarget)) {
-        setFocusWithin(false)
-      }
+      if (!nextTarget || !el.contains(nextTarget)) setFocusWithin(false)
     }
-
     const onPointerEnter = () => {
       if (isMobile) return
       if (hoverGraceTimerRef.current !== null) {
@@ -996,10 +969,7 @@ export function useLiveUsageLogs(
         setHovered(false)
       }, HOVER_RELEASE_GRACE_MS)
     }
-
-    const onSelectionChange = () => {
-      setHasSelection(isSelectionInside(el))
-    }
+    const onSelectionChange = () => setHasSelection(isSelectionInside(el))
 
     el.addEventListener('scroll', onScroll, { passive: true })
     el.addEventListener('focusin', onFocusIn)
@@ -1031,13 +1001,11 @@ export function useLiveUsageLogs(
         clearTimeout(mobileScrollTimerRef.current)
         mobileScrollTimerRef.current = null
       }
-      if (activeScrollElRef.current === el) {
-        activeScrollElRef.current = null
-      }
+      if (activeScrollElRef.current === el) activeScrollElRef.current = null
     }
   }, [scrollRef, scrollElement, snapshotReady, rowHeight, isMobile])
 
-  // 页签可见性：隐藏超过 30s 断开连接（保留已 ACK 游标），恢复可见时续传并 flush 累积帧或重载 stale。
+  // 页签可见性：隐藏超 30s 断连（保留游标），恢复可见时 flush 或重载。
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onVisibilityChange = () => {
@@ -1055,7 +1023,7 @@ export function useLiveUsageLogs(
           hiddenTimerRef.current = null
         }
         setHiddenDisconnected(false)
-        if (!pausedRef.current) {
+        if (!pausedRef.current && !exitedLiveRef.current) {
           if (burstingRef.current) {
             calmWindowsRef.current = 0
             windowArrivalsRef.current.clear()
@@ -1063,8 +1031,8 @@ export function useLiveUsageLogs(
               isMobileRef.current ? MOBILE_BATCH_WINDOW_MS : BATCH_WINDOW_MS
             )
           } else if (
-            bufferedRowsRef.current.size > 0 ||
-            bufferedRemovalsRef.current.size > 0 ||
+            bufferRowsRef.current.size > 0 ||
+            bufferRemovalsRef.current.size > 0 ||
             staleRef.current
           ) {
             scheduleFlush()
@@ -1082,54 +1050,52 @@ export function useLiveUsageLogs(
     }
   }, [scheduleBurstCheck, scheduleFlush])
 
-  // 筛选变化时清空游标、握手、分页错误与缓冲，准备重新握手。
+  // 筛选条件变更时清代次、游标与缓冲。
   const lastFiltersKeyRef = useRef(filtersKey)
   useEffect(() => {
     if (lastFiltersKeyRef.current !== filtersKey) {
       lastFiltersKeyRef.current = filtersKey
-      cursorRef.current = ''
       overflowStreakRef.current = 0
+      exitedLiveRef.current = false
+      recoveringToSinglePageRef.current = false
+      setExitedLive(false)
       setPaginationError(null)
-      clearOverflowRehandshakeState()
-      clearHandshakeState(true)
-      resetBuffersAndCounts()
+      clearExitedCounts()
+      clearOverflowTimer()
+      invalidateGeneration()
+      clearBuffers(true)
     }
   }, [
     filtersKey,
-    clearHandshakeState,
-    clearOverflowRehandshakeState,
-    resetBuffersAndCounts,
+    clearBuffers,
+    clearExitedCounts,
+    clearOverflowTimer,
+    invalidateGeneration,
   ])
 
-  const startStreamRef = useRef(startStream)
-  startStreamRef.current = startStream
-  const enqueueIncomingRowsRef = useRef(enqueueIncomingRows)
-  enqueueIncomingRowsRef.current = enqueueIncomingRows
-  const resetBuffersAndCountsRef = useRef(resetBuffersAndCounts)
-  resetBuffersAndCountsRef.current = resetBuffersAndCounts
-  const clearScheduledFlushRef = useRef(clearScheduledFlush)
-  clearScheduledFlushRef.current = clearScheduledFlush
-  const clearHandshakeStateRef = useRef(clearHandshakeState)
-  clearHandshakeStateRef.current = clearHandshakeState
-  const clearOverflowRehandshakeStateRef = useRef(clearOverflowRehandshakeState)
-  clearOverflowRehandshakeStateRef.current = clearOverflowRehandshakeState
-  const finishHandshakeRef = useRef(finishHandshake)
-  finishHandshakeRef.current = finishHandshake
-  const capturePaginationErrorRef = useRef(
-    capturePaginationErrorBeforeCacheWrite
-  )
-  capturePaginationErrorRef.current = capturePaginationErrorBeforeCacheWrite
-  const isQueryFetchingRef = useRef(isQueryFetching)
-  isQueryFetchingRef.current = isQueryFetching
+  const handleIncomingOpsRef = useRef(handleIncomingOps)
+  handleIncomingOpsRef.current = handleIncomingOps
+  const invalidateGenerationRef = useRef(invalidateGeneration)
+  invalidateGenerationRef.current = invalidateGeneration
+  const clearBuffersRef = useRef(clearBuffers)
+  clearBuffersRef.current = clearBuffers
+  const clearOverflowTimerRef = useRef(clearOverflowTimer)
+  clearOverflowTimerRef.current = clearOverflowTimer
+  const getCacheEligibilityRef = useRef(getCacheEligibility)
+  getCacheEligibilityRef.current = getCacheEligibility
+  const enterExitedLiveRef = useRef(enterExitedLive)
+  enterExitedLiveRef.current = enterExitedLive
+  const abortActiveSnapshotRef = useRef(abortActiveSnapshot)
+  abortActiveSnapshotRef.current = abortActiveSnapshot
 
-  // 卸载时标记 unmounted 并取消全部已排程的 rAF / 定时器，确保不再写缓存。
+  // 卸载清理（规格 8）：取消全部定时器、rAF 与在途快照请求。
   useEffect(() => {
     unmountedRef.current = false
     return () => {
       unmountedRef.current = true
-      clearScheduledFlushRef.current()
-      clearHandshakeStateRef.current(true)
-      clearOverflowRehandshakeStateRef.current()
+      clearOverflowTimerRef.current()
+      invalidateGenerationRef.current()
+      clearBuffersRef.current(false)
       if (hoverGraceTimerRef.current !== null) {
         clearTimeout(hoverGraceTimerRef.current)
         hoverGraceTimerRef.current = null
@@ -1145,106 +1111,197 @@ export function useLiveUsageLogs(
     }
   }, [])
 
-  // 主 SSE 连接生命周期。
+  // 主 SSE 连接与握手生命周期。
   useEffect(() => {
     if (!enabled || !snapshotReady || hiddenDisconnected) {
-      clearHandshakeStateRef.current(true)
-      clearOverflowRehandshakeStateRef.current()
+      clearOverflowTimerRef.current()
+      invalidateGenerationRef.current()
+      if (!enabled || !snapshotReady) {
+        exitedLiveRef.current = false
+        recoveringToSinglePageRef.current = false
+        setExitedLive(false)
+        clearExitedCounts()
+      }
       if (!enabled) {
         overflowStreakRef.current = 0
         setStreamStatus('polling')
-        resetBuffersAndCountsRef.current()
+        clearBuffersRef.current(true)
       }
       return
     }
 
-    const controller = new AbortController()
-
-    const scheduleHandshakeOverflowRetry = () => {
-      if (controller.signal.aborted || unmountedRef.current) return
-      if (handshakeRetryTimerRef.current !== null) return
-      const delayMs = computeReconnectBackoffMs(
-        Math.max(0, handshakeOverflowAttemptRef.current - 1)
-      )
-      handshakeOverflowAttemptRef.current += 1
-      handshakeRetryTimerRef.current = setTimeout(() => {
-        handshakeRetryTimerRef.current = null
-        if (controller.signal.aborted || unmountedRef.current) return
-        runHandshake(0, false)
-      }, delayMs)
+    if (
+      !recoveringToSinglePageRef.current &&
+      !getCacheEligibilityRef.current().eligible
+    ) {
+      enterExitedLiveRef.current()
     }
 
-    const runHandshake = (attempt: number, preserveBuffer: boolean) => {
-      if (controller.signal.aborted || unmountedRef.current) return
-      if (handshakeRetryTimerRef.current !== null) {
-        clearTimeout(handshakeRetryTimerRef.current)
-        handshakeRetryTimerRef.current = null
-      }
-      // 每次握手使用独立代次（generation），同实例断档重试不再受旧 epoch 阻塞。
-      const handshakeGen = ++handshakeGenerationRef.current
-      handshakeBufferingRef.current = true
-      handshakeInFlightRef.current = true
-      handshakeOverflowedRef.current = false
-      deferredHandshakeRef.current = null
-      if (!preserveBuffer) {
-        handshakeBufferRef.current.clear()
-        handshakeRemovalsRef.current.clear()
-        handshakeAcksRef.current.clear()
-      }
-      setHandshakePending(true)
+    const controller = new AbortController()
 
-      const snapshotLoader =
+    const runSnapshot = (gen: number, attempt: number) => {
+      if (
+        controller.signal.aborted ||
+        unmountedRef.current ||
+        generationRef.current !== gen
+      ) {
+        return
+      }
+      abortActiveSnapshotRef.current()
+
+      const snapAc = new AbortController()
+      snapshotAbortRef.current = snapAc
+      snapshotTimeoutRef.current = setTimeout(() => {
+        snapshotTimeoutRef.current = null
+        snapAc.abort()
+      }, snapshotTimeoutMsRef.current)
+
+      const loader =
         fetchSnapshotRef.current ??
-        ((f: UsageLogFilters) => fetchUsageLogsPage(f, null))
+        ((f: UsageLogFilters, sig?: AbortSignal) =>
+          fetchUsageLogsPage(f, null, sig))
 
-      void snapshotLoader(filtersRef.current)
+      void loader(filtersRef.current, snapAc.signal)
         .then((freshFirstPage) => {
-          if (controller.signal.aborted || unmountedRef.current) {
-            return
+          if (snapshotAbortRef.current === snapAc) {
+            snapshotAbortRef.current = null
           }
-          if (handshakeGenerationRef.current === handshakeGen) {
-            handshakeInFlightRef.current = false
+          if (snapshotTimeoutRef.current !== null) {
+            clearTimeout(snapshotTimeoutRef.current)
+            snapshotTimeoutRef.current = null
           }
-          if (isQueryFetchingRef.current()) {
-            if (
-              !deferredHandshakeRef.current ||
-              handshakeGen > deferredHandshakeRef.current.gen
-            ) {
-              deferredHandshakeRef.current = {
-                gen: handshakeGen,
-                page: freshFirstPage,
-                scheduleOverflowFollowup: scheduleHandshakeOverflowRetry,
-              }
-            }
-            return
-          }
-          finishHandshakeRef.current(
-            handshakeGen,
-            freshFirstPage,
-            scheduleHandshakeOverflowRetry
-          )
-        })
-        .catch(() => {
           if (
             controller.signal.aborted ||
             unmountedRef.current ||
-            handshakeGenerationRef.current !== handshakeGen
+            generationRef.current !== gen ||
+            snapAc.signal.aborted
           ) {
             return
           }
-          handshakeInFlightRef.current = false
-          // 快照失败时保持 reconnecting 与握手缓冲，按退避重试握手，不能直接进入 live。
+          if (
+            !recoveringToSinglePageRef.current &&
+            !getCacheEligibilityRef.current().eligible
+          ) {
+            enterExitedLiveRef.current()
+            return
+          }
+
+          handshakeActiveRef.current = false
+          recoveringToSinglePageRef.current = false
+          overflowStreakRef.current = 0
+          setHandshakePending(false)
+
+          const partitionedLogs = partitionFirstPageLogs(freshFirstPage.logs)
+          const basePage: UsageLogsBatchResult =
+            partitionedLogs === freshFirstPage.logs
+              ? freshFirstPage
+              : { ...freshFirstPage, logs: partitionedLogs }
+          const singlePageData: InfiniteData<
+            UsageLogsBatchResult,
+            UsageLogCursor | null
+          > = {
+            pages: [basePage],
+            pageParams: [null],
+          }
+
+          const isHidden =
+            typeof document !== 'undefined' &&
+            document.visibilityState === 'hidden'
+          const shouldApplyBufferedNow = !pausedRef.current && !isHidden
+          const bufferedRows = shouldApplyBufferedNow
+            ? Array.from(bufferRowsRef.current.values())
+            : []
+          const bufferedRemovals = shouldApplyBufferedNow
+            ? Array.from(bufferRemovalsRef.current)
+            : []
+          const bufferedCursor = shouldApplyBufferedNow
+            ? bufferLastIdRef.current
+            : ''
+          const bufferedAck = shouldApplyBufferedNow
+            ? bufferLastAckRef.current
+            : null
+
+          let finalData = singlePageData
+          let meta: LiveMergeMeta | null = null
+          let needsSnapshotReset = false
+
+          if (
+            shouldApplyBufferedNow &&
+            (bufferedRows.length > 0 || bufferedRemovals.length > 0)
+          ) {
+            const merged = applyLiveLogBatchWithMeta(
+              singlePageData,
+              bufferedRows,
+              { allowTrim: true, removeKeys: bufferedRemovals }
+            )
+            if (merged.data) finalData = merged.data
+            if (merged.needsSnapshotReset) needsSnapshotReset = true
+            if (
+              merged.enteredKeys.length > 0 ||
+              merged.settledKeys.length > 0
+            ) {
+              meta = {
+                enteredKeys: merged.enteredKeys,
+                settledKeys: merged.settledKeys,
+              }
+            }
+          }
+
+          capturePaginationErrorRef.current()
+          isOwnCacheWriteRef.current = true
+          try {
+            qc.setQueryData<
+              InfiniteData<UsageLogsBatchResult, UsageLogCursor | null>
+            >(queryKeyRef.current, () => finalData)
+          } finally {
+            isOwnCacheWriteRef.current = false
+          }
+
+          if (shouldApplyBufferedNow) {
+            bufferRowsRef.current.clear()
+            bufferRemovalsRef.current.clear()
+            bufferLastIdRef.current = ''
+            bufferLastAckRef.current = null
+            windowArrivalsRef.current.clear()
+            setPendingCount(0)
+            if (generationRef.current === gen) {
+              if (bufferedCursor) cursorRef.current = bufferedCursor
+              bufferedAck?.()
+            }
+            if (meta) onRowsAppliedRef.current?.(meta)
+            if (needsSnapshotReset) {
+              void refreshUsageLogsQueries(qc)
+            }
+          } else if (pausedRef.current && bufferRowsRef.current.size > 0) {
+            setPendingCount(bufferRowsRef.current.size)
+          }
+        })
+        .catch(() => {
+          if (snapshotAbortRef.current === snapAc) {
+            snapshotAbortRef.current = null
+          }
+          if (snapshotTimeoutRef.current !== null) {
+            clearTimeout(snapshotTimeoutRef.current)
+            snapshotTimeoutRef.current = null
+          }
+          if (
+            controller.signal.aborted ||
+            unmountedRef.current ||
+            generationRef.current !== gen
+          ) {
+            return
+          }
           const delayMs = computeReconnectBackoffMs(attempt)
-          handshakeRetryTimerRef.current = setTimeout(() => {
-            handshakeRetryTimerRef.current = null
+          snapshotRetryTimerRef.current = setTimeout(() => {
+            snapshotRetryTimerRef.current = null
             if (
               controller.signal.aborted ||
               unmountedRef.current ||
-              handshakeGenerationRef.current !== handshakeGen
+              generationRef.current !== gen
             ) {
               return
             }
-            runHandshake(attempt + 1, true)
+            runSnapshot(gen, attempt + 1)
           }, delayMs)
         })
     }
@@ -1252,25 +1309,30 @@ export function useLiveUsageLogs(
     const stop = startStreamRef.current({
       filters: filtersRef.current,
       initialCursor: cursorRef.current || undefined,
+      getCursor: () => cursorRef.current || undefined,
       signal: controller.signal,
       onStatus: (nextStatus) => {
         if (controller.signal.aborted || unmountedRef.current) return
-        if (
-          nextStatus === 'polling' ||
-          (nextStatus === 'live' && !handshakeBufferingRef.current)
-        ) {
-          overflowRehandshakeInFlightRef.current = false
-        }
         setStreamStatus(nextStatus)
       },
       onConnected: ({ resumed }) => {
         if (controller.signal.aborted || unmountedRef.current || resumed) return
-        // 无游标重握手换代：清空上一代缓冲与待 ACK 项，避免旧在飞行复活及旧游标写回。
-        cursorRef.current = ''
-        liveGenerationRef.current += 1
-        handshakeOverflowAttemptRef.current = 0
-        resetBuffersAndCountsRef.current()
-        runHandshake(0, false)
+        if (!recoveringToSinglePageRef.current) {
+          if (!getCacheEligibilityRef.current().eligible) {
+            enterExitedLiveRef.current()
+            return
+          }
+        }
+        invalidateGenerationRef.current()
+        clearBuffersRef.current(true)
+        const gen = generationRef.current
+        handshakeActiveRef.current = true
+        setHandshakePending(true)
+        runSnapshot(gen, 0)
+      },
+      onOps: (ops) => {
+        if (controller.signal.aborted || unmountedRef.current) return
+        handleIncomingOpsRef.current(ops)
       },
       onRows: (rows, nextCursor, ack) => {
         if (
@@ -1280,58 +1342,12 @@ export function useLiveUsageLogs(
         ) {
           return
         }
-        // 已排程溢出重握手时丢弃旧连接残留帧，防止在节流窗口内反复入队或 ACK。
-        if (overflowRehandshakeTimerRef.current !== null) {
-          return
-        }
-        const ackEntry: PendingAckEntry | undefined =
-          nextCursor || ack
-            ? { cursor: nextCursor, ack, gen: liveGenerationRef.current }
-            : undefined
-
-        if (handshakeBufferingRef.current) {
-          if (handshakeOverflowedRef.current) {
-            return
-          }
-          const keys: string[] = []
-          for (const row of rows) {
-            const key = upsertRowPreservingTerminal(
-              handshakeBufferRef.current,
-              row
-            )
-            if (key) {
-              handshakeRemovalsRef.current.delete(key)
-              keys.push(key)
-            }
-          }
-          if (ackEntry) {
-            recordCompactedAck(handshakeAcksRef.current, keys, ackEntry)
-          }
-          // 握手缓冲超上限：首次立即补拉一次；若持续溢出则保留当前在途握手写回快照并按退避续拉，避免活锁。
-          if (
-            handshakeBufferRef.current.size +
-              handshakeRemovalsRef.current.size >
-            MAX_PAUSED_BUFFER
-          ) {
-            cursorRef.current = ''
-            liveGenerationRef.current += 1
-            handshakeBufferRef.current.clear()
-            handshakeRemovalsRef.current.clear()
-            handshakeAcksRef.current.clear()
-            if (handshakeOverflowAttemptRef.current === 0) {
-              handshakeOverflowAttemptRef.current = 1
-              runHandshake(0, false)
-            } else {
-              handshakeOverflowedRef.current = true
-              if (!handshakeInFlightRef.current) {
-                scheduleHandshakeOverflowRetry()
-              }
-            }
-          }
-          return
-        }
-
-        enqueueIncomingRowsRef.current(rows, ackEntry)
+        const ops: LiveStreamOp[] = rows.map((row, idx) => ({
+          kind: 'log',
+          row,
+          id: idx === rows.length - 1 ? nextCursor : undefined,
+        }))
+        handleIncomingOpsRef.current(ops, ack)
       },
       onRemove: (keys, nextCursor, ack) => {
         if (
@@ -1341,55 +1357,20 @@ export function useLiveUsageLogs(
         ) {
           return
         }
-        if (overflowRehandshakeTimerRef.current !== null) {
-          return
-        }
-        const ackEntry: PendingAckEntry | undefined =
-          nextCursor || ack
-            ? { cursor: nextCursor, ack, gen: liveGenerationRef.current }
-            : undefined
-
-        if (handshakeBufferingRef.current) {
-          if (handshakeOverflowedRef.current) {
-            return
-          }
-          for (const key of keys) {
-            handshakeBufferRef.current.delete(key)
-            handshakeRemovalsRef.current.add(key)
-          }
-          if (ackEntry) {
-            recordCompactedAck(handshakeAcksRef.current, keys, ackEntry)
-          }
-          if (
-            handshakeBufferRef.current.size +
-              handshakeRemovalsRef.current.size >
-            MAX_PAUSED_BUFFER
-          ) {
-            cursorRef.current = ''
-            liveGenerationRef.current += 1
-            handshakeBufferRef.current.clear()
-            handshakeRemovalsRef.current.clear()
-            handshakeAcksRef.current.clear()
-            if (handshakeOverflowAttemptRef.current === 0) {
-              handshakeOverflowAttemptRef.current = 1
-              runHandshake(0, false)
-            } else {
-              handshakeOverflowedRef.current = true
-              if (!handshakeInFlightRef.current) {
-                scheduleHandshakeOverflowRetry()
-              }
-            }
-          }
-          return
-        }
-
-        enqueueIncomingRowsRef.current([], ackEntry, keys)
+        const ops: LiveStreamOp[] = keys.map((key, idx) => ({
+          kind: 'remove',
+          key,
+          id: idx === keys.length - 1 ? nextCursor : undefined,
+        }))
+        handleIncomingOpsRef.current(ops, ack)
       },
       onSnapshotRequired: () => {
         if (controller.signal.aborted || unmountedRef.current) return
-        cursorRef.current = ''
-        clearHandshakeStateRef.current(true)
-        resetBuffersAndCountsRef.current()
+        clearOverflowTimerRef.current()
+        overflowStreakRef.current = 0
+        invalidateGenerationRef.current()
+        clearBuffersRef.current(true)
+        if (exitedLiveRef.current) return
         capturePaginationErrorRef.current()
         isOwnCacheWriteRef.current = true
         try {
@@ -1406,8 +1387,8 @@ export function useLiveUsageLogs(
     return () => {
       controller.abort()
       stop()
-      clearHandshakeStateRef.current(true)
-      clearScheduledFlushRef.current()
+      invalidateGenerationRef.current()
+      clearScheduledFlush()
     }
   }, [
     enabled,
@@ -1416,11 +1397,12 @@ export function useLiveUsageLogs(
     filtersKey,
     qc,
     streamResetSeq,
+    clearExitedCounts,
+    clearScheduledFlush,
   ])
 
   const flush = useCallback(() => {
     if (unmountedRef.current) return
-    // 规格 §1.5：顺序必须是先瞬时置 scrollTop = 0，再在下一帧写入缓存。
     resetScrollTop(activeScrollElRef.current ?? scrollRef.current)
     setScrolledPastHalfRow(false)
     setManualPaused(false)
@@ -1428,12 +1410,24 @@ export function useLiveUsageLogs(
     calmWindowsRef.current = 0
     setBursting(false)
     clearScheduledFlush()
+
+    if (exitedLiveRef.current || !getCacheEligibility().eligible) {
+      startRecoveryToSinglePage(true)
+      return
+    }
+
     flushRafIdRef.current = requestAnimationFrame(() => {
       flushRafIdRef.current = null
       if (unmountedRef.current) return
-      commitBufferedOrReload()
+      commitBufferToCache()
     })
-  }, [scrollRef, clearScheduledFlush, commitBufferedOrReload])
+  }, [
+    clearScheduledFlush,
+    commitBufferToCache,
+    getCacheEligibility,
+    scrollRef,
+    startRecoveryToSinglePage,
+  ])
 
   const setPaused = useCallback((paused: boolean) => {
     setManualPaused(paused)
@@ -1453,7 +1447,7 @@ export function useLiveUsageLogs(
     status = 'polling'
   } else if (streamStatus === 'reconnecting' || handshakePending) {
     status = 'reconnecting'
-  } else if (isPaused) {
+  } else if (isPaused || exitedLive) {
     status = 'paused'
   } else {
     status = 'live'

@@ -49,7 +49,8 @@ const MAX_MERGED_FIRST_PAGE_LOGS = USAGE_LOGS_BATCH_SIZE * 2
 
 export function fetchUsageLogsPage(
   filters: UsageLogFilters,
-  pageParam: UsageLogCursor | null
+  pageParam: UsageLogCursor | null,
+  signal?: AbortSignal
 ) {
   const qs = usageLogFiltersQuery(filters)
   qs.set('limit', String(USAGE_LOGS_BATCH_SIZE))
@@ -57,7 +58,10 @@ export function fetchUsageLogsPage(
     qs.set('cursor_created_at', pageParam.createdAt)
     qs.set('cursor_id', pageParam.id)
   }
-  return api<UsageLogsBatchResult>(`/api/panel/usage-logs?${qs}`)
+  return api<UsageLogsBatchResult>(
+    `/api/panel/usage-logs?${qs}`,
+    signal ? { signal } : undefined
+  )
 }
 
 /** 构造实时日志 SSE 端点路径：与列表共用筛选参数，不包含分页参数。 */
@@ -199,7 +203,8 @@ export function usageLogsBatchQueryOptions({
 }) {
   return infiniteQueryOptions({
     queryKey: [...USAGE_LOGS_QUERY_KEY, 'batch', filters] as const,
-    queryFn: ({ pageParam }) => fetchUsageLogsPage(filters, pageParam),
+    queryFn: ({ pageParam, signal }) =>
+      fetchUsageLogsPage(filters, pageParam, signal),
     initialPageParam: null as UsageLogCursor | null,
     getNextPageParam: (last) =>
       last.hasMore && last.nextCursor ? last.nextCursor : undefined,
