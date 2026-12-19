@@ -217,6 +217,76 @@ fn openai_responses_parses_ws_envelope_generate_false_encrypted_reasoning_and_na
 }
 
 #[test]
+fn responses_stream_item_ids_are_unique_across_requests_and_stable_within_each_stream() {
+    let encode = |text: &str| {
+        let mut encoder = OpenAiResponsesStreamEncoder::new_sse();
+        let mut out = BytesMut::new();
+        for event in [
+            FlatStreamEvent::MessageStart {
+                message_id: String::new(),
+                model: "gpt-5.2-codex".into(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: text.into(),
+                phase: None,
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+                safeguard_results: None,
+            },
+        ] {
+            encoder.encode(event, &mut out).unwrap();
+        }
+        let events: Vec<Value> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        let event = |kind: &str| events.iter().find(|e| e["type"] == kind).unwrap();
+        let id = event("response.output_item.added")["item"]["id"]
+            .as_str()
+            .unwrap();
+        assert!(id.starts_with("msg_"));
+        assert_eq!(event("response.output_text.delta")["item_id"], id);
+        assert_eq!(event("response.output_text.done")["item_id"], id);
+        assert_eq!(event("response.output_item.done")["item"]["id"], id);
+        let response = &event("response.completed")["response"];
+        assert_eq!(response["output"][0]["id"], id);
+        assert_eq!(response["id"], event("response.created")["response"]["id"]);
+        (id.to_owned(), response["id"].clone())
+    };
+    let (first_item, first_response) = encode("first");
+    let (second_item, second_response) = encode("second");
+    assert_ne!(first_item, second_item);
+    assert_ne!(first_response, second_response);
+}
+
+#[test]
+fn responses_json_item_ids_are_unique_across_requests() {
+    let render = |text: &str| {
+        let response = CollectedFlatResponse {
+            model: "gpt-5.2-codex".into(),
+            message_id: "resp_upstream".into(),
+            blocks: vec![FlatBlock::Text {
+                text: text.into(),
+                signature: None,
+                phase: None,
+            }],
+            ..Default::default()
+        };
+        let rendered = OpenAiResponsesResponseRenderer.render(&response).unwrap();
+        let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(body["id"], "resp_upstream");
+        body["output"][0]["id"].as_str().unwrap().to_owned()
+    };
+    assert_ne!(render("first"), render("second"));
+}
+
+#[test]
 fn openai_responses_sse_and_ws_encoders_monotonic_seq_assembled_completed_and_zero_done_frames() {
     let events = vec![
         FlatStreamEvent::MessageStart {

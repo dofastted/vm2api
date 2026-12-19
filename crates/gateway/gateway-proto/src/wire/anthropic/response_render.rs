@@ -1,7 +1,8 @@
 //! Anthropic SSE stream encoder (`AnthropicStreamEncoder`) and collected non-streaming
 //! renderer (`AnthropicResponseRenderer`).
 
-use super::{record_anthropic_signature_owner, synth_prefixed_id};
+use super::record_anthropic_signature_owner;
+use crate::wire::ResponseIds;
 use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::{ClientResponseRenderer, ClientStreamEncoder, RenderedClientResponse, WireError};
 use bytes::{Bytes, BytesMut};
@@ -51,6 +52,7 @@ fn is_anthropic_citation(value: &Value) -> bool {
 
 #[derive(Debug, Default)]
 pub struct AnthropicStreamEncoder {
+    ids: ResponseIds,
     cc_echo: Option<crate::cc_identity::CcMessageEcho>,
     use_noop_delta_keepalive: bool,
     message_id: String,
@@ -179,7 +181,7 @@ impl AnthropicStreamEncoder {
                 format!("msg_{}", self.message_id)
             }
         } else {
-            synth_prefixed_id("msg_", &self.model, u64::from(self.next_client_index))
+            self.ids.synth("msg_", 0)
         }
     }
 
@@ -419,7 +421,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
             FlatStreamEvent::MessageStart {
                 message_id, model, ..
             } => {
-                if !message_id.is_empty() {
+                if !self.started_message && !message_id.trim().is_empty() {
                     self.message_id = message_id;
                 }
                 if !model.is_empty() {
@@ -735,7 +737,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 let c_idx = self.next_client_index;
                 self.next_client_index += 1;
                 let id = if call_id.trim().is_empty() {
-                    synth_prefixed_id("toolu_", &name, u64::from(c_idx))
+                    self.ids.synth("toolu_", c_idx as usize)
                 } else {
                     call_id
                 };
@@ -1063,8 +1065,9 @@ impl AnthropicResponseRenderer {
         response: &CollectedFlatResponse,
         service_tier: Option<&str>,
     ) -> Result<RenderedClientResponse, WireError> {
-        let id = if response.message_id.is_empty() {
-            synth_prefixed_id("msg_", &response.model, response.blocks.len() as u64)
+        let ids = ResponseIds::default();
+        let id = if response.message_id.trim().is_empty() {
+            ids.synth("msg_", 0)
         } else if response.message_id.starts_with("msg_") {
             response.message_id.clone()
         } else {
@@ -1237,7 +1240,7 @@ impl AnthropicResponseRenderer {
                     }
                     has_tool_use = true;
                     let tool_id = if call_id.trim().is_empty() {
-                        synth_prefixed_id("toolu_", name, idx as u64)
+                        ids.synth("toolu_", idx)
                     } else {
                         call_id.clone()
                     };
