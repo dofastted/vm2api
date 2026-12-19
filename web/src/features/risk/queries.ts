@@ -1,4 +1,4 @@
-import { queryOptions } from '@tanstack/react-query'
+import { keepPreviousData, queryOptions } from '@tanstack/react-query'
 import type {
   AggregatedRiskLogsResponse,
   AggregatedRiskSource,
@@ -163,6 +163,7 @@ export function aggregatedRiskLogsQueryOptions(params: {
         `/api/panel/risk/aggregated-logs?${qs}`
       )
     },
+    placeholderData: keepPreviousData,
     ...LIVE,
   })
 }
