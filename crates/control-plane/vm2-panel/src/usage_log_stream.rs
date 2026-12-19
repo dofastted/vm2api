@@ -50,6 +50,15 @@ const DEFAULT_PENDING_MAX_ENTRIES: usize = 4_096;
 const DEFAULT_PENDING_MAX_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_INFLIGHT_TRACKER_MAX_ENTRIES: usize = 8_192;
 const DEFAULT_INFLIGHT_TRACKER_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Default safety cap on lightweight evicted-active tombstones (`request_id -> first_seq`)
+/// before triggering a coalesced epoch reset.
+pub const DEFAULT_EVICTED_ACTIVE_MAX_TOMBSTONES: usize = 65_536;
+/// Default per-SSE-connection cap on distinct learned `(alias, scope)` session pairs.
+/// Normal sessions correlate 1-to-1 or 1-to-few; 1,024 leaves generous headroom while keeping
+/// long-lived SSE memory strictly bounded.
+pub const DEFAULT_SESSION_ALIAS_MAX_ENTRIES: usize = 1_024;
+/// Default per-SSE-connection byte cap on learned session aliases (`clients` + `outbound`).
+pub const DEFAULT_SESSION_ALIAS_MAX_BYTES: usize = 256 * 1024;
 
 /// Tuning parameters for [`UsageLogStreamHub`].
 #[derive(Clone, Debug)]
@@ -71,6 +80,9 @@ pub struct UsageLogStreamConfig {
     pub pending_max_bytes: usize,
     pub inflight_tracker_max_entries: usize,
     pub inflight_tracker_max_bytes: usize,
+    pub evicted_active_max_tombstones: usize,
+    pub session_alias_max_entries: usize,
+    pub session_alias_max_bytes: usize,
 }
 
 impl Default for UsageLogStreamConfig {
@@ -93,6 +105,9 @@ impl Default for UsageLogStreamConfig {
             pending_max_bytes: DEFAULT_PENDING_MAX_BYTES,
             inflight_tracker_max_entries: DEFAULT_INFLIGHT_TRACKER_MAX_ENTRIES,
             inflight_tracker_max_bytes: DEFAULT_INFLIGHT_TRACKER_MAX_BYTES,
+            evicted_active_max_tombstones: DEFAULT_EVICTED_ACTIVE_MAX_TOMBSTONES,
+            session_alias_max_entries: DEFAULT_SESSION_ALIAS_MAX_ENTRIES,
+            session_alias_max_bytes: DEFAULT_SESSION_ALIAS_MAX_BYTES,
         }
     }
 }
@@ -110,6 +125,7 @@ pub struct UsageLogStreamMetrics {
     pub dropped_slow_consumers: AtomicU64,
     pub lagged_disconnects: AtomicU64,
     pub send_timeout_disconnects: AtomicU64,
+    pub session_alias_overflows: AtomicU64,
     pub conflict_409: AtomicU64,
     pub reconnects: AtomicU64,
     pub redis_reconnects: AtomicU64,
@@ -137,6 +153,7 @@ impl UsageLogStreamMetrics {
             "dropped_slow_consumers": self.dropped_slow_consumers.load(Ordering::Relaxed),
             "lagged_disconnects": self.lagged_disconnects.load(Ordering::Relaxed),
             "send_timeout_disconnects": self.send_timeout_disconnects.load(Ordering::Relaxed),
+            "session_alias_overflows": self.session_alias_overflows.load(Ordering::Relaxed),
             "conflict_409": self.conflict_409.load(Ordering::Relaxed),
             "reconnects": self.reconnects.load(Ordering::Relaxed),
             "redis_reconnects": self.redis_reconnects.load(Ordering::Relaxed),
@@ -298,6 +315,8 @@ pub fn usage_logs_stream_after(search: &str, last_event_id: &str) -> Option<Stri
 pub struct CompiledStreamFilter {
     pub owner_user_id: Option<String>,
     built: Built,
+    session_alias_max_entries: usize,
+    session_alias_max_bytes: usize,
 }
 
 /// How [`CompiledStreamFilter::matches`] evaluates `api_key_id` tenant ownership.
@@ -326,23 +345,53 @@ impl CompiledStreamFilter {
 
     /// Compile `filters` with a pre-resolved tenant-scoped [`SessionFilter`] (matching
     /// `handlers/logs.rs::session_context` so SSE and `GET /api/panel/usage-logs` share identical
-    /// dual-side session correlation).
+    /// dual-side session correlation) using default SSE alias caps.
     pub fn compile_with_sessions(
         fl: &Map<String, Value>,
         default_muted: &[String],
         sessions: &SessionFilter,
+    ) -> Self {
+        Self::compile_with_sessions_and_limits(
+            fl,
+            default_muted,
+            sessions,
+            DEFAULT_SESSION_ALIAS_MAX_ENTRIES,
+            DEFAULT_SESSION_ALIAS_MAX_BYTES,
+        )
+    }
+
+    /// Compile `filters` with a pre-resolved [`SessionFilter`] and explicit per-connection
+    /// session alias entry/byte caps.
+    pub fn compile_with_sessions_and_limits(
+        fl: &Map<String, Value>,
+        default_muted: &[String],
+        sessions: &SessionFilter,
+        session_alias_max_entries: usize,
+        session_alias_max_bytes: usize,
     ) -> Self {
         let built = build_filter(fl, default_muted, false, sessions);
         let owner_user_id = built.owner_user_id().map(str::to_owned);
         Self {
             owner_user_id,
             built,
+            session_alias_max_entries,
+            session_alias_max_bytes,
         }
     }
 
     /// Whether this filter has an active dual-side session predicate.
     pub fn session_filter_active(&self) -> bool {
         self.built.session_filter_active()
+    }
+
+    /// Current learned `(alias_entries, alias_approx_bytes)` on this stream filter.
+    pub fn session_alias_stats(&self) -> (usize, usize) {
+        self.built.session_alias_stats()
+    }
+
+    /// Configured `(max_entries, max_bytes)` for learned session aliases on this stream filter.
+    pub fn session_alias_limits(&self) -> (usize, usize) {
+        (self.session_alias_max_entries, self.session_alias_max_bytes)
     }
 
     /// Returns `true` when `ev` belongs directly to `self.owner_user_id` via `user_id` or
@@ -353,14 +402,17 @@ impl CompiledStreamFilter {
     }
 
     /// Learn a tenant-scoped `(session_id, outbound_session_id)` alias pair when `ev` belongs to
-    /// the subscriber's owner scope.
+    /// the subscriber's owner scope, strictly respecting per-connection entry and byte caps.
+    /// Returns `false` (without mutating the alias maps) if adding a new pair would exceed limits
+    /// so the caller can fail closed via `snapshot_required` without dropping or leaking rows.
+    #[must_use]
     pub fn learn_session_if_owned(
         &mut self,
         ev: &UsageLogStreamEvent,
         key_owners: KeyOwnerCheck<'_>,
-    ) {
+    ) -> bool {
         if !self.built.session_filter_active() {
-            return;
+            return true;
         }
         let owner = self.owner_user_id.as_deref();
         let owned = self
@@ -377,9 +429,14 @@ impl CompiledStreamFilter {
                     KeyOwnerCheck::FailClosed => false,
                 }
             });
-        if owned {
-            self.built.learn_session(ev.raw_row.as_ref());
+        if !owned {
+            return true;
         }
+        self.built.learn_session_bounded(
+            ev.raw_row.as_ref(),
+            self.session_alias_max_entries,
+            self.session_alias_max_bytes,
+        )
     }
 
     /// Evaluate whether `ev` is visible and matches all filters using `Built::matches_row`.
@@ -481,8 +538,6 @@ impl DedupState {
 /// evicted tombstone (prevents unbounded per-request memory growth while keeping exact
 /// intermediate filter-match reconstruction for normal requests).
 const MAX_VERSIONS_PER_INFLIGHT: usize = 32;
-/// Hard safety cap on lightweight evicted-active tombstones (`request_id -> first_seq`).
-const MAX_EVICTED_ACTIVE_TOMBSTONES: usize = 65_536;
 
 #[derive(Clone)]
 struct TrackedInflight {
@@ -571,12 +626,12 @@ impl RingState {
         self.idle_gap = false;
     }
 
-    fn mark_evicted_active(&mut self, req_id: String, first_seq: u64) {
+    fn mark_evicted_active(&mut self, req_id: String, first_seq: u64, max_tombstones: usize) {
         if let Some(prev) = self.evicted_active_inflight.get_mut(&req_id) {
             *prev = (*prev).min(first_seq);
             return;
         }
-        if self.evicted_active_inflight.len() >= MAX_EVICTED_ACTIVE_TOMBSTONES {
+        if self.evicted_active_inflight.len() >= max_tombstones {
             self.evicted_active_overflowed = true;
             return;
         }
@@ -590,6 +645,7 @@ impl RingState {
         }
         let max_entries = cfg.inflight_tracker_max_entries.max(1);
         let max_bytes = cfg.inflight_tracker_max_bytes.max(1024);
+        let max_tombstones = cfg.evicted_active_max_tombstones.max(1);
         if ev.event.in_flight {
             if self.evicted_active_inflight.contains_key(req_id) {
                 // Already tombstoned as evicted; wait for terminal `!in_flight` to reclaim.
@@ -605,7 +661,7 @@ impl RingState {
                     self.active_inflight_bytes = self
                         .active_inflight_bytes
                         .saturating_sub(dropped.approx_bytes);
-                    self.mark_evicted_active(req_id.clone(), dropped.first_seq);
+                    self.mark_evicted_active(req_id.clone(), dropped.first_seq, max_tombstones);
                 }
                 return;
             }
@@ -628,7 +684,7 @@ impl RingState {
                     self.active_inflight_bytes = self
                         .active_inflight_bytes
                         .saturating_sub(dropped.approx_bytes);
-                    self.mark_evicted_active(dropped_id, dropped.first_seq);
+                    self.mark_evicted_active(dropped_id, dropped.first_seq, max_tombstones);
                 } else {
                     break;
                 }
@@ -987,7 +1043,7 @@ impl UsageLogStreamHub {
     fn reset_epoch_inner(&self, reason: &str, coalesce: bool) -> String {
         let rotated = {
             let mut g = self.ring.lock();
-            if coalesce && g.reset_coalesce_active {
+            if coalesce && g.reset_coalesce_active && !g.evicted_active_overflowed {
                 return g.epoch.clone();
             }
             let next_epoch = generate_epoch();
@@ -1180,33 +1236,46 @@ impl UsageLogStreamHub {
             approx_bytes,
         });
 
-        let published = {
+        let (published, tombstone_overflowed) = {
             let mut g = self.ring.lock();
-            g.reset_coalesce_active = false;
-            g.latest_seq = g.latest_seq.saturating_add(1);
-            let seq = g.latest_seq;
-            let cursor = format!("{}:{seq}", g.epoch);
-            let ev = PublishedLogEvent {
-                cursor,
-                epoch: g.epoch.clone(),
-                seq,
-                published_at_ms: now_ms,
-                event,
-            };
-            g.record_inflight_transition(&ev, &self.cfg);
-            g.total_bytes = g.total_bytes.saturating_add(ev.event.approx_bytes);
-            g.buffer.push_back(ev.clone());
-            g.prune(now_ms, &self.cfg);
-            self.metrics
-                .ring_len
-                .store(g.buffer.len(), Ordering::Relaxed);
-            self.metrics
-                .ring_bytes
-                .store(g.total_bytes, Ordering::Relaxed);
-            // Send while holding `ring` lock so no `subscribe()` can observe a boundary gap or dup.
-            let _ = self.tx.send(BroadcastItem::Event(ev.clone()));
-            ev
+            if g.evicted_active_overflowed {
+                (None, true)
+            } else {
+                g.reset_coalesce_active = false;
+                g.latest_seq = g.latest_seq.saturating_add(1);
+                let seq = g.latest_seq;
+                let cursor = format!("{}:{seq}", g.epoch);
+                let ev = PublishedLogEvent {
+                    cursor,
+                    epoch: g.epoch.clone(),
+                    seq,
+                    published_at_ms: now_ms,
+                    event,
+                };
+                g.record_inflight_transition(&ev, &self.cfg);
+                if g.evicted_active_overflowed {
+                    (None, true)
+                } else {
+                    g.total_bytes = g.total_bytes.saturating_add(ev.event.approx_bytes);
+                    g.buffer.push_back(ev.clone());
+                    g.prune(now_ms, &self.cfg);
+                    self.metrics
+                        .ring_len
+                        .store(g.buffer.len(), Ordering::Relaxed);
+                    self.metrics
+                        .ring_bytes
+                        .store(g.total_bytes, Ordering::Relaxed);
+                    // Send while holding `ring` lock so no `subscribe()` can observe a boundary gap or dup.
+                    let _ = self.tx.send(BroadcastItem::Event(ev.clone()));
+                    (Some(ev), false)
+                }
+            }
         };
+        if tombstone_overflowed {
+            self.reset_epoch_coalesced("inflight_tombstone_overflow");
+            return None;
+        }
+        let published = published?;
 
         self.metrics
             .published_events

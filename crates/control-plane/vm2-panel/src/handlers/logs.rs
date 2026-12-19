@@ -141,10 +141,13 @@ async fn usage_logs_stream(
     let mut ticket = state.streams.register();
     let is_session = auth.kind == AuthKind::Session;
 
+    let alias_max_entries = d.log_stream.config().session_alias_max_entries;
+    let alias_max_bytes = d.log_stream.config().session_alias_max_bytes;
     let initial_sessions = SessionFilter::from_filters(&filters);
     let sessions = if initial_sessions.active() {
         let view = d.store.usage_logs_view(Some(muted.clone()));
-        let sess_fut = session_context(&d, &view, &filters, 0, now);
+        let sess_fut =
+            session_context_bounded(&d, &view, &filters, now, alias_max_entries, alias_max_bytes);
         let sess_res = if is_session {
             tokio::select! {
                 biased;
@@ -158,7 +161,15 @@ async fn usage_logs_stream(
                     if changed.is_err() || !session_still_valid(&state, &auth).await {
                         return crate::auth::missing_credentials();
                     }
-                    session_context(&d, &view, &filters, 0, now).await
+                    session_context_bounded(
+                        &d,
+                        &view,
+                        &filters,
+                        now,
+                        alias_max_entries,
+                        alias_max_bytes,
+                    )
+                    .await
                 }
                 res = sess_fut => res,
             }
@@ -175,13 +186,41 @@ async fn usage_logs_stream(
             }
         };
         match sess_res {
-            Ok((resolved, _, _)) => resolved,
+            Ok(Some(resolved)) => resolved,
+            Ok(None) => {
+                tracing::warn!(
+                    max_entries = alias_max_entries,
+                    max_bytes = alias_max_bytes,
+                    "usage-logs SSE initial session alias cap exceeded; returning snapshot_required"
+                );
+                d.log_stream
+                    .metrics()
+                    .session_alias_overflows
+                    .fetch_add(1, Ordering::Relaxed);
+                d.log_stream
+                    .metrics()
+                    .conflict_409
+                    .fetch_add(1, Ordering::Relaxed);
+                let snap = crate::sse::SnapshotRequired {
+                    message: "session alias limit exceeded during stream initialization".to_owned(),
+                    current_epoch: d.log_stream.current_epoch(),
+                    oldest_seq: 0,
+                    latest_seq: 0,
+                };
+                return json(StatusCode::CONFLICT, &snapshot_required_409_body(&snap));
+            }
             Err(e) => return store_failed(&e),
         }
     } else {
         initial_sessions
     };
-    let mut filter = CompiledStreamFilter::compile_with_sessions(&filters, &muted, &sessions);
+    let mut filter = CompiledStreamFilter::compile_with_sessions_and_limits(
+        &filters,
+        &muted,
+        &sessions,
+        alias_max_entries,
+        alias_max_bytes,
+    );
 
     // Re-evaluate authoritative `api_keys` ownership (for tenant isolation) AND current `keyName`
     // display names (so renamed/deleted keys on replay match `GET /api/panel/usage-logs`) in ONE
@@ -292,7 +331,32 @@ async fn usage_logs_stream(
     };
     if filter.session_filter_active() {
         for ev in sub.prior_inflight.iter().chain(sub.replay.iter()) {
-            filter.learn_session_if_owned(&ev.event, replay_owner_check);
+            if !filter.learn_session_if_owned(&ev.event, replay_owner_check) {
+                let (entries, bytes) = filter.session_alias_stats();
+                let (max_entries, max_bytes) = filter.session_alias_limits();
+                tracing::warn!(
+                    entries,
+                    bytes,
+                    max_entries,
+                    max_bytes,
+                    "usage-logs SSE replay session alias cap exceeded; returning snapshot_required"
+                );
+                d.log_stream
+                    .metrics()
+                    .session_alias_overflows
+                    .fetch_add(1, Ordering::Relaxed);
+                d.log_stream
+                    .metrics()
+                    .conflict_409
+                    .fetch_add(1, Ordering::Relaxed);
+                let snap = crate::sse::SnapshotRequired {
+                    message: "session alias limit exceeded during replay".to_owned(),
+                    current_epoch: d.log_stream.current_epoch(),
+                    oldest_seq: 0,
+                    latest_seq: 0,
+                };
+                return json(StatusCode::CONFLICT, &snapshot_required_409_body(&snap));
+            }
         }
     }
     for prior in &sub.prior_inflight {
@@ -438,8 +502,13 @@ async fn usage_logs_stream(
                     st.last_sent_seq = ev.seq;
                     let matched =
                         match evaluate_live_event_match(&st.usage, &mut st.filter, &ev).await {
-                            Ok(m) => m,
-                            Err(()) => return None,
+                            LiveMatchOutcome::Matched => true,
+                            LiveMatchOutcome::NotMatched => false,
+                            LiveMatchOutcome::SnapshotRequired => {
+                                st.done = true;
+                                return Some((snapshot_required_sse_frame(), st));
+                            }
+                            LiveMatchOutcome::Disconnect => return None,
                         };
                     if matched {
                         if ev.event.in_flight {
@@ -506,11 +575,46 @@ async fn usage_logs_stream(
     )
 }
 
+enum LiveMatchOutcome {
+    Matched,
+    NotMatched,
+    SnapshotRequired,
+    Disconnect,
+}
+
 async fn evaluate_live_event_match(
     usage: &UsageDeps,
     filter: &mut CompiledStreamFilter,
     ev: &crate::usage_log_stream::PublishedLogEvent,
-) -> Result<bool, ()> {
+) -> LiveMatchOutcome {
+    let check_owned_and_match = |usage: &UsageDeps,
+                                 filter: &mut CompiledStreamFilter,
+                                 ev: &crate::usage_log_stream::PublishedLogEvent,
+                                 check: KeyOwnerCheck<'_>| {
+        if !filter.learn_session_if_owned(&ev.event, check) {
+            let (entries, bytes) = filter.session_alias_stats();
+            let (max_entries, max_bytes) = filter.session_alias_limits();
+            tracing::warn!(
+                entries,
+                bytes,
+                max_entries,
+                max_bytes,
+                "usage-logs SSE live session alias cap exceeded; emitting snapshot_required and closing"
+            );
+            usage
+                .log_stream
+                .metrics()
+                .session_alias_overflows
+                .fetch_add(1, Ordering::Relaxed);
+            return LiveMatchOutcome::SnapshotRequired;
+        }
+        if filter.matches(&ev.event, check) {
+            LiveMatchOutcome::Matched
+        } else {
+            LiveMatchOutcome::NotMatched
+        }
+    };
+
     if filter.owner_user_id.is_some()
         && usage.log_stream.needs_key_owner_recheck(&ev.epoch, ev.seq)
         && !filter.is_directly_owned(&ev.event)
@@ -524,21 +628,63 @@ async fn evaluate_live_event_match(
             {
                 Ok(map) => {
                     let check = KeyOwnerCheck::Authoritative(&map);
-                    filter.learn_session_if_owned(&ev.event, check);
-                    return Ok(filter.matches(&ev.event, check));
+                    return check_owned_and_match(usage, filter, ev, check);
                 }
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
                         "usage-logs SSE live key-owner recheck failed; failing closed and disconnecting"
                     );
-                    return Err(());
+                    return LiveMatchOutcome::Disconnect;
                 }
             }
         }
     }
-    filter.learn_session_if_owned(&ev.event, KeyOwnerCheck::PublishTime);
-    Ok(filter.matches(&ev.event, KeyOwnerCheck::PublishTime))
+    check_owned_and_match(usage, filter, ev, KeyOwnerCheck::PublishTime)
+}
+
+async fn session_context_bounded(
+    d: &UsageDeps,
+    view: &UsageLogsView,
+    filters: &Filters,
+    now: i64,
+    max_entries: usize,
+    max_bytes: usize,
+) -> vm2_store::Result<Option<SessionFilter>> {
+    let owner = filters
+        .get("owner_user_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let live = if SessionFilter::from_filters(filters).active() {
+        d.live.list_live_and_recent(usize::MAX, true, now)
+    } else {
+        Vec::new()
+    };
+    let (sessions, keys) = tokio::join!(
+        view.resolve_sessions_bounded(filters, max_entries, max_bytes),
+        async {
+            match owner {
+                Some(o) if !live.is_empty() => crate::handlers::usage_logs::owner_key_ids(d, o)
+                    .await
+                    .into_iter()
+                    .collect(),
+                _ => HashSet::new(),
+            }
+        }
+    );
+    let Some(mut sessions) = sessions? else {
+        return Ok(None);
+    };
+    if sessions.active() {
+        for row in &live {
+            if crate::live_logs::entry_belongs_to_owner(row, owner, &keys)
+                && !sessions.learn_bounded(row, max_entries, max_bytes)
+            {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(sessions))
 }
 
 struct StreamLoopState {
@@ -4888,6 +5034,503 @@ mod stream_tests {
         let _ = admin_client
             .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
             .await;
+    }
+
+    #[tokio::test]
+    async fn r4_p1_sse_session_alias_cap_degrades_with_snapshot_required_without_leak_or_drop() {
+        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+
+        let schema = format!(
+            "usage_logs_r4_p1_{}_{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        );
+        let (admin_client, admin_conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+            .await
+            .expect("connect pg");
+        tokio::spawn(async move {
+            let _ = admin_conn.await;
+        });
+        admin_client
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(scoped_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run migrations");
+
+        let pool = gateway_store::build_pg_pool(&scoped_url, 4).expect("pg pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let c = pool.get().await.expect("conn");
+        c.batch_execute(
+            "INSERT INTO users (id, email, username, password_hash, role, status, created_at, updated_at) VALUES
+                ('u-a', 'alice@example.com', 'alice', 'h', 'user', 'active', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z'),
+                ('u-b', 'bob@example.com',   'bob',   'h', 'user', 'active', '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z');",
+        )
+        .await
+        .expect("seed users");
+
+        let users = Arc::new(MemoryUsers::new());
+        users.upsert(PanelUserRecord {
+            id: "u-a".to_owned(),
+            username: "alice".to_owned(),
+            password_hash: crate::password::hash_password("pass-a"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        users.upsert(PanelUserRecord {
+            id: "u-b".to_owned(),
+            username: "bob".to_owned(),
+            password_hash: crate::password::hash_password("pass-b"),
+            role: "user".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        });
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("VM2API_API_KEY", "test-master-key"),
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+        ]));
+        let usage = Arc::new(UsageDeps::with_stream_config(
+            store,
+            UsageLogStreamConfig::default(),
+        ));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            users,
+            Arc::new(MemorySessions::new()),
+        )
+        .usage(Arc::clone(&usage))
+        .build();
+        let now = state.now();
+        let tok_a = state
+            .sessions
+            .create(
+                "alice",
+                None,
+                NewSession {
+                    role: Some("user".into()),
+                    user_id: Some(json!("u-a")),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await;
+        let names = logview::Names::default();
+
+        let publish_session_row =
+            |req_id: &str, uid: &str, sess_id: &str, out_id: Option<&str>, ts: i64| {
+                let mut raw_obj = json!({
+                    "request_id": req_id,
+                    "user_id": uid,
+                    "owner_user_id": uid,
+                    "session_id": sess_id,
+                    "created_at": "2026-12-19T12:00:00.000Z",
+                    "path": "/v1/messages",
+                    "model": "claude-sonnet-4-6",
+                    "in_flight": true,
+                });
+                if let Some(out) = out_id {
+                    raw_obj["outbound_session_id"] = json!(out);
+                }
+                let raw = crate::live_logs::normalize_live_raw_entry(&raw_obj, ts);
+                let proj = crate::live_logs::live_entry_to_row(&raw, &names, ts, &raw);
+                usage
+                    .log_stream
+                    .publish_event(
+                        req_id.to_owned(),
+                        true,
+                        ts,
+                        format!("live_{req_id}"),
+                        raw,
+                        None,
+                        &proj,
+                        ts,
+                        PublishSource::Inflight,
+                    )
+                    .expect("publish")
+            };
+
+        // 1. Live SSE within default entry cap (1,024 aliases): all owned aliases match,
+        //    foreign-tenant rows never leak and never consume Alice's cap, and reused aliases
+        //    match without false overflow.
+        let res_live = open_stream(
+            &state,
+            "/api/panel/usage-logs/stream?session_id=direct-A",
+            Some(&tok_a),
+            None,
+        )
+        .await;
+        assert_eq!(res_live.status(), StatusCode::OK);
+        let mut body_live = res_live.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_live).await.unwrap().raw,
+            ": connected\n\n"
+        );
+
+        for i in 1..=1_024usize {
+            let req_id = format!("req-a-{i}");
+            let alias = format!("alias-{i}");
+            publish_session_row(&req_id, "u-a", &alias, Some("direct-A"), now + i as i64);
+            let frame = read_sse_frame(&mut body_live)
+                .await
+                .expect("expected log frame within cap");
+            assert_eq!(
+                frame.event.as_deref(),
+                Some("log"),
+                "alias #{i} within cap must emit log frame, got: {frame:?}"
+            );
+            let row: Value = serde_json::from_str(frame.data.as_deref().unwrap()).unwrap();
+            assert_eq!(row["requestId"], req_id);
+        }
+
+        // Foreign tenant event using the same outbound id must neither leak nor burn Alice's cap.
+        publish_session_row(
+            "req-b-poison",
+            "u-b",
+            "bob-poison-alias",
+            Some("direct-A"),
+            now + 2000,
+        );
+        // Foreign tenant event using Alice's learned client alias must NOT leak.
+        publish_session_row("req-b-alias1", "u-b", "alias-1", None, now + 2001);
+        // Alice's event using already-learned `alias-1` must still match (no silent drop, no overflow).
+        publish_session_row("req-a-reused", "u-a", "alias-1", None, now + 2002);
+        let reused_frame = read_sse_frame(&mut body_live)
+            .await
+            .expect("reused alias frame");
+        assert_eq!(reused_frame.event.as_deref(), Some("log"));
+        let reused_row: Value =
+            serde_json::from_str(reused_frame.data.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            reused_row["requestId"], "req-a-reused",
+            "reused alias must match without cross-tenant leak from u-b"
+        );
+
+        // 2. Exceeding entry cap (1,025th distinct alias) MUST emit snapshot_required and close (EOF).
+        publish_session_row(
+            "req-a-1025",
+            "u-a",
+            "alias-1025",
+            Some("direct-A"),
+            now + 2003,
+        );
+        let ovf_frame = read_sse_frame(&mut body_live)
+            .await
+            .expect("snapshot_required frame on entry cap overflow");
+        assert_eq!(
+            ovf_frame.event.as_deref(),
+            Some("snapshot_required"),
+            "exceeding session alias entry cap must degrade via snapshot_required, got: {ovf_frame:?}"
+        );
+        assert_eq!(ovf_frame.id, None);
+        assert_eq!(
+            ovf_frame.data.as_deref(),
+            Some(r#"{"code":"snapshot_required"}"#)
+        );
+        assert!(
+            read_sse_frame(&mut body_live).await.is_none(),
+            "stream must close immediately after snapshot_required on alias overflow"
+        );
+        assert!(
+            usage.log_stream.metrics_snapshot()["session_alias_overflows"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "session_alias_overflows metric must increment"
+        );
+
+        // 3. Exceeding byte cap (256 KiB) with far fewer than 1,024 entries MUST emit snapshot_required & close.
+        let res_bytes = open_stream(
+            &state,
+            "/api/panel/usage-logs/stream?session_id=direct-bytes",
+            Some(&tok_a),
+            None,
+        )
+        .await;
+        assert_eq!(res_bytes.status(), StatusCode::OK);
+        let mut body_bytes = res_bytes.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body_bytes).await.unwrap().raw,
+            ": connected\n\n"
+        );
+        let big_pad = "x".repeat(8 * 1024);
+        let mut saw_byte_snapshot = false;
+        let mut byte_logs_before_overflow = 0usize;
+        for i in 1..=40usize {
+            let req_id = format!("req-big-{i}");
+            let alias = format!("big-{i:04}-{big_pad}");
+            publish_session_row(
+                &req_id,
+                "u-a",
+                &alias,
+                Some("direct-bytes"),
+                now + 3000 + i as i64,
+            );
+            let frame = read_sse_frame(&mut body_bytes)
+                .await
+                .expect("frame during byte cap test");
+            if frame.event.as_deref() == Some("snapshot_required") {
+                assert_eq!(frame.id, None);
+                assert!(
+                    read_sse_frame(&mut body_bytes).await.is_none(),
+                    "stream must close after byte-cap snapshot_required"
+                );
+                saw_byte_snapshot = true;
+                break;
+            }
+            assert_eq!(frame.event.as_deref(), Some("log"));
+            byte_logs_before_overflow += 1;
+        }
+        assert!(
+            saw_byte_snapshot && byte_logs_before_overflow > 0 && byte_logs_before_overflow < 40,
+            "byte cap must trigger snapshot_required well before entry cap (logs={byte_logs_before_overflow})"
+        );
+
+        // 4. Initial PG load exceeding entry cap returns HTTP 409 snapshot_required on SSE,
+        //    while list_batch remains completely unaffected.
+        c.batch_execute(
+            "INSERT INTO usage_logs (id, request_id, created_at, user_id, session_id, outbound_session_id, status, path, model)
+             SELECT 'pg-row-' || g, 'pg-req-' || g, '2026-12-19T12:10:00.000Z', 'u-a', 'pg-alias-' || g, 'direct-pg-full', 200, '/v1/messages', 'claude-sonnet-4-6'
+             FROM generate_series(1, 1025) AS g;",
+        )
+        .await
+        .expect("seed 1025 pg aliases");
+
+        let res_pg_ovf = open_stream(
+            &state,
+            "/api/panel/usage-logs/stream?session_id=direct-pg-full",
+            Some(&tok_a),
+            None,
+        )
+        .await;
+        assert_eq!(
+            res_pg_ovf.status(),
+            StatusCode::CONFLICT,
+            "SSE initial PG alias load exceeding cap must fail closed with HTTP 409 snapshot_required"
+        );
+        let body_409 = res_pg_ovf
+            .into_body()
+            .collect()
+            .await
+            .expect("collect 409")
+            .to_bytes();
+        let v_409: Value = serde_json::from_slice(&body_409).expect("json 409");
+        assert_eq!(v_409, json!({ "ok": false, "code": "snapshot_required" }));
+
+        let mut list_fl = serde_json::Map::new();
+        list_fl.insert("owner_user_id".into(), json!("u-a"));
+        list_fl.insert("session_id".into(), json!("direct-pg-full"));
+        list_fl.insert("limit".into(), json!(10));
+        let page = super::list_batch(&usage, &list_fl)
+            .await
+            .expect("list_batch unaffected by SSE alias cap");
+        assert_eq!(
+            page["logs"].as_array().map(Vec::len),
+            Some(10),
+            "list_batch must retain unbounded session resolution semantics"
+        );
+
+        let _ = admin_client
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn r4_p2_tombstone_overflow_recovers_via_coalesced_epoch_reset() {
+        let h = make_harness(UsageLogStreamConfig {
+            ring_capacity: 16,
+            inflight_tracker_max_entries: 2,
+            ..UsageLogStreamConfig::default()
+        });
+        let now = h.state.now();
+        let epoch1 = h.usage.log_stream.current_epoch();
+
+        // Fill 2 active + 65,536 tombstones (total 65,538 in-flight requests): still below overflow.
+        let tiny_raw = json!({
+            "in_flight": true,
+            "path": "/v1/messages",
+            "model": "claude-sonnet-4-6"
+        });
+        let tiny_proj = json!({
+            "in_flight": true,
+            "inFlight": true,
+            "model": "claude-sonnet-4-6"
+        });
+        for i in 1..=65_538u64 {
+            h.usage
+                .log_stream
+                .publish_event(
+                    format!("req-tomb-{i}"),
+                    true,
+                    now + i as i64,
+                    format!("live_req-tomb-{i}"),
+                    tiny_raw.clone(),
+                    None,
+                    &tiny_proj,
+                    now + i as i64,
+                    PublishSource::Inflight,
+                )
+                .expect("publish inflight before tombstone overflow");
+        }
+        assert_eq!(h.usage.log_stream.current_epoch(), epoch1);
+        assert_eq!(
+            h.usage
+                .log_stream
+                .metrics()
+                .epoch_resets
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Attach a live subscriber right before the 65,539th request triggers tombstone overflow.
+        let mut sub_before = h
+            .usage
+            .log_stream
+            .subscribe(None, now + 70_000)
+            .expect("subscribe before overflow");
+
+        // 65,539th in-flight request overflows MAX_EVICTED_ACTIVE_TOMBSTONES (65,536).
+        let _ = h.usage.log_stream.publish_event(
+            "req-tomb-65539".to_owned(),
+            true,
+            now + 70_001,
+            "live_req-tomb-65539".to_owned(),
+            tiny_raw.clone(),
+            None,
+            &tiny_proj,
+            now + 70_001,
+            PublishSource::Inflight,
+        );
+
+        let epoch2 = h.usage.log_stream.current_epoch();
+        assert_ne!(
+            epoch2, epoch1,
+            "tombstone overflow must rotate epoch via reset_epoch_coalesced instead of sticking in permanent 409"
+        );
+        assert_eq!(
+            h.usage
+                .log_stream
+                .metrics()
+                .epoch_resets
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "tombstone overflow must trigger a single coalesced epoch reset"
+        );
+        let sig = sub_before
+            .rx
+            .try_recv()
+            .expect("live subscriber must receive SnapshotRequired on tombstone overflow");
+        assert!(
+            matches!(
+                sig,
+                crate::usage_log_stream::BroadcastItem::SnapshotRequired
+            ),
+            "expected BroadcastItem::SnapshotRequired, got: {sig:?}"
+        );
+
+        // Old epoch1 cursor MUST return 409 Conflict.
+        let res_old = open_stream(
+            &h.state,
+            &format!("/api/panel/usage-logs/stream?after={epoch1}:65538"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(res_old.status(), StatusCode::CONFLICT);
+
+        // Finish requests and publish > ring_capacity terminal events in the new epoch2.
+        let mut prev_cursor = String::new();
+        let mut last_cursor = String::new();
+        for i in 1..=20u64 {
+            let raw = ec::enrich_log_row(&json!({
+                "id": format!("row-rec-{i}"),
+                "request_id": format!("req-tomb-{i}"),
+                "created_at": "2026-12-19T12:20:00.000Z",
+                "path": "/v1/messages",
+                "model": "claude-sonnet-4-6",
+                "status": 200,
+            }));
+            let mut proj =
+                logview::to_usage_log_row(&raw, &logview::Names::default(), vec![], &[], &[]);
+            proj["in_flight"] = json!(false);
+            proj["inFlight"] = json!(false);
+            let ev = h
+                .usage
+                .log_stream
+                .publish_event(
+                    format!("req-tomb-{i}"),
+                    false,
+                    now + 80_000 + i as i64,
+                    format!("row-rec-{i}"),
+                    raw,
+                    None,
+                    &proj,
+                    now + 80_000 + i as i64,
+                    PublishSource::Committed,
+                )
+                .expect("publish terminal in epoch2");
+            assert_eq!(ev.epoch, epoch2);
+            if i == 19 {
+                prev_cursor = ev.cursor.clone();
+            } else if i == 20 {
+                last_cursor = ev.cursor.clone();
+            }
+        }
+
+        // New cursor in epoch2 MUST resume cleanly with HTTP 200 OK!
+        let res_ok = open_stream(
+            &h.state,
+            &format!("/api/panel/usage-logs/stream?after={prev_cursor}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            res_ok.status(),
+            StatusCode::OK,
+            "new cursor after tombstone-overflow epoch reset must resume with 200 OK"
+        );
+        let mut body = res_ok.into_body();
+        assert_eq!(
+            read_sse_frame(&mut body).await.unwrap().raw,
+            ": connected\n\n"
+        );
+        let f_last = read_sse_frame(&mut body)
+            .await
+            .expect("epoch2 replay frame");
+        assert_eq!(f_last.event.as_deref(), Some("log"));
+        assert_eq!(f_last.id.as_deref(), Some(last_cursor.as_str()));
     }
 }
 

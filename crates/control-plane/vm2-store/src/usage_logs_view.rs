@@ -160,11 +160,30 @@ fn session_scope(row: &Value) -> String {
 
 type ScopedIds = HashMap<String, HashSet<String>>;
 
+const SESSION_ALIAS_KEY_OVERHEAD_BYTES: usize = 64;
+const SESSION_ALIAS_SCOPE_OVERHEAD_BYTES: usize = 32;
+
+fn alias_insert_delta(map: &ScopedIds, alias: &str, scope: &str) -> (usize, usize) {
+    match map.get(alias) {
+        Some(scopes) if scopes.contains(scope) => (0, 0),
+        Some(_) => (1, scope.len() + SESSION_ALIAS_SCOPE_OVERHEAD_BYTES),
+        None => (
+            1,
+            alias.len()
+                + SESSION_ALIAS_KEY_OVERHEAD_BYTES
+                + scope.len()
+                + SESSION_ALIAS_SCOPE_OVERHEAD_BYTES,
+        ),
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SessionFilter {
     direct: HashSet<String>,
     clients: ScopedIds,
     outbound: ScopedIds,
+    alias_entries: usize,
+    alias_bytes: usize,
 }
 
 impl SessionFilter {
@@ -184,6 +203,61 @@ impl SessionFilter {
         !self.direct.is_empty()
     }
 
+    /// Number of distinct learned `(alias, scope)` pairs across `clients` and `outbound`.
+    pub fn alias_entry_count(&self) -> usize {
+        self.alias_entries
+    }
+
+    /// Approximate memory footprint in bytes of learned aliases across `clients` and `outbound`.
+    pub fn alias_approx_bytes(&self) -> usize {
+        self.alias_bytes
+    }
+
+    /// Whether current learned aliases fit within `(max_entries, max_bytes)`.
+    pub fn within_alias_limits(&self, max_entries: usize, max_bytes: usize) -> bool {
+        self.alias_entries <= max_entries && self.alias_bytes <= max_bytes
+    }
+
+    fn insert_alias_unchecked(&mut self, is_client: bool, alias: &str, scope: &str) {
+        let map = if is_client {
+            &mut self.clients
+        } else {
+            &mut self.outbound
+        };
+        let (de, db) = alias_insert_delta(map, alias, scope);
+        if de > 0 {
+            map.entry(alias.into()).or_default().insert(scope.into());
+            self.alias_entries = self.alias_entries.saturating_add(de);
+            self.alias_bytes = self.alias_bytes.saturating_add(db);
+        }
+    }
+
+    fn insert_alias_bounded(
+        &mut self,
+        is_client: bool,
+        alias: &str,
+        scope: &str,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> bool {
+        let map = if is_client {
+            &self.clients
+        } else {
+            &self.outbound
+        };
+        let (de, db) = alias_insert_delta(map, alias, scope);
+        if de == 0 {
+            return true;
+        }
+        if self.alias_entries.saturating_add(de) > max_entries
+            || self.alias_bytes.saturating_add(db) > max_bytes
+        {
+            return false;
+        }
+        self.insert_alias_unchecked(is_client, alias, scope);
+        true
+    }
+
     // Only explicit filter ids can introduce an alias. In particular, a client-supplied
     // comma or a collision between the two namespaces cannot introduce another hop.
     pub fn learn(&mut self, row: &Value) {
@@ -199,18 +273,70 @@ impl SessionFilter {
         {
             return;
         }
-        if self.direct.contains(out) {
-            self.clients
-                .entry(client.into())
-                .or_default()
-                .insert(session_scope(row));
+        let add_client = self.direct.contains(out);
+        let add_out = self.direct.contains(client);
+        if !add_client && !add_out {
+            return;
         }
-        if self.direct.contains(client) {
-            self.outbound
-                .entry(out.into())
-                .or_default()
-                .insert(session_scope(row));
+        let scope = session_scope(row);
+        if add_client {
+            self.insert_alias_unchecked(true, client, &scope);
         }
+        if add_out {
+            self.insert_alias_unchecked(false, out, &scope);
+        }
+    }
+
+    /// Bounded variant of [`Self::learn`] for long-lived SSE connections.
+    /// Returns `true` if within `(max_entries, max_bytes)` (including when no new alias pair
+    /// needed to be inserted), or `false` without mutating the map when inserting a new pair
+    /// would exceed either cap.
+    pub fn learn_bounded(&mut self, row: &Value, max_entries: usize, max_bytes: usize) -> bool {
+        let (Some(client), Some(out)) = (
+            client_id(row),
+            row.get("outbound_session_id").and_then(Value::as_str),
+        ) else {
+            return true;
+        };
+        if client == out
+            || matches!(client.trim(), "" | "第三方")
+            || matches!(out.trim(), "" | "第三方")
+        {
+            return true;
+        }
+        let add_client = self.direct.contains(out);
+        let add_out = self.direct.contains(client);
+        if !add_client && !add_out {
+            return true;
+        }
+        let scope = session_scope(row);
+        let (ce, cb) = if add_client {
+            alias_insert_delta(&self.clients, client, &scope)
+        } else {
+            (0, 0)
+        };
+        let (oe, ob) = if add_out {
+            alias_insert_delta(&self.outbound, out, &scope)
+        } else {
+            (0, 0)
+        };
+        let total_de = ce.saturating_add(oe);
+        let total_db = cb.saturating_add(ob);
+        if total_de == 0 {
+            return true;
+        }
+        if self.alias_entries.saturating_add(total_de) > max_entries
+            || self.alias_bytes.saturating_add(total_db) > max_bytes
+        {
+            return false;
+        }
+        if add_client {
+            self.insert_alias_unchecked(true, client, &scope);
+        }
+        if add_out {
+            self.insert_alias_unchecked(false, out, &scope);
+        }
+        true
     }
 
     pub fn matches(&self, row: &Value) -> bool {
@@ -702,6 +828,35 @@ impl Built {
         self.spec.sessions.learn(row);
     }
 
+    /// Bounded variant of [`Self::learn_session`] for long-lived SSE connections.
+    /// Returns `false` without mutating the alias maps if inserting a new pair would exceed
+    /// `max_entries` or `max_bytes`.
+    pub fn learn_session_bounded(
+        &mut self,
+        row: &Value,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> bool {
+        self.spec
+            .sessions
+            .learn_bounded(row, max_entries, max_bytes)
+    }
+
+    /// Current learned `(alias_entries, alias_approx_bytes)` for this filter.
+    pub fn session_alias_stats(&self) -> (usize, usize) {
+        (
+            self.spec.sessions.alias_entry_count(),
+            self.spec.sessions.alias_approx_bytes(),
+        )
+    }
+
+    /// Whether currently loaded session aliases fit within `(max_entries, max_bytes)`.
+    pub fn session_within_limits(&self, max_entries: usize, max_bytes: usize) -> bool {
+        self.spec
+            .sessions
+            .within_alias_limits(max_entries, max_bytes)
+    }
+
     /// Evaluate every SQL WHERE clause + [`Self::keep`] in-memory against an enriched raw row,
     /// matching [`UsageLogsView::list_batch`] semantics 1-for-1 (including 2xx-with-error_code,
     /// PostgreSQL `LIKE` wildcards, `risk_events`, and muted classes).
@@ -1124,6 +1279,74 @@ impl UsageLogsView {
             }
         }
         Ok(sessions)
+    }
+
+    /// Bounded variant of [`Self::resolve_sessions`] for long-lived SSE connections.
+    /// Limits PG result rows to `max_entries + 1` distinct `(scope, side, alias)` entries and
+    /// enforces both `max_entries` and `max_bytes`. Returns `Ok(None)` on overflow so the SSE
+    /// path can fail closed with `snapshot_required` without impacting list API semantics.
+    pub async fn resolve_sessions_bounded(
+        &self,
+        fl: &Filters,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Result<Option<SessionFilter>> {
+        let mut sessions = SessionFilter::from_filters(fl);
+        if !sessions.active() {
+            return Ok(Some(sessions));
+        }
+        let direct_ids: Vec<String> = sessions.direct.iter().cloned().collect();
+        let owner = fl
+            .get("owner_user_id")
+            .filter(|v| truthy(v))
+            .map(|v| js_trim(&to_js_string(v)).to_string())
+            .unwrap_or_default();
+        let limit = max_entries.saturating_add(1).min(i64::MAX as usize) as i64;
+        let (owner_pred, limit_param, params): (String, &str, Vec<&(dyn ToSql + Sync)>) = if owner
+            .is_empty()
+        {
+            (String::new(), "$2", vec![&direct_ids, &limit])
+        } else {
+            (
+                    "(user_id = $2 OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = $2 AND deleted_at IS NULL) OR vm_owner_user_id = $2) AND "
+                        .to_owned(),
+                    "$3",
+                    vec![&direct_ids, &owner, &limit],
+                )
+        };
+        let sql = format!(
+            "SELECT scope, side, alias FROM ( \
+                SELECT {SESSION_SCOPE_SQL} AS scope, 'c'::text AS side, session_id AS alias \
+                FROM usage_logs \
+                WHERE {owner_pred}outbound_session_id = ANY($1::text[]) \
+                  AND session_id IS NOT NULL AND outbound_session_id IS NOT NULL \
+                  AND session_id <> outbound_session_id \
+                  AND BTRIM(session_id, E' \\t\\r\\n') NOT IN ('', '第三方') \
+                  AND BTRIM(outbound_session_id, E' \\t\\r\\n') NOT IN ('', '第三方') \
+                UNION \
+                SELECT {SESSION_SCOPE_SQL} AS scope, 'o'::text AS side, outbound_session_id AS alias \
+                FROM usage_logs \
+                WHERE {owner_pred}session_id = ANY($1::text[]) \
+                  AND session_id IS NOT NULL AND outbound_session_id IS NOT NULL \
+                  AND session_id <> outbound_session_id \
+                  AND BTRIM(session_id, E' \\t\\r\\n') NOT IN ('', '第三方') \
+                  AND BTRIM(outbound_session_id, E' \\t\\r\\n') NOT IN ('', '第三方') \
+            ) AS s \
+            LIMIT {limit_param}"
+        );
+        let c = self.store.db().heavy().await?;
+        for row in c.query(&sql, &params).await? {
+            let scope: String = row.get(0);
+            let side: String = row.get(1);
+            let alias: String = row.get(2);
+            if matches!(alias.trim(), "" | "第三方") {
+                continue;
+            }
+            if !sessions.insert_alias_bounded(side == "c", &alias, &scope, max_entries, max_bytes) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(sessions))
     }
 
     pub async fn list_batch(&self, fl: &Filters) -> Result<RawPage> {
@@ -1787,5 +2010,64 @@ mod tests {
                 .batch_execute(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
                 .await;
         }
+    }
+
+    #[test]
+    fn r4_p1_session_filter_learn_bounded_enforces_entries_and_bytes_without_changing_unbounded_learn()
+     {
+        let mut fl = Filters::new();
+        fl.insert("session_id".into(), Value::String("direct-1".into()));
+
+        // Bounded learning enforces entry cap atomically and allows idempotent re-learning.
+        let mut bounded = SessionFilter::from_filters(&fl);
+        assert!(bounded.learn_bounded(
+            &serde_json::json!({ "user_id": "u1", "session_id": "c1", "outbound_session_id": "direct-1" }),
+            2,
+            1024
+        ));
+        assert!(bounded.learn_bounded(
+            &serde_json::json!({ "user_id": "u1", "session_id": "c2", "outbound_session_id": "direct-1" }),
+            2,
+            1024
+        ));
+        assert_eq!(bounded.alias_entry_count(), 2);
+        // Existing alias pair does not consume additional budget.
+        assert!(bounded.learn_bounded(
+            &serde_json::json!({ "user_id": "u1", "session_id": "c1", "outbound_session_id": "direct-1" }),
+            2,
+            1024
+        ));
+        // 3rd distinct alias exceeds entry cap and must NOT mutate the map.
+        assert!(!bounded.learn_bounded(
+            &serde_json::json!({ "user_id": "u1", "session_id": "c3", "outbound_session_id": "direct-1" }),
+            2,
+            1024
+        ));
+        assert_eq!(bounded.alias_entry_count(), 2);
+        assert!(bounded.matches(&serde_json::json!({ "user_id": "u1", "session_id": "c1" })));
+        assert!(!bounded.matches(&serde_json::json!({ "user_id": "u1", "session_id": "c3" })));
+
+        // Byte cap rejects oversized alias even when entry count is far below max_entries.
+        let mut byte_bounded = SessionFilter::from_filters(&fl);
+        let big = "a".repeat(512);
+        assert!(!byte_bounded.learn_bounded(
+            &serde_json::json!({ "user_id": "u1", "session_id": big, "outbound_session_id": "direct-1" }),
+            100,
+            256
+        ));
+        assert_eq!(byte_bounded.alias_entry_count(), 0);
+        assert_eq!(byte_bounded.alias_approx_bytes(), 0);
+
+        // Unbounded `learn` (used by list API) remains unrestricted.
+        let mut list_filter = SessionFilter::from_filters(&fl);
+        for i in 0..20 {
+            list_filter.learn(&serde_json::json!({
+                "user_id": "u1",
+                "session_id": format!("c-{i}"),
+                "outbound_session_id": "direct-1"
+            }));
+        }
+        assert_eq!(list_filter.alias_entry_count(), 20);
+        assert!(list_filter.matches(&serde_json::json!({ "user_id": "u1", "session_id": "c-19" })));
     }
 }
