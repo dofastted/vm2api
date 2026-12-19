@@ -44,7 +44,7 @@ use vm2_store::jscompat_local::{
     iso_from_ms, js_trim, json_stringify, math_round, number_value, parse_date_ms,
     string_to_number, to_js_string, to_number, truthy, utf16_prefix,
 };
-use vm2_store::usage_logs_view::{build_filter_with, error_pred};
+use vm2_store::usage_logs_view::{SessionFilter, build_filter, error_pred};
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
@@ -1030,6 +1030,7 @@ async fn enrich_export_rows(d: &UsageDeps, items: Vec<Value>) -> Result<Vec<Valu
 
 /// One export plan: count, then pages of `SELECT *` that are encoded and streamed.
 struct ExportPlan {
+    sessions: SessionFilter,
     sql_base: String,
     where_params: Vec<Value>,
     keep_in_rust: bool,
@@ -1176,7 +1177,11 @@ async fn plan_export(d: &UsageDeps, filters: &Map<String, Value>) -> Result<Expo
             _ => EXPORT_LIMIT_DEFAULT,
         }
     };
-    let b = build_filter_with(filters, &d.muted(), false);
+    let view = d.store.usage_logs_view(Some(d.muted()));
+    let (sessions, _, _) = super::logs::session_context(d, &view, filters, 0, d.store.now_ms())
+        .await
+        .map_err(|e| e.to_string())?;
+    let b = build_filter(filters, &d.muted(), false, &sessions);
     let cond = b.where_sql();
     let keep_in_rust = b.has_keep() && !b.sql_only_summary();
     let where_params = filter_params(filters, &d.muted());
@@ -1191,6 +1196,7 @@ async fn plan_export(d: &UsageDeps, filters: &Map<String, Value>) -> Result<Expo
             .map_err(|e| e.to_string())?;
         let total = num(row_json(&total).get("c")) as i64;
         return Ok(ExportPlan {
+            sessions,
             sql_base: format!("SELECT * FROM usage_logs {cond}"),
             where_params,
             keep_in_rust,
@@ -1204,7 +1210,7 @@ async fn plan_export(d: &UsageDeps, filters: &Map<String, Value>) -> Result<Expo
     let mut scanned = 0i64;
     let mut cursor: Option<(String, String)> = None;
     loop {
-        let mut bb = build_filter_with(filters, &d.muted(), false);
+        let mut bb = build_filter(filters, &d.muted(), false, &sessions);
         if let Some((ts, id)) = &cursor {
             let pt = bb.bind(ts.clone());
             let pi = bb.bind(id.clone());
@@ -1239,6 +1245,7 @@ async fn plan_export(d: &UsageDeps, filters: &Map<String, Value>) -> Result<Expo
         cursor = last;
     }
     Ok(ExportPlan {
+        sessions,
         sql_base: String::new(),
         where_params,
         keep_in_rust,
@@ -1266,7 +1273,7 @@ async fn stream_export_rows(
         .cloned()
         .unwrap_or_default();
     let muted = d.muted();
-    let keep_b = build_filter_with(&filters, &muted, false);
+    let keep_b = build_filter(&filters, &muted, false, &plan.sessions);
     let mut sent = 0i64;
     let mut scanned = 0i64;
     let mut cursor: Option<(String, String)> = None;
@@ -1275,7 +1282,7 @@ async fn stream_export_rows(
         if sent >= plan.limit || (plan.keep_in_rust && scanned >= EXPORT_SCAN_CAP) {
             break;
         }
-        let mut bb = build_filter_with(&filters, &muted, false);
+        let mut bb = build_filter(&filters, &muted, false, &plan.sessions);
         if let Some((ts, id)) = &cursor {
             let pt = bb.bind(ts.clone());
             let pi = bb.bind(id.clone());

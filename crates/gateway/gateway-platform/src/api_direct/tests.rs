@@ -1962,6 +1962,26 @@ fn batch_d_outbound_governance_json_object_xhigh_tool_schema_and_forced_choice()
 }
 
 #[test]
+fn direct_chat_decode_render_distinguishes_idless_parallel_calls() {
+    use gateway_proto::wire::{
+        ClientResponseRenderer, openai_responses::OpenAiResponsesResponseRenderer,
+    };
+
+    let response = OpenAiChatUpstreamEventDecoder::new().decode_json(&json!({
+        "id": "chatcmpl_real", "choices": [{"finish_reason":"tool_calls","message":{"tool_calls":[
+            {"function":{"name":"read"}}, {"function":{"name":"read"}},
+            {"id":"call_original","function":{"name":"read"}}
+        ]}}]
+    })).unwrap();
+    let rendered = OpenAiResponsesResponseRenderer.render(&response).unwrap();
+    let body: Value = serde_json::from_slice(&rendered.body).unwrap();
+    let calls = &body["output"];
+    assert_eq!(body["id"], "resp_chatcmpl_real");
+    assert_ne!(calls[0]["call_id"], calls[1]["call_id"]);
+    assert_eq!(calls[2]["call_id"], "call_original");
+}
+
+#[test]
 fn any_upstream_decoder_decode_json_preserves_nonstreaming_parity() {
     // Chat: thinking / text / tool calls use distinct indices; Gemini OpenAI-compat
     // `extra_content.google.thought_signature` survives (mock signatures dropped).

@@ -1742,7 +1742,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             let full_namespaced_tools =
                 collect_response_namespaced_tools(&stream_namespaced_tools, &collected);
             prev_store.record_turn(
-                collected.message_id,
+                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
                 base_dirs,
                 full_items,
                 base_tools,

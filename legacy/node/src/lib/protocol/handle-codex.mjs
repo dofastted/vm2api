@@ -1357,17 +1357,6 @@ export async function handleCodexProtocol({
       logBag.usage_account_id = codexIdent.usageAccountId
       if (codexIdent.email) logBag.email = codexIdent.email
       const liveRequestId = res?._kinRequestId || req?._kinRequestId || null
-      emitCodexLivePhase({
-        requestLog: effectiveRequestLog,
-        requestId: liveRequestId,
-        patch: {
-          phase: attempts > 1 ? 'retrying' : 'upstream',
-          attempt_count: logBag.attempt_count,
-          vm_id: vm.id,
-          account_id: codexIdent.accountId,
-          ...(codexIdent.slotCode ? { active_provider: codexIdent.slotCode } : {}),
-        },
-      })
       const chunks = []
       const nameSseEvent = createResponsesSseEventNamer()
       let responseServiceTier = null
@@ -1400,6 +1389,19 @@ export async function handleCodexProtocol({
         previous_response_id: inboundSession.previous_response_id,
       }
       logBag.outbound_session_id = sessionIdForLog(outboundSessionId)
+      emitCodexLivePhase({
+        requestLog: effectiveRequestLog,
+        requestId: liveRequestId,
+        patch: {
+          phase: attempts > 1 ? 'retrying' : 'upstream',
+          attempt_count: logBag.attempt_count,
+          vm_id: vm.id,
+          account_id: codexIdent.accountId,
+          session_id: logBag.session_id,
+          outbound_session_id: logBag.outbound_session_id,
+          ...(codexIdent.slotCode ? { active_provider: codexIdent.slotCode } : {}),
+        },
+      })
       // OpenAI / Codex nodes strictly enforce passthrough (zero Anthropic prompt injection).
       let outboundBody = applyCodexRebuildBody(
         { ...converted.body, ...(compatibleTools && { tools: compatibleTools }), stream: true },

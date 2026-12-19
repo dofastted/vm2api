@@ -384,61 +384,8 @@ async fn handle_unified_http_inner(
         {
             let enabled = to_enabled_target_platforms(state.dataplane_platforms);
             if !enabled.allows_family_or_api(fam, enabled.api) {
-                let mut gemini_key_override = false;
-                if enabled.gemini {
-                    if let Some(ref rec) = pre_verified_api_key {
-                        gemini_key_override = gateway_upstream::classify_model_family_for_request(
-                            &endpoint_kind,
-                            &model_probe,
-                            rec,
-                            None,
-                            &routing_snap.raw,
-                        )
-                        .is_some_and(|(resolved_fam, _)| {
-                            enabled.allows_family_or_api(resolved_fam, enabled.api)
-                        });
-                    } else if let Some(raw_tok) =
-                        extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
-                    {
-                        match tokio::time::timeout_at(
-                            pre_auth_deadline,
-                            dp.auth_store.authenticate_api_key(&raw_tok),
-                        )
-                        .await
-                        {
-                            Ok(Ok(Some(rec))) => {
-                                gemini_key_override =
-                                    gateway_upstream::classify_model_family_for_request(
-                                        &endpoint_kind,
-                                        &model_probe,
-                                        &rec,
-                                        None,
-                                        &routing_snap.raw,
-                                    )
-                                    .is_some_and(
-                                        |(resolved_fam, _)| {
-                                            enabled.allows_family_or_api(resolved_fam, enabled.api)
-                                        },
-                                    );
-                            }
-                            Ok(_) => {}
-                            Err(_) => {
-                                return localized_error_response(
-                                    proto,
-                                    504,
-                                    "gateway_timeout",
-                                    format!(
-                                        "pre-commit deadline ({pre_auth_deadline_ms}ms) exceeded during pre-auth platform check"
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                }
-                if !gemini_key_override {
-                    let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-                    return mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await);
-                }
+                let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
+                return mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await);
             }
         }
     }

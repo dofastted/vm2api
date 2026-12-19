@@ -529,17 +529,16 @@ impl FailoverRunner {
         } = args;
         if !is_official_aux
             && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
-            && !collected.message_id.is_empty()
+            && let (Some(sk), Some(mid)) = (facts.session_key.as_deref(), decoder.last_message_id())
         {
-            if let Some(sk) = facts.session_key.as_deref() {
-                record_session_last_message_id(
-                    sk,
-                    slot_ctx.account_id.as_str(),
-                    slot_ctx.slot_id.as_str(),
-                    attempt_outbound_epoch,
-                    collected.message_id.as_str(),
-                );
-            }
+            // Only an upstream Anthropic ID can be sent back as previous_message_id.
+            record_session_last_message_id(
+                sk,
+                slot_ctx.account_id.as_str(),
+                slot_ctx.slot_id.as_str(),
+                attempt_outbound_epoch,
+                mid,
+            );
         }
 
         let custom_tool_names = shared_flat.effective_custom_tool_names();
@@ -557,7 +556,7 @@ impl FailoverRunner {
             let full_namespaced_tools =
                 collect_response_namespaced_tools(&namespaced_tools, &collected);
             self.previous_responses().record_turn(
-                collected.message_id.clone(),
+                gateway_proto::wire::openai_responses::responses_wire_id(&collected.message_id),
                 response_history_directives(shared_flat),
                 full_items,
                 shared_flat.tools.clone(),

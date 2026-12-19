@@ -40,7 +40,7 @@ pub const DEFAULT_PUBLISH_RETRY_DELAY: Duration = Duration::from_millis(200);
 pub const DEFAULT_PUBLISH_BUDGET: Duration = Duration::from_secs(12);
 /// Safety headroom kept inside `HOST_LOCK_TIMEOUT` so a waiter never hits `oauth_refresh_lock_busy`.
 pub const REFRESH_LOCK_SAFETY_MARGIN: Duration = Duration::from_secs(3);
-pub const CURRENT_OAUTH_CLI_VERSION: &str = "2.1.337";
+pub const CURRENT_OAUTH_CLI_VERSION: &str = "2.1.348";
 
 /// The operations the panel may ask the worker for (`OPS`). `session-code` is the slot-side browser stage and
 /// is never run from the control plane.
@@ -150,7 +150,7 @@ pub fn resolve_panel_oauth_egress(view: &EgressView) -> Result<OauthEgress, Code
 }
 
 static STALE_CLI: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?-u:\b)2\.1\.(?:293|296|303|321)(?-u:\b)").expect("regex"));
+    LazyLock::new(|| Regex::new(r"(?-u:\b)2\.1\.(?:293|296|303|321|337)(?-u:\b)").expect("regex"));
 
 /// `normalizePanelCliVersion`.
 pub fn normalize_panel_cli_version(raw: Option<&Value>) -> String {

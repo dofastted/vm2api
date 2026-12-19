@@ -29,7 +29,7 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use tokio_postgres::types::ToSql;
 use vm2_store::jscompat_local::{iso_from_ms, js_trim, math_round, number_value, to_js_string};
-use vm2_store::usage_logs_view::{build_filter_with, error_pred};
+use vm2_store::usage_logs_view::{build_filter, error_pred};
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     vec![
@@ -252,7 +252,11 @@ fn aggregate_scanned(raw: &[Value], keep: impl Fn(&Value) -> bool) -> Value {
 
 /// `_summaryPgAsync(pool, filters)`.
 pub async fn summary_data(d: &UsageDeps, filters: &Map<String, Value>) -> Result<Value, String> {
-    let mut b = build_filter_with(filters, &d.muted(), false);
+    let view = d.store.usage_logs_view(Some(d.muted()));
+    let (sessions, _, _) = super::logs::session_context(d, &view, filters, 0, d.store.now_ms())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut b = build_filter(filters, &d.muted(), false, &sessions);
     let cond = b.where_sql();
     let c = d.store.db().heavy().await.map_err(|e| e.to_string())?;
     if b.sql_only_summary() {

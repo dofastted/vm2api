@@ -4528,9 +4528,9 @@ export function createPanelHandler(ctx) {
           status_code: listed.status_code || (/^\d+$/.test(legacyStatus || '') ? legacyStatus : null),
           errors_only: legacyStatus === 'error',
         }
-        const exported =
-          (await readUsage('view', 'exportRows', [filters])) ||
-          new UsageLogsView(getDb(), { mutedErrorClasses: requestLog?.mutedErrorClasses }).exportRows(filters)
+        const view = new UsageLogsView(getDb(), { mutedErrorClasses: requestLog?.mutedErrorClasses })
+        const exportFilters = await view.withSessionMappings(filters)
+        const exported = (await readUsage('view', 'exportRows', [exportFilters])) || view.exportRows(exportFilters)
         const { items, total, capped } = exported
         const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '')
         const body = format === 'csv' ? logsToCsv(items) : logsToJsonl(items)
@@ -4788,7 +4788,7 @@ export function createPanelHandler(ctx) {
             return panel.ok(
               useNativePgView() && typeof view.summaryAsync === 'function'
                 ? await view.summaryAsync(filters)
-                : await readView('summary', filters),
+                : await readView('summary', await view.withSessionMappings(filters)),
             )
           },
           { ttlMs: 15_000, bypass },

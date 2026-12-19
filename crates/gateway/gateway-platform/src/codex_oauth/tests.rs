@@ -6,6 +6,35 @@ use gateway_ir::{
 };
 
 #[test]
+fn responses_decode_render_keeps_reasoning_id_and_scopes_missing_ids_to_one_turn() {
+    use gateway_proto::wire::{
+        ClientResponseRenderer, openai_responses::OpenAiResponsesResponseRenderer,
+    };
+
+    let render = || {
+        let response = ResponsesUpstreamEventDecoder::new().decode_json(&json!({
+            "status": "completed", "output": [
+                {"type":"reasoning", "id":"rs_original", "summary":[{"type":"summary_text","text":"plan"}]},
+                {"type":"function_call", "name":"read", "arguments":"{}"},
+                {"type":"function_call", "name":"read", "arguments":"{}"}
+            ]
+        })).unwrap();
+        let rendered = OpenAiResponsesResponseRenderer.render(&response).unwrap();
+        serde_json::from_slice::<Value>(&rendered.body).unwrap()
+    };
+    let first = render();
+    let second = render();
+    assert_ne!(first["id"], second["id"]);
+    assert_ne!(
+        first["output"][1]["call_id"],
+        second["output"][1]["call_id"]
+    );
+    assert_ne!(first["output"][1]["call_id"], first["output"][2]["call_id"]);
+    assert_eq!(first["output"][0]["id"], "rs_original");
+    assert!(first["output"][0].get("encrypted_content").is_none());
+}
+
+#[test]
 fn responses_video_references_stay_in_user_content() {
     use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
     let parser = OpenAiResponsesWireParser;
