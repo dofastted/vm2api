@@ -87,11 +87,18 @@ import {
 import { RelativeTime } from './relative-time'
 
 const SCROLL_TOP_THRESHOLD = 500
-const TOP_REVEAL_SCROLL_THRESHOLD = 16
+const TOP_REVEAL_THRESHOLD = 16
 const TIME_MODE_STORAGE_KEY = 'kin.logs.time-mode'
 const MAX_ENTER_ANIMATION_ROWS = 20
 const ENTER_ANIMATION_CLEANUP_MS = 220
-const EMPTY_KEY_SET: ReadonlySet<string> = new Set()
+
+type PendingNewLogsTuple = readonly [
+  snapshot: UsageLogsBatchResult,
+  count: number,
+  filtersKey: string,
+  epoch: number,
+  baseFirstPage: UsageLogsBatchResult | undefined,
+]
 
 function collectTopUnseenKeys(
   logs: readonly UsageLogRow[],
@@ -105,90 +112,6 @@ function collectTopUnseenKeys(
     keys.push(key)
   }
   return keys
-}
-
-type UsageLogsBatchQueryKey = ReturnType<
-  typeof usageLogsBatchQueryOptions
->['queryKey']
-
-type HeadStateRef = {
-  current: {
-    epoch: number
-    filtersKey: string
-    firstPage: UsageLogsBatchResult | undefined
-  }
-}
-
-function startUsageLogsHeadInterval({
-  queryClient,
-  queryKeyRef,
-  filtersRef,
-  filterKey,
-  headStateRef,
-  inFlightFiltersRef,
-  intervalMs,
-  shouldContinue,
-  onPage,
-}: {
-  queryClient: NonNullable<React.ContextType<typeof QueryClientContext>>
-  queryKeyRef: { current: UsageLogsBatchQueryKey }
-  filtersRef: { current: UsageLogFilters }
-  filterKey: string
-  headStateRef: HeadStateRef
-  inFlightFiltersRef: { current: Set<string> }
-  intervalMs: number
-  shouldContinue: () => boolean
-  onPage: (
-    freshFirstPage: UsageLogsBatchResult,
-    targetKey: UsageLogsBatchQueryKey,
-    probeEpoch: number,
-    probeFirstPage: UsageLogsBatchResult | undefined
-  ) => void
-}) {
-  let cancelled = false
-  const timer = window.setInterval(() => {
-    if (
-      cancelled ||
-      inFlightFiltersRef.current.has(filterKey) ||
-      !shouldContinue()
-    ) {
-      return
-    }
-    if (
-      typeof document !== 'undefined' &&
-      document.visibilityState === 'hidden'
-    ) {
-      return
-    }
-    const state = queryClient.getQueryState(queryKeyRef.current)
-    if (state && state.fetchStatus !== 'idle') return
-    inFlightFiltersRef.current.add(filterKey)
-    const targetKey = queryKeyRef.current
-    const probeEpoch = headStateRef.current.epoch
-    const probeFirstPage = headStateRef.current.firstPage
-    void fetchUsageLogsPage(filtersRef.current, null)
-      .then((freshFirstPage) => {
-        if (
-          cancelled ||
-          !shouldContinue() ||
-          probeEpoch !== headStateRef.current.epoch ||
-          probeFirstPage !== headStateRef.current.firstPage
-        ) {
-          return
-        }
-        onPage(freshFirstPage, targetKey, probeEpoch, probeFirstPage)
-      })
-      .catch(() => {
-        // 静默失败不打断阅读，下个周期重试。
-      })
-      .finally(() => {
-        inFlightFiltersRef.current.delete(filterKey)
-      })
-  }, intervalMs)
-  return () => {
-    cancelled = true
-    window.clearInterval(timer)
-  }
 }
 
 function readTimeMode(): 'relative' | 'absolute' {
@@ -289,37 +212,56 @@ const CONTEXT_1M_BADGE =
 const TTL_BADGE =
   'text-[10px] leading-tight px-1 bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/30 dark:text-blue-300 dark:border-blue-800'
 
+type HeadResizeCtrl = {
+  col: LogsColumnId | null
+  styles: Record<LogsColumnId, CSSProperties>
+  down: (col: LogsColumnId, event: ReactPointerEvent<HTMLDivElement>) => void
+  reset: (col: LogsColumnId) => void
+  key: (col: LogsColumnId, event: ReactKeyboardEvent<HTMLDivElement>) => void
+}
+
+const HEADER_META: readonly (readonly [
+  col: Exclude<LogsColumnId, 'time'>,
+  label: string,
+  cls?: string,
+  title?: string,
+])[] = [
+  ['user', '用户'],
+  ['key', '密钥'],
+  ['sessionId', '出站 Session', undefined, '实际发往上游的会话 id'],
+  ['ip', 'IP'],
+  ['provider', '虚拟机'],
+  ['model', '计费模型'],
+  [
+    'reasoningEffort',
+    '思考强度',
+    undefined,
+    '思考强度（传入与实际不一致时显示 传入/实际，含模型缺省）',
+  ],
+  ['tokens', 'Tokens', 'text-right'],
+  ['cache', '缓存', 'text-right'],
+  ['cost', '成本', 'text-right'],
+  ['performance', '性能', 'text-right'],
+  ['status', '状态', 'pr-3 pl-1.5'],
+]
+
 function HeadCell({
   col,
-  style,
   className,
   title,
-  isResizing,
-  onResizePointerDown,
-  onResizeDoubleClick,
-  onResizeKeyDown,
+  resize,
   children,
 }: {
   col: LogsColumnId
-  style: CSSProperties
   className?: string
   title?: string
-  isResizing: boolean
-  onResizePointerDown: (
-    col: LogsColumnId,
-    event: ReactPointerEvent<HTMLDivElement>
-  ) => void
-  onResizeDoubleClick: (col: LogsColumnId) => void
-  onResizeKeyDown: (
-    col: LogsColumnId,
-    event: ReactKeyboardEvent<HTMLDivElement>
-  ) => void
+  resize: HeadResizeCtrl
   children: ReactNode
 }) {
   return (
     <div
       data-col={col}
-      style={style}
+      style={resize.styles[col]}
       role='columnheader'
       className={cn('relative flex h-full items-center px-1.5', className)}
     >
@@ -332,18 +274,18 @@ function HeadCell({
       <div
         data-logs-resize-handle=''
         data-col={col}
-        data-resizing={isResizing ? 'true' : undefined}
+        data-resizing={resize.col === col ? 'true' : undefined}
         role='separator'
         aria-orientation='vertical'
         aria-label={`调整${LOGS_COLUMN_SPECS[col].label}列宽`}
         title='拖动调整列宽，双击复原'
         tabIndex={0}
-        onPointerDown={(event) => onResizePointerDown(col, event)}
+        onPointerDown={(event) => resize.down(col, event)}
         onDoubleClick={(event) => {
           event.stopPropagation()
-          onResizeDoubleClick(col)
+          resize.reset(col)
         }}
-        onKeyDown={(event) => onResizeKeyDown(col, event)}
+        onKeyDown={(event) => resize.key(col, event)}
       />
     </div>
   )
@@ -1148,384 +1090,292 @@ export function VirtualizedLogsTable({
   ])
 
   const filtersKey = JSON.stringify(filters)
-  const filtersRef = useRef(filters)
-  filtersRef.current = filters
-  const queryKeyRef = useRef(batchQueryOptions.queryKey)
-  queryKeyRef.current = batchQueryOptions.queryKey
-
   const currentFirstPage = !isPlaceholderData ? pages?.[0] : undefined
 
-  // 已加载多页且停在顶部时静默合并第 1 页；滚下浏览时按相同节拍探测顶部新日志并提示。
-  const [pendingNewLogs, setPendingNewLogs] = useState<{
-    snapshot: UsageLogsBatchResult
-    count: number
-    filtersKey: string
-    epoch: number
-    baseFirstPage: UsageLogsBatchResult | undefined
-  } | null>(null)
-  const pendingNewLogsRef = useRef(pendingNewLogs)
-  pendingNewLogsRef.current = pendingNewLogs
-  const filtersKeyRef = useRef(filtersKey)
-  filtersKeyRef.current = filtersKey
-  const autoRefreshRef = useRef(autoRefreshEnabled)
-  autoRefreshRef.current = autoRefreshEnabled
-  const headStateRef = useRef({
-    epoch: 0,
-    filtersKey,
-    firstPage: currentFirstPage,
-  })
-  const inFlightHeadFiltersRef = useRef<Set<string>>(new Set())
+  const [pendingNewLogs, setPendingNewLogs] =
+    useState<PendingNewLogsTuple | null>(null)
+  const [enteringKeys, setEnteringKeys] = useState<ReadonlySet<string>>(
+    () => new Set()
+  )
 
-  const cancelInFlightHeadPoll = useCallback(() => {
-    if (!queryClient) return
-    const state = queryClient.getQueryState(queryKeyRef.current)
-    // 滚下时仅取消顶部自动轮询，保留在途翻页与数据清空后的显式刷新。
+  const stateRef = useRef<
+    [
+      number,
+      string,
+      UsageLogsBatchResult | undefined,
+      Set<string>,
+      Set<string> | null,
+      string[],
+      number,
+      Set<string>,
+      Set<ReturnType<typeof setTimeout>>,
+      UsageLogFilters,
+      typeof batchQueryOptions.queryKey,
+    ]
+  >(null!)
+  if (!stateRef.current) {
+    stateRef.current = [
+      0,
+      filtersKey,
+      currentFirstPage,
+      new Set(),
+      null,
+      [],
+      -1,
+      new Set(),
+      new Set(),
+      filters,
+      batchQueryOptions.queryKey,
+    ]
+  }
+  stateRef.current[9] = filters
+  stateRef.current[10] = batchQueryOptions.queryKey
+
+  const cancelQueryIf = (onlyPoll: boolean) => {
+    const key = stateRef.current[10]
+    const st = queryClient?.getQueryState(key)
     if (
-      state?.fetchStatus === 'fetching' &&
-      !state.fetchMeta?.fetchMore &&
-      state.data !== undefined
+      st?.fetchStatus === 'fetching' &&
+      (!onlyPoll || (!st.fetchMeta?.fetchMore && st.data !== undefined))
     ) {
-      void queryClient.cancelQueries({
-        queryKey: queryKeyRef.current,
-        exact: true,
-      })
+      void queryClient!.cancelQueries({ queryKey: key, exact: true })
     }
-  }, [queryClient])
+  }
 
-  const [enteringKeys, setEnteringKeys] =
-    useState<ReadonlySet<string>>(EMPTY_KEY_SET)
-  const [waitingEnterKeys, setWaitingEnterKeys] =
-    useState<ReadonlySet<string>>(EMPTY_KEY_SET)
-  const seenBaselineRef = useRef<{
-    filtersKey: string
-    initialized: boolean
-    keys: Set<string>
-  }>({ filtersKey, initialized: false, keys: new Set() })
-  const pendingEnterRef = useRef<string[]>([])
-  const deferredEnterRef = useRef<string[]>([])
-  const pendingScrollRevealRef = useRef(false)
-  const lastRevealScrollTopRef = useRef(0)
-  const animCancelsRef = useRef<Set<() => void>>(new Set())
-  const flushScheduledRef = useRef(false)
-
-  const clearDeferredEnter = useCallback(() => {
-    pendingScrollRevealRef.current = false
-    deferredEnterRef.current = []
-    setWaitingEnterKeys((prev) => (prev.size === 0 ? prev : EMPTY_KEY_SET))
-  }, [])
-
-  const clearEnterAnimations = useCallback(() => {
-    for (const cancel of animCancelsRef.current) cancel()
-    animCancelsRef.current.clear()
-    flushScheduledRef.current = false
-    pendingEnterRef.current = []
-    clearDeferredEnter()
-    setEnteringKeys((prev) => (prev.size === 0 ? prev : EMPTY_KEY_SET))
-  }, [clearDeferredEnter])
-
-  const startEnterCleanup = useCallback((batch: string[]) => {
-    const timer = globalThis.setTimeout(() => {
-      animCancelsRef.current.delete(cancelTimer)
-      setEnteringKeys((prev) => {
-        const next = new Set(prev)
-        let changed = false
-        for (const key of batch) {
-          if (next.delete(key)) changed = true
-        }
-        return changed ? next : prev
+  const triggerEnter = (batch: string[]) => {
+    if (!batch.length) return
+    setEnteringKeys((p) => new Set([...p, ...batch]))
+    const t = setTimeout(() => {
+      const s = stateRef.current
+      s[8].delete(t)
+      batch.forEach((k) => s[7].delete(k))
+      setEnteringKeys((p) => {
+        const n = new Set([...p].filter((k) => !batch.includes(k)))
+        return n.size < p.size ? n : p
       })
     }, ENTER_ANIMATION_CLEANUP_MS)
-    const cancelTimer = () => globalThis.clearTimeout(timer)
-    animCancelsRef.current.add(cancelTimer)
-  }, [])
+    stateRef.current[8].add(t)
+  }
 
-  const flushDeferredEnter = useCallback(() => {
-    pendingScrollRevealRef.current = false
-    const batch = deferredEnterRef.current.splice(0, MAX_ENTER_ANIMATION_ROWS)
-    deferredEnterRef.current.length = 0
-    setWaitingEnterKeys((prev) => (prev.size === 0 ? prev : EMPTY_KEY_SET))
-    if (batch.length === 0) return
-    setEnteringKeys((prev) => new Set([...prev, ...batch]))
-    startEnterCleanup(batch)
-  }, [startEnterCleanup])
-
-  const onBodyScroll = useCallback(() => {
+  const onBodyScroll = () => {
     handleScroll()
-    const scrollTop = parentRef.current?.scrollTop ?? 0
-    const isDown = scrollTop > SCROLL_TOP_THRESHOLD
-    scrolledDownRef.current = isDown
-    if (isDown) cancelInFlightHeadPoll()
-    if (pendingScrollRevealRef.current) {
-      if (scrollTop <= TOP_REVEAL_SCROLL_THRESHOLD) {
-        flushDeferredEnter()
-      } else if (scrollTop > lastRevealScrollTopRef.current + 12) {
-        clearDeferredEnter()
+    const s = stateRef.current
+    const y = parentRef.current?.scrollTop ?? 0
+    const down = y > SCROLL_TOP_THRESHOLD
+    scrolledDownRef.current = down
+    if (down) cancelQueryIf(true)
+    if (s[6] >= 0) {
+      const rev = y <= TOP_REVEAL_THRESHOLD
+      if (rev || y > s[6] + 12) {
+        s[6] = -1
+        const batch = s[5].splice(0)
+        if (rev) triggerEnter(batch)
+        else if (batch.length) setEnteringKeys((p) => new Set(p))
       } else {
-        lastRevealScrollTopRef.current = scrollTop
+        s[6] = y
       }
     }
-  }, [
-    handleScroll,
-    parentRef,
-    cancelInFlightHeadPoll,
-    flushDeferredEnter,
-    clearDeferredEnter,
-  ])
+  }
 
-  const hasTableBody = !query.isLoading && !query.error && allLogs.length > 0
-  useEffect(() => {
-    const el = parentRef.current
-    if (!el || !hasTableBody) return
-    const onScrollEnd = () => {
-      if (!pendingScrollRevealRef.current) return
-      if (el.scrollTop <= TOP_REVEAL_SCROLL_THRESHOLD) {
-        flushDeferredEnter()
-      } else {
-        clearDeferredEnter()
-      }
-    }
-    el.addEventListener('scrollend', onScrollEnd)
-    return () => el.removeEventListener('scrollend', onScrollEnd)
-  }, [parentRef, hasTableBody, flushDeferredEnter, clearDeferredEnter])
+  const commitFirstPage = (snap: UsageLogsBatchResult) => {
+    if (!queryClient) return
+    cancelQueryIf(false)
+    queryClient.setQueryData(stateRef.current[10], (prev) =>
+      mergeFirstUsageLogsPage(prev, snap)
+    )
+  }
 
-  useEffect(() => {
-    if (showScrollToTop) cancelInFlightHeadPoll()
-  }, [showScrollToTop, cancelInFlightHeadPoll])
-
-  const resetRef = useRef(resetScrollPosition)
-  resetRef.current = resetScrollPosition
-
-  const clearPendingNewLogs = useCallback(() => {
-    pendingNewLogsRef.current = null
-    setPendingNewLogs((prev) => (prev ? null : prev))
-  }, [])
-
-  // 同 key 重置或首页更新时作废旧快照与在途探测结果；仅追加历史尾页时保留首页基准与提示。
-  useEffect(() => {
-    const head = headStateRef.current
-    if (head.filtersKey !== filtersKey || query.isLoading) {
-      head.epoch += 1
-      head.filtersKey = filtersKey
-      head.firstPage = query.isLoading ? undefined : currentFirstPage
-      clearPendingNewLogs()
-      resetRef.current()
+  const applyPendingNewLogs = (goTop: boolean) => {
+    const p = pendingNewLogs
+    setPendingNewLogs(null)
+    if (goTop) scrollToTop()
+    if (
+      !p ||
+      p[2] !== filtersKey ||
+      p[3] !== stateRef.current[0] ||
+      (queryClient &&
+        queryClient.getQueryData<InfiniteData<UsageLogsBatchResult>>(
+          batchQueryOptions.queryKey
+        )?.pages[0] !== p[4])
+    ) {
       return
     }
-    if (!isPlaceholderData && head.firstPage !== currentFirstPage) {
-      head.epoch += 1
-      head.firstPage = currentFirstPage
-      clearPendingNewLogs()
+    const y = parentRef.current?.scrollTop ?? 0
+    if (parentRef.current && y > TOP_REVEAL_THRESHOLD) stateRef.current[6] = y
+    commitFirstPage(p[0])
+  }
+
+  useEffect(() => {
+    if (showScrollToTop) cancelQueryIf(true)
+    if (!pendingNewLogs) return
+    if (!autoRefreshEnabled) setPendingNewLogs(null)
+    else if (!showScrollToTop) applyPendingNewLogs(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingNewLogs, showScrollToTop, autoRefreshEnabled])
+
+  useEffect(
+    () => () => {
+      stateRef.current[8].forEach(clearTimeout)
+    },
+    []
+  )
+
+  const yNow = parentRef.current?.scrollTop ?? 0
+  const topMode =
+    stateRef.current[6] >= 0 && parentRef.current && yNow > TOP_REVEAL_THRESHOLD
+      ? 1
+      : (
+            parentRef.current
+              ? yNow <= Math.max(TOP_REVEAL_THRESHOLD, rowHeight)
+              : !showScrollToTop
+          )
+        ? 2
+        : 0
+  const renderTop =
+    topMode > 0 &&
+    stateRef.current[4] &&
+    stateRef.current[1] === filtersKey &&
+    !query.isLoading &&
+    !isPlaceholderData &&
+    allLogs.length > 0
+      ? collectTopUnseenKeys(allLogs, stateRef.current[4]).slice(
+          0,
+          MAX_ENTER_ANIMATION_ROWS
+        )
+      : []
+
+  useEffect(() => {
+    const s = stateRef.current
+    if (s[1] !== filtersKey || query.isLoading) {
+      s[8].forEach(clearTimeout)
+      s[8].clear()
+      s[5] = []
+      s[6] = -1
+      s[7].clear()
+      setEnteringKeys((p) => (p.size ? new Set() : p))
+      s[0] += 1
+      s[1] = filtersKey
+      s[2] = query.isLoading ? undefined : currentFirstPage
+      setPendingNewLogs(null)
+      resetScrollPosition()
+      s[4] = null
+      if (query.isLoading) return
+    } else if (!isPlaceholderData && s[2] !== currentFirstPage) {
+      s[0] += 1
+      s[2] = currentFirstPage
+      setPendingNewLogs(null)
     }
+    if (isPlaceholderData || allLogs.length === 0) return
+
+    const seen = (s[4] ??= new Set())
+    if (seen.size > allLogs.length + 150) seen.clear()
+    for (const r of allLogs) {
+      const k = logRowKey(r)
+      if (k) seen.add(k)
+    }
+    if (!renderTop.length) return
+    if (topMode === 1) {
+      s[5] = [...renderTop, ...s[5]].slice(0, MAX_ENTER_ANIMATION_ROWS)
+      return
+    }
+    s[6] = -1
+    triggerEnter(renderTop)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     filtersKey,
     query.isLoading,
     isPlaceholderData,
     currentFirstPage,
-    clearPendingNewLogs,
-  ])
-
-  const commitFirstPage = useCallback(
-    (targetKey: UsageLogsBatchQueryKey, snapshot: UsageLogsBatchResult) => {
-      if (!queryClient) return
-      // 取消在途翻页请求，防止旧 fetchNextPage 按旧首页快照覆盖刚合并的最新日志。
-      if (queryClient.getQueryState(targetKey)?.fetchStatus === 'fetching') {
-        void queryClient.cancelQueries({ queryKey: targetKey, exact: true })
-      }
-      queryClient.setQueryData(targetKey, (prev) =>
-        mergeFirstUsageLogsPage(prev, snapshot)
-      )
-    },
-    [queryClient]
-  )
-
-  const applyPendingNewLogs = useCallback(
-    (shouldScrollTop: boolean) => {
-      const pending = pendingNewLogsRef.current
-      clearPendingNewLogs()
-      const cachedFirstPage = queryClient?.getQueryData<
-        InfiniteData<UsageLogsBatchResult>
-      >(queryKeyRef.current)?.pages[0]
-      if (
-        pending &&
-        pending.filtersKey === filtersKeyRef.current &&
-        pending.epoch === headStateRef.current.epoch &&
-        (!queryClient || cachedFirstPage === pending.baseFirstPage)
-      ) {
-        if (shouldScrollTop) scrollToTop()
-        const scrollTop = parentRef.current?.scrollTop ?? 0
-        if (parentRef.current && scrollTop > TOP_REVEAL_SCROLL_THRESHOLD) {
-          pendingScrollRevealRef.current = true
-          lastRevealScrollTopRef.current = scrollTop
-        }
-        commitFirstPage(queryKeyRef.current, pending.snapshot)
-      } else if (shouldScrollTop) {
-        scrollToTop()
-      }
-    },
-    [clearPendingNewLogs, commitFirstPage, parentRef, queryClient, scrollToTop]
-  )
-
-  useEffect(() => {
-    const pending = pendingNewLogsRef.current
-    if (!pending) return
-    if (
-      !autoRefreshEnabled ||
-      pending.filtersKey !== filtersKey ||
-      pending.epoch !== headStateRef.current.epoch
-    ) {
-      clearPendingNewLogs()
-      return
-    }
-    if (!showScrollToTop) applyPendingNewLogs(false)
-  }, [
-    showScrollToTop,
-    autoRefreshEnabled,
-    filtersKey,
-    clearPendingNewLogs,
-    applyPendingNewLogs,
-  ])
-
-  useEffect(() => clearEnterAnimations, [clearEnterAnimations])
-
-  useEffect(() => {
-    const baseline = seenBaselineRef.current
-    if (baseline.filtersKey !== filtersKey || query.isLoading) {
-      baseline.filtersKey = filtersKey
-      baseline.initialized = false
-      baseline.keys.clear()
-      clearEnterAnimations()
-      if (query.isLoading) return
-    }
-    if (isPlaceholderData || allLogs.length === 0) return
-
-    const newTopKeys = baseline.initialized
-      ? collectTopUnseenKeys(allLogs, baseline.keys)
-      : []
-    baseline.initialized = true
-    for (const row of allLogs) {
-      const key = logRowKey(row)
-      if (key) baseline.keys.add(key)
-    }
-    if (newTopKeys.length === 0) return
-
-    // 点击/手动回顶后在滚回顶部可见区前暂缓启动入场与清理计时，防止未挂载或中途过期。
-    const el = parentRef.current
-    if (
-      pendingScrollRevealRef.current &&
-      el &&
-      el.scrollTop > TOP_REVEAL_SCROLL_THRESHOLD
-    ) {
-      deferredEnterRef.current = Array.from(
-        new Set([...newTopKeys, ...deferredEnterRef.current])
-      ).slice(0, MAX_ENTER_ANIMATION_ROWS)
-      setWaitingEnterKeys(new Set(deferredEnterRef.current))
-      return
-    }
-    pendingScrollRevealRef.current = false
-
-    pendingEnterRef.current = Array.from(
-      new Set([...newTopKeys, ...pendingEnterRef.current])
-    ).slice(0, MAX_ENTER_ANIMATION_ROWS)
-
-    if (flushScheduledRef.current) return
-    flushScheduledRef.current = true
-
-    let cancelFlush: () => void
-    const flushBatch = () => {
-      animCancelsRef.current.delete(cancelFlush)
-      flushScheduledRef.current = false
-      const batch = pendingEnterRef.current.splice(0, MAX_ENTER_ANIMATION_ROWS)
-      pendingEnterRef.current.length = 0
-      if (batch.length === 0) return
-
-      setEnteringKeys((prev) => new Set([...prev, ...batch]))
-      startEnterCleanup(batch)
-    }
-
-    if (typeof window !== 'undefined' && window.requestAnimationFrame) {
-      const id = window.requestAnimationFrame(flushBatch)
-      cancelFlush = () => window.cancelAnimationFrame(id)
-    } else {
-      const id = globalThis.setTimeout(flushBatch, 0)
-      cancelFlush = () => globalThis.clearTimeout(id)
-    }
-    animCancelsRef.current.add(cancelFlush)
-  }, [
-    filtersKey,
-    query.isLoading,
-    isPlaceholderData,
     allLogs,
-    clearEnterAnimations,
-    parentRef,
-    startEnterCleanup,
   ])
 
-  const headIntervalMode = showScrollToTop
-    ? 'probe'
-    : pageCount > 1
-      ? 'merge'
-      : 'none'
+  useEffect(() => {
+    if (!enteringKeys.size) return
+    const m = stateRef.current[7]
+    const vis = new Set(
+      virtualItems.map((v) =>
+        allLogs[v.index] ? logRowKey(allLogs[v.index]) : ''
+      )
+    )
+    const keep = new Set<string>()
+    for (const k of enteringKeys) {
+      if (vis.has(k)) {
+        m.add(k)
+        keep.add(k)
+      } else if (!m.delete(k)) {
+        keep.add(k)
+      }
+    }
+    if (keep.size < enteringKeys.size) setEnteringKeys(keep)
+  }, [virtualItems, allLogs, enteringKeys])
+
+  const headMode = showScrollToTop ? 2 : pageCount > 1 ? 1 : 0
 
   useEffect(() => {
     if (
       !queryClient ||
       !autoRefreshEnabled ||
       !(autoRefreshIntervalMs > 0) ||
-      headIntervalMode === 'none'
+      !headMode
     ) {
       return
     }
-    const isProbe = headIntervalMode === 'probe'
-    const probeFiltersKey = filtersKey
-    return startUsageLogsHeadInterval({
-      queryClient,
-      queryKeyRef,
-      filtersRef,
-      filterKey: probeFiltersKey,
-      headStateRef,
-      inFlightFiltersRef: inFlightHeadFiltersRef,
-      intervalMs: autoRefreshIntervalMs,
-      shouldContinue: () =>
-        autoRefreshRef.current &&
-        filtersKeyRef.current === probeFiltersKey &&
-        (isProbe ? scrolledDownRef.current : !scrolledDownRef.current),
-      onPage: (freshFirstPage, targetKey, probeEpoch, probeFirstPage) => {
-        if (!isProbe) {
-          commitFirstPage(targetKey, freshFirstPage)
-          return
-        }
-        const count = collectTopUnseenKeys(
-          freshFirstPage.logs,
-          seenBaselineRef.current.keys
-        ).length
-        const next =
-          count > 0
-            ? {
-                snapshot: freshFirstPage,
-                count,
-                filtersKey: probeFiltersKey,
-                epoch: probeEpoch,
-                baseFirstPage: probeFirstPage,
-              }
-            : null
-        pendingNewLogsRef.current = next
-        setPendingNewLogs(next)
-      },
-    })
+    const isProbe = headMode === 2
+    const fk = filtersKey
+    let cancelled = false
+    const timer = setInterval(() => {
+      const s = stateRef.current
+      if (
+        s[3].has(fk) ||
+        scrolledDownRef.current !== isProbe ||
+        (typeof document !== 'undefined' &&
+          document.visibilityState === 'hidden')
+      ) {
+        return
+      }
+      const st = queryClient.getQueryState(s[10])
+      if (st && st.fetchStatus !== 'idle') return
+      s[3].add(fk)
+      const pEpoch = s[0]
+      const pPage = s[2]
+      void fetchUsageLogsPage(s[9], null)
+        .then((fresh) => {
+          if (
+            cancelled ||
+            scrolledDownRef.current !== isProbe ||
+            pEpoch !== s[0] ||
+            pPage !== s[2]
+          ) {
+            return
+          }
+          if (!isProbe) {
+            commitFirstPage(fresh)
+            return
+          }
+          const cnt = s[4] ? collectTopUnseenKeys(fresh.logs, s[4]).length : 0
+          setPendingNewLogs(cnt > 0 ? [fresh, cnt, fk, pEpoch, pPage] : null)
+        })
+        .catch(() => {})
+        .finally(() => {
+          s[3].delete(fk)
+        })
+    }, autoRefreshIntervalMs)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     queryClient,
     autoRefreshEnabled,
-    headIntervalMode,
+    headMode,
     autoRefreshIntervalMs,
     filtersKey,
-    commitFirstPage,
   ])
 
   const visiblePendingNewCount =
-    showScrollToTop &&
-    autoRefreshEnabled &&
-    pendingNewLogs?.filtersKey === filtersKey
-      ? pendingNewLogs.count
+    showScrollToTop && autoRefreshEnabled && pendingNewLogs?.[2] === filtersKey
+      ? pendingNewLogs[1]
       : 0
 
   const isHidden = useCallback(
@@ -1533,22 +1383,11 @@ export function VirtualizedLogsTable({
     [hiddenColumns]
   )
 
-  const visibleCols = useMemo(
-    () =>
-      LOGS_COLUMN_ORDER.filter(
-        (col) =>
-          col === 'time' ||
-          col === 'model' ||
-          col === 'status' ||
-          !isHidden(col)
-      ),
-    [isHidden]
+  const visibleCols = LOGS_COLUMN_ORDER.filter(
+    (col) =>
+      col === 'time' || col === 'model' || col === 'status' || !isHidden(col)
   )
-
-  const tableMinWidth = useMemo(
-    () => computeTableMinWidth(visibleCols, columnWidths),
-    [visibleCols, columnWidths]
-  )
+  const tableMinWidth = computeTableMinWidth(visibleCols, columnWidths)
 
   const columnStyles = useMemo(() => {
     const styles = {} as Record<LogsColumnId, CSSProperties>
@@ -1558,68 +1397,65 @@ export function VirtualizedLogsTable({
     return styles
   }, [columnWidths])
 
-  const handleResizePointerDown = useCallback(
-    (col: LogsColumnId, event: ReactPointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0) return
-      event.preventDefault()
-      event.stopPropagation()
-      resizeCleanupRef.current?.()
+  const handleResizePointerDown = (
+    col: LogsColumnId,
+    event: ReactPointerEvent<HTMLDivElement>
+  ) => {
+    if (event.button !== 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    resizeCleanupRef.current?.()
 
-      const target = event.currentTarget
-      const startWidth =
-        target.parentElement?.getBoundingClientRect().width ||
-        columnWidths?.[col] ||
-        LOGS_COLUMN_SPECS[col].defaultWidth
-      const startX = event.clientX
-      const pointerId = event.pointerId
+    const target = event.currentTarget
+    const startWidth =
+      target.parentElement?.getBoundingClientRect().width ||
+      columnWidths?.[col] ||
+      LOGS_COLUMN_SPECS[col].defaultWidth
+    const startX = event.clientX
+    const pointerId = event.pointerId
 
+    try {
+      target.setPointerCapture?.(pointerId)
+    } catch {
+      // 某些测试或旧环境不支持 pointer capture。
+    }
+    setResizingCol(col)
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      const nextWidth = clampColumnWidth(
+        col,
+        startWidth + (moveEvent.clientX - startX)
+      )
+      onColumnWidthChange?.(col, nextWidth)
+    }
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', cleanup)
+      window.removeEventListener('pointercancel', cleanup)
       try {
-        target.setPointerCapture?.(pointerId)
-      } catch {
-        // 某些测试或旧环境不支持 pointer capture。
-      }
-      setResizingCol(col)
-
-      const onPointerMove = (moveEvent: PointerEvent) => {
-        const nextWidth = clampColumnWidth(
-          col,
-          startWidth + (moveEvent.clientX - startX)
-        )
-        onColumnWidthChange?.(col, nextWidth)
-      }
-
-      const cleanup = () => {
-        window.removeEventListener('pointermove', onPointerMove)
-        window.removeEventListener('pointerup', cleanup)
-        window.removeEventListener('pointercancel', cleanup)
-        try {
-          if (target.hasPointerCapture?.(pointerId)) {
-            target.releasePointerCapture?.(pointerId)
-          }
-        } catch {
-          // ignore
+        if (target.hasPointerCapture?.(pointerId)) {
+          target.releasePointerCapture?.(pointerId)
         }
-        setResizingCol(null)
-        resizeCleanupRef.current = null
+      } catch {
+        // ignore
       }
+      setResizingCol(null)
+      resizeCleanupRef.current = null
+    }
 
-      resizeCleanupRef.current = cleanup
-      window.addEventListener('pointermove', onPointerMove)
-      window.addEventListener('pointerup', cleanup)
-      window.addEventListener('pointercancel', cleanup)
-    },
-    [columnWidths, onColumnWidthChange]
-  )
+    resizeCleanupRef.current = cleanup
+    window.addEventListener('pointermove', onPointerMove)
+    window.addEventListener('pointerup', cleanup)
+    window.addEventListener('pointercancel', cleanup)
+  }
 
-  const handleResizeDoubleClick = useCallback(
-    (col: LogsColumnId) => {
-      onResetColumnWidth?.(col)
-    },
-    [onResetColumnWidth]
-  )
-
-  const handleResizeKeyDown = useCallback(
-    (col: LogsColumnId, event: ReactKeyboardEvent<HTMLDivElement>) => {
+  const resizeCtrl: HeadResizeCtrl = {
+    col: resizingCol,
+    styles: columnStyles,
+    down: handleResizePointerDown,
+    reset: (col) => onResetColumnWidth?.(col),
+    key: (col, event) => {
       if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
         event.preventDefault()
         event.stopPropagation()
@@ -1630,16 +1466,20 @@ export function VirtualizedLogsTable({
           (measured > 0 ? measured : LOGS_COLUMN_SPECS[col].defaultWidth)
         const delta = event.key === 'ArrowLeft' ? -16 : 16
         onColumnWidthChange?.(col, clampColumnWidth(col, currentWidth + delta))
-        return
-      }
-      if (event.key === 'Backspace' || event.key === 'Enter') {
+      } else if (event.key === 'Backspace' || event.key === 'Enter') {
         event.preventDefault()
         event.stopPropagation()
         onResetColumnWidth?.(col)
       }
     },
-    [columnWidths, onColumnWidthChange, onResetColumnWidth]
-  )
+  }
+  const phCls =
+    isPlaceholderData &&
+    'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
+  const timeTitle =
+    timeMode === 'relative'
+      ? '当前相对时间，点击切换为精确时刻 (HH:mm:ss)'
+      : '当前精确时刻，点击切换为相对时间'
 
   if (query.isLoading) {
     return (
@@ -1660,11 +1500,7 @@ export function VirtualizedLogsTable({
     return (
       <div
         data-placeholder={isPlaceholderData ? 'true' : undefined}
-        className={cn(
-          'py-8 text-center text-muted-foreground',
-          isPlaceholderData &&
-            'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
-        )}
+        className={cn('py-8 text-center text-muted-foreground', phCls)}
       >
         {Object.entries(filters).some(
           ([key, value]) => key !== 'excludeErrorClass' && Boolean(value)
@@ -1681,8 +1517,7 @@ export function VirtualizedLogsTable({
         data-placeholder={isPlaceholderData ? 'true' : undefined}
         className={cn(
           'flex items-center justify-center py-12 text-muted-foreground',
-          isPlaceholderData &&
-            'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
+          phCls
         )}
       >
         <Loader2 className='h-6 w-6 animate-spin motion-reduce:animate-none' />
@@ -1748,7 +1583,7 @@ export function VirtualizedLogsTable({
               size='sm'
               data-new-logs-banner=''
               onClick={() => applyPendingNewLogs(true)}
-              className='animate-log-row-enter pointer-events-auto rounded-full border-primary/40 bg-card text-xs shadow-md motion-reduce:animate-none'
+              className='animate-log-row-enter pointer-events-auto rounded-full border-primary/40 bg-card text-xs shadow-md'
             >
               <ArrowUp
                 className='h-3.5 w-3.5 text-primary'
@@ -1767,8 +1602,7 @@ export function VirtualizedLogsTable({
           className={cn(
             !isMobile &&
               `overflow-x-auto focus-visible:ring-inset ${FOCUS_RING}`,
-            isPlaceholderData &&
-              'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
+            phCls
           )}
         >
           <div
@@ -1791,187 +1625,42 @@ export function VirtualizedLogsTable({
                 >
                   <HeadCell
                     col='time'
-                    style={columnStyles.time}
                     className='pr-1.5 pl-3'
-                    title={
-                      timeMode === 'relative'
-                        ? '当前相对时间，点击切换为精确时刻 (HH:mm:ss)'
-                        : '当前精确时刻，点击切换为相对时间'
-                    }
-                    isResizing={resizingCol === 'time'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
+                    title={timeTitle}
+                    resize={resizeCtrl}
                   >
                     <button
                       type='button'
                       onClick={toggleTimeMode}
-                      title={
-                        timeMode === 'relative'
-                          ? '当前相对时间，点击切换为精确时刻 (HH:mm:ss)'
-                          : '当前精确时刻，点击切换为相对时间'
-                      }
+                      title={timeTitle}
                       className='cursor-pointer hover:text-foreground'
                     >
                       {timeMode === 'absolute' ? '时刻' : '时间'}
                     </button>
                   </HeadCell>
-                  {isHidden('user') ? null : (
-                    <HeadCell
-                      col='user'
-                      style={columnStyles.user}
-                      isResizing={resizingCol === 'user'}
-                      onResizePointerDown={handleResizePointerDown}
-                      onResizeDoubleClick={handleResizeDoubleClick}
-                      onResizeKeyDown={handleResizeKeyDown}
-                    >
-                      用户
-                    </HeadCell>
+                  {HEADER_META.map(([col, label, cls, title]) =>
+                    visibleCols.includes(col) ? (
+                      <HeadCell
+                        key={col}
+                        col={col}
+                        className={cls}
+                        title={title}
+                        resize={resizeCtrl}
+                      >
+                        {label}
+                      </HeadCell>
+                    ) : null
                   )}
-                  {isHidden('key') ? null : (
-                    <HeadCell
-                      col='key'
-                      style={columnStyles.key}
-                      isResizing={resizingCol === 'key'}
-                      onResizePointerDown={handleResizePointerDown}
-                      onResizeDoubleClick={handleResizeDoubleClick}
-                      onResizeKeyDown={handleResizeKeyDown}
-                    >
-                      密钥
-                    </HeadCell>
-                  )}
-                  {isHidden('sessionId') ? null : (
-                    <HeadCell
-                      col='sessionId'
-                      style={columnStyles.sessionId}
-                      title='实际发往上游的会话 id'
-                      isResizing={resizingCol === 'sessionId'}
-                      onResizePointerDown={handleResizePointerDown}
-                      onResizeDoubleClick={handleResizeDoubleClick}
-                      onResizeKeyDown={handleResizeKeyDown}
-                    >
-                      出站 Session
-                    </HeadCell>
-                  )}
-                  {isHidden('ip') ? null : (
-                    <HeadCell
-                      col='ip'
-                      style={columnStyles.ip}
-                      isResizing={resizingCol === 'ip'}
-                      onResizePointerDown={handleResizePointerDown}
-                      onResizeDoubleClick={handleResizeDoubleClick}
-                      onResizeKeyDown={handleResizeKeyDown}
-                    >
-                      IP
-                    </HeadCell>
-                  )}
-                  {isHidden('provider') ? null : (
-                    <HeadCell
-                      col='provider'
-                      style={columnStyles.provider}
-                      isResizing={resizingCol === 'provider'}
-                      onResizePointerDown={handleResizePointerDown}
-                      onResizeDoubleClick={handleResizeDoubleClick}
-                      onResizeKeyDown={handleResizeKeyDown}
-                    >
-                      虚拟机
-                    </HeadCell>
-                  )}
-                  <HeadCell
-                    col='model'
-                    style={columnStyles.model}
-                    isResizing={resizingCol === 'model'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    计费模型
-                  </HeadCell>
-                  {isHidden('reasoningEffort') ? null : (
-                    <HeadCell
-                      col='reasoningEffort'
-                      style={columnStyles.reasoningEffort}
-                      title='思考强度（传入与实际不一致时显示 传入/实际，含模型缺省）'
-                      isResizing={resizingCol === 'reasoningEffort'}
-                      onResizePointerDown={handleResizePointerDown}
-                      onResizeDoubleClick={handleResizeDoubleClick}
-                      onResizeKeyDown={handleResizeKeyDown}
-                    >
-                      思考强度
-                    </HeadCell>
-                  )}
-                  {isHidden('tokens') ? null : (
-                    <HeadCell
-                      col='tokens'
-                      style={columnStyles.tokens}
-                      className='text-right'
-                      isResizing={resizingCol === 'tokens'}
-                      onResizePointerDown={handleResizePointerDown}
-                      onResizeDoubleClick={handleResizeDoubleClick}
-                      onResizeKeyDown={handleResizeKeyDown}
-                    >
-                      Tokens
-                    </HeadCell>
-                  )}
-                  {isHidden('cache') ? null : (
-                    <HeadCell
-                      col='cache'
-                      style={columnStyles.cache}
-                      className='text-right'
-                      isResizing={resizingCol === 'cache'}
-                      onResizePointerDown={handleResizePointerDown}
-                      onResizeDoubleClick={handleResizeDoubleClick}
-                      onResizeKeyDown={handleResizeKeyDown}
-                    >
-                      缓存
-                    </HeadCell>
-                  )}
-                  {isHidden('cost') ? null : (
-                    <HeadCell
-                      col='cost'
-                      style={columnStyles.cost}
-                      className='text-right'
-                      isResizing={resizingCol === 'cost'}
-                      onResizePointerDown={handleResizePointerDown}
-                      onResizeDoubleClick={handleResizeDoubleClick}
-                      onResizeKeyDown={handleResizeKeyDown}
-                    >
-                      成本
-                    </HeadCell>
-                  )}
-                  {isHidden('performance') ? null : (
-                    <HeadCell
-                      col='performance'
-                      style={columnStyles.performance}
-                      className='text-right'
-                      isResizing={resizingCol === 'performance'}
-                      onResizePointerDown={handleResizePointerDown}
-                      onResizeDoubleClick={handleResizeDoubleClick}
-                      onResizeKeyDown={handleResizeKeyDown}
-                    >
-                      性能
-                    </HeadCell>
-                  )}
-                  <HeadCell
-                    col='status'
-                    style={columnStyles.status}
-                    className='pr-3 pl-1.5'
-                    isResizing={resizingCol === 'status'}
-                    onResizePointerDown={handleResizePointerDown}
-                    onResizeDoubleClick={handleResizeDoubleClick}
-                    onResizeKeyDown={handleResizeKeyDown}
-                  >
-                    状态
-                  </HeadCell>
                 </div>
               </div>
             )}
             <div
               ref={parentRef}
               className={cn(
+                'h-[min(65dvh,600px)] scroll-pb-14 overscroll-y-auto sm:h-[600px]',
                 isMobile
-                  ? 'h-[min(65dvh,600px)] scroll-pb-14 overflow-x-hidden overflow-y-auto overscroll-y-auto sm:h-[600px]'
-                  : 'h-[min(65dvh,600px)] scroll-pb-14 [scrollbar-gutter:stable] overflow-auto overscroll-y-auto sm:h-[600px]',
+                  ? 'overflow-x-hidden overflow-y-auto'
+                  : '[scrollbar-gutter:stable] overflow-auto',
                 bodyClassName
               )}
               onScroll={onBodyScroll}
@@ -2011,10 +1700,15 @@ export function VirtualizedLogsTable({
                   }
                   const realRowKey = logRowKey(row)
                   const rowKey = realRowKey || `row-${virtualRow.index}`
+                  const inTop =
+                    realRowKey !== '' && renderTop.includes(realRowKey)
                   const isWaitingEnter =
-                    realRowKey !== '' && waitingEnterKeys.has(realRowKey)
+                    (realRowKey !== '' &&
+                      stateRef.current[5].includes(realRowKey)) ||
+                    (topMode === 1 && inTop)
                   const isEntering =
-                    realRowKey !== '' && enteringKeys.has(realRowKey)
+                    (realRowKey !== '' && enteringKeys.has(realRowKey)) ||
+                    (topMode === 2 && inTop)
                   const inFlight = isInFlightLog(row)
                   const committedFail = isCommittedFailure(
                     row.statusCode,
@@ -2052,8 +1746,7 @@ export function VirtualizedLogsTable({
                         }
                         className={cn(
                           'logs-text-body relative flex h-full w-full cursor-pointer items-center border-b transition-colors outline-none focus-within:bg-accent/50',
-                          isWaitingEnter &&
-                            'opacity-0 motion-reduce:opacity-100',
+                          isWaitingEnter && 'opacity-0',
                           isEntering && 'animate-log-row-enter',
                           inFlight && 'bg-sky-50/40 dark:bg-sky-950/20',
                           isFatalError && 'bg-[color:var(--status-bad-bg)]/35',
