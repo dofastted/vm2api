@@ -37,11 +37,20 @@ pub enum QuotaField {
     Window5h = 0,
     Window7d = 1,
     Credits = 2,
+    Reset5h = 3,
+    Reset7d = 4,
 }
 
 impl QuotaField {
-    pub const ALL: [QuotaField; 3] = [Self::Window5h, Self::Window7d, Self::Credits];
+    pub const ALL: [QuotaField; 5] = [
+        Self::Window5h,
+        Self::Window7d,
+        Self::Credits,
+        Self::Reset5h,
+        Self::Reset7d,
+    ];
     pub const WINDOWS: [QuotaField; 2] = [Self::Window5h, Self::Window7d];
+    pub const RESETS: [QuotaField; 2] = [Self::Reset5h, Self::Reset7d];
 
     /// The standard window a length identifies; `None` for any other length (24h, …).
     pub fn window_from_minutes(minutes: i64) -> Option<Self> {
@@ -54,8 +63,8 @@ impl QuotaField {
 
     pub fn window_minutes(self) -> Option<i64> {
         match self {
-            Self::Window5h => Some(WINDOW_5H_MINUTES),
-            Self::Window7d => Some(WINDOW_7D_MINUTES),
+            Self::Window5h | Self::Reset5h => Some(WINDOW_5H_MINUTES),
+            Self::Window7d | Self::Reset7d => Some(WINDOW_7D_MINUTES),
             Self::Credits => None,
         }
     }
@@ -63,8 +72,8 @@ impl QuotaField {
     /// `"5h"` / `"7d"` / `"credits"`.
     pub fn id(self) -> &'static str {
         match self {
-            Self::Window5h => "5h",
-            Self::Window7d => "7d",
+            Self::Window5h | Self::Reset5h => "5h",
+            Self::Window7d | Self::Reset7d => "7d",
             Self::Credits => "credits",
         }
     }
@@ -258,19 +267,19 @@ pub struct Stamped<T> {
     pub at: Option<u64>,
 }
 
-/// A reading keyed by account: the three fields, each with its own sample time.
+/// A reading keyed by account: two utilizations, credits and two reset boundaries.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaFields<T> {
     /// The account key the fields belong to (`account_session_key`); `None` = not recorded.
     pub account: Option<String>,
-    pub fields: [Option<Stamped<T>>; 3],
+    pub fields: [Option<Stamped<T>>; 5],
 }
 
 impl<T> Default for QuotaFields<T> {
     fn default() -> Self {
         Self {
             account: None,
-            fields: [None, None, None],
+            fields: Default::default(),
         }
     }
 }
@@ -286,7 +295,7 @@ impl<T> QuotaFields<T> {
 }
 
 /// Which fields of the incoming reading landed.
-pub type Applied = [bool; 3];
+pub type Applied = [bool; 5];
 
 /// Merge `incoming` onto `held` at the writer's clock `now_ms`. Incoming sample times are clamped
 /// ([`clamp_sample_time`]) and stored clamped; a field the incoming reading lacks keeps the held
@@ -300,12 +309,12 @@ pub fn merge_fields<T>(
     let mut out = held;
     let switched = matches!((&out.account, &incoming.account), (Some(a), Some(b)) if a != b);
     if switched {
-        out.fields = [None, None, None];
+        out.fields = Default::default();
     }
     if incoming.account.is_some() {
         out.account = incoming.account;
     }
-    let mut applied = [false; 3];
+    let mut applied = [false; 5];
     for (i, inc) in incoming.fields.into_iter().enumerate() {
         let Some(mut inc) = inc else { continue };
         inc.at = inc.at.map(|at| clamp_sample_time(at, now_ms));
@@ -376,12 +385,12 @@ mod tests {
     ) -> QuotaFields<f64> {
         QuotaFields {
             account: account.map(str::to_owned),
-            fields: [w5, w7, credits],
+            fields: [w5, w7, credits, None, None],
         }
     }
 
     fn values(r: &QuotaFields<f64>) -> [Option<f64>; 3] {
-        r.fields.clone().map(|f| f.map(|s| s.value))
+        std::array::from_fn(|i| r.fields[i].as_ref().map(|s| s.value))
     }
 
     /// One row per review finding the rule decides. Credits are `1.0` (spendable) / `0.0`.

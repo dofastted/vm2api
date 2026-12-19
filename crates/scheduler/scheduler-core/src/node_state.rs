@@ -345,10 +345,10 @@ pub struct NodeMutable {
     /// Sample time of the 5h / 7d / credits reading installed for `quota_sample_account`: a
     /// traffic reading's ingress time or an official reading's upstream sample time. An official
     /// reading sampled before it does not replace that field.
-    pub quota_reading_sampled_ms: [Option<u64>; 3],
+    pub quota_reading_sampled_ms: [Option<u64>; 5],
     /// The last future sample time clamped per field (`codex_quota::FutureClamp`): the same
     /// skewed reading re-sent keeps the time it got the first time.
-    pub quota_future_clamps: [Option<FutureClamp>; 3],
+    pub quota_future_clamps: [Option<FutureClamp>; 5],
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
     pub daily_sessions_used: u32,
@@ -490,8 +490,8 @@ impl Default for NodeMutable {
             quota_fable_7d_fallback_expires_at_ms: None,
             quota_sample_account: None,
             quota_samples: [None; 2],
-            quota_reading_sampled_ms: [None; 3],
-            quota_future_clamps: [None; 3],
+            quota_reading_sampled_ms: [None; 5],
+            quota_future_clamps: [None; 5],
             host_memory_pressure: false,
             new_sessions_blocked: false,
             daily_sessions_used: 0,
@@ -1693,8 +1693,8 @@ impl NodeRuntimeState {
                     .is_some();
             if switched || !codex {
                 st.quota_samples = [None; 2];
-                st.quota_reading_sampled_ms = [None; 3];
-                st.quota_future_clamps = [None; 3];
+                st.quota_reading_sampled_ms = [None; 5];
+                st.quota_future_clamps = [None; 5];
             }
             if switched {
                 st.quota_util_5h_pct = 0.0;
@@ -1712,29 +1712,32 @@ impl NodeRuntimeState {
         }
 
         let present = [
-            upd.quota_util_5h_pct.is_some() || upd.quota_reset_5h_at_ms.is_some(),
-            upd.quota_util_7d_pct.is_some() || upd.quota_reset_7d_at_ms.is_some(),
+            upd.quota_util_5h_pct.is_some() || (!codex && upd.quota_reset_5h_at_ms.is_some()),
+            upd.quota_util_7d_pct.is_some() || (!codex && upd.quota_reset_7d_at_ms.is_some()),
             upd.has_spendable_credits.is_some()
                 || upd.codex_credits_expires_at_ms.is_some()
                 || upd.codex_credits_balance.is_some(),
+            codex && upd.quota_reset_5h_at_ms.is_some(),
+            codex && upd.quota_reset_7d_at_ms.is_some(),
         ];
         let mut stamps = if passive {
-            [Some(now_ms); 3]
+            [Some(now_ms); 5]
         } else if codex && dataplane && official {
             let at = upd.quota_sampled_at_ms;
-            [at, at, upd.codex_credits_sampled_at_ms.or(at)]
+            [at, at, upd.codex_credits_sampled_at_ms.or(at), at, at]
         } else if codex && !control_plane_only {
             let [five, seven] = upd.codex_window_sampled_at_ms.unwrap_or_default();
-            [five, seven, None] // Control-plane credits are ordered by apply_telemetry_scoped_at.
+            let [r5, r7] = upd.codex_reset_sampled_at_ms.unwrap_or([five, seven]);
+            [five, seven, None, r5, r7] // Control-plane credits are ordered by apply_telemetry_scoped_at.
         } else {
-            [None; 3]
+            [None; 5]
         };
         let order = if passive {
             scheduler_proto::codex_quota::SampleOrder::PassiveFrame
         } else {
             scheduler_proto::codex_quota::SampleOrder::Timestamp
         };
-        let mut skip = [false; 3];
+        let mut skip = [false; 5];
         for (i, stamp) in stamps.iter_mut().enumerate() {
             if !present[i] {
                 continue;
@@ -1757,13 +1760,17 @@ impl NodeRuntimeState {
             trimmed = upd.clone();
             if skip[0] {
                 trimmed.quota_util_5h_pct = None;
-                trimmed.quota_reset_5h_at_ms = None;
                 trimmed.quota_5h_fallback_expires_at_ms = None;
             }
             if skip[1] {
                 trimmed.quota_util_7d_pct = None;
-                trimmed.quota_reset_7d_at_ms = None;
                 trimmed.quota_7d_fallback_expires_at_ms = None;
+            }
+            if skip[3] {
+                trimmed.quota_reset_5h_at_ms = None;
+            }
+            if skip[4] {
+                trimmed.quota_reset_7d_at_ms = None;
             }
             if skip[2] {
                 trimmed.has_spendable_credits = None;

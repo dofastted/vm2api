@@ -1779,7 +1779,9 @@ fn passive_window_patch(ev: &CodexRuntimePersistEvent) -> Map<String, Value> {
     }
     // A previously coalesced batch already carries canonical windows with independent clocks.
     // Rebuilding from the typed columns would advance both clocks to the last frame.
-    if patch.contains_key("codex_5h_sampled_at") || patch.contains_key("codex_7d_sampled_at") {
+    if patch.keys().any(|key| {
+        key.ends_with("_sampled_at") && vm2_schedcfg::codex_quota_record::is_window_key(key)
+    }) {
         return patch;
     }
     if vm2_schedcfg::codex_quota_record::has_custom_window(&patch)
@@ -2072,8 +2074,8 @@ pub(crate) fn apply_codex_runtime_event_to_record(
         writer_now_ms,
         scheduler_proto::codex_quota::SampleOrder::PassiveFrame,
     );
-    let [apply_5h, apply_7d, apply_credits] = merged.applied;
-    let apply_window = apply_5h || apply_7d;
+    let [apply_5h, apply_7d, apply_credits, reset_5h, reset_7d] = merged.applied;
+    let apply_window = apply_5h || apply_7d || reset_5h || reset_7d;
     rec.extra = Value::Object(merged.extra);
     let (u5, r5) = extra_window_columns(&rec.extra, "5h");
     let (u7, r7) = extra_window_columns(&rec.extra, "7d");

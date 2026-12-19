@@ -406,9 +406,15 @@ fn window_sample(
         } else {
             ("secondary", 10080)
         };
-        snapshot.insert(format!("{role}_used_percent"), json!(w.used_percent));
+        if let Some(used) = w.used_percent {
+            snapshot.insert(format!("{role}_used_percent"), json!(used));
+        }
         snapshot.insert(format!("{role}_window_minutes"), json!(minutes));
-        snapshot.insert(format!("{role}_reset_at"), w.absolute_reset());
+        if let reset = w.absolute_reset()
+            && !reset.is_null()
+        {
+            snapshot.insert(format!("{role}_reset_at"), reset);
+        }
     }
     snapshot.insert("updated_at".into(), json!(sampled_ms));
     QuotaSample {
@@ -457,27 +463,21 @@ pub(crate) fn seed_scheduler_from_codex_slots(
         };
         let picked =
             vm2_schedcfg::codex_quota_record::newest_codex_reading(&vm, runtime.as_ref(), now_ms);
-        let window = |f: QuotaField| match picked.get(f) {
-            Some(Stamped {
+        // Keep equal-time utilization and reset fields in the same telemetry update.
+        let mut by_time = std::collections::BTreeMap::<u64, Vec<_>>::new();
+        for f in QuotaField::WINDOWS.into_iter().chain(QuotaField::RESETS) {
+            if let Some(Stamped {
                 value: FieldValue::Window(w),
                 at: Some(at),
-            }) => Some((w, *at)),
-            _ => None,
-        };
-        let (w5, w7) = (window(QuotaField::Window5h), window(QuotaField::Window7d));
-        let mut samples = Vec::new();
-        match (&w5, &w7) {
-            (Some((a, ta)), Some((b, tb))) if ta == tb => {
-                samples.push(window_sample(&[("5h", a), ("7d", b)], *ta));
-            }
-            _ => {
-                for (id, w) in [("5h", &w5), ("7d", &w7)] {
-                    if let Some((w, at)) = w {
-                        samples.push(window_sample(&[(id, w)], *at));
-                    }
-                }
+            }) = picked.get(f)
+            {
+                by_time.entry(*at).or_default().push((f.id(), w));
             }
         }
+        let mut samples: Vec<_> = by_time
+            .into_iter()
+            .map(|(at, windows)| window_sample(&windows, at))
+            .collect();
         if let Some(Stamped {
             value: FieldValue::Credits(credits),
             at: Some(at),

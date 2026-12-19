@@ -627,7 +627,7 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
     if let Some(account) = &picked.account {
         merged_extra.insert(codex_quota_record::ACCOUNT_KEY.into(), json!(account));
     }
-    codex_quota_record::write_windows(&mut merged_extra, &picked, [false; 3], false);
+    codex_quota_record::write_windows(&mut merged_extra, &picked, [false; 5], false);
     if !is_nullish(prop(r, "limited_until_ms")) && !truthy(merged_extra.get("codex_limited_until"))
     {
         js_set(
@@ -1533,27 +1533,42 @@ pub fn codex_telemetry_update(
         let mut q = codex_quota_details(vm, acct);
         let picked = newest_codex_reading(raw_vm, runtime, now as u64);
         let stamps = QuotaField::WINDOWS.map(|field| picked.get(field).and_then(|s| s.at));
-        if stamps.iter().any(Option::is_some) {
+        let resets = QuotaField::RESETS.map(|field| picked.get(field).and_then(|s| s.at));
+        if stamps.iter().chain(&resets).any(Option::is_some) {
             m.insert("codex_window_sampled_at_ms".into(), json!(stamps));
-            for (field, used, reset) in [
-                (QuotaField::Window5h, &mut q.u5, &mut q.reset_5h_ms),
-                (QuotaField::Window7d, &mut q.u7, &mut q.reset_7d_ms),
+            m.insert("codex_reset_sampled_at_ms".into(), json!(resets));
+            for (field, boundary, used, reset) in [
+                (
+                    QuotaField::Window5h,
+                    QuotaField::Reset5h,
+                    &mut q.u5,
+                    &mut q.reset_5h_ms,
+                ),
+                (
+                    QuotaField::Window7d,
+                    QuotaField::Reset7d,
+                    &mut q.u7,
+                    &mut q.reset_7d_ms,
+                ),
             ] {
-                if let Some(FieldValue::Window(w)) = picked.get(field).map(|s| &s.value) {
-                    *used = w.used_percent;
-                    *reset = codex_sample_time_ms(Some(&w.absolute_reset())).map(|ms| ms as f64);
-                } else {
-                    *used = None;
-                    *reset = None;
-                }
+                *used = match picked.get(field).map(|s| &s.value) {
+                    Some(FieldValue::Window(w)) => w.used_percent,
+                    _ => None,
+                };
+                *reset = match picked.get(boundary).map(|s| &s.value) {
+                    Some(FieldValue::Window(w)) => {
+                        codex_sample_time_ms(Some(&w.absolute_reset())).map(|ms| ms as f64)
+                    }
+                    _ => None,
+                };
             }
         }
         // `newSessionsBlocked = !codex && dailyGateFailClosed`.
         m.insert("new_sessions_blocked".into(), json!(false));
-        if q.reset_5h_ms.is_some() || q.u5.is_some() {
+        if q.reset_5h_ms.is_some() {
             m.insert("quota_reset_5h_at_ms".into(), opt_num(q.reset_5h_ms));
         }
-        if q.reset_7d_ms.is_some() || q.u7.is_some() {
+        if q.reset_7d_ms.is_some() {
             m.insert("quota_reset_7d_at_ms".into(), opt_num(q.reset_7d_ms));
         }
         if let Some(u5) = q.u5 {

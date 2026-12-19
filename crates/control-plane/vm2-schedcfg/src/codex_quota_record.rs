@@ -43,9 +43,30 @@ pub fn codex_reading_fields(
         ..Default::default()
     };
     if let Some(extra) = extra.filter(|e| e.is_object()) {
-        for f in QuotaField::WINDOWS {
-            if let Some(w) = codex_window_reading(extra, f.id()) {
+        for (f, reset) in QuotaField::WINDOWS.into_iter().zip(QuotaField::RESETS) {
+            if let Some(mut w) = codex_window_reading(extra, f.id()) {
                 let at = w.sampled_ms.and_then(|ms| u64::try_from(ms).ok());
+                if !w.reset_at.is_null() || w.reset_after_seconds.is_some() {
+                    let reset_at = extra
+                        .get(format!("codex_{}_reset_sampled_at", f.id()))
+                        .and_then(parse_sample_time)
+                        .or(at);
+                    let mut boundary = w.clone();
+                    boundary.used_percent = None;
+                    boundary.sampled_ms = reset_at.map(|ms| ms as i64);
+                    out.set(
+                        reset,
+                        Some(Stamped {
+                            value: FieldValue::Window(boundary),
+                            at: reset_at,
+                        }),
+                    );
+                }
+                if w.used_percent.is_none() {
+                    continue;
+                }
+                w.reset_at = Value::Null;
+                w.reset_after_seconds = None;
                 out.set(
                     f,
                     Some(Stamped {
@@ -106,7 +127,12 @@ pub fn is_window_key(k: &str) -> bool {
     window.is_some_and(|rest| {
         matches!(
             rest,
-            "used_percent" | "window_minutes" | "reset_at" | "reset_after_seconds" | "sampled_at"
+            "used_percent"
+                | "window_minutes"
+                | "reset_at"
+                | "reset_after_seconds"
+                | "sampled_at"
+                | "reset_sampled_at"
         )
     }) || k == "codex_usage_updated_at"
         || k == ACCOUNT_KEY
@@ -117,7 +143,7 @@ pub fn is_window_key(k: &str) -> bool {
 pub struct MergedReading {
     pub extra: Map<String, Value>,
     pub credits: Option<Value>,
-    /// Which of 5h / 7d / credits the incoming reading replaced.
+    /// Which utilization, credits and reset fields the incoming reading replaced.
     pub applied: Applied,
 }
 
@@ -207,23 +233,31 @@ pub(crate) fn write_windows(
     } else {
         ["primary", "secondary"]
     };
-    for (f, role) in QuotaField::WINDOWS.into_iter().zip(roles) {
+    if QuotaField::WINDOWS
+        .into_iter()
+        .chain(QuotaField::RESETS)
+        .all(|f| merged.get(f).is_none())
+    {
+        return;
+    }
+    for ((f, reset), role) in QuotaField::WINDOWS
+        .into_iter()
+        .zip(QuotaField::RESETS)
+        .zip(roles)
+    {
         let id = f.id();
         let minutes = f.window_minutes().expect("a window");
-        let w = match merged.get(f) {
+        let window = |field| match merged.get(field) {
             Some(Stamped {
                 value: FieldValue::Window(w),
                 at,
             }) => Some((w, *at)),
             _ => None,
         };
-        if w.is_none() && !(0..2).any(|i| merged.fields[i].is_some()) {
-            // No window at all (a 429 that only left `codex_limited_until`, credits only):
-            // write no window keys.
-            continue;
-        }
-        let reset_after = w
-            .filter(|_| applied[f as usize])
+        let w = window(f);
+        let boundary = window(reset);
+        let reset_after = boundary
+            .filter(|_| applied[reset as usize])
             .and_then(|(w, _)| w.reset_after_seconds);
         let fields = [
             (
@@ -233,7 +267,7 @@ pub(crate) fn write_windows(
             ),
             (
                 "window_minutes",
-                if w.is_some() {
+                if w.is_some() || boundary.is_some() {
                     json!(minutes)
                 } else {
                     Value::Null
@@ -241,7 +275,7 @@ pub(crate) fn write_windows(
             ),
             (
                 "reset_at",
-                w.map_or(Value::Null, |(w, _)| w.absolute_reset()),
+                boundary.map_or(Value::Null, |(w, _)| w.absolute_reset()),
             ),
             ("reset_after_seconds", opt_num(reset_after)),
         ];
@@ -249,13 +283,13 @@ pub(crate) fn write_windows(
             extra.insert(format!("codex_{role}_{suffix}"), v.clone());
             extra.insert(format!("codex_{id}_{suffix}"), v);
         }
-        match w.and_then(|(_, at)| at) {
-            Some(at) => {
-                extra.insert(format!("codex_{id}_sampled_at"), json!(at));
+        for (suffix, field) in [("sampled_at", w), ("reset_sampled_at", boundary)] {
+            let key = format!("codex_{id}_{suffix}");
+            if let Some(at) = field.and_then(|(_, at)| at) {
+                extra.insert(key, json!(at));
                 newest = newest.max(Some(at));
-            }
-            None => {
-                extra.remove(&format!("codex_{id}_sampled_at"));
+            } else {
+                extra.remove(&key);
             }
         }
     }
