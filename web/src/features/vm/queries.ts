@@ -25,8 +25,8 @@ export function vmCreateOptionsQueryOptions() {
 export function vmsListQueryOptions(refetchInterval?: number) {
   return queryOptions({
     queryKey: ['panel', 'vms'] as const,
-    queryFn: async () => {
-      const data = await api<VmsListResponse>('/api/panel/vms')
+    queryFn: async ({ signal }) => {
+      const data = await api<VmsListResponse>('/api/panel/vms', { signal })
       return {
         items: data.items || [],
         pool_queue: data.pool_queue,

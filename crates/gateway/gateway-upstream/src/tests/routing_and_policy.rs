@@ -592,7 +592,8 @@ pub(super) fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
         ),
         Some((ModelFamily::Claude, "__virtual_claude__"))
     );
-    // Even on a `group_type == "gemini"` key, bare `claude-*` MUST stay on `ModelFamily::Claude`!
+    // Even on a `group_type == "gemini"` key, bare `claude-*` and `gpt-*`/`codex*`/`o1..o4`
+    // MUST stay on their true family (NEVER silently redirected into `__virtual_gemini__`)!
     assert_eq!(
         classify_model_family_for_request(
             &InboundEndpointKind::AnthropicMessages,
@@ -603,6 +604,27 @@ pub(super) fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
         ),
         Some((ModelFamily::Claude, "__virtual_claude__"))
     );
+    for openai_model in [
+        "gpt-6.3-astra",
+        "gpt-6.1-sol",
+        "gpt-6-luna",
+        "gpt-5.4",
+        "gpt-4o",
+        "codex-mini",
+        "o3",
+    ] {
+        assert_eq!(
+            classify_model_family_for_request(
+                &InboundEndpointKind::OpenAiResponsesHttp,
+                openai_model,
+                &gemini_scoped_key,
+                None,
+                &empty_routing,
+            ),
+            Some((ModelFamily::Openai, "__virtual_codex__")),
+            "expected {openai_model} on group_type=gemini to stay on ModelFamily::Openai"
+        );
+    }
     // Legacy `ag-claude-*` must be strictly rejected (`None`).
     assert_eq!(
         classify_model_family_for_request(
@@ -1682,4 +1704,598 @@ pub(super) async fn failover_runner_wires_model_gated_and_continuing_node_keys()
     t_vm2.abort();
     t_ep1.abort();
     t_ep2.abort();
+}
+
+pub(super) async fn unified_cross_platform_group_type_and_strict_pool_isolation_matrix() {
+    use http::{HeaderMap, StatusCode};
+    use serde_json::{Value, json};
+
+    // Build a realistic fleet containing:
+    // - Disabled/banned Gemini envs in `__virtual_gemini__` and `pool_gemini_only` (reproducing PH24)
+    // - Healthy OpenAI `api_endpoint` / `codex_vm` nodes in `__virtual_codex__` and `pool_openai_only`
+    // - Healthy Anthropic `claude_vm` in `__virtual_claude__` and `pool_claude_only`
+    // - Healthy Gemini `gemini_env` in `pool_gemini_only`
+    let ep_oai_hits = Arc::new(AtomicUsize::new(0));
+    let (ep_oai_url, ep_oai_task) = spawn_mock_http_endpoint(
+        StatusCode::OK,
+        vec![("content-type", "application/json")],
+        vec![
+            br#"{"id":"resp_ok_1","object":"response","status":"completed","model":"gpt-6.3-astra","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":2,"output_tokens":1}}"#,
+        ],
+        Arc::clone(&ep_oai_hits),
+    )
+    .await;
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let make_node = |node_key: &str,
+                     node_type: NodeType,
+                     node_id: &str,
+                     provider: Provider,
+                     protocol: Option<&str>,
+                     enabled: bool| BackendNodeConfig {
+        node_key: CompactString::from(node_key),
+        node_type,
+        node_id: CompactString::from(node_id),
+        provider,
+        protocol: protocol.map(CompactString::from),
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 5,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 4,
+            ..Default::default()
+        },
+        enabled,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
+    };
+    let make_member =
+        |node_key: &str, node_type: NodeType, node_id: &str, enabled: bool| PoolMemberConfig {
+            node_key: CompactString::from(node_key),
+            node_type,
+            node_id: CompactString::from(node_id),
+            enabled,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: 1,
+        };
+
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        nodes: vec![
+            make_node(
+                "gemini_env:gem_off",
+                NodeType::GeminiEnv,
+                "gem_off",
+                Provider::Google,
+                Some("google"),
+                false,
+            ),
+            make_node(
+                "gemini_env:gem_ok",
+                NodeType::GeminiEnv,
+                "gem_ok",
+                Provider::Google,
+                Some("google"),
+                true,
+            ),
+            make_node(
+                "codex_vm:vm_oai_1",
+                NodeType::CodexVm,
+                "vm_oai_1",
+                Provider::Openai,
+                Some("openai"),
+                true,
+            ),
+            make_node(
+                "claude_vm:vm_cc_1",
+                NodeType::ClaudeVm,
+                "vm_cc_1",
+                Provider::Anthropic,
+                Some("anthropic"),
+                true,
+            ),
+            make_node(
+                "api_endpoint:ep_oai",
+                NodeType::ApiEndpoint,
+                "ep_oai",
+                Provider::Openai,
+                Some("openai_responses"),
+                true,
+            ),
+        ],
+        pools: vec![
+            PoolConfig {
+                id: CompactString::const_new("__virtual_gemini__"),
+                members: vec![make_member(
+                    "gemini_env:gem_off",
+                    NodeType::GeminiEnv,
+                    "gem_off",
+                    false,
+                )],
+                ..Default::default()
+            },
+            PoolConfig {
+                id: CompactString::const_new("__virtual_codex__"),
+                members: vec![make_member(
+                    "codex_vm:vm_oai_1",
+                    NodeType::CodexVm,
+                    "vm_oai_1",
+                    true,
+                )],
+                ..Default::default()
+            },
+            PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                members: vec![make_member(
+                    "claude_vm:vm_cc_1",
+                    NodeType::ClaudeVm,
+                    "vm_cc_1",
+                    true,
+                )],
+                ..Default::default()
+            },
+            PoolConfig {
+                id: CompactString::const_new("__virtual_api__"),
+                members: vec![make_member(
+                    "api_endpoint:ep_oai",
+                    NodeType::ApiEndpoint,
+                    "ep_oai",
+                    true,
+                )],
+                ..Default::default()
+            },
+            PoolConfig {
+                id: CompactString::const_new("pool_gemini_only"),
+                provider_scope: scheduler_proto::ProviderScope::Google,
+                members: vec![make_member(
+                    "gemini_env:gem_ok",
+                    NodeType::GeminiEnv,
+                    "gem_ok",
+                    true,
+                )],
+                ..Default::default()
+            },
+            PoolConfig {
+                id: CompactString::const_new("pool_openai_only"),
+                provider_scope: scheduler_proto::ProviderScope::Openai,
+                members: vec![make_member(
+                    "api_endpoint:ep_oai",
+                    NodeType::ApiEndpoint,
+                    "ep_oai",
+                    true,
+                )],
+                ..Default::default()
+            },
+            PoolConfig {
+                id: CompactString::const_new("pool_claude_only"),
+                provider_scope: scheduler_proto::ProviderScope::Anthropic,
+                members: vec![make_member(
+                    "claude_vm:vm_cc_1",
+                    NodeType::ClaudeVm,
+                    "vm_cc_1",
+                    true,
+                )],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    engine.bootstrap(BootstrapRequest {
+        config_version: Some(1),
+        config_snapshot: snap,
+        ..Default::default()
+    });
+
+    let mut fleet = MockFleetStore::default();
+    fleet.endpoints.insert(
+        "ep_oai".to_owned(),
+        Arc::new(ApiEndpointRecord {
+            id: CompactString::const_new("ep_oai"),
+            node_key: CompactString::const_new("api_endpoint:ep_oai"),
+            base_url: ep_oai_url,
+            api_key: "sk-ep-oai".to_owned(),
+            protocol: CompactString::const_new("openai_responses"),
+            enabled: true,
+            ..Default::default()
+        }),
+    );
+    let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet_arc),
+        Arc::new(MockLogSink::default()),
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::clone(&fleet_arc),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+    );
+
+    let responses_gpt = Bytes::from(
+        serde_json::to_vec(&json!({ "model": "gpt-6.3-astra", "input": "hi", "stream": false }))
+            .unwrap(),
+    );
+    let chat_gpt = Bytes::from(
+        serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .unwrap(),
+    );
+    let messages_claude = Bytes::from(
+        serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 16,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .unwrap(),
+    );
+    let responses_gemini = Bytes::from(
+        serde_json::to_vec(&json!({ "model": "gemini-2.5-pro", "input": "hi", "stream": false }))
+            .unwrap(),
+    );
+    let gemini_native_body = Bytes::from(
+        serde_json::to_vec(&json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }]
+        }))
+        .unwrap(),
+    );
+
+    let make_ctx = |req_id: &str,
+                    ep: InboundEndpointKind,
+                    path: &str,
+                    body: Bytes,
+                    api_key: ApiKeyAuthRecord| UnifiedRequestContext {
+        request_id: CompactString::from(req_id),
+        endpoint_kind: ep,
+        method: "POST".to_owned(),
+        path: path.to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: body,
+        api_key,
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+
+    // 1. PH24 exact repro: `group_type="gemini"` calling `/v1/responses` (`gpt-6.3-astra`),
+    //    `/v1/chat/completions` (`gpt-5.4`), and `/v1/messages` (`claude-sonnet-4-6`) MUST all
+    //    return `403 key_group_mismatch` BEFORE hitting the scheduler (never `503 pool_exhausted`!).
+    let gemini_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("key_c6df16c5415f"),
+        role: CompactString::const_new("user"),
+        tier_policy: Some(json!({
+            "category": "oauth",
+            "group_type": "gemini",
+            "permission_tier": "platform",
+        })),
+        ..Default::default()
+    };
+    for (rid, ep, path, body) in [
+        (
+            "req_gem_resp_gpt",
+            InboundEndpointKind::OpenAiResponsesHttp,
+            "/v1/responses",
+            responses_gpt.clone(),
+        ),
+        (
+            "req_gem_chat_gpt",
+            InboundEndpointKind::OpenAiChatCompletions,
+            "/v1/chat/completions",
+            chat_gpt.clone(),
+        ),
+        (
+            "req_gem_msg_claude",
+            InboundEndpointKind::AnthropicMessages,
+            "/v1/messages",
+            messages_claude.clone(),
+        ),
+    ] {
+        let out = runner
+            .execute_unified(make_ctx(rid, ep, path, body, gemini_key.clone()))
+            .await
+            .expect("group_type mismatch must short-circuit with 403, not ScheduleError 503");
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("{rid}: expected Immediate 403");
+        };
+        assert_eq!(resp.status, StatusCode::FORBIDDEN, "{rid}");
+        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["error"]["code"], "key_group_mismatch", "{rid}: {v}");
+    }
+
+    // 2. `group_type="anthropic"` calling OpenAI (`/v1/responses`, `/v1/chat/completions`) and
+    //    Gemini (`/v1beta/...`, `/v1/responses` with `gemini-*`) -> 403.
+    let anthropic_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("key_anth_only"),
+        role: CompactString::const_new("user"),
+        tier_policy: Some(json!({
+            "category": "oauth",
+            "group_type": "anthropic",
+            "permission_tier": "platform",
+        })),
+        ..Default::default()
+    };
+    for (rid, ep, path, body, want_code) in [
+        (
+            "req_anth_resp_gpt",
+            InboundEndpointKind::OpenAiResponsesHttp,
+            "/v1/responses",
+            responses_gpt.clone(),
+            "key_group_mismatch",
+        ),
+        (
+            "req_anth_chat_gpt",
+            InboundEndpointKind::OpenAiChatCompletions,
+            "/v1/chat/completions",
+            chat_gpt.clone(),
+            "key_group_mismatch",
+        ),
+        (
+            "req_anth_resp_gem",
+            InboundEndpointKind::OpenAiResponsesHttp,
+            "/v1/responses",
+            responses_gemini.clone(),
+            "key_group_mismatch",
+        ),
+    ] {
+        let out = runner
+            .execute_unified(make_ctx(rid, ep, path, body, anthropic_key.clone()))
+            .await
+            .expect("anthropic mismatch must return 403");
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("{rid}: expected Immediate 403");
+        };
+        assert_eq!(resp.status, StatusCode::FORBIDDEN, "{rid}");
+        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["error"]["code"], want_code, "{rid}: {v}");
+    }
+    let out_anth_v1beta = runner
+        .execute_unified(make_ctx(
+            "req_anth_v1beta",
+            InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+            },
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            gemini_native_body.clone(),
+            anthropic_key,
+        ))
+        .await
+        .expect("anthropic calling /v1beta must return 403");
+    let UnifiedExecutionOutcome::Immediate(resp_anth_v1beta) = out_anth_v1beta else {
+        panic!("expected Immediate 403 on /v1beta");
+    };
+    assert_eq!(resp_anth_v1beta.status, StatusCode::FORBIDDEN);
+    let v_anth_v1beta: Value = serde_json::from_slice(&resp_anth_v1beta.body).unwrap();
+    assert_eq!(v_anth_v1beta["error"]["status"], "PERMISSION_DENIED");
+
+    // 3. `group_type="openai"` calling Anthropic (`/v1/messages`) and Gemini (`/v1/responses`
+    //    with `gemini-*`, `/v1beta/...`) -> 403.
+    let openai_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("key_oai_only_2"),
+        role: CompactString::const_new("user"),
+        tier_policy: Some(json!({
+            "category": "oauth",
+            "group_type": "openai",
+            "permission_tier": "platform",
+        })),
+        ..Default::default()
+    };
+    for (rid, ep, path, body) in [
+        (
+            "req_oai_msg_claude",
+            InboundEndpointKind::AnthropicMessages,
+            "/v1/messages",
+            messages_claude.clone(),
+        ),
+        (
+            "req_oai_resp_gem",
+            InboundEndpointKind::OpenAiResponsesHttp,
+            "/v1/responses",
+            responses_gemini.clone(),
+        ),
+    ] {
+        let out = runner
+            .execute_unified(make_ctx(rid, ep, path, body, openai_key.clone()))
+            .await
+            .expect("openai mismatch must return 403");
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("{rid}: expected Immediate 403");
+        };
+        assert_eq!(resp.status, StatusCode::FORBIDDEN, "{rid}");
+        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["error"]["code"], "key_group_mismatch", "{rid}: {v}");
+    }
+
+    // 4. `category="api"` + `group_type="gemini"` calling `/v1/responses` with a custom unrecognized
+    //    model (`ModelFamily::Other` -> effective `Openai`) MUST still be rejected with 403 `key_group_mismatch`.
+    let api_gemini_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("key_api_gem"),
+        role: CompactString::const_new("user"),
+        tier_policy: Some(json!({
+            "category": "api",
+            "group_type": "gemini",
+            "permission_tier": "platform",
+        })),
+        ..Default::default()
+    };
+    let custom_resp_body = Bytes::from(
+        serde_json::to_vec(&json!({ "model": "my-custom-model", "input": "hi", "stream": false }))
+            .unwrap(),
+    );
+    let out_api_gem = runner
+        .execute_unified(make_ctx(
+            "req_api_gem_custom",
+            InboundEndpointKind::OpenAiResponsesHttp,
+            "/v1/responses",
+            custom_resp_body,
+            api_gemini_key,
+        ))
+        .await
+        .expect("category=api group_type=gemini calling /v1/responses must return 403");
+    let UnifiedExecutionOutcome::Immediate(resp_api_gem) = out_api_gem else {
+        panic!("expected Immediate 403");
+    };
+    assert_eq!(resp_api_gem.status, StatusCode::FORBIDDEN);
+    let v_api_gem: Value = serde_json::from_slice(&resp_api_gem.body).unwrap();
+    assert_eq!(v_api_gem["error"]["code"], "key_group_mismatch");
+
+    // 5. `strict_pool` bound to `pool_gemini_only` calling `/v1/responses` (`gpt-6.3-astra`) ->
+    //    403 `pool_unavailable` BEFORE hitting the scheduler (NOT `503 pool_exhausted`!).
+    let strict_gem_pool_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("key_strict_gem"),
+        role: CompactString::const_new("user"),
+        allowed_pool_ids: vec![CompactString::const_new("pool_gemini_only")],
+        tier_policy: Some(json!({
+            "category": "oauth",
+            "group_type": "all",
+            "pool_binding_mode": "strict_pool",
+            "default_pool_id": "pool_gemini_only",
+        })),
+        ..Default::default()
+    };
+    let out_strict_gem = runner
+        .execute_unified(make_ctx(
+            "req_strict_gem_oai",
+            InboundEndpointKind::OpenAiResponsesHttp,
+            "/v1/responses",
+            responses_gpt.clone(),
+            strict_gem_pool_key,
+        ))
+        .await
+        .expect("strict_pool bound to Gemini-only pool calling OpenAI must return 403, not 503");
+    let UnifiedExecutionOutcome::Immediate(resp_strict_gem) = out_strict_gem else {
+        panic!("expected Immediate 403");
+    };
+    assert_eq!(resp_strict_gem.status, StatusCode::FORBIDDEN);
+    let v_strict_gem: Value = serde_json::from_slice(&resp_strict_gem.body).unwrap();
+    assert_eq!(v_strict_gem["error"]["code"], "pool_unavailable");
+
+    // 6. `strict_pool` bound to `pool_openai_only` WITH stale `group_type="gemini"` calling
+    //    `/v1/responses` (`gpt-6.3-astra`) MUST succeed on `ep_oai` (never hijacked to Gemini!),
+    //    and calling `/v1/messages` (`claude-sonnet-4-6`) or `/v1beta/...` MUST fail fast with 403!
+    let strict_oai_stale_gem = ApiKeyAuthRecord {
+        id: CompactString::const_new("key_strict_oai_stale_gem"),
+        role: CompactString::const_new("user"),
+        allowed_pool_ids: vec![CompactString::const_new("pool_openai_only")],
+        tier_policy: Some(json!({
+            "category": "oauth",
+            "group_type": "gemini",
+            "pool_binding_mode": "strict_pool",
+            "default_pool_id": "pool_openai_only",
+        })),
+        ..Default::default()
+    };
+    let out_strict_oai_ok = runner
+        .execute_unified(make_ctx(
+            "req_strict_oai_ok",
+            InboundEndpointKind::OpenAiResponsesHttp,
+            "/v1/responses",
+            responses_gpt.clone(),
+            strict_oai_stale_gem.clone(),
+        ))
+        .await
+        .expect("strict_pool bound to OpenAI pool with stale group_type=gemini must succeed");
+    let UnifiedExecutionOutcome::Immediate(resp_strict_oai_ok) = out_strict_oai_ok else {
+        panic!("expected Immediate 200");
+    };
+    assert_eq!(resp_strict_oai_ok.status, StatusCode::OK);
+    assert_eq!(ep_oai_hits.load(Ordering::SeqCst), 1);
+
+    let out_strict_oai_cc = runner
+        .execute_unified(make_ctx(
+            "req_strict_oai_cc",
+            InboundEndpointKind::AnthropicMessages,
+            "/v1/messages",
+            messages_claude,
+            strict_oai_stale_gem.clone(),
+        ))
+        .await
+        .expect("strict_pool OpenAI pool calling Claude must return 403");
+    let UnifiedExecutionOutcome::Immediate(resp_strict_oai_cc) = out_strict_oai_cc else {
+        panic!("expected Immediate 403");
+    };
+    assert_eq!(resp_strict_oai_cc.status, StatusCode::FORBIDDEN);
+    let v_strict_oai_cc: Value = serde_json::from_slice(&resp_strict_oai_cc.body).unwrap();
+    assert_eq!(v_strict_oai_cc["error"]["code"], "pool_unavailable");
+
+    let out_strict_oai_gem = runner
+        .execute_unified(make_ctx(
+            "req_strict_oai_gem",
+            InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+            },
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            gemini_native_body,
+            strict_oai_stale_gem,
+        ))
+        .await
+        .expect("strict_pool OpenAI pool calling /v1beta must return 403");
+    let UnifiedExecutionOutcome::Immediate(resp_strict_oai_gem) = out_strict_oai_gem else {
+        panic!("expected Immediate 403");
+    };
+    assert_eq!(resp_strict_oai_gem.status, StatusCode::FORBIDDEN);
+    let v_strict_oai_gem: Value = serde_json::from_slice(&resp_strict_oai_gem.body).unwrap();
+    assert_eq!(v_strict_oai_gem["error"]["status"], "PERMISSION_DENIED");
+
+    // 7. `group_type="all"` resolves each protocol to its matching virtual pool (verifying
+    //    `__virtual_codex__` / `__virtual_claude__` / `__virtual_gemini__` via classifier).
+    let all_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("key_all"),
+        role: CompactString::const_new("user"),
+        tier_policy: Some(json!({ "category": "oauth", "group_type": "all" })),
+        ..Default::default()
+    };
+    assert_eq!(
+        classify_model_family_for_request(
+            &InboundEndpointKind::OpenAiResponsesHttp,
+            "gpt-6.3-astra",
+            &all_key,
+            None,
+            &json!({}),
+        ),
+        Some((ModelFamily::Openai, "__virtual_codex__"))
+    );
+    assert_eq!(
+        classify_model_family_for_request(
+            &InboundEndpointKind::AnthropicMessages,
+            "claude-sonnet-4-6",
+            &all_key,
+            None,
+            &json!({}),
+        ),
+        Some((ModelFamily::Claude, "__virtual_claude__"))
+    );
+    assert_eq!(
+        classify_model_family_for_request(
+            &InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+            },
+            "gemini-2.5-pro",
+            &all_key,
+            None,
+            &json!({}),
+        ),
+        Some((ModelFamily::Gemini, "__virtual_gemini__"))
+    );
+
+    ep_oai_task.abort();
 }

@@ -8859,6 +8859,9 @@ export function createGeminiPublicHandler({
     const inboundSessionId = sessionIdForLog(logBag.session_id) || sessionIdForLog(stickyHeader)
     logBag.session_id = inboundSessionId
     logBag.outbound_session_id = inboundSessionId
+    requestLog?.updatePhase?.(activeLogCtx?.request_id, {
+      session_id: inboundSessionId,
+    })
 
     const denied = keyModelError(req, targetModel, { anthropic: messages })
     if (denied) {

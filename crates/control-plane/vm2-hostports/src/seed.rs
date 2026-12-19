@@ -34,7 +34,7 @@ pub const SEED_FILES: [&str; 3] = ["settings.json", "claude.setting", "kin-seed.
 /// `NONESSENTIAL_TRAFFIC_ENV_KEY`.
 pub const NONESSENTIAL_TRAFFIC_ENV_KEY: &str = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC";
 /// `OFFICIAL_CLI_VERSION` (identity/vm-identity.mjs:23).
-pub const OFFICIAL_CLI_VERSION: &str = "2.1.337";
+pub const OFFICIAL_CLI_VERSION: &str = "2.1.348";
 /// `KIN_SEED_SCHEMA`.
 pub const KIN_SEED_SCHEMA: &str = "kin-seed/2";
 const MAX_SEED: u64 = 1 << 20;

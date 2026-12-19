@@ -20,50 +20,32 @@ use super::{
 /// Tracks `routing` -> `acquiring` -> `streaming` phase transitions and guarantees
 /// `LogSink::clear_inflight` on completion, error, abort, or task drop.
 pub(super) struct UnifiedInflightGuard {
-    pub(super) log_sink: Arc<dyn LogSink>,
-    pub(super) request_id: CompactString,
-    pub(super) meta: InflightMeta,
-    pub(super) cleared: bool,
+    log_sink: Arc<dyn LogSink>,
+    meta: Arc<parking_lot::Mutex<Option<InflightMeta>>>,
 }
 
 impl UnifiedInflightGuard {
     pub(super) fn start(log_sink: Arc<dyn LogSink>, meta: InflightMeta) -> Self {
-        let request_id = meta.request_id.clone();
         let skipped = meta.log_mode.as_deref() == Some("off");
         if !skipped {
-            log_sink.mark_inflight(request_id.as_str(), &meta);
+            log_sink.mark_inflight(meta.request_id.as_str(), &meta);
         }
         Self {
             log_sink,
-            request_id,
-            meta,
-            cleared: skipped,
+            meta: Arc::new(parking_lot::Mutex::new((!skipped).then_some(meta))),
         }
     }
 
     pub(super) fn update_phase(&mut self, mutate: impl FnOnce(&mut InflightMeta)) {
-        if self.cleared {
-            return;
+        if let Some(meta) = self.meta.lock().as_mut() {
+            mutate(meta);
+            self.log_sink.mark_inflight(meta.request_id.as_str(), meta);
         }
-        mutate(&mut self.meta);
-        self.log_sink
-            .mark_inflight(self.request_id.as_str(), &self.meta);
-    }
-
-    pub(super) fn snapshot_meta(&self) -> Option<(Arc<dyn LogSink>, CompactString, InflightMeta)> {
-        (!self.cleared).then(|| {
-            (
-                Arc::clone(&self.log_sink),
-                self.request_id.clone(),
-                self.meta.clone(),
-            )
-        })
     }
 
     pub(super) fn clear_now(&mut self) {
-        if !self.cleared {
-            self.cleared = true;
-            self.log_sink.clear_inflight(self.request_id.as_str());
+        if let Some(meta) = self.meta.lock().take() {
+            self.log_sink.clear_inflight(meta.request_id.as_str());
         }
     }
 }
@@ -84,8 +66,11 @@ impl ActiveLeaseHeartbeatGuard {
     pub(super) fn spawn(
         engine: Arc<SchedulerEngine>,
         lease_id: scheduler_proto::LeaseId,
-        inflight_refresh: Option<(Arc<dyn LogSink>, CompactString, InflightMeta)>,
+        inflight: Option<&UnifiedInflightGuard>,
     ) -> Self {
+        // Serialize refresh with updates and clear. A pre-dispatch snapshot would
+        // erase the outbound ID on every heartbeat or resurrect a finished row.
+        let refresh = inflight.map(|guard| (Arc::clone(&guard.log_sink), Arc::clone(&guard.meta)));
         let interval_dur = stream_lease_heartbeat_interval(engine.lease_ttl_ms());
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval_dur);
@@ -100,8 +85,10 @@ impl ActiveLeaseHeartbeatGuard {
                 if resp.renewed == 0 {
                     break;
                 }
-                if let Some((ref sink, ref req_id, ref meta)) = inflight_refresh {
-                    sink.mark_inflight(req_id.as_str(), meta);
+                if let Some((sink, current)) = &refresh {
+                    if let Some(meta) = current.lock().as_ref() {
+                        sink.mark_inflight(meta.request_id.as_str(), meta);
+                    }
                 }
             }
         });

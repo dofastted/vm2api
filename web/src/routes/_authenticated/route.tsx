@@ -8,12 +8,35 @@ import {
 } from '@tanstack/react-router'
 import { useAuthStore } from '@/stores/auth-store'
 import { ApiError } from '@/lib/api'
+import { resetPanelQuerySession } from '@/lib/query-session'
 import { hasSession } from '@/lib/session'
 import { AuthenticatedLayout } from '@/components/layout/authenticated-layout'
+import {
+  CardGridSkeleton,
+  PageHeaderSkeleton,
+  SectionSkeleton,
+} from '@/components/page-skeletons'
 import { AuthenticatedError } from '@/features/auth/authenticated-route-shell'
 import { meQueryOptions } from '@/features/auth/queries'
 import { guardPanelRoute } from '@/features/auth/route-guard'
 import { FleetActions } from '@/features/fleet/fleet-actions'
+
+function AuthenticatedPending() {
+  return (
+    <AuthenticatedLayout>
+      <main
+        id='main-content'
+        tabIndex={-1}
+        aria-busy='true'
+        className='mx-auto w-full max-w-7xl space-y-4 p-4'
+      >
+        <PageHeaderSkeleton />
+        <CardGridSkeleton cards={4} />
+        <SectionSkeleton rows={4} />
+      </main>
+    </AuthenticatedLayout>
+  )
+}
 
 export const Route = createFileRoute('/_authenticated')({
   beforeLoad: async ({ context, location, preload }) => {
@@ -21,6 +44,12 @@ export const Route = createFileRoute('/_authenticated')({
       // Bare console entry is the public welcome; deep links go to the sign-in page.
       if (location.pathname === '/') throw redirect({ to: '/welcome' })
       throw redirect({ to: '/login', search: { redirect: location.href } })
+    }
+    // 静态图表分包不含敏感数据，可在 ACL 校验（me）期间并行预热，不绕过任何接口权限检查。
+    if (location.pathname === '/statistics') {
+      void import('@/features/statistics/statistics-area-chart-loader')
+        .then((m) => m.warmStatisticsAreaChart())
+        .catch(() => undefined)
     }
     await guardPanelRoute({
       queryClient: context.queryClient,
@@ -30,17 +59,7 @@ export const Route = createFileRoute('/_authenticated')({
   },
   pendingMs: 150,
   pendingMinMs: 0,
-  pendingComponent: () => (
-    <main
-      id='main-content'
-      tabIndex={-1}
-      aria-busy='true'
-      className='mx-auto max-w-7xl space-y-4 p-4'
-    >
-      <div className='h-7 w-48 rounded-md bg-accent motion-safe:animate-pulse' />
-      <div className='h-64 rounded-xl bg-accent motion-safe:animate-pulse' />
-    </main>
-  ),
+  pendingComponent: AuthenticatedPending,
   errorComponent: AuthenticatedError,
   component: Authenticated,
 })
@@ -67,7 +86,7 @@ function Authenticated() {
   useEffect(() => {
     if (meQuery.error instanceof ApiError && meQuery.error.status === 401) {
       signOut()
-      queryClient.removeQueries({ queryKey: meQueryOptions().queryKey })
+      void resetPanelQuerySession(queryClient)
       navigate({ to: '/login' })
     }
   }, [meQuery.error, signOut, queryClient, navigate])
