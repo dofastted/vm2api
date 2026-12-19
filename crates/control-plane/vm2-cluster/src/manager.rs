@@ -480,13 +480,13 @@ impl ClusterManager {
 
     /// True iff this manager holds leadership (both local flag and `ManagerHooks::is_leader`).
     pub fn is_leader(&self) -> bool {
-        self.leader.load(Ordering::Acquire) && self.hooks.is_leader()
+        self.leader.load(Ordering::SeqCst) && self.hooks.is_leader()
     }
 
     /// Update the local leadership flag (set `false` on standby boot or demotion before calling
     /// [`Self::demote_relays`]; set `true` or call [`Self::promote_to_leader`] on promotion).
     pub fn set_leader(&self, is_leader: bool) {
-        self.leader.store(is_leader, Ordering::Release);
+        self.leader.store(is_leader, Ordering::SeqCst);
     }
 
     fn require_leader(&self, what: &str) -> ClusterResult<()> {
@@ -517,7 +517,7 @@ impl ClusterManager {
             if existing.alive() {
                 return Ok(());
             }
-            existing.stop(true);
+            existing.stop(existing.snapshot().listening);
             self.bridges.lock().remove(id);
         }
         let l2 = winning.clone();
@@ -530,7 +530,7 @@ impl ClusterManager {
             None,
         );
         if let Err(e) = bridge.start() {
-            bridge.stop(true);
+            bridge.stop(false);
             tracing::warn!(node = %id, "[cluster] bridge failed: {}", e.message);
             return Err(e);
         }
@@ -658,7 +658,7 @@ impl ClusterManager {
         }
         old_link.stop();
         if let Some(b) = self.bridges.lock().remove(id) {
-            b.stop(true);
+            b.stop(b.snapshot().listening);
         }
         let slot_ids: Vec<String> = self
             .slot_relays
@@ -764,10 +764,12 @@ impl ClusterManager {
             if !self.is_leader()
                 && let Some(b) = self.bridges.lock().remove(&id)
             {
-                b.stop(true);
+                b.stop(b.snapshot().listening);
             }
         }
-        let slot_ids: Vec<String> = self.slot_relays.lock().keys().cloned().collect();
+        let mut slot_ids: std::collections::BTreeSet<String> =
+            self.slot_relay_locks.lock().keys().cloned().collect();
+        slot_ids.extend(self.slot_relays.lock().keys().cloned());
         for vm in slot_ids {
             let slock = self.slot_relay_lock(&vm);
             let guard = SlotRelayGuard::lock(&slock, &vm);
@@ -865,14 +867,19 @@ impl ClusterManager {
     }
 
     /// Demote from Leader (e.g. `SIGUSR1` standby handover): stop and drop all local Docker and
-    /// slot relay listeners while keeping SSH links alive.
+    /// slot relay listeners while keeping SSH links alive, draining any in-flight per-slot bind
+    /// or teardown operations before returning ownership to the successor color (`Round 22 P1`).
     pub fn demote_relays(&self, unlink: bool) {
-        let demote_epoch = self.activation_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let demote_epoch = self.activation_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.set_leader(false);
         for b in std::mem::take(&mut *self.bridges.lock()).into_values() {
-            b.stop(unlink);
+            b.stop(unlink && b.snapshot().listening);
         }
-        let slot_ids: Vec<String> = self.slot_relays.lock().keys().cloned().collect();
+        // Snapshot `slot_relay_locks` and `slot_relays` independently (never nested) so every
+        // active/in-flight bind or teardown on any slot drains before demotion finishes.
+        let mut slot_ids: std::collections::BTreeSet<String> =
+            self.slot_relay_locks.lock().keys().cloned().collect();
+        slot_ids.extend(self.slot_relays.lock().keys().cloned());
         for vm in slot_ids {
             let slock = self.slot_relay_lock(&vm);
             let _guard = slock.lock();
@@ -888,8 +895,8 @@ impl ClusterManager {
                 }
             };
             if let Some(r) = removed {
-                r.kernel.stop(unlink);
-                r.worker.stop(unlink);
+                r.kernel.stop(unlink && r.kernel.snapshot().listening);
+                r.worker.stop(unlink && r.worker.snapshot().listening);
             }
         }
     }
@@ -932,15 +939,17 @@ impl ClusterManager {
             w.link.stop();
         }
         for b in std::mem::take(&mut *self.bridges.lock()).into_values() {
-            b.stop(unlink);
+            b.stop(unlink && b.snapshot().listening);
         }
-        let slot_ids: Vec<String> = self.slot_relays.lock().keys().cloned().collect();
+        let mut slot_ids: std::collections::BTreeSet<String> =
+            self.slot_relay_locks.lock().keys().cloned().collect();
+        slot_ids.extend(self.slot_relays.lock().keys().cloned());
         for vm in slot_ids {
             let slock = self.slot_relay_lock(&vm);
             let _guard = slock.lock();
             if let Some(r) = self.slot_relays.lock().remove(&vm) {
-                r.kernel.stop(unlink);
-                r.worker.stop(unlink);
+                r.kernel.stop(unlink && r.kernel.snapshot().listening);
+                r.worker.stop(unlink && r.worker.snapshot().listening);
             }
         }
         self.attach_locks.lock().clear();
@@ -1958,14 +1967,18 @@ impl ClusterManager {
         };
         let kernel = mk("kernel.sock", kp.clone());
         let worker = mk("worker.sock", wp.clone());
-        let started = kernel.start().and_then(|()| worker.start());
-        if let Err(e) = started {
+        if let Err(e) = kernel.start() {
+            kernel.stop(false);
+            worker.stop(false);
+            return Err(e);
+        }
+        if let Err(e) = worker.start() {
             kernel.stop(true);
-            worker.stop(true);
+            worker.stop(false);
             if !self.slot_relays.lock().contains_key(vm_id)
                 && let Some(dir) = kp.parent()
             {
-                let _ = std::fs::remove_dir_all(dir);
+                let _ = std::fs::remove_dir(dir);
             }
             return Err(e);
         }
@@ -2006,12 +2019,14 @@ impl ClusterManager {
             }
         };
         if !published {
+            // Inode-checked unlink via `SocketRelay::stop(true)` + empty-only `remove_dir`:
+            // never use `remove_dir_all` on shared blue/green socket directories (`Round 22 P1`).
             kernel.stop(true);
             worker.stop(true);
             if !self.slot_relays.lock().contains_key(vm_id)
                 && let Some(dir) = kp.parent()
             {
-                let _ = std::fs::remove_dir_all(dir);
+                let _ = std::fs::remove_dir(dir);
             }
             return Err(ClusterError::new(
                 409,
@@ -2022,7 +2037,7 @@ impl ClusterManager {
         Ok((kp, wp, true))
     }
 
-    /// Tear down and remove a slot's local relays and directory while holding `slot_relay_lock`.
+    /// Tear down and remove a slot's local relays and empty directory while holding `slot_relay_lock`.
     fn drop_slot_relays_locked(&self, vm_id: &str, guard: &SlotRelayGuard<'_>) {
         debug_assert_eq!(guard.vm_id, vm_id);
         let Some(r) = self.slot_relays.lock().remove(vm_id) else {
@@ -2035,14 +2050,14 @@ impl ClusterManager {
                 f(vm_id);
             }
         }
-        r.kernel.stop(true);
-        r.worker.stop(true);
-        // Only remove the slot directory after owning/dropping the entry and confirming no
-        // replacement exists while still holding `slot_relay_lock(vm_id)`.
+        r.kernel.stop(r.kernel.snapshot().listening);
+        r.worker.stop(r.worker.snapshot().listening);
+        // Empty-only `remove_dir` preserves any successor color's sockets in the shared directory
+        // (`Round 22 P1`) while still cleaning up empty slot directories.
         if !self.slot_relays.lock().contains_key(vm_id)
             && let Some(dir) = r.kernel.socket_path.parent()
         {
-            let _ = std::fs::remove_dir_all(dir);
+            let _ = std::fs::remove_dir(dir);
         }
     }
 
@@ -2682,7 +2697,7 @@ impl ClusterManager {
             l.link.stop();
         }
         if let Some(b) = self.bridges.lock().remove(id) {
-            b.stop(true);
+            b.stop(b.snapshot().listening);
         }
         let slot_ids: Vec<String> = self
             .slot_relays
@@ -2703,7 +2718,9 @@ impl ClusterManager {
                 self.drop_slot_relays_locked(&vm, &guard);
             }
         }
-        let _ = std::fs::remove_dir_all(self.cfg.socket_dir.join(id));
+        let node_dir = self.cfg.socket_dir.join(id);
+        let _ = std::fs::remove_dir(node_dir.join("slots"));
+        let _ = std::fs::remove_dir(&node_dir);
         self.health.lock().remove(id);
         self.installs.lock().remove(id);
         self.direct.lock().remove(id);
@@ -4158,13 +4175,13 @@ mod standby_promotion_tests {
         }
 
         // Thread 1: public `drop_slot_relays("vm-drop")` pauses right after removing from map,
-        // BEFORE `stop(true)` and `remove_dir_all`.
+        // BEFORE inode-checked `stop` and empty-only `remove_dir`.
         let m_drop = Arc::clone(&mgr);
         let drop_task = tokio::task::spawn_blocking(move || {
             m_drop.drop_slot_relays("vm-drop");
         });
 
-        // Wait until teardown has removed the map entry and paused before `remove_dir_all`.
+        // Wait until teardown has removed the map entry and paused before slot-dir cleanup.
         let entered_wait = Arc::clone(&entered);
         tokio::task::spawn_blocking(move || {
             let mut flag = entered_wait.0.lock().unwrap();
@@ -4183,7 +4200,7 @@ mod standby_promotion_tests {
         .unwrap();
         assert!(
             !mgr.has_slot_relays("vm-drop"),
-            "map entry must be removed while teardown is paused before remove_dir_all"
+            "map entry must be removed while teardown is paused before slot-dir cleanup"
         );
 
         // Thread 2: concurrent rebind on the exact same `vm-drop` while teardown is paused.
@@ -4192,14 +4209,15 @@ mod standby_promotion_tests {
             tokio::spawn(async move { m_rebind.ensure_slot_relays("n-drop", "vm-drop").await });
 
         // Give the rebind task time to contend on the per-slot lock; it MUST wait until teardown
-        // finishes `remove_dir_all` rather than publishing replacement sockets into a doomed dir.
+        // finishes its slot-dir cleanup rather than publishing replacement sockets mid-teardown.
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(
             !mgr.has_slot_relays("vm-drop"),
             "rebind must remain serialized behind public drop_slot_relays until teardown completes"
         );
 
-        // Resume teardown so it runs `stop(true)` + `remove_dir_all`, then releases the slot lock.
+        // Resume teardown so it runs inode-checked `stop` + empty-only `remove_dir`, then releases
+        // the slot lock.
         {
             let mut go = release.0.lock().unwrap();
             *go = true;
@@ -4228,7 +4246,7 @@ mod standby_promotion_tests {
         );
         assert!(
             kp.exists() && wp.exists(),
-            "replacement kernel.sock and worker.sock must survive teardown remove_dir_all"
+            "replacement kernel.sock and worker.sock must survive teardown slot-dir cleanup"
         );
         let _kconn = tokio::net::UnixStream::connect(&kp)
             .await
@@ -4432,6 +4450,201 @@ mod standby_promotion_tests {
             .expect("rebound worker.sock must accept connections");
 
         mgr.stop(true).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round22_p1_two_manager_demoted_repair_drains_and_never_deletes_successor_sockets() {
+        let tmp = short_test_socket_dir("r22bg");
+        let repo = Arc::new(MemoryRepo::default());
+        repo.insert(&node_spec("n-bg", 1)).await.unwrap();
+
+        let mut slots_by_node = BTreeMap::new();
+        slots_by_node.insert("n-bg".to_owned(), vec!["vm-bg".to_owned()]);
+        let blue_hooks = Arc::new(ToggleHooks {
+            leader: AtomicBool::new(true),
+            overlap: AtomicBool::new(false),
+            slots_by_node: slots_by_node.clone(),
+        });
+        let green_hooks = Arc::new(ToggleHooks {
+            leader: AtomicBool::new(false),
+            overlap: AtomicBool::new(false),
+            slots_by_node,
+        });
+
+        let blue = ClusterManager::new(
+            repo.clone(),
+            ManagerConfig {
+                socket_dir: tmp.clone(),
+                public_ip: "127.0.0.1".to_owned(),
+            },
+            blue_hooks.clone(),
+        );
+        let green = ClusterManager::new(
+            repo,
+            ManagerConfig {
+                socket_dir: tmp.clone(),
+                public_ip: "127.0.0.1".to_owned(),
+            },
+            green_hooks.clone(),
+        );
+        blue.set_leader(true);
+        green.set_leader(false);
+
+        // Blue starts as Leader, then drops `vm-bg` so `vm-bg` is unpublished when Blue's
+        // health repair binds both sockets and pauses before publication.
+        blue.promote_to_leader().await.unwrap();
+        blue.drop_slot_relays("vm-bg");
+        assert!(!blue.has_slot_relays("vm-bg"));
+
+        let bound_blue = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release_blue = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let fired = Arc::new(AtomicBool::new(false));
+        {
+            let bound_blue = Arc::clone(&bound_blue);
+            let release_blue = Arc::clone(&release_blue);
+            let fired = Arc::clone(&fired);
+            *blue.before_slot_publish_hook.lock() = Some(Arc::new(
+                move |nid: &str, vid: &str, _link: &Arc<SshLink>| {
+                    if nid == "n-bg" && vid == "vm-bg" && !fired.swap(true, Ordering::AcqRel) {
+                        {
+                            let mut flag = bound_blue.0.lock().unwrap();
+                            *flag = true;
+                            bound_blue.1.notify_all();
+                        }
+                        let mut go = release_blue.0.lock().unwrap();
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while !*go {
+                            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let (g, _) = release_blue.1.wait_timeout(go, rem).unwrap();
+                            go = g;
+                        }
+                    }
+                },
+            ));
+        }
+
+        // 1. Start Blue's health repair and wait until it has bound both sockets on disk and
+        //    paused right before final publication.
+        let blue_for_repair = Arc::clone(&blue);
+        let repair_task = tokio::spawn(async move {
+            blue_for_repair.health_tick().await;
+        });
+        let bound_wait = Arc::clone(&bound_blue);
+        tokio::task::spawn_blocking(move || {
+            let mut flag = bound_wait.0.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !*flag {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for Blue health repair to bind sockets"
+                );
+                let (g, _) = bound_wait.1.wait_timeout(flag, rem).unwrap();
+                flag = g;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 2. Call `blue.demote_relays(false)` on another thread: it MUST flip Blue out of Leader
+        //    immediately AND wait to drain Blue's in-flight bind before returning.
+        blue_hooks.leader.store(false, Ordering::Release);
+        let blue_for_demote = Arc::clone(&blue);
+        let demote_task = tokio::task::spawn_blocking(move || {
+            blue_for_demote.demote_relays(false);
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !blue.is_leader(),
+            "blue.demote_relays must clear leadership immediately"
+        );
+        assert!(
+            !demote_task.is_finished(),
+            "blue.demote_relays(false) must drain in-flight slot relay bind before returning"
+        );
+
+        // 3. Even if Green promotes and binds new live sockets at the exact same shared paths
+        //    BEFORE Blue's stale repair resumes and runs its failure cleanup:
+        green_hooks.leader.store(true, Ordering::Release);
+        green.promote_to_leader().await.unwrap();
+        let (kp, wp) = green.slot_relay_paths("n-bg", "vm-bg");
+        assert!(kp.exists() && wp.exists());
+        assert!(
+            green.slot_bridge_alive("n-bg", "vm-bg").1,
+            "Green slot bridge must be alive right after promotion"
+        );
+        let _gk1 = tokio::net::UnixStream::connect(&kp)
+            .await
+            .expect("Green kernel.sock must accept connections before Blue resumes");
+        let _gw1 = tokio::net::UnixStream::connect(&wp)
+            .await
+            .expect("Green worker.sock must accept connections before Blue resumes");
+
+        // 4. Release Blue's paused repair: Blue fails final validation, runs inode-owned `stop` +
+        //    empty-only `remove_dir` (NOT `remove_dir_all`), and `demote_task` completes.
+        {
+            let mut go = release_blue.0.lock().unwrap();
+            *go = true;
+            release_blue.1.notify_all();
+        }
+        let (repair_res, demote_res) = tokio::time::timeout(Duration::from_secs(10), async {
+            (repair_task.await, demote_task.await)
+        })
+        .await
+        .expect("Blue repair and demote_relays must drain cleanly without deadlock");
+        repair_res.unwrap();
+        demote_res.unwrap();
+        *blue.before_slot_publish_hook.lock() = None;
+
+        // 5. Verify Green's live sockets survived untouched and accept fresh connections!
+        assert!(
+            !blue.has_slot_relays("vm-bg"),
+            "demoted Blue must not publish stale repair"
+        );
+        assert!(
+            kp.exists() && wp.exists(),
+            "Green kernel.sock and worker.sock must survive demoted Blue cleanup"
+        );
+        assert!(
+            green.slot_bridge_alive("n-bg", "vm-bg").1,
+            "Green slot_bridge_alive must stay true after Blue repair exits"
+        );
+        let _gk2 = tokio::net::UnixStream::connect(&kp)
+            .await
+            .expect("Green kernel.sock must accept fresh connections after Blue repair exits");
+        let _gw2 = tokio::net::UnixStream::connect(&wp)
+            .await
+            .expect("Green worker.sock must accept fresh connections after Blue repair exits");
+
+        // 6. Cross-color public `drop_slot_relays` safety: even if Blue still had an entry for a
+        //    shared slot path that Green rebound with new inodes, `blue.drop_slot_relays` MUST
+        //    NOT delete Green's sockets or directory.
+        blue_hooks.leader.store(true, Ordering::Release);
+        blue.set_leader(true);
+        let _ = blue.ensure_slot_relays("n-bg", "vm-bg2").await.unwrap();
+        let (kp2, wp2) = green.ensure_slot_relays("n-bg", "vm-bg2").await.unwrap();
+        blue.drop_slot_relays("vm-bg2");
+        assert!(
+            kp2.exists() && wp2.exists(),
+            "cross-color blue.drop_slot_relays must not remove Green's rebound sockets"
+        );
+        assert!(
+            green.slot_bridge_alive("n-bg", "vm-bg2").1,
+            "Green vm-bg2 relay must remain alive after Blue's public drop_slot_relays"
+        );
+        let _gk3 = tokio::net::UnixStream::connect(&kp2)
+            .await
+            .expect("Green vm-bg2 kernel.sock must accept fresh connections");
+        let _gw3 = tokio::net::UnixStream::connect(&wp2)
+            .await
+            .expect("Green vm-bg2 worker.sock must accept fresh connections");
+
+        green.stop(true).await;
+        blue.stop(false).await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
