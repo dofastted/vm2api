@@ -306,7 +306,11 @@ pub enum CodexAccessRefreshOutcome {
     /// Access token rotated and persisted to `vms/<id>/codex-credentials.json`; replay once on same slot.
     Rotated,
     /// OAuth token endpoint reported explicit revocation/dead grant; park slot and fail over.
-    GrantDead { reason: CompactString },
+    GrantDead {
+        reason: CompactString,
+        grant: scheduler_proto::CodexGrant,
+        observed_at_ms: u64,
+    },
     /// Refresh skipped (e.g. shared kernel mode, missing RT, or transient network failure).
     Skipped { reason: CompactString },
 }
@@ -467,6 +471,33 @@ impl FailoverRunner {
     pub fn with_codex_per_slot_refresh_hook(mut self, hook: CodexPerSlotRefreshHook) -> Self {
         self.codex_per_slot_refresh_hook = Some(hook);
         self
+    }
+
+    pub fn report_codex_revocation(
+        engine: &SchedulerEngine,
+        node_key: NodeKey,
+        grant: &scheduler_proto::CodexGrant,
+        observed_at_ms: u64,
+        reason: CompactString,
+    ) -> bool {
+        let source = scheduler_proto::TelemetrySource::DataPlane;
+        engine
+            .update_telemetry_from_at(
+                source,
+                scheduler_proto::TelemetryBatchRequest {
+                    source,
+                    nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                        node_key,
+                        schedulable: Some(false),
+                        unschedulable_reason: Some(Some(reason)),
+                        ..Default::default()
+                    }],
+                },
+                observed_at_ms,
+                grant,
+            )
+            .updated
+            == 1
     }
 
     /// Apply a Codex upstream response to the scheduler node and emit its parsed runtime

@@ -402,6 +402,8 @@ pub(super) async fn execute_codex_account_op_with_failover(
                             }
                             Ok(gateway_upstream::CodexAccessRefreshOutcome::GrantDead {
                                 reason,
+                                grant,
+                                observed_at_ms,
                             }) => {
                                 tracing::warn!(
                                     request_id = %request_id,
@@ -410,18 +412,15 @@ pub(super) async fn execute_codex_account_op_with_failover(
                                     reason = %reason,
                                     "codex ops per-slot 401 refresh grant dead; marking slot unschedulable"
                                 );
-                                let _ = dp.engine.update_telemetry(
-                                    scheduler_proto::TelemetryBatchRequest {
-                                        source: scheduler_proto::TelemetrySource::DataPlane,
-                                        nodes: vec![scheduler_proto::NodeTelemetryUpdate {
-                                            node_key: node.node_key.clone(),
-                                            schedulable: Some(false),
-                                            unschedulable_reason: Some(Some(reason.clone())),
-                                            ..Default::default()
-                                        }],
-                                    },
-                                );
-                                codex_refresh_grant_dead_reason = Some(reason);
+                                if gateway_upstream::FailoverRunner::report_codex_revocation(
+                                    &dp.engine,
+                                    node.node_key.clone(),
+                                    &grant,
+                                    observed_at_ms,
+                                    reason.clone(),
+                                ) {
+                                    codex_refresh_grant_dead_reason = Some(reason);
+                                }
                             }
                             Ok(gateway_upstream::CodexAccessRefreshOutcome::Skipped { .. })
                             | Err(_) => {}

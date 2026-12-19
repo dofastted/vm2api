@@ -2691,6 +2691,7 @@ impl CodexPerSlotRefresher {
             return stale();
         }
         if let Some(reason) = Self::is_grant_dead_oauth_error(status, &payload, &raw_text) {
+            let observed_at_ms = Self::now_ms() as u64;
             if let Some(ref store) = self.vm2_store {
                 let store = store.clone();
                 let inv_slot = Arc::clone(&self.list_cache_invalidator);
@@ -2703,7 +2704,11 @@ impl CodexPerSlotRefresher {
                     invalidate();
                 }
             }
-            return CodexAccessRefreshOutcome::GrantDead { reason };
+            return CodexAccessRefreshOutcome::GrantDead {
+                reason,
+                grant,
+                observed_at_ms,
+            };
         }
 
         if status >= 400 {
@@ -4675,11 +4680,8 @@ mod tests {
             CodexPerSlotRefresher::new(tmp_dir.clone(), Arc::new(EmptyFleet), None)
                 .with_token_url(format!("http://{addr}/oauth/revoked"));
         let dead = revoked_refresher.refresh_per_slot("vm-revoked").await;
-        assert_eq!(
-            dead,
-            CodexAccessRefreshOutcome::GrantDead {
-                reason: CompactString::const_new("refresh_token_reused")
-            }
+        assert!(
+            matches!(dead,CodexAccessRefreshOutcome::GrantDead{reason, ..} if reason=="refresh_token_reused")
         );
 
         srv.abort();

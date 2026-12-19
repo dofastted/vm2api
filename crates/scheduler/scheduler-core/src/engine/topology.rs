@@ -779,6 +779,9 @@ impl SchedulerEngine {
             }
             let rt = self.get_or_ensure_node_state(&p.node_key);
             let mut st = rt.inner.lock();
+            if p.node_type == NodeType::CodexVm && st.codex_grant.as_ref() != Some(&p.codex_grant) {
+                continue;
+            }
             if p.permanent {
                 st.permanent_unschedulable = true;
                 st.permanent_reason = Some(p.reason.clone());

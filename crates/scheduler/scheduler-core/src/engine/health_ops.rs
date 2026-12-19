@@ -210,6 +210,11 @@ impl SchedulerEngine {
         snap: &IndexedSnapshot,
         now: u64,
     ) -> FailureVerdict {
+        if lease.node_type == NodeType::CodexVm
+            && self.config.load().codex_grant(&lease.node_key).as_ref() != Some(&lease.codex_grant)
+        {
+            return FailureVerdict::Recorded;
+        }
         let mode = snap
             .raw
             .credential_health
@@ -339,6 +344,13 @@ impl SchedulerEngine {
                     {
                         if let Some(rt) = self.nodes.get(&lease.node_key) {
                             let mut st = rt.inner.lock();
+                            if st
+                                .codex_grant
+                                .as_ref()
+                                .is_some_and(|g| g != &lease.codex_grant)
+                            {
+                                return FailureVerdict::Recorded;
+                            }
                             if st.node_cooldown_until_ms <= now
                                 || until_ms >= st.node_cooldown_until_ms
                             {
@@ -362,12 +374,20 @@ impl SchedulerEngine {
                     {
                         if let Some(rt) = self.nodes.get(&lease.node_key) {
                             let mut st = rt.inner.lock();
+                            if st
+                                .codex_grant
+                                .as_ref()
+                                .is_some_and(|g| g != &lease.codex_grant)
+                            {
+                                return FailureVerdict::Recorded;
+                            }
                             st.permanent_unschedulable = true;
                             st.permanent_reason = Some(CompactString::const_new("account_banned"));
                             st.sync_fast(&rt.fast);
                         }
                         self.delta_ring
                             .record_penalty_upsert(scheduler_proto::NodePenaltyDto {
+                                codex_grant: lease.codex_grant.clone(),
                                 node_key: lease.node_key.clone(),
                                 node_type: lease.node_type,
                                 node_id: lease.node_id.clone(),

@@ -340,6 +340,7 @@ async fn set_role_gates_persistence_drain_and_admin_mutations_wake_flusher() {
             stood_in: false,
         }],
         &[NodePenaltyDto {
+            codex_grant: Default::default(),
             node_key: node_key.clone(),
             node_type: NodeType::ClaudeVm,
             node_id: CompactString::const_new("vm-wake"),

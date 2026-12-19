@@ -382,3 +382,136 @@ async fn obs_seed() {
     let _guard = PG_SLOT.lock().await;
     foreign_promotion(fresh_database(U + 1).await.as_ref(), U).await;
 }
+
+fn deliver_dead(
+    engine: &SchedulerEngine,
+    guard: LeaseGuard,
+    grant: &scheduler_proto::CodexGrant,
+    at: u64,
+) {
+    FailoverRunner::report_codex_revocation(
+        engine,
+        NODE_KEY.into(),
+        grant,
+        at,
+        "oauth_revoked".into(),
+    );
+    guard.release_failure(
+        scheduler_proto::ReleaseOutcome::Error,
+        scheduler_proto::FailureReport {
+            http_status: 401,
+            error_class: scheduler_proto::ErrorClass::PermanentBan,
+            ..Default::default()
+        },
+        None,
+    );
+}
+
+async fn delayed_dead(pg: Option<&vm2_store::Store>, t: u64) {
+    let a = versioned("fake-a", 1);
+    let b = versioned("fake-b", 2);
+    let (engine, clock) = boot_standby(&a, None, t);
+    let guard = acquire(&engine).await;
+    let grant = vm2_schedcfg::codex::quota_grant(&a);
+    clock.set(t + 1);
+    if let Some(pg) = pg {
+        reset_fixture(pg).await;
+        replace(pg, &b).await;
+    }
+    engine.unrest(scheduler_proto::UnrestRequest {
+        node_key: NODE_KEY.into(),
+        model_scope: None,
+        permanent_only: false,
+        clear_ban: true,
+        credential_replaced: true,
+    });
+    engine.credential_replaced(scheduler_proto::HealthCredentialReplacedRequest {
+        node_key: NODE_KEY.into(),
+        channel: None,
+        source: Some("fake-edit".into()),
+        observed_at_ms: Some(t + 1),
+    });
+    rotate(&engine, &b, None, t + 1);
+    control_plane_tick(&engine, &b, None);
+    assert!(live_node(&engine).schedulable);
+    deliver_dead(&engine, guard, &grant, t);
+    control_plane_tick(&engine, &b, None);
+    if let Some(pg) = pg {
+        let pool =
+            gateway_store::build_pg_pool(&std::env::var("QUOTA_TEST_DATABASE_URL").unwrap(), 2)
+                .unwrap();
+        let ddl = include_str!("../../../../../../../migrations/008_scheduler_center.sql");
+        let table = ddl
+            .split_once("CREATE TABLE IF NOT EXISTS scheduler_node_penalties")
+            .unwrap()
+            .1
+            .split_once(';')
+            .unwrap()
+            .0;
+        pool.get().await.unwrap().batch_execute(&format!("CREATE TABLE IF NOT EXISTS scheduler_node_penalties {table}; DELETE FROM scheduler_node_penalties WHERE node_id='vm-test';")).await.unwrap();
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(include_str!(
+                "../../../../../../../migrations/045_codex_penalty_grant.sql"
+            ))
+            .await
+            .unwrap();
+        let store = gateway_store::SchedulerPersistenceStore::new(
+            gateway_store::StoreDatabase::Postgres(pool),
+        );
+        let pending = engine.drain_persistence(Default::default()).unwrap();
+        store
+            .persist_drain_batch(&scheduler_proto::DrainResponse {
+                penalty_upserts: pending.penalty_upserts,
+                penalty_deletes: pending.penalty_deletes,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // A second engine may already have drained the old ban before rotation.
+        let stale = boot_standby(&a, None, t).0;
+        deliver_dead(&stale, acquire(&stale).await, &grant, t);
+        let stale_batch = stale.drain_persistence(Default::default()).unwrap();
+        assert_eq!(stale_batch.penalty_upserts.len(), 1);
+        let mut batch = scheduler_proto::DrainResponse {
+            penalty_upserts: stale_batch.penalty_upserts,
+            ..Default::default()
+        };
+        store.persist_drain_batch(&batch).await.unwrap();
+        let active_penalties = store.load_active_node_penalties(t + 1).await.unwrap();
+        assert!(active_penalties.iter().all(|p| p.node_key != NODE_KEY));
+        batch.penalty_upserts[0].codex_grant = vm2_schedcfg::codex::quota_grant(&b);
+        store.persist_drain_batch(&batch).await.unwrap();
+        let committed = store.load_active_node_penalties(t + 1).await.unwrap();
+        assert!(committed.iter().any(
+            |p| p.node_key == NODE_KEY && p.codex_grant == batch.penalty_upserts[0].codex_grant
+        ));
+        let cold = boot_standby(&b, None, t + 1).0;
+        cold.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: "fake-cold".into(),
+            role: scheduler_proto::Role::Leader,
+            config_version: Some(2),
+            config_snapshot: engine.config_snapshot().raw.clone(),
+            active_penalties,
+            ..Default::default()
+        });
+        control_plane_tick(&cold, &b, None);
+        reset_fixture(pg).await;
+        assert!(!live_node(&cold).permanent_unschedulable);
+    }
+    assert!(!live_node(&engine).permanent_unschedulable);
+    assert!(live_node(&engine).schedulable);
+}
+
+#[tokio::test]
+async fn obs_grant_dead() {
+    delayed_dead(None, CLOCK_T0).await;
+}
+
+#[tokio::test]
+#[ignore = "isolated PG18"]
+async fn obs_dead_pg() {
+    let _guard = PG_SLOT.lock().await;
+    delayed_dead(Some(&fresh_database(CLOCK_T0 + 1).await.unwrap()), CLOCK_T0).await;
+}

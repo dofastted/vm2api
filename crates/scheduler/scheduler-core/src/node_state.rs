@@ -1816,6 +1816,16 @@ impl NodeRuntimeState {
             st.quota_reading_origin = [QuotaOrigin::Copy; 5];
             st.quota_sample_account = None;
             st.codex_seed_pending = false;
+            st.permanent_unschedulable = false;
+            st.permanent_reason = None;
+            st.node_cooldown_until_ms = 0;
+            st.node_cooldown_reason = None;
+            st.node_cooldown_step = 0;
+            st.model_cooldowns.clear();
+            st.model_group_cooldowns.clear();
+            if st.dataplane_locked_unschedulable {
+                st.clear_credential_lock();
+            }
             st.quota_util_5h_pct = 0.0;
             st.quota_util_7d_pct = 0.0;
             st.quota_reset_5h_at_ms = None;
