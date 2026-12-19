@@ -427,3 +427,39 @@ async fn unscoped_legacy_rows_never_create_a_primary_seat() {
         (0, 1, 1)
     );
 }
+
+#[tokio::test]
+async fn cross_vm_gate_ticket_is_counted_once() {
+    let engine = SchedulerEngine::new(EngineOptions::default());
+    engine.bootstrap(pair());
+    let mut root = request("A", "P", None);
+    root.exclude_nodes.push("claude_vm:B".into());
+    let parent = engine.acquire(root).await.unwrap();
+    engine.commit(scheduler_proto::CommitRequest {
+        lease_id: parent.lease_id,
+    });
+    let mut child = request("A", "C", Some("P"));
+    child.no_queue = false;
+    let running = engine.acquire(child.clone()).await.unwrap();
+    assert_eq!(running.selected_node.node_id, "B");
+    engine.commit(scheduler_proto::CommitRequest {
+        lease_id: running.lease_id,
+    });
+    let queued = || {
+        engine
+            .live_snapshot()
+            .nodes
+            .iter()
+            .flat_map(|n| &n.sessions)
+            .map(|row| row.subagents_queued)
+            .sum::<u32>()
+    };
+    assert_eq!(queued(), 0);
+    {
+        child.request_id = "waiting".into();
+        let mut future = std::pin::pin!(engine.acquire(child));
+        tokio::select! { biased; result = &mut future => panic!("unexpected {result:?}"), _ = tokio::task::yield_now() => {} }
+        assert_eq!(queued(), 1);
+    }
+    assert_eq!(queued(), 0);
+}

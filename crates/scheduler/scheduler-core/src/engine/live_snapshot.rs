@@ -36,12 +36,18 @@ impl SchedulerEngine {
         }
         // Read both queues before taking node locks. A joint ticket is scoped to its pool,
         // and already handed-off or cancelled tickets no longer count as waiting.
+        // A root may have a row on several VMs. Consume each scoped count once,
+        // in the snapshot's stable node order, even if its children spilled over.
         let mut queued = self.session_gates.queued_children();
+        let mut seen_tickets = std::collections::HashSet::new();
         for pool_id in self.pool_queues.waiting_pool_ids() {
             if let Some(queue) = self.pool_queues.get(&pool_id) {
                 let inner = queue.inner.lock();
                 for ticket in inner.continuing.iter().chain(&inner.normal) {
-                    if ticket.is_claimed() || ticket.tx.is_closed() {
+                    if ticket.is_claimed()
+                        || ticket.tx.is_closed()
+                        || !seen_tickets.insert(ticket.ticket_id)
+                    {
                         continue;
                     }
                     if let Some(parent) = ticket
@@ -112,7 +118,7 @@ impl SchedulerEngine {
                             session_id: sk.session_id.clone(),
                             inflight: cnt,
                             is_primary: st.active_primary_sessions.contains_key(sk),
-                            subagents_queued: queued.get(sk).copied().unwrap_or(0),
+                            subagents_queued: queued.remove(sk).unwrap_or(0),
                             subagents_running: st.active_subagents.get(sk).copied().unwrap_or(0),
                             parent_session_id: st
                                 .active_session_parents
@@ -132,7 +138,7 @@ impl SchedulerEngine {
                                 inflight: 0,
                                 is_primary: true,
                                 subagents_running: running,
-                                subagents_queued: queued.get(parent).copied().unwrap_or(0),
+                                subagents_queued: queued.remove(parent).unwrap_or(0),
                                 parent_session_id: None,
                                 held_until_ms: None,
                             });
@@ -145,7 +151,7 @@ impl SchedulerEngine {
                                 session_id: sk.session_id.clone(),
                                 inflight: 0,
                                 is_primary: h.is_primary,
-                                subagents_queued: queued.get(sk).copied().unwrap_or(0),
+                                subagents_queued: queued.remove(sk).unwrap_or(0),
                                 subagents_running: 0,
                                 parent_session_id: None,
                                 held_until_ms: Some(h.held_until_ms),
@@ -160,7 +166,7 @@ impl SchedulerEngine {
                                     session_id: key.session_id.clone(),
                                     inflight: 0,
                                     is_primary: true,
-                                    subagents_queued: queued.get(key).copied().unwrap_or(0),
+                                    subagents_queued: queued.remove(key).unwrap_or(0),
                                     subagents_running: 0,
                                     parent_session_id: None,
                                     held_until_ms: Some(recent.held_until_ms),
