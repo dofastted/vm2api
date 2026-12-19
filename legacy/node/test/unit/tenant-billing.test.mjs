@@ -138,6 +138,12 @@ test('billingStats and billingStatsAsync push aligned windows and healthBuckets 
     executedSql.push(String(sql))
     return origReadRowsAsync(sql, params)
   }
+  // The rollup and health reads run with `jit = off` on their own client.
+  const origReadHeavyRowsAsync = logs._readHeavyRowsAsync.bind(logs)
+  logs._readHeavyRowsAsync = async (pool, sql, params = [], opts) => {
+    executedSql.push(String(sql))
+    return origReadHeavyRowsAsync(pool, sql, params, opts)
+  }
 
   const syncStats = logs.billingStats({ now, accountWindows })
   const asyncStats = await logs.billingStatsAsync({ now, accountWindows })
@@ -150,9 +156,12 @@ test('billingStats and billingStatsAsync push aligned windows and healthBuckets 
   )
   assert.ok(
     usageLogQueries.some(
-      (s) => /EXTRACT\(EPOCH FROM created_at::timestamptz\)/i.test(s) && /GROUP BY 1, 2, 3/i.test(s),
+      (s) =>
+        /WITH minute_buckets AS/i.test(s) &&
+        s.includes("EXTRACT(EPOCH FROM (bucket || ':00Z')::timestamptz)") &&
+        /GROUP BY 1, 2, 3/i.test(s),
     ),
-    'PG18 healthBuckets must bucket 30m slots directly in SQL',
+    'PG18 healthBuckets must bucket 30m slots directly in SQL (minute buckets first, like Rust)',
   )
 
   for (const stats of [syncStats, asyncStats]) {

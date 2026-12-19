@@ -1873,6 +1873,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn billing_cache_key_ignores_order_and_sub_minute_reset_wobble() {
+        let w =
+            |acc: &str, vm: &str, r5: &str| json!({"account_id": acc, "vm_id": vm, "reset_5h": r5});
+        let a = [
+            w("acct-1", "vm-1", "2027-01-15T10:00:00.000Z"),
+            w("acct-1", "vm-1", "2027-01-15T11:00:00.000Z"),
+            w("acct-2", "vm-2", "2027-01-15T12:30:00.000Z"),
+        ];
+        let reordered = [a[2].clone(), a[1].clone(), a[0].clone()];
+        // Duplicate (account, vm) pairs no longer key by input order.
+        assert_eq!(cache_key(&a), cache_key(&reordered));
+        // A sampled reset a second (or epoch seconds instead of ISO) off keeps the key.
+        let wobble = [
+            w("acct-1", "vm-1", "2027-01-15T10:00:01.000Z"),
+            a[1].clone(),
+            json!({"account_id": "acct-2", "vm_id": "vm-2", "reset_5h": 1_800_000_000}),
+        ];
+        let at_epoch = [
+            a[0].clone(),
+            a[1].clone(),
+            json!({"account_id": "acct-2", "vm_id": "vm-2", "reset_5h": iso(1_800_000_000_000 + 30_000)}),
+        ];
+        assert_eq!(stable_cache_key(&a), stable_cache_key(&a[..]));
+        assert_eq!(stable_cache_key(&wobble[..2]), stable_cache_key(&a[..2]));
+        assert_eq!(
+            stable_cache_key(&wobble[2..]),
+            stable_cache_key(&at_epoch[2..])
+        );
+        // A reset that moves past the grain is a different window and a different key.
+        let moved = [
+            w("acct-1", "vm-1", "2027-01-15T10:01:00.000Z"),
+            a[1].clone(),
+        ];
+        assert_ne!(stable_cache_key(&moved), stable_cache_key(&a[..2]));
+        assert_eq!(stable_cache_key(&[]), "rolling");
+    }
+
+    #[test]
     fn health_query_minute_bucket_is_anchored_to_utc() {
         // `SUBSTR(created_at, 1, 16)` drops the `Z`; casting it bare would read it in the PG
         // session TimeZone (compose `TZ`) and shift every health slot by the zone offset.
@@ -2236,6 +2274,37 @@ mod tests {
                 assert!(plan.to_string().contains("split_keys"), "{plan}");
             }
         }
+        // The full compute runs its statements on two connections; `/vms` folds slot-keyed rows
+        // through the slot source, `/gemini`'s unfolded read never calls it (no cli-home scan).
+        let stats = BillingStats::new(Arc::new(deps));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        stats.set_slot_accounts(Arc::new(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            folds.to_vec()
+        }));
+        let gemini = stats.get_rolling_unfolded(true).await.expect("unfolded");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let vms = stats.get(&[], true).await.expect("folded");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        for out in [&gemini, &vms] {
+            assert!(out["lifetime_accounts"].is_array(), "{out}");
+            assert!(
+                out["accounts"].as_array().is_some_and(|a| !a.is_empty()),
+                "{out}"
+            );
+        }
+        let acc_ids = |v: &Value| -> Vec<String> {
+            v["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| to_js_string(&r["account_id"]))
+                .collect()
+        };
+        // Only the folded read renames vm-3's slot-keyed rows to its current account.
+        assert!(acc_ids(&vms).iter().any(|a| a == "acct-3b"), "{vms}");
+        assert!(!acc_ids(&gemini).iter().any(|a| a == "acct-3b"), "{gemini}");
         drop(c);
         admin
             .get()
@@ -2289,14 +2358,45 @@ pub fn cache_key(windows: &[Value]) -> String {
             })
         })
         .collect();
-    norm.sort_by_key(|w| {
-        format!(
-            "{}\0{}",
-            to_js_string(&w["account_id"]),
-            to_js_string(&w["vm_id"])
-        )
+    // The whole tuple orders the key: two windows of one (account, vm) pair with different
+    // resets must not make the same set's key depend on the input order.
+    norm.sort_by_cached_key(|w| {
+        ["account_id", "vm_id", "reset_5h", "reset_7d", "reset_7d_oi"]
+            .map(|k| to_js_string(&w[k]))
+            .join("\0")
     });
     serde_json::to_string(&norm).unwrap_or_default()
+}
+
+/// How finely [`BillingStats::get`] tells account reset instants apart (ms).
+const RESET_GRAIN_MS: i64 = 60_000;
+
+/// [`cache_key`] of the windows with every parseable `reset_*` floored to [`RESET_GRAIN_MS`].
+/// Upstream resets wobble by a second or so between samples (header epoch seconds,
+/// `resets_in_seconds` + sample time), and each wobble used to change the key and drop every
+/// slot's cached billing. Only the key is coarse: a load computes with the windows it was given,
+/// and the SWR fresh TTL bounds how long a neighbour's result is reused.
+pub fn stable_cache_key(windows: &[Value]) -> String {
+    let coarse: Vec<Value> = windows
+        .iter()
+        .map(|w| {
+            let mut w = w.clone();
+            if let Value::Object(m) = &mut w {
+                for k in ["reset_5h", "reset_7d", "reset_7d_oi"] {
+                    let r = crate::handlers::slots::quota::parse_reset_ms(m.get(k));
+                    if r.is_finite() {
+                        let r = r as i64;
+                        m.insert(
+                            k.into(),
+                            Value::String(iso(r - r.rem_euclid(RESET_GRAIN_MS))),
+                        );
+                    }
+                }
+            }
+            w
+        })
+        .collect();
+    cache_key(&coarse)
 }
 
 #[derive(Default, Clone)]
@@ -2330,6 +2430,13 @@ const SLOT_ACCOUNTS_TTL_MS: i64 = 5_000;
 
 /// A [`SlotAccountsFn`] result shared by the computes inside one TTL.
 type SlotAccounts = Arc<Vec<(String, String)>>;
+
+/// Whether a compute folds slot-keyed rows onto the slot's current account ([`slot_fold`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotFold {
+    Slots,
+    None,
+}
 
 impl BillingStats {
     pub fn new(usage: Arc<UsageDeps>) -> Arc<Self> {
@@ -2390,14 +2497,36 @@ impl BillingStats {
         windows: &[Value],
         bypass: bool,
     ) -> Result<Arc<Value>, String> {
-        let key = cache_key(windows);
-        let me = self.clone();
+        self.get_with(windows, bypass, SlotFold::Slots).await
+    }
+
+    /// The rolling aggregate without the slot → account fold, for readers that only look at
+    /// rows of their own (non-slot) ids — `/api/panel/gemini` reads `gemini:<env>` rows and
+    /// lifetimes — so a Gemini poll never scans the Claude slots' `cli-home` credential files.
+    pub async fn get_rolling_unfolded(
+        self: &Arc<Self>,
+        bypass: bool,
+    ) -> Result<Arc<Value>, String> {
+        self.get_with(&[], bypass, SlotFold::None).await
+    }
+
+    async fn get_with(
+        self: &Arc<Self>,
+        windows: &[Value],
+        bypass: bool,
+        fold: SlotFold,
+    ) -> Result<Arc<Value>, String> {
         let wins: Arc<Vec<Value>> = Arc::new(windows.to_vec());
+        let key = match fold {
+            SlotFold::Slots => stable_cache_key(windows),
+            SlotFold::None => format!("{}|unfolded", stable_cache_key(windows)),
+        };
+        let me = self.clone();
         let flight_key = key.clone();
         let loader: crate::swr::Loader = Arc::new(move || {
             let (me, wins, k) = (me.clone(), wins.clone(), flight_key.clone());
             async move {
-                me.singleflight(&k, wins, bypass)
+                me.singleflight(&k, wins, bypass, fold)
                     .await
                     .map(|v| (*v).clone())
             }
@@ -2424,6 +2553,7 @@ impl BillingStats {
         key: &str,
         windows: Arc<Vec<Value>>,
         bypass: bool,
+        fold: SlotFold,
     ) -> Result<Arc<Value>, String> {
         let fut = {
             let mut g = self.inflight.lock();
@@ -2434,7 +2564,10 @@ impl BillingStats {
                 let k = key.to_owned();
                 let f: Flight = async move {
                     let now = me.usage.store.now_ms();
-                    let r = me.compute(&windows, now, bypass).await.map(Arc::new);
+                    let r = me
+                        .compute_with(&windows, now, bypass, fold)
+                        .await
+                        .map(Arc::new);
                     me.inflight.lock().remove(&k);
                     r
                 }
@@ -2454,10 +2587,24 @@ impl BillingStats {
         now: i64,
         bypass: bool,
     ) -> Result<Value, String> {
+        self.compute_with(windows, now, bypass, SlotFold::Slots)
+            .await
+    }
+
+    async fn compute_with(
+        &self,
+        windows: &[Value],
+        now: i64,
+        bypass: bool,
+        fold: SlotFold,
+    ) -> Result<Value, String> {
         let today_start = shanghai_day_start_iso(now);
         let five_h_start = iso(now - WINDOW_5H_MS);
         let seven_d_start = iso(now - WINDOW_7D_MS);
-        let slot_accounts = self.slot_accounts(now).await;
+        let slot_accounts = match fold {
+            SlotFold::Slots => self.slot_accounts(now).await,
+            SlotFold::None => SlotAccounts::default(),
+        };
         let b = Bounds {
             windows,
             today_start: &today_start,
@@ -2480,27 +2627,9 @@ impl BillingStats {
                 Some(t) => t.as_deref().is_none_or(str::is_empty),
             };
         let t_all = std::time::Instant::now();
-        let mut phases: Vec<(&'static str, u128)> = Vec::with_capacity(8);
-        let mut lap = t_all;
-        let mut mark = |name: &'static str, phases: &mut Vec<(&'static str, u128)>| {
-            phases.push((name, lap.elapsed().as_millis()));
-            lap = std::time::Instant::now();
-        };
-        let mut conn = self
-            .usage
-            .store
-            .db()
-            .heavy()
-            .await
-            .map_err(|e| e.to_string())?;
-        mark("pool", &mut phases);
-        // `windows.length > MAX_INLINE_ALIGNED_WINDOWS` takes Node's event path; vm2d keeps the SQL
-        // rollup (BILLING-01). Read on the bare connection: a failed read means "not ready" (raw
-        // scan) and must not abort the transaction below.
-        let state = crate::aggregator::read_rollup_state(&conn).await;
-        let q = select_query(&b, state.as_ref());
-        mark("state", &mut phases);
-        // BILLPERF: the statements run in one read-only READ COMMITTED transaction (each statement
+        let ms = |t: std::time::Instant| t.elapsed().as_millis();
+        let db = self.usage.store.db();
+        // BILLPERF: the statements run in read-only READ COMMITTED transactions (each statement
         // still takes its own snapshot, as Node's separate pool queries do) with `jit = off`. The
         // slot list's aligned-window rollup is estimated at ~0.7M rows (the planner's guess for the
         // `split_hours` LATERAL range scans; ~46k real at 130k usage_logs), which crosses
@@ -2508,72 +2637,130 @@ impl BillingStats {
         // ~0.85 s locally LLVM-compiling 75 expression functions for a 0.13 s query (production's
         // 4 s fits the same compile on its slower cores). JIT is decided after planning, so the
         // plan, the row order and every sum are the same with it off; only the compile step goes.
-        let c = conn
-            .build_transaction()
-            .read_only(true)
-            .start()
-            .await
-            .map_err(|e| e.to_string())?;
-        c.batch_execute("SET LOCAL jit = off")
-            .await
-            .map_err(|e| e.to_string())?;
-        let lifetime_rows = run(
-            &c,
-            &Query {
-                sql: "SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive"
-                    .into(),
-                params: Params::default(),
-                want_fable: false,
-            },
-        )
-        .await?;
-        mark("lifetime", &mut phases);
-        let raw = run(&c, &q).await?;
-        mark("main", &mut phases);
-        let health_rows = run(&c, &hq).await?;
-        mark("health", &mut phases);
-        let setting = |key: &'static str| Query {
-            sql: "SELECT value FROM settings WHERE key = $1".into(),
-            params: Params(vec![Some(key.to_owned())]),
-            want_fable: false,
+        //
+        // Two connections run at once, as Node's `Promise.all` does over its pool: the main rollup
+        // (which needs the rollup state first) on one, the health scan and the small reads on the
+        // other, so a compute costs max(main, health) instead of their sum.
+        let main_side = async {
+            let t = std::time::Instant::now();
+            let mut conn = db.heavy().await.map_err(|e| e.to_string())?;
+            let pool_ms = ms(t);
+            // `windows.length > MAX_INLINE_ALIGNED_WINDOWS` takes Node's event path; vm2d keeps the
+            // SQL rollup (BILLING-01). Read on the bare connection: a failed read means "not
+            // ready" (raw scan) and must not abort the transaction below.
+            let t = std::time::Instant::now();
+            let state = crate::aggregator::read_rollup_state(&conn).await;
+            let q = select_query(&b, state.as_ref());
+            let state_ms = ms(t);
+            let c = conn
+                .build_transaction()
+                .read_only(true)
+                .start()
+                .await
+                .map_err(|e| e.to_string())?;
+            c.batch_execute("SET LOCAL jit = off")
+                .await
+                .map_err(|e| e.to_string())?;
+            let t = std::time::Instant::now();
+            let raw = run(&c, &q).await?;
+            let main_ms = ms(t);
+            // Read-only: commit only ends the transaction (and the `SET LOCAL`).
+            c.commit().await.map_err(|e| e.to_string())?;
+            Ok::<_, String>((
+                q,
+                raw,
+                [("pool", pool_ms), ("state", state_ms), ("main", main_ms)],
+            ))
         };
-        let first_str = |rows: Vec<Value>, col: &str| -> Option<String> {
-            rows.into_iter().next().map(|r| match r.get(col) {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Null) | None => String::new(),
-                Some(v) => to_js_string(v),
-            })
-        };
-        let (origin_row, pruned_row) = if meta_fresh {
-            (cached.origin_row.clone(), cached.pruned_row.clone())
-        } else {
-            (
-                first_str(run(&c, &setting(DB_CREATED_AT_KEY)).await?, "value"),
-                first_str(run(&c, &setting(PRUNED_THROUGH_KEY)).await?, "value"),
-            )
-        };
-        mark("settings", &mut phases);
-        let schema_row: Option<String> = if need_schema {
-            let rows = run(
+        let side = async {
+            let mut conn = db.heavy().await.map_err(|e| e.to_string())?;
+            let c = conn
+                .build_transaction()
+                .read_only(true)
+                .start()
+                .await
+                .map_err(|e| e.to_string())?;
+            c.batch_execute("SET LOCAL jit = off")
+                .await
+                .map_err(|e| e.to_string())?;
+            let t = std::time::Instant::now();
+            let lifetime_rows = run(
                 &c,
                 &Query {
-                    sql: "SELECT MIN(applied_at) AS t FROM schema_migrations WHERE version = '001'"
+                    sql: "SELECT account_id, total_cost, total_tokens FROM account_lifetime_usage_archive"
                         .into(),
                     params: Params::default(),
                     want_fable: false,
                 },
             )
             .await?;
-            rows.into_iter()
-                .next()
-                .and_then(|r| r.get("t").and_then(Value::as_str).map(str::to_owned))
-        } else {
-            cached.schema_row.clone().flatten()
+            let lifetime_ms = ms(t);
+            let t = std::time::Instant::now();
+            let health_rows = run(&c, &hq).await?;
+            let health_ms = ms(t);
+            let setting = |key: &'static str| Query {
+                sql: "SELECT value FROM settings WHERE key = $1".into(),
+                params: Params(vec![Some(key.to_owned())]),
+                want_fable: false,
+            };
+            let first_str = |rows: Vec<Value>, col: &str| -> Option<String> {
+                rows.into_iter().next().map(|r| match r.get(col) {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Null) | None => String::new(),
+                    Some(v) => to_js_string(v),
+                })
+            };
+            let t = std::time::Instant::now();
+            let (origin_row, pruned_row) = if meta_fresh {
+                (cached.origin_row.clone(), cached.pruned_row.clone())
+            } else {
+                (
+                    first_str(run(&c, &setting(DB_CREATED_AT_KEY)).await?, "value"),
+                    first_str(run(&c, &setting(PRUNED_THROUGH_KEY)).await?, "value"),
+                )
+            };
+            let settings_ms = ms(t);
+            let t = std::time::Instant::now();
+            let schema_row: Option<String> = if need_schema {
+                let rows = run(
+                    &c,
+                    &Query {
+                        sql: "SELECT MIN(applied_at) AS t FROM schema_migrations WHERE version = '001'"
+                            .into(),
+                        params: Params::default(),
+                        want_fable: false,
+                    },
+                )
+                .await?;
+                rows.into_iter()
+                    .next()
+                    .and_then(|r| r.get("t").and_then(Value::as_str).map(str::to_owned))
+            } else {
+                cached.schema_row.clone().flatten()
+            };
+            let schema_ms = ms(t);
+            c.commit().await.map_err(|e| e.to_string())?;
+            Ok::<_, String>((
+                lifetime_rows,
+                health_rows,
+                origin_row,
+                pruned_row,
+                schema_row,
+                [
+                    ("lifetime", lifetime_ms),
+                    ("health", health_ms),
+                    ("settings", settings_ms),
+                    ("schema", schema_ms),
+                ],
+            ))
         };
-        mark("schema", &mut phases);
-        // Read-only: commit only ends the transaction (and the `SET LOCAL`).
-        c.commit().await.map_err(|e| e.to_string())?;
-        drop(conn);
+        let (
+            (q, raw, main_phases),
+            (lifetime_rows, health_rows, origin_row, pruned_row, schema_row, side_phases),
+        ) = futures_util::future::try_join(main_side, side).await?;
+        let mut phases: Vec<(&'static str, u128)> =
+            main_phases.into_iter().chain(side_phases).collect();
+        let t_assemble = std::time::Instant::now();
         if !meta_fresh || need_schema {
             let mut g = self.meta.lock();
             if g.1 == meta_gen {
@@ -2616,7 +2803,7 @@ impl BillingStats {
             unpacked,
             health,
         );
-        mark("assemble", &mut phases);
+        phases.push(("assemble", ms(t_assemble)));
         let total = t_all.elapsed().as_millis();
         if total >= SLOW_COMPUTE_MS {
             // BILLPERF: per-statement timings (`state=1 lifetime=0 main=4100 health=40 ...`), so a

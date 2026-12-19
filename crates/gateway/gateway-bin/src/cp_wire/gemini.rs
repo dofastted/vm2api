@@ -1464,7 +1464,11 @@ impl GeminiBilling {
 #[async_trait]
 impl BillingStats for GeminiBilling {
     async fn billing_stats(&self, bypass: bool) -> Option<Value> {
-        self.0.get(&[], bypass).await.ok().map(|v| (*v).clone())
+        self.0
+            .get_rolling_unfolded(bypass)
+            .await
+            .ok()
+            .map(|v| (*v).clone())
     }
 
     fn has_health_buckets(&self) -> bool {

@@ -59,6 +59,53 @@ import { getTestPgUrl, withPgTestSchema } from '../lib/pg-test-db.mjs'
 
 const PG_URL = getTestPgUrl()
 
+/**
+ * Record every statement a pool runs, through `pool.query` and through checked-out clients
+ * (the billing reads run `BEGIN READ ONLY; SET LOCAL jit = off; ...` on their own client).
+ * Returns `{ sql, clients, restore }`: `sql` = all texts, `clients` = per-client text lists.
+ */
+function spyPoolSql(pool) {
+  const text = (a) => (typeof a === 'string' ? a : a?.text || '')
+  const sql = []
+  const clients = []
+  const origQuery = pool.query
+  const origConnect = pool.connect
+  pool.query = function (...args) {
+    sql.push(text(args[0]))
+    return origQuery.apply(this, args)
+  }
+  pool.connect = function (...args) {
+    // `pool.query` checks out through `connect(callback)`: already recorded above.
+    if (typeof args[0] === 'function') return origConnect.apply(this, args)
+    return origConnect.apply(this, args).then((client) => wrapClient(client))
+  }
+  const wrapClient = (client) => {
+    const seen = []
+    clients.push(seen)
+    const clientQuery = client.query
+    client.query = function (...qa) {
+      seen.push(text(qa[0]))
+      sql.push(text(qa[0]))
+      return clientQuery.apply(this, qa)
+    }
+    const release = client.release
+    client.release = function (...ra) {
+      client.query = clientQuery
+      client.release = release
+      return release.apply(this, ra)
+    }
+    return client
+  }
+  return {
+    sql,
+    clients,
+    restore() {
+      pool.query = origQuery
+      pool.connect = origConnect
+    },
+  }
+}
+
 async function withTestSchema(baseUrl, fn) {
   return withPgTestSchema(fn, { baseUrl, prefix: 'vm2api_it' })
 }
@@ -1060,6 +1107,32 @@ test('Phase 4 PG18 regressions: SQL health buckets, coverageMetaCache, aggregate
         vmId: null,
       })
       assert.deepEqual([...asyncHealth.entries()].sort(), [...syncHealth.entries()].sort())
+      // Two stages like Rust health_query: minute buckets anchored to UTC, then slots.
+      assert.match(healthQuery.sql, /WITH minute_buckets AS/)
+      assert.ok(healthQuery.sql.includes("(bucket || ':00Z')::timestamptz"), healthQuery.sql)
+
+      // 5b. The heavy billing reads run with jit off on their own client; the pool keeps its default.
+      {
+        const defaultJit = (await pool.query('SHOW jit')).rows[0].jit
+        const spy = spyPoolSql(pool)
+        try {
+          logs.invalidateBillingCache()
+          await logs._computeBillingStatsAsync({ now: fixedNow })
+        } finally {
+          spy.restore()
+        }
+        const jitOff = spy.clients.filter((seen) => seen.includes('SET LOCAL jit = off'))
+        assert.equal(jitOff.length, 2, 'main rollup + health each on a jit-off client')
+        assert.ok(
+          jitOff.some((seen) => seen.some((t) => /minute_buckets/.test(t))),
+          'health query runs with jit off',
+        )
+        for (const seen of jitOff) {
+          assert.deepEqual(seen.slice(0, 2), ['BEGIN READ ONLY', 'SET LOCAL jit = off'])
+          assert.equal(seen.at(-1), 'COMMIT')
+        }
+        assert.equal((await pool.query('SHOW jit')).rows[0].jit, defaultJit, 'SET LOCAL must not leak into the pool')
+      }
 
       // 6. _coverageMetaCache avoids redundant schema_migrations / settings queries on repeated _computeBillingStatsAsync
       const origQuery = pool.query.bind(pool)
@@ -1970,12 +2043,8 @@ test('Phase 5 rollup: migration 027, chunked backfill, totalsAsync & billingStat
       })
 
       // 4. Verify rollup SQL paths are used AND match sync totals()/billingStats() identically
-      const seenSql = []
-      const origQ = pool.query.bind(pool)
-      pool.query = (...args) => {
-        seenSql.push(typeof args[0] === 'string' ? args[0] : args[0]?.text || '')
-        return origQ(...args)
-      }
+      const spy = spyPoolSql(pool)
+      const seenSql = spy.sql
       let rollupTotals
       let rollupRolling
       let rollupAligned
@@ -1984,7 +2053,7 @@ test('Phase 5 rollup: migration 027, chunked backfill, totalsAsync & billingStat
         rollupRolling = await logs.billingStatsAsync({ now })
         rollupAligned = await logs.billingStatsAsync({ now, accountWindows })
       } finally {
-        pool.query = origQ
+        spy.restore()
       }
       assert.ok(
         seenSql.some((s) => /FROM usage_dashboard_daily/i.test(s)),
