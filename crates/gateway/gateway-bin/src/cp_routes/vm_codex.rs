@@ -1310,10 +1310,15 @@ fn patch_vm_quota_record(
                 codex.set("email", JsValue::String(v.to_owned()));
             }
             codex.set("reset_credits", from_serde(p.reset_credits));
-            codex.remove("refresh_error");
-            codex.remove("refresh_error_at");
-            rec.remove("refresh_error");
-            rec.remove("refresh_error_at");
+            let error_at = codex.get("refresh_error_at").or_else(|| rec.get("refresh_error_at"))
+                .and_then(JsValue::as_str)
+                .and_then(vm2_store::jscompat_local::parse_date_ms);
+            if error_at.is_none_or(|at| at < p.sampled_at_ms.min(wall_now_ms)) {
+                codex.remove("refresh_error");
+                codex.remove("refresh_error_at");
+                rec.remove("refresh_error");
+                rec.remove("refresh_error_at");
+            }
             rec.set("codex", JsValue::Object(codex));
             rec.set("updated_at", JsValue::String(now_iso.clone()));
             Patch::Mutated
@@ -1521,8 +1526,11 @@ fn probe_runtime_record(
             .and_then(Value::as_str)
             == account.as_deref()
     });
-    let keep_error = same_account.filter(|row| {
-        row.refresh_error_at.as_deref().unwrap_or(&row.updated_at) >= now_iso.as_str()
+    // After a switch the first quota and the already recorded error can have different owners.
+    let keep_error = existing.filter(|row| {
+        vm2_schedcfg::codex_quota_record::refresh_error_owned(
+            account.as_deref(), Some(&row.extra), same_account.is_some(),
+        ) && row.refresh_error_at.as_deref().unwrap_or(&row.updated_at) >= now_iso.as_str()
     });
     let usage_updated_at = same_account
         .and_then(|r| r.usage_updated_at.clone())

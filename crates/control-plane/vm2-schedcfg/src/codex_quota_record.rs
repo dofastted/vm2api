@@ -229,6 +229,11 @@ pub fn merge_codex_reading(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    if switched && let Some(owner) = account
+        && held_extra.and_then(|e| e.get(REFRESH_ERROR_ACCOUNT_KEY)).and_then(Value::as_str) == Some(owner)
+    {
+        extra.insert(REFRESH_ERROR_ACCOUNT_KEY.to_owned(), json!(owner));
+    }
     for (k, v) in patch {
         if !is_window_key(k) {
             extra.insert(k.clone(), v.clone());
