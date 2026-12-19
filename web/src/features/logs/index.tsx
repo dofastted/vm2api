@@ -611,6 +611,7 @@ export function LogsPage() {
             liveScrolledPastHalfRow={live.scrolledPastHalfRow}
             livePaginationError={live.paginationError}
             onLiveFlush={live.flush}
+            onRetryLogs={live.retryLogs}
             onScrollElementChange={setMainScrollEl}
             onSnapshotReadyChange={setMainSnapshotReady}
             onFetchingChange={setMainFetching}
@@ -658,6 +659,7 @@ export function LogsPage() {
             liveScrolledPastHalfRow={live.scrolledPastHalfRow}
             livePaginationError={live.paginationError}
             onLiveFlush={live.flush}
+            onRetryLogs={live.retryLogs}
             onToggleLivePause={toggleLivePause}
             onScrollElementChange={setFullscreenScrollEl}
             onSnapshotReadyChange={setFullscreenSnapshotReady}

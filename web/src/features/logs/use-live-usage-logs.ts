@@ -60,6 +60,8 @@ export type UseLiveUsageLogsOptions = {
   burstThreshold?: number
   /** 握手首屏快照 GET 超时时间（毫秒），默认 30_000。 */
   snapshotTimeoutMs?: number
+  /** 单页实时写入超出上限时是否裁剪尾部并锚定游标，默认 true。 */
+  allowTrim?: boolean
   /** 本批新入场或终态转换的行键回调（供表格直接写 DOM 属性，不触发 React 重渲）。 */
   onRowsApplied?: (meta: LiveMergeMeta) => void
   /** 可选注入流启动函数（便于单测）。 */
@@ -87,10 +89,15 @@ export type UseLiveUsageLogsResult = {
   flush: () => void
   /** 用户手动暂停 / 恢复。 */
   setPaused: (paused: boolean) => void
-  /** 供表格与查询关掉轮询（SSE 健康连接且握手完成时为 true）。 */
+  /** 供表格与查询关掉轮询（SSE 健康连接且未握手失败时为 true）。 */
   liveActive: boolean
   /** 仅记录 fetchNextPage 失败错误，不把首页 refetch 错误误判为分页错误。 */
   paginationError: Error | null
+  /** 按实际失败的页执行重试：分页失败重拉下一页，首页失败重取首页。 */
+  retryLogs: (actions: {
+    refetch: () => void
+    fetchNextPage: () => void
+  }) => void
 }
 
 function isSelectionInside(container: Node | null): boolean {
@@ -161,6 +168,7 @@ export function useLiveUsageLogs(
     maxBufferedRows = MAX_PAUSED_BUFFER,
     burstThreshold = BURST_THRESHOLD,
     snapshotTimeoutMs = DEFAULT_SNAPSHOT_TIMEOUT_MS,
+    allowTrim = true,
     onRowsApplied,
     startStream = startUsageLogsStream,
     fetchSnapshot,
@@ -170,6 +178,7 @@ export function useLiveUsageLogs(
 
   const [streamStatus, setStreamStatus] = useState<LiveLogsStatus>('polling')
   const [handshakePending, setHandshakePending] = useState(false)
+  const [handshakeFailed, setHandshakeFailed] = useState(false)
   const [exitedLive, setExitedLive] = useState(false)
   const [bursting, setBursting] = useState(false)
   const [pendingCount, setPendingCount] = useState(0)
@@ -205,6 +214,8 @@ export function useLiveUsageLogs(
   burstThresholdRef.current = burstThreshold
   const snapshotTimeoutMsRef = useRef(snapshotTimeoutMs)
   snapshotTimeoutMsRef.current = snapshotTimeoutMs
+  const allowTrimRef = useRef(allowTrim)
+  allowTrimRef.current = allowTrim
   const fetchSnapshotRef = useRef(fetchSnapshot)
   fetchSnapshotRef.current = fetchSnapshot
   const startStreamRef = useRef(startStream)
@@ -226,8 +237,10 @@ export function useLiveUsageLogs(
   /** 实时插入资格状态（规格 1 / 2 / 3）。 */
   const exitedLiveRef = useRef(false)
   const recoveringToSinglePageRef = useRef(false)
+  const pendingRecoveryRef = useRef(false)
   const exitedKeysRef = useRef<Set<string>>(new Set())
   const exitedExtraCountRef = useRef(0)
+  const paginationErrorRef = useRef<Error | null>(null)
 
   /** 单一握手快照控制（规格 6）。 */
   const handshakeActiveRef = useRef(false)
@@ -362,12 +375,18 @@ export function useLiveUsageLogs(
     exitedExtraCountRef.current = 0
   }, [])
 
+  const updatePaginationError = useCallback((next: Error | null) => {
+    paginationErrorRef.current = next
+    setPaginationError(next)
+  }, [])
+
   const invalidateGeneration = useCallback(() => {
     generationRef.current += 1
     cursorRef.current = ''
     abortActiveSnapshot()
     handshakeActiveRef.current = false
     setHandshakePending(false)
+    setHandshakeFailed(false)
   }, [abortActiveSnapshot])
 
   const capturePaginationErrorIfForward = useCallback(() => {
@@ -381,9 +400,9 @@ export function useLiveUsageLogs(
         state.error instanceof Error
           ? state.error
           : new Error(String(state.error))
-      setPaginationError(err)
+      updatePaginationError(err)
     }
-  }, [qc])
+  }, [qc, updatePaginationError])
 
   const triggerCursorlessRehandshake = useCallback(
     (withOverflowBackoff: boolean) => {
@@ -429,6 +448,10 @@ export function useLiveUsageLogs(
     invalidateGeneration,
   ])
 
+  const runSnapshotRef = useRef<(gen: number, attempt: number) => void>(
+    () => {}
+  )
+
   const startRecoveryToSinglePage = useCallback(
     (fromFlushButton: boolean) => {
       exitedLiveRef.current = false
@@ -445,10 +468,23 @@ export function useLiveUsageLogs(
         streamStatusRef.current !== 'polling'
       ) {
         setStreamResetSeq((n) => n + 1)
+      } else if (fromFlushButton) {
+        runSnapshotRef.current(generationRef.current, 0)
       }
     },
     [clearBuffers, clearExitedCounts, clearOverflowTimer, invalidateGeneration]
   )
+
+  const requestRecoveryToSinglePage = useCallback(() => {
+    if (unmountedRef.current) return
+    const { isIdle } = getCacheEligibility()
+    if (!isIdle) {
+      pendingRecoveryRef.current = true
+      return
+    }
+    pendingRecoveryRef.current = false
+    startRecoveryToSinglePage(true)
+  }, [getCacheEligibility, startRecoveryToSinglePage])
 
   const syncEligibility = useCallback(() => {
     if (
@@ -460,6 +496,11 @@ export function useLiveUsageLogs(
     const { isIdle, eligible } = getCacheEligibility()
     if (!isIdle) {
       enterExitedLive()
+      return
+    }
+    if (pendingRecoveryRef.current) {
+      pendingRecoveryRef.current = false
+      startRecoveryToSinglePage(true)
       return
     }
     if (recoveringToSinglePageRef.current) {
@@ -519,7 +560,7 @@ export function useLiveUsageLogs(
         if (!prev || prev.pages.length !== 1) return prev
         applied = true
         const result = applyLiveLogBatchWithMeta(prev, rows, {
-          allowTrim: true,
+          allowTrim: allowTrimRef.current,
           removeKeys: removals,
         })
         if (result.needsSnapshotReset) needsSnapshotReset = true
@@ -830,23 +871,23 @@ export function useLiveUsageLogs(
         }
         if (sameKey) {
           if (ev.type === 'removed') {
-            setPaginationError(null)
+            updatePaginationError(null)
           } else if (ev.type === 'updated') {
             const actionType = ev.action?.type
             if (actionType === 'fetch' || actionType === 'invalidate') {
-              setPaginationError(null)
+              updatePaginationError(null)
             } else if (
               actionType === 'success' &&
               !isOwnCacheWriteRef.current
             ) {
-              setPaginationError(null)
+              updatePaginationError(null)
             } else if (actionType === 'error') {
               const state =
                 ev.query.state ?? qc.getQueryState?.(queryKeyRef.current)
               if (isForwardPaginationState(state)) {
                 capturePaginationErrorRef.current()
               } else {
-                setPaginationError(null)
+                updatePaginationError(null)
               }
             }
           }
@@ -856,7 +897,7 @@ export function useLiveUsageLogs(
         }
       }
     })
-  }, [qc])
+  }, [qc, updatePaginationError])
 
   useEffect(() => {
     syncEligibility()
@@ -1058,8 +1099,9 @@ export function useLiveUsageLogs(
       overflowStreakRef.current = 0
       exitedLiveRef.current = false
       recoveringToSinglePageRef.current = false
+      pendingRecoveryRef.current = false
       setExitedLive(false)
-      setPaginationError(null)
+      updatePaginationError(null)
       clearExitedCounts()
       clearOverflowTimer()
       invalidateGeneration()
@@ -1071,6 +1113,7 @@ export function useLiveUsageLogs(
     clearExitedCounts,
     clearOverflowTimer,
     invalidateGeneration,
+    updatePaginationError,
   ])
 
   const handleIncomingOpsRef = useRef(handleIncomingOps)
@@ -1111,50 +1154,67 @@ export function useLiveUsageLogs(
     }
   }, [])
 
-  // 主 SSE 连接与握手生命周期。
-  useEffect(() => {
-    if (!enabled || !snapshotReady || hiddenDisconnected) {
-      clearOverflowTimerRef.current()
-      invalidateGenerationRef.current()
-      if (!enabled || !snapshotReady) {
-        exitedLiveRef.current = false
-        recoveringToSinglePageRef.current = false
-        setExitedLive(false)
-        clearExitedCounts()
-      }
-      if (!enabled) {
-        overflowStreakRef.current = 0
-        setStreamStatus('polling')
-        clearBuffersRef.current(true)
-      }
-      return
-    }
-
-    if (
-      !recoveringToSinglePageRef.current &&
-      !getCacheEligibilityRef.current().eligible
-    ) {
-      enterExitedLiveRef.current()
-    }
-
-    const controller = new AbortController()
-
-    const runSnapshot = (gen: number, attempt: number) => {
-      if (
-        controller.signal.aborted ||
-        unmountedRef.current ||
-        generationRef.current !== gen
-      ) {
+  // 单一快照拉取（供 SSE 握手与降级轮询恢复共用）：每个请求独占超时器，超时无论卡在响应头还是 body 均 abort 并重试。
+  const runSnapshot = useCallback(
+    (gen: number, attempt: number) => {
+      if (unmountedRef.current || generationRef.current !== gen) {
         return
       }
       abortActiveSnapshotRef.current()
 
       const snapAc = new AbortController()
       snapshotAbortRef.current = snapAc
-      snapshotTimeoutRef.current = setTimeout(() => {
-        snapshotTimeoutRef.current = null
+
+      let timedOut = false
+      let retryScheduled = false
+      let localTimeout: ReturnType<typeof setTimeout> | null = null
+
+      const clearLocalTimeout = () => {
+        if (localTimeout !== null) {
+          clearTimeout(localTimeout)
+          if (snapshotTimeoutRef.current === localTimeout) {
+            snapshotTimeoutRef.current = null
+          }
+          localTimeout = null
+        }
+      }
+
+      const scheduleRetry = () => {
+        if (
+          retryScheduled ||
+          unmountedRef.current ||
+          generationRef.current !== gen
+        ) {
+          return
+        }
+        retryScheduled = true
+        if (handshakeActiveRef.current) {
+          setHandshakeFailed(true)
+        }
+        const delayMs = computeReconnectBackoffMs(attempt)
+        const localRetryTimer = setTimeout(() => {
+          if (snapshotRetryTimerRef.current === localRetryTimer) {
+            snapshotRetryTimerRef.current = null
+          }
+          if (unmountedRef.current || generationRef.current !== gen) {
+            return
+          }
+          runSnapshotRef.current(gen, attempt + 1)
+        }, delayMs)
+        snapshotRetryTimerRef.current = localRetryTimer
+      }
+
+      localTimeout = setTimeout(() => {
+        const timerId = localTimeout
+        localTimeout = null
+        if (snapshotTimeoutRef.current === timerId) {
+          snapshotTimeoutRef.current = null
+        }
+        timedOut = true
         snapAc.abort()
+        scheduleRetry()
       }, snapshotTimeoutMsRef.current)
+      snapshotTimeoutRef.current = localTimeout
 
       const loader =
         fetchSnapshotRef.current ??
@@ -1163,19 +1223,20 @@ export function useLiveUsageLogs(
 
       void loader(filtersRef.current, snapAc.signal)
         .then((freshFirstPage) => {
+          clearLocalTimeout()
           if (snapshotAbortRef.current === snapAc) {
             snapshotAbortRef.current = null
           }
-          if (snapshotTimeoutRef.current !== null) {
-            clearTimeout(snapshotTimeoutRef.current)
-            snapshotTimeoutRef.current = null
+          if (unmountedRef.current || generationRef.current !== gen) {
+            return
           }
           if (
-            controller.signal.aborted ||
-            unmountedRef.current ||
-            generationRef.current !== gen ||
-            snapAc.signal.aborted
+            timedOut ||
+            snapAc.signal.aborted ||
+            !freshFirstPage ||
+            !Array.isArray(freshFirstPage.logs)
           ) {
+            scheduleRetry()
             return
           }
           if (
@@ -1190,6 +1251,7 @@ export function useLiveUsageLogs(
           recoveringToSinglePageRef.current = false
           overflowStreakRef.current = 0
           setHandshakePending(false)
+          setHandshakeFailed(false)
 
           const partitionedLogs = partitionFirstPageLogs(freshFirstPage.logs)
           const basePage: UsageLogsBatchResult =
@@ -1232,7 +1294,10 @@ export function useLiveUsageLogs(
             const merged = applyLiveLogBatchWithMeta(
               singlePageData,
               bufferedRows,
-              { allowTrim: true, removeKeys: bufferedRemovals }
+              {
+                allowTrim: allowTrimRef.current,
+                removeKeys: bufferedRemovals,
+              }
             )
             if (merged.data) finalData = merged.data
             if (merged.needsSnapshotReset) needsSnapshotReset = true
@@ -1277,34 +1342,49 @@ export function useLiveUsageLogs(
           }
         })
         .catch(() => {
+          clearLocalTimeout()
           if (snapshotAbortRef.current === snapAc) {
             snapshotAbortRef.current = null
           }
-          if (snapshotTimeoutRef.current !== null) {
-            clearTimeout(snapshotTimeoutRef.current)
-            snapshotTimeoutRef.current = null
-          }
-          if (
-            controller.signal.aborted ||
-            unmountedRef.current ||
-            generationRef.current !== gen
-          ) {
+          if (unmountedRef.current || generationRef.current !== gen) {
             return
           }
-          const delayMs = computeReconnectBackoffMs(attempt)
-          snapshotRetryTimerRef.current = setTimeout(() => {
-            snapshotRetryTimerRef.current = null
-            if (
-              controller.signal.aborted ||
-              unmountedRef.current ||
-              generationRef.current !== gen
-            ) {
-              return
-            }
-            runSnapshot(gen, attempt + 1)
-          }, delayMs)
+          scheduleRetry()
         })
+    },
+    [qc]
+  )
+  runSnapshotRef.current = runSnapshot
+
+  // 主 SSE 连接与握手生命周期。
+  useEffect(() => {
+    if (!enabled || !snapshotReady || hiddenDisconnected) {
+      clearOverflowTimerRef.current()
+      invalidateGenerationRef.current()
+      if (!enabled || !snapshotReady) {
+        exitedLiveRef.current = false
+        recoveringToSinglePageRef.current = false
+        pendingRecoveryRef.current = false
+        setExitedLive(false)
+        clearExitedCounts()
+      }
+      if (!enabled) {
+        overflowStreakRef.current = 0
+        streamStatusRef.current = 'polling'
+        setStreamStatus('polling')
+        clearBuffersRef.current(true)
+      }
+      return
     }
+
+    if (
+      !recoveringToSinglePageRef.current &&
+      !getCacheEligibilityRef.current().eligible
+    ) {
+      enterExitedLiveRef.current()
+    }
+
+    const controller = new AbortController()
 
     const stop = startStreamRef.current({
       filters: filtersRef.current,
@@ -1313,7 +1393,16 @@ export function useLiveUsageLogs(
       signal: controller.signal,
       onStatus: (nextStatus) => {
         if (controller.signal.aborted || unmountedRef.current) return
+        streamStatusRef.current = nextStatus
         setStreamStatus(nextStatus)
+        if (
+          nextStatus === 'polling' &&
+          recoveringToSinglePageRef.current &&
+          !snapshotAbortRef.current &&
+          !snapshotRetryTimerRef.current
+        ) {
+          runSnapshotRef.current(generationRef.current, 0)
+        }
       },
       onConnected: ({ resumed }) => {
         if (controller.signal.aborted || unmountedRef.current || resumed) return
@@ -1328,7 +1417,8 @@ export function useLiveUsageLogs(
         const gen = generationRef.current
         handshakeActiveRef.current = true
         setHandshakePending(true)
-        runSnapshot(gen, 0)
+        setHandshakeFailed(false)
+        runSnapshotRef.current(gen, 0)
       },
       onOps: (ops) => {
         if (controller.signal.aborted || unmountedRef.current) return
@@ -1369,8 +1459,12 @@ export function useLiveUsageLogs(
         clearOverflowTimerRef.current()
         overflowStreakRef.current = 0
         invalidateGenerationRef.current()
+        if (exitedLiveRef.current) {
+          // 多页/非空闲状态下保留「N 条新日志」计数直到用户显式点击。
+          clearBuffersRef.current(false)
+          return
+        }
         clearBuffersRef.current(true)
-        if (exitedLiveRef.current) return
         capturePaginationErrorRef.current()
         isOwnCacheWriteRef.current = true
         try {
@@ -1412,7 +1506,7 @@ export function useLiveUsageLogs(
     clearScheduledFlush()
 
     if (exitedLiveRef.current || !getCacheEligibility().eligible) {
-      startRecoveryToSinglePage(true)
+      requestRecoveryToSinglePage()
       return
     }
 
@@ -1425,20 +1519,56 @@ export function useLiveUsageLogs(
     clearScheduledFlush,
     commitBufferToCache,
     getCacheEligibility,
+    requestRecoveryToSinglePage,
     scrollRef,
-    startRecoveryToSinglePage,
   ])
 
-  const setPaused = useCallback((paused: boolean) => {
-    setManualPaused(paused)
-  }, [])
+  const setPaused = useCallback(
+    (paused: boolean) => {
+      if (paused) {
+        setManualPaused(true)
+        return
+      }
+      setManualPaused(false)
+      if (exitedLiveRef.current || !getCacheEligibility().eligible) {
+        resetScrollTop(activeScrollElRef.current ?? scrollRef.current)
+        setScrolledPastHalfRow(false)
+        burstingRef.current = false
+        calmWindowsRef.current = 0
+        setBursting(false)
+        clearScheduledFlush()
+        requestRecoveryToSinglePage()
+      }
+    },
+    [
+      clearScheduledFlush,
+      getCacheEligibility,
+      requestRecoveryToSinglePage,
+      scrollRef,
+    ]
+  )
+
+  const retryLogs = useCallback(
+    (actions: { refetch: () => void; fetchNextPage: () => void }) => {
+      const state = qc.getQueryState?.(queryKeyRef.current)
+      const isPaginationFailure =
+        paginationErrorRef.current !== null ||
+        (state?.error != null && isForwardPaginationState(state))
+      if (isPaginationFailure) {
+        actions.fetchNextPage()
+      } else {
+        actions.refetch()
+      }
+    },
+    [qc]
+  )
 
   const liveActive =
     enabled &&
     snapshotReady &&
     !hiddenDisconnected &&
-    !handshakePending &&
-    streamStatus === 'live'
+    streamStatus === 'live' &&
+    !handshakeFailed
 
   let status: LiveLogsStatus
   if (!enabled) {
@@ -1464,5 +1594,6 @@ export function useLiveUsageLogs(
     setPaused,
     liveActive,
     paginationError,
+    retryLogs,
   }
 }

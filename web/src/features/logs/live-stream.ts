@@ -194,6 +194,8 @@ export function startUsageLogsStream(
     }
 
     try {
+      // 响应头长时间挂起同样受 40s 无字节看门狗约束，超时后带最后已应用游标重连。
+      resetWatchdog()
       const res = await fetcher(path, {
         signal: attemptController.signal,
         headers: { Accept: 'text/event-stream' },
@@ -242,7 +244,6 @@ export function startUsageLogsStream(
       const reader = res.body.getReader()
       localReader = reader
       attemptReader = reader
-      resetWatchdog()
       const decoder = new TextDecoder()
       let buffer = ''
 

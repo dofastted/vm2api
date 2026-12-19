@@ -943,6 +943,7 @@ export function VirtualizedLogsTable({
   liveScrolledPastHalfRow = false,
   livePaginationError = null,
   onLiveFlush,
+  onRetryLogs,
   onScrollElementChange,
   onSnapshotReadyChange,
   onFetchingChange,
@@ -967,6 +968,10 @@ export function VirtualizedLogsTable({
   liveScrolledPastHalfRow?: boolean
   livePaginationError?: Error | null
   onLiveFlush?: () => void
+  onRetryLogs?: (actions: {
+    refetch: () => void
+    fetchNextPage: () => void
+  }) => void
   onScrollElementChange?: (el: HTMLDivElement | null) => void
   onSnapshotReadyChange?: (ready: boolean) => void
   onFetchingChange?: (fetching: boolean) => void
@@ -1017,6 +1022,7 @@ export function VirtualizedLogsTable({
     isFetching,
     isFetchingNextPage,
     isPlaceholderData,
+    refetch,
   } = query
   const snapshotReady = Boolean(data && !isPlaceholderData)
   const fetchingAny = Boolean(
@@ -1035,6 +1041,51 @@ export function VirtualizedLogsTable({
     () => dedupeUsageLogs(data?.pages.flatMap((page) => page.logs) ?? []),
     [data]
   )
+  const isForwardPaginationError = useMemo(() => {
+    if (livePaginationError) return true
+    if (!query.error) return false
+    const state = queryClient?.getQueryState(batchQueryOptions.queryKey)
+    const fetchMeta = (
+      state as
+        | { fetchMeta?: { fetchMore?: { direction?: string } } | null }
+        | undefined
+    )?.fetchMeta
+    return fetchMeta?.fetchMore?.direction === 'forward'
+  }, [
+    livePaginationError,
+    query.error,
+    queryClient,
+    batchQueryOptions.queryKey,
+  ])
+
+  const handleRetryLogs = useCallback(() => {
+    const actions = {
+      refetch: () => {
+        void refetch?.()
+      },
+      fetchNextPage: () => {
+        void fetchNextPage?.()
+      },
+    }
+    if (onRetryLogs) {
+      onRetryLogs(actions)
+      return
+    }
+    if (isForwardPaginationError && typeof fetchNextPage === 'function') {
+      actions.fetchNextPage()
+    } else if (typeof refetch === 'function') {
+      actions.refetch()
+    } else if (hasNextPage && typeof fetchNextPage === 'function') {
+      actions.fetchNextPage()
+    }
+  }, [
+    onRetryLogs,
+    isForwardPaginationError,
+    fetchNextPage,
+    hasNextPage,
+    refetch,
+  ])
+
   const paginationError = useMemo(
     () =>
       livePaginationError ??
@@ -1547,7 +1598,10 @@ export function VirtualizedLogsTable({
           role='alert'
           className='flex flex-wrap items-center justify-between gap-2 border-y border-destructive/20 bg-destructive/5 px-3 py-2 text-xs text-destructive'
         >
-          <span>加载更多失败：{paginationError.message || '加载失败'}</span>
+          <span>
+            {isForwardPaginationError ? '加载更多失败：' : '刷新失败：'}
+            {paginationError.message || '加载失败'}
+          </span>
           {typeof fetchNextPage === 'function' ||
           typeof query.refetch === 'function' ? (
             <Button
@@ -1555,11 +1609,7 @@ export function VirtualizedLogsTable({
               variant='outline'
               size='sm'
               className='h-6 px-2 text-xs'
-              onClick={() =>
-                void (hasNextPage && typeof fetchNextPage === 'function'
-                  ? fetchNextPage()
-                  : query.refetch?.())
-              }
+              onClick={handleRetryLogs}
             >
               重试
             </Button>

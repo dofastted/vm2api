@@ -93,6 +93,7 @@ function LogsFullscreenBody({
   liveScrolledPastHalfRow = false,
   livePaginationError = null,
   onLiveFlush,
+  onRetryLogs,
   onToggleLivePause,
   onScrollElementChange,
   onSnapshotReadyChange,
@@ -117,6 +118,10 @@ function LogsFullscreenBody({
   liveScrolledPastHalfRow?: boolean
   livePaginationError?: Error | null
   onLiveFlush?: () => void
+  onRetryLogs?: (actions: {
+    refetch: () => void
+    fetchNextPage: () => void
+  }) => void
   onToggleLivePause?: () => void
   onScrollElementChange?: (el: HTMLDivElement | null) => void
   onSnapshotReadyChange?: (ready: boolean) => void
@@ -272,6 +277,7 @@ function LogsFullscreenBody({
           liveScrolledPastHalfRow={liveScrolledPastHalfRow}
           livePaginationError={livePaginationError}
           onLiveFlush={onLiveFlush}
+          onRetryLogs={onRetryLogs}
           onScrollElementChange={onScrollElementChange}
           onSnapshotReadyChange={onSnapshotReadyChange}
           onFetchingChange={onFetchingChange}
@@ -308,6 +314,10 @@ export function LogsFullscreen({
   liveScrolledPastHalfRow?: boolean
   livePaginationError?: Error | null
   onLiveFlush?: () => void
+  onRetryLogs?: (actions: {
+    refetch: () => void
+    fetchNextPage: () => void
+  }) => void
   onToggleLivePause?: () => void
   onScrollElementChange?: (el: HTMLDivElement | null) => void
   onSnapshotReadyChange?: (ready: boolean) => void
